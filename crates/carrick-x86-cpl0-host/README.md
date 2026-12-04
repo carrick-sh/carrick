@@ -2,7 +2,7 @@
 
 This crate owns the stopped-task CPU state machine, carrier memory custody,
 bootstrap-to-worker transfer and physical service venues. Backends supply
-required hardware operations through `CarrierCpuBackend`; `OwnedCpuIo` consumes
+required hardware operations through `carrick_hal::CarrierCpu`; `OwnedCpuIo` consumes
 that implementation before it enters sealed `CarrierCpuIo` custody. No accessor
 returns the backend or its vCPU handle. `BootstrapCustody` is consumed when the
 stopped carrier becomes `ProductionWorkerParts`; worker custody and its fields

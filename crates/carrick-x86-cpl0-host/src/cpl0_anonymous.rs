@@ -1141,7 +1141,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .root(mm)
             .ok_or_else(|| fail("physical loan root"))?;
         let native = self.binding(lease.cpu);
-        let live_root = RootGpa::page_aligned(FrameGpa::new(lease.io.get_gpr(X86Reg::Cr3)?))
+        let live_root = RootGpa::page_aligned(FrameGpa::new(lease.io.get_reg(X86Reg::Cr3)?))
             .ok_or_else(|| fail("physical loan root alignment"))?;
         let generation = ContextGeneration::new(
             NonZeroU64::new(native.mm_owner_generation.load(Ordering::Acquire))
@@ -1194,7 +1194,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 lease.cpu.raw(),
                 size_of::<T>(),
                 align_of::<T>(),
-                lease.io.get_gpr(X86Reg::Rsp)?
+                lease.io.get_reg(X86Reg::Rsp)?
             )));
         }
         let mut page = address & !4095;
@@ -1344,7 +1344,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             self.read_stack_record::<carrick_core_abi::NativeRunFailure, I>(
                 lease,
                 execution.context,
-                lease.io.get_gpr(X86Reg::Rax)?,
+                lease.io.get_reg(X86Reg::Rax)?,
             )
         }?;
         record
@@ -1362,7 +1362,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             self.read_stack_record::<carrick_core_abi::NativeRootExit, I>(
                 lease,
                 execution.context,
-                lease.io.get_gpr(X86Reg::Rax)?,
+                lease.io.get_reg(X86Reg::Rax)?,
             )
         }?;
         let status = record
@@ -1570,7 +1570,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
     ) -> Result<(), TrapError> {
-        let live_root = RootGpa::page_aligned(FrameGpa::new(lease.io.get_gpr(X86Reg::Cr3)?))
+        let live_root = RootGpa::page_aligned(FrameGpa::new(lease.io.get_reg(X86Reg::Cr3)?))
             .ok_or_else(|| fail("physical child retire root alignment"))?;
         let context = self
             ._vm
@@ -1581,7 +1581,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             self.read_stack_record::<carrick_el1_abi::NativeChildRetire, I>(
                 lease,
                 context,
-                lease.io.get_gpr(X86Reg::Rax)?,
+                lease.io.get_reg(X86Reg::Rax)?,
             )
         }?;
         if record.words[0] != carrick_el1_abi::NativeChildRetire::MAGIC
@@ -1639,7 +1639,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             let maintenance = self
                 .maintenance_root
                 .ok_or_else(|| fail("space retired without a maintenance root"))?;
-            let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_gpr(X86Reg::Cr3)?))
+            let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_reg(X86Reg::Cr3)?))
                 .ok_or_else(|| fail("space retired root alignment"))?;
             let venue =
                 carrick_hal::fork_stock::ReclaimExecution::maintenance_root(live, maintenance)
@@ -1666,7 +1666,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         use carrick_el1_abi::ForkStockExchange;
         let execution = self.physical_execution(lease)?;
         self.drain_fork_quarantine(execution)?;
-        let address = lease.io.get_gpr(X86Reg::Rax)?;
+        let address = lease.io.get_reg(X86Reg::Rax)?;
         let (_, tag) =
             unsafe { self.read_stack_record::<u64, I>(lease, execution.context, address) }?;
         match carrick_el1_abi::ForkStockKind::decode(tag) {
@@ -2936,7 +2936,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .grant_portal()?
             .grant(index)
             .ok_or_else(|| fail("file supply grant slot"))?;
-        let far = lease.io.get_gpr(X86Reg::Rdi)?;
+        let far = lease.io.get_reg(X86Reg::Rdi)?;
         let Some((_, window)) = slot
             .pending_fault_selection(execution.context.mm.raw().get(), far)
             .or_else(|| {
@@ -2981,7 +2981,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let cpu = lease.cpu;
         let index = cpu.raw() as usize;
         let lane = &*lease.io;
-        if lane.get_gpr(X86Reg::Rax)? != u64::from(cpu.raw()) {
+        if lane.get_reg(X86Reg::Rax)? != u64::from(cpu.raw()) {
             return Err(fail("owner grant CPU identity"));
         }
         let task = self.task(cpu);
@@ -2991,7 +2991,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         if !binding.issued()
             || binding.thread_generation.raw() == 0
             || context.mm.raw() != mm
-            || lane.get_gpr(X86Reg::Cr3)? != context.root.address().raw()
+            || lane.get_reg(X86Reg::Cr3)? != context.root.address().raw()
         {
             return Err(fail("owner grant inactive execution/root"));
         }
@@ -3013,7 +3013,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         }
         // The settlement op names no selected address; a CPU with a grant
         // still pending never rings it (its syscall path holds none).
-        if lane.get_gpr(X86Reg::Rdi)? == OWNER_GRANT_SETTLE_RETURNS {
+        if lane.get_reg(X86Reg::Rdi)? == OWNER_GRANT_SETTLE_RETURNS {
             if self.anonymous_pending[index].is_some() {
                 return Err(fail("owed-return settlement with a grant pending"));
             }
@@ -3072,7 +3072,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         }
         // Hardware faults and kernel-owned user copies share this crossing.
         // Its selected address is explicit; CR2 may name an unrelated fault.
-        let far = lease.io.get_gpr(X86Reg::Rdi)?;
+        let far = lease.io.get_reg(X86Reg::Rdi)?;
         if let Some((_, window)) = self
             .grant_portal()?
             .grant(index)

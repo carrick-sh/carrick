@@ -28,6 +28,14 @@ use crate::bringup_fns::{self, BringupLayout, X86VcpuSnapshot};
 /// so existing `crate::vmm::ForkRamStrategy` references keep resolving.
 pub use carrick_hal::ForkRamStrategy;
 
+/// An x86 system register a carrier CPU backend reads or writes outside the
+/// task image: a model-specific register by index, or the live FS base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X86SysReg {
+    Msr(u32),
+    FsBase,
+}
+
 /// The shared x86 register view the engine reads/writes through the backend. The
 /// union of KVM's `kvm_regs` named fields, bhyve's `vm_reg_name` ordinals, and
 /// NVMM's `NvmmX64State.gprs[]` array — every backend marshals these to/from its

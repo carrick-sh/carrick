@@ -2,7 +2,7 @@
 //! VM-free `SoftMachine` to its exit. The stopped carrier is booted, bound
 //! and admitted through the shared neutral boot, then handed to the shared
 //! production worker custody (`ProductionWorkerParts`,
-//! `ProductionCpuFactory`, `CarrierCpu` over the soft `CarrierCpuBackend`);
+//! `ProductionCpuFactory`, `CarrierCpu` over the soft `carrick_hal::CarrierCpu`);
 //! the root lease's doorbells and forwards are served by the same shared
 //! lease services the KVM stopped-worker witnesses drive. Hosted-CI shaped:
 //! no /dev/kvm and no host privileges.

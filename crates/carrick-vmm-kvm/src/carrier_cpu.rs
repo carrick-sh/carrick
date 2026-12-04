@@ -1,10 +1,10 @@
 //! KVM hardware operations consumed by the sealed carrier CPU custody.
 
 use carrick_hal::{HvVcpu, HvVm, TrapError, VcpuExit};
-use carrick_x86::{BringupLayout, X86Reg, X86Vcpu, X86VcpuSnapshot};
+use carrick_x86::{BringupLayout, X86Reg, X86SysReg, X86Vcpu, X86VcpuSnapshot};
 pub use carrick_x86_cpl0_host::carrier_cpu::{
-    CarrierChildBindings, CarrierCpu, CarrierCpuBackend, CarrierCpuIo, CarrierRunExit, OwnedCpuIo,
-    StoppedTaskExit, claim_carrier_cpu_io,
+    CarrierChildBindings, CarrierCpu, CarrierCpuIo, CarrierRunExit, OwnedCpuIo, StoppedTaskExit,
+    claim_carrier_cpu_io,
 };
 
 struct ProductionCpuStatic {
@@ -24,11 +24,14 @@ pub struct KvmCpuBackend {
     production_static: Option<ProductionCpuStatic>,
 }
 
-impl CarrierCpuBackend for KvmCpuBackend {
-    type KickHandle = crate::KvmKickHandle;
+impl carrick_hal::CarrierCpu for KvmCpuBackend {
+    type Image = X86VcpuSnapshot;
+    type Reg = X86Reg;
+    type SysReg = X86SysReg;
+    type Kick = crate::KvmKickHandle;
     type Watchdog = crate::cpl0_boot::Watchdog;
 
-    fn for_current_thread_kick() -> Self::KickHandle {
+    fn for_current_thread_kick() -> Self::Kick {
         crate::KvmKickHandle::for_current_thread()
     }
 
@@ -86,12 +89,12 @@ impl CarrierCpuBackend for KvmCpuBackend {
             .map_err(|error| TrapError::Hypervisor(format!("KVM pending IO: {error}")))
     }
 
-    fn arm_run_kick(&mut self, kick: &Self::KickHandle) -> Result<(), TrapError> {
+    fn arm_run_kick(&mut self, kick: &Self::Kick) -> Result<(), TrapError> {
         self.vcpu.run_map().arm_kick(kick);
         Ok(())
     }
 
-    fn disarm_run_kick(kick: &Self::KickHandle) {
+    fn disarm_run_kick(kick: &Self::Kick) {
         kick.disarm_run();
     }
 
@@ -101,14 +104,26 @@ impl CarrierCpuBackend for KvmCpuBackend {
             .map(crate::cpl0_boot::ProductionRunContext::physical_slot)
     }
 
-    fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError> {
+    fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
         self.vcpu.get_gpr(reg)
     }
 
-    fn read_msr(&self, msr: u32) -> Result<u64, TrapError> {
-        self.vcpu.read_msr(msr)
+    fn read_sys_reg(&self, reg: X86SysReg) -> Result<u64, TrapError> {
+        match reg {
+            X86SysReg::Msr(msr) => self.vcpu.read_msr(msr),
+            X86SysReg::FsBase => self.get_fs_base(),
+        }
     }
 
+    fn write_sys_reg(&mut self, reg: X86SysReg, value: u64) -> Result<(), TrapError> {
+        match reg {
+            X86SysReg::Msr(msr) => self.write_msr(msr, value),
+            X86SysReg::FsBase => self.set_fs_base(value),
+        }
+    }
+}
+
+impl KvmCpuBackend {
     fn get_fs_base(&self) -> Result<u64, TrapError> {
         Ok(self
             .vcpu

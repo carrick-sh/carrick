@@ -247,6 +247,53 @@ fn publish_record<B: CarrierBackend>(
     }
 }
 
+/// Bounds one fixture guest interval in wall-clock time. A backend supplies
+/// its own: KVM arms an alarm that kicks the vCPU, the soft CPU only reports.
+pub trait CarrierWatchdog {
+    fn start() -> Self;
+    fn during_guest<T>(&self, run: impl FnOnce() -> T) -> T;
+    fn expired(&self) -> bool;
+}
+
+/// One carrier CPU's hardware operations, supplied by a backend before the
+/// carrier's exclusive CPU custody owns it (S3a of
+/// `docs/design/carrier-lifecycle-trait.md`, section 2.3).
+///
+/// Everything here is ISA-neutral; the ISA appears only through the
+/// associated register image and register selectors. A backend implements
+/// what "armed" means for its hardware: a kick delivered after
+/// [`arm_run_kick`](Self::arm_run_kick) returns makes the next
+/// [`run`](Self::run) return to the host before any guest user instruction
+/// retires, or makes the current one exit.
+///
+/// The image is read and written through borrows or a host-side value; it is
+/// never on an EL1 or CPL0 stack, because nothing here runs in the guest.
+pub trait CarrierCpu: Send + 'static {
+    /// The ISA register image the carrier installs and audits per task.
+    type Image;
+    /// An ISA register selector (general purpose and control registers).
+    type Reg: Copy;
+    /// An ISA system register selector (model-specific or segment-base state).
+    type SysReg: Copy;
+    type Kick: crate::VcpuKickDyn + Clone + Send + Sync + 'static;
+    type Watchdog: CarrierWatchdog;
+
+    fn for_current_thread_kick() -> Self::Kick;
+    fn read_image(&self) -> Result<Self::Image, crate::TrapError>;
+    fn write_image(&mut self, image: &Self::Image) -> Result<(), crate::TrapError>;
+    fn run(&mut self) -> Result<crate::VcpuExit, crate::TrapError>;
+    fn complete_pending_io(&mut self) -> Result<(), crate::TrapError>;
+    /// Arm `kick` for the next guest entry, idle or loaded, so a kick sent
+    /// between the caller's final reschedule check and entry is not lost.
+    fn arm_run_kick(&mut self, kick: &Self::Kick) -> Result<(), crate::TrapError>;
+    /// Infallible and borrows no CPU, so every exit path can call it.
+    fn disarm_run_kick(kick: &Self::Kick);
+    fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId>;
+    fn get_reg(&self, reg: Self::Reg) -> Result<u64, crate::TrapError>;
+    fn read_sys_reg(&self, reg: Self::SysReg) -> Result<u64, crate::TrapError>;
+    fn write_sys_reg(&mut self, reg: Self::SysReg, value: u64) -> Result<(), crate::TrapError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

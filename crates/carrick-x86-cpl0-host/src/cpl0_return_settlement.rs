@@ -390,7 +390,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         lease: &StoppedCpuLease<'_, I>,
         execution: GrantExecution,
     ) -> Result<(), TrapError> {
-        let address = lease.io.get_gpr(X86Reg::Rsi)?;
+        let address = lease.io.get_reg(X86Reg::Rsi)?;
         // SAFETY: the doorbell record is six fully initialized u64 words.
         let (physical, mut record) = unsafe {
             self.read_stack_record::<ReturnSettlementDoorbell, I>(lease, execution.context, address)

@@ -4,7 +4,8 @@ use carrick_hal::guest_arch_binding::{
 };
 use carrick_hal::threaded::X86_TASK_RESUME_PAYLOAD_LEN;
 use carrick_hal::{TrapError, VcpuExit};
-use carrick_x86::{X86Reg, X86VcpuSnapshot, arch_context::X86ArchContext};
+use carrick_x86::{X86Reg, X86SysReg, X86VcpuSnapshot, arch_context::X86ArchContext};
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -87,44 +88,23 @@ impl CarrierCpuDebug {
     }
 }
 
-pub trait FixtureWatchdog {
-    fn start() -> Self;
-    fn during_guest<T>(&self, run: impl FnOnce() -> T) -> T;
-    fn expired(&self) -> bool;
-}
-
-/// Hardware operations supplied before exclusive CPU custody is established.
-pub trait CarrierCpuBackend: Send + 'static {
-    type KickHandle: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static;
-    type Watchdog: FixtureWatchdog;
-
-    fn for_current_thread_kick() -> Self::KickHandle;
-    fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError>;
-    fn write_image(&mut self, image: &X86VcpuSnapshot) -> Result<(), TrapError>;
-    fn run(&mut self) -> Result<VcpuExit, TrapError>;
-    fn complete_pending_io(&mut self) -> Result<(), TrapError>;
-    /// Arm `kick` for the next guest entry, idle or loaded, so a kick sent
-    /// between the caller's final reschedule check and entry is not lost.
-    fn arm_run_kick(&mut self, kick: &Self::KickHandle) -> Result<(), TrapError>;
-    fn disarm_run_kick(kick: &Self::KickHandle);
-    fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId>;
-    fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError>;
-    fn read_msr(&self, msr: u32) -> Result<u64, TrapError>;
-    fn write_msr(&mut self, msr: u32, value: u64) -> Result<(), TrapError>;
-    fn get_fs_base(&self) -> Result<u64, TrapError>;
-    fn set_fs_base(&mut self, address: u64) -> Result<(), TrapError>;
-}
-
 mod sealed {
     pub trait Sealed {}
 }
 
 /// Physical I/O retained exclusively by the carrier CPU.
-pub trait CarrierCpuIo: CarrierCpuBackend + sealed::Sealed {}
+pub trait CarrierCpuIo:
+    carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg> + sealed::Sealed
+{
+}
 
-pub struct OwnedCpuIo<B: CarrierCpuBackend>(B, Option<B::KickHandle>);
+pub struct OwnedCpuIo<
+    B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>,
+>(B, Option<B::Kick>);
 
-impl<B: CarrierCpuBackend> OwnedCpuIo<B> {
+impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
+    OwnedCpuIo<B>
+{
     fn new(backend: B) -> Self {
         Self(backend, None)
     }
@@ -132,16 +112,31 @@ impl<B: CarrierCpuBackend> OwnedCpuIo<B> {
 
 /// Consume a hardware backend into the neutral crate's sealed I/O custody.
 /// The returned owner has no public constructor or backend accessor.
-pub fn claim_carrier_cpu_io<B: CarrierCpuBackend>(backend: B) -> OwnedCpuIo<B> {
+pub fn claim_carrier_cpu_io<
+    B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>,
+>(
+    backend: B,
+) -> OwnedCpuIo<B> {
     OwnedCpuIo::new(backend)
 }
 
-impl<B: CarrierCpuBackend> sealed::Sealed for OwnedCpuIo<B> {}
-impl<B: CarrierCpuBackend> CarrierCpuIo for OwnedCpuIo<B> {}
-impl<B: CarrierCpuBackend> CarrierCpuBackend for OwnedCpuIo<B> {
-    type KickHandle = B::KickHandle;
+impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
+    sealed::Sealed for OwnedCpuIo<B>
+{
+}
+impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
+    CarrierCpuIo for OwnedCpuIo<B>
+{
+}
+impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
+    carrick_hal::CarrierCpu for OwnedCpuIo<B>
+{
+    type Image = X86VcpuSnapshot;
+    type Reg = X86Reg;
+    type SysReg = X86SysReg;
+    type Kick = B::Kick;
     type Watchdog = B::Watchdog;
-    fn for_current_thread_kick() -> Self::KickHandle {
+    fn for_current_thread_kick() -> Self::Kick {
         B::for_current_thread_kick()
     }
     fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError> {
@@ -165,31 +160,25 @@ impl<B: CarrierCpuBackend> CarrierCpuBackend for OwnedCpuIo<B> {
     fn complete_pending_io(&mut self) -> Result<(), TrapError> {
         self.0.complete_pending_io()
     }
-    fn arm_run_kick(&mut self, kick: &Self::KickHandle) -> Result<(), TrapError> {
+    fn arm_run_kick(&mut self, kick: &Self::Kick) -> Result<(), TrapError> {
         self.0.arm_run_kick(kick)?;
         self.1 = Some(kick.clone());
         Ok(())
     }
-    fn disarm_run_kick(kick: &Self::KickHandle) {
+    fn disarm_run_kick(kick: &Self::Kick) {
         B::disarm_run_kick(kick)
     }
     fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
         self.0.physical_slot()
     }
-    fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError> {
-        self.0.get_gpr(reg)
+    fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
+        self.0.get_reg(reg)
     }
-    fn read_msr(&self, msr: u32) -> Result<u64, TrapError> {
-        self.0.read_msr(msr)
+    fn read_sys_reg(&self, reg: X86SysReg) -> Result<u64, TrapError> {
+        self.0.read_sys_reg(reg)
     }
-    fn write_msr(&mut self, msr: u32, value: u64) -> Result<(), TrapError> {
-        self.0.write_msr(msr, value)
-    }
-    fn get_fs_base(&self) -> Result<u64, TrapError> {
-        self.0.get_fs_base()
-    }
-    fn set_fs_base(&mut self, address: u64) -> Result<(), TrapError> {
-        self.0.set_fs_base(address)
+    fn write_sys_reg(&mut self, reg: X86SysReg, value: u64) -> Result<(), TrapError> {
+        self.0.write_sys_reg(reg, value)
     }
 }
 
@@ -476,7 +465,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         }
     }
 
-    pub(crate) fn arm_idle_kick(&mut self, kick: &I::KickHandle) -> Result<(), TrapError> {
+    pub(crate) fn arm_idle_kick(&mut self, kick: &I::Kick) -> Result<(), TrapError> {
         self.audit_unloaded_peer()?;
         self.io.arm_run_kick(kick)
     }
@@ -484,7 +473,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
     pub(crate) fn arm_loaded_kick(
         &mut self,
         task: TaskIdentity,
-        kick: &I::KickHandle,
+        kick: &I::Kick,
     ) -> Result<(), TrapError> {
         if !matches!(self.custody, Custody::Loaded { binding, .. } if binding.task() == task) {
             return Err(boundary_error(
@@ -595,7 +584,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             ));
         }
         let active = if self.io.physical_slot().is_some() {
-            let live_root = self.io.get_gpr(X86Reg::Cr3)? & !0xfff;
+            let live_root = self.io.get_reg(X86Reg::Cr3)? & !0xfff;
             let root_gpa = RootGpa::page_aligned(FrameGpa::new(live_root))
                 .ok_or_else(|| boundary_error("unaligned forward CR3"))?;
             let active = self.registered_task_binding(root_gpa)?;
@@ -983,12 +972,12 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
                 "carrier save check requires its exact loaded task generation",
             ));
         }
-        let cr3 = self.io.get_gpr(X86Reg::Cr3)?;
+        let cr3 = self.io.get_reg(X86Reg::Cr3)?;
         Ok((cr3 & !0xfff) == binding.context().root.address().raw())
     }
     /// Current hardware CR3 root GPA of this CPU.
     pub fn live_root(&self) -> Result<RootGpa, TrapError> {
-        let cr3 = self.io.get_gpr(X86Reg::Cr3)?;
+        let cr3 = self.io.get_reg(X86Reg::Cr3)?;
         RootGpa::page_aligned(FrameGpa::new(cr3 & !0xfff))
             .ok_or_else(|| boundary_error("unaligned live CR3"))
     }
@@ -1081,7 +1070,7 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     pub(crate) struct UnusedWatchdog;
-    impl FixtureWatchdog for UnusedWatchdog {
+    impl carrick_hal::CarrierWatchdog for UnusedWatchdog {
         fn start() -> Self {
             panic!("unused test watchdog")
         }
@@ -1097,10 +1086,13 @@ pub(crate) mod tests {
     }
     impl sealed::Sealed for TestIo {}
     impl CarrierCpuIo for TestIo {}
-    impl CarrierCpuBackend for TestIo {
+    impl carrick_hal::CarrierCpu for TestIo {
+        type Image = X86VcpuSnapshot;
+        type Reg = X86Reg;
+        type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
-        type KickHandle = NoopKick;
-        fn for_current_thread_kick() -> Self::KickHandle {
+        type Kick = NoopKick;
+        fn for_current_thread_kick() -> Self::Kick {
             NoopKick
         }
         fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError> {
@@ -1121,11 +1113,11 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn arm_run_kick(&mut self, _: &Self::KickHandle) -> Result<(), TrapError> {
+        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
             Err(boundary_error("unused test idle kick"))
         }
 
-        fn disarm_run_kick(_: &Self::KickHandle) {
+        fn disarm_run_kick(_: &Self::Kick) {
             panic!("unused test idle disarm")
         }
 
@@ -1133,7 +1125,7 @@ pub(crate) mod tests {
             None
         }
 
-        fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError> {
+        fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
             match reg {
                 X86Reg::Cr3 => Ok(self.image.cr3),
                 X86Reg::Rip => Ok(self.image.rip),
@@ -1144,20 +1136,12 @@ pub(crate) mod tests {
             }
         }
 
-        fn read_msr(&self, _: u32) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test MSR"))
+        fn read_sys_reg(&self, _: X86SysReg) -> Result<u64, TrapError> {
+            Err(boundary_error("unused test system register"))
         }
 
-        fn write_msr(&mut self, _: u32, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test MSR"))
-        }
-
-        fn get_fs_base(&self) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test FS"))
-        }
-
-        fn set_fs_base(&mut self, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test FS"))
+        fn write_sys_reg(&mut self, _: X86SysReg, _: u64) -> Result<(), TrapError> {
+            Err(boundary_error("unused test system register"))
         }
     }
     pub(crate) fn context_with_root(tag: u64, root: RootGpa) -> X86ArchContext {
@@ -1271,10 +1255,13 @@ pub(crate) mod tests {
     }
     impl sealed::Sealed for ChildRetireIo {}
     impl CarrierCpuIo for ChildRetireIo {}
-    impl CarrierCpuBackend for ChildRetireIo {
+    impl carrick_hal::CarrierCpu for ChildRetireIo {
+        type Image = X86VcpuSnapshot;
+        type Reg = X86Reg;
+        type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
-        type KickHandle = NoopKick;
-        fn for_current_thread_kick() -> Self::KickHandle {
+        type Kick = NoopKick;
+        fn for_current_thread_kick() -> Self::Kick {
             NoopKick
         }
         fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError> {
@@ -1303,11 +1290,11 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn arm_run_kick(&mut self, _: &Self::KickHandle) -> Result<(), TrapError> {
+        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
             Err(boundary_error("unused test idle kick"))
         }
 
-        fn disarm_run_kick(_: &Self::KickHandle) {
+        fn disarm_run_kick(_: &Self::Kick) {
             panic!("unused test idle disarm")
         }
 
@@ -1315,7 +1302,7 @@ pub(crate) mod tests {
             None
         }
 
-        fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError> {
+        fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
             match reg {
                 X86Reg::Cr3 => Ok(self.image.cr3),
                 X86Reg::Rip => Ok(self.image.rip),
@@ -1324,20 +1311,12 @@ pub(crate) mod tests {
             }
         }
 
-        fn read_msr(&self, _: u32) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test MSR"))
+        fn read_sys_reg(&self, _: X86SysReg) -> Result<u64, TrapError> {
+            Err(boundary_error("unused test system register"))
         }
 
-        fn write_msr(&mut self, _: u32, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test MSR"))
-        }
-
-        fn get_fs_base(&self) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test FS"))
-        }
-
-        fn set_fs_base(&mut self, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test FS"))
+        fn write_sys_reg(&mut self, _: X86SysReg, _: u64) -> Result<(), TrapError> {
+            Err(boundary_error("unused test system register"))
         }
     }
     #[test]
@@ -1911,10 +1890,13 @@ pub(crate) mod tests {
     }
     impl sealed::Sealed for PendingIo {}
     impl CarrierCpuIo for PendingIo {}
-    impl CarrierCpuBackend for PendingIo {
+    impl carrick_hal::CarrierCpu for PendingIo {
+        type Image = X86VcpuSnapshot;
+        type Reg = X86Reg;
+        type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
-        type KickHandle = NoopKick;
-        fn for_current_thread_kick() -> Self::KickHandle {
+        type Kick = NoopKick;
+        fn for_current_thread_kick() -> Self::Kick {
             NoopKick
         }
         fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError> {
@@ -1944,11 +1926,11 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn arm_run_kick(&mut self, _: &Self::KickHandle) -> Result<(), TrapError> {
+        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
             Err(boundary_error("unused test idle kick"))
         }
 
-        fn disarm_run_kick(_: &Self::KickHandle) {
+        fn disarm_run_kick(_: &Self::Kick) {
             panic!("unused test idle disarm")
         }
 
@@ -1956,7 +1938,7 @@ pub(crate) mod tests {
             None
         }
 
-        fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError> {
+        fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
             match reg {
                 X86Reg::Cr3 => Ok(self.image.cr3),
                 X86Reg::Rip => Ok(self.image.rip),
@@ -1965,20 +1947,12 @@ pub(crate) mod tests {
             }
         }
 
-        fn read_msr(&self, _: u32) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test MSR"))
+        fn read_sys_reg(&self, _: X86SysReg) -> Result<u64, TrapError> {
+            Err(boundary_error("unused test system register"))
         }
 
-        fn write_msr(&mut self, _: u32, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test MSR"))
-        }
-
-        fn get_fs_base(&self) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test FS"))
-        }
-
-        fn set_fs_base(&mut self, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test FS"))
+        fn write_sys_reg(&mut self, _: X86SysReg, _: u64) -> Result<(), TrapError> {
+            Err(boundary_error("unused test system register"))
         }
     }
     #[test]
@@ -2107,10 +2081,13 @@ pub(crate) mod tests {
     }
     impl sealed::Sealed for ReadFaultIo {}
     impl CarrierCpuIo for ReadFaultIo {}
-    impl CarrierCpuBackend for ReadFaultIo {
+    impl carrick_hal::CarrierCpu for ReadFaultIo {
+        type Image = X86VcpuSnapshot;
+        type Reg = X86Reg;
+        type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
-        type KickHandle = NoopKick;
-        fn for_current_thread_kick() -> Self::KickHandle {
+        type Kick = NoopKick;
+        fn for_current_thread_kick() -> Self::Kick {
             NoopKick
         }
         fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError> {
@@ -2132,11 +2109,11 @@ pub(crate) mod tests {
             Err(boundary_error("read-fault test driver cannot complete IO"))
         }
 
-        fn arm_run_kick(&mut self, _: &Self::KickHandle) -> Result<(), TrapError> {
+        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
             Err(boundary_error("unused test idle kick"))
         }
 
-        fn disarm_run_kick(_: &Self::KickHandle) {
+        fn disarm_run_kick(_: &Self::Kick) {
             panic!("unused test idle disarm")
         }
 
@@ -2144,7 +2121,7 @@ pub(crate) mod tests {
             None
         }
 
-        fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError> {
+        fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
             match reg {
                 X86Reg::Cr3 => Ok(self.image.cr3),
                 X86Reg::Rip => Ok(self.image.rip),
@@ -2153,20 +2130,12 @@ pub(crate) mod tests {
             }
         }
 
-        fn read_msr(&self, _: u32) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test MSR"))
+        fn read_sys_reg(&self, _: X86SysReg) -> Result<u64, TrapError> {
+            Err(boundary_error("unused test system register"))
         }
 
-        fn write_msr(&mut self, _: u32, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test MSR"))
-        }
-
-        fn get_fs_base(&self) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test FS"))
-        }
-
-        fn set_fs_base(&mut self, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test FS"))
+        fn write_sys_reg(&mut self, _: X86SysReg, _: u64) -> Result<(), TrapError> {
+            Err(boundary_error("unused test system register"))
         }
     }
     fn assert_read_failure<T>(result: Result<T, TrapError>) {
@@ -2297,10 +2266,13 @@ pub(crate) mod tests {
     }
     impl sealed::Sealed for FaultIo {}
     impl CarrierCpuIo for FaultIo {}
-    impl CarrierCpuBackend for FaultIo {
+    impl carrick_hal::CarrierCpu for FaultIo {
+        type Image = X86VcpuSnapshot;
+        type Reg = X86Reg;
+        type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
-        type KickHandle = NoopKick;
-        fn for_current_thread_kick() -> Self::KickHandle {
+        type Kick = NoopKick;
+        fn for_current_thread_kick() -> Self::Kick {
             NoopKick
         }
         fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError> {
@@ -2329,11 +2301,11 @@ pub(crate) mod tests {
             ))
         }
 
-        fn arm_run_kick(&mut self, _: &Self::KickHandle) -> Result<(), TrapError> {
+        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
             Err(boundary_error("unused test idle kick"))
         }
 
-        fn disarm_run_kick(_: &Self::KickHandle) {
+        fn disarm_run_kick(_: &Self::Kick) {
             panic!("unused test idle disarm")
         }
 
@@ -2341,7 +2313,7 @@ pub(crate) mod tests {
             None
         }
 
-        fn get_gpr(&self, reg: X86Reg) -> Result<u64, TrapError> {
+        fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
             match reg {
                 X86Reg::Cr3 => Ok(self.image.cr3),
                 X86Reg::Rip => Ok(self.image.rip),
@@ -2350,20 +2322,12 @@ pub(crate) mod tests {
             }
         }
 
-        fn read_msr(&self, _: u32) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test MSR"))
+        fn read_sys_reg(&self, _: X86SysReg) -> Result<u64, TrapError> {
+            Err(boundary_error("unused test system register"))
         }
 
-        fn write_msr(&mut self, _: u32, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test MSR"))
-        }
-
-        fn get_fs_base(&self) -> Result<u64, TrapError> {
-            Err(boundary_error("unused test FS"))
-        }
-
-        fn set_fs_base(&mut self, _: u64) -> Result<(), TrapError> {
-            Err(boundary_error("unused test FS"))
+        fn write_sys_reg(&mut self, _: X86SysReg, _: u64) -> Result<(), TrapError> {
+            Err(boundary_error("unused test system register"))
         }
     }
     #[test]

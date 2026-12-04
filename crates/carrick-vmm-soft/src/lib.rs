@@ -10,7 +10,7 @@
 //! `carrick_x86_cpl0_host::cpl0_boot::load_guest_mm`. `boot_probe`
 //! reports how far a ring image gets. `SoftCarrier::into_worker_parts`
 //! hands its CPUs, as `SoftCpuBackend`s behind the shared
-//! `CarrierCpuBackend` seam, to the shared production worker custody. It is
+//! `carrick_hal::CarrierCpu` seam, to the shared production worker custody. It is
 //! not wired to the runtime; see
 //! `docs/design/soft-x86-cpl0-bringup.md` ("Follow-up soft slice").
 
