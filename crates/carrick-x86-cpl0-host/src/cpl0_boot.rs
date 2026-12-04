@@ -4800,7 +4800,7 @@ enum InitialPeerAdmission {
 /// Stopped production CPUs after the bootstrap I/O receipts are complete.
 /// Field order keeps both CPU handles ahead of retained physical backing.
 pub struct ProductionWorkerParts<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
-    cpus: [CarrierCpu<M>; 2],
+    cpus: [Option<CarrierCpu<M>>; 2],
     custody: Cpl0HostCustody<Mem>,
     root_state: carrick_x86::arch_context::X86ArchContext,
 }
@@ -7121,15 +7121,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
 }
 
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionWorkerParts<M, Mem> {
+    pub fn cpu_count(&self) -> usize {
+        self.cpus.iter().flatten().count()
+    }
     /// Both CPUs share one root binding issued from `root_state` itself;
     /// callers cannot supply a second, possibly different, root binding.
     pub fn new(
-        mut cpus: [CarrierCpu<M>; 2],
+        mut cpus: [Option<CarrierCpu<M>>; 2],
         custody: BootstrapCustody<Mem>,
         root_state: carrick_x86::arch_context::X86ArchContext,
     ) -> Self {
         let root = CarrierRootBinding::issued(root_state.binding());
-        for cpu in &mut cpus {
+        for cpu in cpus.iter_mut().flatten() {
             cpu.bind_root(root.clone());
         }
         Self {
@@ -7157,7 +7160,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionWorkerParts<M, Mem> {
             root_state,
             ProductionCpuFactory {
                 native_entropy,
-                cpus: std::sync::Mutex::new(cpus.map(Some)),
+                cpus: std::sync::Mutex::new(cpus),
                 custody: Arc::new(std::sync::Mutex::new(custody)),
                 debug_cpus,
             },
