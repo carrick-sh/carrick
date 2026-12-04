@@ -837,6 +837,12 @@ fn mounted_static_x86_fork_cow_arena_chunks_retire_after_their_last_inheritor_un
 /// of a fresh 1 MiB private anonymous map, and return the run's memslot
 /// counts. Every fresh map must read zero (exit 98 otherwise).
 fn private_map_cycles(rounds: u64, run_id: &str) -> Option<Memslots> {
+    private_map_rounds("x86_private_map_cycles.c", rounds, run_id)
+}
+
+/// Run `fixture` for `rounds` rounds of fresh 1 MiB private anonymous maps;
+/// it must print `A` and exit 7, as natively. Returns the run's memslots.
+fn private_map_rounds(fixture: &str, rounds: u64, run_id: &str) -> Option<Memslots> {
     if skip_without_kvm() {
         return None;
     }
@@ -844,7 +850,7 @@ fn private_map_cycles(rounds: u64, run_id: &str) -> Option<Memslots> {
     let elf = dir.path().join("private-map-cycles");
     let rounds_flag = format!("-DROUNDS={rounds}");
     compile_assembly_with_flags(
-        "x86_private_map_cycles.c",
+        fixture,
         &elf,
         &[
             "-fno-stack-protector",
@@ -873,8 +879,8 @@ fn private_map_cycles(rounds: u64, run_id: &str) -> Option<Memslots> {
     assert_eq!(
         observed.status.code(),
         Some(7),
-        "{rounds} map cycles: 98 = a fresh map read nonzero; 99 = mmap or munmap failed; \
-         stderr: {}",
+        "{fixture}, {rounds} rounds: 98 = a fresh map read nonzero; 99 = a failed \
+         mmap or munmap (the fixture names its other codes); stderr: {}",
         String::from_utf8_lossy(&observed.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(
@@ -893,6 +899,30 @@ fn private_map_cycles(rounds: u64, run_id: &str) -> Option<Memslots> {
             .as_u64()
             .expect("execution witness reports live_memslots"),
     })
+}
+
+/// #3623, two live threads: a sibling on another CPU reads every page of
+/// each 1 MiB map before the mapping thread unmaps it, and after the last
+/// unmap the mapping thread maps a fresh map elsewhere (which takes the
+/// vacated slot) and the sibling reads the unmapped address. Linux answers
+/// SIGSEGV (the fixture's handler exits 7); a read that returns saw memory
+/// the process no longer maps (95: the old bytes; 96: the fresh map's
+/// marker through the reused slot). Sixteen rounds hold no more memslots
+/// than one round plus one slot: the slot is reused while a second thread
+/// of the MM runs. On main every round took a new slot.
+#[test]
+fn mounted_static_x86_sibling_faults_on_an_unmapped_map_whose_slot_was_reused() {
+    let fixture = "x86_private_map_sibling_fault.c";
+    let Some(one) = private_map_rounds(fixture, 1, "x86-private-map-sibling-1") else {
+        return;
+    };
+    let many = private_map_rounds(fixture, 16, "x86-private-map-sibling-16").expect("kvm");
+    eprintln!("#3623 sibling memslots: 1 round {one:?}, 16 rounds {many:?}");
+    assert!(
+        many.peak <= one.peak + 1 && many.live <= one.live + 1,
+        "16 sibling-read rounds held {many:?} memslots against {one:?} for one: \
+         an unmapped private map's slot was not reused while a sibling ran"
+    );
 }
 
 /// #3623: a private anonymous map the MM unmapped returns its backing slot
