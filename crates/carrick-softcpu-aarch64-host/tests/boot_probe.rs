@@ -2441,11 +2441,17 @@ fn run_thread_row(user_elf: Vec<u8>, tag: &'static str, native_expected: &str) -
             .expect("start the native oracle");
         let native_deadline = std::time::Instant::now() + TWO_THREAD_BOUND;
         loop {
-            if native_child.try_wait().expect("wait for the native oracle").is_some() {
+            if native_child
+                .try_wait()
+                .expect("wait for the native oracle")
+                .is_some()
+            {
                 break;
             }
             if std::time::Instant::now() >= native_deadline {
-                native_child.kill().expect("kill the timed-out native oracle");
+                native_child
+                    .kill()
+                    .expect("kill the timed-out native oracle");
                 let output = native_child
                     .wait_with_output()
                     .expect("collect the timed-out native oracle output");
