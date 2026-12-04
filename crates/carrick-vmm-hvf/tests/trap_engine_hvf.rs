@@ -163,8 +163,34 @@ fn trap_engine_hvf_policy_cpu_count_is_carrier_fact() {
                 .get() as usize,
             policy_count,
         );
-        assert_eq!(zone.carrier_cpu_count(), Some(policy_count));
+        assert_eq!(
+            zone.carrier_affinity_mask(),
+            Some((1_u64 << policy_count) - 1)
+        );
     });
+}
+
+#[test]
+#[ignore = "requires signed HVF execution through just test-hvf-trap-engine"]
+fn trap_engine_hvf_refuses_policy_count_outside_topology() {
+    in_fresh_process(
+        "trap_engine_hvf_refuses_policy_count_outside_topology",
+        || {
+            let count = carrick_hal::carrier::carrier_topology(
+                &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
+            )
+            .cpu_count()
+            .get()
+            .get() as usize;
+            let mismatched = if count == 1 { 2 } else { 1 };
+            let image = probe_image(GETPID_PROBE_CODE, false);
+            assert!(matches!(
+                new_hvf_trap_engine_with_cpu_count(&image, mismatched),
+                Err(TrapError::Hypervisor(ref message))
+                    if message.contains("installed scheduling policy differs")
+            ));
+        },
+    );
 }
 
 #[test]
@@ -190,8 +216,8 @@ fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
                     .carrier_capabilities()
                     .expect("carrier facts before guest entry");
                 assert_eq!(
-                    zone.carrier_cpu_count(),
-                    Some(record.cpu_count().get().get() as usize),
+                    zone.carrier_affinity_mask(),
+                    Some((1_u64 << record.cpu_count().get().get()) - 1),
                     "the production boot or exec must publish the stamped online mask"
                 );
                 record
