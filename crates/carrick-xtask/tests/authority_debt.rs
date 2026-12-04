@@ -292,6 +292,23 @@ fn glob_imported_module_alias_backend_impl_is_counted() {
 }
 
 #[test]
+fn glob_trait_alias_through_module_alias_backend_impl_is_counted() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub mod exports { pub use carrick_hal::carrier::CarrierBackend as Backend; } pub mod bridge { use crate::exports as renamed; pub use renamed::Backend as Local; } use bridge::*; struct Planted; impl Local for Planted {}",
+    )
+    .unwrap();
+    let census = load_census(temp.path()).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.operation == "carrier_capability_mint:impl_CarrierBackend"
+            && site.owner.contains("Planted as Local")
+    }));
+}
+
+#[test]
 fn named_macro_cannot_hide_a_capability_mint() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
