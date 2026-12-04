@@ -100,7 +100,55 @@ _start:
     cmp %r15, %rax
     jne report
 
+    /* Held fd across unlink of copied-up file must keep lower st_ino (%r12). */
+    lea p_same_dst(%rip), %rdi      /* unlink("/etc/dv2") while %r14 is open */
+    mov $87, %eax
+    syscall
+    mov $40, %edi
+    test %rax, %rax
+    jnz report
+
+    mov %r14, %rdi                  /* fstat(fd, &st_after) -> STILL %r12 */
+    lea st_after(%rip), %rsi
+    mov $5, %eax
+    syscall
+    mov $41, %edi
+    test %rax, %rax
+    jnz report
+    mov st_after+8(%rip), %rax
+    mov $42, %edi
+    cmp %r12, %rax
+    jne report
+
     mov %r14, %rdi                  /* close(fd) */
+    mov $3, %eax
+    syscall
+
+    /* Recreate whited-out lower path: must get a fresh st_ino != %r12. */
+    mov $-100, %edi                 /* openat(AT_FDCWD, p_same_src, O_CREAT|O_WRONLY|O_TRUNC, 0644) */
+    lea p_same_src(%rip), %rsi
+    mov $0x241, %edx
+    mov $0644, %r10d
+    mov $257, %eax
+    syscall
+    mov $43, %edi
+    test %rax, %rax
+    js report
+    mov %rax, %r14
+
+    mov %r14, %rdi                  /* fstat(new_fd) -> st_ino != %r12 */
+    lea st_after(%rip), %rsi
+    mov $5, %eax
+    syscall
+    mov $44, %edi
+    test %rax, %rax
+    jnz report
+    mov st_after+8(%rip), %rax
+    mov $45, %edi
+    cmp %r12, %rax
+    je report
+
+    mov %r14, %rdi                  /* close(new_fd) */
     mov $3, %eax
     syscall
 
@@ -150,6 +198,67 @@ _start:
     mov $25, %edi
     cmp %r12, %rax
     jne report
+
+    /* Held fd across rename-over of copied-up file must keep lower st_ino (%r12). */
+    mov $-100, %edi                 /* openat(AT_FDCWD, "/tmp/profile.moved", O_RDONLY, 0) */
+    lea p_cross_dst(%rip), %rsi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    mov $257, %eax
+    syscall
+    mov $46, %edi
+    test %rax, %rax
+    js report
+    mov %rax, %r14
+
+    mov %r14, %rdi                  /* fstat(fd) before rename-over -> %r12 */
+    lea st_after(%rip), %rsi
+    mov $5, %eax
+    syscall
+    mov $47, %edi
+    test %rax, %rax
+    jnz report
+    mov st_after+8(%rip), %rax
+    mov $48, %edi
+    cmp %r12, %rax
+    jne report
+
+    mov $-100, %edi                 /* create /tmp/winner */
+    lea p_winner(%rip), %rsi
+    mov $0x241, %edx
+    mov $0644, %r10d
+    mov $257, %eax
+    syscall
+    mov $49, %edi
+    test %rax, %rax
+    js report
+    mov %rax, %rdi                  /* close(winner_fd) */
+    mov $3, %eax
+    syscall
+
+    lea p_winner(%rip), %rdi        /* rename("/tmp/winner", "/tmp/profile.moved") */
+    lea p_cross_dst(%rip), %rsi
+    mov $82, %eax
+    syscall
+    mov $50, %edi
+    test %rax, %rax
+    jnz report
+
+    mov %r14, %rdi                  /* fstat(held_fd) after rename-over -> STILL %r12 */
+    lea st_after(%rip), %rsi
+    mov $5, %eax
+    syscall
+    mov $51, %edi
+    test %rax, %rax
+    jnz report
+    mov st_after+8(%rip), %rax
+    mov $52, %edi
+    cmp %r12, %rax
+    jne report
+
+    mov %r14, %rdi                  /* close(held_fd) */
+    mov $3, %eax
+    syscall
 
     /* 3. Over an existing lower file: src_over -> dst_over */
     mov $-100, %edi
@@ -249,6 +358,7 @@ p_cross_src: .asciz "/usr/share/base-files/profile"
 p_cross_dst: .asciz "/tmp/profile.moved"
 p_over_src:  .asciz "/usr/share/base-files/src_over"
 p_over_dst:  .asciz "/usr/share/base-files/dst_over"
+p_winner:    .asciz "/tmp/winner"
 
 .section .bss
 .balign 64

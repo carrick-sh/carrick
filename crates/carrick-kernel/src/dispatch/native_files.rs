@@ -4080,6 +4080,119 @@ mod tests {
         assert_eq!(stat_ino(b"/tmp/libc.so.6.again"), ino_cross);
     }
 
+    /// #3590 (P0 1): an open file description for a copied-up lower file must
+    /// keep its guest `st_ino` across both `unlink` and rename-over (via `fstat`
+    /// on the held fd), while recreating the whited-out path after unlink still
+    /// gets a fresh guest `st_ino` (`whiteout_recreate_new_ino`).
+    #[test]
+    fn native_open_fd_keeps_guest_inode_across_unlink_and_rename_over() {
+        let fixture = mutation_child(Upper::Host);
+        let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+        let stat_ino = |path: &[u8]| -> u64 {
+            let (rc, bytes) = fixture.result(
+                Some(&authority),
+                record(
+                    fixture.table,
+                    HostFileOp::Newfstatat,
+                    FDCWD,
+                    [0; 4],
+                    path,
+                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                ),
+            );
+            assert_eq!(rc, 0, "stat {}", String::from_utf8_lossy(path));
+            <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+                .unwrap()
+                .st_ino
+        };
+        let fstat_ino = |fd: i64| -> u64 {
+            let (rc, bytes) = fixture.result(
+                Some(&authority),
+                record(
+                    fixture.table,
+                    HostFileOp::Fstat,
+                    fd as i32,
+                    [0; 4],
+                    b"",
+                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                ),
+            );
+            assert_eq!(rc, 0, "fstat fd {fd}");
+            <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+                .unwrap()
+                .st_ino
+        };
+        let rename = |old: &[u8], new: &[u8]| {
+            fixture.child_call(
+                &authority,
+                276,
+                [FDCWD as u64, 0, FDCWD as u64, 0, 0, 0],
+                &[(1, old), (3, new)],
+            )
+        };
+        let unlink = |path: &[u8]| {
+            fixture.child_call(
+                &authority,
+                35, // aarch64 unlinkat
+                [FDCWD as u64, 0, 0, 0, 0, 0],
+                &[(1, path)],
+            )
+        };
+
+        // 1. Held fd across unlink of a copied-up lower file, then whiteout recreate.
+        let ino_unlink = stat_ino(b"/etc/ld.so.cache");
+        assert_eq!(rename(b"/etc/ld.so.cache", b"/etc/ld.so.cache.moved"), 0);
+        let fd_unlink = fixture.venue_open(&authority, b"/etc/ld.so.cache.moved", 0, 0);
+        assert!(fd_unlink >= 0, "open moved file failed: {fd_unlink}");
+        assert_eq!(
+            fstat_ino(fd_unlink),
+            ino_unlink,
+            "fstat before unlink must report lower guest st_ino"
+        );
+        assert_eq!(unlink(b"/etc/ld.so.cache.moved"), 0);
+        assert_eq!(
+            fstat_ino(fd_unlink),
+            ino_unlink,
+            "fstat on held fd after unlink must keep lower guest st_ino"
+        );
+        // Recreate the whited-out lower path: must get a fresh guest st_ino.
+        let fd_recreated = fixture.venue_open(&authority, b"/etc/ld.so.cache", CREATE, 0o644);
+        assert!(fd_recreated >= 0, "recreate failed: {fd_recreated}");
+        let ino_recreated_path = stat_ino(b"/etc/ld.so.cache");
+        let ino_recreated_fd = fstat_ino(fd_recreated);
+        assert_eq!(ino_recreated_path, ino_recreated_fd);
+        assert_ne!(
+            ino_recreated_path, ino_unlink,
+            "recreated file over whiteout must not inherit deleted lower st_ino"
+        );
+
+        // 2. Held fd across rename-over of a copied-up lower file.
+        let ino_victim = stat_ino(b"/usr/lib/libc.so.6");
+        assert_eq!(rename(b"/usr/lib/libc.so.6", b"/tmp/libc.so.6"), 0);
+        let fd_victim = fixture.venue_open(&authority, b"/tmp/libc.so.6", 0, 0);
+        assert!(fd_victim >= 0, "open victim failed: {fd_victim}");
+        assert_eq!(
+            fstat_ino(fd_victim),
+            ino_victim,
+            "fstat before rename-over must report lower guest st_ino"
+        );
+        let fd_winner = fixture.venue_open(&authority, b"/tmp/winner", CREATE, 0o644);
+        assert!(fd_winner >= 0, "create winner failed: {fd_winner}");
+        let ino_winner = stat_ino(b"/tmp/winner");
+        assert_ne!(ino_winner, ino_victim);
+        assert_eq!(rename(b"/tmp/winner", b"/tmp/libc.so.6"), 0);
+        assert_eq!(
+            fstat_ino(fd_victim),
+            ino_victim,
+            "fstat on held fd after rename-over must keep lower guest st_ino"
+        );
+        assert_eq!(
+            stat_ino(b"/tmp/libc.so.6"),
+            ino_winner,
+            "renamed-over path must now report winner st_ino"
+        );
+    }
+
     #[test]
     fn native_child_utimens_dispatch_preserves_times_null_and_errno_matrix() {
         use carrick_abi::{LINUX_AT_SYMLINK_NOFOLLOW, LINUX_UTIME_NOW, LINUX_UTIME_OMIT};
