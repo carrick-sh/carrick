@@ -939,8 +939,17 @@ my @st3_after = lstat('/etc/login.defs') or die "lstat overwritten: $!";
 die "case 3 ino changed: $st3_after[1] != $ino3" if $st3_after[1] != $ino3;
 die "case 3 body changed" if slurp('/etc/login.defs') ne $body3;
 
-# Case 4: unlink + recreate over whiteout gets a new inode (`whiteout_recreate_new_ino`).
+# Case 4: held fd keeps st_ino across unlink, and recreate over whiteout gets a
+# fresh st_ino (`whiteout_recreate_new_ino`).
+open(my $held_unlink, '<', '/etc/debian_version.renamed') or die "open held_unlink: $!";
+my @st1_fd_before = stat($held_unlink) or die "fstat before unlink: $!";
+die "case 4 fstat before unlink changed: $st1_fd_before[1] != $ino1"
+    if $st1_fd_before[1] != $ino1;
 unlink('/etc/debian_version.renamed') or die "unlink renamed: $!";
+my @st1_fd_after = stat($held_unlink) or die "fstat after unlink: $!";
+die "case 4 fstat after unlink changed: $st1_fd_after[1] != $ino1"
+    if $st1_fd_after[1] != $ino1;
+close($held_unlink);
 sysopen(my $newfh, '/etc/debian_version', O_CREAT | O_WRONLY | O_TRUNC, 0644)
     or die "recreate /etc/debian_version: $!";
 close($newfh);
@@ -948,6 +957,20 @@ my @st_new = lstat('/etc/debian_version') or die "lstat recreated: $!";
 die "recreated size non-zero: $st_new[7]" if $st_new[7] != 0;
 die "recreated ino collided with deleted lower: $st_new[1] == $ino1"
     if $st_new[1] == $ino1;
+
+# Case 5: held fd keeps st_ino across rename-over.
+open(my $held_over, '<', '/tmp/nsswitch.conf.moved') or die "open held_over: $!";
+my @st2_fd_before = stat($held_over) or die "fstat before rename-over: $!";
+die "case 5 fstat before rename-over changed: $st2_fd_before[1] != $ino2"
+    if $st2_fd_before[1] != $ino2;
+sysopen(my $winfh, '/tmp/winner', O_CREAT | O_WRONLY | O_TRUNC, 0644)
+    or die "create /tmp/winner: $!";
+close($winfh);
+rename('/tmp/winner', '/tmp/nsswitch.conf.moved') or die "rename-over: $!";
+my @st2_fd_after = stat($held_over) or die "fstat after rename-over: $!";
+die "case 5 fstat after rename-over changed: $st2_fd_after[1] != $ino2"
+    if $st2_fd_after[1] != $ino2;
+close($held_over);
 
 print "lower_rename_hvf_ok\n";
 "#,
