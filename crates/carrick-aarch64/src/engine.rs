@@ -10757,43 +10757,4 @@ mod transfer_service_tests {
             "stashing parked registers on a normal blocking syscall park must not run an owner CopyIn service call"
         );
     }
-
-    #[test]
-    fn stamp_el1_carrier_capabilities_publishes_carrier_cpu_count() {
-        let mut region = carrick_test_support::TestEl1Region::zeroed();
-        // SAFETY: TestEl1Region owns aligned storage for the complete shared EL1
-        // ABI layout, including ZoneTables at EL1_ZONE_OFFSET.
-        let zone = unsafe {
-            &*(region
-                .as_mut_ptr()
-                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
-                .cast::<carrick_el1_abi::ZoneTables>())
-        };
-        assert_eq!(zone.carrier_cpu_count(), None);
-        assert_eq!(zone.carrier_affinity_mask(), None);
-
-        let capabilities = crate::el1_carrier_capabilities::<Vm>(
-            carrick_el1_abi::ThreadExecutors::RootOnly,
-            carrick_core_abi::carrier_capabilities::CpuCount::new(
-                core::num::NonZeroU8::new(3).unwrap(),
-            ),
-            carrick_core_abi::carrier_capabilities::VcpuBudget::new(
-                core::num::NonZeroU32::new(3).unwrap(),
-            ),
-            carrick_guest_arch::CounterFrequency::new(
-                core::num::NonZeroU64::new(1_000_000_000).unwrap(),
-            ),
-        );
-        crate::stamp_el1_carrier_capabilities::<Vm>(zone, capabilities)
-            .expect("first capability stamp must succeed");
-        assert_eq!(zone.carrier_capabilities(), Some(capabilities));
-        assert_eq!(zone.carrier_cpu_count(), Some(3));
-        assert_eq!(zone.carrier_affinity_mask(), Some(0b111));
-
-        // Idempotent re-stamp with the identical record keeps topology intact.
-        crate::stamp_el1_carrier_capabilities::<Vm>(zone, capabilities)
-            .expect("identical capability re-stamp must succeed");
-        assert_eq!(zone.carrier_cpu_count(), Some(3));
-        assert_eq!(zone.carrier_affinity_mask(), Some(0b111));
-    }
 }

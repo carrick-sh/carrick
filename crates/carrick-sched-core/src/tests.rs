@@ -4862,6 +4862,49 @@ fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() 
     );
 }
 
+/// Ported from main's `stamp_el1_carrier_capabilities_publishes_carrier_cpu_count`
+/// (#3627): on S1 every backend stamps through the HAL mint and then publishes
+/// the online mask from the stamped record, so the stamp's CPU count is what
+/// EL1's affinity venue sees, and a repeated publication keeps it.
+#[test]
+fn stamped_carrier_topology_publishes_the_stamped_cpu_count() {
+    use carrick_guest_arch::carrier_capabilities::{
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+    };
+    let zone = zone();
+    assert_eq!(zone.publish_stamped_carrier_topology(), None);
+    assert_eq!(zone.carrier_cpu_count(), None);
+    assert_eq!(zone.carrier_affinity_mask(), None);
+    let value = unsafe {
+        CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+            executors: ThreadExecutors::RootOnly,
+            cpu_count: CpuCount::new(core::num::NonZeroU8::new(3).expect("three CPUs")),
+            vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::new(3).expect("three seats")),
+            counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                core::num::NonZeroU64::new(1_000_000_000).expect("frequency"),
+            ),
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::HostOnly,
+            private_file_venue: PrivateFileVenue::HostEager,
+        })
+    };
+    assert!(unsafe {
+        zone.carrier_capabilities_slot()
+            .publish_carrier_capabilities_unchecked(value)
+    });
+    assert_eq!(zone.publish_stamped_carrier_topology(), Some(3));
+    assert_eq!(zone.carrier_cpu_count(), Some(3));
+    assert_eq!(zone.carrier_affinity_mask(), Some(0b111));
+    assert_eq!(zone.publish_stamped_carrier_topology(), Some(3));
+    assert_eq!(zone.carrier_cpu_count(), Some(3));
+    assert_eq!(zone.carrier_affinity_mask(), Some(0b111));
+}
+
 #[test]
 fn carrier_cpu_policy_survives_slot_churn() {
     let zone = zone();
