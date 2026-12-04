@@ -69,23 +69,23 @@ pub trait CarrierBackend {
 
 /// Immutable guest CPU count and executor budget for one carrier.
 /// ```compile_fail,E0451
-/// use carrick_hal::carrier::CarrierTopology;
-/// let _ = CarrierTopology { ..panic!() };
+/// use carrick_hal::carrier::{CarrierBackend, CarrierTopology};
+/// fn forge<B: CarrierBackend>() { let _ = CarrierTopology::<B> { ..panic!() }; }
 /// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CarrierTopology {
+pub struct CarrierTopology<B: CarrierBackend> {
     cpu_count: CpuCount,
     vcpu_budget: VcpuBudget,
+    backend: core::marker::PhantomData<fn() -> B>,
 }
-impl CarrierTopology {
-    pub const fn cpu_count(self) -> CpuCount {
+impl<B: CarrierBackend> CarrierTopology<B> {
+    pub const fn cpu_count(&self) -> CpuCount {
         self.cpu_count
     }
-    pub const fn vcpu_budget(self) -> VcpuBudget {
+    pub const fn vcpu_budget(&self) -> VcpuBudget {
         self.vcpu_budget
     }
 
-    fn capabilities<B: CarrierBackend>(self, frequency: CounterFrequency) -> CarrierCapabilities {
+    fn capabilities(&self, frequency: CounterFrequency) -> CarrierCapabilities {
         let p = B::PROFILE;
         // SAFETY: this is the only safe carrier mint. The count and budget
         // came from measured host facts, the sealed image, and host VM limit.
@@ -108,7 +108,7 @@ impl CarrierTopology {
 }
 
 /// Derive the guest's one topology answer from host facts and image capacity.
-pub fn carrier_topology<B: CarrierBackend>(backend: &B) -> CarrierTopology {
+pub fn carrier_topology<B: CarrierBackend>(backend: &B) -> CarrierTopology<B> {
     let limits = HostCarrierLimits::new::<B::Image>(backend.per_vm_vcpu_max());
     let count = carrick_host::host_facts::logical_cpu_count()
         .min(super::MAX_GUEST_CPUS)
@@ -119,6 +119,7 @@ pub fn carrier_topology<B: CarrierBackend>(backend: &B) -> CarrierTopology {
     CarrierTopology {
         cpu_count: CpuCount::new(count),
         vcpu_budget: VcpuBudget::new(budget),
+        backend: core::marker::PhantomData,
     }
 }
 
@@ -134,16 +135,24 @@ pub enum CapabilityConflict {
 /// ```compile_fail,E0308
 /// use carrick_hal::carrier::{stamp_carrier_capabilities, CarrierBackend, CarrierTopology};
 /// use carrick_guest_arch::{CounterFrequency, carrier_capabilities::CarrierCapabilities};
-/// fn forge<B: CarrierBackend>(topology: &CarrierTopology, record: &CarrierCapabilities, counter: CounterFrequency) {
+/// fn forge<B: CarrierBackend>(topology: &CarrierTopology<B>, record: &CarrierCapabilities, counter: CounterFrequency) {
 ///     let _ = stamp_carrier_capabilities::<B>(topology, record, counter);
 /// }
 /// ```
+/// A topology measured for another backend cannot be stamped here:
+/// ```compile_fail,E0308
+/// use carrick_hal::carrier::{stamp_carrier_capabilities, CarrierBackend, CarrierCapabilitiesSlot, CarrierTopology};
+/// use carrick_guest_arch::CounterFrequency;
+/// fn wrong_backend<A: CarrierBackend, B: CarrierBackend>(topology: &CarrierTopology<A>, slot: &CarrierCapabilitiesSlot, counter: CounterFrequency) {
+///     let _ = stamp_carrier_capabilities::<B>(topology, slot, counter);
+/// }
+/// ```
 pub fn stamp_carrier_capabilities<B: CarrierBackend>(
-    topology: &CarrierTopology,
+    topology: &CarrierTopology<B>,
     slot: &CarrierCapabilitiesSlot,
     counter: CounterFrequency,
 ) -> Result<(), CapabilityConflict> {
-    let record = topology.capabilities::<B>(counter);
+    let record = topology.capabilities(counter);
     record
         .admit(B::PROFILE.policies)
         .map_err(CapabilityConflict::Policy)?;
