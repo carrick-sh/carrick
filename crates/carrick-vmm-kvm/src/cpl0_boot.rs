@@ -45,6 +45,11 @@ use crate::carrier_cpu::{KvmCarrierCpu, KvmCpuIo};
 use crate::carrier_memory::CarrierMachine;
 use crate::{KvmKickHandle, KvmVcpu, KvmVm};
 
+/// The hardware fixtures' carrier: two CPUs, the topology their fixture
+/// programs and observations are written for. Production carriers take
+/// [`Cpl0Carrier::production_cpu_count`].
+const FIXTURE_CPU_COUNT: usize = 2;
+
 const _: [(); carrick_x86_cpl0_host::cpl0_boot::MAX_CPUID_ENTRIES] =
     [(); kvm_bindings::KVM_MAX_CPUID_ENTRIES];
 
@@ -253,7 +258,7 @@ pub(crate) fn run_member(
 pub(crate) struct ProductionRunContext {
     ram: Arc<GuestRam>,
     vm: Arc<VmFd>,
-    actual_run: Arc<[AtomicU32; 2]>,
+    actual_run: Arc<[AtomicU32; carrick_x86::cpl0_entry::CPL0_MAX_CPUS]>,
     file_execution: Arc<RwLock<()>>,
     slot: usize,
     pub(crate) maintenance_root: Option<RootGpa>,
@@ -284,7 +289,7 @@ impl ProductionRunContext {
 }
 
 pub struct Cpl0Carrier {
-    pub(crate) cpus: [KvmVcpu; 2],
+    pub(crate) cpus: Vec<KvmVcpu>,
     pub(crate) custody: KvmBootstrapCustody,
     /// The delta-free realtime calibration published at load, if any.
     realtime_host_off: Option<u64>,
@@ -695,7 +700,25 @@ impl Cpl0Carrier {
             Some(initial_extent_bytes),
             false,
             ipc,
+            Self::production_cpu_count(),
         )
+    }
+
+    /// The production carrier's CPU count: THE neutral guest topology
+    /// (`carrick_hal::host_guest_cpu_count`, the host's online CPUs or
+    /// `CARRICK_EXPOSED_CPUS`), bounded by the CPL0 image's per-CPU
+    /// capacity (#3585). The guest's `nproc`, affinity and sysfs follow it.
+    pub fn production_cpu_count() -> usize {
+        carrick_hal::host_guest_cpu_count().min(Self::MAX_CPUS)
+    }
+
+    /// The CPL0 image's per-CPU capacity (`CPL0_MAX_CPUS`): a host with more
+    /// online CPUs shows the guest this many (#3585).
+    pub const MAX_CPUS: usize = carrick_x86::cpl0_entry::CPL0_MAX_CPUS;
+
+    /// This carrier's physical CPU count, which is its guest topology.
+    pub fn guest_cpu_count(&self) -> usize {
+        self.cpus.len()
     }
 
     pub fn birth_serial_source(
@@ -751,37 +774,31 @@ impl Cpl0Carrier {
         let root_state = self
             .custody
             .worker_root_state(&carrick_x86::snapshot(&self.cpus[0])?)?;
-        let runs = [
-            self.production_run_context(0)?,
-            self.production_run_context(1)?,
-        ];
+        let runs = (0..self.cpus.len())
+            .map(|slot| self.production_run_context(slot))
+            .collect::<Result<Vec<_>, _>>()?;
         let shared_vm = self.custody.memory().vm().vm_handle();
         // The clock owner took its ring realtime word before the split.
         let Self {
-            cpus: [first, second],
+            cpus,
             custody,
             realtime_host_off: _,
         } = self;
         let children = crate::carrier_cpu::CarrierChildBindings::default();
-        let first = KvmCarrierCpu::from_production(
-            first,
-            crate::KvmVm::from_shared_vm(shared_vm.clone()),
-            LAYOUT,
-            runs[0].clone(),
-            children.clone(),
-        )?;
-        let second = KvmCarrierCpu::from_production(
-            second,
-            crate::KvmVm::from_shared_vm(shared_vm),
-            LAYOUT,
-            runs[1].clone(),
-            children,
-        )?;
-        Ok(ProductionWorkerParts::new(
-            [first, second],
-            custody,
-            root_state,
-        ))
+        let workers = cpus
+            .into_iter()
+            .zip(runs)
+            .map(|(cpu, run)| {
+                KvmCarrierCpu::from_production(
+                    cpu,
+                    crate::KvmVm::from_shared_vm(shared_vm.clone()),
+                    LAYOUT,
+                    run,
+                    children.clone(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ProductionWorkerParts::new(workers, custody, root_state))
     }
 
     /// The guest MM owner supplies the executable and stack publication here.
@@ -870,17 +887,27 @@ impl Cpl0Carrier {
         if self.custody.peer_ready() {
             return Ok(());
         }
+        // Every non-boot CPU of the topology enters the resident scheduler
+        // idle, one after another, before the boot CPU is admitted (#3585).
+        for slot in 1..self.cpus.len() {
+            self.start_initial_peer_slot(slot, max_exits)?;
+        }
+        self.custody.admit_peer();
+        Ok(())
+    }
+
+    fn start_initial_peer_slot(&mut self, slot: usize, max_exits: usize) -> Result<(), TrapError> {
         let peer = self
             .custody
             .peer_entry()
             .ok_or_else(|| fail("initial peer entry absent"))?;
-        let stack = self.binding(1).kernel_stack;
+        let stack = self.binding(slot).kernel_stack;
         let initial = self
             .custody
             .memory()
             .root(NonZeroU64::new(self.initial_mm_key()).ok_or_else(|| fail("initial MM"))?)
             .ok_or_else(|| fail("initial peer root"))?;
-        let cpu = &mut self.cpus[1];
+        let cpu = &mut self.cpus[slot];
         let mut sregs = cpu.fd().get_sregs().map_err(|e| fail(e.to_string()))?;
         sregs.cr3 = initial.root.address().raw();
         sregs.cs = crate::kvm_x86_engine::KvmSegment::from(carrick_x86::SegmentDescriptor::code64(
@@ -891,7 +918,7 @@ impl Cpl0Carrier {
             carrick_x86::SegmentDescriptor::flat_data(carrick_x86::SegmentDpl::Kernel, 0),
         )
         .0;
-        sregs.gs.base = METADATA_VA + BINDING_OFFSET + STRIDE;
+        sregs.gs.base = METADATA_VA + BINDING_OFFSET + slot as u64 * STRIDE;
         cpu.fd()
             .set_sregs(&sregs)
             .map_err(|e| fail(e.to_string()))?;
@@ -914,19 +941,43 @@ impl Cpl0Carrier {
         if max_exits == 0 {
             return Err(fail("initial peer readiness exit budget exceeded"));
         }
-        match self.run_cpu(1)? {
+        match self.run_cpu(slot)? {
             VcpuExit::IoOut {
                 port: carrick_el1_abi::NATIVE_PEER_READY_PORT,
                 ..
             } => {
-                if self.cpus[1].get_gpr(X86Reg::Rax)? != 1 {
+                if self.cpus[slot].get_gpr(X86Reg::Rax)? != slot as u64 {
                     return Err(fail("initial peer ready physical slot"));
                 }
-                self.custody.admit_peer();
                 Ok(())
             }
             VcpuExit::Kicked => Err(fail("initial peer cancelled")),
-            _ => Err(fail("initial peer readiness exit before READY")),
+            VcpuExit::IoOut {
+                port: FATAL_PORT, ..
+            } => {
+                let detail = carrick_x86_cpl0_host::ring_panic::fatal_port_panic_detail(
+                    self.custody.memory(),
+                    |reg| self.cpus[slot].get_gpr(reg),
+                )?
+                .unwrap_or_else(|| "unreported".to_owned());
+                Err(fail(format!(
+                    "initial peer {slot} fatal before READY: {detail}"
+                )))
+            }
+            other => {
+                let exit = match other {
+                    VcpuExit::IoOut { port, .. } => format!("io port {port:#x}"),
+                    VcpuExit::MmioWrite { gpa, .. } => format!("mmio {gpa:#x}"),
+                    VcpuExit::Exception { syndrome, far } => {
+                        format!("exception {syndrome:#x} at {far:#x}")
+                    }
+                    VcpuExit::Halt => "halt".to_owned(),
+                    VcpuExit::Kicked => "kicked".to_owned(),
+                };
+                Err(fail(format!(
+                    "initial peer {slot} readiness exit before READY: {exit}"
+                )))
+            }
         }
     }
 
@@ -1057,6 +1108,7 @@ impl Cpl0Carrier {
             None,
             fixture_image,
             None,
+            FIXTURE_CPU_COUNT,
         )
     }
 
@@ -1068,7 +1120,11 @@ impl Cpl0Carrier {
         initial_extent_bytes: Option<usize>,
         fixture_image: bool,
         ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
+        cpu_count: usize,
     ) -> Result<Self, TrapError> {
+        if cpu_count == 0 || cpu_count > carrick_x86::cpl0_entry::CPL0_MAX_CPUS {
+            return Err(fail("carrier CPU count outside the CPL0 per-CPU capacity"));
+        }
         let prepared = prepare_boot(
             &*frame_inventory,
             bytes,
@@ -1099,11 +1155,13 @@ impl Cpl0Carrier {
             kernel_pod_storage,
             ..
         } = prepared;
-        let machine = CarrierMachine::from_memory(memory, 2).map_err(|e| fail(e.to_string()))?;
-        let (cpus, vm) = machine.into_parts();
-        let [mut a, mut b]: [KvmVcpu; 2] =
-            cpus.try_into().map_err(|_| fail("carrier vCPU count"))?;
-        for (index, cpu) in [&mut a, &mut b].into_iter().enumerate() {
+        let machine =
+            CarrierMachine::from_memory(memory, cpu_count).map_err(|e| fail(e.to_string()))?;
+        let (mut cpus, vm) = machine.into_parts();
+        if cpus.len() != cpu_count {
+            return Err(fail("carrier vCPU count"));
+        }
+        for (index, cpu) in cpus.iter_mut().enumerate() {
             let state = BootCpuState::new(
                 plan.entry,
                 &boot,
@@ -1179,8 +1237,8 @@ impl Cpl0Carrier {
                 return Err(fail("private TSS/IDT not installed"));
             }
         }
-        let mut apic_ids = [0_u16; 2];
-        for (index, cpu) in [&a, &b].into_iter().enumerate() {
+        let mut apic_ids = vec![0_u16; cpu_count];
+        for (index, cpu) in cpus.iter().enumerate() {
             let khz = cpu
                 .fd()
                 .get_tsc_khz()
@@ -1225,7 +1283,10 @@ impl Cpl0Carrier {
             }
         }
         if hardware_interrupts {
-            if apic_ids[0] == apic_ids[1] {
+            let mut distinct = apic_ids.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() != apic_ids.len() {
                 return Err(fail("duplicate KVM xAPIC destination"));
             }
             let routes = ram
@@ -1247,26 +1308,37 @@ impl Cpl0Carrier {
             }
         }
         let frequency = {
-            let first = ram
-                .host_ptr(META_GPA + BINDING_OFFSET, size_of::<CpuBinding>())
-                .ok_or_else(|| fail("carrier counter frequency backing"))?
-                .cast::<CpuBinding>();
-            let second = ram
-                .host_ptr(META_GPA + BINDING_OFFSET + STRIDE, size_of::<CpuBinding>())
-                .ok_or_else(|| fail("carrier peer counter frequency backing"))?
-                .cast::<CpuBinding>();
-            // SAFETY: both bindings were initialized in stopped retained RAM.
-            let first = unsafe { (*first).tsc_hz.load(Ordering::Acquire) };
-            let second = unsafe { (*second).tsc_hz.load(Ordering::Acquire) };
-            let hz = NonZeroU64::new(first)
-                .filter(|_| first == second)
-                .ok_or_else(|| fail("carrier counter frequency absent, zero or inconsistent"))?;
+            let mut observed = None;
+            for index in 0..cpu_count as u64 {
+                let binding = ram
+                    .host_ptr(
+                        META_GPA + BINDING_OFFSET + index * STRIDE,
+                        size_of::<CpuBinding>(),
+                    )
+                    .ok_or_else(|| fail("carrier counter frequency backing"))?
+                    .cast::<CpuBinding>();
+                // SAFETY: every binding was initialized in stopped retained RAM.
+                let hz = unsafe { (*binding).tsc_hz.load(Ordering::Acquire) };
+                if observed.is_some_and(|first| first != hz) {
+                    return Err(fail("carrier counter frequency inconsistent"));
+                }
+                observed = Some(hz);
+            }
+            let hz = observed
+                .and_then(NonZeroU64::new)
+                .ok_or_else(|| fail("carrier counter frequency absent or zero"))?;
             carrick_guest_arch::CounterFrequency::new(hz)
         };
         let capabilities = carrick_x86_cpl0_host::cpl0_boot::x86_cpl0_carrier_capabilities(
             carrick_el1_abi::ThreadExecutors::RingScheduled,
-            std::num::NonZeroU8::new(2).ok_or_else(|| fail("carrier CPU count is zero"))?,
-            std::num::NonZeroU32::new(2).ok_or_else(|| fail("carrier vCPU budget is zero"))?,
+            u8::try_from(cpu_count)
+                .ok()
+                .and_then(std::num::NonZeroU8::new)
+                .ok_or_else(|| fail("carrier CPU count outside the ABI"))?,
+            u32::try_from(cpu_count)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .ok_or_else(|| fail("carrier vCPU budget outside the ABI"))?,
             frequency,
         );
         let zone = ram
@@ -1289,7 +1361,7 @@ impl Cpl0Carrier {
         // SAFETY: this stopped bootstrap owns the initialized root page.
         unsafe { &*lifecycle }.publish_thread_executors(capabilities.executors());
         Ok(Self {
-            cpus: [a, b],
+            cpus,
             custody: KvmBootstrapCustody::new(
                 vm,
                 ram,
@@ -2140,7 +2212,9 @@ impl Cpl0Carrier {
         let table = unsafe { self.custody.metadata::<ShootdownTable>(SHOOTDOWN_OFFSET) };
         let vm = &self.custody.memory().vm().vm;
         let execution = &self.custody.file_execution();
-        let [a, b] = &mut self.cpus;
+        let [a, b] = &mut self.cpus[..] else {
+            return Err(fail("paired fixture needs two CPUs"));
+        };
         std::thread::scope(|scope| {
             let left = scope.spawn(|| first_result(a, &ram, stacks[0], table, 0, vm, execution));
             let right = scope.spawn(|| first_result(b, &ram, stacks[1], table, 1, vm, execution));
@@ -2250,7 +2324,9 @@ impl Cpl0Carrier {
         let table = unsafe { self.custody.metadata::<ShootdownTable>(SHOOTDOWN_OFFSET) };
         let vm = &self.custody.memory().vm().vm;
         let execution = &self.custody.file_execution();
-        let [a, b] = &mut self.cpus;
+        let [a, b] = &mut self.cpus[..] else {
+            return Err(fail("paired fixture needs two CPUs"));
+        };
         let (editor_cpu, reader_cpu) = if editor == 0 { (a, b) } else { (b, a) };
         if hold_mode != carrick_x86::cpl0_entry::FIXTURE_HOLD_NONE {
             table.fixture_hold_ipi.store(hold_mode, Ordering::Release);
@@ -3216,6 +3292,7 @@ mod cpl0_layout_tests {
             Some(0x20_000),
             false,
             None,
+            FIXTURE_CPU_COUNT,
         );
         assert!(matches!(result, Err(TrapError::ImageAbiMismatch {
             expected: e, found: f,
