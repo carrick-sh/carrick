@@ -659,14 +659,22 @@ mod tests {
         let unstamped = zone();
         assert_eq!(CowSupplyAdmission::of_zone(&*unstamped), None);
         let host_only = zone();
-        assert!(unsafe { host_only.publish_carrier_capabilities(record(CowSupply::HostOnly)) });
+        assert!(unsafe {
+            host_only
+                .carrier_capabilities_slot()
+                .publish_carrier_capabilities_unchecked(record(CowSupply::HostOnly))
+        });
         assert_eq!(
             CowSupplyAdmission::of_zone(&*host_only),
             None,
             "a HostOnly carrier was admitted to issue guest COW grants"
         );
         let guest_grant = zone();
-        assert!(unsafe { guest_grant.publish_carrier_capabilities(record(CowSupply::GuestGrant)) });
+        assert!(unsafe {
+            guest_grant
+                .carrier_capabilities_slot()
+                .publish_carrier_capabilities_unchecked(record(CowSupply::GuestGrant))
+        });
         assert!(CowSupplyAdmission::of_zone(&*guest_grant).is_some());
         // The admission is the stamped row, not any other policy: a record
         // serving everything else still refuses supply on row 7 alone.

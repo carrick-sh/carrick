@@ -7818,7 +7818,10 @@ pub(crate) mod tests {
                     policies,
                 )
                 .expect("decodable record");
-            assert!(unsafe { zone.publish_carrier_capabilities(record) });
+            assert!(unsafe {
+                zone.carrier_capabilities_slot()
+                    .publish_carrier_capabilities_unchecked(record)
+            });
 
             // A non-null path the guest never mapped: a served exec reaches
             // its own dispatch and fails there with a different errno.
