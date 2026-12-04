@@ -1360,6 +1360,18 @@ impl HvpatchPersistentExecutorFactoryAuthority {
     pub fn guest_capture(&self) -> Arc<crate::guest_capture::GuestCapture> {
         self.spec.guest_capture()
     }
+
+    /// The executor admission ceiling: the seat count this carrier stamped.
+    ///
+    /// The backend maximum only clamped the topology when it was built; the
+    /// pool admits no executor above the stamped seats (#3592, #3598).
+    pub fn stamped_vcpu_budget(&self) -> Result<usize, TrapError> {
+        let record = self.carrier_capabilities.ok_or_else(|| {
+            TrapError::Hypervisor("HVF carrier capabilities missing at pool start".into())
+        })?;
+        usize::try_from(record.vcpu_budget().get().get())
+            .map_err(|_| TrapError::Hypervisor("HVF stamped vCPU budget exceeds usize".into()))
+    }
 }
 
 impl carrick_aarch64::persistent::Aarch64ExecutorFactory<HvfAarch64Vmm>
@@ -1457,8 +1469,9 @@ impl GuestVmBackend for HvfAarch64Vmm {
     }
 
     fn vcpu_budget() -> usize {
-        // This is the host vCPU admission ceiling for bound and spare M's.
-        // The guest-visible stamp separately reports topology seats.
+        // The HVF host maximum. It only clamps the carrier topology when it
+        // is built; the persistent pool's admission ceiling is the stamped
+        // seat count (`stamped_vcpu_budget`), never this value.
         crate::trap::hvf_vcpu_budget()
     }
 }

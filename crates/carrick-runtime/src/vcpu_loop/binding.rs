@@ -7330,7 +7330,6 @@ where
             PersistentProcessMemberPublication::new(process_members, &logical.terminal_settlement);
         let started_pool = match directory.start_persistent_pool(
             authority,
-            <HvfEngine as ThreadedEngine>::vcpu_budget(),
             &PreparedPersistentServices {
                 scheduler: Arc::clone(&prepared.scheduler),
                 wait_service: Arc::clone(&prepared.wait_service),
