@@ -2706,9 +2706,12 @@ mod child_tid_owner_tests {
                 record.id
             );
             assert_eq!(root.thread().linux_run_state(), Some('R'));
-            let _ = zone
-                .running_record(slot, record.id)
-                .is_some_and(|running| running.unswitch(&carrick_sched_core::OwedPasses::new()));
+            let _ = zone.running_record(slot, record.id).is_some_and(|running| {
+                running.unswitch(
+                    carrick_el1_abi::Handback::Resumed,
+                    &carrick_sched_core::OwedPasses::new(),
+                )
+            });
             assert_eq!(
                 zone.claim_for_host(
                     record,

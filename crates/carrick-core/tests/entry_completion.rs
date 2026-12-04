@@ -2713,7 +2713,11 @@ fn gated_switch_in_retries_a_real_install_and_delivers_the_wake_once() {
     });
     assert!(matches!(admitted, GatedSwitchIn::Ready(Some(word)) if word == result));
     assert_eq!(installs, 2);
-    assert!(zone.running_record(slot, record).unwrap().unswitch(&passes));
+    assert!(
+        zone.running_record(slot, record)
+            .unwrap()
+            .unswitch(carrick_sched_core::Handback::Resumed, &passes)
+    );
     let resumed = zone.switch_in_full(slot, &passes).unwrap();
     assert_eq!(zone.commit_switch_in(slot, resumed), None);
 }
@@ -2747,7 +2751,7 @@ fn yield_current_to_host_preserves_resumed_handback_across_host_transfers() {
         assert!(
             zone.running_record(slot, initial_record)
                 .unwrap()
-                .unswitch(&passes)
+                .unswitch(Handback::Resumed, &passes)
         );
         let _ = zone.switch_in_full(slot, &passes).unwrap();
         // Start from a freshly allocated host-loaded record (`Claim::Free`,

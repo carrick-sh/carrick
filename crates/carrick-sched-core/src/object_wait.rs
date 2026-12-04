@@ -3835,7 +3835,7 @@ mod host_tests {
         // later park from a fresh OnCpu custody enrolls normally.
         assert!(
             zone.running_record(SLOT, record)
-                .is_some_and(|running| running.unswitch(&OwedPasses::new()))
+                .is_some_and(|running| running.unswitch(Handback::Resumed, &OwedPasses::new()))
         );
         assert_eq!(
             zone.claim_for_host(

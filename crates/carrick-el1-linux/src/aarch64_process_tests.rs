@@ -10542,7 +10542,12 @@ fn arm_unadopted_exit_wakes_closing_owner_without_process_venue() {
     let _ = fixture
         .zone
         .running_record(fixture.slot, record.id)
-        .is_some_and(|running| running.unswitch(&carrick_sched_core::OwedPasses::new()));
+        .is_some_and(|running| {
+            running.unswitch(
+                carrick_sched_core::Handback::Resumed,
+                &carrick_sched_core::OwedPasses::new(),
+            )
+        });
     run_as_leader(fixture);
     fixture
         .enter(

@@ -2712,27 +2712,12 @@ pub struct RunningRecord<'a, C: Copy + Send + Sync + zerocopy::FromZeros> {
 }
 
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> RunningRecord<'_, C> {
-    /// Queue the already-running record at the head for the executor.
-    pub fn unswitch(self, passes: &OwedPasses) -> bool {
-        self.zone.unswitch_with(
-            self.slot,
-            self.record.id,
-            &SpinForever,
-            |from| {
-                self.zone.record_ref(self.record.id) == self.record
-                    && matches!(from, Claim::OnCpu { seq, .. } | Claim::OnCpuRequested { seq, .. } if seq == self.seq)
-                    && !self.zone.has_switched_wake(self.slot, self.record.id)
-            },
-            || {},
-            passes,
-        )
-    }
-
-    /// Queue the already-running record at the head for the executor, preserving
-    /// its saved register context verbatim (`Handback::Resumed`) so host
-    /// handback (`take_host_wanted`, `claim_for_host`, `resume_zone`) never
-    /// overwrites `x0` with `rec.result()`.
-    pub fn unswitch_resumed(self, passes: &OwedPasses) -> bool {
+    /// Queue the already-running record at the head for the executor, recording
+    /// `handback` under the slot lock before publishing onto the run queue.
+    /// Requiring the handback at the call site prevents a resumed record from
+    /// leaving `handback` unset (`None`) and having `take_host_wanted` stamp
+    /// `Handback::Woken` over its saved return/argument register (#3589).
+    pub fn unswitch(self, handback: Handback, passes: &OwedPasses) -> bool {
         let record = self.record.id;
         self.zone.unswitch_with(
             self.slot,
@@ -2744,10 +2729,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> RunningRecord<'_, C> {
                     && !self.zone.has_switched_wake(self.slot, record)
             },
             || {
-                let _ = self
-                    .zone
-                    .record(record)
-                    .store_owner_wake(Handback::Resumed, None);
+                let _ = self.zone.record(record).store_owner_wake(handback, None);
             },
             passes,
         )
