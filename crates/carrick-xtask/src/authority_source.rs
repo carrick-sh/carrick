@@ -2799,7 +2799,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 &self.prefix(),
                 &mut self.census.alias_resolution,
                 &["CarrierBackend"],
-                true,
+                false,
             )
         });
         if carrier_backend {
