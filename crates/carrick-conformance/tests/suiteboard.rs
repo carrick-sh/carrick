@@ -370,39 +370,36 @@ fn suiteboard_soft_a64_sharded_dry_run() {
     );
 }
 
-#[test]
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn soft_a64_shard_bounds_hanging_row_and_writes_results() {
+#[allow(clippy::unwrap_used)]
+fn write_soft_a64_fixture_env(
+    dir: &std::path::Path,
+    fake_script: &str,
+    suites: &[(&str, u64)],
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = tempfile::tempdir().unwrap();
-    let fake_bin = dir.path().join("fake-carrick");
-    fs::write(
-        &fake_bin,
-        r#"#!/bin/sh
-set -eu
-case "$*" in
-  *fixture-hang*) exec sleep 5 ;;
-esac
-printf 'TAP version 13\n1..1\nok 1 - passes after hang\n'
-printf '%s\n' 'CARRICK_SYSCALL_CENSUS {"refusal_evidence":{"schema":1,"isa":"aarch64","complete":true,"rows":[]}}' >&2
-exit 0
-"#,
-    )
-    .unwrap();
+    let fake_bin = dir.join("fake-carrick");
+    fs::write(&fake_bin, fake_script).unwrap();
     let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&fake_bin, perms).unwrap();
 
-    let fake_elf = dir.path().join("carrick-el1");
+    let fake_elf = dir.join("carrick-el1");
     fs::write(&fake_elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
 
-    let root_dir = dir.path().join("rootfs");
+    let root_dir = dir.join("rootfs");
     fs::create_dir(&root_dir).unwrap();
 
     let digest = "0".repeat(64);
     let image = format!("localhost:5005/fixture@sha256:{digest}");
-    let rootfs_map = dir.path().join("rootfs-map.json");
+    let rootfs_map = dir.join("rootfs-map.json");
     fs::write(
         &rootfs_map,
         serde_json::to_vec(&serde_json::json!({
@@ -419,12 +416,11 @@ exit 0
     )
     .unwrap();
 
-    let manifest = dir.path().join("suites.toml");
-    let cache = dir.path().join("oracle.jsonl");
-    let results = dir.path().join("shard-1.jsonl");
+    let manifest = dir.join("suites.toml");
+    let cache = dir.join("oracle.jsonl");
     let mut specs = String::new();
     let mut rows = String::new();
-    for name in ["fixture-hang", "fixture-pass"] {
+    for &(name, timeout_s) in suites {
         specs.push_str(&format!(
             r#"
 [[suite]]
@@ -435,12 +431,12 @@ cmd = ["{name}"]
 verdict = "tap"
 tier = "full"
 weight = "light"
-timeout_s = 300
+timeout_s = {timeout_s}
 carrick_flags = ["--fs", "host"]
 "#
         ));
         let key = format!(
-            r#"{{"docker_platform":"linux/arm64","image":"{image}","cmd":["{name}"],"docker_flags":[],"entrypoint":null,"bind_mounts":[],"env":[],"workdir":null,"verdict":"tap","parser_profile":"suiteboard-v1","timeout_s":300}}"#
+            r#"{{"docker_platform":"linux/arm64","image":"{image}","cmd":["{name}"],"docker_flags":[],"entrypoint":null,"bind_mounts":[],"env":[],"workdir":null,"verdict":"tap","parser_profile":"suiteboard-v1","timeout_s":{timeout_s}}}"#
         );
         rows.push_str(
             &serde_json::json!({
@@ -451,7 +447,7 @@ carrick_flags = ["--fs", "host"]
                 "result": {
                     "result": "success",
                     "totals": {"n": 1, "passed": 1, "failed": 0, "broken": 0, "skipped": 0},
-                    "ids": {"tap:1:passes after hang#1": "ok"}
+                    "ids": {"tap:1:passes#1": "ok"}
                 }
             })
             .to_string(),
@@ -461,9 +457,46 @@ carrick_flags = ["--fs", "host"]
     fs::write(&manifest, specs).unwrap();
     fs::write(&cache, rows).unwrap();
 
+    (fake_bin, fake_elf, rootfs_map, manifest, cache)
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn soft_a64_shard_killed_mid_run_preserves_completed_rows_and_merge_reports_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("second-row-started");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  *fixture-c*)
+    : > "{marker}"
+    exec sleep 30
+    ;;
+esac
+printf 'TAP version 13\n1..1\nok 1 - passes\n'
+printf '%s\n' 'CARRICK_SYSCALL_CENSUS {{"refusal_evidence":{{"schema":1,"isa":"aarch64","complete":true,"rows":[]}}}}' >&2
+exit 0
+"#,
+        marker = marker.display()
+    );
+    // Partition of 4 equal-cost rows across 2 shards (sorted alphabetically):
+    // shard 1 gets [fixture-a, fixture-c]; shard 2 gets [fixture-b, fixture-d].
+    let (fake_bin, fake_elf, rootfs_map, manifest, cache) = write_soft_a64_fixture_env(
+        dir.path(),
+        &script,
+        &[
+            ("fixture-a", 300),
+            ("fixture-b", 300),
+            ("fixture-c", 300),
+            ("fixture-d", 300),
+        ],
+    );
+    let shard1 = dir.path().join("shard-1.jsonl");
+    let merged = dir.path().join("merged.jsonl");
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let started = std::time::Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
         .current_dir(&repo_root)
         .args([
             "--lane",
@@ -473,13 +506,11 @@ carrick_flags = ["--fs", "host"]
             "--runs",
             "1",
             "--shard",
-            "1/1",
+            "1/2",
             "--workers",
             "1",
             "--no-image-refresh",
             "--require-cached-oracle",
-            "--carrick-timeout-cap-s",
-            "1",
         ])
         .arg("--carrick-bin")
         .arg(&fake_bin)
@@ -492,89 +523,254 @@ carrick_flags = ["--fs", "host"]
         .arg("--oracle-cache")
         .arg(&cache)
         .arg("--jsonl")
-        .arg(&results)
+        .arg(&shard1)
+        .spawn()
+        .unwrap();
+
+    // Wait until fixture-a has been flushed to shard-1.jsonl and fixture-c has
+    // started, then kill the shard mid-run (simulating a 180-minute job limit).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let lines = fs::read_to_string(&shard1)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        if lines >= 1 && marker.exists() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for first row flush + second row start (lines={lines}, marker={})",
+            marker.exists()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    child.kill().unwrap();
+    let _ = child.wait().unwrap();
+
+    assert!(
+        shard1.with_extension("header.json").exists(),
+        "shard header must be written before Phase 1"
+    );
+
+    // Soft-a64 `--merge-shards` accepts partial shards automatically (the exact
+    // invocation used by `.github/workflows/soft-a64-suites.yml`), keeping
+    // completed rows and reporting every unreached row as `not_run`
+    // ("not run (job limit)"), including rows from missing shard 2.
+    let partial = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .arg("--merge-shards")
+        .arg(&shard1)
+        .arg("--jsonl")
+        .arg(&merged)
         .output()
         .unwrap();
-    let elapsed = started.elapsed();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
-    assert!(
-        elapsed < std::time::Duration::from_secs(4),
-        "hanging row was not killed at 1s cap (elapsed {elapsed:?}): {stderr}"
-    );
-    assert!(
-        results.with_extension("header.json").exists(),
-        "shard header must be written: {stderr}"
+    let stderr = String::from_utf8_lossy(&partial.stderr);
+    assert_eq!(
+        partial.status.code(),
+        Some(1),
+        "partial merge with not_run rows should exit 1 after writing merged.jsonl: {stderr}"
     );
 
-    let observations: Vec<Value> = fs::read_to_string(&results)
-        .unwrap_or_else(|e| panic!("shard results missing ({e}): {stderr}"))
+    let observations: Vec<Value> = fs::read_to_string(&merged)
+        .unwrap_or_else(|e| panic!("merged results missing ({e}): {stderr}"))
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(
-        observations.len(),
-        2,
-        "both rows must be recorded: {stderr}"
-    );
+    assert_eq!(observations.len(), 4, "all 4 assigned rows must be present");
 
-    let hang = observations
+    let row_a = observations
         .iter()
-        .find(|row| row["name"] == "fixture-hang")
-        .expect("fixture-hang row");
-    assert_eq!(hang["verdict"], "hung", "{hang}");
-    assert_eq!(hang["carrick"]["result"], "truncated", "{hang}");
-    assert!(
-        hang["perf"]["carrick_ms"].as_u64().unwrap_or(u64::MAX) < 4_000,
-        "hang row should be cut off near 1s cap: {hang}"
-    );
+        .find(|r| r["name"] == "fixture-a")
+        .expect("fixture-a");
+    assert_eq!(row_a["verdict"], "match", "{row_a}");
+    assert_eq!(row_a["carrick"]["result"], "success", "{row_a}");
 
-    let pass = observations
-        .iter()
-        .find(|row| row["name"] == "fixture-pass")
-        .expect("fixture-pass row");
-    assert_eq!(pass["verdict"], "match", "{pass}");
-    assert_eq!(pass["carrick"]["result"], "success", "{pass}");
+    for missing in ["fixture-b", "fixture-c", "fixture-d"] {
+        let row = observations
+            .iter()
+            .find(|r| r["name"] == missing)
+            .unwrap_or_else(|| panic!("missing row {missing} was silently dropped"));
+        assert_eq!(row["verdict"], "not_run", "{row}");
+        assert_eq!(
+            row["new_diffs"],
+            serde_json::json!(["not run (job limit)"]),
+            "{row}"
+        );
+    }
 }
 
 #[test]
-#[ignore = "requires /dev/kvm: run with --ignored on a KVM host"]
-fn suiteboard_shard_bounds_hanging_row_and_writes_results() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    assert!(
-        std::path::Path::new("/dev/kvm").exists(),
-        "suiteboard live fixture requires /dev/kvm: run it on a KVM host, never skip silently"
-    );
-
-    let dir = tempfile::tempdir().unwrap();
-    let fake_bin = dir.path().join("fake-carrick");
-    fs::write(
-        &fake_bin,
-        r#"#!/bin/sh
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn soft_a64_opt_in_cap_reports_capped_and_declared_timeout_reports_hung() {
+    let script = r#"#!/bin/sh
 set -eu
 case "$*" in
   *fixture-hang*) exec sleep 5 ;;
 esac
-printf 'TAP version 13\n1..1\nok 1 - passes after hang\n'
-printf '%s\n' 'CARRICK_SYSCALL_CENSUS {"refusal_evidence":{"schema":1,"isa":"x86_64","complete":true,"rows":[]}}' >&2
+printf 'TAP version 13\n1..1\nok 1 - passes\n'
+printf '%s\n' 'CARRICK_SYSCALL_CENSUS {"refusal_evidence":{"schema":1,"isa":"aarch64","complete":true,"rows":[]}}' >&2
 exit 0
-"#,
-    )
-    .unwrap();
+"#;
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // Part A: opt-in `--carrick-timeout-cap-s 1` on a 300s declared row
+    // produces `verdict = "capped"`, `gating = false` (never a hang or failure).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake_bin, fake_elf, rootfs_map, manifest, cache) = write_soft_a64_fixture_env(
+            dir.path(),
+            script,
+            &[("fixture-hang", 300), ("fixture-pass", 300)],
+        );
+        let results = dir.path().join("shard-cap.jsonl");
+        let started = std::time::Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+            .current_dir(&repo_root)
+            .args([
+                "--lane",
+                "soft-a64",
+                "--tier",
+                "full",
+                "--runs",
+                "1",
+                "--shard",
+                "1/1",
+                "--workers",
+                "1",
+                "--no-image-refresh",
+                "--require-cached-oracle",
+                "--carrick-timeout-cap-s",
+                "1",
+            ])
+            .arg("--carrick-bin")
+            .arg(&fake_bin)
+            .arg("--el1-elf")
+            .arg(&fake_elf)
+            .arg("--soft-rootfs-map")
+            .arg(&rootfs_map)
+            .arg("--manifest")
+            .arg(&manifest)
+            .arg("--oracle-cache")
+            .arg(&cache)
+            .arg("--jsonl")
+            .arg(&results)
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "capped row must not fail or gate the run: {stderr}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "opt-in 1s cap must kill row promptly (elapsed {elapsed:?}): {stderr}"
+        );
+
+        let observations: Vec<Value> = fs::read_to_string(&results)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let capped = observations
+            .iter()
+            .find(|r| r["name"] == "fixture-hang")
+            .expect("fixture-hang");
+        assert_eq!(capped["verdict"], "capped", "{capped}");
+        assert_eq!(capped["gating"], false, "{capped}");
+        assert_eq!(capped["deadline"]["origin"], "cap", "{capped}");
+
+        let pass = observations
+            .iter()
+            .find(|r| r["name"] == "fixture-pass")
+            .expect("fixture-pass");
+        assert_eq!(pass["verdict"], "match", "{pass}");
+    }
+
+    // Part B: without `--carrick-timeout-cap-s`, a row exceeding its own
+    // declared timeout (scaled by timeout_scale) is reported as `hung`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake_bin, fake_elf, rootfs_map, manifest, cache) = write_soft_a64_fixture_env(
+            dir.path(),
+            script,
+            &[("fixture-hang", 1), ("fixture-pass", 300)],
+        );
+        let results = dir.path().join("shard-declared.jsonl");
+        let output = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+            .current_dir(&repo_root)
+            .args([
+                "--lane",
+                "soft-a64",
+                "--tier",
+                "full",
+                "--runs",
+                "1",
+                "--shard",
+                "1/1",
+                "--workers",
+                "1",
+                "--no-image-refresh",
+                "--require-cached-oracle",
+            ])
+            .arg("--carrick-bin")
+            .arg(&fake_bin)
+            .arg("--el1-elf")
+            .arg(&fake_elf)
+            .arg("--soft-rootfs-map")
+            .arg(&rootfs_map)
+            .arg("--manifest")
+            .arg(&manifest)
+            .arg("--oracle-cache")
+            .arg(&cache)
+            .arg("--jsonl")
+            .arg(&results)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "declared timeout hang must be gating: {stderr}"
+        );
+
+        let observations: Vec<Value> = fs::read_to_string(&results)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let hung = observations
+            .iter()
+            .find(|r| r["name"] == "fixture-hang")
+            .expect("fixture-hang");
+        assert_eq!(hung["verdict"], "hung", "{hung}");
+        assert_eq!(hung["gating"], true, "{hung}");
+        assert_eq!(hung["deadline"]["origin"], "declared", "{hung}");
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+fn write_kvm_fixture_env(
+    dir: &std::path::Path,
+    fake_script: &str,
+    suites: &[(&str, u64)],
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake_bin = dir.join("fake-carrick");
+    fs::write(&fake_bin, fake_script).unwrap();
     let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&fake_bin, perms).unwrap();
 
     let digest = "0".repeat(64);
     let image = format!("localhost:5005/fixture@sha256:{digest}");
-    let manifest = dir.path().join("suites.toml");
-    let cache = dir.path().join("oracle.jsonl");
-    let results = dir.path().join("shard-1.jsonl");
+    let manifest = dir.join("suites.toml");
+    let cache = dir.join("oracle.jsonl");
     let mut specs = String::new();
     let mut rows = String::new();
-    for name in ["fixture-hang", "fixture-pass"] {
+    for &(name, timeout_s) in suites {
         specs.push_str(&format!(
             r#"
 [[suite]]
@@ -585,12 +781,12 @@ cmd = ["{name}"]
 verdict = "tap"
 tier = "full"
 weight = "light"
-timeout_s = 300
+timeout_s = {timeout_s}
 carrick_flags = ["--fs", "host"]
 "#
         ));
         let key = format!(
-            r#"{{"docker_platform":"linux/amd64","image":"{image}","cmd":["{name}"],"docker_flags":[],"entrypoint":null,"bind_mounts":[],"env":[],"workdir":null,"verdict":"tap","parser_profile":"suiteboard-v1","timeout_s":300}}"#
+            r#"{{"docker_platform":"linux/amd64","image":"{image}","cmd":["{name}"],"docker_flags":[],"entrypoint":null,"bind_mounts":[],"env":[],"workdir":null,"verdict":"tap","parser_profile":"suiteboard-v1","timeout_s":{timeout_s}}}"#
         );
         rows.push_str(
             &serde_json::json!({
@@ -601,7 +797,7 @@ carrick_flags = ["--fs", "host"]
                 "result": {
                     "result": "success",
                     "totals": {"n": 1, "passed": 1, "failed": 0, "broken": 0, "skipped": 0},
-                    "ids": {"tap:1:passes after hang#1": "ok"}
+                    "ids": {"tap:1:passes#1": "ok"}
                 }
             })
             .to_string(),
@@ -611,9 +807,49 @@ carrick_flags = ["--fs", "host"]
     fs::write(&manifest, specs).unwrap();
     fs::write(&cache, rows).unwrap();
 
+    (fake_bin, manifest, cache)
+}
+
+#[test]
+#[ignore = "requires /dev/kvm: run with --ignored on a KVM host"]
+fn suiteboard_shard_killed_mid_run_preserves_completed_rows_and_merge_reports_not_run() {
+    assert!(
+        std::path::Path::new("/dev/kvm").exists(),
+        "suiteboard live fixture requires /dev/kvm: run it on a KVM host, never skip silently"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("second-row-started");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  *fixture-c*)
+    : > "{marker}"
+    exec sleep 30
+    ;;
+esac
+printf 'TAP version 13\n1..1\nok 1 - passes\n'
+printf '%s\n' 'CARRICK_SYSCALL_CENSUS {{"refusal_evidence":{{"schema":1,"isa":"x86_64","complete":true,"rows":[]}}}}' >&2
+exit 0
+"#,
+        marker = marker.display()
+    );
+    let (fake_bin, manifest, cache) = write_kvm_fixture_env(
+        dir.path(),
+        &script,
+        &[
+            ("fixture-a", 300),
+            ("fixture-b", 300),
+            ("fixture-c", 300),
+            ("fixture-d", 300),
+        ],
+    );
+    let shard1 = dir.path().join("shard-1.jsonl");
+    let merged = dir.path().join("merged.jsonl");
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let started = std::time::Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
         .current_dir(&repo_root)
         .args([
             "--lane",
@@ -623,13 +859,11 @@ carrick_flags = ["--fs", "host"]
             "--runs",
             "1",
             "--shard",
-            "1/1",
+            "1/2",
             "--workers",
             "1",
             "--no-image-refresh",
             "--require-cached-oracle",
-            "--carrick-timeout-cap-s",
-            "1",
         ])
         .arg("--carrick-bin")
         .arg(&fake_bin)
@@ -638,48 +872,213 @@ carrick_flags = ["--fs", "host"]
         .arg("--oracle-cache")
         .arg(&cache)
         .arg("--jsonl")
-        .arg(&results)
+        .arg(&shard1)
+        .spawn()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let lines = fs::read_to_string(&shard1)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        if lines >= 1 && marker.exists() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for first row flush + second row start (lines={lines}, marker={})",
+            marker.exists()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    child.kill().unwrap();
+    let _ = child.wait().unwrap();
+
+    assert!(
+        shard1.with_extension("header.json").exists(),
+        "shard header must be written before Phase 1"
+    );
+
+    let strict = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .arg("--merge-shards")
+        .arg(&shard1)
+        .arg("--jsonl")
+        .arg(&merged)
         .output()
         .unwrap();
-    let elapsed = started.elapsed();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
     assert!(
-        elapsed < std::time::Duration::from_secs(4),
-        "hanging row was not killed at 1s cap (elapsed {elapsed:?}): {stderr}"
-    );
-    assert!(
-        results.with_extension("header.json").exists(),
-        "shard header must be written: {stderr}"
+        !strict.status.success(),
+        "strict --merge-shards must reject partial shards"
     );
 
-    let observations: Vec<Value> = fs::read_to_string(&results)
-        .unwrap_or_else(|e| panic!("shard results missing ({e}): {stderr}"))
+    let partial = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args(["--allow-partial-shards", "--merge-shards"])
+        .arg(&shard1)
+        .arg("--jsonl")
+        .arg(&merged)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&partial.stderr);
+    assert_eq!(partial.status.code(), Some(1), "stderr: {stderr}");
+
+    let observations: Vec<Value> = fs::read_to_string(&merged)
+        .unwrap_or_else(|e| panic!("merged results missing ({e}): {stderr}"))
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(
-        observations.len(),
-        2,
-        "both rows must be recorded: {stderr}"
-    );
+    assert_eq!(observations.len(), 4, "all 4 assigned rows must be present");
 
-    let hang = observations
+    let row_a = observations
         .iter()
-        .find(|row| row["name"] == "fixture-hang")
-        .expect("fixture-hang row");
-    assert_eq!(hang["verdict"], "hung", "{hang}");
-    assert_eq!(hang["carrick"]["result"], "truncated", "{hang}");
+        .find(|r| r["name"] == "fixture-a")
+        .expect("fixture-a");
+    assert_eq!(row_a["verdict"], "match", "{row_a}");
+    assert_eq!(row_a["carrick"]["result"], "success", "{row_a}");
+
+    for missing in ["fixture-b", "fixture-c", "fixture-d"] {
+        let row = observations
+            .iter()
+            .find(|r| r["name"] == missing)
+            .unwrap_or_else(|| panic!("missing row {missing} was silently dropped"));
+        assert_eq!(row["verdict"], "not_run", "{row}");
+        assert_eq!(
+            row["new_diffs"],
+            serde_json::json!(["not run (job limit)"]),
+            "{row}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires /dev/kvm: run with --ignored on a KVM host"]
+fn suiteboard_opt_in_cap_reports_capped_and_declared_timeout_reports_hung() {
     assert!(
-        hang["perf"]["carrick_ms"].as_u64().unwrap_or(u64::MAX) < 4_000,
-        "hang row should be cut off near 1s cap: {hang}"
+        std::path::Path::new("/dev/kvm").exists(),
+        "suiteboard live fixture requires /dev/kvm: run it on a KVM host, never skip silently"
     );
 
-    let pass = observations
-        .iter()
-        .find(|row| row["name"] == "fixture-pass")
-        .expect("fixture-pass row");
-    assert_eq!(pass["verdict"], "match", "{pass}");
-    assert_eq!(pass["carrick"]["result"], "success", "{pass}");
+    let script = r#"#!/bin/sh
+set -eu
+case "$*" in
+  *fixture-hang*) exec sleep 5 ;;
+esac
+printf 'TAP version 13\n1..1\nok 1 - passes\n'
+printf '%s\n' 'CARRICK_SYSCALL_CENSUS {"refusal_evidence":{"schema":1,"isa":"x86_64","complete":true,"rows":[]}}' >&2
+exit 0
+"#;
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // Part A: opt-in `--carrick-timeout-cap-s 1` on a 300s declared row -> capped (non-gating).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake_bin, manifest, cache) = write_kvm_fixture_env(
+            dir.path(),
+            script,
+            &[("fixture-hang", 300), ("fixture-pass", 300)],
+        );
+        let results = dir.path().join("shard-cap.jsonl");
+        let started = std::time::Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+            .current_dir(&repo_root)
+            .args([
+                "--lane",
+                "kvm-local",
+                "--tier",
+                "full",
+                "--runs",
+                "1",
+                "--shard",
+                "1/1",
+                "--workers",
+                "1",
+                "--no-image-refresh",
+                "--require-cached-oracle",
+                "--carrick-timeout-cap-s",
+                "1",
+            ])
+            .arg("--carrick-bin")
+            .arg(&fake_bin)
+            .arg("--manifest")
+            .arg(&manifest)
+            .arg("--oracle-cache")
+            .arg(&cache)
+            .arg("--jsonl")
+            .arg(&results)
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "elapsed {elapsed:?}"
+        );
+
+        let observations: Vec<Value> = fs::read_to_string(&results)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let capped = observations
+            .iter()
+            .find(|r| r["name"] == "fixture-hang")
+            .expect("fixture-hang");
+        assert_eq!(capped["verdict"], "capped", "{capped}");
+        assert_eq!(capped["gating"], false, "{capped}");
+        assert_eq!(capped["deadline"]["origin"], "cap", "{capped}");
+    }
+
+    // Part B: no cap, declared `timeout_s = 1` -> hung (gating).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake_bin, manifest, cache) = write_kvm_fixture_env(
+            dir.path(),
+            script,
+            &[("fixture-hang", 1), ("fixture-pass", 300)],
+        );
+        let results = dir.path().join("shard-declared.jsonl");
+        let output = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+            .current_dir(&repo_root)
+            .args([
+                "--lane",
+                "kvm-local",
+                "--tier",
+                "full",
+                "--runs",
+                "1",
+                "--shard",
+                "1/1",
+                "--workers",
+                "1",
+                "--no-image-refresh",
+                "--require-cached-oracle",
+            ])
+            .arg("--carrick-bin")
+            .arg(&fake_bin)
+            .arg("--manifest")
+            .arg(&manifest)
+            .arg("--oracle-cache")
+            .arg(&cache)
+            .arg("--jsonl")
+            .arg(&results)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+
+        let observations: Vec<Value> = fs::read_to_string(&results)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let hung = observations
+            .iter()
+            .find(|r| r["name"] == "fixture-hang")
+            .expect("fixture-hang");
+        assert_eq!(hung["verdict"], "hung", "{hung}");
+        assert_eq!(hung["gating"], true, "{hung}");
+        assert_eq!(hung["deadline"]["origin"], "declared", "{hung}");
+    }
 }

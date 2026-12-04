@@ -19,18 +19,35 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// Default shard counts per full language suite (director, 2026-12-03: org has
-/// ~60 concurrent hosted jobs, so 8-12 shards per large suite cuts wall time
-/// cleanly without hitting concurrency limits).
+/// Minimum default shard counts per full language suite (director, 2026-12-03:
+/// org has ~60 concurrent hosted jobs, so 8-12 shards per large suite cuts wall
+/// time cleanly without hitting concurrency limits). `build_plan` raises the
+/// shard count above these floors whenever scaled oracle durations exceed
+/// [`SHARD_TARGET_DURATION_S`].
 pub const DEFAULT_GO_SHARDS: usize = 8;
 pub const DEFAULT_CPYTHON_SHARDS: usize = 12;
 pub const DEFAULT_NODE_SHARDS: usize = 1;
 
-/// Hard per-row timeout cap (seconds) passed via `--carrick-timeout-cap-s`
-/// in `.github/workflows/soft-a64-suites.yml` (#3602). Keeps even a worst-case
-/// all-hanging shard (47 CPython rows => 47 min) well below the 180-minute
-/// shard job limit while remaining strictly `<=` every manifest `timeout_s`.
-pub const DEFAULT_ROW_TIMEOUT_CAP_S: u64 = 60;
+/// Per-shard GitHub Actions job limit (seconds), matching `timeout-minutes: 180`
+/// in `.github/workflows/soft-a64-suites.yml`.
+pub const SHARD_JOB_LIMIT_S: u64 = 180 * 60;
+
+/// Target maximum expected shard duration (seconds) when planning shard count:
+/// two-thirds of the 180-minute job limit, leaving 60 minutes of headroom for
+/// runner setup, rootfs unpack, and runtime variance (#3602).
+pub const SHARD_TARGET_DURATION_S: u64 = 120 * 60;
+
+/// Stated soft AArch64 interpreter slowdown factor relative to native Docker
+/// linux/arm64 oracle elapsed times (`oracle-cache.timings.jsonl`), used to
+/// estimate expected shard wall time during shard-count planning (#3602).
+pub const SOFT_A64_DURATION_SCALE: u64 = 60;
+
+/// Upper bound on automatic shard fan-out to stay within hosted runner limits.
+pub const MAX_AUTO_SHARDS: usize = 24;
+
+/// Fallback oracle elapsed duration (ms) for rows absent from the timings file,
+/// matching `carrick-conformance/src/shard.rs::UNKNOWN_TIMING_MS`.
+const UNKNOWN_TIMING_MS: u64 = 1_000;
 
 /// Completed-row ratio threshold flagged as pathological (AGENTS.md / #3535).
 pub const PATHOLOGICAL_RATIO_THRESHOLD: f64 = 5.0;
@@ -154,6 +171,9 @@ pub struct PlanArgs {
     /// Path to `suites.toml` (relative to `--root` when not absolute).
     #[arg(long, default_value = "scripts/conformance/suites.toml")]
     pub manifest: PathBuf,
+    /// Path to `oracle-cache.timings.jsonl` (relative to `--root` when not absolute).
+    #[arg(long, default_value = "scripts/conformance/oracle-cache.timings.jsonl")]
+    pub timings: PathBuf,
     /// Optional path to write validated row names (one per line) when filtered.
     #[arg(long)]
     pub rows_file: Option<PathBuf>,
@@ -213,8 +233,6 @@ struct ManifestSuite {
     name: String,
     ecosystem: String,
     image: String,
-    #[serde(default)]
-    timeout_s: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -225,7 +243,8 @@ pub struct SuitePlan {
     pub filtered: bool,
     pub shard_count: usize,
     pub shards: Vec<usize>,
-    pub row_timeout_cap_s: u64,
+    pub soft_duration_scale: u64,
+    pub expected_max_shard_s: u64,
     pub image_tag: String,
     pub registry_port: u16,
     pub dockerfile_dir: String,
@@ -244,8 +263,106 @@ pub fn run(
     }
 }
 
+fn load_timings(path: &Path) -> Result<BTreeMap<String, u64>, SoftA64SuitesError> {
+    let text = std::fs::read_to_string(path).map_err(|source| SoftA64SuitesError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut timings = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let row: serde_json::Value =
+            serde_json::from_str(line).map_err(|source| SoftA64SuitesError::Json {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let Some(name) = row["name"].as_str() else {
+            return Err(SoftA64SuitesError::Invalid(format!(
+                "timing entry in {} missing name",
+                path.display()
+            )));
+        };
+        let Some(elapsed_ms) = row["elapsed_ms"].as_u64() else {
+            return Err(SoftA64SuitesError::Invalid(format!(
+                "timing entry for {name:?} in {} missing elapsed_ms",
+                path.display()
+            )));
+        };
+        timings
+            .entry(name.to_string())
+            .and_modify(|v: &mut u64| *v = (*v).max(elapsed_ms))
+            .or_insert(elapsed_ms);
+    }
+    Ok(timings)
+}
+
+/// Longest-first partition max shard oracle load (ms), matching
+/// `carrick-conformance/src/shard.rs::partition`.
+fn max_shard_oracle_ms(
+    names: &[String],
+    timings: &BTreeMap<String, u64>,
+    shard_count: usize,
+) -> u64 {
+    let cost = |name: &String| {
+        timings
+            .get(name)
+            .copied()
+            .unwrap_or(UNKNOWN_TIMING_MS)
+            .max(1)
+    };
+    let mut order = names.to_vec();
+    order.sort_by(|a, b| cost(b).cmp(&cost(a)).then_with(|| a.cmp(b)));
+    let mut loads = vec![0_u64; shard_count.max(1)];
+    for name in order {
+        let idx = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|(i, load)| (**load, *i))
+            .map_or(0, |(i, _)| i);
+        loads[idx] = loads[idx].saturating_add(cost(&name));
+    }
+    loads.into_iter().max().unwrap_or(0)
+}
+
+fn scaled_shard_duration_s(oracle_ms: u64, scale: u64) -> u64 {
+    oracle_ms
+        .saturating_mul(scale)
+        .saturating_add(999)
+        .saturating_div(1_000)
+}
+
+/// Choose the smallest shard count in `min_shards..=max_shards` whose expected
+/// longest-shard duration (oracle elapsed * `SOFT_A64_DURATION_SCALE`) fits
+/// within [`SHARD_TARGET_DURATION_S`], stopping early if adding shards can no
+/// longer reduce the dominant row's load.
+fn plan_shard_count(
+    selected_rows: &[String],
+    timings: &BTreeMap<String, u64>,
+    min_shards: usize,
+    max_shards: usize,
+) -> (usize, u64) {
+    let mut best_k = min_shards.max(1);
+    let mut best_oracle_ms = max_shard_oracle_ms(selected_rows, timings, best_k);
+    while best_k < max_shards
+        && scaled_shard_duration_s(best_oracle_ms, SOFT_A64_DURATION_SCALE)
+            > SHARD_TARGET_DURATION_S
+    {
+        let next_k = best_k + 1;
+        let next_oracle_ms = max_shard_oracle_ms(selected_rows, timings, next_k);
+        if next_oracle_ms >= best_oracle_ms {
+            break;
+        }
+        best_k = next_k;
+        best_oracle_ms = next_oracle_ms;
+    }
+    (
+        best_k,
+        scaled_shard_duration_s(best_oracle_ms, SOFT_A64_DURATION_SCALE),
+    )
+}
+
 pub fn build_plan(
     manifest_path: &Path,
+    timings_path: &Path,
     suite: LanguageSuite,
     rows_input: &str,
     shards_override: Option<usize>,
@@ -259,6 +376,7 @@ pub fn build_plan(
             path: manifest_path.to_path_buf(),
             source,
         })?;
+    let timings = load_timings(timings_path)?;
     let eco = suite.ecosystem();
     let eco_suites: Vec<&ManifestSuite> = manifest
         .suite
@@ -301,26 +419,29 @@ pub fn build_plan(
     };
 
     let row_count = selected_rows.len();
-    let raw_shards = match shards_override {
+    let (shard_count, expected_max_shard_s) = match shards_override {
         Some(0) => {
             return Err(SoftA64SuitesError::Invalid(
                 "--shards must be at least 1".into(),
             ));
         }
-        Some(n) => n,
-        None if filtered => 1,
-        None => suite.default_shards(),
+        Some(n) => {
+            let count = n.min(row_count).max(1);
+            let oracle_ms = max_shard_oracle_ms(&selected_rows, &timings, count);
+            (
+                count,
+                scaled_shard_duration_s(oracle_ms, SOFT_A64_DURATION_SCALE),
+            )
+        }
+        None => {
+            let min_shards = if filtered { 1 } else { suite.default_shards() }
+                .min(row_count)
+                .max(1);
+            let max_shards = MAX_AUTO_SHARDS.min(row_count).max(1);
+            plan_shard_count(&selected_rows, &timings, min_shards, max_shards)
+        }
     };
-    let shard_count = raw_shards.min(row_count).max(1);
     let shards: Vec<usize> = (1..=shard_count).collect();
-    let row_timeout_cap_s = eco_suites
-        .iter()
-        .filter(|s| s.timeout_s > 0)
-        .map(|s| s.timeout_s)
-        .min()
-        .map_or(DEFAULT_ROW_TIMEOUT_CAP_S, |min_s| {
-            DEFAULT_ROW_TIMEOUT_CAP_S.min(min_s)
-        });
 
     Ok(SuitePlan {
         suite: eco.to_string(),
@@ -329,7 +450,8 @@ pub fn build_plan(
         filtered,
         shard_count,
         shards,
-        row_timeout_cap_s,
+        soft_duration_scale: SOFT_A64_DURATION_SCALE,
+        expected_max_shard_s,
         image_tag: spec.image_tag.to_string(),
         registry_port: spec.registry_port,
         dockerfile_dir: spec.dockerfile_dir.to_string(),
@@ -359,7 +481,18 @@ fn run_plan(
     } else {
         root.join(args.manifest)
     };
-    let plan = build_plan(&manifest_path, args.suite, &args.rows, args.shards)?;
+    let timings_path = if args.timings.is_absolute() {
+        args.timings
+    } else {
+        root.join(args.timings)
+    };
+    let plan = build_plan(
+        &manifest_path,
+        &timings_path,
+        args.suite,
+        &args.rows,
+        args.shards,
+    )?;
     if let Some(rows_file) = args.rows_file {
         if let Some(parent) = rows_file.parent()
             && !parent.as_os_str().is_empty()
@@ -399,7 +532,8 @@ fn run_plan(
             .and_then(|()| writeln!(file, "filtered={}", plan.filtered))
             .and_then(|()| writeln!(file, "shard_count={}", plan.shard_count))
             .and_then(|()| writeln!(file, "shards={shards_json}"))
-            .and_then(|()| writeln!(file, "row_timeout_cap_s={}", plan.row_timeout_cap_s))
+            .and_then(|()| writeln!(file, "soft_duration_scale={}", plan.soft_duration_scale))
+            .and_then(|()| writeln!(file, "expected_max_shard_s={}", plan.expected_max_shard_s))
             .and_then(|()| writeln!(file, "image_tag={}", plan.image_tag))
             .and_then(|()| writeln!(file, "registry_port={}", plan.registry_port))
             .and_then(|()| writeln!(file, "dockerfile_dir={}", plan.dockerfile_dir))
@@ -521,6 +655,8 @@ pub struct RenderedSummary {
     pub pass: usize,
     pub fail_abort: usize,
     pub timeout: usize,
+    pub capped: usize,
+    pub not_run: usize,
     pub skip: usize,
     pub completed_paired_rows: usize,
     pub completed_guest_ms: u64,
@@ -528,6 +664,8 @@ pub struct RenderedSummary {
     pub completed_aggregate_ratio: Option<f64>,
     pub pathological_rows: Vec<String>,
     pub timed_out_rows: Vec<String>,
+    pub capped_rows: Vec<String>,
+    pub not_run_rows: Vec<String>,
 }
 
 pub struct RenderedArtifacts {
@@ -562,12 +700,16 @@ pub fn render_from_jsonl(
     let mut pass = 0usize;
     let mut fail_abort = 0usize;
     let mut timeout = 0usize;
+    let mut capped = 0usize;
+    let mut not_run = 0usize;
     let mut skip = 0usize;
     let mut completed_paired_rows = 0usize;
     let mut completed_guest_ms = 0u64;
     let mut completed_docker_ms = 0u64;
     let mut pathological_rows = Vec::new();
     let mut timed_out_rows = Vec::new();
+    let mut capped_rows = Vec::new();
+    let mut not_run_rows = Vec::new();
 
     let mut tsv = String::from(
         "suite\trun_id\tguest_outcome\tcomparison\tguest_ms\tdocker_ms\tcompleted_ratio\tguest_pass_fail_skip\tdocker_pass_fail_skip\n",
@@ -575,14 +717,27 @@ pub fn render_from_jsonl(
     let mut table_rows = String::new();
 
     for row in &rows {
-        let is_timeout =
-            row.carrick.result == "truncated" || row.verdict == "timeout" || row.verdict == "hung";
-        let is_all_skipped = row.carrick.result == "success"
+        let is_not_run = row.verdict == "not_run";
+        let is_capped = row.verdict == "capped";
+        let is_timeout = !is_not_run
+            && !is_capped
+            && (row.carrick.result == "truncated"
+                || row.verdict == "timeout"
+                || row.verdict == "hung");
+        let is_all_skipped = !is_not_run
+            && !is_capped
+            && row.carrick.result == "success"
             && row.carrick.totals.passed == 0
             && row.carrick.totals.failed == 0
             && row.carrick.totals.skipped > 0;
 
-        if is_timeout {
+        if is_not_run {
+            not_run += 1;
+            not_run_rows.push(row.name.clone());
+        } else if is_capped {
+            capped += 1;
+            capped_rows.push(row.name.clone());
+        } else if is_timeout {
             timeout += 1;
             timed_out_rows.push(row.name.clone());
         } else if is_all_skipped {
@@ -595,7 +750,11 @@ pub fn render_from_jsonl(
 
         let guest_ms = row.perf.as_ref().map(|p| p.carrick_ms);
         let docker_ms = row.perf.as_ref().and_then(|p| p.oracle_ms);
-        let completed_ratio = if row.carrick.result == "success" && !is_timeout {
+        let completed_ratio = if row.carrick.result == "success"
+            && !is_timeout
+            && !is_capped
+            && !is_not_run
+        {
             let ratio = row
                 .perf
                 .as_ref()
@@ -626,14 +785,28 @@ pub fn render_from_jsonl(
         let ratio_str = completed_ratio
             .map(|r| format!("{r:.2}x"))
             .unwrap_or_else(|| "—".into());
-        let guest_pfs = format!(
-            "{}/{}/{}",
-            row.carrick.totals.passed, row.carrick.totals.failed, row.carrick.totals.skipped
-        );
-        let docker_pfs = format!(
-            "{}/{}/{}",
-            row.docker.totals.passed, row.docker.totals.failed, row.docker.totals.skipped
-        );
+        let (guest_outcome, guest_pfs, docker_pfs) = if is_not_run {
+            ("not run (job limit)", "—".to_string(), "—".to_string())
+        } else {
+            let outcome = if is_capped {
+                "capped"
+            } else {
+                row.carrick.result.as_str()
+            };
+            (
+                outcome,
+                format!(
+                    "{}/{}/{}",
+                    row.carrick.totals.passed,
+                    row.carrick.totals.failed,
+                    row.carrick.totals.skipped
+                ),
+                format!(
+                    "{}/{}/{}",
+                    row.docker.totals.passed, row.docker.totals.failed, row.docker.totals.skipped
+                ),
+            )
+        };
         let run_id = if row.carrick_run_id.is_empty() {
             "—"
         } else {
@@ -645,7 +818,7 @@ pub fn render_from_jsonl(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             row.name,
             run_id,
-            row.carrick.result,
+            guest_outcome,
             row.verdict,
             guest_ms_str,
             docker_ms_str,
@@ -658,7 +831,7 @@ pub fn render_from_jsonl(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             row.name,
             run_id,
-            row.carrick.result,
+            guest_outcome,
             row.verdict,
             guest_ms_str,
             docker_ms_str,
@@ -668,6 +841,7 @@ pub fn render_from_jsonl(
         );
     }
 
+    let rows_with_verdict = rows.len().saturating_sub(not_run);
     let total_rows = total_manifest_rows.unwrap_or(rows.len());
     let short_head: String = head.chars().take(10).collect();
     let completed_aggregate_ratio =
@@ -681,14 +855,16 @@ pub fn render_from_jsonl(
     );
     let _ = writeln!(
         markdown,
-        "| Population | Snapshot | Rows with verdict | Pass | Fail/abort | Timeout | Skip |"
+        "| Population | Snapshot | Rows with verdict | Pass | Fail/abort | Timeout | Capped | Not run (job limit) | Skip |"
     );
-    let _ = writeln!(markdown, "| --- | --- | ---: | ---: | ---: | ---: | ---: |");
     let _ = writeln!(
         markdown,
-        "| {}, soft AArch64 | `{short_head}` | {}/{total_rows} | {pass} | {fail_abort} | {timeout} | {skip} |\n",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    let _ = writeln!(
+        markdown,
+        "| {}, soft AArch64 | `{short_head}` | {rows_with_verdict}/{total_rows} | {pass} | {fail_abort} | {timeout} | {capped} | {not_run} | {skip} |\n",
         suite.display_name(),
-        rows.len()
     );
     let _ = writeln!(markdown, "- **HEAD**: `{head}`");
     let _ = writeln!(markdown, "- **Carrick SHA-256**: `{carrick_sha256}`");
@@ -709,6 +885,22 @@ pub fn render_from_jsonl(
             "- **Timeouts ({})**: {}",
             timed_out_rows.len(),
             timed_out_rows.join(", ")
+        );
+    }
+    if !capped_rows.is_empty() {
+        let _ = writeln!(
+            markdown,
+            "- **Capped ({})**: {}",
+            capped_rows.len(),
+            capped_rows.join(", ")
+        );
+    }
+    if !not_run_rows.is_empty() {
+        let _ = writeln!(
+            markdown,
+            "- **Not run (job limit) ({})**: {}",
+            not_run_rows.len(),
+            not_run_rows.join(", ")
         );
     }
     if !pathological_rows.is_empty() {
@@ -736,10 +928,12 @@ pub fn render_from_jsonl(
         carrick_sha256: carrick_sha256.to_string(),
         image_pin: image_pin.to_string(),
         total_manifest_rows: total_rows,
-        rows_with_verdict: rows.len(),
+        rows_with_verdict,
         pass,
         fail_abort,
         timeout,
+        capped,
+        not_run,
         skip,
         completed_paired_rows,
         completed_guest_ms,
@@ -747,6 +941,8 @@ pub fn render_from_jsonl(
         completed_aggregate_ratio,
         pathological_rows,
         timed_out_rows,
+        capped_rows,
+        not_run_rows,
     };
 
     Ok(RenderedArtifacts {
@@ -810,75 +1006,76 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/conformance/suites.toml")
     }
 
+    fn repo_timings() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/conformance/oracle-cache.timings.jsonl")
+    }
+
     #[test]
     fn plan_validates_all_three_suites_against_real_manifest() {
         let manifest = repo_manifest();
-        let go = build_plan(&manifest, LanguageSuite::Go, "", None).expect("go plan");
+        let timings = repo_timings();
+        let go = build_plan(&manifest, &timings, LanguageSuite::Go, "", None).expect("go plan");
         assert_eq!(go.total_manifest_rows, 194);
         assert_eq!(go.selected_rows.len(), 194);
         assert_eq!(go.shard_count, DEFAULT_GO_SHARDS);
         assert_eq!(go.shards, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(!go.filtered);
+        assert_eq!(go.soft_duration_scale, SOFT_A64_DURATION_SCALE);
+        assert!(go.expected_max_shard_s <= SHARD_TARGET_DURATION_S);
 
-        let cpy = build_plan(&manifest, LanguageSuite::Cpython, "", None).expect("cpython plan");
+        let cpy = build_plan(&manifest, &timings, LanguageSuite::Cpython, "", None)
+            .expect("cpython plan");
         assert_eq!(cpy.total_manifest_rows, 438);
         assert_eq!(cpy.shard_count, DEFAULT_CPYTHON_SHARDS);
         assert_eq!(cpy.registry_port, 5050);
+        assert!(cpy.expected_max_shard_s <= SHARD_TARGET_DURATION_S);
 
-        let node = build_plan(&manifest, LanguageSuite::Node, "", None).expect("node plan");
+        let node =
+            build_plan(&manifest, &timings, LanguageSuite::Node, "", None).expect("node plan");
         assert_eq!(node.total_manifest_rows, 3);
         assert_eq!(node.shard_count, 1);
         assert_eq!(node.extra_build_args, "--build-arg NODE_PREBUILT=1");
-        assert_eq!(go.row_timeout_cap_s, DEFAULT_ROW_TIMEOUT_CAP_S);
-        assert_eq!(cpy.row_timeout_cap_s, DEFAULT_ROW_TIMEOUT_CAP_S);
-        assert_eq!(node.row_timeout_cap_s, DEFAULT_ROW_TIMEOUT_CAP_S);
+        assert!(node.expected_max_shard_s <= SHARD_TARGET_DURATION_S);
     }
 
     #[test]
-    fn row_timeout_cap_never_loosens_declared_budgets_and_fits_shard_job_limit() {
-        let manifest_path = repo_manifest();
-        let raw = std::fs::read_to_string(&manifest_path).expect("read manifest");
-        let manifest: ManifestFile = toml::from_str(&raw).expect("parse manifest");
-        const SHARD_JOB_TIMEOUT_S: u64 = 180 * 60;
-
+    fn plan_scales_shard_count_from_oracle_timings_to_fit_job_limit() {
+        let manifest = repo_manifest();
+        let timings = repo_timings();
         for suite in [
             LanguageSuite::Go,
             LanguageSuite::Cpython,
             LanguageSuite::Node,
         ] {
-            let eco = suite.ecosystem();
-            let eco_suites: Vec<&ManifestSuite> = manifest
-                .suite
-                .iter()
-                .filter(|s| s.ecosystem == eco)
-                .collect();
-            let min_declared = eco_suites
-                .iter()
-                .map(|s| s.timeout_s)
-                .min()
-                .expect("non-empty ecosystem");
+            let plan = build_plan(&manifest, &timings, suite, "", None).expect("plan");
             assert!(
-                DEFAULT_ROW_TIMEOUT_CAP_S <= min_declared,
-                "{eco}: row cap {}s must not loosen minimum declared timeout {}s",
-                DEFAULT_ROW_TIMEOUT_CAP_S,
-                min_declared
-            );
-            let plan = build_plan(&manifest_path, suite, "", None).expect("plan");
-            let avg_rows_per_shard = plan.total_manifest_rows.div_ceil(plan.shard_count) as u64;
-            assert!(
-                avg_rows_per_shard * plan.row_timeout_cap_s < SHARD_JOB_TIMEOUT_S / 2,
-                "{eco}: {} rows/shard * {}s exceeds half the shard job limit",
-                avg_rows_per_shard,
-                plan.row_timeout_cap_s
+                plan.expected_max_shard_s < SHARD_JOB_LIMIT_S,
+                "{}: expected max shard {}s must fit under {}s job limit",
+                plan.suite,
+                plan.expected_max_shard_s,
+                SHARD_JOB_LIMIT_S
             );
         }
+
+        // Synthetic heavy timings: 10 rows of 30s oracle each => 300s * 60x = 18000s (300m).
+        // With target 7200s (120m), 1 shard (300m) and 2 shards (150m) exceed target;
+        // planner must raise to 3 shards (120m <= target).
+        let rows: Vec<String> = (0..10).map(|i| format!("row-{i:02}")).collect();
+        let synthetic_timings: BTreeMap<String, u64> =
+            rows.iter().map(|r| (r.clone(), 30_000)).collect();
+        let (shards, expected_s) = plan_shard_count(&rows, &synthetic_timings, 1, MAX_AUTO_SHARDS);
+        assert_eq!(shards, 3);
+        assert_eq!(expected_s, 7_200);
     }
 
     #[test]
     fn plan_filters_rows_deduplicates_clamps_shards_and_rejects_unknown() {
         let manifest = repo_manifest();
+        let timings = repo_timings();
         let filtered = build_plan(
             &manifest,
+            &timings,
             LanguageSuite::Go,
             "go-archive_tar, go-bufio go-archive_tar",
             Some(10),
@@ -888,11 +1085,11 @@ mod tests {
         assert_eq!(filtered.selected_rows, vec!["go-archive_tar", "go-bufio"]);
         assert_eq!(filtered.shard_count, 2, "shards clamp to row count");
 
-        let err = build_plan(&manifest, LanguageSuite::Go, "cpython-json", None)
+        let err = build_plan(&manifest, &timings, LanguageSuite::Go, "cpython-json", None)
             .expect_err("wrong ecosystem row must fail");
         assert!(err.to_string().contains("unknown row(s)"));
 
-        let zero = build_plan(&manifest, LanguageSuite::Node, "", Some(0))
+        let zero = build_plan(&manifest, &timings, LanguageSuite::Node, "", Some(0))
             .expect_err("zero shards must fail");
         assert!(zero.to_string().contains("at least 1"));
     }
@@ -934,6 +1131,21 @@ mod tests {
                 "perf": { "carrick_ms": 500, "oracle_ms": 500, "carrick_to_oracle_ratio": 1.0 },
                 "carrick_run_id": "sb-1-c03"
             }),
+            serde_json::json!({
+                "name": "go-slow-capped",
+                "verdict": "capped",
+                "carrick": { "result": "truncated", "totals": { "passed": 2, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "success", "totals": { "passed": 10, "failed": 0, "skipped": 0 } },
+                "perf": { "carrick_ms": 60000, "oracle_ms": 2000 },
+                "carrick_run_id": "sb-1-c04"
+            }),
+            serde_json::json!({
+                "name": "go-unreached",
+                "verdict": "not_run",
+                "carrick": { "result": "none", "totals": { "passed": 0, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "none", "totals": { "passed": 0, "failed": 0, "skipped": 0 } },
+                "carrick_run_id": ""
+            }),
         ];
         let body: String = lines
             .iter()
@@ -951,20 +1163,24 @@ mod tests {
         )
         .expect("render");
 
-        assert_eq!(rendered.summary.rows_with_verdict, 4);
+        assert_eq!(rendered.summary.rows_with_verdict, 5);
         assert_eq!(rendered.summary.pass, 1);
         assert_eq!(rendered.summary.fail_abort, 1);
         assert_eq!(rendered.summary.timeout, 1);
+        assert_eq!(rendered.summary.capped, 1);
+        assert_eq!(rendered.summary.not_run, 1);
         assert_eq!(rendered.summary.skip, 1);
         assert_eq!(
             rendered.summary.pathological_rows,
             vec!["go-archive_tar (20.00x)"]
         );
         assert_eq!(rendered.summary.timed_out_rows, vec!["go-syscall"]);
+        assert_eq!(rendered.summary.capped_rows, vec!["go-slow-capped"]);
+        assert_eq!(rendered.summary.not_run_rows, vec!["go-unreached"]);
         assert!(
             rendered
                 .markdown
-                .contains("| Go, soft AArch64 | `ec709f4092` | 4/194 | 1 | 1 | 1 | 1 |")
+                .contains("| Go, soft AArch64 | `ec709f4092` | 5/194 | 1 | 1 | 1 | 1 | 1 | 1 |")
         );
         assert!(rendered.markdown.contains(
             "| go-archive_tar | sb-1-c00 | success | incomplete | 8000 | 400 | 20.00x | 98/0/0 | 98/0/0 |"
@@ -972,6 +1188,14 @@ mod tests {
         assert!(rendered.markdown.contains(
             "| go-syscall | sb-1-c02 | truncated | hung | 180000 | 6000 | — | 4/2/5 | 36/0/22 |"
         ));
+        assert!(rendered.markdown.contains(
+            "| go-slow-capped | sb-1-c04 | capped | capped | 60000 | 2000 | — | 2/0/0 | 10/0/0 |"
+        ));
+        assert!(
+            rendered.markdown.contains(
+                "| go-unreached | — | not run (job limit) | not_run | — | — | — | — | — |"
+            )
+        );
     }
 
     #[test]

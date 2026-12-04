@@ -65,13 +65,6 @@ pub struct LocalSoftA64Config {
     pub timeout_scale: f64,
 }
 
-/// Default per-row timeout cap (seconds) for suiteboard runs on `Lane::SoftA64`
-/// (#3602). Keeps even a worst-case all-hanging shard (47 CPython rows => 47m)
-/// well below the 180-minute shard job limit while remaining strictly `<=`
-/// every manifest `timeout_s`. Pass `--carrick-timeout-cap-s 0` to opt into
-/// the full declared deadline.
-pub const SOFT_A64_SUITEBOARD_TIMEOUT_CAP_S: u64 = 60;
-
 pub use crate::argv::DockerPlatform;
 
 /// The selected lane. `Hvf` is the single local macOS lane; `Kvm` carries the
@@ -133,16 +126,6 @@ impl Lane {
             Lane::BhyveLocal(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
             Lane::NvmmLocal(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
             Lane::SoftA64(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
-        }
-    }
-
-    /// Default per-row timeout cap (seconds) in suiteboard mode when
-    /// `--carrick-timeout-cap-s` is omitted. `None` uses each suite's declared
-    /// budget; `Some(cap)` caps long rows without loosening shorter ones.
-    pub fn default_suiteboard_timeout_cap_s(&self) -> Option<u64> {
-        match self {
-            Lane::SoftA64(_) => Some(SOFT_A64_SUITEBOARD_TIMEOUT_CAP_S),
-            _ => None,
         }
     }
 }

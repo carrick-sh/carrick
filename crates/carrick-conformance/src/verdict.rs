@@ -30,6 +30,13 @@ pub enum Verdict {
     /// correctness) and bless-blocking (there is no measured result to bless);
     /// Phase 1b re-runs it serially at the declared budget for its real verdict.
     BudgetKill,
+    /// Opt-in `--carrick-timeout-cap-s` cut off a suiteboard row below its
+    /// declared budget. Distinct from [`Verdict::Hung`] and [`Verdict::Timeout`]:
+    /// never counted as a hang or a failure.
+    Capped,
+    /// Assigned to a shard that was cancelled before reaching this row
+    /// (reported as "not run (job limit)").
+    NotRun,
     OracleFail,
 }
 
@@ -45,6 +52,8 @@ impl Verdict {
             Verdict::Timeout => "TIMEOUT",
             Verdict::Hung => "HUNG",
             Verdict::BudgetKill => "BUDGET_KILL",
+            Verdict::Capped => "CAPPED",
+            Verdict::NotRun => "NOT_RUN",
             Verdict::OracleFail => "ORACLE_FAIL",
         }
     }
@@ -286,9 +295,21 @@ pub fn classify_closure(
 }
 
 /// Census preserves assertion outcomes even when the suite hits its deadline.
-pub fn classify_suiteboard(carrick: &SuiteResult, oracle: &SuiteResult) -> Classification {
+///
+/// When an opt-in `--carrick-timeout-cap-s` cuts off a row below its declared
+/// budget (`DeadlineOrigin::Cap`), the outcome is [`Verdict::Capped`] and
+/// non-gating — never counted as a hang or a failure.
+pub fn classify_suiteboard(facts: CarrickRunFacts<'_>, oracle: &SuiteResult) -> Classification {
+    let carrick = facts.result;
     let mut classified = Classification::incomplete_or_diff(carrick, oracle);
     classified.verdict = match carrick.result {
+        SuiteOutcome::Truncated
+            if facts
+                .deadline
+                .is_some_and(|d| d.origin == crate::engine::DeadlineOrigin::Cap) =>
+        {
+            Verdict::Capped
+        }
         SuiteOutcome::Truncated => Verdict::Hung,
         SuiteOutcome::None | SuiteOutcome::Empty => Verdict::CarrickCrash,
         SuiteOutcome::Success if carrick.ids.is_empty() => Verdict::Incomplete,
@@ -299,7 +320,7 @@ pub fn classify_suiteboard(carrick: &SuiteResult, oracle: &SuiteResult) -> Class
         }
         SuiteOutcome::Success | SuiteOutcome::Failure => Verdict::Diff,
     };
-    classified.gating = classified.verdict != Verdict::Match;
+    classified.gating = !matches!(classified.verdict, Verdict::Match | Verdict::Capped);
     classified
 }
 
