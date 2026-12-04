@@ -3227,6 +3227,44 @@ fn mounted_static_x86_affinity_matches_native() {
     assert_eq!(guest.status.code(), Some(0));
 }
 
+/// #3585: the x86 guest's CPU count follows the host topology through the
+/// one neutral source, as Docker shows it: `sched_getaffinity`,
+/// `_SC_NPROCESSORS_ONLN`, `/sys/devices/system/cpu/online` and
+/// `/proc/cpuinfo` print the native run's values, and three live threads
+/// spin on three distinct CPUs at once. A fixed two-vCPU carrier prints 2
+/// and fewer than three concurrent CPUs.
+#[test]
+fn mounted_static_x86_cpu_topology_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("cpu-topology");
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/x86_cpu_topology.c");
+    x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
+    let native = Command::new(&elf)
+        .env_remove("CARRICK_EXPOSED_CPUS")
+        .timeout(Duration::from_secs(5))
+        .output()
+        .expect("run native x86 CPU topology oracle");
+    assert_eq!(native.status.code(), Some(0));
+    let native_stdout = String::from_utf8_lossy(&native.stdout).into_owned();
+    assert!(
+        native_stdout.contains("concurrent 3\n"),
+        "this witness needs a host with three or more online CPUs: {native_stdout}"
+    );
+    let guest = run_mounted_binary(&elf, "cpu-topology", false);
+    assert_eq!(
+        String::from_utf8_lossy(&guest.stdout),
+        native_stdout,
+        "guest stdout vs the native oracle; status: {:?}; stderr: {}",
+        guest.status,
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(guest.status.code(), Some(0));
+}
+
 /// #3312: two live processes. A native child with a running sibling thread
 /// discards touched pages, touches half of them again inside the owed
 /// return, settles it with an edit and exits with the sibling running; the
