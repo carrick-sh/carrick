@@ -101,6 +101,10 @@ mod tests {
             // through `process::exit` to exercise the exit hook. Tests; no
             // production host-process creation.
             ("execute.rs", [0, 0, 2]),
+            // The one-seat KVM runtime witness self-spawns its exact test to
+            // isolate exposure, then invokes cc to build its static guest.
+            // Both children exit before the carrier is allocated.
+            ("prepare.rs", [0, 0, 2]),
             // This unit test self-spawns to isolate a process-global abort
             // boundary while proving pending exec error preservation. It is
             // not production host-process-per-guest architecture.

@@ -406,6 +406,25 @@ fn generic_macro_cannot_hide_a_slot_from_raw_mint() {
 }
 
 #[test]
+fn self_qualified_slot_from_raw_is_a_capability_mint() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("crates/carrick-vmm-kvm/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "impl<'a> CarrierCapabilitiesSlot<'a, Foreign> { fn planted(raw: u64) { let _ = unsafe { <Self>::from_raw(raw) }; } }\n",
+    )
+    .unwrap();
+    let census = load_census(root).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.owner.ends_with("::planted")
+            && site.operation == "carrier_capability_mint:slot_from_raw"
+            && site.lane == Lane::Kvm
+    }));
+}
+
+#[test]
 fn named_macro_cannot_hide_a_backend_impl() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

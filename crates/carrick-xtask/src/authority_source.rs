@@ -3649,6 +3649,14 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                         qself: None,
                         path: receiver,
                     }))
+                })
+                .map(|receiver| match &receiver {
+                    syn::Type::Path(ty)
+                        if ty.qself.is_none() && ty.path.is_ident("Self") =>
+                    {
+                        self.implementation_type.clone().unwrap_or(receiver)
+                    }
+                    _ => receiver,
                 });
             let scope = self.scope();
             if receiver.is_some_and(|receiver| {
