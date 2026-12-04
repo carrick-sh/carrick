@@ -2390,7 +2390,7 @@ fn proc_self_fd_reopen_keeps_original_object_and_guest_inode_after_unlink_and_re
     ));
 
     let mut memory = LinearMemory::new(0x4000, vec![0; 0x3000]);
-    let strings: [(u64, &[u8]); 9] = [
+    let strings: [(u64, &[u8]); 10] = [
         (0x4000, b"/etc/unlink_src\0"),
         (0x4040, b"/etc/unlink_moved\0"),
         (0x4080, b"/etc/rename_src\0"),
@@ -2399,7 +2399,8 @@ fn proc_self_fd_reopen_keeps_original_object_and_guest_inode_after_unlink_and_re
         (0x4140, b"/etc/ro_lower\0"),
         (0x4180, b"/tmp/ro_replacement\0"),
         (0x41c0, b"\0"),
-        (0x4200, b"replacement-body!\n"),
+        (0x4200, b"rrrrrrrr"),
+        (0x4240, b"ZZ"),
     ];
     for (address, bytes) in strings {
         memory.write_bytes(address, bytes).unwrap();
@@ -2603,9 +2604,9 @@ fn proc_self_fd_reopen_keeps_original_object_and_guest_inode_after_unlink_and_re
             &mut dispatcher,
             &mut memory,
             WRITE,
-            [repl_fd as u64, 0x4200, 18, 0, 0, 0]
+            [repl_fd as u64, 0x4200, 8, 0, 0, 0]
         ),
-        18
+        8
     );
     let repl_ino = fd_fstat_ino(&mut dispatcher, &mut memory, repl_fd);
     assert_ne!(repl_ino, lower_ino_2);
@@ -2665,9 +2666,9 @@ fn proc_self_fd_reopen_keeps_original_object_and_guest_inode_after_unlink_and_re
             &mut dispatcher,
             &mut memory,
             WRITE,
-            [reopened2_rw as u64, 0x4200, 4, 0, 0, 0]
+            [reopened2_rw as u64, 0x4240, 2, 0, 0, 0]
         ),
-        4
+        2
     );
     let repl_check_fd = run(
         &mut dispatcher,
@@ -2682,7 +2683,7 @@ fn proc_self_fd_reopen_keeps_original_object_and_guest_inode_after_unlink_and_re
     );
     assert_eq!(
         read_fd(&mut dispatcher, &mut memory, repl_check_fd),
-        b"replacement-body!\n",
+        b"rrrrrrrr",
         "writing to reopened fd must not overwrite replacement file by path"
     );
     assert_eq!(
@@ -2750,9 +2751,9 @@ fn proc_self_fd_reopen_keeps_original_object_and_guest_inode_after_unlink_and_re
             &mut dispatcher,
             &mut memory,
             WRITE,
-            [repl3_fd as u64, 0x4200, 18, 0, 0, 0]
+            [repl3_fd as u64, 0x4200, 8, 0, 0, 0]
         ),
-        18
+        8
     );
     assert_eq!(
         run(
@@ -2812,6 +2813,161 @@ fn proc_self_fd_reopen_keeps_original_object_and_guest_inode_after_unlink_and_re
             &mut memory,
             CLOSE,
             [fd3 as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+}
+
+#[test]
+fn proc_self_fd_reopen_still_linked_lower_file_writable_copies_up() {
+    use carrick_abi::{LINUX_O_RDONLY, LINUX_O_RDWR};
+    const OPENAT: u64 = 56;
+    const CLOSE: u64 = 57;
+    const READ: u64 = 63;
+    const WRITE: u64 = 64;
+    const NEWFSTATAT: u64 = 79;
+    const FSTAT: u64 = 80;
+    let fdcwd = LINUX_AT_FDCWD as u64;
+
+    let lower = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(lower.path().join("etc")).unwrap();
+    std::fs::write(lower.path().join("etc/still_linked"), b"00-lower-body").unwrap();
+
+    let upper = tempfile::tempdir().unwrap();
+    let rootfs = RootFs::from_immutable_host_dir(lower.path()).unwrap();
+    let mut dispatcher = SyscallDispatcher::with_rootfs(rootfs);
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(upper.path()).unwrap(),
+    ));
+
+    let mut memory = LinearMemory::new(0x4000, vec![0; 0x3000]);
+    memory.write_bytes(0x4000, b"/etc/still_linked\0").unwrap();
+    memory.write_bytes(0x4040, b"XX").unwrap();
+    let proc_path_buf = 0x4100u64;
+    let stat_buf = 0x5000u64;
+    let read_buf = 0x5200u64;
+    let reporter = CompatReporter::default();
+
+    let run = |d: &mut SyscallDispatcher, m: &mut LinearMemory, nr: u64, args: [u64; 6]| match d
+        .dispatch(
+            &d.capture_one_task_context().unwrap(),
+            SyscallRequest::new(nr, SyscallArgs::from(args)),
+            m,
+            &reporter,
+        )
+        .unwrap()
+    {
+        DispatchOutcome::Returned { value } => value as i64,
+        DispatchOutcome::Errno { errno } => errno.guest_retval(),
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    let path_ino = |d: &mut SyscallDispatcher, m: &mut LinearMemory, path: u64| -> u64 {
+        assert_eq!(run(d, m, NEWFSTATAT, [fdcwd, path, stat_buf, 0, 0, 0]), 0);
+        let bytes = m
+            .read_bytes(stat_buf, core::mem::size_of::<carrick_abi::LinuxStat>())
+            .unwrap();
+        <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+            .unwrap()
+            .st_ino
+    };
+    let fd_fstat_ino = |d: &mut SyscallDispatcher, m: &mut LinearMemory, fd: i64| -> u64 {
+        assert_eq!(run(d, m, FSTAT, [fd as u64, stat_buf, 0, 0, 0, 0]), 0);
+        let bytes = m
+            .read_bytes(stat_buf, core::mem::size_of::<carrick_abi::LinuxStat>())
+            .unwrap();
+        <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+            .unwrap()
+            .st_ino
+    };
+
+    let lower_ino = path_ino(&mut dispatcher, &mut memory, 0x4000);
+    let ro_fd = run(
+        &mut dispatcher,
+        &mut memory,
+        OPENAT,
+        [fdcwd, 0x4000, LINUX_O_RDONLY, 0, 0, 0],
+    );
+    assert!(ro_fd >= 0, "open lower file O_RDONLY failed: {ro_fd}");
+    assert_eq!(fd_fstat_ino(&mut dispatcher, &mut memory, ro_fd), lower_ino);
+
+    let proc_path = format!("/proc/self/fd/{ro_fd}\0");
+    memory
+        .write_bytes(proc_path_buf, proc_path.as_bytes())
+        .unwrap();
+    let rw_fd = run(
+        &mut dispatcher,
+        &mut memory,
+        OPENAT,
+        [fdcwd, proc_path_buf, LINUX_O_RDWR, 0, 0, 0],
+    );
+    assert!(
+        rw_fd >= 0,
+        "writable reopen of still-linked lower file must copy up, got {rw_fd}"
+    );
+    assert_eq!(fd_fstat_ino(&mut dispatcher, &mut memory, rw_fd), lower_ino);
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            WRITE,
+            [rw_fd as u64, 0x4040, 2, 0, 0, 0]
+        ),
+        2
+    );
+
+    let check_fd = run(
+        &mut dispatcher,
+        &mut memory,
+        OPENAT,
+        [fdcwd, 0x4000, LINUX_O_RDONLY, 0, 0, 0],
+    );
+    assert!(check_fd >= 0);
+    assert_eq!(
+        fd_fstat_ino(&mut dispatcher, &mut memory, check_fd),
+        lower_ino
+    );
+    let n = run(
+        &mut dispatcher,
+        &mut memory,
+        READ,
+        [check_fd as u64, read_buf, 64, 0, 0, 0],
+    );
+    assert!(n >= 0, "read after copy-up write failed: {n}");
+    assert_eq!(
+        memory.read_bytes(read_buf, n as usize).unwrap(),
+        b"XX-lower-body",
+        "path must see write made through writable /proc/self/fd reopen"
+    );
+    // The immutable lower layer file on disk must remain untouched.
+    assert_eq!(
+        std::fs::read(lower.path().join("etc/still_linked")).unwrap(),
+        b"00-lower-body"
+    );
+
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [check_fd as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [rw_fd as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            CLOSE,
+            [ro_fd as u64, 0, 0, 0, 0, 0]
         ),
         0
     );
