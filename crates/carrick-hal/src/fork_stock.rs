@@ -1247,29 +1247,89 @@ pub fn take_fork_table_stock(
     if stock.len() < child.checked_add(parent)? {
         return None;
     }
-    let mut available = stock.clone();
-    available.sort_unstable_by_key(|page| page.address().raw());
-    if available.windows(2).any(|pair| pair[0] == pair[1]) {
+    // The stock is kept in address order: every success leaves it sorted,
+    // and a return appends a short tail. The stable sort merges that tail
+    // into the sorted run in place, so a loan costs a linear pass, never a
+    // clone and full sort of the stock (#3079). Order is not custody: a
+    // refusal below leaves the same pages, sorted.
+    sort_table_stock(stock);
+    if stock.windows(2).any(|pair| pair[0] == pair[1]) {
         return None;
     }
-    fn take_run(pages: &mut Vec<RootGpa>, count: usize) -> Option<Vec<RootGpa>> {
-        let start = pages.windows(count).position(|run| {
-            run.windows(2).all(|pair| {
-                pair[0].address().raw().checked_add(TABLE_PAGE_BYTES)
-                    == Some(pair[1].address().raw())
-            })
-        })?;
-        Some(pages.drain(start..start + count).collect())
-    }
-    let (child_tables, parent_tables) = if child >= parent {
-        let child_tables = take_run(&mut available, child)?;
-        (child_tables, take_run(&mut available, parent)?)
+    // Both runs are found before either is taken, so a refusal takes
+    // nothing. Removing the first run leaves no new contiguity (the stock
+    // holds each page once, in address order), so the second run is the
+    // first one wholly before or wholly after the first.
+    let (first, second) = if child >= parent {
+        (child, parent)
     } else {
-        let parent_tables = take_run(&mut available, parent)?;
-        (take_run(&mut available, child)?, parent_tables)
+        (parent, child)
     };
-    *stock = available;
-    Some((child_tables, parent_tables))
+    let a = first_contiguous_run(stock, first, None)?;
+    let b = first_contiguous_run(stock, second, Some(a..a + first))?;
+    let (low, high) = if a < b {
+        ((a, first), (b, second))
+    } else {
+        ((b, second), (a, first))
+    };
+    let high_run: Vec<RootGpa> = stock.drain(high.0..high.0 + high.1).collect();
+    let low_run: Vec<RootGpa> = stock.drain(low.0..low.0 + low.1).collect();
+    let (first_run, second_run) = if a < b {
+        (low_run, high_run)
+    } else {
+        (high_run, low_run)
+    };
+    Some(if child >= parent {
+        (first_run, second_run)
+    } else {
+        (second_run, first_run)
+    })
+}
+
+/// Put the table stock in address order in place. Stable, so a sorted
+/// stock with a short unsorted tail (pages returned since the last loan)
+/// is merged in linear time.
+fn sort_table_stock(stock: &mut [RootGpa]) {
+    if !stock.is_sorted_by_key(|page| page.address().raw()) {
+        stock.sort_by_key(|page| page.address().raw());
+    }
+}
+
+/// The index of the first run of `count` address-contiguous pages in the
+/// sorted `pages`, in one linear pass. A run never includes an index in
+/// `skip`.
+fn first_contiguous_run(
+    pages: &[RootGpa],
+    count: usize,
+    skip: Option<core::ops::Range<usize>>,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let mut start = 0;
+    let mut len = 0usize;
+    for (index, page) in pages.iter().enumerate() {
+        if skip.as_ref().is_some_and(|skip| skip.contains(&index)) {
+            len = 0;
+            continue;
+        }
+        let joins = len != 0
+            && pages[index - 1]
+                .address()
+                .raw()
+                .checked_add(TABLE_PAGE_BYTES)
+                == Some(page.address().raw());
+        if joins {
+            len += 1;
+        } else {
+            start = index;
+            len = 1;
+        }
+        if len == count {
+            return Some(start);
+        }
+    }
+    None
 }
 
 /// Take `count` table pages for an exec successor build, all or nothing. The
@@ -1281,8 +1341,10 @@ pub fn take_successor_table_runs(stock: &mut Vec<RootGpa>, count: usize) -> Opti
     if count == 0 || stock.len() < count {
         return None;
     }
-    let mut available = stock.clone();
-    available.sort_unstable_by_key(|page| page.address().raw());
+    // In place, as `take_fork_table_stock` does (#3079): a refusal below
+    // leaves the same pages, sorted.
+    sort_table_stock(stock);
+    let available = stock;
     if available.windows(2).any(|pair| pair[0] == pair[1]) {
         return None;
     }
@@ -1328,7 +1390,6 @@ pub fn take_successor_table_runs(stock: &mut Vec<RootGpa>, count: usize) -> Opti
     }
     let mut kept = keep.into_iter();
     available.retain(|_| kept.next().unwrap_or(true));
-    *stock = available;
     Some(taken)
 }
 
