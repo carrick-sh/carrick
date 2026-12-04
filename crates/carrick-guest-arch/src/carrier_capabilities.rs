@@ -341,21 +341,18 @@ impl CarrierCapabilities {
             1 => PrivateFileVenue::OwnerGrant,
             _ => PrivateFileVenue::HostEager,
         };
-        // SAFETY: every wire field has been checked and decoded above.
-        Some(unsafe {
-            Self::from_parts_unchecked(CarrierCapabilitiesInit {
-                executors,
-                cpu_count: CpuCount::new(cpus),
-                vcpu_budget: VcpuBudget::new(seats),
-                counter_frequency: CounterFrequency::new(freq),
-                process_fork,
-                exec_venue,
-                signal_delivery,
-                timer_delivery,
-                job_control,
-                cow_supply,
-                private_file_venue,
-            })
+        Some(Self {
+            executors,
+            cpu_count: CpuCount::new(cpus),
+            vcpu_budget: VcpuBudget::new(seats),
+            counter_frequency: CounterFrequency::new(freq),
+            process_fork,
+            exec_venue,
+            signal_delivery,
+            timer_delivery,
+            job_control,
+            cow_supply,
+            private_file_venue,
         })
     }
 

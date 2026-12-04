@@ -309,6 +309,14 @@
   ],
   "authority_debt_admissions": [
     {
+      "owner": "carrick_hal::carrier::CarrierTopology::capabilities",
+      "issue": 3592
+    },
+    {
+      "owner": "carrick_hal::carrier::stamp_carrier_capabilities",
+      "issue": 3592
+    },
+    {
       "owner": "carrick_vmm_soft::build_program::main",
       "issue": 671
     },
