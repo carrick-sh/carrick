@@ -3438,6 +3438,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         self.online_cpus.store(mask, Ordering::Release);
     }
 
+    /// Publish the online CPU mask from the once-only carrier stamp.
+    pub fn publish_stamped_carrier_topology(&self) -> Option<usize> {
+        let count = usize::from(self.carrier_capabilities()?.cpu_count().get().get());
+        self.publish_carrier_cpu_count(count);
+        Some(count)
+    }
+
     /// Online carrier CPUs, regardless of whether an executor is busy or idle.
     /// Unpublished topology is unavailable, including on a single-CPU carrier.
     pub fn carrier_affinity_mask(&self) -> Option<u64> {

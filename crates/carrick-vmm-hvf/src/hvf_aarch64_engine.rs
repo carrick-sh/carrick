@@ -567,7 +567,7 @@ fn publish_el1_carrier_capabilities(
     expected: Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities>,
 ) -> Result<carrick_core_abi::carrier_capabilities::CarrierCapabilities, TrapError> {
     let local_slot = carrick_sched_core::CarrierCapabilitiesSlot::new();
-    let slot = if image
+    let zone = if image
         .regions()
         .iter()
         .any(|region| region.start == carrick_mem::memory::LINUX_EL1_KERNEL_BASE)
@@ -583,10 +583,11 @@ fn publish_el1_carrier_capabilities(
             .cast::<carrick_el1_abi::ZoneTables>();
         // SAFETY: bring-up owns the stopped carrier's retained EL1 zone mapping.
         let zone = unsafe { &*zone };
-        zone.carrier_capabilities_slot()
+        Some(zone)
     } else {
-        &local_slot
+        None
     };
+    let slot = zone.map_or(&local_slot, |zone| zone.carrier_capabilities_slot());
     let branded =
         unsafe { carrick_hal::carrier::CarrierCapabilitiesSlot::<HvfCarrier>::from_raw(slot) };
     carrick_hal::carrier::stamp_carrier_capabilities::<HvfCarrier>(topology, &branded, counter)
@@ -594,6 +595,11 @@ fn publish_el1_carrier_capabilities(
     let record = slot.read().ok_or_else(|| {
         TrapError::Hypervisor("HVF capability stamp missing after publication".into())
     })?;
+    if let Some(zone) = zone {
+        zone.publish_stamped_carrier_topology().ok_or_else(|| {
+            TrapError::Hypervisor("HVF online topology missing after stamp".into())
+        })?;
+    }
     if expected.is_some_and(|old| old != record) {
         return Err(TrapError::Hypervisor(
             "HVF capability topology changed at exec".into(),
