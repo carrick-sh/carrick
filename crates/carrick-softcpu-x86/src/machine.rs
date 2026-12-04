@@ -210,76 +210,130 @@ impl<M: SoftMmuMemory> SoftMachine<M> {
 
     /// Like [`Self::step`], but returns from an HLT wait on a host kick.
     /// The caller publishes the kick predicate before notifying the APIC node.
+    ///
+    /// Parks the CPU's invalidation seat on return. A loop of blocks should use
+    /// [`Self::running`] (or [`Self::run`]) so block entry costs own-line loads
+    /// only instead of entering and parking the seat per block.
     pub fn step_with_kick(
         &mut self,
         host_kicked: &dyn Fn() -> bool,
     ) -> Result<Option<SoftMachineExit>, EmitError> {
-        let _ = self.cpu.poll_apic_timer();
+        self.running().step_with_kick(host_kicked)
+    }
 
-        let ctx = self.cpu.context();
+    /// Enter a multi-block execution session that keeps the CPU's invalidation
+    /// seat running across blocks and parks it on drop or before blocking in `HLT`.
+    pub fn running(&mut self) -> RunningMachine<'_, M> {
+        RunningMachine { machine: self }
+    }
+
+    /// Run up to `max_steps` basic blocks until a [`SoftMachineExit`] occurs.
+    pub fn run(&mut self, max_steps: usize) -> Result<SoftMachineExit, EmitError> {
+        let mut session = self.running();
+        for _ in 0..max_steps {
+            if let Some(exit) = session.step_with_kick(&|| false)? {
+                return Ok(exit);
+            }
+        }
+        let rip = session.context().rip;
+        Ok(SoftMachineExit::StepBudgetExhausted {
+            steps: max_steps,
+            rip,
+        })
+    }
+}
+
+/// Multi-block execution session over [`SoftMachine`]; keeps the CPU's
+/// invalidation seat entered across blocks and parks it on drop or before
+/// blocking in `HLT`.
+pub struct RunningMachine<'a, M: SoftMmuMemory> {
+    machine: &'a mut SoftMachine<M>,
+}
+
+impl<M: SoftMmuMemory> RunningMachine<'_, M> {
+    #[must_use]
+    pub fn context(&self) -> &SoftCpuContext {
+        self.machine.cpu.context()
+    }
+
+    /// Inject a fixed external interrupt `vector` into this machine's local APIC `IRR`.
+    pub fn inject_interrupt(&mut self, vector: u8) {
+        self.machine.cpu.inject_interrupt(vector);
+    }
+
+    /// Execute one basic block within this running session.
+    pub fn step_with_kick(
+        &mut self,
+        host_kicked: &dyn Fn() -> bool,
+    ) -> Result<Option<SoftMachineExit>, EmitError> {
+        let _ = self.machine.cpu.poll_apic_timer();
+
+        let ctx = self.machine.cpu.context();
         // IRR still latches at the deadline. Apply the grace only at CPU recognition
         // in CPL3. CPL0 and HLT must handle a ready timer at the usual boundary.
         let bypass_timer_grace = ctx.cpl != 3 || ctx.halted;
         if (ctx.rflags & RFLAGS_IF) != 0
             && !ctx.interrupt_shadow
             && let Some(vector) = self
+                .machine
                 .cpu
                 .context_mut()
                 .accept_eligible_apic_interrupt(bypass_timer_grace)
         {
-            self.cpu.context_mut().halted = false;
-            let _ = self.cpu.apic_node().take_kick();
-            if let Some(exit) =
-                deliver_external_interrupt(self.cpu.context_mut(), &mut self.mem, vector)
-            {
+            self.machine.cpu.context_mut().halted = false;
+            let _ = self.machine.cpu.apic_node().take_kick();
+            if let Some(exit) = deliver_external_interrupt(
+                self.machine.cpu.context_mut(),
+                &mut self.machine.mem,
+                vector,
+            ) {
                 return Ok(Some(exit));
             }
         }
 
-        if self.cpu.context().halted {
-            let next_rip = self.cpu.context().rip;
-            let rip = self.cpu.context().halted_rip;
+        if self.machine.cpu.context().halted {
+            let next_rip = self.machine.cpu.context().rip;
+            let rip = self.machine.cpu.context().halted_rip;
             return Ok(handle_cpu_exit(
-                &mut self.cpu,
-                &mut self.mem,
+                &mut self.machine.cpu,
+                &mut self.machine.mem,
                 SoftCpuExit::Hlt { rip, next_rip },
-                self.hlt_wait_timeout,
-                self.wait_for_armed_timer,
+                self.machine.hlt_wait_timeout,
+                self.machine.wait_for_armed_timer,
                 host_kicked,
             ));
         }
 
-        let cpl_before = self.cpu.context().cpl;
-        let exit = self.cpu.step_block(&mut self.mem)?;
+        let cpl_before = self.machine.cpu.context().cpl;
+        // SAFETY: `RunningMachine::drop` parks the seat on every exit or unwind,
+        // and `handle_cpu_exit` parks before blocking in `HLT`.
+        let exit = unsafe {
+            self.machine
+                .cpu
+                .step_block_in_run_polled(&mut self.machine.mem)
+        }?;
         if cpl_before == 3 {
             // A block ending in a syscall, software interrupt or fault also
             // consumes the budget. Kernel execution and user returns cannot reload it.
-            self.cpu.context_mut().lapic.account_user_block();
+            self.machine.cpu.context_mut().lapic.account_user_block();
         }
-        if let Some(clock) = self.cpu.context().msrs().clock() {
+        if let Some(clock) = self.machine.cpu.context().msrs().clock() {
             clock.account_block();
         }
         Ok(handle_cpu_exit(
-            &mut self.cpu,
-            &mut self.mem,
+            &mut self.machine.cpu,
+            &mut self.machine.mem,
             exit,
-            self.hlt_wait_timeout,
-            self.wait_for_armed_timer,
+            self.machine.hlt_wait_timeout,
+            self.machine.wait_for_armed_timer,
             host_kicked,
         ))
     }
+}
 
-    /// Run up to `max_steps` basic blocks until a [`SoftMachineExit`] occurs.
-    pub fn run(&mut self, max_steps: usize) -> Result<SoftMachineExit, EmitError> {
-        for _ in 0..max_steps {
-            if let Some(exit) = self.step()? {
-                return Ok(exit);
-            }
-        }
-        Ok(SoftMachineExit::StepBudgetExhausted {
-            steps: max_steps,
-            rip: self.cpu.context().rip,
-        })
+impl<M: SoftMmuMemory> Drop for RunningMachine<'_, M> {
+    fn drop(&mut self) {
+        self.machine.cpu.park_seat();
     }
 }
 
@@ -345,6 +399,9 @@ fn handle_cpu_exit<M: SoftMmuMemory>(
             if (cpu.context().rflags & RFLAGS_IF) == 0
                 || !cpu.context().has_deliverable_apic_interrupt()
             {
+                // Park the invalidation seat before blocking in HLT so concurrent
+                // retirements never wait on a halted vCPU.
+                cpu.park_seat();
                 wait_for_apic_event(cpu, hlt_wait_timeout, wait_for_armed_timer, host_kicked);
                 let _ = cpu.poll_apic_timer();
             }

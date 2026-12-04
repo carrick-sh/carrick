@@ -50,7 +50,7 @@ pub use cpu::{
 pub use cpuid::{CpuidAuthority, CpuidRegs, DEFAULT_TSC_HZ};
 pub use decode::{CflowKind, DecodedInsn, InsnClass, SensitiveOp, classify, gpr_index};
 pub use emit::{EmitError, EmittedBlock, JitStage, emit_block};
-pub use machine::{SoftMachine, SoftMachineExit};
+pub use machine::{RunningMachine, SoftMachine, SoftMachineExit};
 pub use mmu::{
     Access, AuthenticatedDescriptorWords, AuthenticatedGpa, Cpl, CpuAccessMode, DescriptorRefusal,
     DomainCompletion, ExtentEditError, ExtentRecord, ExtentTable, FrameGpa, GuestVa, HostVa,
