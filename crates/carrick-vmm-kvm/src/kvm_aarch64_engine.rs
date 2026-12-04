@@ -47,6 +47,17 @@ use crate::kvm_kicker::{KvmKickHandle, KvmKicker};
 /// existing run-elf loop's method set is unchanged.
 pub type KvmAarch64Engine = Aarch64EngineCore<KvmAarch64Vmm>;
 
+/// KVM's measured carrier inputs before the VM record is stamped.
+pub struct KvmArmCarrier;
+impl carrick_hal::carrier::CarrierBackend for KvmArmCarrier {
+    type Image = carrick_hal::carrier::El1Image;
+    const PROFILE: carrick_hal::carrier::CarrierProfile = KvmAarch64Vmm::PROFILE;
+    fn per_vm_vcpu_max(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::new(u32::try_from(crate::kvm::max_vcpus()).unwrap_or(u32::MAX))
+            .unwrap_or(core::num::NonZeroU32::MIN)
+    }
+}
+
 /// Bring up the guest from a freestanding ELF image and return an engine parked
 /// at the EL1 trampoline (the first `next_syscall` runs into EL0). Mirrors the
 /// x86 lane's `bring_up` → `X86EngineCore::from_parts`.

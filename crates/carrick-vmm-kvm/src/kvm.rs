@@ -31,6 +31,25 @@ use carrick_aarch64::Aarch64VcpuSnapshot;
 mod run_map;
 pub(crate) use run_map::{KvmRunMap, KvmVcpuFd, RawKvmExit};
 
+/// Fallback when KVM_CAP_MAX_VCPUS cannot be queried. The same measured
+/// ceiling now serves both KVM ISAs rather than an x86-only copy.
+const VCPU_BUDGET_FALLBACK: usize = 240;
+
+/// KVM_CAP_MAX_VCPUS is a per-VM hard cap reported by any /dev/kvm handle.
+pub(crate) fn max_vcpus() -> usize {
+    match Kvm::new() {
+        Ok(kvm) => {
+            let n = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus);
+            if n > 0 {
+                n as usize
+            } else {
+                VCPU_BUDGET_FALLBACK
+            }
+        }
+        Err(_) => VCPU_BUDGET_FALLBACK,
+    }
+}
+
 fn os_err(context: &str, e: impl std::fmt::Display) -> OsError {
     OsError::new(format!("kvm: {context}: {e}"))
 }

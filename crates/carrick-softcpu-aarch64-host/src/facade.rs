@@ -88,6 +88,17 @@ const OWNER: OwnerGeneration = OwnerGeneration::FIRST;
 pub const SOFT_ALIAS_GPA_BASE: u64 = 0x30_0000_0000;
 pub const SOFT_ALIAS_GPA_LIMIT: u64 = 0xFF_0000_0000;
 
+/// Soft AArch64 currently has one root execution seat.
+pub struct SoftArmCarrier;
+impl carrick_hal::carrier::CarrierBackend for SoftArmCarrier {
+    type Image = carrick_hal::carrier::El1Image;
+    const PROFILE: carrick_hal::carrier::CarrierProfile =
+        <SoftAarch64Vmm<HostBlockRunner> as Aarch64Vmm>::PROFILE;
+    fn per_vm_vcpu_max(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::MIN
+    }
+}
+
 /// Default soft-CPU block slice per `run_controlled` poll and total slice cap per exit.
 const DEFAULT_BLOCK_QUANTUM: u64 = 250_000;
 const DEFAULT_MAX_QUANTA_PER_EXIT: u64 = 400;

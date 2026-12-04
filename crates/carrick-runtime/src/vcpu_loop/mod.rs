@@ -975,7 +975,7 @@ fn cow_refault_watch_note(watch: &mut Option<CowRefaultWatch>, fault: CowRefault
 /// boundary (HVF and KVM ARM): a call the record refuses completes with
 /// counted `ENOSYS` before its mechanism (fork, image replacement, a timer or
 /// a handler install) runs, and the guest continues. The record is stamped
-/// from the backend's `IMPLEMENTED_POLICIES`, so the constant the backend
+/// from the backend's `CarrierProfile`, so the constant the backend
 /// declares is the one this branches on. No record (a carrier with no EL1
 /// zone) leaves the call to ordinary dispatch.
 fn refuse_by_carrier_record(
