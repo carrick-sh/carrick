@@ -110,13 +110,9 @@ impl CarrierTopology {
 /// Derive the guest's one topology answer from host facts and image capacity.
 pub fn carrier_topology<B: CarrierBackend>(backend: &B) -> CarrierTopology {
     let limits = HostCarrierLimits::new::<B::Image>(backend.per_vm_vcpu_max());
-    let count = if B::PROFILE.executors == ThreadExecutors::RootOnly {
-        1
-    } else {
-        carrick_host::host_facts::logical_cpu_count()
-            .min(super::MAX_GUEST_CPUS)
-            .min(usize::from(limits.image_cpu_capacity.get()))
-    };
+    let count = carrick_host::host_facts::logical_cpu_count()
+        .min(super::MAX_GUEST_CPUS)
+        .min(usize::from(limits.image_cpu_capacity.get()));
     let count = NonZeroU8::new(count as u8).unwrap_or(NonZeroU8::MIN);
     let budget = NonZeroU32::new(u32::from(count.get()).min(limits.per_vm_vcpu_max.get()))
         .unwrap_or(NonZeroU32::MIN);
