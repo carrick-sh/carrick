@@ -191,20 +191,20 @@ pub fn service_shootdowns() -> Result<(), ArchError> {
             return Err(ArchError::Unbound);
         }
         let live = current_address_owner(binding)?;
-        if live.root.address().raw() == root
-            && live.mm.raw().get() == mm_key
-            && live.generation.raw().get() == owner_generation
-        {
-            // SAFETY: PCID/PGE are rejected by hardware_live_root. Reloading
-            // the same CR3 drains every local non-global translation before
-            // the release acknowledgement becomes visible to the editor.
-            unsafe {
-                core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags))
-            }
-            binding
-                .last_seen_generation
-                .fetch_max(generation, Ordering::Release);
+        // A sender may replace an older request for another MM before this
+        // stopped member reenters. Its served generation still trails the
+        // newer request, but the old owner tuple is gone. Reload the member's
+        // current CR3 even when the latest tuple differs: this drains any
+        // translation retained from the overwritten request before it can
+        // acknowledge the newer generation or touch user memory.
+        // SAFETY: PCID/PGE are rejected by hardware_live_root; the live root
+        // is the current member's authenticated address owner.
+        unsafe {
+            core::arch::asm!("mov cr3, {}", in(reg) live.root.address().raw(), options(nostack, preserves_flags))
         }
+        binding
+            .last_seen_generation
+            .fetch_max(generation, Ordering::Release);
         request.served[slot].store(generation, Ordering::Release);
         request.ack[slot].store(generation, Ordering::Release);
     }
