@@ -260,6 +260,7 @@ fn production_kvm_boot_reuses_allocated_topology() {
                 "--nocapture",
             ])
             .env("CARRICK_BOOT_TOPOLOGY_CHILD", "1")
+            .env("RUST_TEST_THREADS", "1")
             .env("CARRICK_EXPOSED_CPUS", "1")
             .output()
             .expect("one-seat topology child");
@@ -274,6 +275,8 @@ fn production_kvm_boot_reuses_allocated_topology() {
     let topology =
         carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier);
     assert_eq!(topology.cpu_count().get().get(), 1);
+    // SAFETY: this exact-test child has one libtest worker, and measuring
+    // topology has not started any host threads.
     unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
     let carrier =
         Cpl0Carrier::boot_production_with_topology(physical_inventory(), 0x20_000, None, &topology)

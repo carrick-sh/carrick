@@ -2656,6 +2656,7 @@ mod tests {
                 std::process::Command::new(std::env::current_exe().expect("test executable"))
                     .args(["--exact", name, "--nocapture"])
                     .env(CHILD, "1")
+                    .env("RUST_TEST_THREADS", "1")
                     .env("CARRICK_EXPOSED_CPUS", "1")
                     .env("CARRICK_RUN_ID", "s1-kvm-runtime-topology")
                     .spawn()
@@ -2693,6 +2694,8 @@ mod tests {
 
         let carrier = crate::carrier::CarrierRuntime::new_explicit().expect("allocate carrier");
         assert_eq!(carrier.guest_cpu_count(), 1);
+        // SAFETY: this exact-test child has one libtest worker; the compiler
+        // child has exited, and CarrierRuntime allocation starts no threads.
         unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
         let mut spec = hvpatch_run_spec();
         spec.process.executable = elf.to_string_lossy().into_owned();
