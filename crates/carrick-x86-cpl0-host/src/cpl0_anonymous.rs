@@ -3405,6 +3405,22 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         Ok(())
     }
 
+    fn reuse_owes_shootdown(
+        &self,
+        context: carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+    ) -> bool {
+        let Some(pointer) = self.ram.host_ptr(
+            META_GPA + SHOOTDOWN_OFFSET,
+            std::mem::size_of::<ShootdownTable>(),
+        ) else {
+            return true;
+        };
+        // SAFETY: bootstrap initializes this retained, aligned atomic table
+        // before any CPU executes, and custody retains its RAM until teardown.
+        let table = unsafe { &*pointer.cast::<ShootdownTable>() };
+        table.owes_context_drain(context)
+    }
+
     pub(super) fn prepare_native_backing_grant(
         &mut self,
         execution: GrantExecution,
@@ -3596,6 +3612,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // must still name them live for it, at their exact GPA.
         if bytes.is_none()
             && window.host_backing.is_none()
+            && !self.reuse_owes_shootdown(execution.context)
             && let Some((handle, identity, gpa)) = self._vm.vacated_private(mm, len as usize)
             && crate::carrier_memory::inventory_window_live(
                 &*self.frame_inventory,
