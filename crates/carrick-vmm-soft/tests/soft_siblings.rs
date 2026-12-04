@@ -86,6 +86,36 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
 }
 
 #[test]
+fn soft_x86_production_boot_uses_topology_count() {
+    let carrier = SoftCarrier::boot(
+        inventory(),
+        SoftBootImage {
+            elf: PRODUCTION,
+            programs: [&[], &[]],
+            initial_extent_bytes: Some(0x20_000),
+            fixture_image: false,
+            ipc: None,
+        },
+        MAX_BLOCKS,
+    )
+    .expect("production soft CPL0 boot");
+    let expected = std::env::var("CARRICK_EXPOSED_CPUS")
+        .ok()
+        .map_or(2, |value| value.parse::<usize>().expect("CPU exposure"));
+    assert!(matches!(expected, 1 | 2));
+    assert_eq!(
+        carrier
+            .carrier_capabilities()
+            .expect("stamp")
+            .cpu_count()
+            .get()
+            .get() as usize,
+        expected
+    );
+    assert_eq!(Cpl0BootCarrier::cpu_count(&carrier), expected);
+}
+
+#[test]
 fn two_views_one_host_write_retranslates_both() {
     let program = [0xb8, 7, 0, 0, 0, 0xe7, 0x80, 0xeb, 0xf7];
     let mut carrier = SoftCarrier::boot(

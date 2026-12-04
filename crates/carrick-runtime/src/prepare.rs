@@ -744,6 +744,7 @@ fn assemble_kvm_root_pool(
     use carrick_kernel::kernel::objects::MigratableTaskState;
     use carrick_kernel::kernel::scheduler::{CpuAffinity, GuestCpuId, GuestCpuPolicy};
     let parts = machine.into_worker_parts(max_traps)?;
+    let cpu_count = parts.cpu_count();
     let (root_cpu, physical) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
     let physical = Arc::new(physical);
     let reporter = Arc::new(carrick_kernel::compat::CompatReporter::default());
@@ -754,7 +755,7 @@ fn assemble_kvm_root_pool(
         .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
     let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new_with_policy(
         Arc::clone(root_context.kernel()),
-        Arc::new(GuestCpuPolicy::new(2)),
+        Arc::new(GuestCpuPolicy::new(cpu_count)),
     ));
     let state = MigratableTaskState {
         cpu: GuestCpuState::X86_64V1(Arc::new(root_cpu.state().clone())),

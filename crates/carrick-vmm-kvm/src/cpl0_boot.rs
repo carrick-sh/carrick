@@ -296,7 +296,7 @@ impl ProductionRunContext {
 }
 
 pub struct Cpl0Carrier {
-    pub(crate) cpus: [KvmVcpu; 2],
+    pub(crate) cpus: Vec<KvmVcpu>,
     pub(crate) custody: KvmBootstrapCustody,
     /// The delta-free realtime calibration published at load, if any.
     realtime_host_off: Option<u64>,
@@ -763,37 +763,28 @@ impl Cpl0Carrier {
         let root_state = self
             .custody
             .worker_root_state(&carrick_x86::snapshot(&self.cpus[0])?)?;
-        let runs = [
-            self.production_run_context(0)?,
-            self.production_run_context(1)?,
-        ];
+        let runs = (0..self.cpus.len())
+            .map(|index| self.production_run_context(index))
+            .collect::<Result<Vec<_>, _>>()?;
         let shared_vm = self.custody.memory().vm().vm_handle();
         // The clock owner took its ring realtime word before the split.
         let Self {
-            cpus: [first, second],
+            cpus,
             custody,
             realtime_host_off: _,
         } = self;
         let children = crate::carrier_cpu::CarrierChildBindings::default();
-        let first = KvmCarrierCpu::from_production(
-            first,
-            crate::KvmVm::from_shared_vm(shared_vm.clone()),
-            LAYOUT,
-            runs[0].clone(),
-            children.clone(),
-        )?;
-        let second = KvmCarrierCpu::from_production(
-            second,
-            crate::KvmVm::from_shared_vm(shared_vm),
-            LAYOUT,
-            runs[1].clone(),
-            children,
-        )?;
-        Ok(ProductionWorkerParts::new(
-            [first, second],
-            custody,
-            root_state,
-        ))
+        let mut workers = [None, None];
+        for (index, (cpu, run)) in cpus.into_iter().zip(runs).enumerate() {
+            workers[index] = Some(KvmCarrierCpu::from_production(
+                cpu,
+                crate::KvmVm::from_shared_vm(shared_vm.clone()),
+                LAYOUT,
+                run,
+                children.clone(),
+            )?);
+        }
+        Ok(ProductionWorkerParts::new(workers, custody, root_state))
     }
 
     /// The guest MM owner supplies the executable and stack publication here.
@@ -877,6 +868,9 @@ impl Cpl0Carrier {
     /// Resume the published initial MM through the existing shared Linux
     /// personality. Only host-crossing calls leave CPL0 through FORWARD_PORT.
     fn start_initial_peer(&mut self, max_exits: usize) -> Result<(), TrapError> {
+        if self.cpus.len() == 1 {
+            return Ok(());
+        }
         // READY is a one-way physical boot receipt. Resuming a bounded run
         // preserves CPU1's native context; it must never initialize it twice.
         if self.custody.peer_ready() {
@@ -1111,11 +1105,12 @@ impl Cpl0Carrier {
             kernel_pod_storage,
             ..
         } = prepared;
-        let machine = CarrierMachine::from_memory(memory, 2).map_err(|e| fail(e.to_string()))?;
-        let (cpus, vm) = machine.into_parts();
-        let [mut a, mut b]: [KvmVcpu; 2] =
-            cpus.try_into().map_err(|_| fail("carrier vCPU count"))?;
-        for (index, cpu) in [&mut a, &mut b].into_iter().enumerate() {
+        let topology = carrick_hal::carrier::carrier_topology(&KvmX86Carrier);
+        let count = usize::from(topology.cpu_count().get().get());
+        let machine =
+            CarrierMachine::from_memory(memory, count).map_err(|e| fail(e.to_string()))?;
+        let (mut cpus, vm) = machine.into_parts();
+        for (index, cpu) in cpus.iter_mut().enumerate() {
             let state = BootCpuState::new(
                 plan.entry,
                 &boot,
@@ -1192,7 +1187,7 @@ impl Cpl0Carrier {
             }
         }
         let mut apic_ids = [0_u16; 2];
-        for (index, cpu) in [&a, &b].into_iter().enumerate() {
+        for (index, cpu) in cpus.iter().enumerate() {
             let khz = cpu
                 .fd()
                 .get_tsc_khz()
@@ -1237,7 +1232,7 @@ impl Cpl0Carrier {
             }
         }
         if hardware_interrupts {
-            if apic_ids[0] == apic_ids[1] {
+            if count == 2 && apic_ids[0] == apic_ids[1] {
                 return Err(fail("duplicate KVM xAPIC destination"));
             }
             let routes = ram
@@ -1247,7 +1242,7 @@ impl Cpl0Carrier {
             // SAFETY: stopped bootstrap initialized this retained table;
             // no guest or host reader exists before publication completes.
             let routes = unsafe { &*routes };
-            for (slot, encoded) in apic_ids.into_iter().enumerate() {
+            for (slot, encoded) in apic_ids.into_iter().take(count).enumerate() {
                 let apic = u8::try_from(encoded - 1)
                     .map_err(|_| fail("APIC ID outside xAPIC destination range"))?;
                 if !routes.publish(
@@ -1263,19 +1258,20 @@ impl Cpl0Carrier {
                 .host_ptr(META_GPA + BINDING_OFFSET, size_of::<CpuBinding>())
                 .ok_or_else(|| fail("carrier counter frequency backing"))?
                 .cast::<CpuBinding>();
-            let second = ram
-                .host_ptr(META_GPA + BINDING_OFFSET + STRIDE, size_of::<CpuBinding>())
-                .ok_or_else(|| fail("carrier peer counter frequency backing"))?
-                .cast::<CpuBinding>();
+            let second = (count == 2)
+                .then(|| ram.host_ptr(META_GPA + BINDING_OFFSET + STRIDE, size_of::<CpuBinding>()))
+                .flatten()
+                .map(|ptr| ptr.cast::<CpuBinding>());
             // SAFETY: both bindings were initialized in stopped retained RAM.
             let first = unsafe { (*first).tsc_hz.load(Ordering::Acquire) };
-            let second = unsafe { (*second).tsc_hz.load(Ordering::Acquire) };
+            let second = second.map_or(first, |ptr| unsafe {
+                (*ptr).tsc_hz.load(Ordering::Acquire)
+            });
             let hz = NonZeroU64::new(first)
                 .filter(|_| first == second)
                 .ok_or_else(|| fail("carrier counter frequency absent, zero or inconsistent"))?;
             carrick_guest_arch::CounterFrequency::new(hz)
         };
-        let topology = carrick_hal::carrier::carrier_topology(&KvmX86Carrier);
         let zone = ram
             .host_ptr(
                 META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
@@ -1284,12 +1280,15 @@ impl Cpl0Carrier {
             .ok_or_else(|| fail("carrier capability zone backing"))?
             .cast::<X86Cpl0Zone>();
         // SAFETY: the stopped carrier owns initialized, retained zone storage.
-        let slot = unsafe { &*zone }.carrier_capabilities_slot();
+        let raw_slot = unsafe { &*zone }.carrier_capabilities_slot();
+        let slot = unsafe {
+            carrick_hal::carrier::CarrierCapabilitiesSlot::<KvmX86Carrier>::from_raw(raw_slot)
+        };
         carrick_hal::carrier::stamp_carrier_capabilities::<KvmX86Carrier>(
-            &topology, slot, frequency,
+            &topology, &slot, frequency,
         )
         .map_err(|_| fail("carrier capabilities refused or already stamped before boot"))?;
-        let capabilities = slot
+        let capabilities = raw_slot
             .read()
             .ok_or_else(|| fail("carrier capability stamp missing"))?;
         let lifecycle = ram
@@ -1299,7 +1298,7 @@ impl Cpl0Carrier {
         // SAFETY: this stopped bootstrap owns the initialized root page.
         unsafe { &*lifecycle }.publish_thread_executors(capabilities.executors());
         Ok(Self {
-            cpus: [a, b],
+            cpus,
             custody: KvmBootstrapCustody::new(
                 vm,
                 ram,
@@ -2150,7 +2149,9 @@ impl Cpl0Carrier {
         let table = unsafe { self.custody.metadata::<ShootdownTable>(SHOOTDOWN_OFFSET) };
         let vm = &self.custody.memory().vm().vm;
         let execution = &self.custody.file_execution();
-        let [a, b] = &mut self.cpus;
+        let [a, b] = &mut self.cpus[..] else {
+            return Err(fail("paired fixture needs two vCPUs"));
+        };
         std::thread::scope(|scope| {
             let left = scope.spawn(|| first_result(a, &ram, stacks[0], table, 0, vm, execution));
             let right = scope.spawn(|| first_result(b, &ram, stacks[1], table, 1, vm, execution));
@@ -2260,7 +2261,9 @@ impl Cpl0Carrier {
         let table = unsafe { self.custody.metadata::<ShootdownTable>(SHOOTDOWN_OFFSET) };
         let vm = &self.custody.memory().vm().vm;
         let execution = &self.custody.file_execution();
-        let [a, b] = &mut self.cpus;
+        let [a, b] = &mut self.cpus[..] else {
+            return Err(fail("paired fixture needs two vCPUs"));
+        };
         let (editor_cpu, reader_cpu) = if editor == 0 { (a, b) } else { (b, a) };
         if hold_mode != carrick_x86::cpl0_entry::FIXTURE_HOLD_NONE {
             table.fixture_hold_ipi.store(hold_mode, Ordering::Release);

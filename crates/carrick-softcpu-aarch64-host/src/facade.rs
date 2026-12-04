@@ -115,15 +115,17 @@ pub fn soft_carrier_capabilities()
         .ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))
 }
 
-fn soft_stamped_slot() -> Result<carrick_hal::carrier::CarrierCapabilitiesSlot, TrapError> {
+fn soft_stamped_slot() -> Result<carrick_sched_core::CarrierCapabilitiesSlot, TrapError> {
     let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
         TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
     })?;
     let topology = carrick_hal::carrier::carrier_topology(&SoftArmCarrier);
-    let slot = carrick_hal::carrier::CarrierCapabilitiesSlot::new();
+    let slot = carrick_sched_core::CarrierCapabilitiesSlot::new();
+    let branded =
+        unsafe { carrick_hal::carrier::CarrierCapabilitiesSlot::<SoftArmCarrier>::from_raw(&slot) };
     carrick_hal::carrier::stamp_carrier_capabilities::<SoftArmCarrier>(
         &topology,
-        &slot,
+        &branded,
         carrick_guest_arch::CounterFrequency::new(frequency),
     )
     .map_err(|error| TrapError::Hypervisor(format!("soft capability stamp: {error:?}")))?;
@@ -3502,7 +3504,7 @@ where
                 "soft carrier capability zone unavailable before EL1 boot".into(),
             ));
         }
-        let local_slot = carrick_hal::carrier::CarrierCapabilitiesSlot::new();
+        let local_slot = carrick_sched_core::CarrierCapabilitiesSlot::new();
         let slot = if let Some(zone) = zone {
             // SAFETY: the boot image owns this retained zone and no guest has run.
             unsafe { &*zone }.carrier_capabilities_slot()
@@ -3510,9 +3512,12 @@ where
             &local_slot
         };
         let topology = carrick_hal::carrier::carrier_topology(&SoftArmCarrier);
+        let branded = unsafe {
+            carrick_hal::carrier::CarrierCapabilitiesSlot::<SoftArmCarrier>::from_raw(slot)
+        };
         carrick_hal::carrier::stamp_carrier_capabilities::<SoftArmCarrier>(
             &topology,
-            slot,
+            &branded,
             carrick_guest_arch::CounterFrequency::new(
                 core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).unwrap_or(core::num::NonZeroU64::MIN),
             ),

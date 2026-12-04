@@ -2306,6 +2306,7 @@ impl Scanner<'_> {
                 | "publish_carrier_capabilities_unchecked"
                 | "encode_carrier_capabilities_slot"
                 | "decode_from_wire"
+                | "impl_CarrierBackend"
         ) {
             return;
         }
@@ -2786,6 +2787,19 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         self.current_owner = previous_owner
             .as_ref()
             .map(|parent| format!("{parent}::{name}"));
+        if item.trait_.as_ref().is_some_and(|(_, path, _)| {
+            path.segments
+                .last()
+                .is_some_and(|segment| segment.ident == "CarrierBackend")
+        }) {
+            self.census.capability_mints.push(ApiSite {
+                file: self.file.clone(),
+                line: item.span().start().line,
+                owner: format!("{}::{name}", self.prefix()),
+                operation: "carrier_capability_mint:impl_CarrierBackend".into(),
+                lane: self.lane(),
+            });
+        }
         visit::visit_item_impl(self, item);
         self.implementation = previous;
         self.implementation_type = previous_type;

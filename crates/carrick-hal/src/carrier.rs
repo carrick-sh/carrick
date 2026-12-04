@@ -6,7 +6,7 @@ use carrick_guest_arch::carrier_capabilities::{
     CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, ImplementedPolicies, PolicyConflict,
     ThreadExecutors, VcpuBudget,
 };
-pub use carrick_sched_core::CarrierCapabilitiesSlot;
+use carrick_sched_core::CarrierCapabilitiesSlot as RawCarrierCapabilitiesSlot;
 
 /// Rows a carrier's production paths implement. The policy fields are the
 /// existing K2 implementation declaration, kept beside the backend code.
@@ -67,6 +67,32 @@ pub trait CarrierBackend {
     fn per_vm_vcpu_max(&self) -> NonZeroU32;
 }
 
+/// A stopped or locally staged capability slot bound to its backend owner.
+/// The raw ABI storage remains in the shared zone; this brand has no wire size.
+/// Safe code cannot turn an unrelated image slot into backend authority:
+/// ```compile_fail,E0133
+/// use carrick_hal::carrier::{CarrierBackend, CarrierCapabilitiesSlot};
+/// use carrick_sched_core::CarrierCapabilitiesSlot as RawSlot;
+/// fn forge<B: CarrierBackend>(raw: &RawSlot) {
+///     let _ = CarrierCapabilitiesSlot::<B>::from_raw(raw);
+/// }
+/// ```
+pub struct CarrierCapabilitiesSlot<'a, B: CarrierBackend> {
+    raw: &'a RawCarrierCapabilitiesSlot,
+    backend: core::marker::PhantomData<fn() -> B>,
+}
+impl<'a, B: CarrierBackend> CarrierCapabilitiesSlot<'a, B> {
+    /// # Safety
+    /// The caller must own this stopped backend's retained slot, or a local
+    /// staging slot that will be copied into this backend's image.
+    pub unsafe fn from_raw(raw: &'a RawCarrierCapabilitiesSlot) -> Self {
+        Self {
+            raw,
+            backend: core::marker::PhantomData,
+        }
+    }
+}
+
 /// Immutable guest CPU count and executor budget for one carrier.
 /// ```compile_fail,E0451
 /// use carrick_hal::carrier::{CarrierBackend, CarrierTopology};
@@ -112,7 +138,8 @@ pub fn carrier_topology<B: CarrierBackend>(backend: &B) -> CarrierTopology<B> {
     let limits = HostCarrierLimits::new::<B::Image>(backend.per_vm_vcpu_max());
     let count = carrick_host::host_facts::logical_cpu_count()
         .min(super::MAX_GUEST_CPUS)
-        .min(usize::from(limits.image_cpu_capacity.get()));
+        .min(usize::from(limits.image_cpu_capacity.get()))
+        .min(limits.per_vm_vcpu_max.get() as usize);
     let count = NonZeroU8::new(count as u8).unwrap_or(NonZeroU8::MIN);
     let budget = NonZeroU32::new(u32::from(count.get()).min(limits.per_vm_vcpu_max.get()))
         .unwrap_or(NonZeroU32::MIN);
@@ -143,22 +170,22 @@ pub enum CapabilityConflict {
 /// ```compile_fail,E0308
 /// use carrick_hal::carrier::{stamp_carrier_capabilities, CarrierBackend, CarrierCapabilitiesSlot, CarrierTopology};
 /// use carrick_guest_arch::CounterFrequency;
-/// fn wrong_backend<A: CarrierBackend, B: CarrierBackend>(topology: &CarrierTopology<A>, slot: &CarrierCapabilitiesSlot, counter: CounterFrequency) {
+/// fn wrong_backend<A: CarrierBackend, B: CarrierBackend>(topology: &CarrierTopology<A>, slot: &CarrierCapabilitiesSlot<'_, B>, counter: CounterFrequency) {
 ///     let _ = stamp_carrier_capabilities::<B>(topology, slot, counter);
 /// }
 /// ```
 pub fn stamp_carrier_capabilities<B: CarrierBackend>(
     topology: &CarrierTopology<B>,
-    slot: &CarrierCapabilitiesSlot,
+    slot: &CarrierCapabilitiesSlot<'_, B>,
     counter: CounterFrequency,
 ) -> Result<(), CapabilityConflict> {
     let record = topology.capabilities(counter);
     record
         .admit(B::PROFILE.policies)
         .map_err(CapabilityConflict::Policy)?;
-    match slot.read() {
+    match slot.raw.read() {
         // SAFETY: the HAL mint owns the stopped or local staging slot.
-        None if unsafe { slot.publish_carrier_capabilities_unchecked(record) } => Ok(()),
+        None if unsafe { slot.raw.publish_carrier_capabilities_unchecked(record) } => Ok(()),
         Some(existing) if !<B::Image as CarrierImage>::EXACT_POLICIES && existing == record => {
             Ok(())
         }
@@ -206,7 +233,8 @@ mod tests {
     #[test]
     fn cpl0_slot_stamps_once_and_retains_high_counter_bits() {
         let topology = carrier_topology(&Cpl0);
-        let slot = CarrierCapabilitiesSlot::new();
+        let raw = RawCarrierCapabilitiesSlot::new();
+        let slot = unsafe { CarrierCapabilitiesSlot::<Cpl0>::from_raw(&raw) };
         let counter = CounterFrequency::new(
             core::num::NonZeroU64::new(0x8000_0000_0000_0001).unwrap_or(core::num::NonZeroU64::MIN),
         );
@@ -214,7 +242,7 @@ mod tests {
             stamp_carrier_capabilities::<Cpl0>(&topology, &slot, counter),
             Ok(())
         );
-        let record = slot.read().expect("published record");
+        let record = raw.read().expect("published record");
         assert_eq!(record.cpu_count(), topology.cpu_count());
         assert_eq!(record.vcpu_budget(), topology.vcpu_budget());
         assert_eq!(record.counter_frequency(), counter);
@@ -230,7 +258,8 @@ mod tests {
     #[test]
     fn el1_same_record_is_idempotent_but_changed_counter_conflicts() {
         let topology = carrier_topology(&El1);
-        let slot = CarrierCapabilitiesSlot::new();
+        let raw = RawCarrierCapabilitiesSlot::new();
+        let slot = unsafe { CarrierCapabilitiesSlot::<El1>::from_raw(&raw) };
         let first = CounterFrequency::new(core::num::NonZeroU64::MIN);
         let changed = CounterFrequency::new(
             core::num::NonZeroU64::new(3).unwrap_or(core::num::NonZeroU64::MIN),
