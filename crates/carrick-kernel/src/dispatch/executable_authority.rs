@@ -29,6 +29,7 @@ enum ExecutableBacking {
         file: std::fs::File,
         device: u64,
         inode: u64,
+        guest_ino: Option<u64>,
     },
     SharedObject(Arc<carrick_vfs::fs_backend::SharedFileObject>),
     SharedBytes(Arc<[u8]>),
@@ -281,6 +282,14 @@ impl ExecSource {
     }
 
     pub fn host(file: std::fs::File, resolved_path: String) -> io::Result<Self> {
+        Self::host_with_guest_ino(file, resolved_path, None)
+    }
+
+    pub fn host_with_guest_ino(
+        file: std::fs::File,
+        resolved_path: String,
+        guest_ino: Option<u64>,
+    ) -> io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
@@ -296,6 +305,7 @@ impl ExecSource {
                 file,
                 device: metadata.dev(),
                 inode: metadata.ino(),
+                guest_ino,
             }),
             resolved_path,
             mode: guest_mode.unwrap_or(metadata.mode() as u32 & 0o7777),
@@ -312,7 +322,7 @@ impl ExecSource {
         use super::fd_table::OpenDescription;
         use std::os::fd::AsFd;
         enum Opened {
-            Host(super::fd_table::HostFdRef, String),
+            Host(super::fd_table::HostFdRef, String, Option<u64>),
             Memory { path: String, mode: u32 },
         }
         if !description
@@ -335,10 +345,14 @@ impl ExecSource {
         let opened = description
             .inspect_kind(|open| match open {
                 OpenDescription::HostFile {
-                    host_fd, metadata, ..
+                    base,
+                    host_fd,
+                    metadata,
+                    ..
                 } => Ok(Opened::Host(
                     host_fd.clone(),
                     metadata.path.to_string_lossy().into_owned(),
+                    base.guest_ino(),
                 )),
                 OpenDescription::File { path, metadata, .. } => Ok(Opened::Memory {
                     path: path.clone(),
@@ -348,14 +362,18 @@ impl ExecSource {
             })
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))??;
         match opened {
-            Opened::Host(file, path) => {
+            Opened::Host(file, path, guest_ino) => {
                 // An initial delegation may have passed its mapping-count
                 // check before retain_mapping acquired custody. Inspection
                 // waits for that publisher's backing guard; recall again
                 // after it releases the guard, before fstat or file reads.
                 // The retained mapping rejects every later delegation.
                 crate::el1_delegation::recall_if_delegated(&description);
-                Self::host(file.as_fd().try_clone_to_owned()?.into(), path)
+                Self::host_with_guest_ino(
+                    file.as_fd().try_clone_to_owned()?.into(),
+                    path,
+                    guest_ino,
+                )
             }
             Opened::Memory { path, mode } => Ok(Self {
                 backing: Arc::new(
@@ -554,6 +572,13 @@ impl ExecSource {
     pub(crate) fn host_fd(&self) -> Option<i32> {
         match self.backing.as_ref() {
             ExecutableBacking::HostFile { file, .. } => Some(file.as_raw_fd()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn guest_ino(&self) -> Option<u64> {
+        match self.backing.as_ref() {
+            ExecutableBacking::HostFile { guest_ino, .. } => *guest_ino,
             _ => None,
         }
     }

@@ -464,6 +464,10 @@ pub(crate) struct OpenDescriptionBase {
     exec_source: Option<Arc<crate::dispatch::executable_authority::ExecSource>>,
     fs_identity: Option<carrick_vfs::FsIdentity>,
     inode: Option<carrick_vfs::InodeIdentity>,
+    /// Pinned guest `st_ino` for a copied-up upper file, captured at open time
+    /// from the VFS origin map so `fstat` keeps the same guest inode across
+    /// `unlink` and rename-over.
+    guest_ino: Option<u64>,
     /// SO_RCVTIMEO: bounds a blocking recv on this socket. None = block forever.
     recv_timeout: Option<Duration>,
     /// SO_SNDTIMEO: bounds a blocking send on this socket. None = block forever.
@@ -562,6 +566,7 @@ impl OpenDescriptionBase {
             exec_source: None,
             fs_identity: None,
             inode: None,
+            guest_ino: None,
             so_reuseaddr: false,
             so_reuseport: false,
             ipv6_v6only: false,
@@ -605,6 +610,15 @@ impl OpenDescriptionBase {
 
     pub(crate) fn with_inode(mut self, inode: carrick_vfs::InodeIdentity) -> Self {
         self.inode = Some(inode);
+        self
+    }
+
+    pub(crate) fn guest_ino(&self) -> Option<u64> {
+        self.guest_ino
+    }
+
+    pub(crate) fn with_guest_ino(mut self, guest_ino: u64) -> Self {
+        self.guest_ino = Some(guest_ino);
         self
     }
 
@@ -3744,6 +3758,9 @@ pub(super) enum OpenStatSource {
         /// [`HostFdRef::view`]) — valid while the caller's `OpenFile` clone
         /// keeps the description alive.
         host_fd: HostFd,
+        /// Pinned guest `st_ino` from open time, if this host file was copied
+        /// up from the immutable lower.
+        guest_ino: Option<u64>,
         // Snapshot the scalar fallback while the description is locked. The
         // normal host-fstat path needs no owned path or metadata allocation.
         fallback: StatRecord,
@@ -3891,9 +3908,13 @@ impl OpenDescription {
                 fallback: StatRecord::from_metadata(metadata),
             },
             OpenDescription::HostFile {
-                host_fd, metadata, ..
+                base,
+                host_fd,
+                metadata,
+                ..
             } => OpenStatSource::HostFile {
                 host_fd: host_fd.view(),
+                guest_ino: base.guest_ino(),
                 fallback: StatRecord::from_metadata(metadata),
             },
             OpenDescription::SyntheticFile { path, contents, .. } => {
@@ -3922,6 +3943,7 @@ impl OpenDescription {
                     };
                     return OpenStatSource::HostFile {
                         host_fd: HostFd(fd),
+                        guest_ino: executable.source().guest_ino(),
                         fallback: StatRecord::from_metadata(&RootFsMetadata {
                             path: std::path::PathBuf::from(executable.display_path()),
                             kind: RootFsEntryKind::File,

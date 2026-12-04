@@ -163,6 +163,7 @@ mod serial_host {
                 host_fd,
                 metadata,
                 writable,
+                ..
             } = self
                 .fs
                 .rootfs_vfs
