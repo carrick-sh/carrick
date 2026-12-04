@@ -937,6 +937,7 @@ test-soft-x86 *ARGS:
         {{_admit}} {{_cargo}} test --release --locked --no-fail-fast $selection "$@" </dev/null || red+=("$selection")
     done <<< "$selections"
     {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" -- --skip serial_host </dev/null || red+=("x86_kvm_run")
+    env RUST_TEST_THREADS=1 {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" serial_host </dev/null || red+=("x86_kvm_run (serial_host)")
     if [ "${#red[@]}" -ne 0 ]; then
         printf 'test-soft-x86: red soft-x86 selection: %s\n' "${red[@]}" >&2
         exit 1
