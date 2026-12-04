@@ -4632,4 +4632,69 @@ mod tests {
         assert_eq!(st3.uid, carrick_abi::NsUid::new(1001));
         assert_eq!(st3.gid, carrick_abi::NsGid::new(1002));
     }
+
+    #[test]
+    fn rename_lower_file_replaces_upper_atomically_and_preserves_symlink_and_mode() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let lower = tempfile::tempdir().unwrap();
+        let upper = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(lower.path().join("etc")).unwrap();
+        std::fs::write(lower.path().join("etc/exec.sh"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            lower.path().join("etc/exec.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(lower.path().join("etc/over_link"), b"from-lower\n").unwrap();
+        std::os::unix::fs::symlink("exec.sh", lower.path().join("etc/lower_sym")).unwrap();
+
+        let mut vfs =
+            RootFsVfs::with_rootfs(RootFs::from_immutable_host_dir(lower.path()).unwrap());
+        vfs.set_overlay(Box::new(HostFsBackend::from_path(upper.path()).unwrap()));
+
+        // Existing upper file with an open fd must not be clobbered in-place.
+        vfs.set_file_contents("/etc/existing_upper", b"old-upper\n".to_vec())
+            .unwrap();
+        let (old_fd, old_st, _, _) = vfs.dentry_fast_open("/etc/existing_upper", false).unwrap();
+        let src_st = vfs.dentry_stat("/etc/exec.sh", false).unwrap();
+        assert_eq!(src_st.mode & 0o777, 0o755);
+
+        vfs.rename_with_flags("/etc/exec.sh", "/etc/existing_upper", false)
+            .unwrap();
+        assert!(vfs.dentry_stat("/etc/exec.sh", false).is_err());
+        let after_st = vfs.dentry_stat("/etc/existing_upper", false).unwrap();
+        assert_eq!(after_st.ino, src_st.ino);
+        assert_ne!(after_st.ino, old_st.ino);
+        assert_eq!(after_st.mode & 0o777, 0o755);
+        // The pre-existing open fd still reads the old upper file's bytes.
+        let mut old_file = std::fs::File::from(old_fd);
+        let mut old_body = Vec::new();
+        old_file.read_to_end(&mut old_body).unwrap();
+        assert_eq!(old_body, b"old-upper\n");
+
+        // Renaming a lower file over an existing upper symlink succeeds (no ELOOP).
+        vfs.symlink("dangling-target", "/etc/upper_sym").unwrap();
+        let over_src_st = vfs.dentry_stat("/etc/over_link", false).unwrap();
+        vfs.rename_with_flags("/etc/over_link", "/etc/upper_sym", false)
+            .unwrap();
+        let over_after_st = vfs.dentry_stat("/etc/upper_sym", false).unwrap();
+        assert_eq!(over_after_st.kind, RootFsEntryKind::File);
+        assert_eq!(over_after_st.ino, over_src_st.ino);
+
+        // Renaming a lower symlink preserves its target and st_ino.
+        let sym_before = vfs.dentry_stat("/etc/lower_sym", false).unwrap();
+        assert_eq!(sym_before.kind, RootFsEntryKind::Symlink);
+        vfs.rename_with_flags("/etc/lower_sym", "/etc/lower_sym.moved", false)
+            .unwrap();
+        assert!(vfs.dentry_stat("/etc/lower_sym", false).is_err());
+        let sym_after = vfs.dentry_stat("/etc/lower_sym.moved", false).unwrap();
+        assert_eq!(sym_after.kind, RootFsEntryKind::Symlink);
+        assert_eq!(sym_after.ino, sym_before.ino);
+        assert_eq!(
+            vfs.dentry_readlink("/etc/lower_sym.moved").unwrap(),
+            "exec.sh"
+        );
+    }
 }

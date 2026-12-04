@@ -10528,3 +10528,70 @@ fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
             .is_none()
     );
 }
+
+/// #3590: production x86_64 CPL0 root over a layered host root (immutable
+/// lower under writable host upper) renames lower files in all three cases
+/// (same directory, across directories, and over an existing lower file),
+/// preserving content and guest `st_ino` (via `newfstatat` and `fstat`) and
+/// leaving the immutable lower untouched.
+#[test]
+fn serial_host_root_renames_lower_file_and_keeps_inode() {
+    let lower = tempfile::tempdir().expect("lower root");
+    std::fs::create_dir_all(lower.path().join("etc")).expect("lower /etc");
+    std::fs::create_dir_all(lower.path().join("usr/share/base-files")).expect("lower base-files");
+    std::fs::create_dir_all(lower.path().join("tmp")).expect("lower /tmp");
+    std::fs::write(lower.path().join("etc/debian_version"), b"13.8\n").expect("debian_version");
+    std::fs::write(
+        lower.path().join("usr/share/base-files/profile"),
+        b"profile-body\n",
+    )
+    .expect("profile");
+    std::fs::write(
+        lower.path().join("usr/share/base-files/src_over"),
+        b"winner-body\n",
+    )
+    .expect("src_over");
+    std::fs::write(
+        lower.path().join("usr/share/base-files/dst_over"),
+        b"loser-body\n",
+    )
+    .expect("dst_over");
+    let upper = tempfile::tempdir().expect("upper scratch");
+    let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path())
+        .expect("immutable image rootfs");
+    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::with_rootfs(rootfs);
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(upper.path()).expect("host upper"),
+    ));
+    let elf = native_exit_fixture_with_flags("native_lower_file_rename.S", &[]);
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+    let outcome = kvm_pool_fixture::try_run_program_with_dispatcher(
+        &program,
+        128,
+        ROOT_AFFINITY_LOADED,
+        |_| {},
+        dispatcher,
+    )
+    .expect("production lower-file rename runtime");
+    let failed = outcome
+        .run
+        .stderr
+        .get(..8)
+        .map(|raw| i64::from_le_bytes(raw.try_into().expect("8 bytes")));
+    assert_eq!(
+        (outcome.run.exit_code, failed),
+        (0, None),
+        "failed step and result: {:?}",
+        outcome.run
+    );
+    assert_eq!(
+        String::from_utf8(outcome.run.stdout.clone()).expect("utf8 stdout"),
+        "13.8\nwinner-body\n"
+    );
+    assert!(!outcome.run.trap_limit_hit);
+    assert!(lower.path().join("etc/debian_version").exists());
+    assert_eq!(
+        std::fs::read(lower.path().join("usr/share/base-files/dst_over")).expect("lower dst"),
+        b"loser-body\n"
+    );
+}
