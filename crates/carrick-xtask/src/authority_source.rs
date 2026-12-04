@@ -843,6 +843,7 @@ fn contains_authority_tokens(
                 || matches!(
                     name.as_str(),
                     "from_parts_unchecked"
+                        | "CarrierBackend"
                         | "publish_carrier_capabilities_unchecked"
                         | "encode_carrier_capabilities_slot"
                         | "decode_from_wire"
