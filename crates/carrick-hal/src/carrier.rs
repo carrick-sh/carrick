@@ -170,6 +170,7 @@ pub fn carrier_topology<B: CarrierBackend>(backend: &B) -> CarrierTopology<B> {
 pub enum CapabilityConflict {
     Policy(PolicyConflict),
     AlreadyStamped,
+    InvalidInheritedRecord,
 }
 
 /// Mint, admit, and stamp on the actual retained zone before guest entry.
@@ -198,6 +199,30 @@ pub fn stamp_carrier_capabilities<B: CarrierBackend>(
     record
         .admit(B::PROFILE.policies)
         .map_err(CapabilityConflict::Policy)?;
+    publish_record::<B>(record, slot)
+}
+
+/// Re-stamp a successor from the same carrier's retained record. Exec must not
+/// sample host exposure a second time after the carrier's topology was minted.
+pub fn restamp_carrier_capabilities<B: CarrierBackend>(
+    record: CarrierCapabilities,
+    slot: &CarrierCapabilitiesSlot<'_, B>,
+) -> Result<(), CapabilityConflict> {
+    if record.executors() != B::PROFILE.executors
+        || record.vcpu_budget().get().get() != u32::from(record.cpu_count().get().get())
+    {
+        return Err(CapabilityConflict::InvalidInheritedRecord);
+    }
+    record
+        .admit(B::PROFILE.policies)
+        .map_err(CapabilityConflict::Policy)?;
+    publish_record::<B>(record, slot)
+}
+
+fn publish_record<B: CarrierBackend>(
+    record: CarrierCapabilities,
+    slot: &CarrierCapabilitiesSlot<'_, B>,
+) -> Result<(), CapabilityConflict> {
     match slot.raw.read() {
         // SAFETY: the HAL mint owns the stopped or local staging slot.
         None if unsafe { slot.raw.publish_carrier_capabilities_unchecked(record) } => Ok(()),
