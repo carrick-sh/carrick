@@ -404,6 +404,27 @@ impl<'a> FsView<'a> {
                 .unwrap_or_default()
             }),
         };
+        if self.fs.rootfs_vfs.has_origin_inodes() {
+            let prefix = dir_path.trim_end_matches('/');
+            for entry in &mut entries {
+                if let Some(guest_ino) = self.fs.rootfs_vfs.guest_ino_for_upper_ino(entry.ino) {
+                    let child_path = if prefix.is_empty() {
+                        format!("/{}", entry.name)
+                    } else {
+                        format!("{prefix}/{}", entry.name)
+                    };
+                    if self
+                        .fs
+                        .rootfs_vfs
+                        .overlay
+                        .lookup_kind(&child_path)
+                        .is_some()
+                    {
+                        entry.ino = guest_ino;
+                    }
+                }
+            }
+        }
         self.inject_mount_dir_entries(dir_path, &mut entries);
         if entries.first().map(|e| e.name.as_str()) != Some(".") {
             let mut full = Vec::with_capacity(entries.len() + 2);
@@ -874,19 +895,19 @@ impl<'a> FsView<'a> {
 
     fn native_rename_source_supported(&self, path: &str) -> bool {
         // Native callers have no indexed host FileTable or mutable TaskFs
-        // row here. Only physical non-directory rootfs names need neither.
-        self.fs.rootfs_vfs.overlay.serves_dentry_cache()
-            && self
-                .fs
-                .rootfs_vfs
-                .overlay
-                .real_stat(path, true)
-                .is_some_and(|metadata| {
-                    matches!(
-                        metadata.kind,
-                        RootFsEntryKind::File | RootFsEntryKind::Symlink
-                    )
-                })
+        // row here. Physical non-directory rootfs names (upper or lower)
+        // need neither; symlinks whose target is a directory still take
+        // the directory-rename path.
+        if !self.fs.rootfs_vfs.overlay.serves_dentry_cache() {
+            return false;
+        }
+        match self.layered_lstat(path) {
+            Ok(md) if md.kind == RootFsEntryKind::File => true,
+            Ok(md) if md.kind == RootFsEntryKind::Symlink => !self
+                .layered_metadata(path)
+                .is_ok_and(|target| target.kind == RootFsEntryKind::Directory),
+            _ => false,
+        }
     }
 
     pub(in crate::dispatch) fn mkdir_path(

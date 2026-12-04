@@ -389,6 +389,34 @@ impl RootFsVfs {
             .stat(path, follow, &*self.overlay, self.rootfs.as_ref())
     }
 
+    pub fn has_origin_inodes(&self) -> bool {
+        self.dentry_cache.has_origin_inodes()
+    }
+
+    pub fn guest_ino_for_host(&self, dev: u64, ino: u64) -> Option<u64> {
+        self.dentry_cache.guest_ino_for_host(dev, ino)
+    }
+
+    pub fn guest_ino_for_upper_ino(&self, ino: u64) -> Option<u64> {
+        self.dentry_cache.guest_ino_for_upper_ino(ino)
+    }
+
+    pub fn overlay_real_stat(&self, path: &str, follow: bool) -> Option<RealStat> {
+        let mut real = self.overlay.real_stat(path, follow)?;
+        if let Some(guest_ino) = self.guest_ino_for_upper_ino(real.ino) {
+            real.ino = guest_ino;
+        }
+        Some(real)
+    }
+
+    pub fn overlay_stat_cache_lookup(&self, path: &str) -> Option<RealStat> {
+        let mut real = self.overlay.stat_cache_lookup(path)?;
+        if let Some(guest_ino) = self.guest_ino_for_upper_ino(real.ino) {
+            real.ino = guest_ino;
+        }
+        Some(real)
+    }
+
     /// Resolve existence and directory kind without refreshing inode attributes.
     /// Follows the final symlink using the same namespace resolver as stat.
     pub fn dentry_is_dir(&self, path: &str) -> Result<bool, LinuxErrno> {
@@ -1931,28 +1959,9 @@ impl RootFsVfs {
         }
 
         // Fallback: source is not owned by the writable backend
-        // (rootfs-only entry). Materialise the destination, then
-        // tombstone the rootfs source.
-        match src_kind {
-            RootFsEntryKind::File
-            | RootFsEntryKind::Symlink
-            | RootFsEntryKind::CharDevice
-            | RootFsEntryKind::Fifo
-            | RootFsEntryKind::Socket => {
-                let contents = self
-                    .rootfs
-                    .as_ref()
-                    .ok_or(LINUX_ENOENT)?
-                    .read(from)
-                    .map_err(crate::vfs::errno::rootfs_errno)?;
-                self.overlay
-                    .set_file_contents(to, contents)
-                    .map_err(|_| LINUX_EINVAL)?;
-            }
-            RootFsEntryKind::Directory => {
-                self.overlay.make_dir(to).map_err(|_| LINUX_EINVAL)?;
-            }
-        }
+        // (rootfs-only entry). Copy up into the destination atomically,
+        // preserving its guest inode and metadata, then tombstone the source.
+        let upper_inode = self.copy_up_lower_entry_to(from, to, src_kind)?;
         if src_in_overlay {
             self.overlay.remove_entry(from);
         }
@@ -1966,9 +1975,76 @@ impl RootFsVfs {
         if let Some(src_id) = src_info.inode {
             self.dentry_cache.inode_changed(from, Some(src_id));
         }
-        let dst_inode = self.path_inode_identity(to);
+        if let Some(dst_old_id) = to_info.as_ref().and_then(|info| info.inode) {
+            self.dentry_cache.inode_changed(to, Some(dst_old_id));
+        }
+        let dst_inode = upper_inode.or_else(|| self.path_inode_identity(to));
         self.dentry_cache.entry_moved(from, to, dst_inode);
         Ok(RenameOutcome::Renamed)
+    }
+
+    /// Copy a lower-only entry at `from` into the writable upper at `to`,
+    /// preserving its guest `st_ino` (via the origin-inode table) and metadata.
+    fn copy_up_lower_entry_to(
+        &self,
+        from: &str,
+        to: &str,
+        src_kind: RootFsEntryKind,
+    ) -> Result<Option<InodeIdentity>, VfsError> {
+        let rootfs = self.rootfs.as_ref().ok_or(LINUX_ENOENT)?;
+        let lower_real = rootfs.immutable_real_stat(from, false);
+        let lower_guest_ino = lower_real.as_ref().map(|st| st.ino);
+        let mut staged_upper: Option<InodeIdentity> = None;
+        let mut on_staged = |upper_id: InodeIdentity| {
+            staged_upper = Some(upper_id);
+            if let Some(guest_ino) = lower_guest_ino {
+                self.dentry_cache.record_origin_inode(upper_id, guest_ino);
+            }
+        };
+        let result = match src_kind {
+            RootFsEntryKind::Symlink => {
+                let target = rootfs
+                    .read_link(from)
+                    .map_err(crate::vfs::errno::rootfs_errno)?;
+                self.overlay
+                    .replace_symlink_from_lower(to, &target, &mut on_staged)
+            }
+            RootFsEntryKind::File
+            | RootFsEntryKind::CharDevice
+            | RootFsEntryKind::Fifo
+            | RootFsEntryKind::Socket => {
+                let contents = rootfs.read(from).map_err(crate::vfs::errno::rootfs_errno)?;
+                let mode = lower_real.as_ref().map(|st| st.mode).unwrap_or_else(|| {
+                    rootfs
+                        .symlink_metadata(from)
+                        .map(|md| md.mode)
+                        .unwrap_or(0o644)
+                });
+                let uid_gid = lower_real.as_ref().map(|st| (st.uid, st.gid));
+                let times = lower_real.as_ref().map(|st| (st.atime, st.mtime));
+                self.overlay.replace_file_from_lower(
+                    to,
+                    contents,
+                    mode,
+                    uid_gid,
+                    times,
+                    &mut on_staged,
+                )
+            }
+            RootFsEntryKind::Directory => self.overlay.make_dir(to).map(|()| None),
+        };
+        match result {
+            Ok(upper_id) => Ok(upper_id),
+            Err(err) => {
+                if let Some(id) = staged_upper {
+                    self.dentry_cache.remove_origin_inode(id);
+                }
+                match err {
+                    BackendError::Namespace(errno) | BackendError::Host(errno) => Err(errno),
+                    _ => Err(LINUX_EINVAL),
+                }
+            }
+        }
     }
 
     /// Atomically EXCHANGE the two entries `a` and `b` (`renameat2(2)`
@@ -2015,25 +2091,7 @@ impl RootFsVfs {
                 .as_ref()
                 .and_then(|r| r.symlink_metadata(path).ok())
                 .ok_or(LINUX_ENOENT)?;
-            match md.kind {
-                RootFsEntryKind::Directory => {
-                    self.overlay.make_dir(path).map_err(|_| LINUX_EINVAL)?;
-                }
-                RootFsEntryKind::File
-                | RootFsEntryKind::Symlink
-                | RootFsEntryKind::CharDevice
-                | RootFsEntryKind::Fifo
-                | RootFsEntryKind::Socket => {
-                    let bytes = self
-                        .rootfs
-                        .as_ref()
-                        .and_then(|r| r.read(path).ok())
-                        .unwrap_or_default();
-                    self.overlay
-                        .set_file_contents(path, bytes)
-                        .map_err(|_| LINUX_EINVAL)?;
-                }
-            }
+            self.copy_up_lower_entry_to(path, path, md.kind)?;
             Ok(())
         };
         materialise(a)?;

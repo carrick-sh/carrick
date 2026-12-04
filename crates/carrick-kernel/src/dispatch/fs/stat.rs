@@ -143,7 +143,7 @@ impl<'a> FsView<'a> {
             // no host stat exists (MemoryBackend), the path-stat is ALSO the
             // synthetic record, so the `fallback` already matches.
             OpenStatSource::PathRecord { path, fallback } => {
-                if let Some(real) = self.fs.rootfs_vfs.overlay.real_stat(&path, true) {
+                if let Some(real) = self.fs.rootfs_vfs.overlay_real_stat(&path, true) {
                     StatRecord::from_real(&real)
                 } else if let Some(real) = self
                     .fs
@@ -192,6 +192,13 @@ impl<'a> FsView<'a> {
                         None
                     };
                     let mut real = super::real_stat_from_libc(&host_st);
+                    if let Some(guest_ino) = self
+                        .fs
+                        .rootfs_vfs
+                        .guest_ino_for_host(host_st.st_dev as u64, host_st.st_ino as u64)
+                    {
+                        real.ino = guest_ino;
+                    }
                     real.mode = inode_rec.mode & 0o7777;
                     real.uid = inode_rec.uid;
                     real.gid = inode_rec.gid;
@@ -433,7 +440,11 @@ impl<'a> FsView<'a> {
             let on_disk_mode = st.st_mode as u32 & 0o7777;
             let real = carrick_vfs::fs_backend::RealStat {
                 kind: RootFsEntryKind::Directory,
-                ino: st.st_ino,
+                ino: self
+                    .fs
+                    .rootfs_vfs
+                    .guest_ino_for_host(st.st_dev as u64, st.st_ino as u64)
+                    .unwrap_or(st.st_ino),
                 nlink: st.st_nlink as u32,
                 mode: override_mode
                     .map(|m| m & 0o7777)
@@ -548,7 +559,11 @@ impl<'a> FsView<'a> {
         let default_mode = if is_dir { 0o755 } else { 0o644 };
         let real = carrick_vfs::fs_backend::RealStat {
             kind,
-            ino: st.st_ino,
+            ino: self
+                .fs
+                .rootfs_vfs
+                .guest_ino_for_host(st.st_dev as u64, st.st_ino as u64)
+                .unwrap_or(st.st_ino),
             nlink: st.st_nlink as u32,
             // The override is carried VERBATIM (device markers keep their
             // type bits) — `stat_record_with_device` below recovers them,
