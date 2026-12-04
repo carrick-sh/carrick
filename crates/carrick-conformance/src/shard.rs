@@ -115,6 +115,44 @@ pub struct RunIdentity {
     pub native_images_hash: Option<String>,
 }
 
+impl RunIdentity {
+    fn merge_key(&self) -> (&str, &str, &str, &str, &str, &str, &str, Option<&str>) {
+        let Self {
+            head,
+            carrick_sha256,
+            kernel: _,
+            manifest_hash,
+            selection_hash,
+            oracle_backend,
+            lane,
+            timings_hash,
+            native_images_hash,
+        } = self;
+        (
+            head,
+            carrick_sha256,
+            manifest_hash,
+            selection_hash,
+            oracle_backend,
+            lane,
+            timings_hash,
+            native_images_hash.as_deref(),
+        )
+    }
+
+    /// Compare two shard run identities for merge compatibility.
+    ///
+    /// Covers every field that defines verdicts and shard placement (`head`,
+    /// `carrick_sha256`, `manifest_hash`, `selection_hash`, `oracle_backend`,
+    /// `lane`, `timings_hash`, `native_images_hash`). The runner's host
+    /// `kernel` stays in each shard's `.header.json` receipt for provenance
+    /// but is not compared, because hosted CI runners in one matrix can run
+    /// different kernel builds.
+    pub fn matches_for_merge(&self, other: &Self) -> bool {
+        self.merge_key() == other.merge_key()
+    }
+}
+
 #[derive(::core::clone::Clone, ::core::fmt::Debug, ::serde::Serialize, ::serde::Deserialize)]
 pub struct ShardHeader {
     pub identity: RunIdentity,
@@ -147,7 +185,8 @@ pub fn merge(paths: &[PathBuf]) -> anyhow::Result<Vec<serde_json::Value>> {
         );
         if let Some(first) = &common {
             anyhow::ensure!(
-                first.identity == header.identity && first.assignments == header.assignments,
+                first.identity.matches_for_merge(&header.identity)
+                    && first.assignments == header.assignments,
                 "mismatched shard headers: {}",
                 path.display()
             );
@@ -237,7 +276,6 @@ mod tests {
         for field in [
             "head",
             "carrick_sha256",
-            "kernel",
             "manifest_hash",
             "selection_hash",
             "oracle_backend",
@@ -254,6 +292,13 @@ mod tests {
             .unwrap();
             assert!(merge(&paths).is_err(), "must reject {field}");
         }
+        let mut missing_images = headers[1].clone();
+        missing_images.identity.native_images_hash = None;
+        write_header(&paths[1], &missing_images).unwrap();
+        assert!(
+            merge(&paths).is_err(),
+            "must reject missing native_images_hash"
+        );
         write_header(&paths[1], &headers[1]).unwrap();
         assert!(merge(&paths[..1]).is_err());
         std::fs::write(&paths[1], "").unwrap();
@@ -261,5 +306,59 @@ mod tests {
         std::fs::write(&paths[1], "{\"name\":\"b\"}\n{\"name\":\"b\"}\n").unwrap();
         assert!(merge(&paths).is_err());
         assert!(merge(&[paths[0].clone(), paths[0].clone()]).is_err());
+    }
+
+    #[test]
+    fn merge_allows_differing_runner_kernels_and_preserves_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..2)
+            .map(|i| dir.path().join(format!("shard-{i}.jsonl")))
+            .collect();
+        let base_identity = RunIdentity {
+            head: "0123456789abcdef0123456789abcdef01234567".into(),
+            carrick_sha256: "deadbeef".into(),
+            kernel: "6.8.0-1021-azure".into(),
+            manifest_hash: "manifest-hash".into(),
+            selection_hash: "selection-hash".into(),
+            oracle_backend: "Native".into(),
+            lane: "soft-a64".into(),
+            timings_hash: "timings-hash".into(),
+            native_images_hash: Some("images-hash".into()),
+        };
+        let mut second_identity = base_identity.clone();
+        second_identity.kernel = "6.11.0-1015-azure".into();
+
+        let assignments = vec![vec!["a".into()], vec!["b".into()]];
+        let headers = [
+            ShardHeader {
+                identity: base_identity,
+                shard_index: 1,
+                assignments: assignments.clone(),
+            },
+            ShardHeader {
+                identity: second_identity,
+                shard_index: 2,
+                assignments,
+            },
+        ];
+        for (i, case_name) in ["a", "b"].iter().enumerate() {
+            write_header(&paths[i], &headers[i]).unwrap();
+            std::fs::write(&paths[i], format!("{{\"name\":\"{case_name}\"}}\n")).unwrap();
+        }
+
+        let merged = merge(&paths).unwrap();
+        assert_eq!(merged.len(), 2);
+        let names: Vec<_> = merged
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["a", "b"]);
+
+        let receipt_0: ShardHeader =
+            serde_json::from_slice(&std::fs::read(header_path(&paths[0])).unwrap()).unwrap();
+        let receipt_1: ShardHeader =
+            serde_json::from_slice(&std::fs::read(header_path(&paths[1])).unwrap()).unwrap();
+        assert_eq!(receipt_0.identity.kernel, "6.8.0-1021-azure");
+        assert_eq!(receipt_1.identity.kernel, "6.11.0-1015-azure");
     }
 }

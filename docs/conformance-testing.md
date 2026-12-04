@@ -682,11 +682,13 @@ cargo run -p carrick-conformance -- --merge-shards \
   --jsonl target/conformance/merged.jsonl
 ```
 
-Merge refuses mismatched headers, repeated shard indices or cases, unexpected
-cases and missing cases/files. Shards cannot bless a shared baseline, claim HVF
-closure, or combine with the oracle-fill maintenance command. This host-only
-oracle infrastructure does not establish Carrick x86 guest-execution parity;
-that remains a separate runtime binding and gate.
+Merge refuses mismatched run identities (excluding the per-runner host kernel,
+which stays in each shard's `.header.json` receipt for provenance), repeated
+shard indices or cases, unexpected cases and missing cases/files. Shards cannot
+bless a shared baseline, claim HVF closure, or combine with the oracle-fill
+maintenance command. This host-only oracle infrastructure does not establish
+Carrick x86 guest-execution parity; that remains a separate runtime binding and
+gate.
 
 ## Rules for agents
 
