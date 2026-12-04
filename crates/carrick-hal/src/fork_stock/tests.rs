@@ -139,6 +139,216 @@ fn reserve_release_is_scoped_to_its_exact_holder() {
     assert_eq!(wakes.load(Ordering::Acquire), 1);
 }
 
+#[test]
+fn reserve_ticket_blocks_a_second_loan_for_the_same_child_mm() {
+    let mut stock = stock(UntaggedRoots, 8, 2);
+    let peer = execution(42, 1, PARENT_MM, 0x1000);
+    let first = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let second = loan(&mut stock, peer, 302, 2, 1).unwrap();
+    let reserve = |loan: ForkStockLoan| {
+        let completion = PortalForkCompletion {
+            request: loan.request,
+            // SAFETY: this fixture holds the exact admitted loan.
+            child: unsafe {
+                El1MmHandle::from_admitted_owner(CARRIER, loan.request.child_mm, NonZeroU64::MIN)
+            },
+            parent_generation: ReservationGeneration::INITIAL,
+            child_tables_used: 4096,
+            parent_tables_used: 0,
+        };
+        ForkStockSettlement::reserve(loan, completion, KernelVa::new(0xffff_8000_0001_0000), 0)
+            .unwrap()
+    };
+    let mut first_record = reserve(first);
+    let ticket = stock
+        .begin_reserve_custody(parent(), &mut first_record, |_| true, |_| true)
+        .unwrap();
+    let mut second_record = reserve(second);
+    let ForkReserveStartError::Busy(observed) = stock
+        .begin_reserve_custody(peer, &mut second_record, |_| true, |_| true)
+        .unwrap_err()
+    else {
+        panic!("the child MM must stay in flight with the first ticket");
+    };
+    assert!(!second_record.is_answered());
+    stock
+        .complete_reserve_custody(ticket, &mut first_record, Ok(()))
+        .unwrap();
+    assert!(stock.enrol_reserve_release(observed, StockReleaseWake::new(|| {})));
+    assert_eq!(
+        stock
+            .begin_reserve_custody(peer, &mut second_record, |_| true, |_| true)
+            .unwrap_err(),
+        ForkReserveStartError::Refused(ForkStockRefusal::Invalid),
+        "the committed child now owns this MM"
+    );
+}
+
+#[test]
+fn abandoned_reserve_ticket_wakes_contender_and_fails_closed() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut stock = stock(UntaggedRoots, 4, 1);
+    let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let completion = PortalForkCompletion {
+        request: granted.request,
+        // SAFETY: this test holds the admitted loan for this exact child.
+        child: unsafe {
+            El1MmHandle::from_admitted_owner(CARRIER, granted.request.child_mm, NonZeroU64::MIN)
+        },
+        parent_generation: ReservationGeneration::INITIAL,
+        child_tables_used: 4096,
+        parent_tables_used: 0,
+    };
+    let reserve = || {
+        ForkStockSettlement::reserve(granted, completion, KernelVa::new(0xffff_8000_0001_0000), 0)
+            .unwrap()
+    };
+    let mut first = reserve();
+    let ticket = stock
+        .begin_reserve_custody(parent(), &mut first, |_| true, |_| true)
+        .unwrap();
+    let mut contender = reserve();
+    let ForkReserveStartError::Busy(observed) = stock
+        .begin_reserve_custody(parent(), &mut contender, |_| true, |_| true)
+        .unwrap_err()
+    else {
+        panic!("the first reserve must still hold its loan");
+    };
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&wakes);
+    assert!(!stock.enrol_reserve_release(
+        observed,
+        StockReleaseWake::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+        }),
+    ));
+    drop(ticket);
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    assert_eq!(
+        stock
+            .begin_reserve_custody(parent(), &mut contender, |_| true, |_| true)
+            .unwrap_err(),
+        ForkReserveStartError::Broken,
+    );
+    let mut abort = ForkStockSettlement::abort(granted);
+    assert_eq!(
+        stock.settle(
+            &mut NoTableLedger,
+            parent(),
+            &mut abort,
+            |_| true,
+            |_| true,
+            |_| true,
+        ),
+        Err(ForkStockServiceError::AbandonedReserve),
+    );
+}
+
+/// A bounded explorer of the real reserve transition: all completion outcomes
+/// and both orders of the holder's completion and contender enrolment.
+#[test]
+fn reserve_ticket_explorer_covers_refusal_completion_and_abandonment() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for outcome in 0..3 {
+        for enrol_first in [false, true] {
+            let mut stock = stock(UntaggedRoots, 4, 1);
+            let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+            let completion = PortalForkCompletion {
+                request: granted.request,
+                // SAFETY: the fixture holds the exact admitted loan.
+                child: unsafe {
+                    El1MmHandle::from_admitted_owner(
+                        CARRIER,
+                        granted.request.child_mm,
+                        NonZeroU64::MIN,
+                    )
+                },
+                parent_generation: ReservationGeneration::INITIAL,
+                child_tables_used: 4096,
+                parent_tables_used: 0,
+            };
+            let reserve = || {
+                ForkStockSettlement::reserve(
+                    granted,
+                    completion,
+                    KernelVa::new(0xffff_8000_0001_0000),
+                    0,
+                )
+                .unwrap()
+            };
+            let mut first = reserve();
+            let ticket = stock
+                .begin_reserve_custody(parent(), &mut first, |_| true, |_| true)
+                .unwrap();
+            let mut contender = reserve();
+            let ForkReserveStartError::Busy(observed) = stock
+                .begin_reserve_custody(parent(), &mut contender, |_| true, |_| true)
+                .unwrap_err()
+            else {
+                panic!("the first reserve must still hold its loan");
+            };
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&wakes);
+            let wake = StockReleaseWake::new(move || {
+                counted.fetch_add(1, Ordering::AcqRel);
+            });
+            if enrol_first {
+                assert!(!stock.enrol_reserve_release(observed, wake.clone()));
+            }
+            match outcome {
+                0 => {
+                    stock
+                        .complete_reserve_custody(ticket, &mut first, Ok(()))
+                        .unwrap();
+                    assert!(
+                        stock
+                            .pending(parent())
+                            .unwrap()
+                            .admitted_custody()
+                            .is_some()
+                    );
+                }
+                1 => {
+                    assert_eq!(
+                        stock
+                            .complete_reserve_custody(
+                                ticket,
+                                &mut first,
+                                Err(ForkStockRefusal::Inventory),
+                            )
+                            .unwrap_err(),
+                        ForkStockRefusal::Inventory,
+                    );
+                    assert!(
+                        stock
+                            .pending(parent())
+                            .unwrap()
+                            .admitted_custody()
+                            .is_none()
+                    );
+                }
+                _ => {
+                    drop(ticket);
+                    assert_eq!(
+                        stock
+                            .begin_reserve_custody(parent(), &mut contender, |_| true, |_| true,)
+                            .unwrap_err(),
+                        ForkReserveStartError::Broken,
+                    );
+                }
+            }
+            if !enrol_first {
+                assert!(stock.enrol_reserve_release(observed, wake));
+            }
+            assert_eq!(wakes.load(Ordering::Acquire), 1);
+        }
+    }
+}
+
 #[cfg(feature = "loom")]
 #[test]
 fn reserve_ticket_loom_no_lost_release_across_two_live_threads() {

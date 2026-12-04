@@ -334,6 +334,9 @@ impl PhysicalStock {
                 carrick_hal::fork_stock::ForkReserveStartError::Busy(_) => {
                     panic!("the synchronous test reserve cannot hold an in-flight ticket")
                 }
+                carrick_hal::fork_stock::ForkReserveStartError::Broken => {
+                    panic!("the synchronous test reserve cannot abandon a ticket")
+                }
             })
     }
     pub fn commit(

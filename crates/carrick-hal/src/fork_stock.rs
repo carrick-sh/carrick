@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use carrick_core_abi::mm::{BrokenRelease, ReleaseOutcome, ReleaseWait};
 use carrick_el1_abi::{
@@ -384,6 +385,9 @@ pub enum ForkStockServiceError {
     /// An owned backend reserve still holds this loan. Enrol on its release
     /// before rerunning this stopped crossing; do not answer the guest.
     ReserveInFlight(ForkReserveRelease),
+    /// A backend dropped its owned ticket without completing or rolling back
+    /// the action. The carrier must fail closed; this is not guest contention.
+    AbandonedReserve,
 }
 
 /// Per-child address-space tag. AArch64 tags every forked root with a
@@ -980,6 +984,13 @@ pub struct AdmittedForkCustody<C> {
 
 /// One validated fork reserve, owned across the carrier's backend action.
 /// Fields are private so only this stock can mint and complete it.
+///
+/// ```compile_fail,E0616
+/// use carrick_hal::fork_stock::ForkReserveTicket;
+/// fn forge(ticket: &mut ForkReserveTicket) {
+///     ticket.serial = std::num::NonZeroU64::MIN;
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "complete this reserve ticket to release concurrent crossings"]
 pub struct ForkReserveTicket {
@@ -993,6 +1004,7 @@ pub struct ForkReserveTicket {
     completion: carrick_el1_abi::PortalForkCompletion,
     custody_va: carrick_guest_arch::KernelVa,
     count: u64,
+    flight: Arc<ForkReserveFlight>,
 }
 
 impl ForkReserveTicket {
@@ -1007,12 +1019,83 @@ impl ForkReserveTicket {
     }
 }
 
+impl Drop for ForkReserveTicket {
+    fn drop(&mut self) {
+        // A forgotten completion must wake contenders and leave an explicit
+        // broken invariant in the stock, never an eternal Busy marker.
+        self.flight.abandon();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForkReserveFlightStatus {
+    InFlight,
+    Completed,
+    Abandoned,
+}
+
+#[derive(Debug)]
+struct ForkReserveFlight {
+    state: parking_lot::Mutex<ForkReserveFlightState>,
+}
+
+#[derive(Debug)]
+struct ForkReserveFlightState {
+    status: ForkReserveFlightStatus,
+    waiters: Vec<StockReleaseWake>,
+}
+
+impl ForkReserveFlight {
+    fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(ForkReserveFlightState {
+                status: ForkReserveFlightStatus::InFlight,
+                waiters: Vec::new(),
+            }),
+        }
+    }
+
+    fn status(&self) -> ForkReserveFlightStatus {
+        self.state.lock().status
+    }
+
+    fn finish(&self) {
+        let mut state = self.state.lock();
+        state.status = ForkReserveFlightStatus::Completed;
+        for wake in state.waiters.drain(..) {
+            wake.deliver();
+        }
+    }
+
+    fn abandon(&self) {
+        let mut state = self.state.lock();
+        if state.status == ForkReserveFlightStatus::InFlight {
+            state.status = ForkReserveFlightStatus::Abandoned;
+            for wake in state.waiters.drain(..) {
+                wake.deliver();
+            }
+        }
+    }
+
+    fn enrol(&self, wake: StockReleaseWake) -> bool {
+        let mut state = self.state.lock();
+        if state.status == ForkReserveFlightStatus::InFlight {
+            state.waiters.push(wake);
+            false
+        } else {
+            wake.deliver();
+            true
+        }
+    }
+}
+
 /// Busy is host contention, never a guest refusal. The caller enrols on the
 /// reserve release and probes once before rerunning the retained crossing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForkReserveStartError {
     Busy(ForkReserveRelease),
     Refused(ForkStockRefusal),
+    Broken,
 }
 
 impl PartialEq<ForkStockRefusal> for ForkReserveStartError {
@@ -1724,7 +1807,8 @@ pub struct ForkStock<T: ChildAddressTags, C = ()> {
     /// never per CPU (#3250).
     pending: Vec<PendingForkLoan<T::Tag, C>>,
     next_reserve: NonZeroU64,
-    reserve_waiters: Vec<(ForkReserveRelease, StockReleaseWake)>,
+    reserve_flights: BTreeMap<NonZeroU64, Arc<ForkReserveFlight>>,
+    reserving_children: BTreeMap<MmKey, NonZeroU64>,
     next_loan: NonZeroU64,
     next_exec_predecessor: NonZeroU64,
     children: BTreeMap<MmKey, CommittedChild<T::Tag, C>>,
@@ -1763,7 +1847,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             lifecycle_reserve: LifecycleReserve::EMPTY,
             pending: Vec::new(),
             next_reserve: NonZeroU64::MIN,
-            reserve_waiters: Vec::new(),
+            reserve_flights: BTreeMap::new(),
+            reserving_children: BTreeMap::new(),
             next_loan: NonZeroU64::MIN,
             next_exec_predecessor: NonZeroU64::MIN,
             children: BTreeMap::new(),
@@ -3503,7 +3588,16 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             ));
         };
         if let Some(serial) = self.pending[index].reserving {
-            return Err(ForkReserveStartError::Busy(ForkReserveRelease(serial)));
+            return match self
+                .reserve_flights
+                .get(&serial)
+                .map(|flight| flight.status())
+            {
+                Some(ForkReserveFlightStatus::InFlight) => {
+                    Err(ForkReserveStartError::Busy(ForkReserveRelease(serial)))
+                }
+                _ => Err(ForkReserveStartError::Broken),
+            };
         }
         if self
             .pending
@@ -3538,13 +3632,41 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                     ));
                 }
             };
-        let serial = self.next_reserve;
-        self.next_reserve = NonZeroU64::new(serial.get().checked_add(1).ok_or_else(|| {
-            ForkReserveStartError::Refused(
+        if let Some(serial) = self.reserving_children.get(&child_key).copied() {
+            return match self
+                .reserve_flights
+                .get(&serial)
+                .map(|flight| flight.status())
+            {
+                Some(ForkReserveFlightStatus::InFlight) => {
+                    Err(ForkReserveStartError::Busy(ForkReserveRelease(serial)))
+                }
+                _ => Err(ForkReserveStartError::Broken),
+            };
+        }
+        if self.pending.iter().any(|pending| {
+            pending
+                .admitted
+                .as_ref()
+                .is_some_and(|admitted| admitted.child_key == child_key)
+        }) {
+            return Err(ForkReserveStartError::Refused(
                 self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
-            )
-        })?)
-        .expect("nonzero reserve serial");
+            ));
+        }
+        let serial = self.next_reserve;
+        self.next_reserve = serial
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| {
+                ForkReserveStartError::Refused(
+                    self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
+                )
+            })?;
+        let flight = Arc::new(ForkReserveFlight::new());
+        self.reserve_flights.insert(serial, Arc::clone(&flight));
+        self.reserving_children.insert(child_key, serial);
         self.pending[index].reserving = Some(serial);
         Ok(ForkReserveTicket {
             serial,
@@ -3557,6 +3679,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             completion,
             custody_va,
             count,
+            flight,
         })
     }
 
@@ -3572,7 +3695,17 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .pending_index(ticket.execution)
             .filter(|&index| self.pending[index].reserving == Some(ticket.serial))
             .ok_or(ForkStockRefusal::Invalid)?;
+        if self
+            .reserve_flights
+            .get(&ticket.serial)
+            .is_none_or(|flight| !Arc::ptr_eq(flight, &ticket.flight))
+            || self.reserving_children.get(&ticket.child_key) != Some(&ticket.serial)
+            || ticket.flight.status() != ForkReserveFlightStatus::InFlight
+        {
+            return Err(ForkStockRefusal::Invalid);
+        }
         self.pending[index].reserving = None;
+        self.reserving_children.remove(&ticket.child_key);
         let result = match retained {
             Err(refusal) => Err(self.refuse_settlement(settlement, refusal)),
             Ok(physical) => {
@@ -3592,15 +3725,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 }
             }
         };
-        let release = ForkReserveRelease(ticket.serial);
-        self.reserve_waiters.retain(|(observed, wake)| {
-            if *observed == release {
-                wake.deliver();
-                false
-            } else {
-                true
-            }
-        });
+        ticket.flight.finish();
+        self.reserve_flights.remove(&ticket.serial);
         result?;
         self.pending[index]
             .admitted
@@ -3616,16 +3742,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         observed: ForkReserveRelease,
         wake: StockReleaseWake,
     ) -> bool {
-        if !self
-            .pending
-            .iter()
-            .any(|pending| pending.reserving == Some(observed.0))
-        {
+        if let Some(flight) = self.reserve_flights.get(&observed.0) {
+            flight.enrol(wake)
+        } else {
             wake.deliver();
             true
-        } else {
-            self.reserve_waiters.push((observed, wake));
-            false
         }
     }
 
@@ -3709,9 +3830,18 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .pending_index(execution)
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
         if let Some(serial) = self.pending[index].reserving {
-            return Err(ForkStockServiceError::ReserveInFlight(ForkReserveRelease(
-                serial,
-            )));
+            return Err(
+                match self
+                    .reserve_flights
+                    .get(&serial)
+                    .map(|flight| flight.status())
+                {
+                    Some(ForkReserveFlightStatus::InFlight) => {
+                        ForkStockServiceError::ReserveInFlight(ForkReserveRelease(serial))
+                    }
+                    _ => ForkStockServiceError::AbandonedReserve,
+                },
+            );
         }
         let (completion, _, count) = settlement
             .request(loan)
@@ -3763,9 +3893,18 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .pending_index(execution)
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
         if let Some(serial) = self.pending[index].reserving {
-            return Err(ForkStockServiceError::ReserveInFlight(ForkReserveRelease(
-                serial,
-            )));
+            return Err(
+                match self
+                    .reserve_flights
+                    .get(&serial)
+                    .map(|flight| flight.status())
+                {
+                    Some(ForkReserveFlightStatus::InFlight) => {
+                        ForkStockServiceError::ReserveInFlight(ForkReserveRelease(serial))
+                    }
+                    _ => ForkStockServiceError::AbandonedReserve,
+                },
+            );
         }
         let pending = self
             .pending
