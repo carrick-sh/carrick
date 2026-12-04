@@ -531,6 +531,47 @@ impl<'a> FsView<'a> {
         }
     }
 
+    /// True when `path` is a linked guest path whose current VFS target still
+    /// resolves to the exact same host `(dev, ino)` and pinned `guest_ino` as
+    /// the held `raw_fd`. When true, reopening `/proc/self/fd/N` by path opens
+    /// the same object and runs normal copy-up on a writable reopen of a lower
+    /// file. When false (unlinked, renamed over, or replaced), callers must use
+    /// the held host handle (`prepare_reopen_copy`) so they never open a
+    /// different file.
+    fn host_path_matches_held_identity(
+        &self,
+        path: &str,
+        raw_fd: i32,
+        base: &OpenDescriptionBase,
+    ) -> bool {
+        if fd_table::is_anon_overlay_path(path) {
+            return false;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
+            return false;
+        }
+        let held_host = carrick_vfs::InodeIdentity::new(st.st_dev as u64, st.st_ino as u64);
+        let held_guest_ino = base.guest_ino().unwrap_or_else(|| {
+            self.fs
+                .rootfs_vfs
+                .guest_ino_for_host(held_host.dev, held_host.ino)
+                .unwrap_or(held_host.ino)
+        });
+        let Some(path_host) = self.fs.rootfs_vfs.path_inode_identity(path) else {
+            return false;
+        };
+        if path_host != held_host {
+            return false;
+        }
+        let path_guest_ino = self
+            .fs
+            .rootfs_vfs
+            .guest_ino_for_host(path_host.dev, path_host.ino)
+            .unwrap_or(path_host.ino);
+        path_guest_ino == held_guest_ino
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reopen_proc_self_fd(
         &self,
@@ -568,6 +609,47 @@ impl<'a> FsView<'a> {
         let _ = &mut *open;
         let open_ref = &*open;
         let action = match open_ref {
+            OpenDescription::HostFile {
+                host_fd,
+                metadata,
+                base,
+                ..
+            } => {
+                let target_path = metadata.path.to_string_lossy();
+                if self.host_path_matches_held_identity(&target_path, host_fd.raw(), base) {
+                    ReopenAction::ByPath {
+                        target_path: target_path.into_owned(),
+                    }
+                } else {
+                    self.prepare_reopen_copy(
+                        open_ref,
+                        open_file.description.common(),
+                        flags,
+                        fd_flags,
+                    )
+                }
+            }
+            OpenDescription::File {
+                path,
+                contents,
+                base,
+                ..
+            } => {
+                if let Some(raw_fd) = contents.host_backed_fd()
+                    && self.host_path_matches_held_identity(path, raw_fd, base)
+                {
+                    ReopenAction::ByPath {
+                        target_path: path.clone(),
+                    }
+                } else {
+                    self.prepare_reopen_copy(
+                        open_ref,
+                        open_file.description.common(),
+                        flags,
+                        fd_flags,
+                    )
+                }
+            }
             OpenDescription::Directory { path, .. } => ReopenAction::ByPath {
                 target_path: path.clone(),
             },
