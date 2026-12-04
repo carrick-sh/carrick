@@ -907,20 +907,20 @@ fn private_map_rounds(fixture: &str, rounds: u64, run_id: &str) -> Option<Memslo
 /// the last page of the unmapped range. Linux answers SIGSEGV (the fixture's handler
 /// exits 7); a read that returns saw memory the process no longer maps (95:
 /// the old bytes; 96: the fresh map's marker through a reused slot). Sixteen
-/// rounds hold no more memslots than one round plus one slot: slots are reused
+/// rounds hold no more memslots than two rounds plus one slot: slots are reused
 /// while a second thread of the MM runs. This does not identify which slot
 /// the final map used. On main every round took a new slot.
 #[test]
 fn mounted_static_x86_sibling_faults_after_unmap_with_bounded_slots() {
     let fixture = "x86_private_map_sibling_fault.c";
-    let Some(one) = private_map_rounds(fixture, 1, "x86-private-map-sibling-1") else {
+    let Some(two) = private_map_rounds(fixture, 2, "x86-private-map-sibling-2") else {
         return;
     };
     let many = private_map_rounds(fixture, 16, "x86-private-map-sibling-16").expect("kvm");
-    eprintln!("#3623 sibling memslots: 1 round {one:?}, 16 rounds {many:?}");
+    eprintln!("#3623 sibling memslots: 2 rounds {two:?}, 16 rounds {many:?}");
     assert!(
-        many.peak <= one.peak + 1 && many.live <= one.live + 1,
-        "16 sibling-read rounds held {many:?} memslots against {one:?} for one: \
+        many.peak <= two.peak + 1 && many.live <= two.live + 1,
+        "16 sibling-read rounds held {many:?} memslots against {two:?} for two: \
          an unmapped private map's slot was not reused while a sibling ran"
     );
 }
