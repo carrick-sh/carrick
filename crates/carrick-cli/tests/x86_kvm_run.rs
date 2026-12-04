@@ -455,33 +455,37 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
 }
 
 #[test]
-fn production_kvm_sysfs_online_matches_carrier_topology() {
+fn production_kvm_guest_affinity_matches_carrier_topology() {
     carrick_test_support::require_kvm!();
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("online.c");
-    let elf = dir.path().join("online");
+    let source = dir.path().join("affinity-topology.c");
+    let elf = dir.path().join("affinity-topology");
     std::fs::write(
         &source,
-        r#"#include <fcntl.h>
+        r#"#define _GNU_SOURCE
+#include <errno.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 int main(void) {
-    char bytes[16];
-    int fd = open("/sys/devices/system/cpu/online", O_RDONLY);
-    if (fd < 0) return 80;
-    ssize_t n = read(fd, bytes, sizeof bytes);
-    if (n <= 0) return 81;
-    if (write(1, bytes, n) != n) return 82;
+    unsigned long cpu1 = 2;
+    long result = syscall(SYS_sched_setaffinity, 0, sizeof cpu1, &cpu1);
+    char count;
+    if (result == 0) count = '2';
+    else if (errno == EINVAL) count = '1';
+    else return 80 + errno;
+    if (write(1, &count, 1) != 1) return 81;
+    if (write(1, "\n", 1) != 1) return 82;
     return 0;
 }
 "#,
     )
     .unwrap();
     x86_process_entry::compile_static_fixture(&source, &elf, &[]);
-    for (exposure, expected) in [(None, b"0-1\n".as_slice()), (Some("1"), b"0\n".as_slice())] {
+    for (exposure, expected) in [(None, b"2\n".as_slice()), (Some("1"), b"1\n".as_slice())] {
         let run_dir = tempfile::tempdir().unwrap();
         let (mut command, _) = mounted_run_command(
             &elf,
-            "online-topology",
+            "affinity-topology",
             false,
             &empty_image_archive(),
             None,
