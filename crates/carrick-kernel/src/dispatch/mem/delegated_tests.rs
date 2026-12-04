@@ -10864,7 +10864,8 @@ fn bank_root(dispatcher: &SyscallDispatcher, banks: u32) -> (Root, Aperture) {
         carrier
             .table
             .zone()
-            .publish_carrier_capabilities(owner_grant_carrier_capabilities())
+            .carrier_capabilities_slot()
+            .publish_carrier_capabilities_unchecked(owner_grant_carrier_capabilities())
     });
     let mm = carrier.publish(dispatcher);
     let aperture = Aperture {

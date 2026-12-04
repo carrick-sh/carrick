@@ -59,6 +59,24 @@ fn planted_capability_mint_is_attributed_to_its_production_owner() {
     }));
 }
 
+#[test]
+fn indirect_capability_mint_reference_is_attributed_to_its_production_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub fn planted() { let mint = CarrierCapabilities::from_parts_unchecked; let _ = mint(42); }\n",
+    )
+    .unwrap();
+    let census = load_census(root).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.owner == "carrick_outside::planted"
+            && site.operation == "carrier_capability_mint:from_parts_unchecked"
+    }));
+}
+
 fn ceilings(count: u64) -> AuthorityDebtCeilings {
     AuthorityDebtCeilings {
         schema: 1,

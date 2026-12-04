@@ -4797,9 +4797,15 @@ fn carrier_capabilities_are_required_and_immutable_after_publication() {
             private_file_venue: PrivateFileVenue::HostEager,
         })
     };
-    assert!(unsafe { zone.publish_carrier_capabilities(value) });
+    assert!(unsafe {
+        zone.carrier_capabilities_slot()
+            .publish_carrier_capabilities_unchecked(value)
+    });
     assert_eq!(zone.carrier_capabilities(), Some(value));
-    assert!(!unsafe { zone.publish_carrier_capabilities(value) });
+    assert!(!unsafe {
+        zone.carrier_capabilities_slot()
+            .publish_carrier_capabilities_unchecked(value)
+    });
     assert_eq!(zone.carrier_capabilities(), Some(value));
 }
 
@@ -4833,7 +4839,10 @@ fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() 
     assert!(unsafe { staging.publish_carrier_capabilities_unchecked(value) });
     let encoded = staging.encoded().expect("published staging slot");
     let zone = zone();
-    assert!(unsafe { zone.publish_carrier_capabilities(value) });
+    assert!(unsafe {
+        zone.carrier_capabilities_slot()
+            .publish_carrier_capabilities_unchecked(value)
+    });
     let offset = ZoneTables::<ThreadCtx>::carrier_capabilities_offset();
     // SAFETY: the slot is 32 initialized bytes inside the live zone and is
     // immutable after publication.

@@ -2292,7 +2292,7 @@ const _: () = {
 impl CarrierCapabilitiesSlot {
     /// An unstamped slot that can be used as retained zone storage or as a
     /// 32-byte local staging slot for a bare image.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: AtomicU32::new(0),
             facts: AtomicU64::new(0),
@@ -3378,22 +3378,6 @@ impl ZoneTables<ThreadCtx> {
 }
 
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
-    /// Stamp the one carrier record before EL1/CPL0 boot instructions run.
-    /// # Safety
-    /// Production callers must use the HAL topology mint. Test fixtures may
-    /// publish only a record whose facts and policies match their carrier.
-    pub unsafe fn publish_carrier_capabilities(
-        &self,
-        capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
-    ) -> bool {
-        // SAFETY: compatibility for existing callers; S1 removes this raw
-        // publication route after every backend calls the HAL mint.
-        unsafe {
-            self.carrier_capabilities
-                .publish_carrier_capabilities_unchecked(capabilities)
-        }
-    }
-
     pub fn carrier_capabilities(
         &self,
     ) -> Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities> {
