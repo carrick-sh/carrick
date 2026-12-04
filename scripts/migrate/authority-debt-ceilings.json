@@ -2,6 +2,20 @@
   "schema": 1,
   "counters": [
     {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:from_parts_unchecked",
+      "owner": "carrick_hal::carrier::CarrierTopology::capabilities",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:publish_carrier_capabilities",
+      "owner": "carrick_hal::carrier::stamp_carrier_capabilities",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
       "family": "fatal_carrier_fault",
       "operation": "fatal:IPC",
       "owner": "carrick_kernel::el1_ipc::HostIpc::region",

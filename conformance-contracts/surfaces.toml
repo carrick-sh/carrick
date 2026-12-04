@@ -691,6 +691,8 @@ surfaces = [
   # Preservation evidence for the unsolicited-exit hook, not guest semantic proof.
   { path = "crates/carrick-hal/src/birth_serial.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-hal/src/birth_serial.rs", contract = "kernel.el1.thread-lifecycle" },
+  { path = "crates/carrick-hal/src/carrier.rs", contract = "kernel.el1.guest-scheduler" },
+  { path = "crates/carrick-hal/src/carrier.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-hal/src/core_read.rs", contract = "kernel.mm.address-space-occupancy" },
   { path = "crates/carrick-hal/src/core_read/tests.rs", contract = "kernel.mm.address-space-occupancy" },
   { path = "crates/carrick-hal/src/diagnostic_capture.rs", contracts = [] },
