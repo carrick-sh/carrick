@@ -8215,7 +8215,7 @@ mod real {
     }
 
     pub fn carrier_custody_leak(generation: u64) {
-        carrick_usdt::carrier__custody__leak!(|| (generation));
+        carrick_usdt::carrier__custody__leak!(|| generation);
     }
 
     pub fn execve_argv(path: &str, argv: &[Vec<u8>]) {
