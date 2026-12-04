@@ -2299,6 +2299,14 @@ fn collect_glob_imports(
         imports: Vec<(String, String)>,
     }
     impl<'ast> Visit<'ast> for Globs {
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if test_only(&item.attrs) {
+                return;
+            }
+            self.scope.push(item.sig.ident.unraw().to_string());
+            visit::visit_item_fn(self, item);
+            self.scope.pop();
+        }
         fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
             if test_only(&item.attrs) {
                 return;
@@ -2867,6 +2875,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         let name = implementation_name(item);
         let previous = self.implementation.replace(name.clone());
         let previous_owner = self.current_owner.take();
+        let lookup_scope = previous_owner.clone().unwrap_or_else(|| self.prefix());
         self.current_owner = previous_owner
             .as_ref()
             .map(|parent| format!("{parent}::{name}"));
@@ -2879,7 +2888,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 &ty,
                 &self.census.aliases,
                 &self.census.projections,
-                &self.prefix(),
+                &lookup_scope,
                 &mut self.census.alias_resolution,
                 &["CarrierBackend"],
                 false,
@@ -2891,7 +2900,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 .segments
                 .last()
                 .map(|segment| segment.ident.unraw().to_string());
-            let scope = self.prefix();
+            let scope = lookup_scope;
             let Some(name) = name else {
                 return false;
             };
