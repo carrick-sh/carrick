@@ -133,12 +133,12 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
     }
 
     fn refresh_vacated(&mut self, slot: S) {
-        if let Some(mm) = self.vacated_owner.remove(&slot) {
-            if let Some(slots) = self.vacated_by_mm.get_mut(&mm) {
-                slots.remove(&slot);
-                if slots.is_empty() {
-                    self.vacated_by_mm.remove(&mm);
-                }
+        if let Some(mm) = self.vacated_owner.remove(&slot)
+            && let Some(slots) = self.vacated_by_mm.get_mut(&mm)
+        {
+            slots.remove(&slot);
+            if slots.is_empty() {
+                self.vacated_by_mm.remove(&mm);
             }
         }
         let owner = self.slots.get(&slot).and_then(|holds| {
@@ -375,10 +375,11 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
             }
         }
         for (&slot, holds) in &self.slots {
-            if let &[mm] = holds.admitted.as_slice() {
-                if self.vacated_by(slot, mm) && self.vacated_owner.get(&slot) != Some(&mm) {
-                    return Err("H4: vacated slot is missing from index");
-                }
+            if let &[mm] = holds.admitted.as_slice()
+                && self.vacated_by(slot, mm)
+                && self.vacated_owner.get(&slot) != Some(&mm)
+            {
+                return Err("H4: vacated slot is missing from index");
             }
         }
         for (&mm, slots) in &self.by_mm {
