@@ -2845,6 +2845,7 @@ mod tests {
                 host_fd,
                 metadata,
                 writable,
+                ..
             } = root
                 .open_for_dispatch(path, false, false, false, true)
                 .unwrap()

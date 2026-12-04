@@ -1306,10 +1306,14 @@ impl<'a> FsView<'a> {
                     size: usize::try_from(real.size).unwrap_or(usize::MAX),
                 };
                 let (host_fd_ref, inode) = HostFdRef::adopt_with_identity(raw, source);
-                let mut base = OpenDescriptionBase::new(flags & !LINUX_O_CLOEXEC);
-                if let Some(inode) = inode {
-                    base = base.with_inode(inode);
-                }
+                let known_guest_ino = (source == carrick_guest_mem::PrivateFileSource::Mutable
+                    && inode.is_some_and(|id| real.ino != id.ino))
+                .then_some(real.ino);
+                let base = self.attach_host_file_identity(
+                    OpenDescriptionBase::new(flags & !LINUX_O_CLOEXEC),
+                    inode,
+                    known_guest_ino,
+                );
                 let description = OpenDescription::HostFile {
                     host_fd: host_fd_ref,
                     metadata,
@@ -1529,10 +1533,15 @@ impl<'a> FsView<'a> {
             size: st.st_size as usize,
         };
         let inode = carrick_vfs::InodeIdentity::new(st.st_dev as u64, st.st_ino as u64);
+        let base = self.attach_host_file_identity(
+            OpenDescriptionBase::new(flags & !LINUX_O_CLOEXEC),
+            Some(inode),
+            None,
+        );
         let description = OpenDescription::HostFile {
             host_fd: HostFdRef::new(fd.into_raw_fd()),
             metadata,
-            base: OpenDescriptionBase::new(flags & !LINUX_O_CLOEXEC).with_inode(inode),
+            base,
             writable: write,
         };
         let status = flags & !LINUX_O_CLOEXEC;
@@ -1550,6 +1559,25 @@ impl<'a> FsView<'a> {
         // fd_open_paths for host-fd-backed descriptions (slow-arm parity).
         self.record_fd_open_path(new_fd, full);
         Some(DispatchOutcome::returned_i32(new_fd))
+    }
+
+    fn attach_host_file_identity(
+        &self,
+        mut base: OpenDescriptionBase,
+        inode: Option<carrick_vfs::InodeIdentity>,
+        known_guest_ino: Option<u64>,
+    ) -> OpenDescriptionBase {
+        if let Some(inode) = inode {
+            base = base.with_inode(inode);
+            if let Some(guest_ino) = known_guest_ino
+                .or_else(|| self.fs.rootfs_vfs.guest_ino_for_host(inode.dev, inode.ino))
+            {
+                base = base.with_guest_ino(guest_ino);
+            }
+        } else if let Some(guest_ino) = known_guest_ino {
+            base = base.with_guest_ino(guest_ino);
+        }
+        base
     }
 
     /// Try to satisfy an open via the VFS mount table. Returns
@@ -2428,6 +2456,7 @@ impl<'a> FsView<'a> {
                 host_fd,
                 metadata,
                 writable,
+                guest_ino,
             } => {
                 debug_assert!(crate::dispatch::net::host_fd_is_nonblocking(host_fd));
                 let (host_fd_ref, inode) = HostFdRef::adopt_with_identity(
@@ -2438,10 +2467,11 @@ impl<'a> FsView<'a> {
                     self.fs.reset_host_sparse_extents_for_inode(inode, 0);
                     self.fs.rootfs_vfs.invalidate_host_inode(inode);
                 }
-                let mut base = OpenDescriptionBase::new(flags & !LINUX_O_CLOEXEC);
-                if let Some(inode) = inode {
-                    base = base.with_inode(inode);
-                }
+                let base = self.attach_host_file_identity(
+                    OpenDescriptionBase::new(flags & !LINUX_O_CLOEXEC),
+                    inode,
+                    guest_ino,
+                );
                 OpenDescription::HostFile {
                     host_fd: host_fd_ref,
                     metadata,

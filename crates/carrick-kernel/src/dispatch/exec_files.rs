@@ -483,7 +483,15 @@ impl ExecFilesystem {
         match self.rootfs.overlay.lookup_kind(path) {
             Some(OverlayEntryKind::File) => {
                 if let Some(file) = self.rootfs.overlay.open_file_readonly(path) {
-                    return ExecSource::host(file, path.to_owned());
+                    let guest_ino = if self.rootfs.has_origin_inodes() {
+                        use std::os::unix::fs::MetadataExt;
+                        file.metadata()
+                            .ok()
+                            .and_then(|md| self.rootfs.guest_ino_for_host(md.dev(), md.ino()))
+                    } else {
+                        None
+                    };
+                    return ExecSource::host_with_guest_ino(file, path.to_owned(), guest_ino);
                 }
                 let entry = self
                     .rootfs

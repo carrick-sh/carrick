@@ -178,7 +178,11 @@ impl<'a> FsView<'a> {
                     fallback
                 }
             }
-            OpenStatSource::HostFile { host_fd, fallback } => {
+            OpenStatSource::HostFile {
+                host_fd,
+                guest_ino,
+                fallback,
+            } => {
                 let mut host_st: libc::stat = unsafe { std::mem::zeroed() };
                 // SAFETY: host_fd is a live host fd; &host_st is a valid out-param.
                 if unsafe { libc::fstat(host_fd.get(), &mut host_st) } == 0 {
@@ -192,11 +196,11 @@ impl<'a> FsView<'a> {
                         None
                     };
                     let mut real = super::real_stat_from_libc(&host_st);
-                    if let Some(guest_ino) = self
-                        .fs
-                        .rootfs_vfs
-                        .guest_ino_for_host(host_st.st_dev as u64, host_st.st_ino as u64)
-                    {
+                    if let Some(guest_ino) = guest_ino.or_else(|| {
+                        self.fs
+                            .rootfs_vfs
+                            .guest_ino_for_host(host_st.st_dev as u64, host_st.st_ino as u64)
+                    }) {
                         real.ino = guest_ino;
                     }
                     real.mode = inode_rec.mode & 0o7777;

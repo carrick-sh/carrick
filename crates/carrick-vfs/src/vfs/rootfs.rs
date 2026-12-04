@@ -136,6 +136,11 @@ pub enum OpenDispatchResult {
         host_fd: i32,
         metadata: RootFsMetadata,
         writable: bool,
+        /// Lower-layer guest `st_ino` pinned at open time when this upper file
+        /// was copied up from the immutable lower, so `fstat` keeps the same
+        /// guest inode even after `unlink` or rename-over drops the origin map
+        /// entry.
+        guest_ino: Option<u64>,
     },
     /// An existing directory. The listing is NOT taken here: the dispatcher
     /// lists a directory when the guest first reads it (`getdents64`), which
@@ -1387,6 +1392,17 @@ impl RootFsVfs {
             };
             self.dentry_cache.inode_changed(path, inode);
         }
+        if let OpenDispatchResult::HostFile {
+            host_fd,
+            ref mut guest_ino,
+            ..
+        } = result
+            && guest_ino.is_none()
+            && self.dentry_cache.has_origin_inodes()
+            && let Some(inode) = Self::host_fd_inode_identity(host_fd)
+        {
+            *guest_ino = self.dentry_cache.guest_ino_for_host(inode.dev, inode.ino);
+        }
         Ok(result)
     }
 
@@ -1428,6 +1444,7 @@ impl RootFsVfs {
                         host_fd,
                         metadata,
                         writable: writable_request,
+                        guest_ino: None,
                     });
                 }
                 let backend_md = self.overlay.metadata(path);
@@ -1454,6 +1471,7 @@ impl RootFsVfs {
                         host_fd,
                         metadata,
                         writable: writable_request,
+                        guest_ino: None,
                     });
                 }
                 if let Some(contents) = self.overlay.shared_file_contents(path) {
@@ -1575,6 +1593,7 @@ impl RootFsVfs {
                             host_fd,
                             metadata: md,
                             writable: writable_request,
+                            guest_ino: None,
                         });
                     }
                     // INVARIANT: reaching this branch required reading metadata
@@ -1590,6 +1609,7 @@ impl RootFsVfs {
                             host_fd: host_file.into_raw_fd(),
                             metadata,
                             writable: false,
+                            guest_ino: None,
                         });
                     }
                     if writable_request {
@@ -1603,6 +1623,7 @@ impl RootFsVfs {
                                 host_fd,
                                 metadata: host_metadata,
                                 writable: true,
+                                guest_ino: None,
                             });
                         }
                         if want_trunc {
