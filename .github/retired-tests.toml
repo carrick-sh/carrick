@@ -513,3 +513,15 @@ test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_
 reason = "#3368 S3-P1: moved with the task-only engine state into carrick-aarch64"
 replaced_by = "carrick_aarch64::task_only::tests::task_only_projection_preflight_rejects_root_or_numeric_asid_drift"
 pr = 3427
+
+[[retired]]
+test = "carrick_el1_linux::aarch64_process_tests::a_parent_changed_at_prepare_is_counted_as_not_now_through_fork_owned"
+reason = "#3079 (B): a loaned fork whose parent moved during its stock crossing now rebases in place under the held parent editor instead of returning ParentChanged as prepare/not_now, so the witness was renamed for the new behaviour."
+replaced_by = "carrick_el1_linux::aarch64_process_tests::a_parent_changed_at_prepare_is_rebased_with_no_not_now_through_fork_owned"
+pr = 3629
+
+[[retired]]
+test = "carrick_el1_linux::aarch64_process_tests::fork_rerun_after_parent_changed_at_prepare_reuses_the_child_space"
+reason = "#3079 (B): a parent edit that still fits the loan now rebases in place rather than rerunning, so the child-space reuse witness now grows the parent past its loan to trigger RebaseOutgrewLoan and was renamed accordingly."
+replaced_by = "carrick_el1_linux::aarch64_process_tests::fork_rerun_after_the_parent_outgrew_its_loan_reuses_the_child_space"
+pr = 3629
