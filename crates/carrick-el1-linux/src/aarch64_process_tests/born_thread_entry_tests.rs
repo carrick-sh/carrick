@@ -1651,10 +1651,11 @@ fn arm_vfork_while_sibling_parked_in_wait4_suspends_parent_until_release() {
 }
 
 /// #3589: dash runs a simple command with glibc's arm64 `vfork()`
-/// (`clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` with the caller's own stack
-/// pointer as the child stack), reaps it, then forks a subshell with glibc's
-/// `fork()` (`clone(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD)`).
-/// The fork after the vfork must create a child, not answer an errno.
+/// (`clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` with a non-zero child stack in
+/// x1; glibc passes the caller's own stack pointer, here a stack buffer),
+/// reaps it, then forks a subshell with glibc's `fork()`
+/// (`clone(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD)`). The fork
+/// after the vfork must create a child, not answer an errno.
 #[test]
 fn arm_fork_after_a_reaped_vfork_child_creates_a_child() {
     let mut harness = ProductionProcessHarness::new();
@@ -1663,7 +1664,9 @@ fn arm_fork_after_a_reaped_vfork_child_creates_a_child() {
     let tid_word = carrick_test_support::GuestUserBuffer::from_value(0u32);
     let status = carrick_test_support::GuestUserBuffer::from_value(-1i32);
     // Two rounds: the harness's test stock crossing lends a fixed set of
-    // spare pages, which a third round's birth exhausts (EAGAIN).
+    // spare pages, which a sixth birth exhausts (EAGAIN). Three rounds of
+    // plain forks in this harness stop at the same birth, so it is the
+    // harness's stock, not a vfork's leftover.
     for round in 0..2 {
         let mut vfork_frame = carrick_el1_abi::TrapFrame::default();
         vfork_frame.x[8] = 220;
@@ -1714,6 +1717,11 @@ fn arm_fork_after_a_reaped_vfork_child_creates_a_child() {
         reap.x[1] = status.arg();
         harness.call_current(&mut reap, &mut cpu);
         assert_eq!(reap.x[0], u64::from(child_pid), "round {round}");
+        assert_eq!(
+            status.get::<i32>(0),
+            LinuxWaitStatus::from_wait_encoding(0).raw(),
+            "round {round}: the vfork child's status"
+        );
 
         let mut fork = carrick_el1_abi::TrapFrame::default();
         fork.x[8] = 220;

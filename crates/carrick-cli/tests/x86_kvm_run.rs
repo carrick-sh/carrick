@@ -2366,9 +2366,10 @@ fn mounted_static_x86_root_vfork_exec_matches_native() {
 }
 
 /// #3589: dash runs a simple command with `vfork()` and a subshell or a
-/// pipeline with `fork()`. The root vforks (on its own stack, as glibc's arm64
-/// `vfork` does, and with stack 0, as x86's `vfork` 58 does), execs this image,
-/// reaps it, then forks; four rounds of both shapes. On HVF a fork after any
+/// pipeline with `fork()`. The root vforks (a clone on its own stack, as
+/// glibc's arm64 `vfork` does; the same clone with stack 0; and x86's `vfork`
+/// 58), execs this image, reaps it, then forks with glibc's fork flags; four
+/// rounds of the three shapes. On HVF a fork after any
 /// vfork answered an errno (dash: `Cannot fork`); the ARM shape is
 /// `el1_fork_exec::dash_forks_after_a_vforked_simple_command`.
 #[test]
@@ -2392,7 +2393,7 @@ fn mounted_static_x86_fork_after_vfork_exec_matches_native() {
         .output()
         .expect("run native vfork-then-fork oracle");
     assert_eq!(native.status.code(), Some(7), "native oracle");
-    assert_eq!(native.stdout, b"ok=8\n", "native oracle");
+    assert_eq!(native.stdout, b"ok=12\n", "native oracle");
 
     let guest = run_mounted_binary(&elf, "vfork-then-fork", false);
     assert_eq!(

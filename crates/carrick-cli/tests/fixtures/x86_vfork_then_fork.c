@@ -3,15 +3,17 @@
 // This is the shape of dash running `/bin/true; echo $(echo hi)`: dash runs
 // a simple command with `vfork()`, then a subshell or a pipeline with a real
 // `fork()`. glibc's arm64 `vfork` is `clone(CLONE_VM | CLONE_VFORK |
-// SIGCHLD)` with the caller's own stack pointer as the child stack, and x86's
-// `vfork` (58) is the same clone with stack 0. Each round here does both
-// shapes in turn: `clone(CLONE_VM | CLONE_VFORK | SIGCHLD, stack)` whose
-// child execs this image with the argument `c` (it exits 0 at once), a
+// SIGCHLD)` with the caller's own stack pointer as the child stack; x86's
+// `vfork` (58) has no arguments and Carrick decodes it as that clone with
+// stack 0. Each round here does three shapes in turn: `clone(CLONE_VM |
+// CLONE_VFORK | SIGCHLD)` on the caller's stack pointer, the same clone with
+// stack 0, and `vfork` (58). Each child execs this image with the argument
+// `c` (it exits 0 at once), a
 // `wait4` for it, then glibc's `fork()` (`clone(CLONE_CHILD_SETTID |
 // CLONE_CHILD_CLEARTID | SIGCHLD, 0)`) whose child exits 3, and a `wait4`
 // for that.
 //
-// The root prints `ok=8` and exits 7. A failed vfork exits 94, printing the
+// The root prints `ok=12` and exits 7. A failed vfork exits 94, printing the
 // round and the errno; a vfork child that did not exit 0 exits 95, printing
 // the wait status; a failed fork after a vfork (dash's `Cannot fork`) exits
 // 96, printing the round and the errno; a fork child that did not exit 3
@@ -29,27 +31,30 @@ static long sc(long n, long a, long b, long c, long d) {
     return ret;
 }
 
-// rdi: the path, rsi: argv, rdx: envp, rcx: nonzero to pass the caller's
-// stack pointer as the child stack (glibc's arm64 vfork), zero for stack 0
-// (x86 vfork 58). The child execs, or exits with the errno. The parent
-// returns the child's pid, or -errno.
-long vfork_exec(const char *path, char **argv, char **envp, long own_stack);
+// rdi: the path, rsi: argv, rdx: envp, rcx: the shape. 2 passes the
+// caller's stack pointer as the clone's child stack (glibc's arm64 vfork),
+// 1 passes stack 0, 0 issues x86's `vfork` (58). The child execs, or exits
+// with the errno. The parent returns the child's pid, or -errno.
+long vfork_exec(const char *path, char **argv, char **envp, long shape);
 __asm__(".globl vfork_exec\n"
         "vfork_exec:\n"
         " push %rbx\n"
         " mov %rdi,%r8\n"
         " mov %rsi,%r9\n"
         " mov %rdx,%r11\n"
-        " xor %esi,%esi\n"
+        " mov %r11,%rbx\n"
+        " mov $58,%eax\n"
         " test %rcx,%rcx\n"
-        " jz 2f\n"
+        " jz 3f\n"
+        " xor %esi,%esi\n"
+        " cmp $1,%rcx\n"
+        " je 2f\n"
         " mov %rsp,%rsi\n"
         "2: mov $56,%eax\n"
         " mov $0x4111,%edi\n"
         " xor %edx,%edx\n"
         " xor %r10d,%r10d\n"
-        " mov %r11,%rbx\n"
-        " syscall\n"
+        "3: syscall\n"
         " test %rax,%rax\n"
         " jnz 1f\n"
         // The child writes its stack before it execs, as dash's child runs C
@@ -105,10 +110,11 @@ void main_c(long *sp) {
     char *child_argv[] = {argv[0], "c", 0};
     int done = 0;
     for (int round = 0; round < ROUNDS; round++) {
-        for (long own_stack = 1; own_stack >= 0; own_stack--) {
-            long pid = vfork_exec(argv[0], child_argv, envp, own_stack);
+        for (long shape = 2; shape >= 0; shape--) {
+            long step = round * 3 + (2 - shape);
+            long pid = vfork_exec(argv[0], child_argv, envp, shape);
             if (pid < 0) {
-                out_num("vfork round ", 12, round * 2 + (1 - own_stack));
+                out_num("vfork step ", 11, step);
                 out_num("vfork errno ", 12, -pid);
                 exit_group(94);
             }
@@ -128,7 +134,7 @@ void main_c(long *sp) {
                 exit_group(3);
             }
             if (child < 0) {
-                out_num("fork round ", 11, round * 2 + (1 - own_stack));
+                out_num("fork step ", 10, step);
                 out_num("fork errno ", 11, -child);
                 exit_group(96);
             }
@@ -143,9 +149,10 @@ void main_c(long *sp) {
             done++;
         }
     }
-    char line[] = "ok=0\n";
-    line[3] = (char)('0' + done);
-    out(line, 5);
+    char line[] = "ok=00\n";
+    line[3] = (char)('0' + done / 10);
+    line[4] = (char)('0' + done % 10);
+    out(line, 6);
     exit_group(7);
 }
 
