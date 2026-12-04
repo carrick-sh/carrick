@@ -3409,157 +3409,48 @@ fn pages_forwards_code_cache_domain_and_nx_fetch_to_soft_memory() {
     assert!(pages.fetch(VirtualAddress(base), &mut buf).is_err());
 }
 
+/// Production-entry witness for #3627 (diagnosed in #3535): `sched_getaffinity`
+/// (aarch64 nr 123) must be served in-ring on the soft A64 carrier instead of
+/// returning counted ENOSYS, so CPython's `os.sched_getaffinity(0)` (called by
+/// `regrtest`'s `display_header`) succeeds and reports the carrier's single CPU.
 #[test]
-#[ignore = "diagnostic #3535: requires CARRICK_A64_PYTHON_ROOT and CARRICK_A64_ELF"]
-fn diag_3535_cpython_startup_and_regrtest() {
+#[ignore = "requires CARRICK_A64_PYTHON_ROOT and CARRICK_A64_ELF"]
+fn soft_cpu_cpython_sched_getaffinity_succeeds_through_production_dispatch() {
     let _carrier_lock = lock_soft_carrier_test();
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
-        .expect("read production EL1 ELF");
+        .expect("read the production EL1 ELF");
     let root_dir = std::path::PathBuf::from(
         std::env::var_os("CARRICK_A64_PYTHON_ROOT").expect("set CARRICK_A64_PYTHON_ROOT"),
     );
     let python = read_pinned_cpython(&FixtureRoot::new(root_dir.clone()));
-
-    let run_case = |label: &str, argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>| {
-        println!("=== DIAG3535 CASE: {label} ===");
-        let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
-            elf_bytes: &python,
-            executable_path: CPYTHON_EXECUTABLE,
-            argv,
-            envp,
-            rootfs_dir: Some(&root_dir),
-            workdir: None,
-            el1_elf_override: Some(&el1_elf),
-            max_syscalls: usize::MAX,
-        };
-        let started = std::time::Instant::now();
-        match carrick_softcpu_aarch64_host::run_single_process(&config) {
-            Ok(run) => {
-                let elapsed = started.elapsed().as_secs_f64();
-                let work = run.engine.vcpu().run_work();
-                let routes = carrick_softcpu_aarch64_host::sample_el1_routes(&run.engine);
-                println!(
-                    "DIAG3535 {label}: OK exit={} fault={:?} elapsed={elapsed:.3}s \
-                     syscalls={} census={:?} routes={routes:?}",
-                    run.exit_code, run.terminating_fault, run.syscalls_dispatched, run.reply_census,
-                );
-                println!(
-                    "DIAG3535 {label}: retired_instructions={} instr/s={:.0} \
-                     executed_blocks={} blocks/s={:.0} decoded_blocks={} dispatches={} residency={:?}",
-                    work.retired_instructions,
-                    work.retired_instructions as f64 / elapsed.max(1e-6),
-                    work.executed_blocks,
-                    work.executed_blocks as f64 / elapsed.max(1e-6),
-                    work.decoded_blocks,
-                    work.dispatches,
-                    run.engine.vcpu().code_residency(),
-                );
-                for (nr, name, count) in &run.counted_enosys {
-                    println!("DIAG3535 {label}: counted_enosys nr={nr} name={name} count={count}");
-                }
-                let stdout = String::from_utf8_lossy(&run.stdout);
-                let stderr = String::from_utf8_lossy(&run.stderr);
-                println!(
-                    "DIAG3535 {label}: stdout_len={} stdout={:?}",
-                    run.stdout.len(),
-                    &stdout[..stdout.len().min(4096)]
-                );
-                println!(
-                    "DIAG3535 {label}: stderr_len={} stderr={:?}",
-                    run.stderr.len(),
-                    &stderr[..stderr.len().min(4096)]
-                );
-            }
-            Err(err) => {
-                let elapsed = started.elapsed().as_secs_f64();
-                println!("DIAG3535 {label}: CARRIER_ERROR elapsed={elapsed:.3}s err={err}");
-            }
-        }
+    let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+        elf_bytes: &python,
+        executable_path: CPYTHON_EXECUTABLE,
+        argv: vec![
+            CPYTHON_EXECUTABLE.as_bytes().to_vec(),
+            b"-c".to_vec(),
+            b"import os; print(sorted(os.sched_getaffinity(0)))".to_vec(),
+        ],
+        envp: vec![b"HOME=/tmp".to_vec()],
+        rootfs_dir: Some(&root_dir),
+        workdir: None,
+        el1_elf_override: Some(&el1_elf),
+        max_syscalls: 4096,
     };
-
-    let base_env: Vec<Vec<u8>> = vec![
-        b"PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin".to_vec(),
-        b"LANG=C.UTF-8".to_vec(),
-        b"HOME=/tmp".to_vec(),
-    ];
-
-    run_case(
-        "pass",
-        vec![
-            CPYTHON_EXECUTABLE.as_bytes().to_vec(),
-            b"-c".to_vec(),
-            b"pass".to_vec(),
-        ],
-        base_env.clone(),
+    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+        .expect("CPython os.sched_getaffinity(0) must complete through production dispatch");
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(
+        (run.exit_code, run.stdout.as_slice(), run.stderr.as_slice()),
+        (0, b"[0]\n".as_slice(), b"".as_slice()),
+        "stdout={:?} stderr={:?} counted_enosys={:?}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+        run.counted_enosys,
     );
-
-    run_case(
-        "import_abc",
-        vec![
-            CPYTHON_EXECUTABLE.as_bytes().to_vec(),
-            b"-c".to_vec(),
-            b"import abc".to_vec(),
-        ],
-        base_env.clone(),
+    assert!(
+        !run.counted_enosys.iter().any(|&(nr, _, _)| nr == 123),
+        "sched_getaffinity (123) must not be answered with ENOSYS: {:?}",
+        run.counted_enosys
     );
-
-    run_case(
-        "platform",
-        vec![
-            CPYTHON_EXECUTABLE.as_bytes().to_vec(),
-            b"-c".to_vec(),
-            b"import platform; print(platform.platform())".to_vec(),
-        ],
-        base_env.clone(),
-    );
-
-    // Fetch CPython 3.12.13 Lib/test (same tarball & sha256 as docker/cpython-test/Dockerfile)
-    // into a temporary dir inside the rootfs so we can run the exact regrtest command.
-    let diag_dir = root_dir.join("tmp/diag3535");
-    let _ = std::fs::remove_dir_all(&diag_dir);
-    std::fs::create_dir_all(&diag_dir).expect("create diag3535 dir");
-    let tgz = diag_dir.join("cpython-3.12.13.tgz");
-    let fetch_ok = std::process::Command::new("curl")
-        .args([
-            "-fsSL",
-            "-o",
-            tgz.to_str().unwrap(),
-            "https://github.com/python/cpython/archive/refs/tags/v3.12.13.tar.gz",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if fetch_ok {
-        let untar_ok = std::process::Command::new("tar")
-            .args([
-                "-xzf",
-                tgz.to_str().unwrap(),
-                "-C",
-                diag_dir.to_str().unwrap(),
-                "cpython-3.12.13/Lib/test",
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
-        if untar_ok {
-            let mut regr_env = base_env.clone();
-            regr_env.push(b"PYTHONPATH=/tmp/diag3535/cpython-3.12.13/Lib".to_vec());
-            run_case(
-                "regrtest_test_abc",
-                vec![
-                    CPYTHON_EXECUTABLE.as_bytes().to_vec(),
-                    b"-m".to_vec(),
-                    b"test".to_vec(),
-                    b"-v".to_vec(),
-                    b"--randseed".to_vec(),
-                    b"0".to_vec(),
-                    b"test_abc".to_vec(),
-                ],
-                regr_env,
-            );
-        } else {
-            println!("DIAG3535 regrtest_test_abc: SKIPPED (tar failed)");
-        }
-    } else {
-        println!("DIAG3535 regrtest_test_abc: SKIPPED (curl failed)");
-    }
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
