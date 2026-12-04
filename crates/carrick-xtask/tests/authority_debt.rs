@@ -132,6 +132,45 @@ fn imported_capability_mint_alias_is_attributed_to_its_production_owner() {
 }
 
 #[test]
+fn function_local_backend_impl_alias_is_counted() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "fn planted() { use carrick_hal::carrier::CarrierBackend as BackendAlias; struct Planted; impl BackendAlias for Planted {} }",
+    )
+    .unwrap();
+    let census = load_census(temp.path()).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.operation == "carrier_capability_mint:impl_CarrierBackend"
+            && site.owner.contains("Planted as BackendAlias")
+    }));
+}
+
+#[test]
+fn qualified_cross_file_backend_reexport_is_counted() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub mod exports { pub use carrick_hal::carrier::CarrierBackend as Backend; } pub mod bridge { pub use super::exports::*; } mod planted;",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("planted.rs"),
+        "struct Planted; impl crate::bridge::Backend for Planted {}",
+    )
+    .unwrap();
+    let census = load_census(temp.path()).unwrap();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.operation == "carrier_capability_mint:impl_CarrierBackend"
+            && site.owner.contains("Planted as crate::bridge::Backend")
+    }));
+}
+
+#[test]
 fn named_macro_cannot_hide_a_capability_mint() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
