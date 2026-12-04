@@ -2293,6 +2293,33 @@ struct ReceiverAuthority {
 }
 type ReceiverBindings = BTreeMap<String, Option<ReceiverAuthority>>;
 
+fn resolve_module_path(module: &str, scope: &str, krate: &str) -> (String, bool) {
+    let mut segments = module.split("::").peekable();
+    let first = segments.peek().copied().unwrap_or_default();
+    if !matches!(first, "crate" | "self" | "super") {
+        return (module.to_owned(), true);
+    }
+    let mut target = if first == "crate" {
+        krate.to_owned()
+    } else {
+        scope.to_owned()
+    };
+    if first != "super" {
+        segments.next();
+    }
+    while segments.peek() == Some(&"super") {
+        segments.next();
+        if let Some((parent, _)) = target.rsplit_once("::") {
+            target = parent.to_owned();
+        }
+    }
+    for segment in segments {
+        target.push_str("::");
+        target.push_str(segment);
+    }
+    (target, false)
+}
+
 fn collect_glob_imports(
     syntax: &syn::File,
     krate: &str,
@@ -2343,32 +2370,7 @@ fn collect_glob_imports(
             walk(&item.tree, Vec::new(), &mut modules);
             let scope = self.scope.join("::");
             self.imports.extend(modules.into_iter().flat_map(|module| {
-                let mut segments = module.split("::").peekable();
-                let first = segments.peek().copied().unwrap_or_default();
-                let relative = !matches!(first, "crate" | "self" | "super");
-                let module = if relative {
-                    module
-                } else {
-                    let mut target = if first == "crate" {
-                        self.scope[0].clone()
-                    } else {
-                        scope.clone()
-                    };
-                    if first != "super" {
-                        segments.next();
-                    }
-                    while segments.peek() == Some(&"super") {
-                        segments.next();
-                        if let Some((parent, _)) = target.rsplit_once("::") {
-                            target = parent.to_owned();
-                        }
-                    }
-                    for segment in segments {
-                        target.push_str("::");
-                        target.push_str(segment);
-                    }
-                    target
-                };
+                let (module, relative) = resolve_module_path(&module, &scope, &self.scope[0]);
                 let mut candidates = vec![(scope.clone(), module.clone())];
                 if relative {
                     candidates.push((scope.clone(), format!("{scope}::{module}")));
@@ -2933,20 +2935,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                     .map(|segment| segment.ident.unraw().to_string())
                     .collect::<Vec<_>>()
                     .join("::");
-                let module = if let Some(rest) = module.strip_prefix("crate::") {
-                    format!("{}::{rest}", self.krate)
-                } else if let Some(rest) = module.strip_prefix("self::") {
-                    format!("{scope}::{rest}")
-                } else if let Some(rest) = module.strip_prefix("super::") {
-                    format!(
-                        "{}::{rest}",
-                        scope
-                            .rsplit_once("::")
-                            .map_or(scope.as_str(), |(parent, _)| parent)
-                    )
-                } else {
-                    module
-                };
+                let (module, _) = resolve_module_path(&module, &scope, &self.krate);
                 candidates.push(module);
             }
             let mut seen = BTreeSet::new();

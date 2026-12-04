@@ -137,9 +137,12 @@ fn trap_engine_hvf_bare_image_parks_vcpu_at_entry() {
 #[ignore = "requires signed HVF execution through just test-hvf-trap-engine"]
 fn trap_engine_hvf_policy_cpu_count_is_carrier_fact() {
     in_fresh_process("trap_engine_hvf_policy_cpu_count_is_carrier_fact", || {
-        let host_count =
-            carrick_host::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS);
-        let policy_count = if host_count == 1 { 2 } else { 1 };
+        let policy_count = carrick_hal::carrier::carrier_topology(
+            &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
+        )
+        .cpu_count()
+        .get()
+        .get() as usize;
         let image = probe_image(GETPID_PROBE_CODE, false);
         let engine = new_hvf_trap_engine_with_cpu_count(&image, policy_count)
             .expect("production HVF bring-up with installed guest topology");
@@ -160,6 +163,7 @@ fn trap_engine_hvf_policy_cpu_count_is_carrier_fact() {
                 .get() as usize,
             policy_count,
         );
+        assert_eq!(zone.carrier_cpu_count(), Some(policy_count));
     });
 }
 
@@ -181,9 +185,16 @@ fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
                     )
                     .expect("retained EL1 zone");
                 // SAFETY: this test owns the stopped VM's aligned EL1 zone.
-                unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() }
+                let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
+                let record = zone
                     .carrier_capabilities()
-                    .expect("carrier facts before guest entry")
+                    .expect("carrier facts before guest entry");
+                assert_eq!(
+                    zone.carrier_cpu_count(),
+                    Some(record.cpu_count().get().get() as usize),
+                    "the production boot or exec must publish the stamped online mask"
+                );
+                record
             };
             let before = facts(&loaded.engine);
             loaded
