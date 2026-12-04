@@ -2898,3 +2898,85 @@ fn forked_child_futex_wake_hands_a_waiter_no_driven_vcpu_may_run_to_the_host() {
     assert_eq!(fixture.zone.slot(fixture.slot).queued(), 0);
     assert_eq!(fixture.zone.slot(other).queued(), 0);
 }
+
+/// #3079: a contended fork reruns without the root's seed crossing. The
+/// root's fork, through the production runtime entry, meets a sibling's
+/// editor on the parent MM: the fork is "not now" and retained. The rerun
+/// after the editor's release forks the child. On x86 KVM every crossing
+/// runs under the carrier's custody lock, and at 8 CPUs a vfork reran
+/// hundreds of times, each paying `ROOT_FORK_SEED`. The seed is the child's
+/// own value, so it is read once, by the attempt that prepared the child's
+/// MM, never by a contended one.
+#[test]
+fn arm_contended_root_fork_reads_the_root_seed_once() {
+    let fixture = Fixture::new(0x10000, asid(1));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let words = fixture.tables.live(&fixture.maintenance);
+    let runtime = NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+        source,
+        &fixture.task,
+        fixture.page,
+        fixture.control,
+        fixture.address,
+        fixture.address,
+        parked,
+    )
+    .unwrap();
+    let crossing = TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ]);
+    *crossing.root_cwd.lock().unwrap() = b"/srv/seeded".to_vec();
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::new(1).unwrap(),
+        &crossing,
+    )
+    .with_words(&words);
+    let owner = crate::aarch64_process::Portal::for_zone(
+        NonZeroU64::MIN,
+        fixture.region.table(),
+        fixture.zone,
+    );
+    let index = fixture.zone.spaces.find(1).unwrap();
+    // A sibling's edit of the parent MM holds its editor across the first
+    // attempt.
+    let editor = owner
+        .space_access(1)
+        .unwrap()
+        .try_begin_edit(index, 1, NonZeroU64::new(0x40).unwrap())
+        .unwrap();
+    let mut entry = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap();
+    let contended = entry.fork(ProcessForkChildTid::NONE);
+    assert!(
+        !matches!(contended, LifecycleOutcome::Returned { .. }),
+        "the held editor makes the fork not now, never an answer"
+    );
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 0);
+    let seeds_while_contended = crossing.root_seeds.load(Ordering::Acquire);
+    drop(editor);
+    let forked = entry.fork(ProcessForkChildTid::NONE);
+    assert!(
+        matches!(forked, LifecycleOutcome::Returned { result, .. } if result.raw() > 0),
+        "the rerun after the release forks the child"
+    );
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
+    assert_eq!(
+        (
+            seeds_while_contended,
+            crossing.root_seeds.load(Ordering::Acquire)
+        ),
+        (0, 1),
+        "a contended attempt pays no root seed crossing; the fork that \
+         prepared its child reads it once"
+    );
+}
