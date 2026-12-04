@@ -411,7 +411,6 @@ pub struct HostFsBackend {
     /// [`CARRICK_HAS_META_XATTRS_XATTR`], stamped by `set_mode`/`set_owner`
     /// BEFORE the first xattr write.
     meta_xattr_seen: std::sync::atomic::AtomicBool,
-    next_copy_up_id: std::sync::atomic::AtomicU64,
     meta_xattr_absent_gen: std::sync::atomic::AtomicU64,
     /// Test-only scheduler seam, compiled out of the product closure.
     #[cfg(any(test, feature = "test-support"))]
@@ -1538,7 +1537,6 @@ impl HostFsBackend {
             marker_dirs: parking_lot::RwLock::new(std::collections::HashSet::new()),
             marker_absent_dirs: parking_lot::RwLock::new(std::collections::HashMap::new()),
             meta_xattr_seen: std::sync::atomic::AtomicBool::new(false),
-            next_copy_up_id: std::sync::atomic::AtomicU64::new(1),
             meta_xattr_absent_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
             lower_entry_publish_hook: None,
@@ -1616,7 +1614,6 @@ impl HostFsBackend {
             marker_dirs: parking_lot::RwLock::new(std::collections::HashSet::new()),
             marker_absent_dirs: parking_lot::RwLock::new(std::collections::HashMap::new()),
             meta_xattr_seen: std::sync::atomic::AtomicBool::new(false),
-            next_copy_up_id: std::sync::atomic::AtomicU64::new(1),
             meta_xattr_absent_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
             lower_entry_publish_hook: None,
@@ -2715,6 +2712,7 @@ impl HostFsBackend {
                 libc::fchmod(raw, mode as libc::mode_t);
             }
         }
+        self.clear_whiteout_normalized(rel);
         HostFdOpen::Served((raw, representable))
     }
 
@@ -3338,7 +3336,12 @@ impl HostFsBackend {
                 // SAFETY: a fresh descriptor the open returned.
                 .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
         }) {
-            Ok(fd) => HostFdOpen::Served(fd.into_raw_fd()),
+            Ok(fd) => {
+                if create {
+                    self.clear_whiteout_normalized(&normalized);
+                }
+                HostFdOpen::Served(fd.into_raw_fd())
+            }
             Err(errno) => match host_open_refusal(errno) {
                 Some(refused) => HostFdOpen::Refused(refused),
                 None => HostFdOpen::Unavailable,
@@ -4571,7 +4574,6 @@ const LINK_XATTR_SIDECAR_PREFIX: &str = ".carrick-lnkxattr.";
 /// leaf, keeping the internal name below `NAME_MAX`; the marker body stores the
 /// exact leaf so directory merging can recover it and reject corruption.
 const HOST_WHITEOUT_SIDECAR_PREFIX: &str = ".carrick-whiteout.";
-const COPY_UP_TEMP_PREFIX: &str = ".carrick-copyup.";
 
 /// The carrier's file-creation mask, read once. `umask(2)` is get-and-set,
 /// so the read briefly sets 0 and restores; carrick's own scratch creations
@@ -4596,7 +4598,6 @@ pub(crate) fn is_internal_sidecar_name(name: &str) -> bool {
     name.starts_with(LINK_OWNER_SIDECAR_PREFIX)
         || name.starts_with(LINK_XATTR_SIDECAR_PREFIX)
         || name.starts_with(HOST_WHITEOUT_SIDECAR_PREFIX)
-        || name.starts_with(COPY_UP_TEMP_PREFIX)
         // The layer cache's clean-metadata marker rides into the per-run
         // scratch with the COW clone; it is carrick bookkeeping, never a
         // guest-visible entry.
@@ -5742,204 +5743,6 @@ impl FsBackend for HostFsBackend {
         Ok(())
     }
 
-    fn replace_file_from_lower(
-        &self,
-        to: &str,
-        contents: Vec<u8>,
-        mode: u32,
-        uid_gid: Option<(carrick_abi::NsUid, carrick_abi::NsGid)>,
-        times: Option<((i64, i64), (i64, i64))>,
-        on_staged: &mut dyn FnMut(crate::vfs::InodeIdentity),
-    ) -> Result<Option<crate::vfs::InodeIdentity>, BackendError> {
-        let _mutation = self.archive_mutation_gate.mutation();
-        let normalized = normalize(to).ok_or(BackendError::Invalid)?;
-        let rel = Self::rel_path(&normalized).ok_or(BackendError::Invalid)?;
-        let (parent_fd, leaf_c) = match self.namei_leaf(rel) {
-            Some(pair) => pair,
-            None => {
-                let p = self.ensure_parent_dirs(rel).map_err(|_| BackendError::Io)?;
-                let l = rel
-                    .file_name()
-                    .and_then(cstring_from_osstr)
-                    .ok_or(BackendError::Invalid)?;
-                (p, l)
-            }
-        };
-        let seq = self
-            .next_copy_up_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_name = format!("{COPY_UP_TEMP_PREFIX}{seq}");
-        let tmp_c = std::ffi::CString::new(tmp_name).map_err(|_| BackendError::Invalid)?;
-        let flags =
-            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        let raw_fd = unsafe { host_openat!(parent_fd.as_raw_fd(), tmp_c.as_ptr(), flags, 0o600) };
-        if raw_fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return match io_open_refusal(&err) {
-                Some(refused) => Err(BackendError::Host(refused)),
-                None => Err(BackendError::Io),
-            };
-        }
-        // SAFETY: freshly created owned fd, closed before renameat.
-        let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
-        let cleanup_tmp = || {
-            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
-        };
-        if crate::host_size::write_admitted(std::os::fd::AsFd::as_fd(&file), |_| {
-            (&file).write_all(&contents)
-        })
-        .is_err()
-        {
-            drop(file);
-            cleanup_tmp();
-            return Err(BackendError::Io);
-        }
-
-        let guest_mode = mode & 0o7777;
-        let owner_ok = guest_mode & 0o600 == 0o600;
-        let native_mode = if owner_ok {
-            guest_mode
-        } else {
-            guest_mode | 0o700
-        };
-        if let Err(err) = unsafe { libc::fchmod(file.as_raw_fd(), native_mode as libc::mode_t) }
-            .host_syscall_errno()
-        {
-            drop(file);
-            cleanup_tmp();
-            return Err(BackendError::Host(err));
-        }
-        if !owner_ok {
-            self.stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen);
-            fset_mode_xattr(Some(&self.coherence), file.as_raw_fd(), guest_mode);
-        }
-        if let Some((uid, gid)) = uid_gid
-            && (uid != carrick_abi::NsUid::ROOT || gid != carrick_abi::NsGid::ROOT)
-        {
-            self.stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen);
-            fset_owner_xattr(
-                Some(&self.coherence),
-                file.as_raw_fd(),
-                (uid != carrick_abi::NsUid::ROOT).then_some(uid),
-                (gid != carrick_abi::NsGid::ROOT).then_some(gid),
-            );
-        }
-        if let Some(((atime_sec, atime_nsec), (mtime_sec, mtime_nsec))) = times {
-            let ts = [
-                libc::timespec {
-                    tv_sec: atime_sec as libc::time_t,
-                    tv_nsec: atime_nsec as libc::c_long,
-                },
-                libc::timespec {
-                    tv_sec: mtime_sec as libc::time_t,
-                    tv_nsec: mtime_nsec as libc::c_long,
-                },
-            ];
-            let _ = unsafe { libc::futimens(file.as_raw_fd(), ts.as_ptr()) };
-        }
-        let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        if unsafe { host_fstat!(file.as_raw_fd(), &mut st) } != 0 {
-            drop(file);
-            cleanup_tmp();
-            return Err(BackendError::Io);
-        }
-        let upper_id = crate::vfs::InodeIdentity::new(st.st_dev as u64, st.st_ino as u64);
-        drop(file);
-
-        on_staged(upper_id);
-
-        let rc = unsafe {
-            libc::renameat(
-                parent_fd.as_raw_fd(),
-                tmp_c.as_ptr(),
-                parent_fd.as_raw_fd(),
-                leaf_c.as_ptr(),
-            )
-        };
-        if rc != 0 {
-            let raw = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            cleanup_tmp();
-            return Err(BackendError::Namespace(crate::host_to_linux_errno(raw)));
-        }
-
-        self.clear_whiteout_normalized(&normalized);
-        self.evict_dir_cache_subtree(rel);
-        self.drop_stat_cache_after_rename();
-        self.coherence.bump_generation();
-        Ok(Some(upper_id))
-    }
-
-    fn replace_symlink_from_lower(
-        &self,
-        to: &str,
-        target: &str,
-        on_staged: &mut dyn FnMut(crate::vfs::InodeIdentity),
-    ) -> Result<Option<crate::vfs::InodeIdentity>, BackendError> {
-        let _mutation = self.archive_mutation_gate.mutation();
-        let normalized = normalize(to).ok_or(BackendError::Invalid)?;
-        let rel = Self::rel_path(&normalized).ok_or(BackendError::Invalid)?;
-        let parent_fd = self.ensure_parent_dirs(rel).map_err(|_| BackendError::Io)?;
-        let leaf_c = rel
-            .file_name()
-            .and_then(cstring_from_osstr)
-            .ok_or(BackendError::Invalid)?;
-        let target_c = std::ffi::CString::new(target).map_err(|_| BackendError::Invalid)?;
-        let seq = self
-            .next_copy_up_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_name = format!("{COPY_UP_TEMP_PREFIX}lnk.{seq}");
-        let tmp_c = std::ffi::CString::new(tmp_name).map_err(|_| BackendError::Invalid)?;
-
-        self.stamp_root_marker(CARRICK_HAS_SYMLINKS_XATTR, &self.symlink_seen);
-        let rc =
-            unsafe { libc::symlinkat(target_c.as_ptr(), parent_fd.as_raw_fd(), tmp_c.as_ptr()) };
-        if rc != 0 {
-            return Err(BackendError::Io);
-        }
-        let cleanup_tmp = || {
-            let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
-        };
-        let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        if unsafe {
-            host_fstatat!(
-                parent_fd.as_raw_fd(),
-                tmp_c.as_ptr(),
-                &mut st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            cleanup_tmp();
-            return Err(BackendError::Io);
-        }
-        let upper_id = crate::vfs::InodeIdentity::new(st.st_dev as u64, st.st_ino as u64);
-        on_staged(upper_id);
-
-        let rc = unsafe {
-            libc::renameat(
-                parent_fd.as_raw_fd(),
-                tmp_c.as_ptr(),
-                parent_fd.as_raw_fd(),
-                leaf_c.as_ptr(),
-            )
-        };
-        if rc != 0 {
-            let raw = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            cleanup_tmp();
-            return Err(BackendError::Namespace(crate::host_to_linux_errno(raw)));
-        }
-
-        self.clear_whiteout_normalized(&normalized);
-        self.evict_dir_cache_subtree(rel);
-        self.drop_stat_cache_after_rename();
-        self.coherence.bump_generation();
-        Ok(Some(upper_id))
-    }
-
     fn create_file_from_rootfs(
         &self,
         path: &str,
@@ -6330,6 +6133,7 @@ impl FsBackend for HostFsBackend {
         if same_object {
             return Ok(OverlayRenameOutcome::SameObject);
         }
+        self.clear_whiteout_normalized(dst_rel.as_path());
         // A rename within one directory cannot give that directory a marker it
         // lacked; only a move to another parent carries the flag across.
         if src_pfd != dst_pfd {
@@ -6901,6 +6705,7 @@ impl FsBackend for HostFsBackend {
         if rc != 0 {
             return Err(BackendError::Io);
         }
+        self.clear_whiteout_normalized(&normalized);
         self.evict_dir_cache_subtree(rel);
         if self.use_stat_cache {
             self.stat_cache.lock().remove(rel);
