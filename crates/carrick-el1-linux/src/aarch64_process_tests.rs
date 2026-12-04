@@ -4549,6 +4549,7 @@ fn test_fork_prepared_box_allocation_failure_allows_index_reuse_without_collisio
 /// it claims the parent's next operation sequence, and, when `grow` is set,
 /// links one more (empty) page table, which the fork's census did not size
 /// its loan for.
+#[cfg(test)]
 fn sibling_edits_parent_during_loan(fixture: &Fixture, crossing: &TestStockCrossing, grow: bool) {
     let region = core::ptr::from_ref(fixture.region) as usize;
     let zone = core::ptr::from_ref(fixture.zone) as usize;
