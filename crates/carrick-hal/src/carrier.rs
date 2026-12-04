@@ -210,12 +210,26 @@ pub fn restamp_carrier_capabilities<B: CarrierBackend>(
 ) -> Result<(), CapabilityConflict> {
     if record.executors() != B::PROFILE.executors
         || record.vcpu_budget().get().get() != u32::from(record.cpu_count().get().get())
+        || record.cpu_count().get().get() > B::Image::CPU_CAPACITY.get()
     {
         return Err(CapabilityConflict::InvalidInheritedRecord);
     }
     record
         .admit(B::PROFILE.policies)
         .map_err(CapabilityConflict::Policy)?;
+    if B::Image::EXACT_POLICIES {
+        let expected = B::PROFILE.policies;
+        if record.process_fork() != expected.process_fork
+            || record.exec_venue() != expected.exec_venue
+            || record.signal_delivery() != expected.signal_delivery
+            || record.timer_delivery() != expected.timer_delivery
+            || record.job_control() != expected.job_control
+            || record.cow_supply() != expected.cow_supply
+            || record.private_file_venue() != expected.private_file_venue
+        {
+            return Err(CapabilityConflict::InvalidInheritedRecord);
+        }
+    }
     publish_record::<B>(record, slot)
 }
 
@@ -323,5 +337,35 @@ mod tests {
             stamp_carrier_capabilities::<El1>(&topology, &slot, changed),
             Err(CapabilityConflict::AlreadyStamped),
         );
+    }
+
+    #[test]
+    fn cpl0_restamp_refuses_a_decoded_foreign_record() {
+        let topology = carrier_topology(&Cpl0);
+        let counter = CounterFrequency::new(core::num::NonZeroU64::MIN);
+        let legitimate = topology.capabilities(counter);
+        let raw = RawCarrierCapabilitiesSlot::new();
+        let slot = unsafe { CarrierCapabilitiesSlot::<Cpl0>::from_raw(&raw) };
+        let too_many_seats = CarrierCapabilities::decode_from_wire(
+            2 | (3 << 8) | (3 << 16),
+            counter.raw().get(),
+            legitimate.encode_policies(),
+        )
+        .expect("decoded foreign capacity");
+        assert_eq!(
+            restamp_carrier_capabilities::<Cpl0>(too_many_seats, &slot),
+            Err(CapabilityConflict::InvalidInheritedRecord),
+        );
+        let weakened_policy = CarrierCapabilities::decode_from_wire(
+            2 | (2 << 8) | (2 << 16),
+            counter.raw().get(),
+            legitimate.encode_policies() & !(0xf << 24),
+        )
+        .expect("decoded foreign policy");
+        assert_eq!(
+            restamp_carrier_capabilities::<Cpl0>(weakened_policy, &slot),
+            Err(CapabilityConflict::InvalidInheritedRecord),
+        );
+        assert_eq!(raw.read(), None);
     }
 }
