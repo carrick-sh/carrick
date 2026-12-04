@@ -1492,11 +1492,10 @@ fn hotpath_integer_block_skips_simd_while_sse_block_preserves_xmm() {
 }
 
 /// The calling thread's host MXCSR.
+#[allow(deprecated)]
 fn host_mxcsr() -> u32 {
-    let mut value = 0u32;
-    // SAFETY: STMXCSR stores four bytes to the local.
-    unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &mut value, options(nostack)) };
-    value
+    // SAFETY: SSE is mandatory on x86_64 and `_mm_getcsr` reads MXCSR directly.
+    unsafe { core::arch::x86_64::_mm_getcsr() }
 }
 
 /// Sets the calling thread's host MXCSR and restores the default on drop.
@@ -1511,18 +1510,20 @@ impl HostMxcsr {
     /// Control bits only: the six sticky exception flags are not compared.
     const CONTROL: u32 = 0xffc0;
 
+    #[allow(deprecated)]
     fn set(value: u32) -> Self {
         // SAFETY: every value used here masks all SSE exceptions; the test
         // body between `set` and drop performs no host float arithmetic.
-        unsafe { core::arch::asm!("ldmxcsr [{}]", in(reg) &value, options(nostack)) };
+        unsafe { core::arch::x86_64::_mm_setcsr(value) };
         Self
     }
 }
 
 impl Drop for HostMxcsr {
+    #[allow(deprecated)]
     fn drop(&mut self) {
         // SAFETY: restores the ABI default control word.
-        unsafe { core::arch::asm!("ldmxcsr [{}]", in(reg) &Self::DEFAULT, options(nostack)) };
+        unsafe { core::arch::x86_64::_mm_setcsr(Self::DEFAULT) };
     }
 }
 
