@@ -77,7 +77,7 @@ mutant MissedEnrolmentProbe \
 # A losing parked claimant must recheck the generation before enrolling.
 mutant ParkedClaimWaitsSuccessor \
     '                                continue;\n                            }\n                            Err(\n                                CarrierVmCustodyError::LifecycleConflict' \
-    '                                let epoch = ledger.release.lock().epoch;\n                                ledger.await_release_edge(epoch);\n                                continue;\n                            }\n                            Err(\n                                CarrierVmCustodyError::LifecycleConflict' \
+    '                                let slot = ledger.release.lock();\n                                let epoch = slot.epoch;\n                                let releasing = matches!(slot.phase, ReleasePhase::Releasing(_));\n                                drop(slot);\n                                if releasing { ledger.await_release_edge(epoch); }\n                                continue;\n                            }\n                            Err(\n                                CarrierVmCustodyError::LifecycleConflict' \
     carrier_custody::tests::parked_retry_claim_loser_keeps_the_old_generation
 # A released waiter must never tear down a newly admitted VM generation.
 mutant WaiterDestroysSuccessor \
