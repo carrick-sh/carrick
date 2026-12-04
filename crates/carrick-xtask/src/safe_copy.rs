@@ -503,6 +503,16 @@ mod tests {
             matches!(error, crate::ci_scaler::ScalerError::UnexpectedObjectDirectory(ref found) if found == "incoming-regular"),
             "{error:?}"
         );
+        std::os::unix::fs::symlink(
+            "incoming-regular",
+            source.join(".git/objects/incoming-link"),
+        )
+        .unwrap();
+        let error = repository(&source, &tmp.path().join("copy-link"), branch, None).unwrap_err();
+        assert!(
+            matches!(error, crate::ci_scaler::ScalerError::UnexpectedObjectDirectory(ref found) if found == "incoming-link"),
+            "{error:?}"
+        );
     }
     #[test]
     fn swapped_file_never_reads_sentinel() {
