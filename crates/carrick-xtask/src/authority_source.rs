@@ -2927,7 +2927,14 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                     }
                 }
             }
-            for (path, scope) in trait_paths {
+            let mut processed_traits = BTreeSet::new();
+            let mut trait_index = 0;
+            while trait_index < trait_paths.len() {
+                let (path, scope) = trait_paths[trait_index].clone();
+                trait_index += 1;
+                if !processed_traits.insert(format!("{scope}::{}", semantic_tokens(&path))) {
+                    continue;
+                }
                 let ty = syn::Type::Path(syn::TypePath {
                     qself: None,
                     path: path.clone(),
@@ -2989,6 +2996,15 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                         )
                     {
                         return true;
+                    }
+                    if let Some(aliases) = self.census.aliases.get(&format!("{module}::{name}")) {
+                        for alias in aliases {
+                            if let syn::Type::Path(alias) = alias
+                                && alias.qself.is_none()
+                            {
+                                trait_paths.push((alias.path.clone(), module.clone()));
+                            }
+                        }
                     }
                     // A qualified impl may name a module re-export rather than
                     // the trait alias directly (`use crate::bridge as renamed;
