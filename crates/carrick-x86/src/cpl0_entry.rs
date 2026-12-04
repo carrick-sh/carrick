@@ -166,27 +166,24 @@ impl ShootdownTable {
     }
 
     /// A stopped member can still cache this address owner until its next
-    /// admitted entry serves the retained request. Physical backing must not
-    /// be recycled while that member owes the drain.
+    /// admitted entry serves every retained request. A sender may publish a
+    /// newer request for another owner in the same cell, so compare each
+    /// matching member's served generation with every request, not the
+    /// request's current owner tuple.
     pub fn owes_context_drain(
         &self,
         context: carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
     ) -> bool {
         use core::sync::atomic::Ordering;
-        self.requests.iter().any(|request| {
-            let generation = request.generation.load(Ordering::Acquire);
-            generation != 0
-                && request.root.load(Ordering::Relaxed) == context.root.address().raw()
-                && request.mm_key.load(Ordering::Relaxed) == context.mm.raw().get()
-                && request.owner_generation.load(Ordering::Relaxed)
-                    == context.generation.raw().get()
-                && self.members.iter().enumerate().any(|(slot, member)| {
-                    member.matches_or_changing(
-                        context.root.address().raw(),
-                        context.mm.raw().get(),
-                        context.generation.raw().get(),
-                    ) && request.served[slot].load(Ordering::Acquire) < generation
-                })
+        self.members.iter().enumerate().any(|(slot, member)| {
+            member.matches_or_changing(
+                context.root.address().raw(),
+                context.mm.raw().get(),
+                context.generation.raw().get(),
+            ) && self.requests.iter().any(|request| {
+                let generation = request.generation.load(Ordering::Acquire);
+                generation != 0 && request.served[slot].load(Ordering::Acquire) < generation
+            })
         })
     }
 }
@@ -551,7 +548,16 @@ mod tests {
             .store(context.generation.raw().get(), Ordering::Relaxed);
         request.generation.store(9, Ordering::Release);
         assert!(table.owes_context_drain(context));
+        // The sender's next publication can replace A's owner tuple before
+        // the stopped member serves A. The higher generation remains debt.
+        request
+            .mm_key
+            .store(0x8000_0000_0000_0303, Ordering::Relaxed);
+        request.generation.store(10, Ordering::Release);
+        assert!(table.owes_context_drain(context));
         request.served[1].store(9, Ordering::Release);
+        assert!(table.owes_context_drain(context));
+        request.served[1].store(10, Ordering::Release);
         assert!(!table.owes_context_drain(context));
     }
     /// #1756 S1 resume token: an x86 operation resumes at its 2-byte
