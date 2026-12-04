@@ -11,7 +11,7 @@
     {
       "family": "carrier_capability_mint",
       "operation": "carrier_capability_mint:publish_carrier_capabilities_unchecked",
-      "owner": "carrick_hal::carrier::stamp_carrier_capabilities",
+      "owner": "carrick_hal::carrier::publish_record",
       "lane": "shared",
       "ceiling": 1
     },

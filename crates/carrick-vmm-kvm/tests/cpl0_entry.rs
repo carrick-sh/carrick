@@ -251,6 +251,42 @@ fn production_kvm_boot_publishes_ring_scheduled_capability() {
 }
 
 #[test]
+fn production_kvm_boot_reuses_allocated_topology() {
+    if std::env::var("CARRICK_BOOT_TOPOLOGY_CHILD").as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "production_kvm_boot_reuses_allocated_topology",
+                "--nocapture",
+            ])
+            .env("CARRICK_BOOT_TOPOLOGY_CHILD", "1")
+            .env("CARRICK_EXPOSED_CPUS", "1")
+            .output()
+            .expect("one-seat topology child");
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let topology =
+        carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier);
+    assert_eq!(topology.cpu_count().get().get(), 1);
+    unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
+    let carrier =
+        Cpl0Carrier::boot_production_with_topology(physical_inventory(), 0x20_000, None, &topology)
+            .expect("production KVM boot from captured topology");
+    assert_eq!(
+        carrier.carrier_capabilities().expect("stamp").cpu_count(),
+        topology.cpu_count()
+    );
+    assert_eq!(carrier.vcpu_budget(), 1);
+    assert_eq!(Cpl0BootCarrier::cpu_count(&carrier), 1);
+}
+
+#[test]
 fn production_cpl0_boot_requires_smep_and_smap_on_both_cpus() {
     let carrier = Cpl0Carrier::boot_production(physical_inventory(), 0x20_000, None)
         .expect("production KVM boot");
