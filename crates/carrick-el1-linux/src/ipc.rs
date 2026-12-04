@@ -9382,6 +9382,100 @@ mod tests {
         );
     }
 
+    /// #3599 (ARM production entry): a host-record slot (`slot.current() == None`,
+    /// `slot.host_record() == Some(record)`) entering `dispatch_syscall_with_native`
+    /// with a host-backed descriptor in `ppoll` exercises:
+    /// 1. `retain_native_operation` falling back to `slot.host_record()` (`ipc.rs:3137`);
+    /// 2. `serve_zone_readiness` taking the retained `PollWait` and reading `handback()`
+    ///    through `slot.host_record()` (`ipc.rs:1213`) on an owed-set rebuild;
+    /// 3. `gather_poll` returning `Forward` when `has_staged_ring_record()` is true
+    ///    (`dispatch.rs:7331`) instead of rereading the mutated `timespec` (`-1`)
+    ///    and overwriting the frame with `EINVAL` while leaving `PollWait` orphaned.
+    #[test]
+    fn production_zone_ppoll_host_record_slot_stages_and_rebuilds_readiness_set_ctl() {
+        use carrick_core_abi::host_file::{HostFileOp, HostFileRequestView};
+        let mut w = world();
+        let table = w.table(w.a_tid);
+        let token = carrick_el1_abi::ipc::HostResourceToken::new(91).unwrap();
+        let host_fd = w
+            .host()
+            .open(
+                table,
+                Fd(0),
+                Description::new(
+                    IpcBacking::Host(token).encode(),
+                    AccessMode::ReadWrite,
+                    BLOCK,
+                ),
+                false,
+            )
+            .unwrap()
+            .0;
+        let fds = GuestUserBuffer::from_value(PollFd {
+            fd: host_fd,
+            events: LINUX_POLLIN,
+            revents: 0,
+        });
+        let mut timeout = GuestUserBuffer::from_value([1i64, 0i64]);
+        w.cpu.freq = 1_000_000;
+        w.cpu.now = 100;
+        w.map.publish(w.a_tid, table.to_raw()).unwrap();
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        // Install MM and a host-owned root record without switching it in:
+        // slot.current() is None, slot.host_record() is Some(record).
+        assert!(
+            w.zone.install_space(SLOT, MM).is_some(),
+            "host-loaded slot must install MM"
+        );
+        let record = w
+            .zone
+            .current_or_new(SLOT, identity(w.a_tid, MM))
+            .expect("host_record slot must allocate");
+        assert_eq!(w.zone.slot(SLOT).current(), None);
+        assert_eq!(w.zone.slot(SLOT).host_record(), Some(record));
+
+        // 1. Initial ppoll stages ReadinessSetCtl and retains PollWait on host_record().
+        let mut frame = zone_ppoll(&fds, Some(&timeout));
+        crate::dispatch::test_ring_record::accept();
+        let route = dispatch_zone_poll(&mut w, &mut frame);
+        assert_eq!(route, CompletionRoute::Forward);
+        assert_eq!(frame.x[0], fds.arg());
+        let mut staged = crate::dispatch::test_ring_record::take()
+            .expect("host-record ppoll must stage ReadinessSetCtl");
+        let view = HostFileRequestView::parse(&mut staged).expect("valid host file record");
+        assert_eq!(view.header().op, HostFileOp::ReadinessSetCtl);
+        assert!(
+            w.zone.record(record).has_object_operation(),
+            "ReadinessSetCtl must retain PollWait on host_record()"
+        );
+
+        // 2. Owed-set rebuild with an invalid guest timespec: serve_zone_readiness
+        // takes the retained PollWait from host_record(), reuses the latched
+        // op.deadline without rereading timespec, stages a fresh ReadinessSetCtl,
+        // and gather_poll MUST return Forward via has_staged_ring_record() instead
+        // of falling through to ppoll_timeout_ms(-1, 0) -> EINVAL.
+        timeout.write::<[i64; 2]>(0, [-1, 0]);
+        let mut frame = zone_ppoll(&fds, Some(&timeout));
+        crate::dispatch::test_ring_record::accept();
+        let route = dispatch_zone_poll(&mut w, &mut frame);
+        assert_eq!(
+            route,
+            CompletionRoute::Forward,
+            "gather_poll must return Forward when ReadinessSetCtl is already staged (x0={:#x})",
+            frame.x[0],
+        );
+        assert_eq!(
+            frame.x[0],
+            fds.arg(),
+            "gather_poll must not overwrite frame.x[0] with EINVAL on a staged record"
+        );
+        let mut rebuilt = crate::dispatch::test_ring_record::take()
+            .expect("owed rebuild must stage a fresh ReadinessSetCtl");
+        let view = HostFileRequestView::parse(&mut rebuilt).expect("valid rebuilt record");
+        assert_eq!(view.header().op, HostFileOp::ReadinessSetCtl);
+        assert!(w.zone.record(record).has_object_operation());
+    }
+
     /// #3555 / PR #3569 P0-1 (ARM production entry): zone-alias dedup must not
     /// widen interest across slots. Covers `[{r1, 0}, {dup(r1), POLLIN}]`,
     /// `[{r1, POLLOUT}, {dup(r1), POLLIN}]`, `[{w1, 0}, {dup(w1), POLLOUT}]`,
