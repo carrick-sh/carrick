@@ -222,6 +222,13 @@ pub(super) enum GrantBacking {
     /// An inherited prepared leaf whose physical custody already belongs to
     /// the MM; this grant only publishes `PRESENT`.
     InheritedPrepared,
+    /// The MM's own vacated private slot, taken back and zeroed for this
+    /// grant (#3623). Its frames stayed the MM's, so their inventory rows
+    /// already exist; a cancel gives the slot back to the MM, vacated.
+    Reclaimed {
+        mm: NonZeroU64,
+        handle: BackingHandle,
+    },
 }
 
 struct BackingGrant {
@@ -248,10 +255,11 @@ impl GrantBacking {
     }
 }
 
-/// A shared file window page has no frame inventory: its bytes are the
-/// file's, held by the window slot's host mapping.
-struct WindowInventory;
-impl crate::carrier_memory::InventoryTransaction for WindowInventory {
+/// A grant whose frames need no new inventory row: a shared file window
+/// page (its bytes are the file's, held by the window slot's host mapping),
+/// or a reclaimed slot (its frames' rows stayed the MM's, #3623).
+struct RetainedInventory;
+impl crate::carrier_memory::InventoryTransaction for RetainedInventory {
     fn publish(&mut self) -> Result<(), crate::carrier_memory::MemoryError> {
         Ok(())
     }
@@ -3286,9 +3294,11 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     self._vm
                         .publish(native, publication, custody, &mut **inventory)
                 }
-                GrantBacking::Window | GrantBacking::InheritedPrepared => {
+                GrantBacking::Window
+                | GrantBacking::InheritedPrepared
+                | GrantBacking::Reclaimed { .. } => {
                     self._vm
-                        .publish(native, publication, custody, &mut WindowInventory)
+                        .publish(native, publication, custody, &mut RetainedInventory)
                 }
             },
         )
@@ -3300,7 +3310,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // File grants settle through the same publisher, but are outside
         // the anonymous-leaf evidence population.
         if pending.window.host_backing.is_none()
-            && matches!(pending.backing, GrantBacking::Private { .. })
+            && matches!(
+                pending.backing,
+                GrantBacking::Private { .. } | GrantBacking::Reclaimed { .. }
+            )
         {
             self.private_anonymous_witness.record_settled(
                 crate::cpl0_private_witness::SettledPrivateGrant {
@@ -3363,6 +3376,11 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             // SAFETY: the caller's contract.
             GrantBacking::Private { inventory, handle } => {
                 unsafe { self._vm.cancel_prepared(&[*handle], &mut **inventory) }
+                    .map_err(|error| fail(error.to_string()))
+            }
+            // SAFETY: the caller's contract.
+            GrantBacking::Reclaimed { mm, handle } => {
+                unsafe { self._vm.restore_vacated(*mm, *handle) }
                     .map_err(|error| fail(error.to_string()))
             }
             GrantBacking::Window | GrantBacking::InheritedPrepared => Ok(()),
@@ -3572,6 +3590,54 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             return Ok(Ok(BackingPreparation::FilePastEnd));
         }
         let len = publication_len.next_multiple_of(4096);
+        // A fresh anonymous window takes back the MM's own vacated slot of
+        // the same size, when it has one, instead of a new extent and
+        // memslot (#3623). Its frames stayed the MM's, so the inventory
+        // must still name them live for it, at their exact GPA.
+        if bytes.is_none()
+            && window.host_backing.is_none()
+            && let Some((handle, identity, gpa)) = self._vm.vacated_private(mm, len as usize)
+            && crate::carrier_memory::inventory_window_live(
+                &*self.frame_inventory,
+                execution.context.into(),
+                identity,
+                gpa,
+                len,
+            )
+        {
+            // SAFETY: `prepare_native_backing_grant` holds this MM's settled
+            // exclusion across this call, so no guest edit of the MM runs;
+            // the MM's every unlink of the slot was a guest descriptor edit
+            // whose receipt followed its cross-CPU drain.
+            unsafe { self._vm.reclaim_vacated(mm, handle) }
+                .map_err(|error| fail(error.to_string()))?;
+            let op = WireOp::Prepare {
+                publication: GuestLeafPublication {
+                    va: window.range.start(),
+                    ipa: gpa.raw(),
+                    len: publication_len,
+                    writable: window
+                        .protection
+                        .permits(carrick_el1_abi::ReservationProtection::WRITE),
+                    executable: window
+                        .protection
+                        .permits(carrick_el1_abi::ReservationProtection::EXECUTE),
+                },
+                resident: PageSpan::new(window.fault_page, 4096),
+                backing: identity,
+            };
+            return self.submit_backing_grant(
+                execution,
+                window,
+                owner,
+                BackingGrant {
+                    op,
+                    backing: GrantBacking::Reclaimed { mm, handle },
+                },
+                reply,
+                stock_observed,
+            );
+        }
         let (mut extent, placement) =
             BackingExtent::owner_window(&mut self.anonymous_next_gpa, len as usize)
                 .map_err(|error| fail(error.to_string()))?;
