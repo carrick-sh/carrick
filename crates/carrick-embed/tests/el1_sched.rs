@@ -705,9 +705,10 @@ fn el1_sched_futex_handoff_has_no_host_exits() {
     );
 }
 
-/// A signed embedded run exposes the one-seat topology allocated for its carrier.
+/// A signed embedded run retains the topology captured at carrier allocation
+/// even if exposure changes before the first guest entry.
 #[test]
-fn el1_runtime_exposes_allocated_one_seat_topology() {
+fn el1_runtime_keeps_allocated_topology_after_exposure_change() {
     const CHILD: &str = "CARRICK_HVF_TOPOLOGY_CHILD";
     if std::env::var(CHILD).as_deref() != Ok("1") {
         let current = std::thread::current();
@@ -716,6 +717,7 @@ fn el1_runtime_exposes_allocated_one_seat_topology() {
             std::process::Command::new(std::env::current_exe().expect("signed test binary"))
                 .args(["--exact", name, "--nocapture"])
                 .env(CHILD, "1")
+                .env("RUST_TEST_THREADS", "1")
                 .env("CARRICK_EXPOSED_CPUS", "1")
                 .status()
                 .expect("isolated signed topology witness");
@@ -724,8 +726,13 @@ fn el1_runtime_exposes_allocated_one_seat_topology() {
     }
 
     let _guard = common::guest_lock();
-    let _watchdog = common::Watchdog::start(Duration::from_secs(60));
     let carrier = carrier_or_fail();
+    // SAFETY: this exact-test child has one libtest worker. Carrier::new has
+    // started only its finalizer, which is blocked on a condition variable
+    // until shutdown; the watchdog starts after this mutation. No other
+    // thread can read the process environment in this window.
+    unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
+    let _watchdog = common::Watchdog::start(Duration::from_secs(60));
     let result = common::run_or_fail(
         carrier
             .container(common::SMOKE_IMAGE)
