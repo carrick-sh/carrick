@@ -61,14 +61,14 @@ pub const CPL0_CARRIER_PORTS: [u16; 22] = [
 /// A stopped fork crossing's reply, with the retained boot RAM keeping its
 /// authenticated physical record alive after the L1 transition releases it.
 /// The caller writes it before this CPU may run again.
-pub(super) struct PendingForkReply {
+pub(super) struct PendingForkReply<M: CarrierMemoryIo> {
     ram: Arc<GuestRam>,
+    backend: Arc<M>,
     physical: FrameGpa,
     bytes: [u8; size_of::<carrick_el1_abi::ForkStockSettlement>()],
-    post_write: Box<dyn FnOnce() + Send>,
 }
 
-impl PendingForkReply {
+impl<M: CarrierMemoryIo> PendingForkReply<M> {
     pub(super) fn write(self) -> Result<(), TrapError> {
         let ptr = self
             .ram
@@ -77,7 +77,7 @@ impl PendingForkReply {
         // SAFETY: the stopped CPU owns this exact validated stack record until
         // the physical doorbell service returns. The Arc retains its mapping.
         unsafe { std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), ptr, self.bytes.len()) };
-        (self.post_write)();
+        self.backend.host_wrote_ram(self.physical, self.bytes.len());
         Ok(())
     }
 }
@@ -1689,7 +1689,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
     ) -> Result<
         (
             Option<(GuestArchBinding, carrick_el1_abi::EntryTaskKey)>,
-            Option<PendingForkReply>,
+            Option<PendingForkReply<M>>,
         ),
         TrapError,
     > {
@@ -1872,7 +1872,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         lease: &StoppedCpuLease<'_, I>,
         execution: GrantExecution,
         address: u64,
-    ) -> Result<PendingForkReply, TrapError> {
+    ) -> Result<PendingForkReply<M>, TrapError> {
         use carrick_el1_abi::{ForkStockRefusal, ForkStockSettlement, PortalForkCustody};
         let loan = self
             .fork_stock
@@ -2292,9 +2292,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         reply.copy_from_slice(bytes);
         Ok(PendingForkReply {
             ram: Arc::clone(&self.ram),
+            backend: self._vm.clone_vm(),
             physical,
             bytes: reply,
-            post_write: self._vm.vm().host_write_action(physical, bytes.len()),
         })
     }
 

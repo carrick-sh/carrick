@@ -69,14 +69,6 @@ pub trait CarrierMemoryIo: Send + Sync + 'static {
     /// Report a successful host write to retained RAM before the stopped
     /// carrier may reenter. Hardware carriers need no software cache update.
     fn host_wrote_ram(&self, _start: FrameGpa, _len: usize) {}
-
-    /// Retain the backend's post-write work when a stopped guest record is
-    /// written after the carrier custody transition releases L1. Software
-    /// CPUs invalidate their cached translation/data view; hardware has no
-    /// additional action.
-    fn host_write_action(&self, _start: FrameGpa, _len: usize) -> Box<dyn FnOnce() + Send> {
-        Box::new(|| {})
-    }
 }
 
 #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq, ::core::cmp::Eq)]

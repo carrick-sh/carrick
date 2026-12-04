@@ -5071,7 +5071,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     /// borrow of its L1 custody guard cannot coexist with the guest write.
     fn write_fork_reply(
         &mut self,
-        reply: anonymous_owner::PendingForkReply,
+        reply: anonymous_owner::PendingForkReply<Mem>,
     ) -> Result<(), TrapError> {
         reply.write()
     }
