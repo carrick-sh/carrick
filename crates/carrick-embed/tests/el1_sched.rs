@@ -705,6 +705,53 @@ fn el1_sched_futex_handoff_has_no_host_exits() {
     );
 }
 
+/// A signed embedded run uses the topology captured when its carrier was
+/// allocated, even if the host exposure changes before its first guest entry.
+#[test]
+fn el1_runtime_keeps_allocated_topology_after_exposure_change() {
+    const CHILD: &str = "CARRICK_HVF_TOPOLOGY_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let current = std::thread::current();
+        let name = current.name().expect("named signed test");
+        let status =
+            std::process::Command::new(std::env::current_exe().expect("signed test binary"))
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .env("CARRICK_EXPOSED_CPUS", "1")
+                .status()
+                .expect("isolated signed topology witness");
+        assert!(status.success(), "signed topology witness: {status}");
+        return;
+    }
+
+    let _guard = common::guest_lock();
+    let _watchdog = common::Watchdog::start(Duration::from_secs(60));
+    let carrier = carrier_or_fail();
+    unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
+    let result = common::run_or_fail(
+        carrier
+            .container(common::SMOKE_IMAGE)
+            .pull_policy(PullPolicy::Missing)
+            .command(["/bin/sh", "-c", "/usr/bin/taskset -p $$"])
+            .run_blocking(),
+    );
+    assert!(result.success(), "{}", result.stderr_utf8());
+    assert!(
+        result
+            .stdout_utf8()
+            .lines()
+            .any(|line| line.ends_with("current affinity mask: 1")),
+        "allocation-time one-seat topology: {}",
+        result.stdout_utf8()
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("shutdown runtime")
+        .block_on(carrier.shutdown())
+        .expect("signed carrier shutdown");
+}
+
 /// Start the fixture on CPU 1 through inherited affinity, then exercise its
 /// own pin(0). The shell must fork (it has an exit status to consume), so the
 /// fixture's first scheduler claim is restricted to CPU 1 even when taskset's
