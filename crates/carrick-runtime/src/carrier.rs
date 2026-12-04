@@ -2043,6 +2043,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn oversized_exposure_cannot_install_an_uncapped_runtime_policy() {
+        if isolated_fixture_process(&[("CARRICK_EXPOSED_CPUS", "99")]) {
+            return;
+        }
+        let carrier =
+            CarrierRuntime::allocate(CarrierOwnerKind::Explicit, false).expect("allocate carrier");
+        let count = CarrierRuntime::topology_cpu_count();
+        assert!(count < 99, "compiled carrier cap must constrain exposure");
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "aarch64",
+            feature = "platform-linux"
+        ))]
+        assert_eq!(
+            count,
+            carrick_hal::carrier::carrier_topology(
+                &carrick_vmm_kvm::kvm_aarch64_engine::KvmArmCarrier,
+            )
+            .cpu_count()
+            .get()
+            .get() as usize
+        );
+        assert!(matches!(
+            carrier.install_scheduling_policy(Arc::new(carrick_hal::GuestCpuPolicy::new(99))),
+            Err(RuntimeError::Configuration(ref message)) if message.contains("carrier topology")
+        ));
+        carrier
+            .install_scheduling_policy(Arc::new(carrick_hal::GuestCpuPolicy::new(count)))
+            .expect("install capped topology policy");
+        assert_eq!(carrier.guest_cpu_count(), count);
+    }
+
+    #[test]
     fn kernel_roots_take_installed_affinity_before_initialization() {
         if isolated_fixture_process(&[]) {
             return;
