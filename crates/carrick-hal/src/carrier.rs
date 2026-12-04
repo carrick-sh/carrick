@@ -258,7 +258,7 @@ mod tests {
     const PROFILE: CarrierProfile = CarrierProfile {
         executors: ThreadExecutors::RingScheduled,
         policies: ImplementedPolicies {
-            process_fork: ProcessFork::Refused,
+            process_fork: ProcessFork::Native,
             exec_venue: ExecVenue::Refused,
             signal_delivery: SignalDelivery::DefaultActionOnly,
             timer_delivery: TimerDelivery::Refused,
@@ -359,7 +359,7 @@ mod tests {
         let weakened_policy = CarrierCapabilities::decode_from_wire(
             2 | (2 << 8) | (2 << 16),
             counter.raw().get(),
-            legitimate.encode_policies() & !(0xf << 24),
+            legitimate.encode_policies() & !0xf,
         )
         .expect("decoded foreign policy");
         assert_eq!(
