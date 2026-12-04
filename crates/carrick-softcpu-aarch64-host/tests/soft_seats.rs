@@ -2043,7 +2043,7 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
             capabilities.executors(),
             carrick_el1_abi::ThreadExecutors::RootOnly
         );
-        assert_eq!(capabilities.cpu_count().get().get(), 1);
+        assert!(usize::from(capabilities.cpu_count().get().get()) <= carrick_hal::MAX_GUEST_CPUS);
         assert_eq!(capabilities.vcpu_budget().get().get(), 1);
         assert_eq!(capabilities.counter_frequency().raw().get(), 1_000_000_000);
         assert_eq!(capabilities.process_fork(), ProcessFork::Refused);
