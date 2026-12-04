@@ -37,6 +37,10 @@ pub enum Verdict {
     /// Assigned to a shard that was cancelled before reaching this row
     /// (reported as "not run (job limit)").
     NotRun,
+    /// Assigned to a shard that exited abnormally or was missing its terminal
+    /// sentinel without being cancelled at the job limit (gating; names the
+    /// shard).
+    ShardCrash,
     OracleFail,
 }
 
@@ -54,6 +58,7 @@ impl Verdict {
             Verdict::BudgetKill => "BUDGET_KILL",
             Verdict::Capped => "CAPPED",
             Verdict::NotRun => "NOT_RUN",
+            Verdict::ShardCrash => "SHARD_CRASH",
             Verdict::OracleFail => "ORACLE_FAIL",
         }
     }
