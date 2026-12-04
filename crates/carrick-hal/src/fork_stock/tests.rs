@@ -9,6 +9,75 @@ use carrick_el1_abi::{
 use carrick_guest_arch::{ContextGeneration, FrameGpa, KernelVa, MmGeneration};
 use std::cell::RefCell;
 
+#[test]
+fn reserve_ticket_busy_wakes_once_and_late_enrolment_probes_release() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut stock = stock(UntaggedRoots, 4, 1);
+    let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let completion = PortalForkCompletion {
+        request: granted.request,
+        // SAFETY: this test holds the admitted loan for this exact child.
+        child: unsafe {
+            El1MmHandle::from_admitted_owner(CARRIER, granted.request.child_mm, NonZeroU64::MIN)
+        },
+        parent_generation: ReservationGeneration::INITIAL,
+        child_tables_used: 4096,
+        parent_tables_used: 0,
+    };
+    let reserve = || {
+        ForkStockSettlement::reserve(granted, completion, KernelVa::new(0xffff_8000_0001_0000), 0)
+            .unwrap()
+    };
+    let mut first = reserve();
+    let ticket = stock
+        .begin_reserve_custody(parent(), &mut first, |_| true, |_| true)
+        .unwrap();
+    let mut concurrent = reserve();
+    let ForkReserveStartError::Busy(observed) = stock
+        .begin_reserve_custody(parent(), &mut concurrent, |_| true, |_| true)
+        .unwrap_err()
+    else {
+        panic!("a live ticket must cause Busy");
+    };
+    assert!(!concurrent.is_answered(), "Busy is not a guest refusal");
+    let mut abort = ForkStockSettlement::abort(granted);
+    assert_eq!(
+        stock.settle(
+            &mut NoTableLedger,
+            parent(),
+            &mut abort,
+            |_| true,
+            |_| true,
+            |_| true,
+        ),
+        Err(ForkStockServiceError::ReserveInFlight(observed)),
+        "abort may not retire a loan while its backend action is in flight"
+    );
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake = |wakes: &Arc<AtomicUsize>| {
+        let wakes = Arc::clone(wakes);
+        StockReleaseWake::new(move || {
+            wakes.fetch_add(1, Ordering::AcqRel);
+        })
+    };
+    assert!(!stock.enrol_reserve_release(observed, wake(&wakes)));
+    stock
+        .complete_reserve_custody(ticket, &mut first, Ok(()))
+        .unwrap();
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    assert!(stock.enrol_reserve_release(observed, wake(&wakes)));
+    assert_eq!(wakes.load(Ordering::Acquire), 2);
+    assert_eq!(
+        stock
+            .begin_reserve_custody(parent(), &mut concurrent, |_| true, |_| true)
+            .unwrap_err(),
+        ForkReserveStartError::Refused(ForkStockRefusal::Invalid),
+        "the second reserve must observe admitted custody, not consume it"
+    );
+}
+
 /// A test release step: `true` is done, `false` is "not now".
 fn done(finished: bool) -> ReleaseOutcome {
     ReleaseOutcome::done_or(finished, ReleaseWait::NextDrain)
