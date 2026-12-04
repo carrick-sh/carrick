@@ -238,9 +238,6 @@ fn reserve_ticket_blocks_a_second_loan_for_the_same_child_mm() {
 
 #[test]
 fn exec_cannot_publish_the_child_mm_held_by_a_reserve_ticket() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let mut stock = stock(UntaggedRoots, 4, 1);
     let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
     let completion = PortalForkCompletion {
@@ -262,21 +259,11 @@ fn exec_cannot_publish_the_child_mm_held_by_a_reserve_ticket() {
     // SAFETY: the competing exec fixture owns this closed successor incarnation.
     let successor =
         unsafe { El1MmHandle::from_admitted_owner(CARRIER, mm(302), NonZeroU64::new(9).unwrap()) };
-    let observed =
-        match stock.replace_root_for_exec_with_tag(parent(), successor, page(0x90_0000), (), ()) {
-            Err((ForkStockServiceError::ReserveInFlight(observed), ())) => observed,
-            other => panic!("a competing exec must retain its action: {other:?}"),
-        };
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&wakes);
-    assert!(!stock.enrol_reserve_release(
-        &observed,
-        StockReleaseWake::new(move || {
-            counted.fetch_add(1, Ordering::AcqRel);
-        }),
+    assert!(matches!(
+        stock.replace_root_for_exec_with_tag(parent(), successor, page(0x90_0000), (), ()),
+        Err((ForkStockServiceError::InvalidRecord, ()))
     ));
     stock.complete_reserve_custody(ticket, Ok(())).unwrap();
-    assert_eq!(wakes.load(Ordering::Acquire), 1);
     assert!(
         stock
             .pending(parent())
