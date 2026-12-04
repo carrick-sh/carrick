@@ -649,7 +649,8 @@ impl Service {
             Ok(cow) => cow,
             Err(e) => return Err(free(child_space, refused(NativeForkStage::Prepare, e))),
         };
-        let plan = match owner.prepare_fork(loan.request, scratch, live, cow, self.worker()) {
+        let plan = match owner.prepare_loaned_fork(loan.request, scratch, live, cow, self.worker())
+        {
             Ok(plan) => plan,
             Err(carrick_core::mm::transaction::MmError::CowUnsettled) => {
                 let refusal = free(child_space, NativeProcessError::Busy);

@@ -1161,7 +1161,7 @@ impl ForkStockSettlement {
         child_execution: u64,
     ) -> Option<Self> {
         if !matches!(kind, ForkStockKind::Reserve | ForkStockKind::Commit)
-            || completion.request != loan.request
+            || completion.request.identity() != loan.request.identity()
             || count.checked_mul(32).is_none()
             || !custody.raw().is_multiple_of(8)
             || custody.raw().checked_add(count.checked_mul(32)?).is_none()
@@ -1181,6 +1181,9 @@ impl ForkStockSettlement {
         ]);
         words[10] = child_task;
         words[11] = child_execution;
+        // The snapshot the owner prepared the child against: the loan's, or
+        // the one it rebased to under the parent's held editor (#3079).
+        words[13..15].copy_from_slice(&completion.request.snapshot().words());
         let result = Self { words };
         result.decode_completion(kind, loan)?;
         Some(result)
@@ -1222,8 +1225,11 @@ impl ForkStockSettlement {
         if ForkStockKind::decode(w[0]) != Some(expected) || w[1] != loan.id.get() {
             return None;
         }
+        // The loan names the request; the record names only the snapshot
+        // it was prepared against, so no other field can be substituted.
+        let snapshot = crate::PortalForkSnapshot::from_words([w[13], w[14]])?;
         let completion = crate::PortalForkCompletion {
-            request: loan.request,
+            request: loan.request.rebased(snapshot),
             // SAFETY: this checked physical receipt names the exact retained
             // loan's admitted child; it never grants authority to select an MM.
             child: unsafe {
