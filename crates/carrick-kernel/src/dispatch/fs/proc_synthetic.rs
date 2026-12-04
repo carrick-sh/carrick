@@ -168,12 +168,6 @@ pub(crate) fn reportable_status_flags(raw: u64) -> u64 {
 enum ReopenAction {
     ByPath {
         target_path: String,
-        /// When the by-path open finds nothing (an unlinked file), reopen
-        /// a copy of the description instead. The copy is prepared only
-        /// then: preparing it applies the open's `O_TRUNC` to the
-        /// description's own object, which must not happen when the
-        /// by-path open is the one chosen (#1338 A1).
-        fallback_unlinked: bool,
     },
     CopyDescription(
         Box<OpenDescription>,
@@ -182,6 +176,60 @@ enum ReopenAction {
     ),
     Errno(LinuxErrno),
     Duplicate,
+}
+
+fn duplicate_host_fd_for_reopen(
+    raw_fd: i32,
+    is_writable: bool,
+    is_immutable_lower: bool,
+) -> Result<std::os::fd::OwnedFd, LinuxErrno> {
+    let dup_fd = unsafe { libc::dup(raw_fd) };
+    if dup_fd < 0 {
+        let errno = std::io::Error::last_os_error()
+            .raw_os_error()
+            .map(crate::host_to_linux_errno)
+            .unwrap_or(linux_errno::EMFILE);
+        return Err(errno);
+    }
+    let final_fd = if is_writable {
+        let fl = unsafe { libc::fcntl(dup_fd, libc::F_GETFL) };
+        if fl >= 0 && (fl & libc::O_ACCMODE) == libc::O_RDONLY {
+            if is_immutable_lower {
+                unsafe { libc::close(dup_fd) };
+                return Err(LINUX_EROFS);
+            }
+            let cpath = match std::ffi::CString::new(format!("/dev/fd/{dup_fd}")) {
+                Ok(cp) => cp,
+                Err(_) => {
+                    unsafe { libc::close(dup_fd) };
+                    return Err(LINUX_EINVAL);
+                }
+            };
+            let upgraded = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if upgraded >= 0 {
+                unsafe { libc::close(dup_fd) };
+                upgraded
+            } else {
+                let errno = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .map(crate::host_to_linux_errno)
+                    .unwrap_or(LINUX_EACCES);
+                unsafe { libc::close(dup_fd) };
+                return Err(errno);
+            }
+        } else {
+            dup_fd
+        }
+    } else {
+        dup_fd
+    };
+    unsafe { libc::fcntl(final_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    crate::dispatch::net::set_host_nonblocking(final_fd);
+    // SAFETY: `final_fd` is freshly duplicated/opened and valid.
+    Ok(unsafe {
+        use std::os::fd::FromRawFd;
+        std::os::fd::OwnedFd::from_raw_fd(final_fd)
+    })
 }
 
 impl<'a> FsView<'a> {
@@ -226,57 +274,37 @@ impl<'a> FsView<'a> {
                 base,
                 ..
             } => {
+                if flags & LINUX_O_DIRECTORY != 0 {
+                    return ReopenAction::Errno(LINUX_ENOTDIR);
+                }
                 let path_str = metadata.path.to_string_lossy();
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                let (file_uid, file_gid, file_mode) =
-                    if unsafe { libc::fstat(host_fd.raw(), &mut st) } == 0 {
-                        (
-                            carrick_abi::NsUid(st.st_uid),
-                            carrick_abi::NsGid(st.st_gid),
-                            st.st_mode as u32,
-                        )
-                    } else {
-                        (carrick_abi::NsUid(0), carrick_abi::NsGid(0), metadata.mode)
-                    };
+                if unsafe { libc::fstat(host_fd.raw(), &mut st) } != 0 {
+                    let errno = std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .map(crate::host_to_linux_errno)
+                        .unwrap_or(LINUX_EBADF);
+                    return ReopenAction::Errno(errno);
+                }
+                let (file_uid, file_gid, file_mode) = (
+                    carrick_abi::NsUid(st.st_uid),
+                    carrick_abi::NsGid(st.st_gid),
+                    st.st_mode as u32,
+                );
                 if let Some(errno) =
                     self.check_reopen_dac(file_mode, file_uid, file_gid, false, accmode)
                 {
                     return ReopenAction::Errno(errno);
                 }
-                let dup_fd = unsafe { libc::dup(host_fd.raw()) };
-                if dup_fd < 0 {
-                    return ReopenAction::Errno(linux_errno::EMFILE);
-                }
-                let final_fd = if is_writable {
-                    let fl = unsafe { libc::fcntl(dup_fd, libc::F_GETFL) };
-                    if fl >= 0 && (fl & libc::O_ACCMODE) == libc::O_RDONLY {
-                        let cpath = match std::ffi::CString::new(format!("/dev/fd/{dup_fd}")) {
-                            Ok(cp) => cp,
-                            Err(_) => {
-                                unsafe { libc::close(dup_fd) };
-                                return ReopenAction::Errno(LINUX_EINVAL);
-                            }
-                        };
-                        let upgraded =
-                            unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-                        if upgraded >= 0 {
-                            unsafe { libc::close(dup_fd) };
-                            upgraded
-                        } else {
-                            dup_fd
-                        }
-                    } else {
-                        dup_fd
-                    }
-                } else {
-                    dup_fd
-                };
-                unsafe { libc::fcntl(final_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-                crate::dispatch::net::set_host_nonblocking(final_fd);
-                // SAFETY: `final_fd` is freshly duplicated/opened and valid.
-                let owned = unsafe {
-                    use std::os::fd::FromRawFd;
-                    std::os::fd::OwnedFd::from_raw_fd(final_fd)
+                let is_immutable_lower = host_fd.private_file_source()
+                    == carrick_guest_mem::PrivateFileSource::ImmutableLower;
+                let owned = match duplicate_host_fd_for_reopen(
+                    host_fd.raw(),
+                    is_writable,
+                    is_immutable_lower,
+                ) {
+                    Ok(owned) => owned,
+                    Err(errno) => return ReopenAction::Errno(errno),
                 };
                 let mut new_metadata = metadata.clone();
                 if flags & LINUX_O_TRUNC != 0 && is_writable {
@@ -297,11 +325,14 @@ impl<'a> FsView<'a> {
                 if let Some(inode) = base.inode() {
                     new_base = new_base.with_inode(inode);
                 }
+                if let Some(guest_ino) = base.guest_ino() {
+                    new_base = new_base.with_guest_ino(guest_ino);
+                }
                 let new_desc = OpenDescription::File {
                     base: new_base,
                     path: path_str.into_owned(),
                     metadata: new_metadata,
-                    contents: FileContents::host_backed(owned),
+                    contents: FileContents::host_backed_with_lower(owned, is_immutable_lower),
                     offset: 0,
                     writable: is_writable,
                 };
@@ -317,7 +348,9 @@ impl<'a> FsView<'a> {
             OpenDescription::ProcExecutable {
                 executable, base, ..
             } => {
-                if is_writable || flags & LINUX_O_TRUNC != 0 {
+                if flags & LINUX_O_DIRECTORY != 0 {
+                    ReopenAction::Errno(LINUX_ENOTDIR)
+                } else if is_writable || flags & LINUX_O_TRUNC != 0 {
                     ReopenAction::Errno(LINUX_EACCES)
                 } else {
                     let new_desc = OpenDescription::ProcExecutable {
@@ -340,6 +373,9 @@ impl<'a> FsView<'a> {
                 base,
                 ..
             } => {
+                if flags & LINUX_O_DIRECTORY != 0 {
+                    return ReopenAction::Errno(LINUX_ENOTDIR);
+                }
                 let is_memfd = shared_seals.lock().is_some();
                 let dac_err = if !is_memfd {
                     let mut file_uid = carrick_abi::NsUid(0);
@@ -357,7 +393,27 @@ impl<'a> FsView<'a> {
                 } else {
                     None
                 };
-                let mut new_contents = contents.clone();
+                let mut new_contents = if dac_err.is_none() && !is_memfd && is_writable {
+                    if let Some(hfd) = contents.host_backed_fd() {
+                        let fl = unsafe { libc::fcntl(hfd, libc::F_GETFL) };
+                        if fl >= 0 && (fl & libc::O_ACCMODE) == libc::O_RDONLY {
+                            match duplicate_host_fd_for_reopen(
+                                hfd,
+                                true,
+                                contents.is_immutable_lower(),
+                            ) {
+                                Ok(owned) => FileContents::host_backed(owned),
+                                Err(errno) => return ReopenAction::Errno(errno),
+                            }
+                        } else {
+                            contents.clone()
+                        }
+                    } else {
+                        contents.clone()
+                    }
+                } else {
+                    contents.clone()
+                };
                 let mut new_metadata = metadata.clone();
                 let err = if let Some(errno) = dac_err {
                     Some(errno)
@@ -400,6 +456,9 @@ impl<'a> FsView<'a> {
                     if let Some(inode) = base.inode() {
                         new_base = new_base.with_inode(inode);
                     }
+                    if let Some(guest_ino) = base.guest_ino() {
+                        new_base = new_base.with_guest_ino(guest_ino);
+                    }
                     let new_desc = OpenDescription::File {
                         base: new_base,
                         path: path.clone(),
@@ -425,6 +484,9 @@ impl<'a> FsView<'a> {
                 base,
                 ..
             } => {
+                if flags & LINUX_O_DIRECTORY != 0 {
+                    return ReopenAction::Errno(LINUX_ENOTDIR);
+                }
                 if let Some(errno) = self.check_reopen_dac(
                     0o666,
                     carrick_abi::NsUid(0),
@@ -443,6 +505,9 @@ impl<'a> FsView<'a> {
                     );
                     if let Some(inode) = base.inode() {
                         new_base = new_base.with_inode(inode);
+                    }
+                    if let Some(guest_ino) = base.guest_ino() {
+                        new_base = new_base.with_guest_ino(guest_ino);
                     }
                     let new_desc = OpenDescription::InMemoryFile {
                         base: new_base,
@@ -495,98 +560,45 @@ impl<'a> FsView<'a> {
         } else {
             0
         };
-        let mut unlinked_fallback = false;
-        let action = loop {
-            let Some(mut open) =
-                crate::kernel::FileDescription::write_for_io(&open_file.description)
-            else {
-                if unlinked_fallback {
-                    return Ok(DispatchOutcome::errno(LINUX_ENOENT));
-                }
-                *reservation = None;
-                return Ok(self.duplicate_fd(n, 0, fd_flags));
-            };
-            let _ = &mut *open;
-            let open_ref = &*open;
-            let action = if unlinked_fallback {
+        let Some(mut open) = crate::kernel::FileDescription::write_for_io(&open_file.description)
+        else {
+            *reservation = None;
+            return Ok(self.duplicate_fd(n, 0, fd_flags));
+        };
+        let _ = &mut *open;
+        let open_ref = &*open;
+        let action = match open_ref {
+            OpenDescription::Directory { path, .. } => ReopenAction::ByPath {
+                target_path: path.clone(),
+            },
+            OpenDescription::SyntheticFile { path, .. } => ReopenAction::ByPath {
+                target_path: path.clone(),
+            },
+            _ => {
                 self.prepare_reopen_copy(open_ref, open_file.description.common(), flags, fd_flags)
-            } else {
-                match open_ref {
-                    OpenDescription::File { path, .. } if !fd_table::is_anon_overlay_path(path) => {
-                        ReopenAction::ByPath {
-                            target_path: path.clone(),
-                            fallback_unlinked: true,
-                        }
-                    }
-                    OpenDescription::HostFile { metadata, .. }
-                        if !fd_table::is_anon_overlay_path(&metadata.path.to_string_lossy()) =>
-                    {
-                        let target_path = metadata.path.to_string_lossy().into_owned();
-                        ReopenAction::ByPath {
-                            target_path,
-                            fallback_unlinked: true,
-                        }
-                    }
-                    OpenDescription::Directory { path, .. } => ReopenAction::ByPath {
-                        target_path: path.clone(),
-                        fallback_unlinked: false,
-                    },
-                    OpenDescription::SyntheticFile { path, .. } => ReopenAction::ByPath {
-                        target_path: path.clone(),
-                        fallback_unlinked: false,
-                    },
-                    OpenDescription::ProcExecutable { .. } => self.prepare_reopen_copy(
-                        open_ref,
-                        open_file.description.common(),
-                        flags,
-                        fd_flags,
-                    ),
-                    _ => self.prepare_reopen_copy(
-                        open_ref,
-                        open_file.description.common(),
-                        flags,
-                        fd_flags,
-                    ),
-                }
-            };
-            drop(open);
-            match action {
-                ReopenAction::ByPath {
-                    target_path,
-                    fallback_unlinked,
-                } => {
-                    *reservation = None;
-                    let outcome = self.open_at_path_string(
-                        context,
-                        registry,
-                        OpenAtArgs {
-                            dirfd: LINUX_AT_FDCWD,
-                            path: &target_path,
-                            flags,
-                            mode: 0,
-                        },
-                        reporter,
-                    );
-                    let failed_enoent = match &outcome {
-                        Ok(DispatchOutcome::Errno { errno }) => *errno == LINUX_ENOENT,
-                        Err(DispatchError::Errno(errno)) => *errno == LINUX_ENOENT,
-                        _ => false,
-                    };
-                    if failed_enoent && fallback_unlinked && !unlinked_fallback {
-                        unlinked_fallback = true;
-                        continue;
-                    }
-                    return outcome.map_err(|e| match e {
-                        DispatchError::Errno(errno) => errno,
-                        _ => LINUX_EFAULT,
-                    });
-                }
-                other => break other,
             }
         };
+        drop(open);
 
         match action {
-            ReopenAction::ByPath { .. } => Ok(DispatchOutcome::errno(LINUX_ENOENT)),
+            ReopenAction::ByPath { target_path } => {
+                *reservation = None;
+                self.open_at_path_string(
+                    context,
+                    registry,
+                    OpenAtArgs {
+                        dirfd: LINUX_AT_FDCWD,
+                        path: &target_path,
+                        flags,
+                        mode: 0,
+                    },
+                    reporter,
+                )
+                .map_err(|e| match e {
+                    DispatchError::Errno(errno) => errno,
+                    _ => LINUX_EFAULT,
+                })
+            }
             ReopenAction::CopyDescription(new_desc, new_common, fd_flags) => {
                 if reservation.is_some() {
                     let open_file =
