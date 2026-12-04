@@ -41,7 +41,7 @@ PY
     cp "$logs/original.rs" "$file"
     if [[ $rc == 101 ]] && grep -q 'FAILED' "$log"; then
         echo "mutant $name KILLED by $witness"
-    elif [[ $name == BusyBecomesFatal && $rc == 124 ]]; then
+    elif [[ ( $name == BusyBecomesFatal || $name == MissedEnrolmentProbe ) && $rc == 124 ]]; then
         echo "mutant $name KILLED: production waiter never enrolled ($witness)"
     else
         echo "mutant $name SURVIVED-or-INVALID (exit $rc): $log" >&2
@@ -69,6 +69,11 @@ mutant BusyBecomesFatal \
     'ledger.await_release_edge(epoch);' \
     'return Err(CarrierVmDestroyError::NoLiveGeneration);' \
     carrier_custody::tests::concurrent_destroy_and_commit_keep_one_release_owner
+# A release completed before enrolment must be seen by the epoch probe.
+mutant MissedEnrolmentProbe \
+    'if slot.epoch == observed {\n            #[cfg(test)]\n            {\n                slot.waiters += 1;\n                self.waiter_registered.notify_all();\n            }\n            self.release_changed\n                .wait_while(&mut slot, |slot| slot.epoch == observed);' \
+    'if true {\n            self.release_changed.wait(&mut slot);' \
+    carrier_custody::tests::release_before_enrolment_probes_edge_and_keeps_generation
 # A released waiter must never tear down a newly admitted VM generation.
 mutant WaiterDestroysSuccessor \
     'if current != Some(expected) {' \
