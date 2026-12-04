@@ -9551,6 +9551,23 @@ mod tests {
             (1, 0, LINUX_POLLOUT),
             "slot 0 (events=0) on writable pipe must remain 0 when aliased with POLLOUT"
         );
+
+        // Probe: aliased zone slots plus a closed fd on the ring first pass.
+        let fds_nval = GuestUserBuffer::from_values(&[
+            PollFd { fd: r1, events: LINUX_POLLIN, revents: 0x7777 },
+            PollFd { fd: w1, events: LINUX_POLLOUT, revents: 0x7777 },
+            PollFd { fd: 900, events: LINUX_POLLIN, revents: 0x7777 },
+        ]);
+        frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds_nval.arg();
+        frame.x[1] = 3;
+        frame.x[2] = 0;
+        assert_eq!(dispatch_zone_poll(&mut w, &mut frame), CompletionRoute::Served);
+        assert_eq!(
+            (frame.x[0], revents(&fds_nval, 0), revents(&fds_nval, 1), revents(&fds_nval, 2)),
+            (3, LINUX_POLLIN, LINUX_POLLOUT, crate::file_table::LINUX_POLLNVAL),
+            "PROBE: closed fd beside aliased slots must report POLLNVAL"
+        );
     }
 
     #[test]
