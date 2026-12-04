@@ -2892,14 +2892,16 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 successor_physical,
             );
         }
-        if let Some(serial) = self.reserving_children.get(&successor_key) {
-            let error = match self.reserve_flights.get(serial) {
-                Some(flight) if flight.status() == ForkReserveFlightStatus::InFlight => {
-                    ForkStockServiceError::ReserveInFlight(ForkReserveRelease(Arc::clone(flight)))
-                }
-                _ => ForkStockServiceError::AbandonedReserve,
-            };
-            return refuse(&mut self.tags, error, successor_physical);
+        if self.reserving_children.contains_key(&successor_key) {
+            // An in-flight fork child has no runnable task and therefore no
+            // execution lane that could legitimately request exec in its MM.
+            // A same-key successor is a broken allocator/owner invariant,
+            // never a guest wait on the fork ticket.
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::InvalidRecord,
+                successor_physical,
+            );
         }
         if self.pending.iter().any(|pending| {
             pending
