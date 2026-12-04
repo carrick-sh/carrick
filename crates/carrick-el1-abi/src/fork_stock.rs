@@ -1512,6 +1512,111 @@ mod tests {
         assert!(!garbage.accept() && !garbage.refuse(ChildRetireRefusal::Invalid));
     }
 
+    /// #3079 (B): a fork rebased under its parent's held editor keeps its
+    /// loan. Its settlement binds the request by identity and carries the
+    /// rebased snapshot, which the host decodes exactly; a forged identity,
+    /// another loan's record, or a record without a snapshot is refused.
+    #[test]
+    fn rebased_fork_settlement_binds_the_request_by_identity() {
+        let request = request();
+        let loan = request
+            .admit_loan(
+                0x20000,
+                0x30000,
+                0x100000000,
+                NonZeroU64::MIN,
+                lifecycle_arm(),
+                None,
+            )
+            .unwrap();
+        // Asymmetric high-bit words: a truncated or swapped snapshot word
+        // cannot decode to the same values.
+        let snapshot = crate::PortalForkSnapshot {
+            generation: ReservationGeneration::new(0x8000_0000_0000_0007).unwrap(),
+            sequence: NonZeroU64::new(0xc000_0000_0000_0123).unwrap(),
+        };
+        assert_ne!(snapshot, loan.request.snapshot());
+        let rebased = loan.request.rebased(snapshot);
+        assert_eq!(rebased.identity(), loan.request.identity());
+        assert_ne!(rebased, loan.request);
+        let completion = |request| crate::PortalForkCompletion {
+            request,
+            child: unsafe {
+                crate::El1MmHandle::from_admitted_owner(
+                    request.operation.carrier,
+                    request.child_mm,
+                    NonZeroU64::MIN,
+                )
+            },
+            parent_generation: ReservationGeneration::new(0x8000_0000_0000_0008).unwrap(),
+            child_tables_used: 4096,
+            parent_tables_used: 0,
+        };
+        let custody = KernelVa::new(0xffff_8000_0001_0000);
+
+        // Accepted: both records decode to the rebased completion, on the
+        // host's own loan.
+        let rebased_done = completion(rebased);
+        let mut reserve = ForkStockSettlement::reserve(loan, rebased_done, custody, 1)
+            .expect("a rebased request of the same loan settles");
+        assert_eq!(reserve.reservation(loan), Some((rebased_done, custody, 1)));
+        assert!(reserve.accept(loan));
+        assert_eq!(reserve.take(loan), Some(Ok(())));
+        let commit = ForkStockSettlement::commit_reserved(loan, rebased_done).unwrap();
+        assert_eq!(
+            commit.request(loan),
+            Some((rebased_done, KernelVa::new(0), 0))
+        );
+
+        // Forged identity: every identity field, one at a time.
+        let with = |edit: fn(&mut crate::PortalForkRequest)| {
+            let mut forged = rebased;
+            edit(&mut forged);
+            forged
+        };
+        let forged = [
+            with(|r| r.child_mm = ReservationMm::new(r.child_mm.raw() + 0x1_0000).unwrap()),
+            with(|r| r.operation.mm = ReservationMm::new(r.operation.mm.raw() + 0x1_0000).unwrap()),
+            with(|r| {
+                r.operation.incarnation =
+                    NonZeroU64::new(r.operation.incarnation.get() + 1).unwrap()
+            }),
+            with(|r| r.operation.carrier = NonZeroU64::new(r.operation.carrier.get() + 1).unwrap()),
+            with(|r| r.child_tables.base += 0x1000),
+            with(|r| r.parent_tables.len += 0x1000),
+            with(|r| r.kernel_control_ipa += 0x20_0000),
+        ];
+        for forged in forged {
+            assert_ne!(forged.identity(), loan.request.identity());
+            assert!(
+                ForkStockSettlement::reserve(loan, completion(forged), custody, 1).is_none(),
+                "{forged:?}"
+            );
+            assert!(ForkStockSettlement::commit_reserved(loan, completion(forged)).is_none());
+        }
+
+        // Stale: another loan's record, and a record whose snapshot words
+        // were cleared, decode to nothing and cannot be answered.
+        let other_loan = ForkStockLoan {
+            id: NonZeroU64::new(2).unwrap(),
+            ..loan
+        };
+        let mut stale = ForkStockSettlement::reserve(loan, rebased_done, custody, 1).unwrap();
+        assert!(stale.reservation(other_loan).is_none());
+        assert!(!stale.accept(other_loan));
+        for word in [13, 14] {
+            let mut cleared = ForkStockSettlement::reserve(loan, rebased_done, custody, 1).unwrap();
+            cleared.words[word] = 0;
+            assert!(cleared.reservation(loan).is_none(), "word {word}");
+            assert!(!cleared.accept(loan), "word {word}");
+        }
+        // The snapshot travels as written: generation in 13, sequence in 14.
+        assert_eq!(
+            stale.words[13..15],
+            [0x8000_0000_0000_0007, 0xc000_0000_0000_0123]
+        );
+    }
+
     #[test]
     fn physical_fork_settlement_refuses_foreign_loan_and_reused_completion() {
         let request = request();
