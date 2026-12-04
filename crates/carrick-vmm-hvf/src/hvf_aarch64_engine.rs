@@ -1301,6 +1301,16 @@ pub struct HvfAarch64Vmm {
     host_writes: crate::trap::host_writes::HostWrites,
 }
 
+pub struct HvfSiblingBuilder {
+    spec: ThreadSpec,
+    topology: carrick_hal::carrier::CarrierTopology<HvfCarrier>,
+}
+
+pub struct HvfProcessBuilder {
+    spec: ProcessSpec,
+    topology: carrick_hal::carrier::CarrierTopology<HvfCarrier>,
+}
+
 #[derive(Clone)]
 pub struct HvpatchPersistentExecutorFactoryAuthority {
     spec: PersistentExecutorSpec,
@@ -1456,10 +1466,9 @@ impl GuestVmBackend for HvfAarch64Vmm {
     }
 
     fn vcpu_budget() -> usize {
-        carrick_hal::carrier::carrier_topology(&HvfCarrier)
-            .vcpu_budget()
-            .get()
-            .get() as usize
+        // This is the host vCPU admission ceiling for bound and spare M's.
+        // The guest-visible stamp separately reports topology seats.
+        crate::trap::hvf_vcpu_budget()
     }
 }
 
@@ -1809,8 +1818,8 @@ impl Aarch64Vmm for HvfAarch64Vmm {
 
     type Vcpu = HvfAarch64Vcpu;
     type KickHandle = crate::vcpu_kick::VcpuKickHandle;
-    type SiblingBuilder = ThreadSpec;
-    type ProcessBuilder = ProcessSpec;
+    type SiblingBuilder = HvfSiblingBuilder;
+    type ProcessBuilder = HvfProcessBuilder;
 
     fn bind_stage1_page_tables(&mut self, page_tables: carrick_aarch64::Stage1Authority) {
         self.state.bind_stage1_page_tables(page_tables);
@@ -2346,7 +2355,10 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         // its `Aarch64SiblingSpec` and restores it onto the sibling via
         // `restore_thread_start`. (`_vcpu` unused: nothing thread-private comes from
         // the live vCPU; the engine's seeded snapshot is the register source.)
-        self.state.build_thread_spec()
+        Ok(HvfSiblingBuilder {
+            spec: self.state.build_thread_spec()?,
+            topology: self.topology,
+        })
     }
 
     fn materialize_sibling(builder: Self::SiblingBuilder) -> Result<(Self, Self::Vcpu), TrapError> {
@@ -2354,13 +2366,14 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         // mirror the inherited (UNOWNED) mapping metadata. Returns the (Vmm, vCPU)
         // pair; the engine restores the seeded snapshot via `restore_thread_start`
         // (HVF's EL0-trampoline thread-start for a brand-new vCPU).
-        let (state, vcpu, mailbox) = HvfVmState::from_thread_spec(builder)?;
+        let (state, vcpu, mailbox) = HvfVmState::from_thread_spec(builder.spec)?;
         let carrier_capabilities = mapped_el1_carrier_capabilities(&state)?;
         let custody = state.carrier_vm_custody();
         Ok((
             Self {
                 state,
                 carrier_capabilities,
+                topology: builder.topology,
                 host_writes: Default::default(),
             },
             HvfAarch64Vcpu::new(vcpu, mailbox, custody),
@@ -2401,18 +2414,23 @@ impl Aarch64Vmm for HvfAarch64Vmm {
         page_tables: &mut carrick_mmu_core::aarch64::PageTableManager,
         cow_ranges: &[carrick_aarch64::vmm::ForkCowRange],
     ) -> Result<Self::ProcessBuilder, TrapError> {
-        self.state
-            .build_process_spec(request, page_tables, cow_ranges)
+        Ok(HvfProcessBuilder {
+            spec: self
+                .state
+                .build_process_spec(request, page_tables, cow_ranges)?,
+            topology: self.topology,
+        })
     }
 
     fn materialize_process(builder: Self::ProcessBuilder) -> Result<(Self, Self::Vcpu), TrapError> {
-        let (state, vcpu, mailbox) = HvfVmState::from_process_spec(builder)?;
+        let (state, vcpu, mailbox) = HvfVmState::from_process_spec(builder.spec)?;
         let carrier_capabilities = mapped_el1_carrier_capabilities(&state)?;
         let custody = state.carrier_vm_custody();
         Ok((
             Self {
                 state,
                 carrier_capabilities,
+                topology: builder.topology,
                 host_writes: Default::default(),
             },
             HvfAarch64Vcpu::new(vcpu, mailbox, custody),
