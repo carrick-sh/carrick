@@ -865,7 +865,8 @@ fn macro_tokens_name_backend_alias(
             macro_tokens_name_backend_alias(group.stream(), aliases, projections, scope, resolution)
         }
         TokenTree::Ident(name) => {
-            syn::parse_str::<syn::Type>(&name.unraw().to_string()).is_ok_and(|ty| {
+            let name = name.unraw().to_string();
+            let direct = syn::parse_str::<syn::Type>(&name).is_ok_and(|ty| {
                 authority_type(
                     &ty,
                     aliases,
@@ -875,7 +876,24 @@ fn macro_tokens_name_backend_alias(
                     &["CarrierBackend"],
                     false,
                 )
-            })
+            });
+            direct
+                || aliases.iter().any(|(key, targets)| {
+                    key.ends_with(&format!("::{name}"))
+                        && targets.iter().any(|target| {
+                            let alias_scope =
+                                key.rsplit_once("::").map_or(scope, |(parent, _)| parent);
+                            authority_type(
+                                target,
+                                aliases,
+                                projections,
+                                alias_scope,
+                                resolution,
+                                &["CarrierBackend"],
+                                false,
+                            )
+                        })
+                })
         }
         _ => false,
     })
