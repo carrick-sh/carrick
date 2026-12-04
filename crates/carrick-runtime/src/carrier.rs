@@ -572,7 +572,7 @@ impl CarrierRuntime {
     pub fn topology_cpu_count() -> usize {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            return usize::from(
+            usize::from(
                 carrick_hal::carrier::carrier_topology(
                     &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
                 )
@@ -583,7 +583,7 @@ impl CarrierRuntime {
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            return usize::from(
+            usize::from(
                 carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier)
                     .cpu_count()
                     .get()
