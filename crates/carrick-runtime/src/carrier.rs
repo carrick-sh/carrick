@@ -567,7 +567,9 @@ impl CarrierRuntime {
         Self::topology_cpu_count()
     }
 
-    fn topology_cpu_count() -> usize {
+    /// Host exposure constrained by this platform's compiled carrier image
+    /// and measured VM limit. Custom scheduling policies must use this count.
+    pub fn topology_cpu_count() -> usize {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             return usize::from(

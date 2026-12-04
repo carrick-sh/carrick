@@ -1560,6 +1560,7 @@ impl SourceCensus {
                 let (krate, modules) = modules
                     .split_first()
                     .ok_or_else(|| DebtError::Policy("missing declared crate owner".into()))?;
+                let glob_imports = collect_glob_imports(&syntax, krate, modules);
                 let mut scanner = Scanner {
                     census: &mut result,
                     file: relative.clone(),
@@ -1570,6 +1571,7 @@ impl SourceCensus {
                     current_owner: None,
                     bindings: BTreeMap::new(),
                     generic_types: BTreeSet::new(),
+                    glob_imports,
                 };
                 scanner.visit_file(&syntax);
             }
@@ -2287,6 +2289,64 @@ struct ReceiverAuthority {
 }
 type ReceiverBindings = BTreeMap<String, Option<ReceiverAuthority>>;
 
+fn collect_glob_imports(
+    syntax: &syn::File,
+    krate: &str,
+    modules: &[String],
+) -> Vec<(String, String)> {
+    struct Globs {
+        scope: Vec<String>,
+        imports: Vec<(String, String)>,
+    }
+    impl<'ast> Visit<'ast> for Globs {
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            if test_only(&item.attrs) {
+                return;
+            }
+            self.scope.push(item.ident.unraw().to_string());
+            visit::visit_item_mod(self, item);
+            self.scope.pop();
+        }
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            if test_only(&item.attrs) {
+                return;
+            }
+            fn walk(tree: &syn::UseTree, prefix: Vec<String>, found: &mut Vec<String>) {
+                match tree {
+                    syn::UseTree::Path(path) => {
+                        let mut prefix = prefix;
+                        prefix.push(path.ident.unraw().to_string());
+                        walk(&path.tree, prefix, found);
+                    }
+                    syn::UseTree::Group(group) => {
+                        for child in &group.items {
+                            walk(child, prefix.clone(), found);
+                        }
+                    }
+                    syn::UseTree::Glob(_) => found.push(prefix.join("::")),
+                    _ => {}
+                }
+            }
+            let mut modules = Vec::new();
+            walk(&item.tree, Vec::new(), &mut modules);
+            let scope = self.scope.join("::");
+            self.imports
+                .extend(modules.into_iter().map(|module| (scope.clone(), module)));
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            visit_macro_inputs(self, mac.tokens.clone());
+        }
+    }
+    let mut scope = vec![krate.to_owned()];
+    scope.extend_from_slice(modules);
+    let mut globs = Globs {
+        scope,
+        imports: Vec::new(),
+    };
+    globs.visit_file(syntax);
+    globs.imports
+}
+
 struct Scanner<'a> {
     census: &'a mut SourceCensus,
     file: String,
@@ -2297,6 +2357,7 @@ struct Scanner<'a> {
     current_owner: Option<String>,
     bindings: ReceiverBindings,
     generic_types: BTreeSet<String>,
+    glob_imports: Vec<(String, String)>,
 }
 impl Scanner<'_> {
     fn capability_mint(&mut self, operation: &str, span: Span) {
@@ -2792,7 +2853,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 qself: None,
                 path: path.clone(),
             });
-            authority_type(
+            let direct = authority_type(
                 &ty,
                 &self.census.aliases,
                 &self.census.projections,
@@ -2800,7 +2861,35 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 &mut self.census.alias_resolution,
                 &["CarrierBackend"],
                 false,
-            )
+            );
+            if direct {
+                return true;
+            }
+            let name = path
+                .segments
+                .last()
+                .map(|segment| segment.ident.unraw().to_string());
+            let scope = self.prefix();
+            self.glob_imports.iter().any(|(import_scope, module)| {
+                let Some(name) = name.as_ref() else {
+                    return false;
+                };
+                if scope != *import_scope && !scope.starts_with(&format!("{import_scope}::")) {
+                    return false;
+                }
+                let Ok(aliased) = syn::parse_str::<syn::Type>(&format!("{module}::{name}")) else {
+                    return false;
+                };
+                authority_type(
+                    &aliased,
+                    &self.census.aliases,
+                    &self.census.projections,
+                    &scope,
+                    &mut self.census.alias_resolution,
+                    &["CarrierBackend"],
+                    false,
+                )
+            })
         });
         if carrier_backend {
             self.census.capability_mints.push(ApiSite {

@@ -147,11 +147,9 @@ fn go_types_exit_publishes_every_process_job() {
 fn go_types_survives_an_adversarial_scheduling_policy() {
     let _guest = common::guest_lock();
     for seed in [1_u64, 0x9E37_79B9_7F4A_7C15, 0xDEAD_BEEF_CAFE_F00D] {
-        // The guest CPU count comes from the ONE authority the design names,
-        // never from a second reading of the host: the policy's `cpu_count()`
-        // is also the guest's `nproc`.
+        // The policy count agrees with the carrier topology's guest count.
         let policy = Arc::new(carrick_embed::testing::AdversarialPolicy::new(
-            carrick_kernel::kernel::scheduler::default_guest_cpu_count(),
+            carrick_runtime::carrier::CarrierRuntime::topology_cpu_count(),
             seed,
         ));
         let result =
