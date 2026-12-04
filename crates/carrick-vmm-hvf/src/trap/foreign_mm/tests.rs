@@ -14630,7 +14630,9 @@ fn transfer_cow_refill_uses_exact_target_physical_inventory_once() {
     let topology = carrick_hal::carrier::carrier_topology(&crate::hvf_aarch64_engine::HvfCarrier);
     carrick_hal::carrier::stamp_carrier_capabilities::<crate::hvf_aarch64_engine::HvfCarrier>(
         &topology,
-        carrick_el1_abi::zone_tables().expect("mapped zone").carrier_capabilities_slot(),
+        carrick_el1_abi::zone_tables()
+            .expect("mapped zone")
+            .carrier_capabilities_slot(),
         carrick_guest_arch::CounterFrequency::new(core::num::NonZeroU64::MIN),
     )
     .expect("HVF's implemented policy record stamps the test zone");

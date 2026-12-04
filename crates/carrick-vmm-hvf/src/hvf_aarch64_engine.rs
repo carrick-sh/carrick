@@ -593,7 +593,9 @@ fn publish_el1_carrier_capabilities(
         TrapError::Hypervisor("HVF capability stamp missing after publication".into())
     })?;
     if expected.is_some_and(|old| old != record) {
-        return Err(TrapError::Hypervisor("HVF capability topology changed at exec".into()));
+        return Err(TrapError::Hypervisor(
+            "HVF capability topology changed at exec".into(),
+        ));
     }
     Ok(record)
 }

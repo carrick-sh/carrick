@@ -1286,12 +1286,12 @@ impl Cpl0Carrier {
         // SAFETY: the stopped carrier owns initialized, retained zone storage.
         let slot = unsafe { &*zone }.carrier_capabilities_slot();
         carrick_hal::carrier::stamp_carrier_capabilities::<KvmX86Carrier>(
-            &topology,
-            slot,
-            frequency,
+            &topology, slot, frequency,
         )
         .map_err(|_| fail("carrier capabilities refused or already stamped before boot"))?;
-        let capabilities = slot.read().ok_or_else(|| fail("carrier capability stamp missing"))?;
+        let capabilities = slot
+            .read()
+            .ok_or_else(|| fail("carrier capability stamp missing"))?;
         let lifecycle = ram
             .host_ptr(META_GPA, size_of::<ThreadLifecyclePage>())
             .ok_or_else(|| fail("carrier lifecycle page backing"))?
