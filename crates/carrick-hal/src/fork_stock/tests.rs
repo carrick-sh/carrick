@@ -140,6 +140,62 @@ fn reserve_release_is_scoped_to_its_exact_holder() {
 }
 
 #[test]
+fn reserve_release_cannot_enrol_on_another_stock_with_the_same_serial() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut first_stock = stock(UntaggedRoots, 4, 1);
+    let mut second_stock = stock(UntaggedRoots, 4, 1);
+    let first_loan = loan(&mut first_stock, parent(), 302, 2, 1).unwrap();
+    let second_loan = loan(&mut second_stock, parent(), 303, 2, 1).unwrap();
+    let reserve = |loan: ForkStockLoan| {
+        let completion = PortalForkCompletion {
+            request: loan.request,
+            // SAFETY: each fixture holds its exact admitted loan.
+            child: unsafe {
+                El1MmHandle::from_admitted_owner(CARRIER, loan.request.child_mm, NonZeroU64::MIN)
+            },
+            parent_generation: ReservationGeneration::INITIAL,
+            child_tables_used: 4096,
+            parent_tables_used: 0,
+        };
+        ForkStockSettlement::reserve(loan, completion, KernelVa::new(0xffff_8000_0001_0000), 0)
+            .unwrap()
+    };
+    let mut first_record = reserve(first_loan);
+    let first_ticket = first_stock
+        .begin_reserve_custody(parent(), &mut first_record, |_| true, |_| true)
+        .unwrap();
+    let mut second_record = reserve(second_loan);
+    let second_ticket = second_stock
+        .begin_reserve_custody(parent(), &mut second_record, |_| true, |_| true)
+        .unwrap();
+    let mut contender = reserve(first_loan);
+    let ForkReserveStartError::Busy(observed) = first_stock
+        .begin_reserve_custody(parent(), &mut contender, |_| true, |_| true)
+        .unwrap_err()
+    else {
+        panic!("the first stock must hold the observed reserve");
+    };
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&wakes);
+    assert!(!second_stock.enrol_reserve_release(
+        observed,
+        StockReleaseWake::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+        }),
+    ));
+    first_stock
+        .complete_reserve_custody(first_ticket, &mut first_record, Ok(()))
+        .unwrap();
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    second_stock
+        .complete_reserve_custody(second_ticket, &mut second_record, Ok(()))
+        .unwrap();
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+}
+
+#[test]
 fn reserve_ticket_blocks_a_second_loan_for_the_same_child_mm() {
     let mut stock = stock(UntaggedRoots, 8, 2);
     let peer = execution(42, 1, PARENT_MM, 0x1000);
@@ -218,7 +274,10 @@ fn reserve_ticket_rejects_a_different_same_loan_settlement() {
             .admitted_custody()
             .is_none()
     );
-    assert!(abort.is_answered());
+    assert!(
+        !abort.is_answered(),
+        "a reserve ticket cannot answer the substituted abort crossing"
+    );
     for changed_word in [2, 6] {
         let ticket = stock
             .begin_reserve_custody(parent(), &mut reserved, |_| true, |_| true)
@@ -238,6 +297,10 @@ fn reserve_ticket_rejects_a_different_same_loan_settlement() {
                 .unwrap()
                 .admitted_custody()
                 .is_none()
+        );
+        assert!(
+            !changed.is_answered(),
+            "a changed wire record cannot inherit the reserve ticket"
         );
     }
 }
