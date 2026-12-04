@@ -3382,15 +3382,11 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                         &mut self.census.alias_resolution,
                         &["CarrierBackend"],
                     ))
-                || (macro_tokens_contain_ident(item.mac.tokens.clone(), "from_raw")
-                    && macro_tokens_name_authority_alias(
-                        item.mac.tokens.clone(),
-                        &self.census.aliases,
-                        &self.census.projections,
-                        &scope,
-                        &mut self.census.alias_resolution,
-                        &["CarrierCapabilitiesSlot"],
-                    )))
+                // A macro can receive the slot type at its call site and
+                // call `from_raw` in its body. The definition has no slot
+                // spelling to resolve, and the invocation has no method
+                // spelling, so reject this opaque mint shape at its source.
+                || macro_tokens_contain_ident(item.mac.tokens.clone(), "from_raw"))
         {
             self.census.unknown_apis.push(format!(
                 "authority macro {owner} has no compiler-resolved call owner"
