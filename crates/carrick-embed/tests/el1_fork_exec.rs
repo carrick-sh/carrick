@@ -147,12 +147,13 @@ fn native_exec_successor_blocks_on_pipe_until_parent_writes_round() {
 /// glibc's `vfork()`, which on arm64 is `clone(CLONE_VM | CLONE_VFORK |
 /// SIGCHLD)` with the caller's own stack pointer as the child stack, and a
 /// subshell or a pipeline with `fork()`. On main every fork after the first
-/// vfork answered an errno and dash printed `Cannot fork`. Each command
-/// line is one row of the issue's table; each starts with a vforked simple
-/// command and then needs a fork. The x86 shape is
+/// vfork answered an errno and dash printed `Cannot fork`. The first three
+/// command lines are rows of the issue's table; each starts with a vforked
+/// simple command and then needs a fork. The x86 shape is
 /// `x86_kvm_run::mounted_static_x86_fork_after_vfork_exec_matches_native`.
 #[test]
 fn dash_forks_after_a_vforked_simple_command() {
+    let mut failures = Vec::new();
     for (script, expected) in [
         ("/bin/true; echo pipe: $(echo a | cat | wc -c)", "pipe: 2\n"),
         (
@@ -163,6 +164,9 @@ fn dash_forks_after_a_vforked_simple_command() {
             "/bin/true; /bin/true; /bin/true; /bin/true; echo a | cat",
             "a\n",
         ),
+        // A subshell that is not the last command forks with no pipe:
+        // names whether the pipe matters.
+        ("/bin/true; (echo paren); echo done", "paren\ndone\n"),
         (
             "for i in 1 2 3; do /bin/true; echo $(echo r$i) | cat; done",
             "r1\nr2\nr3\n",
@@ -176,13 +180,18 @@ fn dash_forks_after_a_vforked_simple_command() {
                 .command(["/bin/sh", "-c", script])
                 .run_blocking(),
         );
-        assert!(
-            result.success() && result.stdout_utf8() == expected,
+        // Every row runs, so one run names which shapes refuse.
+        let row = format!(
             "script {script:?}: exit {} signal {:?} stdout {:?} stderr {:?}",
             result.exit_code,
             result.signal,
             result.stdout_utf8(),
             result.stderr_utf8()
         );
+        println!("dash-vfork-fork {row}");
+        if !(result.success() && result.stdout_utf8() == expected) {
+            failures.push(row);
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
