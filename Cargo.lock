@@ -707,6 +707,7 @@ dependencies = [
  "carrick-test-support",
  "carrick-timer-core",
  "libc",
+ "loom",
  "parking_lot",
  "serde",
  "thiserror",

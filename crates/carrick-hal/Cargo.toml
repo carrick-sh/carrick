@@ -16,6 +16,7 @@ workspace = true
 # carrier hands it real ones (`SyscallDispatcher::new()`, the example backend).
 # Test-only surface: nothing in a product carrier constructs them.
 test-support = []
+loom = []
 
 [dependencies]
 # Pure no_std Linux signal-frame codec; no normal EL1 dependency.
@@ -60,3 +61,4 @@ parking_lot.workspace = true
 
 [dev-dependencies]
 carrick-test-support = { path = "../carrick-test-support" }
+loom = "=0.7.2"

@@ -1022,7 +1022,7 @@ impl PartialEq<ForkStockRefusal> for ForkReserveStartError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ForkReserveRelease(u64);
+pub struct ForkReserveRelease(NonZeroU64);
 
 impl<C> AdmittedForkCustody<C> {
     pub fn completion(&self) -> carrick_el1_abi::PortalForkCompletion {
@@ -1724,8 +1724,7 @@ pub struct ForkStock<T: ChildAddressTags, C = ()> {
     /// never per CPU (#3250).
     pending: Vec<PendingForkLoan<T::Tag, C>>,
     next_reserve: NonZeroU64,
-    reserve_release: u64,
-    reserve_waiters: Vec<StockReleaseWake>,
+    reserve_waiters: Vec<(ForkReserveRelease, StockReleaseWake)>,
     next_loan: NonZeroU64,
     next_exec_predecessor: NonZeroU64,
     children: BTreeMap<MmKey, CommittedChild<T::Tag, C>>,
@@ -1764,7 +1763,6 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             lifecycle_reserve: LifecycleReserve::EMPTY,
             pending: Vec::new(),
             next_reserve: NonZeroU64::MIN,
-            reserve_release: 0,
             reserve_waiters: Vec::new(),
             next_loan: NonZeroU64::MIN,
             next_exec_predecessor: NonZeroU64::MIN,
@@ -3504,10 +3502,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
             ));
         };
-        if self.pending[index].reserving.is_some() {
-            return Err(ForkReserveStartError::Busy(ForkReserveRelease(
-                self.reserve_release,
-            )));
+        if let Some(serial) = self.pending[index].reserving {
+            return Err(ForkReserveStartError::Busy(ForkReserveRelease(serial)));
         }
         if self
             .pending
@@ -3596,10 +3592,15 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 }
             }
         };
-        self.reserve_release = self.reserve_release.wrapping_add(1);
-        for wake in self.reserve_waiters.drain(..) {
-            wake.deliver();
-        }
+        let release = ForkReserveRelease(ticket.serial);
+        self.reserve_waiters.retain(|(observed, wake)| {
+            if *observed == release {
+                wake.deliver();
+                false
+            } else {
+                true
+            }
+        });
         result?;
         self.pending[index]
             .admitted
@@ -3615,11 +3616,15 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         observed: ForkReserveRelease,
         wake: StockReleaseWake,
     ) -> bool {
-        if self.reserve_release != observed.0 {
+        if !self
+            .pending
+            .iter()
+            .any(|pending| pending.reserving == Some(observed.0))
+        {
             wake.deliver();
             true
         } else {
-            self.reserve_waiters.push(wake);
+            self.reserve_waiters.push((observed, wake));
             false
         }
     }
@@ -3703,9 +3708,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let index = self
             .pending_index(execution)
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
-        if self.pending[index].reserving.is_some() {
+        if let Some(serial) = self.pending[index].reserving {
             return Err(ForkStockServiceError::ReserveInFlight(ForkReserveRelease(
-                self.reserve_release,
+                serial,
             )));
         }
         let (completion, _, count) = settlement
@@ -3757,9 +3762,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let index = self
             .pending_index(execution)
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
-        if self.pending[index].reserving.is_some() {
+        if let Some(serial) = self.pending[index].reserving {
             return Err(ForkStockServiceError::ReserveInFlight(ForkReserveRelease(
-                self.reserve_release,
+                serial,
             )));
         }
         let pending = self

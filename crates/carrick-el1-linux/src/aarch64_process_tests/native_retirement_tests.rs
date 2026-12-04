@@ -329,6 +329,12 @@ impl PhysicalStock {
                 },
             )
             .map(|_| ())
+            .map_err(|error| match error {
+                carrick_hal::fork_stock::ForkReserveStartError::Refused(refusal) => refusal,
+                carrick_hal::fork_stock::ForkReserveStartError::Busy(_) => {
+                    panic!("the synchronous test reserve cannot hold an in-flight ticket")
+                }
+            })
     }
     pub fn commit(
         &mut self,
