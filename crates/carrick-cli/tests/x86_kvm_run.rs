@@ -833,11 +833,12 @@ fn private_map_rounds(fixture: &str, rounds: u64, run_id: &str) -> Option<Memslo
 
 /// #3623, two live threads: a sibling on another CPU reads every page of
 /// each 1 MiB map before the mapping thread unmaps it, and after the last
-/// unmap the mapping thread maps a fresh map elsewhere (which takes the
-/// vacated slot) and the sibling reads the unmapped address. Linux answers
-/// SIGSEGV (the fixture's handler exits 7); a read that returns saw memory
-/// the process no longer maps (95: the old bytes; 96: the fresh map's
-/// marker through the reused slot). Sixteen rounds hold no more memslots
+/// unmap the mapping thread maps a fresh map elsewhere and the sibling reads
+/// the first page of the unmapped range in the one-round control and its last
+/// page in the sixteen-round run. Linux answers SIGSEGV (the fixture's handler
+/// exits 7); a read that returns saw memory the process no longer maps (95:
+/// the old bytes; 96: the fresh map's marker through a reused slot). Sixteen
+/// rounds hold no more memslots
 /// than one round plus one slot: the slot is reused while a second thread
 /// of the MM runs. On main every round took a new slot.
 #[test]
