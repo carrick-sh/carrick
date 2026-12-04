@@ -4780,21 +4780,23 @@ fn carrier_capabilities_are_required_and_immutable_after_publication() {
     };
     let zone = zone();
     assert_eq!(zone.carrier_capabilities(), None);
-    let value = CarrierCapabilities::new(CarrierCapabilitiesInit {
-        executors: ThreadExecutors::RingScheduled,
-        cpu_count: CpuCount::new(core::num::NonZeroU8::new(2).expect("two CPUs")),
-        vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::new(2).expect("two seats")),
-        counter_frequency: carrick_guest_arch::CounterFrequency::new(
-            core::num::NonZeroU64::new(1_000_000_000).expect("frequency"),
-        ),
-        process_fork: ProcessFork::Native,
-        exec_venue: ExecVenue::NativeSuccessor,
-        signal_delivery: SignalDelivery::Full,
-        timer_delivery: TimerDelivery::Full,
-        job_control: JobControl::Served,
-        cow_supply: CowSupply::HostOnly,
-        private_file_venue: PrivateFileVenue::HostEager,
-    });
+    let value = unsafe {
+        CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+            executors: ThreadExecutors::RingScheduled,
+            cpu_count: CpuCount::new(core::num::NonZeroU8::new(2).expect("two CPUs")),
+            vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::new(2).expect("two seats")),
+            counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                core::num::NonZeroU64::new(1_000_000_000).expect("frequency"),
+            ),
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply: CowSupply::HostOnly,
+            private_file_venue: PrivateFileVenue::HostEager,
+        })
+    };
     assert!(zone.publish_carrier_capabilities(value));
     assert_eq!(zone.carrier_capabilities(), Some(value));
     assert!(!zone.publish_carrier_capabilities(value));
@@ -4810,21 +4812,23 @@ fn encoded_carrier_capabilities_slot_matches_mapped_publication_byte_for_byte() 
     // Carriers that populate boot memory by GPA writes (soft AArch64's bare
     // image harness) stamp this encoded image instead of publishing on a
     // mapped zone. Every word, the policy nibbles included, must match.
-    let value = CarrierCapabilities::new(CarrierCapabilitiesInit {
-        executors: ThreadExecutors::RootOnly,
-        cpu_count: CpuCount::new(core::num::NonZeroU8::new(3).expect("three CPUs")),
-        vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::new(5).expect("five seats")),
-        counter_frequency: carrick_guest_arch::CounterFrequency::new(
-            core::num::NonZeroU64::new(0x8000_0000_0000_0001).expect("frequency"),
-        ),
-        process_fork: ProcessFork::Refused,
-        exec_venue: ExecVenue::NativeSuccessor,
-        signal_delivery: SignalDelivery::DefaultActionOnly,
-        timer_delivery: TimerDelivery::Full,
-        job_control: JobControl::Refused,
-        cow_supply: CowSupply::HostOnly,
-        private_file_venue: PrivateFileVenue::HostEager,
-    });
+    let value = unsafe {
+        CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+            executors: ThreadExecutors::RootOnly,
+            cpu_count: CpuCount::new(core::num::NonZeroU8::new(3).expect("three CPUs")),
+            vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::new(5).expect("five seats")),
+            counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                core::num::NonZeroU64::new(0x8000_0000_0000_0001).expect("frequency"),
+            ),
+            process_fork: ProcessFork::Refused,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::DefaultActionOnly,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Refused,
+            cow_supply: CowSupply::HostOnly,
+            private_file_venue: PrivateFileVenue::HostEager,
+        })
+    };
     let encoded = ZoneTables::<ThreadCtx>::encode_carrier_capabilities_slot(value);
     let zone = zone();
     assert!(zone.publish_carrier_capabilities(value));

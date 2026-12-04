@@ -451,21 +451,23 @@ mod tests {
     }
 
     fn record(cow_supply: CowSupply, private_file_venue: PrivateFileVenue) -> CarrierCapabilities {
-        CarrierCapabilities::new(CarrierCapabilitiesInit {
-            executors: ThreadExecutors::Siblings,
-            cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
-            vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
-            counter_frequency: carrick_guest_arch::CounterFrequency::new(
-                core::num::NonZeroU64::MIN,
-            ),
-            process_fork: ProcessFork::Native,
-            exec_venue: ExecVenue::NativeSuccessor,
-            signal_delivery: SignalDelivery::Full,
-            timer_delivery: TimerDelivery::Full,
-            job_control: JobControl::Served,
-            cow_supply,
-            private_file_venue,
-        })
+        unsafe {
+            CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                executors: ThreadExecutors::Siblings,
+                cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+                vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+                counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                    core::num::NonZeroU64::MIN,
+                ),
+                process_fork: ProcessFork::Native,
+                exec_venue: ExecVenue::NativeSuccessor,
+                signal_delivery: SignalDelivery::Full,
+                timer_delivery: TimerDelivery::Full,
+                job_control: JobControl::Served,
+                cow_supply,
+                private_file_venue,
+            })
+        }
     }
 
     fn answers(access: RecordAccess) -> (PrivateFileVenue, bool) {

@@ -4,7 +4,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
-pub const MAX_GUEST_CPUS: usize = 64;
+pub use carrick_guest_arch::MAX_GUEST_CPUS;
 pub const AFFINITY_WORDS: usize = MAX_GUEST_CPUS.div_ceil(64);
 
 pub use carrick_sched_core::affinity::{
