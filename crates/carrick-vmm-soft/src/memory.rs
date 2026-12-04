@@ -304,7 +304,9 @@ impl CarrierMemoryIo for SoftVm {
         }
     }
 
-    const NEEDS_RETAINED_SLOT_PUBLICATION: bool = true;
+    fn needs_retained_slot_publication() -> bool {
+        true
+    }
 
     fn publish_retained_slots(slots: RetainedCarrierSlots<'_, Self>) -> Result<(), TrapError> {
         Self::publish_backings(slots)
