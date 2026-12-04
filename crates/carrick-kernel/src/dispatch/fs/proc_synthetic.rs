@@ -165,9 +165,24 @@ pub(crate) fn reportable_status_flags(raw: u64) -> u64 {
     raw & !CREATION_ONLY
 }
 
+struct HeldHostIdentity {
+    host: carrick_vfs::InodeIdentity,
+    guest_ino: u64,
+    is_immutable_lower: bool,
+}
+
+impl Copy for HeldHostIdentity {}
+
+impl Clone for HeldHostIdentity {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 enum ReopenAction {
     ByPath {
         target_path: String,
+        expected_host: Option<HeldHostIdentity>,
     },
     CopyDescription(
         Box<OpenDescription>,
@@ -531,25 +546,26 @@ impl<'a> FsView<'a> {
         }
     }
 
-    /// True when `path` is a linked guest path whose current VFS target still
-    /// resolves to the exact same host `(dev, ino)` and pinned `guest_ino` as
-    /// the held `raw_fd`. When true, reopening `/proc/self/fd/N` by path opens
-    /// the same object and runs normal copy-up on a writable reopen of a lower
-    /// file. When false (unlinked, renamed over, or replaced), callers must use
-    /// the held host handle (`prepare_reopen_copy`) so they never open a
-    /// different file.
-    fn host_path_matches_held_identity(
+    /// Return the held host `(dev, ino)` and pinned `guest_ino` when `path` is
+    /// a linked guest path whose current VFS target still resolves to the exact
+    /// same object as `raw_fd`. When `Some`, reopening `/proc/self/fd/N` by
+    /// path may proceed and then verify the actually opened fd against the
+    /// returned identity (closing and falling back to `prepare_reopen_copy` on
+    /// mismatch). When `None` (unlinked, renamed over, or replaced), callers
+    /// use `prepare_reopen_copy` directly so they never open a different file.
+    fn held_host_identity_if_path_matches(
         &self,
         path: &str,
         raw_fd: i32,
         base: &OpenDescriptionBase,
-    ) -> bool {
+        is_immutable_lower: bool,
+    ) -> Option<HeldHostIdentity> {
         if fd_table::is_anon_overlay_path(path) {
-            return false;
+            return None;
         }
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
-            return false;
+            return None;
         }
         let held_host = carrick_vfs::InodeIdentity::new(st.st_dev as u64, st.st_ino as u64);
         let held_guest_ino = base.guest_ino().unwrap_or_else(|| {
@@ -558,18 +574,109 @@ impl<'a> FsView<'a> {
                 .guest_ino_for_host(held_host.dev, held_host.ino)
                 .unwrap_or(held_host.ino)
         });
+        let expected = HeldHostIdentity {
+            host: held_host,
+            guest_ino: held_guest_ino,
+            is_immutable_lower,
+        };
+        if !self.path_matches_expected_host(path, expected, false) {
+            return None;
+        }
+        Some(expected)
+    }
+
+    fn path_matches_expected_host(
+        &self,
+        path: &str,
+        expected: HeldHostIdentity,
+        allow_lower_copy_up: bool,
+    ) -> bool {
         let Some(path_host) = self.fs.rootfs_vfs.path_inode_identity(path) else {
             return false;
         };
-        if path_host != held_host {
-            return false;
-        }
-        let path_guest_ino = self
+        let origin_guest_ino = self
             .fs
             .rootfs_vfs
-            .guest_ino_for_host(path_host.dev, path_host.ino)
-            .unwrap_or(path_host.ino);
-        path_guest_ino == held_guest_ino
+            .guest_ino_for_host(path_host.dev, path_host.ino);
+        let path_guest_ino = origin_guest_ino.unwrap_or(path_host.ino);
+        if path_host == expected.host {
+            return path_guest_ino == expected.guest_ino;
+        }
+        allow_lower_copy_up
+            && expected.is_immutable_lower
+            && origin_guest_ino == Some(expected.guest_ino)
+    }
+
+    /// Verify that a newly opened by-path descriptor refers to the exact same
+    /// object as the held fd `expected`, closing the TOCTOU window between the
+    /// pre-open check and `open_at_path_string`.
+    fn opened_fd_matches_held_identity(&self, fd: i32, expected: HeldHostIdentity) -> bool {
+        let Some(opened_file) = self.open_file(fd) else {
+            return false;
+        };
+        // Host `(dev, ino)`, pinned `guest_ino`, and `PrivateFileSource` are
+        // fixed at open: inspect without recalling.
+        let Some(Some((opened_host, pinned_guest_ino, opened_is_immutable_lower))) =
+            opened_file.description.inspect_kind(|desc| match desc {
+                OpenDescription::HostFile { host_fd, base, .. } => Some((
+                    base.inode()?,
+                    base.guest_ino(),
+                    host_fd.private_file_source()
+                        == carrick_guest_mem::PrivateFileSource::ImmutableLower,
+                )),
+                OpenDescription::File { contents, base, .. } => {
+                    let _ = contents.host_backed_fd()?;
+                    Some((
+                        base.inode()?,
+                        base.guest_ino(),
+                        contents.is_immutable_lower(),
+                    ))
+                }
+                _ => None,
+            })
+        else {
+            return false;
+        };
+        let origin_guest_ino = self
+            .fs
+            .rootfs_vfs
+            .guest_ino_for_host(opened_host.dev, opened_host.ino);
+        let opened_guest_ino = pinned_guest_ino
+            .or(origin_guest_ino)
+            .unwrap_or(opened_host.ino);
+        if opened_host == expected.host {
+            return opened_guest_ino == expected.guest_ino;
+        }
+        // A writable (or concurrent) reopen of a still-linked immutable lower
+        // file copies it up into the upper layer, yielding a new mutable upper
+        // `(dev, ino)` whose origin-inode mapping points back to this exact
+        // lower file's `guest_ino`. Any unrelated replacement file has either
+        // no origin mapping or a different lower origin inode.
+        expected.is_immutable_lower
+            && !opened_is_immutable_lower
+            && origin_guest_ino == Some(expected.guest_ino)
+            && opened_guest_ino == expected.guest_ino
+    }
+
+    /// Apply `O_TRUNC` to a verified by-path reopened fd. Truncation is
+    /// withheld from `open_at_path_string` until post-open identity validation
+    /// succeeds so a racing replacement at `target_path` can never be truncated.
+    fn apply_deferred_reopen_truncate(
+        &self,
+        context: &crate::kernel::KernelContext,
+        fd: i32,
+        target_path: &str,
+    ) -> Result<(), LinuxErrno> {
+        crate::el1_delegation::recall_path(self.fs, target_path);
+        let Some(opened_file) = self.open_file(fd) else {
+            return Err(LINUX_EBADF);
+        };
+        match self.truncate_description(Some(context), &opened_file.description, 0) {
+            Ok(DispatchOutcome::Returned { .. }) => Ok(()),
+            Ok(DispatchOutcome::Errno { errno }) => Err(errno),
+            Err(DispatchError::Errno(errno)) => Err(errno),
+            Ok(_) | Err(_) => Err(LINUX_EFAULT),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -601,88 +708,191 @@ impl<'a> FsView<'a> {
         } else {
             0
         };
-        let Some(mut open) = crate::kernel::FileDescription::write_for_io(&open_file.description)
-        else {
-            *reservation = None;
-            return Ok(self.duplicate_fd(n, 0, fd_flags));
-        };
-        let _ = &mut *open;
-        let open_ref = &*open;
-        let action = match open_ref {
-            OpenDescription::HostFile {
-                host_fd,
-                metadata,
-                base,
-                ..
-            } => {
-                let target_path = metadata.path.to_string_lossy();
-                if self.host_path_matches_held_identity(&target_path, host_fd.raw(), base) {
-                    ReopenAction::ByPath {
-                        target_path: target_path.into_owned(),
-                    }
-                } else {
-                    self.prepare_reopen_copy(
-                        open_ref,
-                        open_file.description.common(),
-                        flags,
-                        fd_flags,
-                    )
-                }
-            }
-            OpenDescription::File {
-                path,
-                contents,
-                base,
-                ..
-            } => {
-                if let Some(raw_fd) = contents.host_backed_fd()
-                    && self.host_path_matches_held_identity(path, raw_fd, base)
-                {
-                    ReopenAction::ByPath {
-                        target_path: path.clone(),
-                    }
-                } else {
-                    self.prepare_reopen_copy(
-                        open_ref,
-                        open_file.description.common(),
-                        flags,
-                        fd_flags,
-                    )
-                }
-            }
-            OpenDescription::Directory { path, .. } => ReopenAction::ByPath {
-                target_path: path.clone(),
-            },
-            OpenDescription::SyntheticFile { path, .. } => ReopenAction::ByPath {
-                target_path: path.clone(),
-            },
-            _ => {
+        let mut force_copy_fallback = false;
+        let action = loop {
+            let Some(mut open) =
+                crate::kernel::FileDescription::write_for_io(&open_file.description)
+            else {
+                *reservation = None;
+                return Ok(self.duplicate_fd(n, 0, fd_flags));
+            };
+            let _ = &mut *open;
+            let open_ref = &*open;
+            let action = if force_copy_fallback {
                 self.prepare_reopen_copy(open_ref, open_file.description.common(), flags, fd_flags)
+            } else {
+                match open_ref {
+                    OpenDescription::HostFile {
+                        host_fd,
+                        metadata,
+                        base,
+                        ..
+                    } => {
+                        let target_path = metadata.path.to_string_lossy();
+                        let is_immutable_lower = host_fd.private_file_source()
+                            == carrick_guest_mem::PrivateFileSource::ImmutableLower;
+                        if let Some(expected) = self.held_host_identity_if_path_matches(
+                            &target_path,
+                            host_fd.raw(),
+                            base,
+                            is_immutable_lower,
+                        ) {
+                            ReopenAction::ByPath {
+                                target_path: target_path.into_owned(),
+                                expected_host: Some(expected),
+                            }
+                        } else {
+                            self.prepare_reopen_copy(
+                                open_ref,
+                                open_file.description.common(),
+                                flags,
+                                fd_flags,
+                            )
+                        }
+                    }
+                    OpenDescription::File {
+                        path,
+                        contents,
+                        base,
+                        ..
+                    } => {
+                        if let Some(raw_fd) = contents.host_backed_fd()
+                            && let Some(expected) = self.held_host_identity_if_path_matches(
+                                path,
+                                raw_fd,
+                                base,
+                                contents.is_immutable_lower(),
+                            )
+                        {
+                            ReopenAction::ByPath {
+                                target_path: path.clone(),
+                                expected_host: Some(expected),
+                            }
+                        } else {
+                            self.prepare_reopen_copy(
+                                open_ref,
+                                open_file.description.common(),
+                                flags,
+                                fd_flags,
+                            )
+                        }
+                    }
+                    OpenDescription::Directory { path, .. } => ReopenAction::ByPath {
+                        target_path: path.clone(),
+                        expected_host: None,
+                    },
+                    OpenDescription::SyntheticFile { path, .. } => ReopenAction::ByPath {
+                        target_path: path.clone(),
+                        expected_host: None,
+                    },
+                    _ => self.prepare_reopen_copy(
+                        open_ref,
+                        open_file.description.common(),
+                        flags,
+                        fd_flags,
+                    ),
+                }
+            };
+            drop(open);
+
+            match action {
+                ReopenAction::ByPath {
+                    target_path,
+                    expected_host,
+                } => {
+                    *reservation = None;
+                    #[cfg(test)]
+                    run_reopen_before_open_hook(self, &target_path);
+                    let accmode = flags & LINUX_O_ACCMODE;
+                    let is_writable = accmode == LINUX_O_WRONLY || accmode == LINUX_O_RDWR;
+                    let want_trunc = flags & LINUX_O_TRUNC != 0;
+                    // Withhold creation and truncation flags from by-path reopen
+                    // until the opened fd's identity is validated against the held
+                    // descriptor, so a racing unlink/rename can neither recreate a
+                    // deleted path nor truncate a replacement file.
+                    let open_flags = if expected_host.is_some() {
+                        flags & !(LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_TRUNC)
+                    } else {
+                        flags
+                    };
+                    let outcome = self.open_at_path_string(
+                        context,
+                        registry,
+                        OpenAtArgs {
+                            dirfd: LINUX_AT_FDCWD,
+                            path: &target_path,
+                            flags: open_flags,
+                            mode: 0,
+                        },
+                        reporter,
+                    );
+                    let Some(expected) = expected_host else {
+                        return outcome.map_err(|e| match e {
+                            DispatchError::Errno(errno) => errno,
+                            _ => LINUX_EFAULT,
+                        });
+                    };
+                    match outcome {
+                        Ok(DispatchOutcome::Returned { value }) => {
+                            let new_fd = value as i32;
+                            if self.opened_fd_matches_held_identity(new_fd, expected) {
+                                if want_trunc
+                                    && is_writable
+                                    && let Err(errno) = self.apply_deferred_reopen_truncate(
+                                        context,
+                                        new_fd,
+                                        &target_path,
+                                    )
+                                {
+                                    self.close_fd_for_internal_rollback(new_fd);
+                                    return Ok(DispatchOutcome::errno(errno));
+                                }
+                                return Ok(DispatchOutcome::returned_i32(new_fd));
+                            }
+                            self.close_fd_for_internal_rollback(new_fd);
+                            force_copy_fallback = true;
+                            continue;
+                        }
+                        Ok(DispatchOutcome::Errno { errno }) => {
+                            if errno != linux_errno::EMFILE
+                                && errno != linux_errno::ENFILE
+                                && (errno == LINUX_ENOENT
+                                    || !self.path_matches_expected_host(
+                                        &target_path,
+                                        expected,
+                                        true,
+                                    ))
+                            {
+                                force_copy_fallback = true;
+                                continue;
+                            }
+                            return Ok(DispatchOutcome::errno(errno));
+                        }
+                        Err(DispatchError::Errno(errno)) => {
+                            if errno != linux_errno::EMFILE
+                                && errno != linux_errno::ENFILE
+                                && (errno == LINUX_ENOENT
+                                    || !self.path_matches_expected_host(
+                                        &target_path,
+                                        expected,
+                                        true,
+                                    ))
+                            {
+                                force_copy_fallback = true;
+                                continue;
+                            }
+                            return Err(errno);
+                        }
+                        Ok(other) => return Ok(other),
+                        Err(_) => return Err(LINUX_EFAULT),
+                    }
+                }
+                other => break other,
             }
         };
-        drop(open);
 
         match action {
-            ReopenAction::ByPath { target_path } => {
-                *reservation = None;
-                #[cfg(test)]
-                run_reopen_before_open_hook(self, &target_path);
-                self.open_at_path_string(
-                    context,
-                    registry,
-                    OpenAtArgs {
-                        dirfd: LINUX_AT_FDCWD,
-                        path: &target_path,
-                        flags,
-                        mode: 0,
-                    },
-                    reporter,
-                )
-                .map_err(|e| match e {
-                    DispatchError::Errno(errno) => errno,
-                    _ => LINUX_EFAULT,
-                })
-            }
+            ReopenAction::ByPath { .. } => Ok(DispatchOutcome::errno(LINUX_ENOENT)),
             ReopenAction::CopyDescription(new_desc, new_common, fd_flags) => {
                 if reservation.is_some() {
                     let open_file =
