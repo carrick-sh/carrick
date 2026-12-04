@@ -1154,6 +1154,56 @@ fn release_before_enrolment_probes_edge_and_keeps_generation() {
 }
 
 #[test]
+fn parked_retry_claim_loser_keeps_the_old_generation() {
+    let (ledger, generation) = live_ledger();
+    let vm = std::sync::Arc::new(TestVm::new(std::sync::Arc::clone(&ledger)));
+    vm.settle_ok.set(false);
+    assert!(destroy_live(&vm).is_err());
+    assert!(ledger.has_parked_release());
+    vm.settle_ok.set(true);
+
+    let before_claim = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let conflict = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let proof = std::sync::Arc::new(std::sync::Barrier::new(2));
+    *ledger.before_claim_hold.lock() = Some(std::sync::Arc::clone(&before_claim));
+    *ledger.claim_conflict_hold.lock() = Some(std::sync::Arc::clone(&conflict));
+    *vm.settle_hold.lock() = Some(std::sync::Arc::clone(&proof));
+
+    let (results, received) = std::sync::mpsc::channel();
+    let first_vm = std::sync::Arc::clone(&vm);
+    let first_results = results.clone();
+    let first = std::thread::spawn(move || first_results.send(destroy_live(&first_vm)).unwrap());
+    let second_vm = std::sync::Arc::clone(&vm);
+    let second = std::thread::spawn(move || results.send(destroy_live(&second_vm)).unwrap());
+    before_claim.wait(); // Both production callers observed the same parked generation.
+    proof.wait(); // The winner owns release and is inside physical proof.
+    conflict.wait(); // The loser attempted claim and saw in-flight release.
+    proof.wait();
+    assert_eq!(received.recv().expect("winner result"), Ok(()));
+    let successor = ledger.begin_create(&SEAL).expect("admit successor");
+    ledger
+        .commit_create(&SEAL, successor, || {})
+        .expect("publish successor");
+    assert_ne!(generation, successor);
+    conflict.wait();
+    assert_eq!(received.recv().expect("loser result"), Ok(()));
+    first.join().expect("first destroy thread");
+    second.join().expect("second destroy thread");
+    assert_eq!(
+        ledger.lock(&SEAL).lifecycle(),
+        CarrierVmLifecycle::Live(successor)
+    );
+    assert_eq!(
+        vm.events
+            .lock()
+            .iter()
+            .filter(|event| *event == "destroy_vm")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn raw_destroy_in_flight_refuses_a_second_commit() {
     let (ledger, generation) = live_ledger();
     let vm = std::sync::Arc::new(TestVm::new(std::sync::Arc::clone(&ledger)));
