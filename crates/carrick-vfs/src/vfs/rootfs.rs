@@ -102,8 +102,13 @@ pub enum RenameAdmission {
 pub(crate) struct AdmittedEntryInfo {
     pub kind: RootFsEntryKind,
     pub inode: Option<InodeIdentity>,
+    pub upper_nlink: Option<u32>,
     pub in_overlay: bool,
     pub in_rootfs: bool,
+}
+
+struct CopyUpResult {
+    contents: Option<Arc<[u8]>>,
 }
 
 /// Richer result from [`RootFsVfs::open_for_dispatch`]. Carries the
@@ -510,6 +515,7 @@ impl RootFsVfs {
                 return Some(AdmittedEntryInfo {
                     kind,
                     inode,
+                    upper_nlink: Some(st.st_nlink as u32),
                     in_overlay: true,
                     in_rootfs: false,
                 });
@@ -527,6 +533,7 @@ impl RootFsVfs {
                     return Some(AdmittedEntryInfo {
                         kind: md.kind,
                         inode,
+                        upper_nlink: None,
                         in_overlay: false,
                         in_rootfs: true,
                     });
@@ -540,12 +547,14 @@ impl RootFsVfs {
             Some(OverlayEntryKind::Dir) => Some(AdmittedEntryInfo {
                 kind: RootFsEntryKind::Directory,
                 inode: self.path_inode_identity(path),
+                upper_nlink: None,
                 in_overlay: true,
                 in_rootfs: false,
             }),
             Some(OverlayEntryKind::File) => Some(AdmittedEntryInfo {
                 kind: RootFsEntryKind::File,
                 inode: self.path_inode_identity(path),
+                upper_nlink: None,
                 in_overlay: true,
                 in_rootfs: false,
             }),
@@ -558,6 +567,7 @@ impl RootFsVfs {
                     Some(AdmittedEntryInfo {
                         kind: md.kind,
                         inode: self.path_inode_identity(path),
+                        upper_nlink: None,
                         in_overlay: false,
                         in_rootfs: true,
                     })
@@ -813,33 +823,14 @@ impl RootFsVfs {
                     return Err(carrick_abi::LINUX_EPERM);
                 }
                 if entry.in_rootfs && !entry.in_overlay {
-                    let lower = self.rootfs.as_ref().ok_or(LINUX_ENOENT)?;
-                    let lower_owner = lower
-                        .immutable_real_stat(from, false)
-                        .map(|stat| (stat.uid, stat.gid));
-                    let metadata = lower
-                        .symlink_metadata(from)
-                        .map_err(crate::vfs::errno::rootfs_errno)?;
-                    if metadata.kind == RootFsEntryKind::Symlink {
-                        let target = lower
-                            .read_link(from)
-                            .map_err(crate::vfs::errno::rootfs_errno)?;
-                        self.overlay
-                            .symlink(&target, from)
-                            .map_err(|_| LINUX_EROFS)?;
-                    } else {
-                        let contents = lower
-                            .read_shared(from)
-                            .map_err(crate::vfs::errno::rootfs_errno)?;
-                        self.overlay
-                            .create_file_from_rootfs(from, contents, metadata.mode)
-                            .map_err(|_| LINUX_EROFS)?;
-                    }
-                    if let Some((uid, gid)) = lower_owner {
-                        self.overlay
-                            .set_owner(from, Some(uid), Some(gid))
-                            .map_err(|_| LINUX_EROFS)?;
-                    }
+                    self.copy_up_lower_entry_admitted(from, false)
+                        .map_err(|err| {
+                            if err == LINUX_EINVAL {
+                                LINUX_EROFS
+                            } else {
+                                err
+                            }
+                        })?;
                     entry = self.admitted_entry_info(src, from).ok_or(LINUX_ENOENT)?;
                 }
                 let inode = entry.inode;
@@ -1602,39 +1593,7 @@ impl RootFsVfs {
                         });
                     }
                     if writable_request {
-                        if want_trunc {
-                            self.overlay
-                                .set_file_contents(path, Vec::new())
-                                .map_err(|_| LINUX_EINVAL)?;
-                            let md = RootFsMetadata {
-                                path: metadata.path.clone(),
-                                kind: metadata.kind,
-                                mode: metadata.mode,
-                                size: 0,
-                            };
-                            if let Some((host_fd, host_metadata)) = self
-                                .overlay
-                                .open_raw_fd_with_metadata(path, true, false, false)
-                                .lowerable()?
-                            {
-                                return Ok(OpenDispatchResult::HostFile {
-                                    host_fd,
-                                    metadata: host_metadata,
-                                    writable: true,
-                                });
-                            }
-                            return Ok(OpenDispatchResult::File {
-                                metadata: md,
-                                contents: Vec::new(),
-                                writable: true,
-                            });
-                        }
-                        let contents = rootfs
-                            .read_shared(path)
-                            .map_err(crate::vfs::errno::rootfs_errno)?;
-                        self.overlay
-                            .create_file_from_rootfs(path, Arc::clone(&contents), metadata.mode)
-                            .map_err(|_| LINUX_EINVAL)?;
+                        let copied = self.copy_up_lower_entry_admitted(path, want_trunc)?;
                         if let Some((host_fd, host_metadata)) = self
                             .overlay
                             .open_raw_fd_with_metadata(path, true, false, false)
@@ -1646,6 +1605,20 @@ impl RootFsVfs {
                                 writable: true,
                             });
                         }
+                        if want_trunc {
+                            let md = RootFsMetadata {
+                                path: metadata.path.clone(),
+                                kind: metadata.kind,
+                                mode: metadata.mode,
+                                size: 0,
+                            };
+                            return Ok(OpenDispatchResult::File {
+                                metadata: md,
+                                contents: Vec::new(),
+                                writable: true,
+                            });
+                        }
+                        let contents = copied.contents.unwrap_or_else(|| Arc::from(&[][..]));
                         return Ok(OpenDispatchResult::RootFsBackedFile {
                             object: None,
                             metadata,
@@ -1726,11 +1699,13 @@ impl RootFsVfs {
     ) -> Result<R, VfsError> {
         enum Attempt<R> {
             Upgrade,
+            CopyUpSource,
             Complete(R),
         }
         let mut publish = Some(publish);
         let mut prepare = Some(prepare);
         let mut topology_change = false;
+        let mut copied_up_source = false;
         loop {
             let attempt = self.with_namespace_batch(&[from, to], topology_change, |permit| {
                 let from_parent = permit.parent(from).ok_or(LINUX_EINVAL)?;
@@ -1748,6 +1723,28 @@ impl RootFsVfs {
                 if changes_topology && !permit.topology_exclusive() {
                     return Ok::<Attempt<R>, VfsError>(Attempt::Upgrade);
                 }
+                if !copied_up_source
+                    && let Some(ref src_info) = from_info
+                    && !src_info.in_overlay
+                    && src_info.in_rootfs
+                    && src_info.kind != RootFsEntryKind::Directory
+                {
+                    if let RenameAdmission::SameObject = self.validate_admitted_rename(
+                        from,
+                        to,
+                        no_replace,
+                        src_info,
+                        to_info.as_ref(),
+                    )? {
+                        let prepared = prepare.take().ok_or(LINUX_EINVAL)?(Some(src_info.kind));
+                        let publish = publish.take().ok_or(LINUX_EINVAL)?;
+                        return Ok(Attempt::Complete(publish(
+                            prepared,
+                            RenameOutcome::SameObject,
+                        )));
+                    }
+                    return Ok(Attempt::CopyUpSource);
+                }
                 let prepared =
                     prepare.take().ok_or(LINUX_EINVAL)?(from_info.as_ref().map(|info| info.kind));
                 let outcome = self.rename_with_flags_admitted_info(
@@ -1758,6 +1755,10 @@ impl RootFsVfs {
             })??;
             match attempt {
                 Attempt::Upgrade => topology_change = true,
+                Attempt::CopyUpSource => {
+                    copied_up_source = true;
+                    self.copy_up_lower_entry(from)?;
+                }
                 Attempt::Complete(result) => return Ok(result),
             }
         }
@@ -1911,19 +1912,6 @@ impl RootFsVfs {
         {
             return Ok(RenameOutcome::SameObject);
         }
-        let src_kind = src_info.kind;
-        let src_in_overlay = src_info.in_overlay;
-        // Prefer the backend's real rename first. For a writable
-        // backend (host: cap-std `dir.rename`; memory: in-place map
-        // move) this atomically relocates the WHOLE entry — including a
-        // directory's entire subtree/contents — and reports `Renamed`
-        // when the source actually lived in the backend. A real
-        // directory rename on disk also removes the source, which is
-        // exactly the Linux semantics the conformance probe checks
-        // (source gone, contents moved). Only fall back to the
-        // copy/materialise + tombstone path when the source was `NotOwned`
-        // by the writable backend — e.g. a pure-rootfs entry
-        // under --fs memory.
         let src = permit.parent(from).ok_or(LINUX_EINVAL)?;
         let dst = permit.parent(to).ok_or(LINUX_EINVAL)?;
         let rename_res = self.overlay.rename_overlay_entry_at(
@@ -1936,9 +1924,22 @@ impl RootFsVfs {
         );
         match rename_res {
             Ok(crate::fs_backend::OverlayRenameOutcome::SameObject) => {
-                return Ok(RenameOutcome::SameObject);
+                Ok(RenameOutcome::SameObject)
             }
             Ok(crate::fs_backend::OverlayRenameOutcome::Renamed) => {
+                let inode = src_info.inode;
+                // Drop any origin-inode mapping for an overwritten upper target
+                // whose last link was unlinked by `renameat`, so a later inode
+                // reuse never inherits the replaced file's lower guest st_ino.
+                if let Some(ref dst_info) = to_info
+                    && dst_info.in_overlay
+                    && (dst_info.kind == RootFsEntryKind::Directory
+                        || dst_info.upper_nlink.is_none_or(|n| n <= 1))
+                    && let Some(dst_id) = dst_info.inode
+                    && Some(dst_id) != inode
+                {
+                    self.dentry_cache.remove_origin_inode(dst_id);
+                }
                 // Backend moved the entry (contents included). If the
                 // rootfs ALSO has the source path, leave a tombstone so
                 // the layered view doesn't resurrect the rootfs copy.
@@ -1947,104 +1948,114 @@ impl RootFsVfs {
                         .dentry_cache
                         .lower_has_entry(from, self.rootfs.as_ref());
                 if rootfs_has_src {
-                    self.overlay.mark_deleted(from).map_err(|_| LINUX_EINVAL)?;
+                    if let Err(err) = self.overlay.mark_deleted(from) {
+                        // Destination already changed on disk: update dentry
+                        // cache so cached lookups match the on-disk state
+                        // before returning the error.
+                        self.dentry_cache.entry_moved(from, to, inode);
+                        return Err(match err {
+                            BackendError::Namespace(errno) | BackendError::Host(errno) => errno,
+                            _ => LINUX_EINVAL,
+                        });
+                    }
                 }
-                let inode = src_info.inode;
                 self.dentry_cache.entry_moved(from, to, inode);
-                return Ok(RenameOutcome::Renamed);
+                Ok(RenameOutcome::Renamed)
             }
-            Ok(crate::fs_backend::OverlayRenameOutcome::NotOwned) => {}
-            Err(BackendError::Namespace(errno)) => return Err(errno),
-            Err(_) => return Err(LINUX_EINVAL),
+            Ok(crate::fs_backend::OverlayRenameOutcome::NotOwned) => Err(LINUX_EINVAL),
+            Err(BackendError::Namespace(errno)) => Err(errno),
+            Err(_) => Err(LINUX_EINVAL),
         }
-
-        // Fallback: source is not owned by the writable backend
-        // (rootfs-only entry). Copy up into the destination atomically,
-        // preserving its guest inode and metadata, then tombstone the source.
-        let upper_inode = self.copy_up_lower_entry_to(from, to, src_kind)?;
-        if src_in_overlay {
-            self.overlay.remove_entry(from);
-        }
-        let rootfs_has_src = src_info.in_rootfs
-            || self
-                .dentry_cache
-                .lower_has_entry(from, self.rootfs.as_ref());
-        if rootfs_has_src {
-            self.overlay.mark_deleted(from).map_err(|_| LINUX_EINVAL)?;
-        }
-        if let Some(src_id) = src_info.inode {
-            self.dentry_cache.inode_changed(from, Some(src_id));
-        }
-        if let Some(dst_old_id) = to_info.as_ref().and_then(|info| info.inode) {
-            self.dentry_cache.inode_changed(to, Some(dst_old_id));
-        }
-        let dst_inode = upper_inode.or_else(|| self.path_inode_identity(to));
-        self.dentry_cache.entry_moved(from, to, dst_inode);
-        Ok(RenameOutcome::Renamed)
     }
 
-    /// Copy a lower-only entry at `from` into the writable upper at `to`,
-    /// preserving its guest `st_ino` (via the origin-inode table) and metadata.
-    fn copy_up_lower_entry_to(
+    /// Copy a lower-only non-directory entry at `path` into the writable upper
+    /// at the same path via the single shared `create_file_from_rootfs` (or
+    /// `symlink`) copy-up path, preserving metadata and recording its origin
+    /// inode. Takes only a single-parent, non-topology reservation (`[path]`),
+    /// matching writable open.
+    fn copy_up_lower_entry(&self, path: &str) -> Result<CopyUpResult, VfsError> {
+        self.with_namespace_batch(&[path], false, |_permit| {
+            self.copy_up_lower_entry_admitted(path, false)
+        })?
+    }
+
+    fn copy_up_lower_entry_admitted(
         &self,
-        from: &str,
-        to: &str,
-        src_kind: RootFsEntryKind,
-    ) -> Result<Option<InodeIdentity>, VfsError> {
-        let rootfs = self.rootfs.as_ref().ok_or(LINUX_ENOENT)?;
-        let lower_real = rootfs.immutable_real_stat(from, false);
-        let lower_guest_ino = lower_real.as_ref().map(|st| st.ino);
-        let mut staged_upper: Option<InodeIdentity> = None;
-        let mut on_staged = |upper_id: InodeIdentity| {
-            staged_upper = Some(upper_id);
-            if let Some(guest_ino) = lower_guest_ino {
-                self.dentry_cache.record_origin_inode(upper_id, guest_ino);
+        path: &str,
+        truncate: bool,
+    ) -> Result<CopyUpResult, VfsError> {
+        match self.overlay.lookup_kind(path) {
+            Some(OverlayEntryKind::Deleted) => return Err(LINUX_ENOENT),
+            Some(OverlayEntryKind::File | OverlayEntryKind::Dir) => {
+                return Ok(CopyUpResult { contents: None });
             }
+            None => {}
+        }
+        let rootfs = self.rootfs.as_ref().ok_or(LINUX_ENOENT)?;
+        let lower_real = rootfs.immutable_real_stat(path, false);
+        let metadata = rootfs
+            .symlink_metadata(path)
+            .map_err(crate::vfs::errno::rootfs_errno)?;
+        let map_backend_err = |err: BackendError| match err {
+            BackendError::Namespace(errno) | BackendError::Host(errno) => errno,
+            _ => LINUX_EINVAL,
         };
-        let result = match src_kind {
+        let contents = match metadata.kind {
+            RootFsEntryKind::Directory => return Err(LINUX_EISDIR),
             RootFsEntryKind::Symlink => {
                 let target = rootfs
-                    .read_link(from)
+                    .read_link(path)
                     .map_err(crate::vfs::errno::rootfs_errno)?;
                 self.overlay
-                    .replace_symlink_from_lower(to, &target, &mut on_staged)
+                    .symlink(&target, path)
+                    .map_err(map_backend_err)?;
+                None
             }
             RootFsEntryKind::File
             | RootFsEntryKind::CharDevice
             | RootFsEntryKind::Fifo
             | RootFsEntryKind::Socket => {
-                let contents = rootfs.read(from).map_err(crate::vfs::errno::rootfs_errno)?;
-                let mode = lower_real.as_ref().map(|st| st.mode).unwrap_or_else(|| {
+                let mode = lower_real
+                    .as_ref()
+                    .map(|st| st.mode)
+                    .unwrap_or(metadata.mode);
+                let data: Arc<[u8]> = if truncate {
+                    Arc::from(&[][..])
+                } else {
                     rootfs
-                        .symlink_metadata(from)
-                        .map(|md| md.mode)
-                        .unwrap_or(0o644)
-                });
-                let uid_gid = lower_real.as_ref().map(|st| (st.uid, st.gid));
-                let times = lower_real.as_ref().map(|st| (st.atime, st.mtime));
-                self.overlay.replace_file_from_lower(
-                    to,
-                    contents,
-                    mode,
-                    uid_gid,
-                    times,
-                    &mut on_staged,
-                )
+                        .read_shared(path)
+                        .map_err(crate::vfs::errno::rootfs_errno)?
+                };
+                self.overlay
+                    .create_file_from_rootfs(path, Arc::clone(&data), mode)
+                    .map_err(map_backend_err)?;
+                Some(data)
             }
-            RootFsEntryKind::Directory => self.overlay.make_dir(to).map(|()| None),
         };
-        match result {
-            Ok(upper_id) => Ok(upper_id),
-            Err(err) => {
-                if let Some(id) = staged_upper {
-                    self.dentry_cache.remove_origin_inode(id);
-                }
-                match err {
-                    BackendError::Namespace(errno) | BackendError::Host(errno) => Err(errno),
-                    _ => Err(LINUX_EINVAL),
-                }
+        if let Some(ref st) = lower_real
+            && (st.uid != carrick_abi::NsUid::ROOT || st.gid != carrick_abi::NsGid::ROOT)
+        {
+            match self.overlay.set_owner(path, Some(st.uid), Some(st.gid)) {
+                Ok(()) | Err(BackendError::Unsupported) => {}
+                Err(err) => return Err(map_backend_err(err)),
             }
         }
+        if !truncate && let Some(ref st) = lower_real {
+            let _ = self.overlay.set_times(
+                path,
+                Some(st.atime),
+                Some(st.mtime),
+                metadata.kind == RootFsEntryKind::Symlink,
+            );
+        }
+        self.dentry_cache.entry_created(path, None);
+        let upper_inode = self.path_inode_identity(path);
+        if let (Some(upper_id), Some(lower_st)) = (upper_inode, lower_real.as_ref()) {
+            self.dentry_cache
+                .record_origin_inode(upper_id, lower_st.ino);
+        }
+        self.dentry_cache.inode_changed(path, upper_inode);
+        Ok(CopyUpResult { contents })
     }
 
     /// Atomically EXCHANGE the two entries `a` and `b` (`renameat2(2)`
@@ -2066,36 +2077,48 @@ impl RootFsVfs {
         prepare: impl FnOnce() -> P,
         publish: impl FnOnce(P) -> R,
     ) -> Result<R, VfsError> {
-        self.with_paths_topology_admission(&[a, b], |permit| {
-            self.exchange_admitted_check(permit, a, b)?;
-            let prepared = prepare();
-            self.exchange_with_flags_admitted(a, b)?;
-            Ok(publish(prepared))
-        })?
+        enum ExchangeAttempt<R> {
+            CopyUpA,
+            CopyUpB,
+            Complete(R),
+        }
+        let mut prepare = Some(prepare);
+        let mut publish = Some(publish);
+        let mut copied_a = false;
+        let mut copied_b = false;
+        loop {
+            let attempt = self.with_paths_topology_admission(&[a, b], |permit| {
+                self.exchange_admitted_check(permit, a, b)?;
+                let a_parent = permit.parent(a).ok_or(LINUX_EINVAL)?;
+                let b_parent = permit.parent(b).ok_or(LINUX_EINVAL)?;
+                let a_info = self.admitted_entry_info(a_parent, a).ok_or(LINUX_ENOENT)?;
+                let b_info = self.admitted_entry_info(b_parent, b).ok_or(LINUX_ENOENT)?;
+                if !copied_a && !a_info.in_overlay && a_info.in_rootfs {
+                    return Ok::<ExchangeAttempt<R>, VfsError>(ExchangeAttempt::CopyUpA);
+                }
+                if !copied_b && !b_info.in_overlay && b_info.in_rootfs {
+                    return Ok(ExchangeAttempt::CopyUpB);
+                }
+                let prepared = prepare.take().ok_or(LINUX_EINVAL)?();
+                self.exchange_with_flags_admitted(a, b)?;
+                let publish = publish.take().ok_or(LINUX_EINVAL)?;
+                Ok(ExchangeAttempt::Complete(publish(prepared)))
+            })??;
+            match attempt {
+                ExchangeAttempt::CopyUpA => {
+                    copied_a = true;
+                    self.copy_up_lower_entry(a)?;
+                }
+                ExchangeAttempt::CopyUpB => {
+                    copied_b = true;
+                    self.copy_up_lower_entry(b)?;
+                }
+                ExchangeAttempt::Complete(result) => return Ok(result),
+            }
+        }
     }
 
     fn exchange_with_flags_admitted(&self, a: &str, b: &str) -> Result<(), VfsError> {
-        // Materialise a rootfs-only entry into the overlay so the backend owns
-        // both names before the swap. Returns the entry's layered kind so a
-        // tombstone can be left for the OTHER name's pre-swap rootfs copy.
-        let materialise = |path: &str| -> Result<(), VfsError> {
-            // Already overlay-owned (not a tombstone)? Nothing to do.
-            match self.overlay.lookup(path) {
-                Some(OverlayEntry::Deleted) => return Err(LINUX_ENOENT),
-                Some(OverlayEntry::Dir) | Some(OverlayEntry::File(_)) => return Ok(()),
-                None => {}
-            }
-            // Pull it from the rootfs into the writable overlay.
-            let md = self
-                .rootfs
-                .as_ref()
-                .and_then(|r| r.symlink_metadata(path).ok())
-                .ok_or(LINUX_ENOENT)?;
-            self.copy_up_lower_entry_to(path, path, md.kind)?;
-            Ok(())
-        };
-        materialise(a)?;
-        materialise(b)?;
         match self.overlay.exchange_overlay_entries(a, b) {
             Ok(true) => {
                 let inode_a = self.path_inode_identity(a);
@@ -2103,7 +2126,7 @@ impl RootFsVfs {
                 self.dentry_cache.entry_exchanged(a, b, inode_a, inode_b);
                 Ok(())
             }
-            // Backend couldn't own both sides even after materialise (Ok(false)),
+            // Backend couldn't own both sides even after copy-up (Ok(false)),
             // or has no swap primitive (Unsupported), or the swap I/O failed:
             // surface a coherent errno rather than corrupt the namespace.
             Ok(false) | Err(_) => Err(LINUX_EINVAL),
@@ -2645,6 +2668,11 @@ impl Vfs for RootFsVfs {
                         .mark_deleted(path)
                         .map_err(|_| carrick_abi::LINUX_EINVAL)?;
                 }
+                if entry_info.upper_nlink.is_none_or(|n| n <= 1)
+                    && let Some(id) = inode
+                {
+                    self.dentry_cache.remove_origin_inode(id);
+                }
             } else if entry_info.in_rootfs {
                 self.overlay
                     .mark_deleted(path)
@@ -2715,6 +2743,9 @@ impl Vfs for RootFsVfs {
                     self.overlay
                         .mark_deleted(path)
                         .map_err(|_| carrick_abi::LINUX_EINVAL)?;
+                }
+                if let Some(id) = inode {
+                    self.dentry_cache.remove_origin_inode(id);
                 }
             } else if entry_info.in_rootfs {
                 self.overlay
@@ -4696,5 +4727,119 @@ mod tests {
             vfs.dentry_readlink("/etc/lower_sym.moved").unwrap(),
             "exec.sh"
         );
+    }
+
+    #[test]
+    fn origin_inode_dropped_on_unlink_rename_over_and_whiteout_recreate_new_ino() {
+        let lower = tempfile::tempdir().unwrap();
+        let upper = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(lower.path().join("etc")).unwrap();
+        std::fs::write(lower.path().join("etc/a"), b"lower-a\n").unwrap();
+        std::fs::write(lower.path().join("etc/b"), b"lower-b\n").unwrap();
+        std::fs::write(lower.path().join("etc/c"), b"lower-c\n").unwrap();
+        std::fs::write(lower.path().join("etc/d"), b"lower-d\n").unwrap();
+
+        let mut vfs =
+            RootFsVfs::with_rootfs(RootFs::from_immutable_host_dir(lower.path()).unwrap());
+        vfs.set_overlay(Box::new(HostFsBackend::from_path(upper.path()).unwrap()));
+
+        let lower_a = vfs.dentry_stat("/etc/a", false).unwrap();
+        let lower_b = vfs.dentry_stat("/etc/b", false).unwrap();
+        let lower_c = vfs.dentry_stat("/etc/c", false).unwrap();
+        let lower_d = vfs.dentry_stat("/etc/d", false).unwrap();
+
+        // 1. Rename lower file -> origin recorded; unlink -> origin dropped.
+        vfs.rename_with_flags("/etc/a", "/etc/a.moved", false)
+            .unwrap();
+        assert_eq!(
+            vfs.dentry_stat("/etc/a.moved", false).unwrap().ino,
+            lower_a.ino
+        );
+        assert!(vfs.has_origin_inodes());
+        vfs.unlink("/etc/a.moved").unwrap();
+        assert!(vfs.dentry_stat("/etc/a.moved", false).is_err());
+        assert!(
+            !vfs.has_origin_inodes(),
+            "unlink of last link must drop the origin-inode mapping"
+        );
+
+        // 2. Recreating over the whiteout (/etc/a) and over the unlinked upper
+        //    name (/etc/a.moved, where host inode reuse may occur) must yield
+        //    fresh guest inodes distinct from the deleted lower file's st_ino
+        //    (`whiteout_recreate_new_ino`).
+        let recreated_a = vfs
+            .open_for_dispatch("/etc/a", true, false, true, true)
+            .unwrap();
+        if let OpenDispatchResult::HostFile { host_fd, .. } = recreated_a {
+            unsafe { libc::close(host_fd) };
+        } else {
+            vfs.set_file_contents("/etc/a", Vec::new()).unwrap();
+        }
+        let after_a = vfs.dentry_stat("/etc/a", false).unwrap();
+        assert_eq!(after_a.size, 0);
+        assert_ne!(after_a.ino, lower_a.ino);
+
+        vfs.set_file_contents("/etc/a.moved", b"recreated\n".to_vec())
+            .unwrap();
+        let after_a_moved = vfs.dentry_stat("/etc/a.moved", false).unwrap();
+        assert_ne!(after_a_moved.ino, lower_a.ino);
+
+        // 3. Rename-over drops the overwritten upper file's origin entry.
+        vfs.rename_with_flags("/etc/b", "/etc/b.moved", false)
+            .unwrap();
+        let upper_b_id = vfs.path_inode_identity("/etc/b.moved").unwrap();
+        assert_eq!(
+            vfs.guest_ino_for_host(upper_b_id.dev, upper_b_id.ino),
+            Some(lower_b.ino)
+        );
+        vfs.rename_with_flags("/etc/c", "/etc/b.moved", false)
+            .unwrap();
+        assert_eq!(
+            vfs.dentry_stat("/etc/b.moved", false).unwrap().ino,
+            lower_c.ino
+        );
+        assert_eq!(
+            vfs.guest_ino_for_host(upper_b_id.dev, upper_b_id.ino),
+            None,
+            "rename-over must drop the replaced upper file's origin mapping"
+        );
+
+        // 4. Hard-linked copied-up file keeps its origin until the last link is unlinked.
+        vfs.link("/etc/b.moved", "/etc/b.link").unwrap();
+        vfs.unlink("/etc/b.moved").unwrap();
+        assert_eq!(
+            vfs.dentry_stat("/etc/b.link", false).unwrap().ino,
+            lower_c.ino
+        );
+        vfs.unlink("/etc/b.link").unwrap();
+        assert!(
+            !vfs.has_origin_inodes(),
+            "unlinking the final hard link must drop the origin mapping"
+        );
+
+        // 5. Renaming onto a whited-out lower path clears the whiteout.
+        vfs.rename_with_flags("/etc/a.moved", "/etc/b", false)
+            .unwrap();
+        let renamed_over_wh = vfs.dentry_stat("/etc/b", false).unwrap();
+        assert_eq!(renamed_over_wh.ino, after_a_moved.ino);
+
+        // 6. Writable open shares the same copy-up owner: preserves st_ino,
+        //    and unlink + recreate yields a new inode.
+        match vfs
+            .open_for_dispatch("/etc/d", false, false, false, true)
+            .unwrap()
+        {
+            OpenDispatchResult::HostFile { host_fd, .. } => unsafe {
+                libc::close(host_fd);
+            },
+            _ => panic!("expected HostFile on writable copy-up"),
+        }
+        assert_eq!(vfs.dentry_stat("/etc/d", false).unwrap().ino, lower_d.ino);
+        assert!(vfs.has_origin_inodes());
+        vfs.unlink("/etc/d").unwrap();
+        assert!(!vfs.has_origin_inodes());
+        vfs.set_file_contents("/etc/d", Vec::new()).unwrap();
+        let recreated_d = vfs.dentry_stat("/etc/d", false).unwrap();
+        assert_ne!(recreated_d.ino, lower_d.ino);
     }
 }

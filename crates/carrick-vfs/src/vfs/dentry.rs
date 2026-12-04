@@ -262,9 +262,10 @@ pub struct DentryCache {
     /// pay zero lock overhead when no lower file has been copied up.
     origin_inode_count: AtomicUsize,
     /// Maps a copied-up upper host identity `(dev, ino)` (and its upper `ino`)
-    /// to its stable guest `st_ino` (the original lower host inode). Never
-    /// evicted during the run so `stat`/`fstat`/`getdents64` keep reporting
-    /// the original inode across cache invalidations and subsequent renames.
+    /// to its stable guest `st_ino` (the original lower host inode). Retained
+    /// across cache invalidations and renames while the upper inode is live,
+    /// and dropped on unlink, rmdir, rename-over, and whiteout so a host inode
+    /// reused by a newly created file never inherits a deleted lower inode.
     origin_inodes: RwLock<OriginInodeMap>,
 }
 
@@ -490,11 +491,21 @@ impl DentryCache {
     }
 
     pub fn remove_origin_inode(&self, upper: InodeIdentity) {
+        if self.origin_inode_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut map = self.origin_inodes.write();
-        map.by_identity.remove(&upper);
-        map.by_upper_ino.remove(&upper.ino);
-        self.origin_inode_count
-            .store(map.by_identity.len(), Ordering::Release);
+        if map.by_identity.remove(&upper).is_some() {
+            if let Some((_, &remaining)) =
+                map.by_identity.iter().find(|(id, _)| id.ino == upper.ino)
+            {
+                map.by_upper_ino.insert(upper.ino, remaining);
+            } else {
+                map.by_upper_ino.remove(&upper.ino);
+            }
+            self.origin_inode_count
+                .store(map.by_identity.len(), Ordering::Release);
+        }
     }
 
     pub fn has_origin_inodes(&self) -> bool {

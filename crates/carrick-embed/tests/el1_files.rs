@@ -870,3 +870,97 @@ fn el1_files_kick_delivery_spin_loop_signal() {
         );
     }
 }
+
+/// Signed macOS HVF-placement witness for #3590: renaming lower-backed image
+/// files (same-directory, cross-directory, and over another lower file) under
+/// the default layered host root (`CARRICK_FS_CACHED_LOWER`) succeeds, keeps
+/// content and `st_ino`, leaves the old name `ENOENT`, and recreating a
+/// whited-out lower file gets a fresh `st_ino` (`whiteout_recreate_new_ino`).
+#[test]
+fn el1_lower_file_rename_three_cases() {
+    let _guard = common::guest_lock();
+
+    let result = common::run_or_fail(
+        ContainerBuilder::from_image(common::SMOKE_IMAGE)
+            .pull_policy(PullPolicy::Missing)
+            .command([
+                "/usr/bin/perl",
+                "-e",
+                r#"
+use strict;
+use warnings;
+use POSIX qw(ENOENT);
+use Fcntl qw(O_CREAT O_WRONLY O_TRUNC);
+
+sub slurp {
+    my ($p) = @_;
+    open(my $fh, '<', $p) or die "open $p: $!";
+    local $/;
+    my $d = <$fh>;
+    close($fh);
+    return $d;
+}
+
+# Case 1: same-directory rename of a lower file.
+my @st1 = lstat('/etc/debian_version') or die "lstat /etc/debian_version: $!";
+my $ino1 = $st1[1];
+my $body1 = slurp('/etc/debian_version');
+rename('/etc/debian_version', '/etc/debian_version.renamed')
+    or die "case 1 rename failed (errno=" . int($!) . "): $!";
+die "case 1 old name still exists" if lstat('/etc/debian_version');
+die "case 1 expected ENOENT, got " . int($!) if int($!) != ENOENT;
+my @st1_after = lstat('/etc/debian_version.renamed') or die "lstat renamed: $!";
+die "case 1 ino changed: $st1_after[1] != $ino1" if $st1_after[1] != $ino1;
+die "case 1 body changed" if slurp('/etc/debian_version.renamed') ne $body1;
+
+# Case 2: cross-directory rename of a lower file.
+my @st2 = lstat('/etc/nsswitch.conf') or die "lstat /etc/nsswitch.conf: $!";
+my $ino2 = $st2[1];
+my $body2 = slurp('/etc/nsswitch.conf');
+rename('/etc/nsswitch.conf', '/tmp/nsswitch.conf.moved')
+    or die "case 2 rename failed (errno=" . int($!) . "): $!";
+die "case 2 old name still exists" if lstat('/etc/nsswitch.conf');
+die "case 2 expected ENOENT, got " . int($!) if int($!) != ENOENT;
+my @st2_after = lstat('/tmp/nsswitch.conf.moved') or die "lstat moved: $!";
+die "case 2 ino changed: $st2_after[1] != $ino2" if $st2_after[1] != $ino2;
+die "case 2 body changed" if slurp('/tmp/nsswitch.conf.moved') ne $body2;
+
+# Case 3: rename of a lower file over another lower file.
+my @st3 = lstat('/etc/host.conf') or die "lstat /etc/host.conf: $!";
+my $ino3 = $st3[1];
+my $body3 = slurp('/etc/host.conf');
+my @st3_dst = lstat('/etc/login.defs') or die "lstat /etc/login.defs: $!";
+die "case 3 distinct sources needed" if $st3_dst[1] == $ino3;
+rename('/etc/host.conf', '/etc/login.defs')
+    or die "case 3 rename failed (errno=" . int($!) . "): $!";
+die "case 3 old name still exists" if lstat('/etc/host.conf');
+die "case 3 expected ENOENT, got " . int($!) if int($!) != ENOENT;
+my @st3_after = lstat('/etc/login.defs') or die "lstat overwritten: $!";
+die "case 3 ino changed: $st3_after[1] != $ino3" if $st3_after[1] != $ino3;
+die "case 3 body changed" if slurp('/etc/login.defs') ne $body3;
+
+# Case 4: unlink + recreate over whiteout gets a new inode (`whiteout_recreate_new_ino`).
+unlink('/etc/debian_version.renamed') or die "unlink renamed: $!";
+sysopen(my $newfh, '/etc/debian_version', O_CREAT | O_WRONLY | O_TRUNC, 0644)
+    or die "recreate /etc/debian_version: $!";
+close($newfh);
+my @st_new = lstat('/etc/debian_version') or die "lstat recreated: $!";
+die "recreated size non-zero: $st_new[7]" if $st_new[7] != 0;
+die "recreated ino collided with deleted lower: $st_new[1] == $ino1"
+    if $st_new[1] == $ino1;
+
+print "lower_rename_hvf_ok\n";
+"#,
+            ])
+            .run_blocking(),
+    );
+
+    assert!(
+        result.success(),
+        "exit_code={}, stdout={}, stderr={}",
+        result.exit_code,
+        result.stdout_utf8(),
+        result.stderr_utf8()
+    );
+    assert_eq!(result.stdout_utf8().trim(), "lower_rename_hvf_ok");
+}
