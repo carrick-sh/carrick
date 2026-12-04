@@ -232,13 +232,13 @@ fn run_owner_fork_prepare<
     }
     let handle = portal
         .admitted_handle(request.operation.mm, worker)
-        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
+        .map_err(LoanedForkError::Prepare)?;
     if handle.incarnation() != request.operation.incarnation {
         return Err(LoanedForkError::Prepare(MmError::Stale));
     }
     let pending = portal
         .observe_wait(handle, carrick_core_abi::PortalWaitCause::PendingEdit)
-        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
+        .map_err(LoanedForkError::Prepare)?;
     let selection = if publish {
         portal
             .observe_wait(handle, carrick_core_abi::PortalWaitCause::Selection)
@@ -260,7 +260,7 @@ fn run_owner_fork_prepare<
     };
     let editor = portal
         .editor_for(handle, worker)
-        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
+        .map_err(LoanedForkError::Prepare)?;
     // The fork gate (#3422): check before copying tables when publishing under
     // this same held editor, so a bound selection parks immediately without
     // walking the page tables or leaving any gap between prepare and publish.
@@ -286,7 +286,7 @@ fn run_owner_fork_prepare<
     }
     let mut root = portal
         .root_for(handle, worker)
-        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
+        .map_err(LoanedForkError::Prepare)?;
     if root.incarnation().raw() != request.operation.incarnation.get() {
         return Err(LoanedForkError::Prepare(MmError::Stale));
     }
@@ -323,7 +323,7 @@ fn run_owner_fork_prepare<
     }
     let child = portal
         .child_root(request.child_mm, worker)
-        .map_err(|e| LoanedForkError::Prepare(e.into()))?;
+        .map_err(LoanedForkError::Prepare)?;
     if child.is_admitted() {
         return Err(LoanedForkError::Prepare(MmError::Stale));
     }
