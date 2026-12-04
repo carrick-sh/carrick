@@ -303,6 +303,13 @@ pub struct Cpl0Carrier {
     realtime_host_off: Option<u64>,
 }
 
+struct BootInputs {
+    initial_extent_bytes: Option<usize>,
+    fixture_image: bool,
+    ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
+    topology: Option<carrick_hal::carrier::CarrierTopology<KvmX86Carrier>>,
+}
+
 /// A live holder of two production-zone readiness-lane locks, from
 /// [`Cpl0Carrier::fixture_hold_ipc_readiness_lanes`]. Dropping it releases.
 #[cfg(feature = "test-fixtures")]
@@ -739,10 +746,12 @@ impl Cpl0Carrier {
             image,
             [&[], &[]],
             false,
-            Some(initial_extent_bytes),
-            false,
-            ipc,
-            topology,
+            BootInputs {
+                initial_extent_bytes: Some(initial_extent_bytes),
+                fixture_image: false,
+                ipc,
+                topology,
+            },
         )
     }
 
@@ -1097,10 +1106,12 @@ impl Cpl0Carrier {
             &bytes,
             programs,
             interrupts,
-            None,
-            fixture_image,
-            None,
-            None,
+            BootInputs {
+                initial_extent_bytes: None,
+                fixture_image,
+                ipc: None,
+                topology: None,
+            },
         )
     }
 
@@ -1109,11 +1120,14 @@ impl Cpl0Carrier {
         bytes: &[u8],
         programs: [&[u8]; 2],
         interrupts: bool,
-        initial_extent_bytes: Option<usize>,
-        fixture_image: bool,
-        ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
-        topology: Option<carrick_hal::carrier::CarrierTopology<KvmX86Carrier>>,
+        inputs: BootInputs,
     ) -> Result<Self, TrapError> {
+        let BootInputs {
+            initial_extent_bytes,
+            fixture_image,
+            ipc,
+            topology,
+        } = inputs;
         let prepared = prepare_boot(
             &*frame_inventory,
             bytes,
@@ -3271,10 +3285,12 @@ mod cpl0_layout_tests {
             &bytes,
             [&[], &[]],
             false,
-            Some(0x20_000),
-            false,
-            None,
-            None,
+            BootInputs {
+                initial_extent_bytes: Some(0x20_000),
+                fixture_image: false,
+                ipc: None,
+                topology: None,
+            },
         );
         assert!(matches!(result, Err(TrapError::ImageAbiMismatch {
             expected: e, found: f,

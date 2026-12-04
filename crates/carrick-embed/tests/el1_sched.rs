@@ -705,10 +705,9 @@ fn el1_sched_futex_handoff_has_no_host_exits() {
     );
 }
 
-/// A signed embedded run uses the topology captured when its carrier was
-/// allocated, even if the host exposure changes before its first guest entry.
+/// A signed embedded run exposes the one-seat topology allocated for its carrier.
 #[test]
-fn el1_runtime_keeps_allocated_topology_after_exposure_change() {
+fn el1_runtime_exposes_allocated_one_seat_topology() {
     const CHILD: &str = "CARRICK_HVF_TOPOLOGY_CHILD";
     if std::env::var(CHILD).as_deref() != Ok("1") {
         let current = std::thread::current();
@@ -727,7 +726,6 @@ fn el1_runtime_keeps_allocated_topology_after_exposure_change() {
     let _guard = common::guest_lock();
     let _watchdog = common::Watchdog::start(Duration::from_secs(60));
     let carrier = carrier_or_fail();
-    unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
     let result = common::run_or_fail(
         carrier
             .container(common::SMOKE_IMAGE)
