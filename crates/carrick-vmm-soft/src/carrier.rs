@@ -583,7 +583,7 @@ impl SoftCarrier {
         launch: carrick_x86_cpl0_host::cpl0_boot::InitialPeerLaunch,
     ) -> Result<(), TrapError> {
         let cpuid1 = soft_cpuid_for(1);
-        let peer = self.peer.as_mut().expect("second soft CPU");
+        let peer = self.peer.as_mut().ok_or_else(|| fail("second soft CPU"))?;
         {
             let ctx = peer.machine_mut().context_mut();
             let mut vcpu = SoftBootVcpu::new(ctx, &cpuid1);

@@ -1130,6 +1130,18 @@ fn run_prepared_kvm_pool_with_debug(
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+type PreparedCpl0PoolResult<C> = Result<
+    PreparedCpl0PoolOutcome<
+        <C as carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>::CpuIo,
+        <C as carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier>::Memory,
+    >,
+    PreparedCpl0PoolFailure<
+        <C as carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>::CpuIo,
+        <C as carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier>::Memory,
+    >,
+>;
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>(
     machine: C,
@@ -1142,10 +1154,7 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
         <C::CpuIo as carrick_x86_cpl0_host::carrier_cpu::CarrierCpuBackend>::KickHandle,
     >,
     lane_exit_budgets: Option<(usize, usize)>,
-) -> Result<
-    PreparedCpl0PoolOutcome<C::CpuIo, C::Memory>,
-    PreparedCpl0PoolFailure<C::CpuIo, C::Memory>,
-> {
+) -> PreparedCpl0PoolResult<C> {
     use crate::vcpu_loop::executor::{self, PersistentTaskBinding};
     // Host IPC releases (exit drains) wake tasks parked in this carrier's
     // zone, which lives in its guest RAM rather than a process-global table.
