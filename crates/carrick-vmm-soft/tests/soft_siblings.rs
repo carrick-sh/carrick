@@ -39,6 +39,25 @@ const EXIT_SEVEN: &[u8] = &[
     0xbf, 7, 0, 0, 0, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b,
 ];
 
+fn run_with_two_exposed_cpus(test: &str) -> bool {
+    if std::env::var("CARRICK_TWO_CPU_FIXTURE_TEST").as_deref() == Ok(test) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", test, "--nocapture"])
+        .env("CARRICK_EXPOSED_CPUS", "2")
+        .env("CARRICK_TWO_CPU_FIXTURE_TEST", test)
+        .output()
+        .expect("run two-CPU fixture in a fresh process");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[test]
 fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
     let carrier = SoftCarrier::boot(
@@ -201,6 +220,9 @@ fn two_views_one_host_write_retranslates_both() {
 
 #[test]
 fn per_seat_apic_id_and_per_seat_kick() {
+    if run_with_two_exposed_cpus("per_seat_apic_id_and_per_seat_kick") {
+        return;
+    }
     let apic0 = (soft_cpuid_for(0).cpuid(1, 0).ebx >> 24) & 0xff;
     let apic1 = (soft_cpuid_for(1).cpuid(1, 0).ebx >> 24) & 0xff;
     assert_eq!(apic0, 0);
@@ -318,6 +340,9 @@ fn boot_initial_mm(
 
 #[test]
 fn two_threads_execute_in_parallel_on_soft_x86() {
+    if run_with_two_exposed_cpus("two_threads_execute_in_parallel_on_soft_x86") {
+        return;
+    }
     let (exit_code, stdout) = run_production_c_fixture("tests/fixtures/soft_two_threads.c");
     assert_eq!(exit_code, Some(7));
     assert_eq!(stdout, b"ok");
@@ -325,6 +350,11 @@ fn two_threads_execute_in_parallel_on_soft_x86() {
 
 #[test]
 fn peer_code_write_invalidates_cached_instruction_and_executes_new_bytes() {
+    if run_with_two_exposed_cpus(
+        "peer_code_write_invalidates_cached_instruction_and_executes_new_bytes",
+    ) {
+        return;
+    }
     let (exit_code, _) = run_production_c_fixture("tests/fixtures/soft_code_gen_race.c");
     assert_eq!(exit_code, Some(7));
 }
