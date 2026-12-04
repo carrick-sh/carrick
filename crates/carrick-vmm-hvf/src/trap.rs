@@ -651,6 +651,16 @@ pub fn new_hvf_trap_engine_with_cpu_count(
     crate::hvf_aarch64_engine::bring_up_with_cpu_count(image, guest_cpu_count)
 }
 
+/// Production entry with the topology captured when the carrier was allocated.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn new_hvf_trap_engine_with_topology(
+    image: &AddressSpace,
+    guest_cpu_count: usize,
+    topology: &carrick_hal::carrier::CarrierTopology<crate::hvf_aarch64_engine::HvfCarrier>,
+) -> Result<HvfTrapEngine, TrapError> {
+    crate::hvf_aarch64_engine::bring_up_with_topology(image, guest_cpu_count, topology)
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const GPR_TABLE: [applevisor::vcpu::Reg; 31] = [
     applevisor::vcpu::Reg::X0,

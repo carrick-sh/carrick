@@ -451,6 +451,26 @@ impl CarrierKernelRoot {
 }
 
 struct CarrierInner {
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "platform-macos"
+    ))]
+    topology:
+        carrick_hal::carrier::CarrierTopology<carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier>,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "platform-linux"
+    ))]
+    topology: carrick_hal::carrier::CarrierTopology<carrick_vmm_kvm::cpl0_boot::KvmX86Carrier>,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "aarch64",
+        feature = "platform-linux"
+    ))]
+    topology:
+        carrick_hal::carrier::CarrierTopology<carrick_vmm_kvm::kvm_aarch64_engine::KvmArmCarrier>,
     shared_futex: carrick_thread::platform_futex::SharedFutexTable,
     bind_cache_cohorts: Arc<carrick_vfs::fs_resolve_cache::BindCacheCohorts>,
     generation: u64,
@@ -530,7 +550,7 @@ impl CarrierRuntime {
         &self,
         policy: Arc<dyn carrick_hal::SchedulingPolicy>,
     ) -> Result<(), RuntimeError> {
-        let topology_count = Self::topology_cpu_count();
+        let topology_count = self.guest_cpu_count();
         if policy.cpu_count() != topology_count {
             return Err(RuntimeError::Configuration(format!(
                 "scheduling policy has {} CPUs but carrier topology has {topology_count}",
@@ -564,7 +584,67 @@ impl CarrierRuntime {
 
     /// The carrier's guest topology, fixed before the first VM image boots.
     pub(crate) fn guest_cpu_count(&self) -> usize {
+        #[cfg(any(
+            all(
+                target_os = "macos",
+                target_arch = "aarch64",
+                feature = "platform-macos"
+            ),
+            all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "platform-linux"
+            ),
+            all(
+                target_os = "linux",
+                target_arch = "aarch64",
+                feature = "platform-linux"
+            )
+        ))]
+        {
+            usize::from(self.inner.topology.cpu_count().get().get())
+        }
+        #[cfg(not(any(
+            all(
+                target_os = "macos",
+                target_arch = "aarch64",
+                feature = "platform-macos"
+            ),
+            all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "platform-linux"
+            ),
+            all(
+                target_os = "linux",
+                target_arch = "aarch64",
+                feature = "platform-linux"
+            )
+        )))]
         Self::topology_cpu_count()
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "platform-macos"
+    ))]
+    pub(crate) fn hvf_topology(
+        &self,
+    ) -> &carrick_hal::carrier::CarrierTopology<carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier>
+    {
+        &self.inner.topology
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "platform-linux"
+    ))]
+    pub(crate) fn kvm_x86_topology(
+        &self,
+    ) -> &carrick_hal::carrier::CarrierTopology<carrick_vmm_kvm::cpl0_boot::KvmX86Carrier> {
+        &self.inner.topology
     }
 
     /// Host exposure constrained by this platform's compiled carrier image
@@ -648,7 +728,48 @@ impl CarrierRuntime {
         let lifecycle = crate::vm_lifecycle::VmLifecycleWindow::open(generation)
             .map_err(|error| RuntimeError::CarrierFailed(error.to_string()))?;
         let scope = CarrierScopeId::from_process_env_or_random()?;
+        #[cfg(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            feature = "platform-macos"
+        ))]
+        let topology = carrick_hal::carrier::carrier_topology(
+            &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
+        );
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "platform-linux"
+        ))]
+        let topology =
+            carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier);
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "aarch64",
+            feature = "platform-linux"
+        ))]
+        let topology = carrick_hal::carrier::carrier_topology(
+            &carrick_vmm_kvm::kvm_aarch64_engine::KvmArmCarrier,
+        );
         let inner = Arc::new(CarrierInner {
+            #[cfg(any(
+                all(
+                    target_os = "macos",
+                    target_arch = "aarch64",
+                    feature = "platform-macos"
+                ),
+                all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    feature = "platform-linux"
+                ),
+                all(
+                    target_os = "linux",
+                    target_arch = "aarch64",
+                    feature = "platform-linux"
+                )
+            ))]
+            topology,
             shared_futex: carrick_thread::platform_futex::SharedFutexTable::new(),
             bind_cache_cohorts: Arc::default(),
             generation,
@@ -857,7 +978,7 @@ impl CarrierRuntime {
                     .lock()
                     .clone()
                     .unwrap_or_else(|| {
-                        Arc::new(carrick_hal::GuestCpuPolicy::new(Self::topology_cpu_count()))
+                        Arc::new(carrick_hal::GuestCpuPolicy::new(self.guest_cpu_count()))
                     }),
             )),
         );
@@ -2056,6 +2177,27 @@ pub(crate) mod tests {
                 if message.contains("carrier topology")),
             "unexpected error: {error:?}",
         );
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "platform-macos"
+    ))]
+    #[test]
+    fn installed_policy_keeps_the_allocated_carrier_topology() {
+        if isolated_fixture_process(&[("CARRICK_EXPOSED_CPUS", "1")]) {
+            return;
+        }
+        let carrier =
+            CarrierRuntime::allocate(CarrierOwnerKind::Explicit, false).expect("allocate carrier");
+        assert_eq!(carrier.guest_cpu_count(), 1);
+        unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
+        carrier
+            .install_scheduling_policy(Arc::new(carrick_hal::GuestCpuPolicy::new(1)))
+            .expect("install policy measured at carrier allocation");
+        assert_eq!(carrier.guest_cpu_count(), 1);
+        assert_eq!(carrier.hvf_topology().vcpu_budget().get().get(), 1);
     }
 
     #[test]

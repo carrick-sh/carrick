@@ -506,7 +506,7 @@ pub fn bring_up(image: &AddressSpace) -> Result<HvfAarch64Engine, TrapError> {
     bring_up_with_topology(
         image,
         usize::from(topology.cpu_count().get().get()),
-        topology,
+        &topology,
     )
 }
 
@@ -516,13 +516,13 @@ pub fn bring_up_with_cpu_count(
     guest_cpu_count: usize,
 ) -> Result<HvfAarch64Engine, TrapError> {
     let topology = carrick_hal::carrier::carrier_topology(&HvfCarrier);
-    bring_up_with_topology(image, guest_cpu_count, topology)
+    bring_up_with_topology(image, guest_cpu_count, &topology)
 }
 
-fn bring_up_with_topology(
+pub(crate) fn bring_up_with_topology(
     image: &AddressSpace,
     guest_cpu_count: usize,
-    topology: carrick_hal::carrier::CarrierTopology<HvfCarrier>,
+    topology: &carrick_hal::carrier::CarrierTopology<HvfCarrier>,
 ) -> Result<HvfAarch64Engine, TrapError> {
     if guest_cpu_count != usize::from(topology.cpu_count().get().get()) {
         return Err(TrapError::Hypervisor(
@@ -538,7 +538,7 @@ fn bring_up_with_topology(
     let capabilities = publish_el1_carrier_capabilities(
         &state,
         image,
-        Some(&topology),
+        Some(topology),
         carrick_guest_arch::CounterFrequency::new(frequency),
         None,
     )?;

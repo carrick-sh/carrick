@@ -2137,16 +2137,20 @@ impl PreparedRun {
                         carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::initial_extent_bytes_for(
                             &image, &argv, &env,
                         )?;
-                    let mut machine = carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::boot_production(
-                        // This per-VM facade owns only physical inventory/ID
-                        // custody. CPL0 retains Linux process and MM semantics.
-                        Arc::new(carrick_kernel::kernel::FrameInventoryAuthority::new())
-                            .physical_projection(Arc::new(
-                                carrick_kernel::kernel::ObjectIdRegistry::new(),
-                            )),
-                        extent_bytes,
-                        carrick_kernel::kernel::continuation::ipc::host_window_backing(&dispatcher),
-                    )?;
+                    let mut machine =
+                        carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::boot_production_with_topology(
+                            // This per-VM facade owns only physical inventory/ID
+                            // custody. CPL0 retains Linux process and MM semantics.
+                            Arc::new(carrick_kernel::kernel::FrameInventoryAuthority::new())
+                                .physical_projection(Arc::new(
+                                    carrick_kernel::kernel::ObjectIdRegistry::new(),
+                                )),
+                            extent_bytes,
+                            carrick_kernel::kernel::continuation::ipc::host_window_backing(
+                                &dispatcher,
+                            ),
+                            carrier.kvm_x86_topology(),
+                        )?;
                     {
                         let owner = root_context.kernel().ipc().map_err(|e| {
                             RuntimeError::Unsupported(format!("x86 IPC authority: {e:?}"))
