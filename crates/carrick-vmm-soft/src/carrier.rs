@@ -429,14 +429,16 @@ impl SoftCarrier {
             .ok_or_else(|| fail("soft carrier capability zone backing"))?
             .cast::<carrick_x86_cpl0_host::cpl0_boot::X86Cpl0Zone>();
         // SAFETY: this stopped soft carrier owns the initialized zone.
-        let slot = unsafe { &*zone }.carrier_capabilities_slot();
+        let capability_slot = unsafe { &*zone }.carrier_capabilities_slot();
         carrick_hal::carrier::stamp_carrier_capabilities::<SoftX86Carrier>(
             &topology,
-            slot,
+            capability_slot,
             carrick_guest_arch::CounterFrequency::new(frequency),
         )
         .map_err(|_| fail("soft carrier capabilities refused or already stamped before boot"))?;
-        let capabilities = slot.read().ok_or_else(|| fail("soft carrier capability stamp missing"))?;
+        let capabilities = capability_slot
+            .read()
+            .ok_or_else(|| fail("soft carrier capability stamp missing"))?;
         let lifecycle = ram
             .host_ptr(META_GPA, size_of::<carrick_el1_abi::ThreadLifecyclePage>())
             .ok_or_else(|| fail("soft carrier lifecycle page backing"))?

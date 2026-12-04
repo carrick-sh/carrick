@@ -160,3 +160,87 @@ pub fn stamp_carrier_capabilities<B: CarrierBackend>(
         _ => Err(CapabilityConflict::AlreadyStamped),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_guest_arch::carrier_capabilities::{
+        CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,
+        TimerDelivery,
+    };
+
+    const PROFILE: CarrierProfile = CarrierProfile {
+        executors: ThreadExecutors::RingScheduled,
+        policies: ImplementedPolicies {
+            process_fork: ProcessFork::Refused,
+            exec_venue: ExecVenue::Refused,
+            signal_delivery: SignalDelivery::DefaultActionOnly,
+            timer_delivery: TimerDelivery::Refused,
+            job_control: JobControl::Refused,
+            cow_supply: CowSupply::HostOnly,
+            private_file_venue: PrivateFileVenue::HostEager,
+        },
+    };
+    struct Cpl0;
+    impl CarrierBackend for Cpl0 {
+        type Image = Cpl0Image;
+        const PROFILE: CarrierProfile = PROFILE;
+        fn per_vm_vcpu_max(&self) -> NonZeroU32 {
+            NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN)
+        }
+    }
+    struct El1;
+    impl CarrierBackend for El1 {
+        type Image = El1Image;
+        const PROFILE: CarrierProfile = PROFILE;
+        fn per_vm_vcpu_max(&self) -> NonZeroU32 {
+            NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN)
+        }
+    }
+
+    #[test]
+    fn cpl0_slot_stamps_once_and_retains_high_counter_bits() {
+        let topology = carrier_topology(&Cpl0);
+        let slot = CarrierCapabilitiesSlot::new();
+        let counter = CounterFrequency::new(
+            core::num::NonZeroU64::new(0x8000_0000_0000_0001).unwrap_or(core::num::NonZeroU64::MIN),
+        );
+        assert_eq!(
+            stamp_carrier_capabilities::<Cpl0>(&topology, &slot, counter),
+            Ok(())
+        );
+        let record = slot.read().expect("published record");
+        assert_eq!(record.cpu_count(), topology.cpu_count());
+        assert_eq!(record.vcpu_budget(), topology.vcpu_budget());
+        assert_eq!(record.counter_frequency(), counter);
+        assert_eq!(record.process_fork(), PROFILE.policies.process_fork);
+        assert_eq!(record.exec_venue(), PROFILE.policies.exec_venue);
+        assert_eq!(record.cow_supply(), PROFILE.policies.cow_supply);
+        assert_eq!(
+            stamp_carrier_capabilities::<Cpl0>(&topology, &slot, counter),
+            Err(CapabilityConflict::AlreadyStamped),
+        );
+    }
+
+    #[test]
+    fn el1_same_record_is_idempotent_but_changed_counter_conflicts() {
+        let topology = carrier_topology(&El1);
+        let slot = CarrierCapabilitiesSlot::new();
+        let first = CounterFrequency::new(core::num::NonZeroU64::MIN);
+        let changed = CounterFrequency::new(
+            core::num::NonZeroU64::new(3).unwrap_or(core::num::NonZeroU64::MIN),
+        );
+        assert_eq!(
+            stamp_carrier_capabilities::<El1>(&topology, &slot, first),
+            Ok(())
+        );
+        assert_eq!(
+            stamp_carrier_capabilities::<El1>(&topology, &slot, first),
+            Ok(())
+        );
+        assert_eq!(
+            stamp_carrier_capabilities::<El1>(&topology, &slot, changed),
+            Err(CapabilityConflict::AlreadyStamped),
+        );
+    }
+}
