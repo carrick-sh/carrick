@@ -112,6 +112,8 @@ impl<S> HoldRetirement<S> {
 pub struct SlotHolds<S, C> {
     slots: BTreeMap<S, Holds<C>>,
     by_mm: BTreeMap<MmKey, BTreeSet<S>>,
+    vacated_by_mm: BTreeMap<MmKey, BTreeSet<S>>,
+    vacated_owner: BTreeMap<S, MmKey>,
 }
 
 impl<S: Copy + Ord, C: DrainContext> Default for SlotHolds<S, C> {
@@ -125,6 +127,30 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
         Self {
             slots: BTreeMap::new(),
             by_mm: BTreeMap::new(),
+            vacated_by_mm: BTreeMap::new(),
+            vacated_owner: BTreeMap::new(),
+        }
+    }
+
+    fn refresh_vacated(&mut self, slot: S) {
+        if let Some(mm) = self.vacated_owner.remove(&slot) {
+            if let Some(slots) = self.vacated_by_mm.get_mut(&mm) {
+                slots.remove(&slot);
+                if slots.is_empty() {
+                    self.vacated_by_mm.remove(&mm);
+                }
+            }
+        }
+        let owner = self.slots.get(&slot).and_then(|holds| {
+            let &[mm] = holds.admitted.as_slice() else {
+                return None;
+            };
+            (holds.aliases.is_empty() && holds.drains.iter().all(|drain| drain.mm() == mm))
+                .then_some(mm)
+        });
+        if let Some(mm) = owner {
+            self.vacated_owner.insert(slot, mm);
+            self.vacated_by_mm.entry(mm).or_default().insert(slot);
         }
     }
 
@@ -148,6 +174,7 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
             holds.admitted.push(mm);
         }
         self.by_mm.entry(mm).or_default().insert(slot);
+        self.refresh_vacated(slot);
         Ok(())
     }
 
@@ -157,6 +184,7 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
         let count = holds.aliases.entry(mm).or_default();
         *count = count.checked_add(1).ok_or(HoldError::AliasOverflow)?;
         self.by_mm.entry(mm).or_default().insert(slot);
+        self.refresh_vacated(slot);
         Ok(())
     }
 
@@ -180,6 +208,7 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
             holds.drains.push(drain);
         }
         // `mm` still holds the slot through the debt: its index is unchanged.
+        self.refresh_vacated(slot);
         Ok(())
     }
 
@@ -214,6 +243,7 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
             if let Some(holds) = self.slots.get_mut(&slot) {
                 holds.drop_mm(mm);
             }
+            self.refresh_vacated(slot);
         }
         plan
     }
@@ -233,6 +263,7 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
             .chain(holds.drains.iter().map(DrainContext::mm))
             .collect();
         self.slots.remove(&slot);
+        self.refresh_vacated(slot);
         for mm in holders {
             if let Some(slots) = self.by_mm.get_mut(&mm) {
                 slots.remove(&slot);
@@ -280,6 +311,7 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
                 self.by_mm.remove(&mm);
             }
         }
+        self.refresh_vacated(slot);
         Ok(())
     }
 
@@ -312,8 +344,43 @@ impl<S: Copy + Ord, C: DrainContext> SlotHolds<S, C> {
         self.by_mm.get(&mm).into_iter().flatten().copied()
     }
 
+    /// Only slots whose sole remaining holder is `mm`'s admission and own
+    /// drain debts. Live aliases never enter this index, so a new grant does
+    /// not scan every live mapping in a growing address space.
+    pub fn vacated_slots(&self, mm: MmKey) -> impl Iterator<Item = S> + '_ {
+        self.vacated_by_mm.get(&mm).into_iter().flatten().copied()
+    }
+
     /// H1 to H3.
     pub fn check_invariants(&self) -> Result<(), &'static str> {
+        for (&slot, &mm) in &self.vacated_owner {
+            if !self.vacated_by(slot, mm) {
+                return Err("H4: vacated index names a live slot");
+            }
+            if !self
+                .vacated_by_mm
+                .get(&mm)
+                .is_some_and(|slots| slots.contains(&slot))
+            {
+                return Err("H4: vacated reverse index misses a slot");
+            }
+        }
+        for (&mm, slots) in &self.vacated_by_mm {
+            if slots.is_empty()
+                || slots
+                    .iter()
+                    .any(|slot| self.vacated_owner.get(slot) != Some(&mm))
+            {
+                return Err("H4: vacated index has a stale owner");
+            }
+        }
+        for (&slot, holds) in &self.slots {
+            if let &[mm] = holds.admitted.as_slice() {
+                if self.vacated_by(slot, mm) && self.vacated_owner.get(&slot) != Some(&mm) {
+                    return Err("H4: vacated slot is missing from index");
+                }
+            }
+        }
         for (&mm, slots) in &self.by_mm {
             if slots.is_empty() {
                 return Err("H1: an empty MM index");
@@ -460,6 +527,22 @@ mod tests {
         holds.admit(7, mm(2)).unwrap();
         assert!(!holds.vacated_by(7, mm(1)));
         assert_eq!(holds.reclaim(7, mm(1)), Err(HoldError::NotVacated));
+        holds.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn vacated_index_excludes_live_slots_in_a_growing_mm() {
+        let mut holds = SlotHolds::<u32, Ctx>::new();
+        for slot in 0..128 {
+            holds.register(slot).unwrap();
+            holds.admit(slot, mm(1)).unwrap();
+            holds.alias(slot, mm(1)).unwrap();
+        }
+        assert_eq!(holds.vacated_slots(mm(1)).count(), 0);
+        holds.unalias(73, mm(1), Ctx(mm(1), 0)).unwrap();
+        assert_eq!(holds.vacated_slots(mm(1)).collect::<Vec<_>>().as_slice(), &[73]);
+        holds.reclaim(73, mm(1)).unwrap();
+        assert_eq!(holds.vacated_slots(mm(1)).count(), 0);
         holds.check_invariants().unwrap();
     }
 
