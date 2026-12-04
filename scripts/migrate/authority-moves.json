@@ -309,15 +309,11 @@
   ],
   "authority_debt_admissions": [
     {
-      "owner": "carrick_hal::carrier::CarrierTopology::capabilities",
+      "owner": "carrick_hal::carrier::CarrierTopology<B>::capabilities",
       "issue": 3592
     },
     {
       "owner": "carrick_hal::carrier::stamp_carrier_capabilities",
-      "issue": 3592
-    },
-    {
-      "owner": "carrick_sched_core::ZoneTables<C>::publish_carrier_capabilities",
       "issue": 3592
     },
     {
