@@ -203,9 +203,18 @@ fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
             // This process owns its environment. A successor must reuse the
             // topology measured for this carrier, even if an embedder changes
             // exposure between boot and exec.
+            // SAFETY: the isolated exact-test child has one libtest worker;
+            // no host VM or executor has started yet.
             unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "1") };
+            let topology = carrick_hal::carrier::carrier_topology(
+                &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
+            );
+            // SAFETY: topology construction has not started any host threads.
+            unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
             let image = probe_image(GETPID_PROBE_CODE, false);
-            let mut loaded = load_on_executor(&image);
+            let staged = new_hvf_trap_engine_with_topology(&image, 1, &topology)
+                .expect("production HVF boot with retained topology");
+            let mut loaded = load_on_executor_with_engine(staged);
             loaded.engine.set_persistent_vm_lifecycle(false);
             let facts = |engine: &HvfTrapEngine| {
                 let ptr = engine
@@ -234,7 +243,6 @@ fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
                 <HvfTrapEngine as ThreadedEngine>::vcpu_budget() > 1,
                 "the host admission ceiling still leaves a spare M on this Mac"
             );
-            unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
             loaded
                 .engine
                 .execve_into(&image)
@@ -354,7 +362,10 @@ struct LoadedEngine {
 
 /// Production's first executor load, through its public steps.
 fn load_on_executor(image: &AddressSpace) -> LoadedEngine {
-    let mut staged = engine(image);
+    load_on_executor_with_engine(engine(image))
+}
+
+fn load_on_executor_with_engine(mut staged: HvfTrapEngine) -> LoadedEngine {
     let cpu = staged
         .snapshot_guest_state_for_publication()
         .expect("snapshot the staged root CPU");

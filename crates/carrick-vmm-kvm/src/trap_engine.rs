@@ -84,6 +84,7 @@ mod execve_tests {
                 .arg(std::env::current_exe().expect("test executable"))
                 .args(["--exact", name, "--nocapture"])
                 .env(CHILD, "1")
+                .env("RUST_TEST_THREADS", "1")
                 .env("CARRICK_EXPOSED_CPUS", "1")
                 .status()
                 .expect("isolated KVM ARM exec witness");
@@ -125,6 +126,8 @@ mod execve_tests {
             .expect("load successor ELF")
             .with_el1_region()
             .expect("install successor EL1 image");
+        // SAFETY: this exact-test child has one libtest worker; the stopped
+        // KVM engine and image loaders have not started host threads.
         unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
         engine.execve_into(&successor).expect("production KVM exec");
         assert_eq!(
