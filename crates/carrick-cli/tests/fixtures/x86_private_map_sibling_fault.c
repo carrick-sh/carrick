@@ -3,9 +3,9 @@
 // and the mapping thread then unmaps it. On the next map, the carrier may
 // take the unmapped map's backing slot back. ROUNDS such rounds run, then a
 // last one: after the unmap, the mapping thread maps a fresh map at another
-// address and stores a marker in every page. The sibling probes the first
-// unmapped page in the one-round control and the last page in the sixteen-
-// round case, so an invalidation that covers only the first page fails.
+// address and stores a marker in every page. The sibling probes the last
+// unmapped page, so an invalidation that covers only the first page fails.
+// NO_MARKER omits that final map, to measure whether it took another slot.
 //
 // Linux answers that read with SIGSEGV (munmap(2): later references to the
 // range fault). The sibling's handler prints `A` and exits 7. A read that
@@ -102,15 +102,10 @@ static void sibling(void *unused) {
         }
         read_done = round;
     }
-    // Both endpoints of the unmapped range are covered by the two test runs.
-    // A first-page-only invalidation must fail the sixteen-round run.
+    // A first-page-only invalidation must fail this last-page probe.
     volatile unsigned long *words = (volatile unsigned long *)map_addr;
     expect_fault = 1;
-#if ROUNDS == 1
-    unsigned long page = 0;
-#else
     unsigned long page = MAP_LEN / PAGE - 1;
-#endif
     unsigned long word = words[page * WORDS];
     quit(word == MARKER ? 96 : (word >> 48) == 0xa5a5 ? 95 : 94);
 }
@@ -163,7 +158,11 @@ void start_c(void) {
         }
         unmapped = map;
     }
-    // A fresh map well away from the unmapped one takes its vacated slot.
+#ifdef NO_MARKER
+    sc(1, 1, (long)"A\n", 2, 0, 0, 0);
+    quit(7);
+#endif
+    // A fresh map well away from the unmapped one may take its vacated slot.
     unsigned long fresh = fresh_map(unmapped + (64UL << 20));
     if (fresh <= unmapped + MAP_LEN && fresh + MAP_LEN > unmapped) {
         quit(97);

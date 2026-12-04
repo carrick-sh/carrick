@@ -843,22 +843,29 @@ fn private_map_cycles(rounds: u64, run_id: &str) -> Option<Memslots> {
 /// Run `fixture` for `rounds` rounds of fresh 1 MiB private anonymous maps;
 /// it must print `A` and exit 7, as natively. Returns the run's memslots.
 fn private_map_rounds(fixture: &str, rounds: u64, run_id: &str) -> Option<Memslots> {
+    private_map_rounds_with_flags(fixture, rounds, run_id, &[])
+}
+
+fn private_map_rounds_with_flags(
+    fixture: &str,
+    rounds: u64,
+    run_id: &str,
+    extra_flags: &[&str],
+) -> Option<Memslots> {
     if skip_without_kvm() {
         return None;
     }
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("private-map-cycles");
     let rounds_flag = format!("-DROUNDS={rounds}");
-    compile_assembly_with_flags(
-        fixture,
-        &elf,
-        &[
-            "-fno-stack-protector",
-            "-fno-asynchronous-unwind-tables",
-            "-O1",
-            rounds_flag.as_str(),
-        ],
-    );
+    let mut flags = vec![
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-O1",
+        rounds_flag.as_str(),
+    ];
+    flags.extend_from_slice(extra_flags);
+    compile_assembly_with_flags(fixture, &elf, &flags);
     let native = Command::new(&elf)
         .timeout(Duration::from_secs(60))
         .output()
@@ -904,19 +911,32 @@ fn private_map_rounds(fixture: &str, rounds: u64, run_id: &str) -> Option<Memslo
 /// #3623, two live threads: a sibling on another CPU reads every page of
 /// each 1 MiB map before the mapping thread unmaps it, and after the last
 /// unmap the mapping thread maps a fresh map elsewhere and the sibling reads
-/// the first page of the unmapped range in the one-round control and its last
-/// page in the sixteen-round run. Linux answers SIGSEGV (the fixture's handler
+/// the last page of the unmapped range. Linux answers SIGSEGV (the fixture's handler
 /// exits 7); a read that returns saw memory the process no longer maps (95:
 /// the old bytes; 96: the fresh map's marker through a reused slot). Sixteen
-/// rounds hold no more memslots
-/// than one round plus one slot: the slot is reused while a second thread
-/// of the MM runs. On main every round took a new slot.
+/// rounds hold no more memslots than one round plus one slot: a slot is reused
+/// while a second thread of the MM runs. A one-round run without the final
+/// marker map establishes that the final map also reuses its vacated slot.
+/// On main every round took a new slot.
 #[test]
 fn mounted_static_x86_sibling_faults_on_an_unmapped_map_whose_slot_was_reused() {
     let fixture = "x86_private_map_sibling_fault.c";
+    let Some(no_marker) = private_map_rounds_with_flags(
+        fixture,
+        1,
+        "x86-private-map-sibling-no-marker",
+        &["-DNO_MARKER"],
+    ) else {
+        return;
+    };
     let Some(one) = private_map_rounds(fixture, 1, "x86-private-map-sibling-1") else {
         return;
     };
+    assert_eq!(
+        one.peak, no_marker.peak,
+        "the final map took a new slot instead of the only vacated 1 MiB slot: \
+         no marker {no_marker:?}, marker {one:?}"
+    );
     let many = private_map_rounds(fixture, 16, "x86-private-map-sibling-16").expect("kvm");
     eprintln!("#3623 sibling memslots: 1 round {one:?}, 16 rounds {many:?}");
     assert!(
