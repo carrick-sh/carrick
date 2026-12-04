@@ -12,7 +12,6 @@ use super::pipe::{PipeWriteNotification, PipeWriteOperation};
 use super::*;
 use crate::dispatch::fd_table::{
     DirListing, FileDescriptionWriteGuard, HostFdRef, HostFileIo, HostWriteKind,
-    is_anon_overlay_path,
 };
 use crate::dispatch::io_pipe::{
     HostPipeReadTarget, HostPipeWriteTarget, HostWaitRunner, read_host_pipe, read_host_pipe_at,
@@ -710,7 +709,7 @@ pub(crate) fn commit_bytes_at_offset(
             let new_len = cur_len.max(offset as usize + written);
             metadata.size = new_len;
             if let Some(vfs) = rootfs_vfs {
-                if !crate::dispatch::is_anon_overlay_path(path) {
+                if super::rewrites_by_path(path, contents) {
                     vfs.write_file_range(path, offset as usize, &bytes[..written], new_len)
                         .map_err(|e| match e {
                             carrick_vfs::fs_backend::BackendError::Host(err)
@@ -933,7 +932,7 @@ pub(super) fn write_file_description(
         Err(_) => cur_len.max(write_offset.saturating_add(written)),
     };
     metadata.size = new_len;
-    let writeback = (!is_anon_overlay_path(path)).then(|| FileWriteback::Range {
+    let writeback = super::rewrites_by_path(path, contents).then(|| FileWriteback::Range {
         path: path.clone(),
         offset: write_offset,
         bytes: bytes[..written.min(bytes.len())].to_vec(),
@@ -2238,7 +2237,7 @@ impl<'a> FsView<'a> {
             } => {
                 if whence == LINUX_SEEK_DATA || whence == LINUX_SEEK_HOLE {
                     match contents {
-                        FileContents::HostBacked { fd } => {
+                        FileContents::HostBacked { fd, .. } => {
                             use std::os::fd::AsRawFd;
                             if offset < 0 {
                                 return Ok(Some(DispatchOutcome::errno(LINUX_ENXIO)));

@@ -849,6 +849,7 @@ pub(crate) enum FileContents {
     /// variants can only ever hand a mapping a one-time snapshot.
     HostBacked {
         fd: Arc<std::os::fd::OwnedFd>,
+        immutable_lower: bool,
     },
 }
 
@@ -889,7 +890,27 @@ impl FileContents {
     }
 
     pub(super) fn host_backed(fd: std::os::fd::OwnedFd) -> Self {
-        Self::HostBacked { fd: Arc::new(fd) }
+        Self::HostBacked {
+            fd: Arc::new(fd),
+            immutable_lower: false,
+        }
+    }
+
+    pub(super) fn host_backed_with_lower(fd: std::os::fd::OwnedFd, immutable_lower: bool) -> Self {
+        Self::HostBacked {
+            fd: Arc::new(fd),
+            immutable_lower,
+        }
+    }
+
+    pub(super) fn is_immutable_lower(&self) -> bool {
+        matches!(
+            self,
+            Self::HostBacked {
+                immutable_lower: true,
+                ..
+            }
+        )
     }
 
     /// The host fd behind a [`FileContents::HostBacked`] file, for callers
@@ -897,7 +918,7 @@ impl FileContents {
     pub(super) fn host_backed_fd(&self) -> Option<i32> {
         use std::os::fd::AsRawFd;
         match self {
-            Self::HostBacked { fd } => Some(fd.as_raw_fd()),
+            Self::HostBacked { fd, .. } => Some(fd.as_raw_fd()),
             Self::Dense(_) | Self::RootFsBacked(_) => None,
         }
     }
@@ -928,7 +949,7 @@ impl FileContents {
         match self {
             Self::Dense(bytes) => Ok(bytes.read().len() as u64),
             Self::RootFsBacked(data) => Ok(data.read().len as u64),
-            Self::HostBacked { fd } => {
+            Self::HostBacked { fd, .. } => {
                 use std::os::fd::AsRawFd;
                 let mut st: libc::stat = unsafe { core::mem::zeroed() };
                 if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } == 0 {
@@ -951,7 +972,7 @@ impl FileContents {
             return Ok(0);
         }
         match self {
-            Self::HostBacked { fd } => {
+            Self::HostBacked { fd, .. } => {
                 use std::os::fd::AsRawFd;
                 let start = libc::off_t::try_from(offset).map_err(|_| LINUX_EINVAL)?;
                 let mut filled = 0usize;
@@ -1043,7 +1064,7 @@ impl FileContents {
                 prune_dirty_ranges(&mut data.dirty, new_len_usize);
                 Ok(())
             }
-            Self::HostBacked { fd } => {
+            Self::HostBacked { fd, .. } => {
                 use std::os::fd::AsFd;
                 // Through the host size door, on this descriptor (#1338 A1).
                 carrick_vfs::host_size::resize(fd.as_fd(), new_len)
@@ -1062,7 +1083,7 @@ impl FileContents {
             return Err(LINUX_EFBIG);
         }
         match self {
-            Self::HostBacked { fd } => {
+            Self::HostBacked { fd, .. } => {
                 use std::os::fd::AsFd as _;
                 use std::os::fd::AsRawFd;
                 let raw_fd = fd.as_raw_fd();
@@ -3889,6 +3910,7 @@ impl OpenDescription {
                 OpenStatSource::Record(record)
             }
             OpenDescription::File {
+                base,
                 path,
                 metadata,
                 contents,
@@ -3898,9 +3920,17 @@ impl OpenDescription {
                 if let Ok(len) = contents.len() {
                     record.size = len;
                 }
-                OpenStatSource::PathRecord {
-                    path: path.clone(),
-                    fallback: record,
+                if let Some(raw_fd) = contents.host_backed_fd() {
+                    OpenStatSource::HostFile {
+                        host_fd: HostFd(raw_fd),
+                        guest_ino: base.guest_ino(),
+                        fallback: record,
+                    }
+                } else {
+                    OpenStatSource::PathRecord {
+                        path: path.clone(),
+                        fallback: record,
+                    }
                 }
             }
             OpenDescription::Directory { path, metadata, .. } => OpenStatSource::PathRecord {

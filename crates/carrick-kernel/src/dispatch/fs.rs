@@ -2349,7 +2349,7 @@ pub(in crate::dispatch) enum MaterializedChange {
 /// through /proc/self/fd), which is its own host inode and changes through
 /// its own descriptor: a path could name another file, or recreate an
 /// unlinked one (#2975 r36).
-fn rewrites_by_path(path: &str, contents: &FileContents) -> bool {
+pub(in crate::dispatch::fs) fn rewrites_by_path(path: &str, contents: &FileContents) -> bool {
     !is_anon_overlay_path(path) && contents.host_backed_fd().is_none()
 }
 
