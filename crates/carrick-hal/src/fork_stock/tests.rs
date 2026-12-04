@@ -4413,3 +4413,133 @@ fn residency_admissions_keep_the_last_check_and_the_largest() {
         }
     );
 }
+
+/// The fork loan's table allocator before #3079: a clone of the stock,
+/// sorted, then the first contiguous run of each arena, larger first. The
+/// in-place allocator must answer exactly as it did.
+fn reference_fork_table_stock(
+    stock: &mut Vec<RootGpa>,
+    child_bytes: u64,
+    parent_bytes: u64,
+) -> Option<(Vec<RootGpa>, Vec<RootGpa>)> {
+    let child = (child_bytes / TABLE_PAGE_BYTES) as usize;
+    let parent = (parent_bytes / TABLE_PAGE_BYTES) as usize;
+    if child == 0 || parent == 0 || stock.len() < child + parent {
+        return None;
+    }
+    let mut available = stock.clone();
+    available.sort_unstable_by_key(|page| page.address().raw());
+    if available.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
+    fn take_run(pages: &mut Vec<RootGpa>, count: usize) -> Option<Vec<RootGpa>> {
+        let start = pages.windows(count).position(|run| {
+            run.windows(2)
+                .all(|pair| pair[0].address().raw() + TABLE_PAGE_BYTES == pair[1].address().raw())
+        })?;
+        Some(pages.drain(start..start + count).collect())
+    }
+    let (child_tables, parent_tables) = if child >= parent {
+        let child_tables = take_run(&mut available, child)?;
+        (child_tables, take_run(&mut available, parent)?)
+    } else {
+        let parent_tables = take_run(&mut available, parent)?;
+        (take_run(&mut available, child)?, parent_tables)
+    };
+    *stock = available;
+    Some((child_tables, parent_tables))
+}
+
+fn sorted(pages: &[RootGpa]) -> Vec<RootGpa> {
+    let mut pages = pages.to_vec();
+    pages.sort_by_key(|page| page.address().raw());
+    pages
+}
+
+/// #3079 cheap cut: a loan sorts the stock in place instead of cloning and
+/// sorting it, and finds both arenas in linear passes. Over many stocks
+/// (sorted, with a returned tail, shuffled, with holes) and many demands,
+/// it grants exactly the arenas the clone-and-sort allocator granted and
+/// leaves the same stock; a refusal takes nothing.
+#[test]
+fn fork_table_stock_in_place_matches_the_clone_and_sort_allocator() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut granted = 0;
+    for _ in 0..4000 {
+        let len = (next() % 48) as usize;
+        let mut stock: Vec<RootGpa> = Vec::new();
+        let mut address = 0x10_0000u64;
+        while stock.len() < len {
+            // Runs of 1..8 pages separated by holes of 0..3 pages.
+            address += (next() % 4) * TABLE_PAGE_BYTES;
+            for _ in 0..1 + next() % 8 {
+                stock.push(page(address));
+                address += TABLE_PAGE_BYTES;
+            }
+        }
+        match next() % 3 {
+            0 => {}
+            1 => {
+                // A returned tail: a few pages moved to the end.
+                for _ in 0..(next() % 4).min(stock.len() as u64) {
+                    let index = (next() as usize) % stock.len();
+                    let page = stock.remove(index);
+                    stock.push(page);
+                }
+            }
+            _ => {
+                for index in (1..stock.len()).rev() {
+                    stock.swap(index, (next() as usize) % (index + 1));
+                }
+            }
+        }
+        let child = (1 + next() % 6) * TABLE_PAGE_BYTES;
+        let parent = (1 + next() % 6) * TABLE_PAGE_BYTES;
+        let mut expected_stock = stock.clone();
+        let expected = reference_fork_table_stock(&mut expected_stock, child, parent);
+        let mut actual_stock = stock.clone();
+        let actual = take_fork_table_stock(&mut actual_stock, child, parent);
+        assert_eq!(
+            actual, expected,
+            "stock {stock:?} child {child} parent {parent}"
+        );
+        if expected.is_some() {
+            granted += 1;
+            assert_eq!(actual_stock, expected_stock);
+        } else {
+            assert_eq!(
+                sorted(&actual_stock),
+                sorted(&stock),
+                "a refusal takes nothing"
+            );
+        }
+    }
+    assert!(granted > 1000, "the cases exercise grants: {granted}");
+}
+
+/// The exec successor's runs keep their answer, and a refusal takes
+/// nothing, with the stock sorted in place (#3079).
+#[test]
+fn successor_tables_in_place_keep_their_answer_on_a_returned_tail() {
+    let mut stock = pages(&[(0x10_0000, 5), (0x80_0000, 2)]);
+    stock.push(page(0x40_0000));
+    stock.push(page(0x40_1000));
+    stock.push(page(0x40_2000));
+    let taken = take_successor_table_runs(&mut stock, 3).unwrap();
+    assert_eq!(taken, pages(&[(0x40_0000, 3)]));
+    assert_eq!(stock, pages(&[(0x10_0000, 5), (0x80_0000, 2)]));
+    let mut short = vec![page(0x40_0000), page(0x10_0000)];
+    assert_eq!(take_successor_table_runs(&mut short, 3), None);
+    assert_eq!(sorted(&short), vec![page(0x10_0000), page(0x40_0000)]);
+    let mut gapped = vec![page(0x40_0000), page(0x10_0000), page(0x20_0000)];
+    assert_eq!(
+        take_successor_table_runs(&mut gapped, 2).map(|t| t.len()),
+        Some(2)
+    );
+}
