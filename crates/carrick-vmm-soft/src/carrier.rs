@@ -53,6 +53,18 @@ pub fn soft_cpuid() -> GuestCpuidView {
 
 /// Production worker parts over soft CPUs and the soft slot table.
 pub type SoftWorkerParts = ProductionWorkerParts<SoftCpuIo, SoftVm>;
+
+/// Soft x86's compiled two-seat carrier inputs.
+pub struct SoftX86Carrier;
+impl carrick_hal::carrier::CarrierBackend for SoftX86Carrier {
+    type Image = carrick_hal::carrier::Cpl0Image;
+    const PROFILE: carrick_hal::carrier::CarrierProfile =
+        carrick_x86_cpl0_host::cpl0_boot::X86_CPL0_PROFILE;
+    fn per_vm_vcpu_max(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::new(carrick_x86::cpl0_entry::CPL0_CPU_COUNT as u32)
+            .unwrap_or(core::num::NonZeroU32::MIN)
+    }
+}
 /// The sealed soft carrier CPU I/O the shared custody owns.
 pub type SoftCpuIo = OwnedCpuIo<SoftCpuBackend>;
 

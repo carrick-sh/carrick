@@ -483,6 +483,19 @@ pub use crate::trap::{
 /// (runtime.rs `run_threaded_hvf_loop`, the vcpu loop) is unchanged.
 pub type HvfAarch64Engine = Aarch64EngineCore<HvfAarch64Vmm>;
 
+/// HVF's measured carrier inputs before the VM record is stamped.
+pub struct HvfCarrier;
+impl carrick_hal::carrier::CarrierBackend for HvfCarrier {
+    type Image = carrick_hal::carrier::El1Image;
+    const PROFILE: carrick_hal::carrier::CarrierProfile = HvfAarch64Vmm::PROFILE;
+    fn per_vm_vcpu_max(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::new(
+            u32::try_from(crate::trap::hvf_vcpu_budget()).unwrap_or(u32::MAX),
+        )
+        .unwrap_or(core::num::NonZeroU32::MIN)
+    }
+}
+
 /// Build a container root's engine from a loaded image: map the guest address
 /// space into the carrier VM (creating the VM for the carrier's first root)
 /// and stage the root's first-instruction registers as data. No vCPU is

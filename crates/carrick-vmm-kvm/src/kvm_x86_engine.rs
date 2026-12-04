@@ -224,7 +224,9 @@ impl GuestVmBackend for KvmVmm {
         {
             return n;
         }
-        kvm_max_vcpus().saturating_sub(VCPU_BUDGET_RESERVE).max(1)
+        crate::kvm::max_vcpus()
+            .saturating_sub(VCPU_BUDGET_RESERVE)
+            .max(1)
     }
 
     fn reclaims(&self) -> bool {
@@ -1343,27 +1345,6 @@ impl X86Vcpu for KvmVcpu {
 /// recycled set (mirrors the bhyve/HVF reserve idea). Keeps total created vcpu
 /// ids safely under the hard cap.
 const VCPU_BUDGET_RESERVE: usize = 16;
-
-/// Fallback budget when KVM_CAP_MAX_VCPUS can't be queried — comfortably under
-/// the typical ~512 cap and large enough not to over-serialize realistic guests.
-const VCPU_BUDGET_FALLBACK: usize = 240;
-
-/// Query KVM_CAP_MAX_VCPUS (the per-VM hard cap). Opens a throwaway `/dev/kvm`
-/// handle (the cap is global, not per-VM, so any handle reports it) and reads the
-/// integer extension; on any failure returns [`VCPU_BUDGET_FALLBACK`].
-fn kvm_max_vcpus() -> usize {
-    match kvm_ioctls::Kvm::new() {
-        Ok(kvm) => {
-            let n = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus);
-            if n > 0 {
-                n as usize
-            } else {
-                VCPU_BUDGET_FALLBACK
-            }
-        }
-        Err(_) => VCPU_BUDGET_FALLBACK,
-    }
-}
 
 /// Serialize a `kvm_fpu` into the 512-byte legacy fxsave layout (Intel SDM
 /// vol. 1 §10.5.1): control words +0, st_space (x87) +32, xmm_space +160,
