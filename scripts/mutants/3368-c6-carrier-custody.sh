@@ -41,7 +41,7 @@ PY
     cp "$logs/original.rs" "$file"
     if [[ $rc == 101 ]] && grep -q 'FAILED' "$log"; then
         echo "mutant $name KILLED by $witness"
-    elif [[ ( $name == BusyBecomesFatal || $name == MissedEnrolmentProbe ) && $rc == 124 ]]; then
+    elif [[ ( $name == BusyBecomesFatal || $name == MissedEnrolmentProbe || $name == ParkedClaimWaitsSuccessor ) && $rc == 124 ]]; then
         echo "mutant $name KILLED: production waiter never enrolled ($witness)"
     else
         echo "mutant $name SURVIVED-or-INVALID (exit $rc): $log" >&2
@@ -74,6 +74,11 @@ mutant MissedEnrolmentProbe \
     'if slot.epoch == observed {\n            #[cfg(test)]\n            {\n                slot.waiters += 1;\n                self.waiter_registered.notify_all();\n            }\n            self.release_changed\n                .wait_while(&mut slot, |slot| slot.epoch == observed);' \
     'if true {\n            self.release_changed.wait(&mut slot);' \
     carrier_custody::tests::release_before_enrolment_probes_edge_and_keeps_generation
+# A losing parked claimant must recheck the generation before enrolling.
+mutant ParkedClaimWaitsSuccessor \
+    '                                continue;\n                            }\n                            Err(\n                                CarrierVmCustodyError::LifecycleConflict' \
+    '                                let epoch = ledger.release.lock().epoch;\n                                ledger.await_release_edge(epoch);\n                                continue;\n                            }\n                            Err(\n                                CarrierVmCustodyError::LifecycleConflict' \
+    carrier_custody::tests::parked_retry_claim_loser_keeps_the_old_generation
 # A released waiter must never tear down a newly admitted VM generation.
 mutant WaiterDestroysSuccessor \
     'if current != Some(expected) {' \
