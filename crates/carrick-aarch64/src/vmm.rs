@@ -76,10 +76,12 @@ pub enum ExecStage1Replacement {
 /// existing `crate::vmm::ForkRamStrategy` references keep resolving.
 pub use carrick_hal::ForkRamStrategy;
 
-/// Stamp the one immutable carrier-wide `CarrierCapabilities` record into a
-/// stopped carrier's retained EL1 zone before any guest boot instruction runs.
-/// Shared by HVF, KVM ARM, and the soft AArch64 carrier so every ARM backend
-/// enforces the same once-only, conflict-refusing protocol.
+/// Stamp the one immutable carrier-wide `CarrierCapabilities` record and its
+/// matching carrier CPU topology into a stopped carrier's retained EL1 zone
+/// before any guest boot instruction runs. Shared by HVF, KVM ARM, and the soft
+/// AArch64 carrier so every ARM backend enforces the same once-only,
+/// conflict-refusing protocol and exposes `carrier_cpu_count()` to EL1's
+/// affinity venue (`sched_getaffinity` / `sched_setaffinity`).
 ///
 /// The stamp is admitted against `V::IMPLEMENTED_POLICIES` first: a record
 /// that advertises a policy the backend does not implement never boots.
@@ -88,9 +90,16 @@ pub fn stamp_el1_carrier_capabilities<V: Aarch64Vmm>(
     capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
 ) -> Result<(), TrapError> {
     admit_carrier_capabilities::<V>(capabilities)?;
+    let cpu_count = usize::from(capabilities.cpu_count().get().get());
     match zone.carrier_capabilities() {
-        None if zone.publish_carrier_capabilities(capabilities) => Ok(()),
-        Some(existing) if existing == capabilities => Ok(()),
+        None if zone.publish_carrier_capabilities(capabilities) => {
+            zone.publish_carrier_cpu_count(cpu_count);
+            Ok(())
+        }
+        Some(existing) if existing == capabilities => {
+            zone.publish_carrier_cpu_count(cpu_count);
+            Ok(())
+        }
         Some(_) => Err(TrapError::Hypervisor(
             "carrier capabilities conflict at EL1 boot".into(),
         )),
