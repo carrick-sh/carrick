@@ -541,7 +541,10 @@ mod tests {
         }
         assert_eq!(holds.vacated_slots(mm(1)).count(), 0);
         holds.unalias(73, mm(1), Ctx(mm(1), 0)).unwrap();
-        assert_eq!(holds.vacated_slots(mm(1)).collect::<Vec<_>>().as_slice(), &[73]);
+        assert_eq!(
+            holds.vacated_slots(mm(1)).collect::<Vec<_>>().as_slice(),
+            &[73]
+        );
         holds.reclaim(73, mm(1)).unwrap();
         assert_eq!(holds.vacated_slots(mm(1)).count(), 0);
         holds.check_invariants().unwrap();
