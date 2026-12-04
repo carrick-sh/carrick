@@ -891,16 +891,16 @@ test-kvm *ARGS:
         {{_cargo}} build --release \
         --manifest-path crates/carrick-vmm-bhyve/fixtures/hello-x86_64/Cargo.toml \
         --target x86_64-unknown-linux-musl
-    {{_admit}} {{_cargo}} test --locked -p carrick-vmm-soft --lib "$@"
-    {{_admit}} {{_cargo}} test --locked -p carrick-vmm-soft --test soft_hello "$@" -- \
-        production_ring_runs_musl_hello_to_exit_on_soft_cpu --exact --ignored
-    {{_admit}} {{_cargo}} test --locked -p carrick-vmm-kvm --lib --bins "$@"
+    red=()
+    {{_admit}} {{_cargo}} test --locked --no-fail-fast -p carrick-vmm-soft --lib "$@" || red+=("-p carrick-vmm-soft --lib")
+    {{_admit}} {{_cargo}} test --locked --no-fail-fast -p carrick-vmm-soft --test soft_hello "$@" -- \
+        production_ring_runs_musl_hello_to_exit_on_soft_cpu --exact --ignored || red+=("-p carrick-vmm-soft --test soft_hello")
+    {{_admit}} {{_cargo}} test --locked --no-fail-fast -p carrick-vmm-kvm --lib --bins "$@" || red+=("-p carrick-vmm-kvm --lib --bins")
     # The x86 CPL0 host coordinator is Linux-only and its CPU/coordinator
     # modules are x86_64-only, so its VM-free lib tests run here, not in macOS
     # `just test` where the crate compiles empty (`test-lanes check` enforces it).
-    {{_admit}} {{_cargo}} test --locked -p carrick-x86-cpl0-host --lib "$@"
+    {{_admit}} {{_cargo}} test --locked --no-fail-fast -p carrick-x86-cpl0-host --lib "$@" || red+=("-p carrick-x86-cpl0-host --lib")
     selections="$({{_admit}} {{_xtask}} test-lanes args --lane kvm --platform-features "{{_platform_features}}")"
-    red=()
     # A test-name filter, when supplied, precedes any Cargo flags.
     serial_filter=""
     serial_args=("$@")
