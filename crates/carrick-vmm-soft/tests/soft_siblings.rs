@@ -87,7 +87,7 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
 
 #[test]
 fn soft_x86_production_boot_uses_topology_count() {
-    let carrier = SoftCarrier::boot(
+    let mut carrier = SoftCarrier::boot(
         inventory(),
         SoftBootImage {
             elf: PRODUCTION,
@@ -113,6 +113,12 @@ fn soft_x86_production_boot_uses_topology_count() {
         expected
     );
     assert_eq!(Cpl0BootCarrier::cpu_count(&carrier), expected);
+    if expected == 1 {
+        assert!(
+            Cpl0BootCarrier::run_cpu(&mut carrier, 1).is_err(),
+            "an absent peer must be refused without entering the soft CPU"
+        );
+    }
 }
 
 #[test]

@@ -969,11 +969,12 @@ fn run_prepared_kvm_pool_with_debug(
         physical_debug.attach(&physical);
     }
     let _debug_server = debug_server;
+    let cpu_count = scheduler.policy().cpu_count();
     let pool = executor::ExecutorPool::start(
         executor::ExecutorPoolConfig {
-            bound_workers: 2,
+            bound_workers: cpu_count,
             spare_executors: 0,
-            vcpu_ceiling: 2,
+            vcpu_ceiling: cpu_count,
             reserve: 0,
         },
         Arc::clone(&scheduler),
