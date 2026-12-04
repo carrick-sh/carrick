@@ -308,7 +308,7 @@ impl SoftRunner {
 /// depends on this carrier's custody for liveness.
 pub struct SoftCarrier {
     runner: SoftRunner,
-    peer: SoftRunner,
+    peer: Option<SoftRunner>,
     custody: BootstrapCustody<SoftVm>,
     entry: u64,
 }
@@ -375,38 +375,45 @@ impl SoftCarrier {
             production,
         )?;
 
-        let cpuid1 = soft_cpuid_for(1);
-        let view1 = SoftCarrierMemory::new(&vm, LAYOUT.pml4_base)?;
-        let mut peer_machine = SoftMachine::new(view1, Box::new(cpuid1))
-            .map_err(|error| fail(format!("soft peer CPU: {error:?}")))?;
-        if production {
-            peer_machine.set_hlt_wait_timeout(Some(std::time::Duration::from_secs(3600)));
-        }
-        peer_machine
-            .context_mut()
-            .lapic_mut()
-            .attach_cluster(vm.cluster());
-        let peer_slot = carrick_guest_arch::CpuId::new(1);
-        let peer_state = BootCpuState::new(
-            plan.entry,
-            &boot,
-            peer_slot,
-            hardware_interrupts,
-            production,
-        )?;
-        apply_boot_cpu_state(
-            peer_machine.context_mut(),
-            &cpuid1,
-            &peer_state,
-            hardware_interrupts,
-            production,
-        )?;
+        let topology = carrick_hal::carrier::carrier_topology(&SoftX86Carrier);
+        let cpu_count = usize::from(topology.cpu_count().get().get());
+        let peer_machine = if cpu_count == 2 {
+            let cpuid1 = soft_cpuid_for(1);
+            let view1 = SoftCarrierMemory::new(&vm, LAYOUT.pml4_base)?;
+            let mut peer_machine = SoftMachine::new(view1, Box::new(cpuid1))
+                .map_err(|error| fail(format!("soft peer CPU: {error:?}")))?;
+            if production {
+                peer_machine.set_hlt_wait_timeout(Some(std::time::Duration::from_secs(3600)));
+            }
+            peer_machine
+                .context_mut()
+                .lapic_mut()
+                .attach_cluster(vm.cluster());
+            let peer_slot = carrick_guest_arch::CpuId::new(1);
+            let peer_state = BootCpuState::new(
+                plan.entry,
+                &boot,
+                peer_slot,
+                hardware_interrupts,
+                production,
+            )?;
+            apply_boot_cpu_state(
+                peer_machine.context_mut(),
+                &cpuid1,
+                &peer_state,
+                hardware_interrupts,
+                production,
+            )?;
 
+            Some(peer_machine)
+        } else {
+            None
+        };
         let hz = machine.context().tsc_hz();
         if hz == 0 {
             return Err(fail("soft CPU reported no usable TSC frequency"));
         }
-        for slot_index in 0..2u64 {
+        for slot_index in 0..cpu_count as u64 {
             let binding = ram
                 .host_ptr(
                     META_GPA + BINDING_OFFSET + slot_index * STRIDE,
@@ -420,7 +427,6 @@ impl SoftCarrier {
         }
         let frequency = NonZeroU64::new(hz)
             .ok_or_else(|| fail("soft carrier counter frequency absent or zero"))?;
-        let topology = carrick_hal::carrier::carrier_topology(&SoftX86Carrier);
         let zone = ram
             .host_ptr(
                 META_GPA + carrick_x86_cpl0_host::cpl0_boot::X86_CPL0_ZONE_OFFSET,
@@ -430,9 +436,14 @@ impl SoftCarrier {
             .cast::<carrick_x86_cpl0_host::cpl0_boot::X86Cpl0Zone>();
         // SAFETY: this stopped soft carrier owns the initialized zone.
         let capability_slot = unsafe { &*zone }.carrier_capabilities_slot();
+        let branded = unsafe {
+            carrick_hal::carrier::CarrierCapabilitiesSlot::<SoftX86Carrier>::from_raw(
+                capability_slot,
+            )
+        };
         carrick_hal::carrier::stamp_carrier_capabilities::<SoftX86Carrier>(
             &topology,
-            capability_slot,
+            &branded,
             carrick_guest_arch::CounterFrequency::new(frequency),
         )
         .map_err(|_| fail("soft carrier capabilities refused or already stamped before boot"))?;
@@ -447,7 +458,9 @@ impl SoftCarrier {
         unsafe { &*lifecycle }.publish_thread_executors(capabilities.executors());
         if hardware_interrupts {
             let apic0 = machine.context().lapic().apic_id();
-            let apic1 = peer_machine.context().lapic().apic_id();
+            let apic1 = peer_machine
+                .as_ref()
+                .map(|peer| peer.context().lapic().apic_id());
             let routes = ram
                 .host_ptr(META_GPA + ROUTES_OFFSET, size_of::<PublishedApicIds>())
                 .ok_or_else(|| fail("APIC route table backing"))?
@@ -456,14 +469,16 @@ impl SoftCarrier {
             // guest or host reader exists before publication completes.
             let routes = unsafe { &*routes };
             if !routes.publish(slot, PublishedApicId(apic0))
-                || !routes.publish(peer_slot, PublishedApicId(apic1))
+                || apic1.is_some_and(|id| {
+                    !routes.publish(carrick_guest_arch::CpuId::new(1), PublishedApicId(id))
+                })
             {
                 return Err(fail("invalid APIC slot publication"));
             }
         }
         Ok(Self {
             runner: SoftRunner::new(machine, max_blocks),
-            peer: SoftRunner::new(peer_machine, max_blocks),
+            peer: peer_machine.map(|machine| SoftRunner::new(machine, max_blocks)),
             custody: BootstrapCustody::new(
                 memory,
                 ram,
@@ -545,6 +560,9 @@ impl SoftCarrier {
     /// whose image becomes the issued root's state; slot 1 is a second soft
     /// CPU in its stopped boot state, started eagerly before releasing CPU 0.
     fn start_initial_peer(&mut self) -> Result<(), TrapError> {
+        if self.peer.is_none() {
+            return Ok(());
+        }
         if self.custody.peer_ready() {
             return Ok(());
         }
@@ -560,7 +578,12 @@ impl SoftCarrier {
             .ok_or_else(|| fail("initial peer root"))?;
         let cpuid1 = soft_cpuid_for(1);
         {
-            let ctx = self.peer.machine_mut().context_mut();
+            let ctx = self
+                .peer
+                .as_mut()
+                .expect("second soft CPU")
+                .machine_mut()
+                .context_mut();
             let mut vcpu = SoftBootVcpu::new(ctx, &cpuid1);
             vcpu.set_gpr(X86Reg::Cr3, initial.root.address().raw())?;
             vcpu.set_segment(X86Seg::Cs, SegmentDescriptor::code64(SegmentDpl::Kernel))?;
@@ -586,8 +609,15 @@ impl SoftCarrier {
             ctx.set_kernel_gs_base(0)
                 .map_err(|_| fail("initial peer UserGS"))?;
         }
-        self.peer.machine_mut().mem_mut().refresh()?;
         self.peer
+            .as_mut()
+            .expect("second soft CPU")
+            .machine_mut()
+            .mem_mut()
+            .refresh()?;
+        self.peer
+            .as_mut()
+            .expect("second soft CPU")
             .machine_mut()
             .mem_mut()
             .admit_root(initial.root.address().raw())?;
@@ -632,10 +662,11 @@ impl SoftCarrier {
             .machine_mut()
             .mem_mut()
             .admit_root(maintenance_root.address().raw())?;
-        self.peer
-            .machine_mut()
-            .mem_mut()
-            .admit_root(maintenance_root.address().raw())?;
+        if let Some(peer) = self.peer.as_mut() {
+            peer.machine_mut()
+                .mem_mut()
+                .admit_root(maintenance_root.address().raw())?;
+        }
         let Self {
             runner,
             peer,
@@ -648,12 +679,20 @@ impl SoftCarrier {
             children.clone(),
             Some(maintenance_root),
         )?;
-        let second = CarrierCpu::new_with_maintenance(
-            claim_carrier_cpu_io(SoftCpuBackend::new(peer, soft_cpuid_for(1), second_run)),
-            children,
-            Some(maintenance_root),
-        )?;
-        Ok(SoftWorkerParts::new([first, second], custody, root_state))
+        let second = peer
+            .map(|peer| {
+                CarrierCpu::new_with_maintenance(
+                    claim_carrier_cpu_io(SoftCpuBackend::new(peer, soft_cpuid_for(1), second_run)),
+                    children,
+                    Some(maintenance_root),
+                )
+            })
+            .transpose()?;
+        Ok(SoftWorkerParts::new(
+            [Some(first), second],
+            custody,
+            root_state,
+        ))
     }
 
     /// Run slot 0 to its next carrier exit (port I/O or `HLT`), or until it
@@ -689,13 +728,13 @@ impl Cpl0BootCarrier for SoftCarrier {
     }
 
     fn cpu_count(&self) -> usize {
-        2
+        1 + usize::from(self.peer.is_some())
     }
 
     fn cpu_gpr(&self, index: usize, reg: X86Reg) -> Result<u64, TrapError> {
         let runner = match index {
             0 => &self.runner,
-            1 => &self.peer,
+            1 => self.peer.as_ref().ok_or_else(|| fail("unknown soft CPU"))?,
             _ => return Err(fail("unknown soft CPU")),
         };
         let ctx = runner.machine().context();
@@ -710,7 +749,10 @@ impl Cpl0BootCarrier for SoftCarrier {
     fn enter_kernel(&mut self, index: usize, entry: KernelEntry) -> Result<(), TrapError> {
         let (runner, cpuid) = match index {
             0 => (&mut self.runner, soft_cpuid_for(0)),
-            1 => (&mut self.peer, soft_cpuid_for(1)),
+            1 => (
+                self.peer.as_mut().ok_or_else(|| fail("unknown soft CPU"))?,
+                soft_cpuid_for(1),
+            ),
             _ => return Err(fail("unknown soft CPU")),
         };
         let ctx = runner.machine_mut().context_mut();
@@ -741,19 +783,21 @@ impl Cpl0BootCarrier for SoftCarrier {
                     && let Some(context) = self.custody.memory().root(mm)
                     && let Err(error) = self
                         .peer
+                        .as_mut()
+                        .ok_or_else(|| fail("unknown soft CPU"))?
                         .machine_mut()
                         .mem_mut()
                         .admit_root(context.root.address().raw())
                 {
                     return Err(fail(error.to_string()));
                 }
-                self.peer.run(None)
+                self.peer.as_mut().expect("second soft CPU").run(None)
             }
             _ => return Err(fail("unknown soft CPU")),
         };
         let stop = match index {
             0 => &self.runner.trace().stop,
-            _ => &self.peer.trace().stop,
+            _ => &self.peer.as_ref().expect("second soft CPU").trace().stop,
         };
         match exit {
             Some(SoftMachineExit::IoOut {
@@ -771,7 +815,10 @@ impl Cpl0BootCarrier for SoftCarrier {
     fn append_debug_state(&self, index: usize, detail: &mut String) {
         let runner = match index {
             0 => &self.runner,
-            1 => &self.peer,
+            1 => match self.peer.as_ref() {
+                Some(peer) => peer,
+                None => return,
+            },
             _ => return,
         };
         let ctx = runner.machine().context();

@@ -180,6 +180,10 @@ fn production_cpl0_boot_retains_separate_supervisor_and_initial_extents() {
 
 #[test]
 fn production_kvm_boot_publishes_ring_scheduled_capability() {
+    let expected_cpus = std::env::var("CARRICK_EXPOSED_CPUS")
+        .ok()
+        .map_or(2, |value| value.parse::<usize>().expect("CPU exposure"));
+    assert!(matches!(expected_cpus, 1 | 2));
     let carrier = Cpl0Carrier::boot_production(physical_inventory(), 0x20_000, None)
         .expect("production KVM boot");
     assert_eq!(
@@ -207,8 +211,11 @@ fn production_kvm_boot_publishes_ring_scheduled_capability() {
             capabilities.executors(),
             carrick_el1_abi::ThreadExecutors::RingScheduled
         );
-        assert_eq!(capabilities.cpu_count().get().get(), 2);
-        assert_eq!(capabilities.vcpu_budget().get().get(), 2);
+        assert_eq!(capabilities.cpu_count().get().get() as usize, expected_cpus);
+        assert_eq!(
+            capabilities.vcpu_budget().get().get() as usize,
+            expected_cpus
+        );
         assert_ne!(capabilities.counter_frequency().raw().get(), 0);
         assert_eq!(capabilities.process_fork(), ProcessFork::Native);
         assert_eq!(capabilities.exec_venue(), ExecVenue::NativeSuccessor);

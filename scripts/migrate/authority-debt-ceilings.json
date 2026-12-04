@@ -23,6 +23,41 @@
       "ceiling": 1
     },
     {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:impl_CarrierBackend",
+      "owner": "carrick_softcpu_aarch64_host::facade::<SoftArmCarrier as carrick_hal::carrier::CarrierBackend>",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:impl_CarrierBackend",
+      "owner": "carrick_vmm_hvf::hvf_aarch64_engine::<HvfCarrier as carrick_hal::carrier::CarrierBackend>",
+      "lane": "hvf",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:impl_CarrierBackend",
+      "owner": "carrick_vmm_kvm::cpl0_boot::<KvmX86Carrier as carrick_hal::carrier::CarrierBackend>",
+      "lane": "kvm",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:impl_CarrierBackend",
+      "owner": "carrick_vmm_kvm::kvm_aarch64_engine::<KvmArmCarrier as carrick_hal::carrier::CarrierBackend>",
+      "lane": "kvm",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:impl_CarrierBackend",
+      "owner": "carrick_vmm_soft::carrier::<SoftX86Carrier as carrick_hal::carrier::CarrierBackend>",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
       "family": "fatal_carrier_fault",
       "operation": "fatal:IPC",
       "owner": "carrick_kernel::el1_ipc::HostIpc::region",
