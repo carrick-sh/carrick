@@ -46,7 +46,7 @@ pub struct PublishedApicIds {
 
 /// The current KVM carrier admits two native CPUs. Each sender owns one
 /// request cell, so mutual invalidations never wait for a global request lock.
-pub const CPL0_CPU_COUNT: usize = 2;
+pub const CPL0_CPU_COUNT: usize = carrick_core_abi::CPL0_IMAGE_CPU_CAPACITY;
 
 pub struct ShootdownRequest {
     pub root: AtomicU64,
