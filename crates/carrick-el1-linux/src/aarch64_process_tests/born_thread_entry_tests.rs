@@ -1908,7 +1908,8 @@ fn serial_host_arm_root_fork_busy_cow_unsettled_preserves_clone_flags_across_hos
     );
 
     // 1. First fork attempt hits CowUnsettled -> PrepareService Busy -> retains
-    //    on CarrierWork (`CompletionRoute::Suspended`).
+    //    on CarrierWork (`CompletionRoute::Suspended`). Save the real trap
+    //    frame into `Aarch64ParkedContext` just like production `dispatch.rs:435`.
     let tid_word = carrick_test_support::GuestUserBuffer::from_value(0u32);
     let mut cpu = crate::sched::FakeCpu::default();
     let mut fork = carrick_el1_abi::TrapFrame::default();
@@ -1916,8 +1917,45 @@ fn serial_host_arm_root_fork_busy_cow_unsettled_preserves_clone_flags_across_hos
     fork.x[8] = 220;
     fork.x[0] = 0x0120_0011;
     fork.x[4] = tid_word.arg();
-    let route = arm_call_with_cpu(fixture, fixture.control, &mut service, &mut fork, &mut cpu)
-        .expect("Busy fork enters through production adapter");
+    let mut saved_entry = Box::new(carrick_el1_abi::Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut cpu, &fork, &mut saved_entry);
+    let counters = Box::new(carrick_el1_abi::Counters::new());
+    let cache = Box::new(carrick_el1_abi::InotifyNameCache::new());
+    let completed = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut fork,
+        &counters,
+        core::slice::from_ref(&fixture.task),
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(fixture),
+        fixture.page,
+        fixture.control,
+        Aarch64EntryContext::saved(&saved_entry),
+        fixture_ttbr0(fixture),
+        &mut service,
+        |_| core::ptr::null_mut(),
+    );
+    let route = crate::dispatch::run_owed_entry_result(
+        &mut fork,
+        &counters,
+        core::slice::from_ref(&fixture.task),
+        crate::dispatch::Zone {
+            tables: fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        },
+        completed,
+    )
+    .expect("Busy fork enters through production adapter");
     assert_eq!(
         route,
         carrick_personality_linux::dispatch::CompletionRoute::Suspended,

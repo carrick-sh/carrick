@@ -2727,6 +2727,31 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> RunningRecord<'_, C> {
             passes,
         )
     }
+
+    /// Queue the already-running record at the head for the executor, preserving
+    /// its saved register context verbatim (`Handback::Resumed`) so host
+    /// handback (`take_host_wanted`, `claim_for_host`, `resume_zone`) never
+    /// overwrites `x0` with `rec.result()`.
+    pub fn unswitch_resumed(self, passes: &OwedPasses) -> bool {
+        let record = self.record.id;
+        self.zone.unswitch_with(
+            self.slot,
+            record,
+            &SpinForever,
+            |from| {
+                self.zone.record_ref(record) == self.record
+                    && matches!(from, Claim::OnCpu { seq, .. } | Claim::OnCpuRequested { seq, .. } if seq == self.seq)
+                    && !self.zone.has_switched_wake(self.slot, record)
+            },
+            || {
+                let _ = self
+                    .zone
+                    .record(record)
+                    .store_owner_wake(Handback::Resumed, None);
+            },
+            passes,
+        )
+    }
 }
 
 /// Who performs a wake.

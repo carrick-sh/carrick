@@ -431,12 +431,15 @@ pub fn yield_current_to_host<C: EntryContext>(
     // The successful transition proves publication even if the host claims
     // the row immediately after the queue lock is released. Do not reread
     // its now independently owned custody to decide whether we handed off.
+    // `unswitch_resumed` stamps `Handback::Resumed` before publishing onto the
+    // run queue so `take_host_wanted`/`resume_zone` keep the saved `x0` intact
+    // (either a syscall return or a rewound syscall's original arg0, #3589).
     start
         .published_yield(
             source
                 .zone
                 .running_record(source.slot, record)
-                .is_some_and(|running| running.unswitch(passes)),
+                .is_some_and(|running| running.unswitch_resumed(passes)),
         )
         .ok_or(HostYieldRefusal::Unpublished)
 }
