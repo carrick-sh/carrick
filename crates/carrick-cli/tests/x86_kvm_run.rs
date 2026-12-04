@@ -2326,6 +2326,10 @@ fn mounted_static_x86_threads_first_touch_of_large_windows_takes_no_stage2_fault
 /// `GOMAXPROCS=2`. `flags` pick the shape: `-DWORKERS=0` drops the four
 /// memory-editing siblings, `-DFROM_MAIN` forks from the root's own thread.
 fn threads_vfork_exec_matches_native(flags: &[&str], run_id: &str) {
+    threads_vfork_exec_matches_native_on(flags, run_id, None);
+}
+
+fn threads_vfork_exec_matches_native_on(flags: &[&str], run_id: &str, exposed_cpus: Option<usize>) {
     if skip_without_kvm() {
         return;
     }
@@ -2345,7 +2349,16 @@ fn threads_vfork_exec_matches_native(flags: &[&str], run_id: &str) {
     assert_eq!(native.status.code(), Some(7), "native oracle");
     assert_eq!(native.stdout, b"ok=16\n", "native oracle");
 
-    let guest = run_mounted_binary(&elf, run_id, false);
+    let (guest, _) = run_mounted_binary_on(
+        &elf,
+        run_id,
+        false,
+        &empty_image_archive(),
+        None,
+        Duration::from_secs(5),
+        &[],
+        exposed_cpus,
+    );
     assert_eq!(
         (guest.status.code(), guest.stdout.as_slice()),
         (native.status.code(), native.stdout.as_slice()),
@@ -2372,6 +2385,37 @@ fn mounted_static_x86_root_vfork_exec_matches_native() {
 #[test]
 fn mounted_static_x86_thread_vfork_exec_matches_native() {
     threads_vfork_exec_matches_native(&["-DWORKERS=0"], "thread-vfork-exec");
+}
+
+/// #3585: the same thread vfork and exec on carriers of three, four and
+/// eight CPUs. Every non-boot CPU is an idle peer; a file-backed fault an
+/// idle peer above CPU 1 stops on must be served with that CPU's own task
+/// and CR3. Serving it as CPU 1's paired CPU 1's `CurrentTask` with the
+/// stopped CPU's live root, and the carrier died with `stopped forward
+/// execution mismatch: cpu 1`.
+#[test]
+fn mounted_static_x86_thread_vfork_exec_matches_native_on_three_or_more_cpus() {
+    for cpus in [3, 4, 8] {
+        threads_vfork_exec_matches_native_on(
+            &["-DWORKERS=0"],
+            &format!("thread-vfork-exec-{cpus}cpu"),
+            Some(cpus),
+        );
+    }
+}
+
+/// #3585: four siblings `pread` a host file into fresh maps beside a
+/// vforking thread, on carriers of three, four and eight CPUs: the reads'
+/// file-backed faults land on idle peers above CPU 1.
+#[test]
+fn mounted_static_x86_host_file_reads_beside_a_vfork_on_three_or_more_cpus() {
+    for cpus in [3, 4, 8] {
+        threads_vfork_exec_matches_native_on(
+            &["-DREADERS"],
+            &format!("threads-vfork-exec-readers-{cpus}cpu"),
+            Some(cpus),
+        );
+    }
 }
 
 /// A fifth thread vforks while four siblings map, touch and unmap memory.
@@ -4725,6 +4769,33 @@ fn run_mounted_binary_within(
     deadline: Duration,
     volumes: &[String],
 ) -> (std::process::Output, Option<std::path::PathBuf>) {
+    run_mounted_binary_on(
+        elf,
+        run_id,
+        json,
+        image_archive,
+        census_dir,
+        deadline,
+        volumes,
+        None,
+    )
+}
+
+/// [`run_mounted_binary_within`] on a carrier of exactly `exposed_cpus`
+/// CPUs when given: the one neutral topology source reads
+/// `CARRICK_EXPOSED_CPUS` (#3585), so a witness of a multi-CPU defect does
+/// not depend on the host's CPU count.
+#[allow(clippy::too_many_arguments)]
+fn run_mounted_binary_on(
+    elf: &std::path::Path,
+    run_id: &str,
+    json: bool,
+    image_archive: &[u8],
+    census_dir: Option<&std::path::Path>,
+    deadline: Duration,
+    volumes: &[String],
+    exposed_cpus: Option<usize>,
+) -> (std::process::Output, Option<std::path::PathBuf>) {
     let dir = tempfile::tempdir().unwrap();
     let (mut command, scoped_run_id) = mounted_run_command(
         elf,
@@ -4735,6 +4806,9 @@ fn run_mounted_binary_within(
         volumes,
         dir.path(),
     );
+    if let Some(cpus) = exposed_cpus {
+        command.env("CARRICK_EXPOSED_CPUS", cpus.to_string());
+    }
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let mut child = command
         .spawn()
