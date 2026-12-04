@@ -825,7 +825,9 @@ impl HvpatchRuntimeDirectory {
         }
         // The admission ceiling is the carrier's stamped seat count, so the
         // pool and the guest-visible stamp cannot disagree (#3598).
-        let vcpu_ceiling = authority.stamped_vcpu_budget().map_err(RuntimeError::Trap)?;
+        let vcpu_ceiling = authority
+            .stamped_vcpu_budget()
+            .map_err(RuntimeError::Trap)?;
         let ptr = carrick_vmm_hvf::read_el1_region_host_ptr();
         carrick_kernel::el1_delegation::record_el1_region_host_ptr(ptr);
         // Before any executor starts: an executor that finds no guest
