@@ -2406,101 +2406,287 @@ fn soft_cpu_runs_static_musl_hello_through_production_dispatch() {
     );
 }
 
-/// The bound on the #3352 two-thread row: a run still going after it has
+/// The bound on the #3352 thread rows: a run still going after it has
 /// accepted a thread nothing executes (the hang), so the row fails with that
 /// diagnosis instead of holding the soft carrier lock until the job timeout.
 /// It never decides a pass: a passing run ends on its own, in seconds.
 const TWO_THREAD_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// #3352: the soft carrier has only the root's executor (no sibling vCPU,
-/// #1236 M2), so a thread `clone` the guest makes (musl `pthread_create`)
-/// is served in ring as a counted `EAGAIN` and the guest sees thread
-/// creation fail, never an accepted thread that never runs. Linux runs the
-/// thread (the native oracle, on Linux arm64 hosts). Red on main as the
-/// hang: the root parks in `pthread_join` and the row fails at its bound.
-#[test]
-#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
-fn soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
-    let _carrier_lock = lock_soft_carrier_test();
+/// What a #3352 thread row's soft run ended with.
+struct ThreadRow {
+    exit_code: i32,
+    no_fault: bool,
+    stdout: String,
+    stderr: String,
+    declines: Vec<(carrick_el1_abi::LifecycleDecline, u64)>,
+    served: Vec<(u64, &'static str, u64)>,
+}
+
+/// Run the static fixture `user_elf` natively on Linux arm64 (the oracle,
+/// which must print `native_expected` and exit 0) and as the soft root
+/// through the production entry
+/// ([`carrick_softcpu_aarch64_host::run_single_process`]). A soft run still
+/// going at [`TWO_THREAD_BOUND`] is the #3352 hang: it prints the zone
+/// census and ends the binary red.
+fn run_thread_row(user_elf: Vec<u8>, tag: &'static str, native_expected: &str) -> ThreadRow {
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
         .expect("read the production EL1 ELF");
-    let user_elf = compile_static_musl_fixture("two_threads.rs", "two-threads");
     if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         let dir = tempfile::tempdir().expect("native oracle directory");
-        let path = dir.path().join("two-threads");
+        let path = dir.path().join(tag);
         carrick_test_support::executable::write_executable_mode(&path, &user_elf, 0o755);
-        let native = std::process::Command::new(&path)
-            .output()
-            .expect("run the native oracle");
+        let native_child = std::process::Command::new(&path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("start the native oracle");
+        let native_pid = native_child.id();
+        let (native_sender, native_receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = native_sender.send(native_child.wait_with_output());
+        });
+        let native = match native_receiver.recv_timeout(TWO_THREAD_BOUND) {
+            Ok(output) => output.expect("collect the native oracle output"),
+            Err(error) => {
+                // The waiter still owns the child, so its PID cannot be reused.
+                unsafe { libc::kill(native_pid as i32, libc::SIGKILL) };
+                if let Ok(Ok(output)) =
+                    native_receiver.recv_timeout(std::time::Duration::from_secs(5))
+                {
+                    println!(
+                        "{tag}: timed-out native stdout={:?} stderr={:?}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                panic!("{tag}: native oracle exceeded {TWO_THREAD_BOUND:?}: {error}");
+            }
+        };
         println!(
-            "two-threads: native status={} stdout={:?}",
+            "{tag}: native status={} stdout={:?} stderr={:?}",
             native.status,
-            String::from_utf8_lossy(&native.stdout)
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&native.stderr)
         );
         assert_eq!(
             (native.status.code(), native.stdout.as_slice()),
-            (Some(0), b"joined value=0x5a\n".as_slice()),
-            "two-threads: the native oracle runs the thread"
+            (Some(0), native_expected.as_bytes()),
+            "{tag}: the native oracle runs the threads"
+        );
+        assert!(
+            native.stderr.is_empty(),
+            "{tag}: native oracle stderr: {:?}",
+            String::from_utf8_lossy(&native.stderr)
         );
     }
     let (sender, receiver) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
     std::thread::spawn(move || {
+        let path = format!("/{tag}");
         let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
             elf_bytes: &user_elf,
-            executable_path: "/two-threads",
-            argv: vec![b"/two-threads".to_vec()],
+            executable_path: &path,
+            argv: vec![path.as_bytes().to_vec()],
             envp: Vec::new(),
             rootfs_dir: None,
             workdir: None,
             el1_elf_override: Some(&el1_elf),
-            max_syscalls: 4096,
+            max_syscalls: 16384,
         };
-        let ended = carrick_softcpu_aarch64_host::run_single_process(&config).map(|run| {
-            (
-                run.exit_code,
-                run.terminating_fault.is_none(),
-                run.stdout,
-                run.counted_enosys,
-                carrick_softcpu_aarch64_host::sample_el1_lifecycle_declines(&run.engine),
-                carrick_softcpu_aarch64_host::sample_el1_served(&run.engine),
-            )
-        });
+        let ended =
+            carrick_softcpu_aarch64_host::run_single_process(&config).map(|run| ThreadRow {
+                exit_code: run.exit_code,
+                no_fault: run.terminating_fault.is_none(),
+                stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+                declines: carrick_softcpu_aarch64_host::sample_el1_lifecycle_declines(&run.engine),
+                served: carrick_softcpu_aarch64_host::sample_el1_served(&run.engine),
+            });
         let _ = sender.send(ended);
     });
-    let ended = match receiver.recv_timeout(TWO_THREAD_BOUND) {
-        Ok(ended) => ended,
+    let row = match receiver.recv_timeout(TWO_THREAD_BOUND) {
+        Ok(ended) => ended.unwrap_or_else(|error| panic!("{tag}: the carrier failed: {error}")),
         Err(_) => {
             // The carrier thread cannot be cancelled and owns the soft
             // carrier's process-global state: end the binary, red.
             println!(
-                "two-threads: HANG: no exit after {:?}; the root waits on a thread the soft carrier never runs (#3352)",
+                "{tag}: HANG: no exit after {:?}; the root waits on a thread the soft carrier never runs (#3352)",
                 started.elapsed()
             );
+            println!("{tag}: zone census at the hang:\n{}", hang_census());
             std::process::exit(101);
         }
     };
-    let (exit_code, no_fault, stdout, counted_enosys, declines, served) =
-        ended.unwrap_or_else(|error| panic!("two-threads: the carrier failed: {error}"));
-    let stdout = String::from_utf8_lossy(&stdout).into_owned();
     println!(
-        "two-threads: exit={exit_code} no_fault={no_fault} stdout={stdout:?} elapsed={:?} declines={declines:?} counted_enosys={counted_enosys:?} el1_served={served:?}",
-        started.elapsed()
+        "{tag}: exit={} no_fault={} stdout={:?} stderr={:?} elapsed={:?} declines={:?} el1_served={:?}",
+        row.exit_code,
+        row.no_fault,
+        row.stdout,
+        row.stderr,
+        started.elapsed(),
+        row.declines,
+        row.served
     );
-    assert!(no_fault, "two-threads: guest fault");
+    assert!(
+        row.stderr.is_empty(),
+        "{tag}: soft stderr: {:?}",
+        row.stderr
+    );
+    row
+}
+
+/// The live soft carrier's in-guest zone and per-slot current-task census
+/// (the `carrick debug zonedump` rendering), plus EL1's nonzero served,
+/// forwarded and lifecycle-decline counters, read from the published EL1
+/// aperture while the hung run still owns it. Torn reads are possible; it
+/// only names the hang, never decides a row.
+fn hang_census() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let base = carrick_el1_abi::get_el1_region_host_ptr();
+    if base == 0 {
+        return "no published EL1 aperture".to_owned();
+    }
+    match carrick_kernel::el1_zone::zone() {
+        Some(zone) => {
+            let _ = zone.write_census(&mut out);
+        }
+        None => out.push_str("no carrier zone\n"),
+    }
+    // SAFETY: the hung run keeps the aperture published and mapped; this is
+    // a racy diagnostic read of its retained current-task array.
+    let tasks = unsafe {
+        core::slice::from_raw_parts(
+            (base + carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize)
+                as *const carrick_el1_abi::CurrentTask,
+            carrick_el1_abi::EL1_STACK_SLOTS as usize,
+        )
+    };
+    let _ = carrick_el1_abi::write_current_tasks_census(tasks, &mut out);
+    let counters = base + carrick_el1_abi::EL1_COUNTERS_OFFSET as usize;
+    for (name, offset, len) in [
+        (
+            "served",
+            core::mem::offset_of!(carrick_el1_abi::Counters, served),
+            512,
+        ),
+        (
+            "forwarded",
+            core::mem::offset_of!(carrick_el1_abi::Counters, forwarded),
+            512,
+        ),
+        (
+            "lifecycle_declines",
+            core::mem::offset_of!(carrick_el1_abi::Counters, lifecycle_declines),
+            carrick_el1_abi::LifecycleDecline::COUNT,
+        ),
+    ] {
+        let counts: Vec<(usize, u64)> = (0..len)
+            .filter_map(|index| {
+                // SAFETY: as above, a racy read of EL1's live counter page.
+                let count = unsafe {
+                    core::ptr::read_volatile((counters + offset + index * 8) as *const u64)
+                };
+                (count != 0).then_some((index, count))
+            })
+            .collect();
+        let _ = writeln!(out, "el1 {name}: {counts:?}");
+    }
+    out
+}
+
+/// The count of ring-served `clone` (220) calls in `row`.
+fn served_clones(row: &ThreadRow) -> u64 {
+    row.served
+        .iter()
+        .filter(|&&(nr, _, _)| nr == 220)
+        .map(|&(_, _, count)| count)
+        .sum()
+}
+
+/// The one lifecycle decline a thread row may count on the root-only soft
+/// carrier: the clone refused for want of an executor.
+fn only_executor_refusals(row: &ThreadRow) -> u64 {
+    assert!(
+        row.declines
+            .iter()
+            .all(|&(reason, _)| reason == carrick_el1_abi::LifecycleDecline::CloneNoExecutor),
+        "no lifecycle decline but the executor refusal: {:?}",
+        row.declines
+    );
+    row.declines.iter().map(|&(_, count)| count).sum()
+}
+
+/// #3352: the soft carrier has only the root's executor (no sibling vCPU,
+/// #1236 M2), so a thread `clone` the guest makes (musl `pthread_create`)
+/// is served in ring as a counted `EAGAIN` and the guest sees thread
+/// creation fail, never an accepted thread that never runs. Linux runs the
+/// thread (the native oracle, on Linux arm64 hosts). The mutant that stamps
+/// the soft carrier `RingScheduled` without an executor that adopts the
+/// birth hangs at the bound (#3352, hosted runs 47250902307/47253511299).
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let row = run_thread_row(
+        compile_static_musl_fixture("two_threads.rs", "two-threads"),
+        "two-threads",
+        "joined value=0x5a\n",
+    );
+    assert!(row.no_fault, "two-threads: guest fault");
     assert_eq!(
-        (exit_code, stdout.as_str()),
+        (row.exit_code, row.stdout.as_str()),
         (11, "spawn refused errno=11\n"),
         "two-threads: the guest sees EAGAIN from thread creation"
     );
     assert_eq!(
-        declines,
-        vec![(carrick_el1_abi::LifecycleDecline::CloneNoExecutor, 1)],
-        "two-threads: exactly one counted executor refusal, and no other decline"
+        only_executor_refusals(&row),
+        1,
+        "two-threads: exactly one counted executor refusal"
     );
-    assert!(
-        served.iter().any(|&(nr, _, count)| nr == 220 && count == 1),
-        "two-threads: the ring served the one clone (220): {served:?}"
+    assert_eq!(
+        served_clones(&row),
+        1,
+        "two-threads: the ring served the one clone (220): {:?}",
+        row.served
+    );
+}
+
+/// #3352, raw: a raw thread `clone` with no libc thread runtime
+/// (`tests/fixtures/raw_clone_threads.rs`: on Linux the first thread
+/// raw-`exit`s while the root lives and its cleared tid word wakes the
+/// root's join, a second spins while the root waits for its count, and the
+/// root `exit_group`s with the worker running). On the root-only soft
+/// carrier the first raw clone is answered `-EAGAIN` in ring, before any tid
+/// output, so the root reports it and exits 11 instead of joining a thread
+/// nothing runs. The `RingScheduled` mutant hangs here: hosted run
+/// 47253511299's census shows the clone served, the root parked on its join
+/// queue, and no zone record for the born thread.
+#[test]
+#[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
+fn soft_cpu_raw_thread_clone_without_a_sibling_executor_is_a_counted_eagain() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let row = run_thread_row(
+        compile_static_musl_fixture("raw_clone_threads.rs", "raw-clone-threads"),
+        "raw-clone-threads",
+        "first=0x5a joined=1 worker_ran=1\n",
+    );
+    assert!(row.no_fault, "raw-clone-threads: guest fault");
+    assert_eq!(
+        (row.exit_code, row.stdout.as_str()),
+        (11, "first clone=-11\n"),
+        "raw-clone-threads: the raw clone returns -EAGAIN and the root exits"
+    );
+    assert_eq!(
+        only_executor_refusals(&row),
+        1,
+        "raw-clone-threads: exactly one counted executor refusal"
+    );
+    assert_eq!(
+        served_clones(&row),
+        1,
+        "raw-clone-threads: the ring served the one clone (220): {:?}",
+        row.served
     );
 }
 
