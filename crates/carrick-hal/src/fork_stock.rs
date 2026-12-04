@@ -991,6 +991,19 @@ pub struct AdmittedForkCustody<C> {
 ///     ticket.serial = std::num::NonZeroU64::MIN;
 /// }
 /// ```
+/// A caller cannot substitute another crossing's reply record at completion.
+///
+/// ```compile_fail,E0061
+/// use carrick_hal::fork_stock::{ChildAddressTags, ForkReserveTicket, ForkStock};
+/// use carrick_el1_abi::ForkStockSettlement;
+/// fn answer_foreign<T: ChildAddressTags>(
+///     stock: &mut ForkStock<T>,
+///     ticket: ForkReserveTicket,
+///     foreign: &mut ForkStockSettlement,
+/// ) {
+///     let _ = stock.complete_reserve_custody(ticket, foreign, Ok(()));
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "complete this reserve ticket to release concurrent crossings"]
 pub struct ForkReserveTicket {
