@@ -592,10 +592,32 @@ impl CarrierRuntime {
         )
     }
 
+    /// Host exposure constrained by the EL1 carrier image and KVM's VM limit.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "aarch64",
+        feature = "platform-linux"
+    ))]
+    pub fn topology_cpu_count() -> usize {
+        usize::from(
+            carrick_hal::carrier::carrier_topology(
+                &carrick_vmm_kvm::kvm_aarch64_engine::KvmArmCarrier,
+            )
+            .cpu_count()
+            .get()
+            .get(),
+        )
+    }
+
     /// Fallback for hosts without an admitted carrier backend.
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(
+            target_os = "linux",
+            target_arch = "aarch64",
+            feature = "platform-linux"
+        )
     )))]
     pub fn topology_cpu_count() -> usize {
         carrick_kernel::kernel::scheduler::default_guest_cpu_count()
