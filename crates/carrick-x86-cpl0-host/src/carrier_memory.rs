@@ -127,6 +127,24 @@ fn inventory_page_live(
         })
 }
 
+/// Whether `owner`'s inventory still names the whole window `[gpa, gpa +
+/// len)` live as `identity`'s one mapping row (#3623): its first and last
+/// pages lie in that row, so every page between does.
+pub(crate) fn inventory_window_live(
+    authority: &dyn carrick_hal::PhysicalFrameInventory,
+    owner: carrick_hal::GuestFrameOwner,
+    identity: BackingIdentity,
+    gpa: FrameGpa,
+    len: u64,
+) -> bool {
+    len >= PAGE
+        && len.is_multiple_of(PAGE)
+        && gpa.raw().checked_add(len - PAGE).is_some_and(|last| {
+            inventory_page_live(authority, owner, identity, gpa)
+                && inventory_page_live(authority, owner, identity, FrameGpa::new(last))
+        })
+}
+
 fn error(message: impl Into<String>) -> MemoryError {
     MemoryError(message.into())
 }
@@ -1840,6 +1858,110 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             return Err(reason);
         }
         Ok(handles)
+    }
+
+    /// `mm`'s own vacated private slot of exactly `len` bytes, if it has one
+    /// (#3623): an owner-grant window whose every alias `mm` unmapped and
+    /// that no other MM holds in any way ([`SlotHolds::vacated_by`]).
+    /// Bootstrap memory, file windows, COW arena chunks, slots an inheritor
+    /// ever named and slots holding a CR3/table arena are never vacated.
+    /// The lowest such slot is chosen, so the choice does not depend on
+    /// which CPU unmapped first.
+    pub fn vacated_private(
+        &self,
+        mm: NonZeroU64,
+        len: usize,
+    ) -> Option<(BackingHandle, BackingIdentity, FrameGpa)> {
+        if self.quarantined {
+            return None;
+        }
+        self.holds
+            .held_by(key(mm))
+            .filter(|index| self.holds.vacated_by(*index, key(mm)))
+            .filter_map(|index| self.slots.get(&index))
+            .find(|slot| {
+                let extent = &slot.backing.extent;
+                let start = extent.base.raw();
+                let end = start + extent.len as u64;
+                !slot.bootstrap
+                    && !slot.arena
+                    && slot.frame_identities.is_empty()
+                    && slot.inherited_identities.is_empty()
+                    && matches!(extent.storage, ExtentStorage::Ram(_))
+                    && extent.len == len
+                    && !self
+                        .roots
+                        .values()
+                        .any(|root| (start..end).contains(&root.root.address().raw()))
+            })
+            .map(|slot| (slot.handle, slot.backing.identity, slot.backing.extent.base))
+    }
+
+    /// Take back `mm`'s vacated slot `handle` ([`Self::vacated_private`])
+    /// for a fresh private grant of `mm` (#3623): its bytes are discarded,
+    /// so every page reads zero again, as a fresh anonymous map does
+    /// (mmap(2)), and its admission and drain debts go, so the slot is held
+    /// by nothing, exactly as a newly prepared one, until the grant's
+    /// publication admits and aliases it. Its frames keep their identity:
+    /// they stayed `mm`'s, and return with its retirement.
+    ///
+    /// # Safety
+    /// The caller holds an exclusion of `mm`'s editor, so no guest edit of
+    /// `mm` runs, and every alias `mm` unlinked from the slot was retired by
+    /// a guest descriptor edit whose receipt followed its cross-CPU drain
+    /// (`execute_native_descriptor_txn`): no translation of the slot's
+    /// frames survives in any context of `mm`. The drain debts are that
+    /// drain, already acknowledged.
+    pub unsafe fn reclaim_vacated(
+        &mut self,
+        mm: NonZeroU64,
+        handle: BackingHandle,
+    ) -> Result<(), MemoryError> {
+        self.admit()?;
+        let slot = self.record(handle)?;
+        if !self.holds.vacated_by(handle.slot, key(mm)) {
+            return Err(error("reclaimed slot is not vacated by its MM"));
+        }
+        let extent = &slot.backing.extent;
+        if !matches!(extent.storage, ExtentStorage::Ram(_)) {
+            return Err(error("reclaimed slot is not private RAM"));
+        }
+        let host = extent
+            .ptr(extent.base.raw(), extent.len)
+            .ok_or_else(|| error("reclaimed slot host mapping"))?;
+        // SAFETY: `host` is this private anonymous extent's own live host
+        // mapping of exactly `len` bytes; no guest descriptor names it (the
+        // caller's contract), and the memslot stays registered: the host's
+        // next touch, or the guest's, reads a zero-filled page.
+        if unsafe { libc::madvise(host.cast(), extent.len, libc::MADV_DONTNEED) } != 0 {
+            return Err(error(format!(
+                "reclaimed slot discard: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if let Err(reason) = self.holds.reclaim(handle.slot, key(mm)) {
+            self.quarantined = true;
+            return Err(hold_error(reason));
+        }
+        Ok(())
+    }
+
+    /// Give a reclaimed slot whose grant was cancelled before any guest
+    /// descriptor named it back to `mm`, vacated again.
+    ///
+    /// # Safety
+    /// As [`Self::cancel_prepared`]: no guest descriptor named the slot.
+    pub unsafe fn restore_vacated(
+        &mut self,
+        mm: NonZeroU64,
+        handle: BackingHandle,
+    ) -> Result<(), MemoryError> {
+        self.admit()?;
+        self.record(handle)?;
+        if self.holds.is_held(handle.slot) {
+            return Err(error("restored slot is held"));
+        }
+        self.holds.admit(handle.slot, key(mm)).map_err(hold_error)
     }
 
     /// Cancel a preparation that never reached a guest edit. Any edit refusal
