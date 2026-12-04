@@ -1013,6 +1013,102 @@ fn settle_cpl0_pool_completion<
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn run_prepared_x86_cpl0_carrier<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>(
+    mut machine: C,
+    kernel_stats: Option<carrick_vmm_kvm::kvm::CarrierKernelStats>,
+    image: &carrick_mem::x86_initial_image::X86InitialImage<'_>,
+    argv: &[String],
+    env: &[String],
+    root_context: carrick_kernel::kernel::KernelContext,
+    dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
+    max_traps: usize,
+    debug_server: Option<PreparedKvmDebugServer>,
+) -> Result<RunResult, RuntimeError> {
+    {
+        let owner = root_context
+            .kernel()
+            .ipc()
+            .map_err(|e| RuntimeError::Unsupported(format!("x86 IPC authority: {e:?}")))?;
+        root_context
+            .resources()
+            .files()
+            .publish_ipc(
+                owner,
+                carrick_kernel::kernel::objects::IpcTableMapBinding::Retained(
+                    machine.custody().ipc_table_map()?,
+                ),
+            )
+            .map_err(|e| RuntimeError::Unsupported(format!("x86 IPC publication: {e:?}")))?;
+    }
+    root_context
+        .kernel()
+        .bind_initial_birth_source(machine.custody().birth_serial_source()?)
+        .map_err(|error| {
+            RuntimeError::Unsupported(format!("bind initial x86 carrier birth source: {error}"))
+        })?;
+    machine.custody_mut().bind_initial_task_identity(
+        carrick_x86_cpl0_host::cpl0_boot::InitialTaskBinding {
+            task: root_context.task().key(),
+            mm: carrick_hal::MmGeneration::new(root_context.shared().mm().id().nonzero()),
+            thread: carrick_sched_core::ThreadIdentity {
+                tid: carrick_el1_abi::El1TaskId::from_linux_tid(
+                    root_context.thread().key().tid.raw(),
+                )
+                .raw(),
+                serial: root_context.thread().key().serial.raw(),
+                mm: 0,
+                file_table: root_context.resources().files().id().raw(),
+                generation: carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL.raw(),
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 3,
+                lifecycle_page: 0,
+                control_slot: 0,
+            },
+            visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                carrick_kernel::namespace::pid::ns_visible_task_pid(root_context.task()),
+                carrick_kernel::namespace::pid::ns_visible_thread_tid(root_context.thread()),
+            )
+            .ok_or_else(|| {
+                RuntimeError::Unsupported("x86 run root has no PID-namespace identity".into())
+            })?,
+        },
+    )?;
+    let limits = carrick_x86_cpl0_host::cpl0_boot::InitialReservationLimits {
+        address: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::As),
+        data: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::Data),
+    };
+    let container = root_context.task().container();
+    let clock = container.clock();
+    let native_realtime_delta = (!clock.is_frozen()
+        && !clock.is_scaled()
+        && !clock.is_deterministic()
+        && carrick_kernel::vdso_policy::raw_clock_fast_path_allowed_for_debug())
+    .then(|| clock.realtime_offset_ns());
+    carrick_x86_cpl0_host::cpl0_boot::load_guest_mm_for_clock(
+        &mut machine,
+        image,
+        argv,
+        env,
+        limits,
+        native_realtime_delta,
+    )?;
+    run_prepared_cpl0_pool_with_debug(
+        machine,
+        root_context,
+        dispatcher,
+        max_traps,
+        debug_server,
+        kernel_stats,
+        #[cfg(feature = "kvm-pool-test-control")]
+        Cpl0PoolTestControl::default(),
+        None,
+    )
+    .map_err(|failure| failure.error)
+    .map(|outcome| outcome.run)
+}
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 fn run_prepared_kvm_pool_with_debug(
     machine: carrick_vmm_kvm::cpl0_boot::Cpl0Carrier,
     root_context: carrick_kernel::kernel::KernelContext,
@@ -1796,7 +1892,7 @@ fn prepare_host_backend(
         record_detached_scratch(id, scratch);
     }
 
-    let mut dispatcher = if plan.page.backend == ExecutionBackend::KvmX86Cpl0 {
+    let mut dispatcher = if plan.page.backend.is_x86_cpl0() {
         SyscallDispatcher::with_prepared_launch(
             Arc::clone(&plan.network),
             plan.host_resolver.as_ref(),
@@ -1850,7 +1946,7 @@ fn prepare_memory_backend(
 ) -> Result<(SyscallDispatcher, carrick_vfs::rootfs::RootFs), RuntimeError> {
     let rootfs = carrick_vfs::rootfs::RootFs::from_layer_paths(&layer_paths(spec))
         .map_err(|e| RuntimeError::FsBackend(anyhow::anyhow!("failed to compose rootfs: {e}")))?;
-    let mut dispatcher = if plan.page.backend == ExecutionBackend::KvmX86Cpl0 {
+    let mut dispatcher = if plan.page.backend.is_x86_cpl0() {
         let mut dispatcher = SyscallDispatcher::with_prepared_launch(
             Arc::clone(&plan.network),
             plan.host_resolver.as_ref(),
@@ -2071,7 +2167,7 @@ fn prepare_with_lease(
     };
 
     #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-    let kvm_debug = if plan.page.backend == ExecutionBackend::KvmX86Cpl0 {
+    let kvm_debug = if plan.page.backend.is_x86_cpl0() {
         install_kvm_debug_server(
             &dispatcher,
             &dispatcher.container().launch().carrier_scope_id,
@@ -2209,7 +2305,7 @@ impl PreparedRun {
             feature = "platform-linux",
             target_arch = "x86_64"
         ))]
-        let run = if backend == ExecutionBackend::KvmX86Cpl0 {
+        let run = if backend.is_x86_cpl0() {
             classify_run_outcome(
                 (|| {
                     let dispatcher = dispatcher;
@@ -2265,116 +2361,60 @@ impl PreparedRun {
                             )
                         },
                     )?;
-                    let extent_bytes =
-                        carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::initial_extent_bytes_for(
-                            &image, &argv, &env,
-                        )?;
-                    let mut machine =
-                        carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::boot_production_with_topology(
-                            // This per-VM facade owns only physical inventory/ID
-                            // custody. CPL0 retains Linux process and MM semantics.
-                            Arc::new(carrick_kernel::kernel::FrameInventoryAuthority::new())
-                                .physical_projection(Arc::new(
-                                    carrick_kernel::kernel::ObjectIdRegistry::new(),
-                                )),
-                            extent_bytes,
-                            carrick_kernel::kernel::continuation::ipc::host_window_backing(
-                                &dispatcher,
-                            ),
-                            carrier.kvm_x86_topology(),
-                        )?;
-                    {
-                        let owner = root_context.kernel().ipc().map_err(|e| {
-                            RuntimeError::Unsupported(format!("x86 IPC authority: {e:?}"))
-                        })?;
-                        root_context
-                            .resources()
-                            .files()
-                            .publish_ipc(
-                                owner,
-                                carrick_kernel::kernel::objects::IpcTableMapBinding::Retained(
-                                    machine.ipc_table_map()?,
-                                ),
+                    let extent_bytes = carrick_x86_cpl0_host::cpl0_boot::initial_extent_bytes_for(
+                        &image, &argv, &env,
+                    )?;
+                    // This per-VM facade owns only physical inventory/ID
+                    // custody. CPL0 retains Linux process and MM semantics.
+                    let frame_inventory =
+                        Arc::new(carrick_kernel::kernel::FrameInventoryAuthority::new())
+                            .physical_projection(Arc::new(
+                                carrick_kernel::kernel::ObjectIdRegistry::new(),
+                            ));
+                    let ipc =
+                        carrick_kernel::kernel::continuation::ipc::host_window_backing(&dispatcher);
+                    match backend {
+                        ExecutionBackend::KvmX86Cpl0 => {
+                            let machine =
+                                carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::boot_production_with_topology(
+                                    frame_inventory,
+                                    extent_bytes,
+                                    ipc,
+                                    carrier.kvm_x86_topology(),
+                                )?;
+                            let kernel_stats = machine.kernel_stats().ok();
+                            run_prepared_x86_cpl0_carrier(
+                                machine,
+                                kernel_stats,
+                                &image,
+                                &argv,
+                                &env,
+                                root_context,
+                                dispatcher,
+                                max_traps,
+                                kvm_debug,
                             )
-                            .map_err(|e| {
-                                RuntimeError::Unsupported(format!("x86 IPC publication: {e:?}"))
-                            })?;
+                        }
+                        ExecutionBackend::SoftX86Cpl0 => {
+                            let machine = carrick_vmm_soft::SoftCarrier::boot_production(
+                                frame_inventory,
+                                extent_bytes,
+                                ipc,
+                            )?;
+                            run_prepared_x86_cpl0_carrier(
+                                machine,
+                                None,
+                                &image,
+                                &argv,
+                                &env,
+                                root_context,
+                                dispatcher,
+                                max_traps,
+                                kvm_debug,
+                            )
+                        }
+                        ExecutionBackend::HvfAarch64 => unreachable!("guarded by is_x86_cpl0()"),
                     }
-                    root_context
-                        .kernel()
-                        .bind_initial_birth_source(machine.birth_serial_source()?)
-                        .map_err(|error| {
-                            RuntimeError::Unsupported(format!(
-                                "bind initial x86 carrier birth source: {error}"
-                            ))
-                        })?;
-                    machine.bind_initial_task_identity(
-                        carrick_vmm_kvm::cpl0_boot::InitialTaskBinding {
-                            task: root_context.task().key(),
-                            mm: carrick_hal::MmGeneration::new(
-                                root_context.shared().mm().id().nonzero(),
-                            ),
-                            thread: carrick_sched_core::ThreadIdentity {
-                                tid: carrick_el1_abi::El1TaskId::from_linux_tid(
-                                    root_context.thread().key().tid.raw(),
-                                )
-                                .raw(),
-                                serial: root_context.thread().key().serial.raw(),
-                                mm: 0,
-                                file_table: root_context.resources().files().id().raw(),
-                                generation:
-                                    carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL
-                                        .raw(),
-                                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                                affinity: 3,
-                                lifecycle_page: 0,
-                                control_slot: 0,
-                            },
-                            visible: carrick_vmm_kvm::cpl0_boot::VisibleRootIdentity::of_namespace(
-                                carrick_kernel::namespace::pid::ns_visible_task_pid(
-                                    root_context.task(),
-                                ),
-                                carrick_kernel::namespace::pid::ns_visible_thread_tid(
-                                    root_context.thread(),
-                                ),
-                            )
-                            .ok_or_else(|| {
-                                RuntimeError::Unsupported(
-                                    "x86 run root has no PID-namespace identity".into(),
-                                )
-                            })?,
-                        },
-                    )?;
-                    let limits = carrick_vmm_kvm::cpl0_boot::InitialReservationLimits {
-                        address: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::As),
-                        data: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::Data),
-                    };
-                    let container = root_context.task().container();
-                    let clock = container.clock();
-                    let native_realtime_delta = (!clock.is_frozen()
-                        && !clock.is_scaled()
-                        && !clock.is_deterministic()
-                        && carrick_kernel::vdso_policy::raw_clock_fast_path_allowed_for_debug())
-                    .then(|| clock.realtime_offset_ns());
-                    machine.load_guest_mm_for_clock(
-                        &image,
-                        &argv,
-                        &env,
-                        limits,
-                        native_realtime_delta,
-                    )?;
-                    run_prepared_kvm_pool_with_debug(
-                        machine,
-                        root_context,
-                        dispatcher,
-                        max_traps,
-                        kvm_debug,
-                        #[cfg(feature = "kvm-pool-test-control")]
-                        KvmPoolTestControl::default(),
-                        None,
-                    )
-                    .map_err(|failure| failure.error)
-                    .map(|outcome| outcome.run)
                 })(),
                 "failed to run x86 image",
             )
@@ -2659,6 +2699,7 @@ mod tests {
             },
             platform: BackendCapabilities::current().host_isa,
             exec_backend: ExecBackendRequest::HvPatch,
+            vcpu: carrick_spec::VcpuBackendRequest::Auto,
         }
     }
 
