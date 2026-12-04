@@ -58,6 +58,11 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
         carrick_hal::carrier::carrier_topology(&carrick_vmm_soft::carrier::SoftX86Carrier);
     assert_eq!(facts.cpu_count(), topology.cpu_count());
     assert_eq!(facts.vcpu_budget(), topology.vcpu_budget());
+    assert_eq!(
+        facts.cpu_count().get().get() as usize,
+        Cpl0BootCarrier::cpu_count(&carrier),
+        "stamped CPUs must equal the soft carrier's live vCPUs"
+    );
     {
         use carrick_guest_arch::carrier_capabilities::{
             CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,
