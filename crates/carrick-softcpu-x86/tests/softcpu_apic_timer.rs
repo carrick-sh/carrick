@@ -1490,3 +1490,212 @@ fn hotpath_integer_block_skips_simd_while_sse_block_preserves_xmm() {
     assert_eq!(got_lo, xmm0_lo + xmm1_lo);
     assert_eq!(got_hi, xmm0_hi + xmm1_hi);
 }
+
+/// The calling thread's host MXCSR.
+fn host_mxcsr() -> u32 {
+    let mut value = 0u32;
+    // SAFETY: STMXCSR stores four bytes to the local.
+    unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &mut value, options(nostack)) };
+    value
+}
+
+/// Sets the calling thread's host MXCSR and restores the default on drop.
+struct HostMxcsr;
+
+impl HostMxcsr {
+    const DEFAULT: u32 = 0x1f80;
+    /// Round-to-nearest plus denormals-are-zero.
+    const DAZ: u32 = Self::DEFAULT | 0x0040;
+    /// Round-to-nearest plus flush-to-zero.
+    const FTZ: u32 = Self::DEFAULT | 0x8000;
+    /// Control bits only: the six sticky exception flags are not compared.
+    const CONTROL: u32 = 0xffc0;
+
+    fn set(value: u32) -> Self {
+        // SAFETY: every value used here masks all SSE exceptions; the test
+        // body between `set` and drop performs no host float arithmetic.
+        unsafe { core::arch::asm!("ldmxcsr [{}]", in(reg) &value, options(nostack)) };
+        Self
+    }
+}
+
+impl Drop for HostMxcsr {
+    fn drop(&mut self) {
+        // SAFETY: restores the ABI default control word.
+        unsafe { core::arch::asm!("ldmxcsr [{}]", in(reg) &Self::DEFAULT, options(nostack)) };
+    }
+}
+
+/// Guest MXCSR: all exceptions masked, round toward zero.
+const GUEST_MXCSR_RZ: u32 = 0x1f80 | 0x6000;
+
+fn guest_xmm(machine: &SoftMachine<ApicTestMemory>, index: usize) -> (u64, u64) {
+    let at = 160 + index * 16;
+    let image = &machine.context().fxsave.0;
+    (
+        u64::from_le_bytes(image[at..at + 8].try_into().unwrap()),
+        u64::from_le_bytes(image[at + 8..at + 16].try_into().unwrap()),
+    )
+}
+
+fn set_guest_xmm(machine: &mut SoftMachine<ApicTestMemory>, index: usize, lo: u64, hi: u64) {
+    let at = 160 + index * 16;
+    let image = &mut machine.context_mut().fxsave.0;
+    image[at..at + 8].copy_from_slice(&lo.to_le_bytes());
+    image[at + 8..at + 16].copy_from_slice(&hi.to_le_bytes());
+}
+
+fn guest_mxcsr(machine: &SoftMachine<ApicTestMemory>) -> u32 {
+    u32::from_le_bytes(machine.context().fxsave.0[24..28].try_into().unwrap())
+}
+
+/// A distinct, asymmetric, high-bit pattern per XMM register half.
+fn xmm_pattern(index: usize) -> (u64, u64) {
+    let i = index as u64;
+    (
+        0x8123_4567_89ab_cd00 | i,
+        0xf0e1_d2c3_b4a5_9600 | (i << 4) | 0xf,
+    )
+}
+
+fn run_from(machine: &mut SoftMachine<ApicTestMemory>, rip: u64) {
+    machine.context_mut().rip = rip;
+    machine.context_mut().halted = false;
+    let exit = machine.run(2000).unwrap();
+    assert!(matches!(exit, SoftMachineExit::Hlt { .. }), "{exit:?}");
+}
+
+/// An integer-only block crosses the gateway (entry, a complex helper round
+/// trip, exit) without touching any FP state: the host's FP control state,
+/// the guest FXSAVE image the carrier reads at signal, fork, switch and
+/// XSAVE boundaries, and the gateway's saved host image all stay exactly as
+/// the last SIMD block left them. Each is distinct, so a gateway site that
+/// saves or restores unconditionally moves one of them.
+#[test]
+fn hotpath_integer_block_leaves_host_fp_guest_image_and_saved_host_image_untouched() {
+    // 0x00: integer loop with a complex helper per iteration.
+    //   50        push rax
+    //   58        pop rax
+    //   48 ff c9  dec rcx
+    //   75 f9     jnz -7
+    //   f4        hlt
+    // 0x40: one SIMD block.
+    //   66 0f d4 c1  paddq xmm0, xmm1
+    //   f4           hlt
+    let mut code = [0x90u8; 0x48];
+    code[..8].copy_from_slice(&[0x50, 0x58, 0x48, 0xff, 0xc9, 0x75, 0xf9, 0xf4]);
+    code[0x40..0x45].copy_from_slice(&[0x66, 0x0f, 0xd4, 0xc1, 0xf4]);
+    let (mut machine, _, _) = setup_apic_machine(0, &code);
+    for index in 0..16 {
+        let (lo, hi) = xmm_pattern(index);
+        set_guest_xmm(&mut machine, index, lo, hi);
+    }
+    machine.context_mut().fxsave.0[24..28].copy_from_slice(&GUEST_MXCSR_RZ.to_le_bytes());
+
+    // A SIMD block saves the host image (DAZ) and updates the guest image.
+    let host = HostMxcsr::set(HostMxcsr::DAZ);
+    run_from(&mut machine, CODE_VA + 0x40);
+    let host_after_simd = host_mxcsr();
+    drop(host);
+    assert_eq!(host_after_simd & HostMxcsr::CONTROL, HostMxcsr::DAZ);
+    assert_eq!(
+        machine.context().gateway_saved_host_mxcsr() & HostMxcsr::CONTROL,
+        HostMxcsr::DAZ,
+        "the SIMD block saved the host FP image"
+    );
+    let mut expected: Vec<(u64, u64)> = (0..16).map(xmm_pattern).collect();
+    expected[0] = (
+        expected[0].0.wrapping_add(expected[1].0),
+        expected[0].1.wrapping_add(expected[1].1),
+    );
+    assert_eq!(guest_xmm(&machine, 0), expected[0]);
+
+    // The integer loop runs under a third, distinct host MXCSR (FTZ).
+    machine.context_mut().gpr[reg::RCX] = 50;
+    let host = HostMxcsr::set(HostMxcsr::FTZ);
+    run_from(&mut machine, CODE_VA);
+    let host_after_integer = host_mxcsr();
+    drop(host);
+    assert_eq!(machine.context().gpr[reg::RCX], 0);
+    assert_eq!(
+        host_after_integer & HostMxcsr::CONTROL,
+        HostMxcsr::FTZ,
+        "an integer block loaded guest or stale FP state into the host"
+    );
+    assert_eq!(
+        guest_mxcsr(&machine) & HostMxcsr::CONTROL,
+        GUEST_MXCSR_RZ,
+        "an integer block stored host MXCSR into the guest image"
+    );
+    for (index, want) in expected.iter().enumerate() {
+        assert_eq!(
+            guest_xmm(&machine, index),
+            *want,
+            "an integer block stored host XMM{index} into the guest image"
+        );
+    }
+    assert_eq!(
+        machine.context().gateway_saved_host_mxcsr() & HostMxcsr::CONTROL,
+        HostMxcsr::DAZ,
+        "an integer block re-saved the host FP image"
+    );
+}
+
+/// A SIMD block swaps FP state at every gateway crossing: guest state is
+/// loaded on entry and again after a complex helper returns, the guest image
+/// is stored before the helper and on exit, and the host's FP control state
+/// is saved on entry and restored before the helper and on exit.
+#[test]
+fn hotpath_simd_block_swaps_guest_and_host_fp_at_every_gateway_crossing() {
+    //   66 0f d4 d3     paddq xmm2, xmm3
+    //   50              push rax             ; complex helper mid-block
+    //   58              pop rax
+    //   66 0f d4 e5     paddq xmm4, xmm5     ; guest state reloaded after the helper
+    //   66 0f d4 d3     paddq xmm2, xmm3
+    //   0f ae 1e        stmxcsr [rsi]        ; guest MXCSR, from the image
+    //   f4              hlt
+    let code: &[u8] = &[
+        0x66, 0x0f, 0xd4, 0xd3, 0x50, 0x58, 0x66, 0x0f, 0xd4, 0xe5, 0x66, 0x0f, 0xd4, 0xd3, 0x0f,
+        0xae, 0x1e, 0xf4,
+    ];
+    let (mut machine, data_frame, _) = setup_apic_machine(0, code);
+    for index in 0..16 {
+        let (lo, hi) = xmm_pattern(index);
+        set_guest_xmm(&mut machine, index, lo, hi);
+    }
+    machine.context_mut().fxsave.0[24..28].copy_from_slice(&GUEST_MXCSR_RZ.to_le_bytes());
+    machine.context_mut().gpr[reg::RSI] = DATA_VA + 0x800;
+
+    let host = HostMxcsr::set(HostMxcsr::FTZ);
+    run_from(&mut machine, CODE_VA);
+    let host_after = host_mxcsr();
+    drop(host);
+
+    let add = |a: (u64, u64), b: (u64, u64)| (a.0.wrapping_add(b.0), a.1.wrapping_add(b.1));
+    let mut expected: Vec<(u64, u64)> = (0..16).map(xmm_pattern).collect();
+    expected[2] = add(add(expected[2], expected[3]), expected[3]);
+    expected[4] = add(expected[4], expected[5]);
+    for (index, want) in expected.iter().enumerate() {
+        assert_eq!(
+            guest_xmm(&machine, index),
+            *want,
+            "guest XMM{index} was not live in the block or was lost at a gateway crossing"
+        );
+    }
+    assert_eq!(guest_mxcsr(&machine) & HostMxcsr::CONTROL, GUEST_MXCSR_RZ);
+    assert_eq!(
+        machine.mem().read_u32(data_frame.raw() + 0x800) & HostMxcsr::CONTROL,
+        GUEST_MXCSR_RZ,
+        "STMXCSR stored something other than the guest MXCSR"
+    );
+    assert_eq!(
+        host_after & HostMxcsr::CONTROL,
+        HostMxcsr::FTZ,
+        "the host FP control state was not restored after a SIMD block"
+    );
+    assert_eq!(
+        machine.context().gateway_saved_host_mxcsr() & HostMxcsr::CONTROL,
+        HostMxcsr::FTZ,
+        "the SIMD block did not save the host FP image on entry"
+    );
+}
