@@ -819,6 +819,14 @@ impl SoftCpuContext {
             .next_timer_deadline_tsc(self.apic_hw_enabled(), self.msrs.tsc_deadline())
     }
 
+    /// MXCSR of the host FP image the gateway last saved. Read-only
+    /// diagnostic: a block that skips the gateway's host `FXSAVE` leaves it
+    /// at the value the last SIMD block saved.
+    pub fn gateway_saved_host_mxcsr(&self) -> u32 {
+        let b = &self.host_fxsave.0;
+        u32::from_le_bytes([b[24], b[25], b[26], b[27]])
+    }
+
     /// Polls the local APIC timer (`IA32_TSC_DEADLINE` or initial-count mode) against `now_tsc()`.
     pub fn poll_apic_timer(&mut self) -> bool {
         let hw_enabled = self.apic_hw_enabled();
