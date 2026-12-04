@@ -506,7 +506,7 @@ fn effective_carrick_timeout_s(
         DeadlineOrigin::Fast
     };
     let (diagnostic_s, diagnostic_origin) = match timeout_cap_s {
-        Some(cap_s) if cap_s < adaptive_s => (cap_s, DeadlineOrigin::Cap),
+        Some(cap_s) if cap_s <= adaptive_s => (cap_s, DeadlineOrigin::Cap),
         _ => (adaptive_s, adaptive_origin),
     };
     if declared_s <= diagnostic_s {
@@ -1412,6 +1412,72 @@ mod tests {
         assert_eq!(
             effective_carrick_timeout_s(300, 5, Some(0), Some(400)).effective_s,
             300
+        );
+        // Suiteboard-style cap (fast_timeout_s == cap): caps long declared budgets
+        // without loosening shorter ones.
+        let capped = effective_carrick_timeout_s(300, 60, Some(60), Some(400));
+        assert_eq!(capped.effective_s, 60);
+        assert_eq!(capped.origin, super::DeadlineOrigin::Cap);
+        let short_declared = effective_carrick_timeout_s(30, 60, Some(60), Some(400));
+        assert_eq!(short_declared.effective_s, 30);
+        assert_eq!(short_declared.origin, super::DeadlineOrigin::Declared);
+    }
+
+    #[test]
+    fn soft_a64_run_carrick_kills_hanging_row_at_cap() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_bin = dir.path().join("fake-soft-carrick");
+        std::fs::write(&fake_bin, "#!/bin/sh\nexec sleep 5\n").expect("write script");
+        let mut perms = std::fs::metadata(&fake_bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).expect("chmod");
+
+        let rootfs = crate::native::NativeRootfs {
+            root: dir.path().to_path_buf(),
+            image_digest: format!("sha256:{}", "0".repeat(64)),
+            env: Vec::new(),
+            entrypoint: Vec::new(),
+            cmd: Vec::new(),
+            workdir: Some("/".into()),
+            ..Default::default()
+        };
+        let mut suite = crate::manifest::Suite::for_test(
+            &format!("localhost:5050/cpython-test@sha256:{}", "0".repeat(64)),
+            &["fixture-hang"],
+        );
+        suite.timeout_s = 300;
+        let lane =
+            crate::lane::Lane::SoftA64(crate::lane::LocalSoftA64Config { timeout_scale: 1.0 });
+        let el1_elf = dir.path().join("carrick-el1");
+        std::fs::write(&el1_elf, b"\x7fELF").expect("write elf");
+
+        let out = super::run_carrick(
+            &suite,
+            fake_bin.to_str().expect("utf8 path"),
+            "test-soft-a64-hang-c00",
+            &lane,
+            super::CarrickTimeoutPolicy {
+                fast_timeout_s: 1,
+                timeout_cap_s: Some(1),
+                oracle_elapsed_ms: Some(200),
+            },
+            Some(super::SoftRunContext {
+                rootfs: &rootfs,
+                el1_elf: &el1_elf,
+            }),
+        )
+        .expect("run_carrick");
+
+        assert!(out.timed_out, "hanging soft-a64 row must time out");
+        assert_eq!(out.deadline.declared_s, 300);
+        assert_eq!(out.deadline.effective_s, 1);
+        assert_eq!(out.deadline.origin, super::DeadlineOrigin::Cap);
+        assert!(
+            out.elapsed_ms < 4_000,
+            "hanging soft-a64 row must be killed near 1s cap, got {}ms",
+            out.elapsed_ms
         );
     }
 

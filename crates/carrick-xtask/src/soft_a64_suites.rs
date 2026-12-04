@@ -26,6 +26,12 @@ pub const DEFAULT_GO_SHARDS: usize = 8;
 pub const DEFAULT_CPYTHON_SHARDS: usize = 12;
 pub const DEFAULT_NODE_SHARDS: usize = 1;
 
+/// Hard per-row timeout cap (seconds) passed via `--carrick-timeout-cap-s`
+/// in `.github/workflows/soft-a64-suites.yml` (#3602). Keeps even a worst-case
+/// all-hanging shard (47 CPython rows => 47 min) well below the 180-minute
+/// shard job limit while remaining strictly `<=` every manifest `timeout_s`.
+pub const DEFAULT_ROW_TIMEOUT_CAP_S: u64 = 60;
+
 /// Completed-row ratio threshold flagged as pathological (AGENTS.md / #3535).
 pub const PATHOLOGICAL_RATIO_THRESHOLD: f64 = 5.0;
 
@@ -207,6 +213,8 @@ struct ManifestSuite {
     name: String,
     ecosystem: String,
     image: String,
+    #[serde(default)]
+    timeout_s: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,6 +225,7 @@ pub struct SuitePlan {
     pub filtered: bool,
     pub shard_count: usize,
     pub shards: Vec<usize>,
+    pub row_timeout_cap_s: u64,
     pub image_tag: String,
     pub registry_port: u16,
     pub dockerfile_dir: String,
@@ -304,6 +313,14 @@ pub fn build_plan(
     };
     let shard_count = raw_shards.min(row_count).max(1);
     let shards: Vec<usize> = (1..=shard_count).collect();
+    let row_timeout_cap_s = eco_suites
+        .iter()
+        .filter(|s| s.timeout_s > 0)
+        .map(|s| s.timeout_s)
+        .min()
+        .map_or(DEFAULT_ROW_TIMEOUT_CAP_S, |min_s| {
+            DEFAULT_ROW_TIMEOUT_CAP_S.min(min_s)
+        });
 
     Ok(SuitePlan {
         suite: eco.to_string(),
@@ -312,6 +329,7 @@ pub fn build_plan(
         filtered,
         shard_count,
         shards,
+        row_timeout_cap_s,
         image_tag: spec.image_tag.to_string(),
         registry_port: spec.registry_port,
         dockerfile_dir: spec.dockerfile_dir.to_string(),
@@ -381,6 +399,7 @@ fn run_plan(
             .and_then(|()| writeln!(file, "filtered={}", plan.filtered))
             .and_then(|()| writeln!(file, "shard_count={}", plan.shard_count))
             .and_then(|()| writeln!(file, "shards={shards_json}"))
+            .and_then(|()| writeln!(file, "row_timeout_cap_s={}", plan.row_timeout_cap_s))
             .and_then(|()| writeln!(file, "image_tag={}", plan.image_tag))
             .and_then(|()| writeln!(file, "registry_port={}", plan.registry_port))
             .and_then(|()| writeln!(file, "dockerfile_dir={}", plan.dockerfile_dir))
@@ -810,6 +829,49 @@ mod tests {
         assert_eq!(node.total_manifest_rows, 3);
         assert_eq!(node.shard_count, 1);
         assert_eq!(node.extra_build_args, "--build-arg NODE_PREBUILT=1");
+        assert_eq!(go.row_timeout_cap_s, DEFAULT_ROW_TIMEOUT_CAP_S);
+        assert_eq!(cpy.row_timeout_cap_s, DEFAULT_ROW_TIMEOUT_CAP_S);
+        assert_eq!(node.row_timeout_cap_s, DEFAULT_ROW_TIMEOUT_CAP_S);
+    }
+
+    #[test]
+    fn row_timeout_cap_never_loosens_declared_budgets_and_fits_shard_job_limit() {
+        let manifest_path = repo_manifest();
+        let raw = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        let manifest: ManifestFile = toml::from_str(&raw).expect("parse manifest");
+        const SHARD_JOB_TIMEOUT_S: u64 = 180 * 60;
+
+        for suite in [
+            LanguageSuite::Go,
+            LanguageSuite::Cpython,
+            LanguageSuite::Node,
+        ] {
+            let eco = suite.ecosystem();
+            let eco_suites: Vec<&ManifestSuite> = manifest
+                .suite
+                .iter()
+                .filter(|s| s.ecosystem == eco)
+                .collect();
+            let min_declared = eco_suites
+                .iter()
+                .map(|s| s.timeout_s)
+                .min()
+                .expect("non-empty ecosystem");
+            assert!(
+                DEFAULT_ROW_TIMEOUT_CAP_S <= min_declared,
+                "{eco}: row cap {}s must not loosen minimum declared timeout {}s",
+                DEFAULT_ROW_TIMEOUT_CAP_S,
+                min_declared
+            );
+            let plan = build_plan(&manifest_path, suite, "", None).expect("plan");
+            let avg_rows_per_shard = plan.total_manifest_rows.div_ceil(plan.shard_count) as u64;
+            assert!(
+                avg_rows_per_shard * plan.row_timeout_cap_s < SHARD_JOB_TIMEOUT_S / 2,
+                "{eco}: {} rows/shard * {}s exceeds half the shard job limit",
+                avg_rows_per_shard,
+                plan.row_timeout_cap_s
+            );
+        }
     }
 
     #[test]
