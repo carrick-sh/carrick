@@ -665,6 +665,8 @@ impl<'a> FsView<'a> {
         match action {
             ReopenAction::ByPath { target_path } => {
                 *reservation = None;
+                #[cfg(test)]
+                run_reopen_before_open_hook(self, &target_path);
                 self.open_at_path_string(
                     context,
                     registry,
@@ -845,5 +847,551 @@ impl<'a> FsView<'a> {
         }
         let n = self.pty_table().lock().controlling()?;
         Some(format!("/dev/pts/{n}"))
+    }
+}
+
+#[cfg(test)]
+type ReopenBeforeOpenHook = Box<dyn FnOnce(&FsView<'_>, &str)>;
+
+#[cfg(test)]
+thread_local! {
+    static REOPEN_BEFORE_OPEN_HOOK: std::cell::RefCell<Option<ReopenBeforeOpenHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct ReopenBeforeOpenHookGuard;
+
+#[cfg(test)]
+impl ReopenBeforeOpenHookGuard {
+    fn install(hook: impl FnOnce(&FsView<'_>, &str) + 'static) -> Self {
+        REOPEN_BEFORE_OPEN_HOOK.with(|slot| {
+            let prev = slot.borrow_mut().replace(Box::new(hook));
+            assert!(prev.is_none(), "nested reopen-before-open hook installed");
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReopenBeforeOpenHookGuard {
+    fn drop(&mut self) {
+        REOPEN_BEFORE_OPEN_HOOK.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn run_reopen_before_open_hook(fs: &FsView<'_>, target_path: &str) {
+    let hook = REOPEN_BEFORE_OPEN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(fs, target_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn proc_self_fd_reopen_detects_toctou_replacement_and_unlink_before_open() {
+        use carrick_abi::{LINUX_O_CREAT, LINUX_O_RDONLY, LINUX_O_RDWR, LINUX_O_TRUNC};
+        use carrick_vfs::rootfs::RootFs;
+        const RENAMEAT: u64 = 38;
+        const OPENAT: u64 = 56;
+        const CLOSE: u64 = 57;
+        const LSEEK: u64 = 62;
+        const READ: u64 = 63;
+        const WRITE: u64 = 64;
+        const NEWFSTATAT: u64 = 79;
+        const FSTAT: u64 = 80;
+        const SEEK_SET: u64 = 0;
+        let fdcwd = LINUX_AT_FDCWD;
+
+        let lower = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(lower.path().join("etc")).unwrap();
+        std::fs::create_dir_all(lower.path().join("tmp")).unwrap();
+        std::fs::write(
+            lower.path().join("etc/race_upper_src"),
+            b"orig-upper-body\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lower.path().join("etc/race_lower_rw"),
+            b"orig-lower-rw-body\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lower.path().join("etc/race_lower_ro"),
+            b"orig-lower-ro-body\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lower.path().join("etc/race_unlink_src"),
+            b"orig-unlink-body\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lower.path().join("etc/still_linked_trunc"),
+            b"00-lower-trunc-body",
+        )
+        .unwrap();
+
+        let upper = tempfile::tempdir().unwrap();
+        let rootfs = RootFs::from_immutable_host_dir(lower.path()).unwrap();
+        let mut dispatcher = SyscallDispatcher::with_rootfs(rootfs);
+        dispatcher.set_fs_backend(Box::new(
+            carrick_vfs::fs_backend::HostFsBackend::from_path(upper.path()).unwrap(),
+        ));
+
+        let mut memory = LinearMemory::new(0x4000, vec![0; 0x3000]);
+        let strings: [(u64, &[u8]); 14] = [
+            (0x4000, b"/etc/race_upper_src\0"),
+            (0x4040, b"/etc/race_upper\0"),
+            (0x4080, b"/tmp/repl_upper\0"),
+            (0x40c0, b"/etc/race_lower_rw\0"),
+            (0x4100, b"/tmp/repl_lower_rw\0"),
+            (0x4140, b"/etc/race_lower_ro\0"),
+            (0x4180, b"/tmp/repl_lower_ro\0"),
+            (0x41c0, b"/etc/race_unlink_src\0"),
+            (0x4200, b"/etc/race_unlink\0"),
+            (0x4240, b"/etc/still_linked_trunc\0"),
+            (0x4280, b"REPLACEMENT-MUST-SURVIVE"),
+            (0x42c0, b"LOWER-REPL-INTACT"),
+            (0x4300, b"RO-REPL-BODY"),
+            (0x4340, b"ZZ"),
+        ];
+        for (addr, bytes) in strings {
+            memory.write_bytes(addr, bytes).unwrap();
+        }
+        let proc_path_buf = 0x4400u64;
+        let stat_buf = 0x5000u64;
+        let read_buf = 0x5200u64;
+        let reporter = CompatReporter::default();
+
+        let run = |d: &mut SyscallDispatcher, m: &mut LinearMemory, nr: u64, args: [u64; 6]| match d
+            .dispatch(
+                &d.capture_one_task_context().unwrap(),
+                SyscallRequest::new(nr, SyscallArgs::from(args)),
+                m,
+                &reporter,
+            )
+            .unwrap()
+        {
+            DispatchOutcome::Returned { value } => value as i64,
+            DispatchOutcome::Errno { errno } => errno.guest_retval(),
+            other => panic!("unexpected outcome {other:?}"),
+        };
+        let path_ino = |d: &mut SyscallDispatcher, m: &mut LinearMemory, path: u64| -> u64 {
+            assert_eq!(run(d, m, NEWFSTATAT, [fdcwd, path, stat_buf, 0, 0, 0]), 0);
+            let bytes = m
+                .read_bytes(stat_buf, core::mem::size_of::<carrick_abi::LinuxStat>())
+                .unwrap();
+            <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+                .unwrap()
+                .st_ino
+        };
+        let fd_fstat_ino = |d: &mut SyscallDispatcher, m: &mut LinearMemory, fd: i64| -> u64 {
+            assert_eq!(run(d, m, FSTAT, [fd as u64, stat_buf, 0, 0, 0, 0]), 0);
+            let bytes = m
+                .read_bytes(stat_buf, core::mem::size_of::<carrick_abi::LinuxStat>())
+                .unwrap();
+            <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+                .unwrap()
+                .st_ino
+        };
+        let create_file = |d: &mut SyscallDispatcher,
+                           m: &mut LinearMemory,
+                           path: u64,
+                           body_addr: u64,
+                           body_len: usize|
+         -> u64 {
+            let fd = run(
+                d,
+                m,
+                OPENAT,
+                [
+                    fdcwd,
+                    path,
+                    LINUX_O_CREAT | LINUX_O_RDWR | LINUX_O_TRUNC,
+                    0o644,
+                    0,
+                    0,
+                ],
+            );
+            assert!(fd >= 0, "create_file open failed: {fd}");
+            assert_eq!(
+                run(
+                    d,
+                    m,
+                    WRITE,
+                    [fd as u64, body_addr, body_len as u64, 0, 0, 0]
+                ),
+                body_len as i64
+            );
+            let ino = fd_fstat_ino(d, m, fd);
+            assert_eq!(run(d, m, CLOSE, [fd as u64, 0, 0, 0, 0, 0]), 0);
+            ino
+        };
+        let read_fd = |d: &mut SyscallDispatcher, m: &mut LinearMemory, fd: i64| -> Vec<u8> {
+            let n = run(d, m, READ, [fd as u64, read_buf, 128, 0, 0, 0]);
+            assert!(n >= 0, "read({fd}) failed: {n}");
+            m.read_bytes(read_buf, n as usize).unwrap()
+        };
+        let reopen_proc_fd =
+            |d: &mut SyscallDispatcher, m: &mut LinearMemory, fd: i64, flags: u64| -> i64 {
+                let p = format!("/proc/self/fd/{fd}\0");
+                m.write_bytes(proc_path_buf, p.as_bytes()).unwrap();
+                run(d, m, OPENAT, [fdcwd, proc_path_buf, flags, 0, 0, 0])
+            };
+
+        // --- Case 1: Copied-up upper file, O_RDWR | O_TRUNC reopen, renamed over in TOCTOU window ---
+        let lower_ino_1 = path_ino(&mut dispatcher, &mut memory, 0x4000);
+        assert_eq!(
+            run(
+                &mut dispatcher,
+                &mut memory,
+                RENAMEAT,
+                [fdcwd, 0x4000, fdcwd, 0x4040, 0, 0]
+            ),
+            0
+        );
+        let fd1 = run(
+            &mut dispatcher,
+            &mut memory,
+            OPENAT,
+            [fdcwd, 0x4040, LINUX_O_RDWR, 0, 0, 0],
+        );
+        assert!(fd1 >= 0);
+        assert_eq!(fd_fstat_ino(&mut dispatcher, &mut memory, fd1), lower_ino_1);
+        let repl_ino_1 = create_file(&mut dispatcher, &mut memory, 0x4080, 0x4280, 24);
+        assert_ne!(repl_ino_1, lower_ino_1);
+
+        let fired1 = Arc::new(AtomicBool::new(false));
+        let fired1_hook = Arc::clone(&fired1);
+        let reopened1 = {
+            let _guard = ReopenBeforeOpenHookGuard::install(move |fs, target_path| {
+                assert_eq!(target_path, "/etc/race_upper");
+                fired1_hook.store(true, Ordering::SeqCst);
+                fs.fs
+                    .rootfs_vfs
+                    .rename_with_flags("/tmp/repl_upper", "/etc/race_upper", false)
+                    .expect("racing rename over /etc/race_upper must succeed");
+            });
+            reopen_proc_fd(
+                &mut dispatcher,
+                &mut memory,
+                fd1,
+                LINUX_O_RDWR | LINUX_O_TRUNC,
+            )
+        };
+        assert!(fired1.load(Ordering::SeqCst), "TOCTOU seam 1 did not fire");
+        assert!(
+            reopened1 >= 0,
+            "TOCTOU fallback reopen 1 failed: {reopened1}"
+        );
+        assert_eq!(
+            fd_fstat_ino(&mut dispatcher, &mut memory, reopened1),
+            lower_ino_1,
+            "TOCTOU reopen must return original object, not replacement"
+        );
+        assert_eq!(
+            run(
+                &mut dispatcher,
+                &mut memory,
+                WRITE,
+                [reopened1 as u64, 0x4340, 2, 0, 0, 0]
+            ),
+            2
+        );
+        // Original held fd must reflect truncation + "ZZ" write.
+        assert_eq!(
+            run(
+                &mut dispatcher,
+                &mut memory,
+                LSEEK,
+                [fd1 as u64, 0, SEEK_SET, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(read_fd(&mut dispatcher, &mut memory, fd1), b"ZZ");
+        // Replacement at /etc/race_upper must be completely untouched (neither truncated nor overwritten).
+        let repl_check_1 = run(
+            &mut dispatcher,
+            &mut memory,
+            OPENAT,
+            [fdcwd, 0x4040, LINUX_O_RDONLY, 0, 0, 0],
+        );
+        assert!(repl_check_1 >= 0);
+        assert_eq!(
+            fd_fstat_ino(&mut dispatcher, &mut memory, repl_check_1),
+            repl_ino_1
+        );
+        assert_eq!(
+            read_fd(&mut dispatcher, &mut memory, repl_check_1),
+            b"REPLACEMENT-MUST-SURVIVE",
+            "replacement file must not be truncated or overwritten across TOCTOU window"
+        );
+        for fd in [repl_check_1, reopened1, fd1] {
+            assert_eq!(
+                run(
+                    &mut dispatcher,
+                    &mut memory,
+                    CLOSE,
+                    [fd as u64, 0, 0, 0, 0, 0]
+                ),
+                0
+            );
+        }
+
+        // --- Case 2: Immutable lower RO file, O_RDWR | O_TRUNC reopen, renamed over in TOCTOU window ---
+        let lower_ino_2 = path_ino(&mut dispatcher, &mut memory, 0x40c0);
+        let fd2 = run(
+            &mut dispatcher,
+            &mut memory,
+            OPENAT,
+            [fdcwd, 0x40c0, LINUX_O_RDONLY, 0, 0, 0],
+        );
+        assert!(fd2 >= 0);
+        assert_eq!(fd_fstat_ino(&mut dispatcher, &mut memory, fd2), lower_ino_2);
+        let repl_ino_2 = create_file(&mut dispatcher, &mut memory, 0x4100, 0x42c0, 17);
+        assert_ne!(repl_ino_2, lower_ino_2);
+
+        let fired2 = Arc::new(AtomicBool::new(false));
+        let fired2_hook = Arc::clone(&fired2);
+        let reopened2 = {
+            let _guard = ReopenBeforeOpenHookGuard::install(move |fs, target_path| {
+                assert_eq!(target_path, "/etc/race_lower_rw");
+                fired2_hook.store(true, Ordering::SeqCst);
+                fs.fs
+                    .rootfs_vfs
+                    .rename_with_flags("/tmp/repl_lower_rw", "/etc/race_lower_rw", false)
+                    .expect("racing rename over /etc/race_lower_rw must succeed");
+            });
+            reopen_proc_fd(
+                &mut dispatcher,
+                &mut memory,
+                fd2,
+                LINUX_O_RDWR | LINUX_O_TRUNC,
+            )
+        };
+        assert!(fired2.load(Ordering::SeqCst), "TOCTOU seam 2 did not fire");
+        assert_eq!(
+            reopened2,
+            LINUX_EROFS.guest_retval(),
+            "writable reopen of replaced immutable lower fd must fall back to EROFS"
+        );
+        let repl_check_2 = run(
+            &mut dispatcher,
+            &mut memory,
+            OPENAT,
+            [fdcwd, 0x40c0, LINUX_O_RDONLY, 0, 0, 0],
+        );
+        assert!(repl_check_2 >= 0);
+        assert_eq!(
+            fd_fstat_ino(&mut dispatcher, &mut memory, repl_check_2),
+            repl_ino_2
+        );
+        assert_eq!(
+            read_fd(&mut dispatcher, &mut memory, repl_check_2),
+            b"LOWER-REPL-INTACT",
+            "replacement over lower path must not be truncated across TOCTOU window"
+        );
+        assert_eq!(
+            std::fs::read(lower.path().join("etc/race_lower_rw")).unwrap(),
+            b"orig-lower-rw-body\n"
+        );
+        for fd in [repl_check_2, fd2] {
+            assert_eq!(
+                run(
+                    &mut dispatcher,
+                    &mut memory,
+                    CLOSE,
+                    [fd as u64, 0, 0, 0, 0, 0]
+                ),
+                0
+            );
+        }
+
+        // --- Case 3: Immutable lower RO file, O_RDONLY reopen, renamed over in TOCTOU window ---
+        let lower_ino_3 = path_ino(&mut dispatcher, &mut memory, 0x4140);
+        let fd3 = run(
+            &mut dispatcher,
+            &mut memory,
+            OPENAT,
+            [fdcwd, 0x4140, LINUX_O_RDONLY, 0, 0, 0],
+        );
+        assert!(fd3 >= 0);
+        let repl_ino_3 = create_file(&mut dispatcher, &mut memory, 0x4180, 0x4300, 12);
+        assert_ne!(repl_ino_3, lower_ino_3);
+
+        let fired3 = Arc::new(AtomicBool::new(false));
+        let fired3_hook = Arc::clone(&fired3);
+        let reopened3 = {
+            let _guard = ReopenBeforeOpenHookGuard::install(move |fs, target_path| {
+                assert_eq!(target_path, "/etc/race_lower_ro");
+                fired3_hook.store(true, Ordering::SeqCst);
+                fs.fs
+                    .rootfs_vfs
+                    .rename_with_flags("/tmp/repl_lower_ro", "/etc/race_lower_ro", false)
+                    .expect("racing rename over /etc/race_lower_ro must succeed");
+            });
+            reopen_proc_fd(&mut dispatcher, &mut memory, fd3, LINUX_O_RDONLY)
+        };
+        assert!(fired3.load(Ordering::SeqCst), "TOCTOU seam 3 did not fire");
+        assert!(
+            reopened3 >= 0,
+            "RO TOCTOU fallback reopen failed: {reopened3}"
+        );
+        assert_eq!(
+            fd_fstat_ino(&mut dispatcher, &mut memory, reopened3),
+            lower_ino_3
+        );
+        assert_eq!(
+            read_fd(&mut dispatcher, &mut memory, reopened3),
+            b"orig-lower-ro-body\n"
+        );
+        for fd in [reopened3, fd3] {
+            assert_eq!(
+                run(
+                    &mut dispatcher,
+                    &mut memory,
+                    CLOSE,
+                    [fd as u64, 0, 0, 0, 0, 0]
+                ),
+                0
+            );
+        }
+
+        // --- Case 4: Copied-up upper file, O_RDWR | O_CREAT | O_TRUNC reopen, unlinked in TOCTOU window ---
+        let lower_ino_4 = path_ino(&mut dispatcher, &mut memory, 0x41c0);
+        assert_eq!(
+            run(
+                &mut dispatcher,
+                &mut memory,
+                RENAMEAT,
+                [fdcwd, 0x41c0, fdcwd, 0x4200, 0, 0]
+            ),
+            0
+        );
+        let fd4 = run(
+            &mut dispatcher,
+            &mut memory,
+            OPENAT,
+            [fdcwd, 0x4200, LINUX_O_RDWR, 0, 0, 0],
+        );
+        assert!(fd4 >= 0);
+
+        let fired4 = Arc::new(AtomicBool::new(false));
+        let fired4_hook = Arc::clone(&fired4);
+        let reopened4 = {
+            let _guard = ReopenBeforeOpenHookGuard::install(move |fs, target_path| {
+                assert_eq!(target_path, "/etc/race_unlink");
+                fired4_hook.store(true, Ordering::SeqCst);
+                use carrick_vfs::Vfs as _;
+                fs.fs
+                    .rootfs_vfs
+                    .unlink("/etc/race_unlink")
+                    .expect("racing unlink of /etc/race_unlink must succeed");
+            });
+            reopen_proc_fd(
+                &mut dispatcher,
+                &mut memory,
+                fd4,
+                LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_TRUNC,
+            )
+        };
+        assert!(fired4.load(Ordering::SeqCst), "TOCTOU seam 4 did not fire");
+        assert!(
+            reopened4 >= 0,
+            "TOCTOU unlink fallback reopen failed: {reopened4}"
+        );
+        assert_eq!(
+            fd_fstat_ino(&mut dispatcher, &mut memory, reopened4),
+            lower_ino_4
+        );
+        // Must NOT have recreated /etc/race_unlink via O_CREAT.
+        assert_eq!(
+            run(
+                &mut dispatcher,
+                &mut memory,
+                NEWFSTATAT,
+                [fdcwd, 0x4200, stat_buf, 0, 0, 0]
+            ),
+            LINUX_ENOENT.guest_retval()
+        );
+        for fd in [reopened4, fd4] {
+            assert_eq!(
+                run(
+                    &mut dispatcher,
+                    &mut memory,
+                    CLOSE,
+                    [fd as u64, 0, 0, 0, 0, 0]
+                ),
+                0
+            );
+        }
+
+        // --- Case 5: Still-linked lower file, O_RDWR | O_TRUNC reopen (no race) copies up + truncates ---
+        let lower_ino_5 = path_ino(&mut dispatcher, &mut memory, 0x4240);
+        let fd5 = run(
+            &mut dispatcher,
+            &mut memory,
+            OPENAT,
+            [fdcwd, 0x4240, LINUX_O_RDONLY, 0, 0, 0],
+        );
+        assert!(fd5 >= 0);
+        let reopened5 = reopen_proc_fd(
+            &mut dispatcher,
+            &mut memory,
+            fd5,
+            LINUX_O_RDWR | LINUX_O_TRUNC,
+        );
+        assert!(
+            reopened5 >= 0,
+            "still-linked lower O_RDWR|O_TRUNC reopen must copy up, got {reopened5}"
+        );
+        assert_eq!(
+            fd_fstat_ino(&mut dispatcher, &mut memory, reopened5),
+            lower_ino_5
+        );
+        assert_eq!(
+            run(
+                &mut dispatcher,
+                &mut memory,
+                WRITE,
+                [reopened5 as u64, 0x4340, 2, 0, 0, 0]
+            ),
+            2
+        );
+        let check5 = run(
+            &mut dispatcher,
+            &mut memory,
+            OPENAT,
+            [fdcwd, 0x4240, LINUX_O_RDONLY, 0, 0, 0],
+        );
+        assert!(check5 >= 0);
+        assert_eq!(
+            fd_fstat_ino(&mut dispatcher, &mut memory, check5),
+            lower_ino_5
+        );
+        assert_eq!(read_fd(&mut dispatcher, &mut memory, check5), b"ZZ");
+        assert_eq!(
+            std::fs::read(lower.path().join("etc/still_linked_trunc")).unwrap(),
+            b"00-lower-trunc-body"
+        );
+        for fd in [check5, reopened5, fd5] {
+            assert_eq!(
+                run(
+                    &mut dispatcher,
+                    &mut memory,
+                    CLOSE,
+                    [fd as u64, 0, 0, 0, 0, 0]
+                ),
+                0
+            );
+        }
     }
 }
