@@ -229,7 +229,7 @@ mod tests {
         type Image = Cpl0Image;
         const PROFILE: CarrierProfile = PROFILE;
         fn per_vm_vcpu_max(&self) -> NonZeroU32 {
-            NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN)
+            NonZeroU32::new(4).unwrap_or(NonZeroU32::MIN)
         }
     }
     struct El1;
@@ -239,6 +239,13 @@ mod tests {
         fn per_vm_vcpu_max(&self) -> NonZeroU32 {
             NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN)
         }
+    }
+
+    #[test]
+    fn image_cpu_exposure_does_not_consume_spare_executor_budget() {
+        let topology = carrier_topology(&Cpl0);
+        assert_eq!(topology.cpu_count().get().get(), 2);
+        assert_eq!(topology.vcpu_budget().get().get(), 4);
     }
 
     #[test]
