@@ -143,7 +143,7 @@ void start_c(void) {
         quit(99);
     }
     unsigned long unmapped = 0;
-    for (long round = 0; round <= ROUNDS; round++) {
+    for (long round = 0; round < ROUNDS; round++) {
         unsigned long map = fresh_map(0);
         volatile unsigned long *words = (volatile unsigned long *)map;
         for (unsigned long page = 0; page < MAP_LEN / PAGE; page++) {

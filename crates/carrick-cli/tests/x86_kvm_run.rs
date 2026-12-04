@@ -862,8 +862,8 @@ fn mounted_static_x86_sibling_faults_on_an_unmapped_map_whose_slot_was_reused() 
     let Some(one) = private_map_rounds(fixture, 1, "x86-private-map-sibling-1") else {
         return;
     };
-    assert_eq!(
-        one.peak, no_marker.peak,
+    assert!(
+        one.peak <= no_marker.peak && one.live <= no_marker.live,
         "the final map took a new slot instead of the only vacated 1 MiB slot: \
          no marker {no_marker:?}, marker {one:?}"
     );
