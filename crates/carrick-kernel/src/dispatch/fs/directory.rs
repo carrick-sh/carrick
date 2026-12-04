@@ -618,6 +618,16 @@ impl<'a> FsView<'a> {
                 && (!self.native_rename_source_supported(&resolved_old)
                     || !self.native_rename_source_supported(&resolved_new))
             {
+                // An effect-free verdict (EXDEV for a lower-backed
+                // directory) needs no name publication: answer it on every
+                // caller. Only a swap that would move entries stays refused.
+                if let Err(errno) = self
+                    .fs
+                    .rootfs_vfs
+                    .exchange_admission(&resolved_old, &resolved_new)
+                {
+                    return Ok(DispatchOutcome::errno(errno));
+                }
                 return Ok(DispatchOutcome::errno(carrick_abi::LINUX_ENOSYS));
             }
             return match self.fs.rootfs_vfs.exchange_with_flags_and_publish(
@@ -696,7 +706,25 @@ impl<'a> FsView<'a> {
             && self.layered_lstat(&resolved_old).is_ok()
             && !self.native_rename_source_supported(&resolved_old)
         {
-            return Ok(DispatchOutcome::errno(carrick_abi::LINUX_ENOSYS));
+            // A native caller cannot publish a directory move into the task's
+            // cwd and open-name index, but every effect-free verdict (EXDEV
+            // for a lower-backed directory, ENOTDIR, EEXIST, ...) is the same
+            // answer the full path gives under the same admission (#3577).
+            return Ok(
+                match self
+                    .fs
+                    .rootfs_vfs
+                    .rename_admission(&resolved_old, &resolved_new, no_replace)
+                {
+                    Ok(carrick_vfs::vfs::rootfs::RenameAdmission::SameObject) => {
+                        DispatchOutcome::Returned { value: 0 }
+                    }
+                    Ok(carrick_vfs::vfs::rootfs::RenameAdmission::Moves) => {
+                        DispatchOutcome::errno(carrick_abi::LINUX_ENOSYS)
+                    }
+                    Err(errno) => DispatchOutcome::errno(errno),
+                },
+            );
         }
         // Renaming OVER an OVERRIDABLE single-file injection (/etc/services,
         // /etc/resolv.conf) DETACHES it: the read-only synthetic mount would
