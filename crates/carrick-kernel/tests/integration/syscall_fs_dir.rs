@@ -2177,3 +2177,184 @@ fn renameat_of_lower_directory_answers_exdev_and_keeps_children_in_layered_root(
     assert_eq!(exists(&mut run, 0x4240), 0);
     assert_eq!(exists(&mut run, 0x4200), -2);
 }
+
+/// #3590: renaming a lower file in the layered host root (same directory,
+/// across directories, and over an existing lower file) returns 0, preserves
+/// the content, mode, and guest `st_ino` (via both `newfstatat` and `fstat`),
+/// and makes the old name `ENOENT` without mutating the immutable lower.
+#[test]
+fn renameat_of_lower_file_keeps_content_and_inode_in_layered_root() {
+    const RENAMEAT: u64 = 38;
+    const OPENAT: u64 = 56;
+    const READ: u64 = 63;
+    const CLOSE: u64 = 57;
+    const NEWFSTATAT: u64 = 79;
+    const FSTAT: u64 = 80;
+    let fdcwd = LINUX_AT_FDCWD as u64;
+    let lower = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(lower.path().join("etc")).unwrap();
+    std::fs::create_dir_all(lower.path().join("usr/share/base-files")).unwrap();
+    std::fs::create_dir_all(lower.path().join("tmp")).unwrap();
+    std::fs::write(lower.path().join("etc/debian_version"), b"13.8\n").unwrap();
+    std::fs::write(
+        lower.path().join("usr/share/base-files/profile"),
+        b"profile-body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lower.path().join("usr/share/base-files/src_over"),
+        b"winner-body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lower.path().join("usr/share/base-files/dst_over"),
+        b"loser-body\n",
+    )
+    .unwrap();
+    let upper = tempfile::tempdir().unwrap();
+    let rootfs = RootFs::from_immutable_host_dir(lower.path()).unwrap();
+    let mut dispatcher = SyscallDispatcher::with_rootfs(rootfs);
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(upper.path()).unwrap(),
+    ));
+
+    let mut memory = LinearMemory::new(0x4000, vec![0; 0x2000]);
+    let strings: [(u64, &[u8]); 7] = [
+        (0x4000, b"/etc/debian_version\0"),
+        (0x4040, b"/etc/dv2\0"),
+        (0x4080, b"/usr/share/base-files/profile\0"),
+        (0x40c0, b"/tmp/profile.moved\0"),
+        (0x4100, b"/usr/share/base-files/src_over\0"),
+        (0x4140, b"/usr/share/base-files/dst_over\0"),
+        (0x4180, b"/etc/dv3\0"),
+    ];
+    for (address, bytes) in strings {
+        memory.write_bytes(address, bytes).unwrap();
+    }
+    let stat_buf = 0x5000u64;
+    let read_buf = 0x5200u64;
+    let reporter = CompatReporter::default();
+    let run = |d: &mut SyscallDispatcher, m: &mut LinearMemory, nr: u64, args: [u64; 6]| match d
+        .dispatch(
+            &d.capture_one_task_context().unwrap(),
+            SyscallRequest::new(nr, SyscallArgs::from(args)),
+            m,
+            &reporter,
+        )
+        .unwrap()
+    {
+        DispatchOutcome::Returned { value } => value as i64,
+        DispatchOutcome::Errno { errno } => errno.guest_retval(),
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    let read_stat =
+        |d: &mut SyscallDispatcher, m: &mut LinearMemory, path: u64| -> (i64, u64, i64) {
+            let rc = run(d, m, NEWFSTATAT, [fdcwd, path, stat_buf, 0, 0, 0]);
+            if rc != 0 {
+                return (rc, 0, 0);
+            }
+            let bytes = m
+                .read_bytes(stat_buf, core::mem::size_of::<carrick_abi::LinuxStat>())
+                .unwrap();
+            let st =
+                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes).unwrap();
+            (0, st.st_ino, st.st_size)
+        };
+    let read_all = |d: &mut SyscallDispatcher, m: &mut LinearMemory, path: u64| -> (Vec<u8>, u64) {
+        let fd = run(d, m, OPENAT, [fdcwd, path, 0, 0, 0, 0]);
+        assert!(fd >= 0, "open failed: {fd}");
+        assert_eq!(run(d, m, FSTAT, [fd as u64, stat_buf, 0, 0, 0, 0]), 0);
+        let bytes = m
+            .read_bytes(stat_buf, core::mem::size_of::<carrick_abi::LinuxStat>())
+            .unwrap();
+        let fstat_ino = <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+            .unwrap()
+            .st_ino;
+        let n = run(d, m, READ, [fd as u64, read_buf, 128, 0, 0, 0]);
+        assert!(n >= 0, "read failed: {n}");
+        let body = m.read_bytes(read_buf, n as usize).unwrap();
+        assert_eq!(run(d, m, CLOSE, [fd as u64, 0, 0, 0, 0, 0]), 0);
+        (body, fstat_ino)
+    };
+
+    // 1. Same directory.
+    let (rc, ino1, sz1) = read_stat(&mut dispatcher, &mut memory, 0x4000);
+    assert_eq!(rc, 0);
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            RENAMEAT,
+            [fdcwd, 0x4000, fdcwd, 0x4040, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(read_stat(&mut dispatcher, &mut memory, 0x4000).0, -2);
+    let (rc, ino1_after, sz1_after) = read_stat(&mut dispatcher, &mut memory, 0x4040);
+    assert_eq!((rc, ino1_after, sz1_after), (0, ino1, sz1));
+    let (body1, fstat_ino1) = read_all(&mut dispatcher, &mut memory, 0x4040);
+    assert_eq!(body1, b"13.8\n");
+    assert_eq!(fstat_ino1, ino1);
+
+    // Subsequent rename of the now-upper file preserves the original lower st_ino.
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            RENAMEAT,
+            [fdcwd, 0x4040, fdcwd, 0x4180, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(read_stat(&mut dispatcher, &mut memory, 0x4180).1, ino1);
+
+    // 2. Across directories.
+    let (rc, ino2, sz2) = read_stat(&mut dispatcher, &mut memory, 0x4080);
+    assert_eq!(rc, 0);
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            RENAMEAT,
+            [fdcwd, 0x4080, fdcwd, 0x40c0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(read_stat(&mut dispatcher, &mut memory, 0x4080).0, -2);
+    let (rc, ino2_after, sz2_after) = read_stat(&mut dispatcher, &mut memory, 0x40c0);
+    assert_eq!((rc, ino2_after, sz2_after), (0, ino2, sz2));
+    let (body2, fstat_ino2) = read_all(&mut dispatcher, &mut memory, 0x40c0);
+    assert_eq!(body2, b"profile-body\n");
+    assert_eq!(fstat_ino2, ino2);
+
+    // 3. Over an existing lower file.
+    let (rc, ino3, sz3) = read_stat(&mut dispatcher, &mut memory, 0x4100);
+    assert_eq!(rc, 0);
+    let (rc_old_dst, ino_old_dst, _) = read_stat(&mut dispatcher, &mut memory, 0x4140);
+    assert_eq!(rc_old_dst, 0);
+    assert_ne!(ino3, ino_old_dst);
+    assert_eq!(
+        run(
+            &mut dispatcher,
+            &mut memory,
+            RENAMEAT,
+            [fdcwd, 0x4100, fdcwd, 0x4140, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(read_stat(&mut dispatcher, &mut memory, 0x4100).0, -2);
+    let (rc, ino3_after, sz3_after) = read_stat(&mut dispatcher, &mut memory, 0x4140);
+    assert_eq!((rc, ino3_after, sz3_after), (0, ino3, sz3));
+    let (body3, fstat_ino3) = read_all(&mut dispatcher, &mut memory, 0x4140);
+    assert_eq!(body3, b"winner-body\n");
+    assert_eq!(fstat_ino3, ino3);
+
+    // Lower directory on disk is untouched.
+    assert!(lower.path().join("etc/debian_version").exists());
+    assert!(lower.path().join("usr/share/base-files/profile").exists());
+    assert!(lower.path().join("usr/share/base-files/src_over").exists());
+    assert_eq!(
+        std::fs::read(lower.path().join("usr/share/base-files/dst_over")).unwrap(),
+        b"loser-body\n"
+    );
+}
