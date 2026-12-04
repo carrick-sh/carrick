@@ -2,9 +2,18 @@
 // read the soft CPU's context image: FXSAVE/XSAVE, signal delivery and
 // return, fork, and thread switches (#3609, #3632).
 //
+// -DONLY=<n> runs one boundary alone (1 FXSAVE/XSAVE, 2 signal, 3 fork,
+// 4 thread switch), so each boundary is its own witness; the default runs
+// all four in one process.
+//
 // Built with -mno-sse so the compiler never touches XMM/MXCSR itself: every
 // SIMD instruction is in the assembly routines below, and everything between
 // them is integer-only translated blocks.
+
+#ifndef ONLY
+#define ONLY 0
+#endif
+#define RUN(stage) (ONLY == 0 || ONLY == (stage))
 
 typedef unsigned long u64;
 typedef unsigned int u32;
@@ -244,9 +253,11 @@ void _start_c(void) {
     u64 want[32], got[32];
     u32 mxcsr = GUEST_MXCSR;
 
-    // A: integer blocks, then the FXSAVE and XSAVE instruction boundaries.
-    pattern(want, 1);
     mxcsr_load(&mxcsr);
+
+    // A: integer blocks, then the FXSAVE and XSAVE instruction boundaries.
+    if (RUN(1)) {
+    pattern(want, 1);
     xmm_load(want);
     integer_work(2000);
     fx_save(fx_area);
@@ -256,8 +267,10 @@ void _start_c(void) {
     if ((xs_area[512] & 2) == 0 || !image_has(xs_area, want)) die(102);
     xmm_store(got);
     if (!same(want, got) || !mxcsr_is_guest()) die(103);
+    }
 
     // B: signal delivery reads the image; sigreturn writes it back.
+    if (RUN(2)) {
     struct kernel_sigaction sa;
     sa.handler = on_signal;
     sa.flags = 0x04000004ul; /* SA_SIGINFO | SA_RESTORER */
@@ -278,8 +291,10 @@ void _start_c(void) {
     want[7] = SIG_PATCH_HI;
     if (!same(want, got)) die(113);
     if (!mxcsr_is_guest()) die(114);
+    }
 
     // C: fork copies the image; parent and child then diverge.
+    if (RUN(3)) {
     pattern(want, 3);
     xmm_load(want);
     integer_work(500);
@@ -298,8 +313,10 @@ void _start_c(void) {
     if (status != 0) die(122);
     xmm_store(got);
     if (!same(want, got) || !mxcsr_is_guest()) die(123);
+    }
 
     // D: three threads with distinct state share two CPUs.
+    if (RUN(4)) {
     for (u64 owner = 0x11; owner < 0x11 + THREADS - 1; owner++) spawn(owner);
     __atomic_store_n(&start_gate, 1, __ATOMIC_RELEASE);
     thread_body(0x10);
@@ -310,6 +327,7 @@ void _start_c(void) {
         if (rc != 0 && rc != -11) die(130);
     }
     if (__atomic_load_n(&thread_bad, __ATOMIC_ACQUIRE) != 0) die(131);
+    }
 
     sc(1, 1, (long)"ok", 2, 0, 0, 0);
     die(7);
