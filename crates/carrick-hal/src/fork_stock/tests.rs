@@ -261,7 +261,7 @@ fn exec_cannot_publish_the_child_mm_held_by_a_reserve_ticket() {
         unsafe { El1MmHandle::from_admitted_owner(CARRIER, mm(302), NonZeroU64::new(9).unwrap()) };
     assert!(matches!(
         stock.replace_root_for_exec_with_tag(parent(), successor, page(0x90_0000), (), ()),
-        Err((ForkStockServiceError::InvalidRecord, ()))
+        Err((ForkStockServiceError::InvalidExecTarget, ()))
     ));
     stock.complete_reserve_custody(ticket, Ok(())).unwrap();
     assert!(

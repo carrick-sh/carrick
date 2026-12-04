@@ -2379,6 +2379,11 @@ fn service_native_exec_adopt(
         };
         match replaced {
             Ok(receipt) => receipt,
+            Err((carrick_hal::fork_stock::ForkStockServiceError::InvalidExecTarget, _)) => {
+                return Err(TrapError::Hypervisor(
+                    "exec successor names an in-flight fork child MM".into(),
+                ));
+            }
             Err((_error, _physical)) => {
                 request.refuse();
                 return Ok(refused);

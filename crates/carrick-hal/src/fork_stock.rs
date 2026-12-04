@@ -366,6 +366,9 @@ pub enum ForkStockServiceError {
     LoanMismatch,
     ExposedDirtyTable,
     InvalidRecord,
+    /// Exec named an in-flight fork child's MM, which has no runnable task.
+    /// This is a broken owner invariant; carriers must end the run.
+    InvalidExecTarget,
     MemoryAccessFailed,
     Asid(AsidError),
     /// Quarantined stock is waiting, but the carrier holds no zone
@@ -2899,7 +2902,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             // never a guest wait on the fork ticket.
             return refuse(
                 &mut self.tags,
-                ForkStockServiceError::InvalidRecord,
+                ForkStockServiceError::InvalidExecTarget,
                 successor_physical,
             );
         }
