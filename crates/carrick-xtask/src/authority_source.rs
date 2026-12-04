@@ -2972,7 +2972,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                     let prefix_name = &module[..at];
                     let suffix = &module[at..];
                     let mut alias_keys = vec![prefix_name.to_owned()];
-                    let mut parent = scope;
+                    let mut parent = scope.as_str();
                     loop {
                         alias_keys.push(format!("{parent}::{prefix_name}"));
                         let Some((outer, _)) = parent.rsplit_once("::") else {
@@ -2984,7 +2984,9 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                         let Some(targets) = self.census.aliases.get(&key) else {
                             continue;
                         };
-                        let alias_scope = key.rsplit_once("::").map_or(scope, |(scope, _)| scope);
+                        let alias_scope = key
+                            .rsplit_once("::")
+                            .map_or(scope.as_str(), |(scope, _)| scope);
                         for target in targets {
                             if let syn::Type::Path(path) = target
                                 && path.qself.is_none()
