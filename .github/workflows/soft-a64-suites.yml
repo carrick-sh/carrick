@@ -42,9 +42,20 @@ on:
         required: false
         default: ""
         type: string
+      timeout_scale:
+        description: Carrick timeout multiplier for soft-a64 (--local-timeout-scale; must be > 1.0)
+        required: false
+        default: "2.0"
+        type: string
+      debug_panic_after_rows:
+        description: Diagnostic known-answer hook: panic a shard after N streamed rows (empty disables)
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 # Worker-controlled code (the `ref` under test, including its local actions
 # and scripts) runs here, and a workflow_dispatch on main may write the
@@ -193,6 +204,8 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ needs.prepare.outputs.shard_count }}
           IMAGE_PIN: ${{ needs.prepare.outputs.image_pin }}
+          TIMEOUT_SCALE: ${{ inputs.timeout_scale }}
+          CARRICK_CONFORMANCE_DEBUG_PANIC_AFTER_ROWS: ${{ inputs.debug_panic_after_rows }}
         run: |
           set -euo pipefail
           chmod +x soft-a64-prep/bin/*
@@ -211,15 +224,13 @@ jobs:
               [ -n "$row" ] && suite_flags+=(--suite "$row")
             done < soft-a64-prep/rows.txt
           fi
-          shard_flags=()
-          if [ "$SHARD_COUNT" -gt 1 ]; then
-            shard_flags+=(--shard "${SHARD}/${SHARD_COUNT}")
-          fi
 
           out_jsonl="shard-out/shard-${SHARD}.jsonl"
+          sentinel="shard-out/shard-${SHARD}.sentinel.json"
           status=0
           soft-a64-prep/bin/carrick-conformance \
             --lane soft-a64 \
+            --local-timeout-scale "$TIMEOUT_SCALE" \
             --carrick-bin soft-a64-prep/bin/carrick \
             --el1-elf soft-a64-prep/bin/carrick-el1 \
             --soft-rootfs-map soft-a64-prep/rootfs-map.json \
@@ -233,13 +244,15 @@ jobs:
             --runs 1 \
             --ecosystem "$SUITE" \
             "${suite_flags[@]}" \
-            "${shard_flags[@]}" \
+            --shard "${SHARD}/${SHARD_COUNT}" \
             --jsonl "$out_jsonl" \
             > "shard-out/shard-${SHARD}.log" 2>&1 || status=$?
           cat "shard-out/shard-${SHARD}.log"
-          # Divergent/hung rows are data (exit 1); fail only if no report was produced.
-          if [ ! -s "$out_jsonl" ]; then
-            echo "shard ${SHARD}/${SHARD_COUNT} produced no JSONL report (exit $status)" >&2
+          # Divergent/hung rows are data (exit 1) when the shard wrote its terminal
+          # sentinel. A panic, OOM, or abnormal exit without a sentinel MUST fail
+          # the shard job (conclusion=failure) so merge reports shard_crash.
+          if [ ! -s "$out_jsonl" ] || [ ! -s "$sentinel" ] || { [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; }; then
+            echo "shard ${SHARD}/${SHARD_COUNT} exited abnormally (exit $status, jsonl=$([ -s "$out_jsonl" ] && echo ok || echo missing), sentinel=$([ -s "$sentinel" ] && echo ok || echo missing))" >&2
             exit "${status:-1}"
           fi
       - uses: actions/upload-artifact@v4
@@ -274,24 +287,37 @@ jobs:
           CARRICK_SHA256: ${{ needs.prepare.outputs.carrick_sha256 }}
           IMAGE_PIN: ${{ needs.prepare.outputs.image_pin }}
           TOTAL_MANIFEST_ROWS: ${{ needs.prepare.outputs.total_manifest_rows }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           chmod +x soft-a64-prep/bin/*
           mkdir -p results
-          if [ "$SHARD_COUNT" -gt 1 ]; then
-            merge_status=0
-            soft-a64-prep/bin/carrick-conformance \
-              --merge-shards shard-in/shard-*.jsonl \
-              --jsonl results/merged.jsonl || merge_status=$?
-            # --merge-shards exits 1 when merged reports include gating/divergent
-            # rows (data), after writing results/merged.jsonl; missing or
-            # mismatched shards fail before writing the file.
-            if [ ! -s results/merged.jsonl ]; then
-              echo "shard merge failed to produce results/merged.jsonl (exit $merge_status)" >&2
-              exit "${merge_status:-1}"
-            fi
-          else
-            cp shard-in/shard-1.jsonl results/merged.jsonl
+          shopt -s nullglob
+          shard_files=(shard-in/shard-*.jsonl)
+          if [ "${#shard_files[@]}" -eq 0 ]; then
+            echo "no shard JSONL files were uploaded" >&2
+            exit 1
+          fi
+          cancelled_flags=()
+          while IFS= read -r idx; do
+            [ -n "$idx" ] && cancelled_flags+=(--cancelled-shard "$idx")
+          done < <(
+            gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
+              --jq '.jobs[] | select(.conclusion == "cancelled") | .name | capture("^shard (?<i>[0-9]+)/[0-9]+ ") | .i'
+          )
+          merge_status=0
+          soft-a64-prep/bin/carrick-conformance \
+            --allow-partial-shards \
+            "${cancelled_flags[@]}" \
+            --merge-shards "${shard_files[@]}" \
+            --jsonl results/merged.jsonl || merge_status=$?
+          # --merge-shards exits 1 when merged reports include gating/divergent
+          # rows (data), after writing results/merged.jsonl; missing or
+          # mismatched headers fail before writing the file.
+          if [ ! -s results/merged.jsonl ]; then
+            echo "shard merge failed to produce results/merged.jsonl (exit $merge_status)" >&2
+            exit "${merge_status:-1}"
           fi
           soft-a64-prep/bin/carrick-xtask soft-a64-suites render-table \
             --jsonl results/merged.jsonl \
