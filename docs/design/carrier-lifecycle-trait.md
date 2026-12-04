@@ -372,10 +372,10 @@ pub fn stamp_carrier_capabilities<B: CarrierBackend>(
 ```
 
 - `carrier_topology` is the **only** place a guest CPU count is computed.
-  It takes `carrick_host::host_facts::logical_cpu_count()`, which already
-  applies `CARRICK_EXPOSED_CPUS`, and clamps it to one `MAX_GUEST_CPUS` and
-  to the image's `CPU_CAPACITY`. The budget derives from the count and
-  `per_vm_vcpu_max` by one rule. `carrick-hal` already depends on
+  It takes explicit `CARRICK_EXPOSED_CPUS` when present, otherwise the image's
+  fixed default or the host logical count, and clamps it to `MAX_GUEST_CPUS`,
+  the image's `CPU_CAPACITY`, and `per_vm_vcpu_max`. The stamped budget equals
+  that resulting seat count. `carrick-hal` already depends on
   `carrick-host` and `carrick-guest-arch`, so no new crate edge is needed.
 - The scheduling policy is built *from* the topology
   (`GuestCpuPolicy::new(topology.cpu_count())`), not the reverse. The
@@ -422,8 +422,9 @@ guest-arch`) and still leave the rule callable by backends. It is withdrawn.
      Both take measured or compiled inputs. `CarrierImage` is sealed in
      `carrick-hal`, so the image capacity is not a backend choice. A backend
      cannot supply a count or a record. It reports one value,
-     `per_vm_vcpu_max`. That is a host measurement which only bounds the
-     vCPU *budget*, never the CPU count.
+     `per_vm_vcpu_max`. That host measurement only clamps the topology's
+     seat count. It is never stamped as a budget. A separate host vCPU
+     admission ceiling may still permit spare executors above guest seats.
 2. **The lower primitive is `unsafe` and ratcheted.**
    - In `carrick-guest-arch`, the record's safe four-fact `new` is removed.
      It is replaced by `pub unsafe fn from_parts_unchecked(..)`, whose

@@ -61,30 +61,33 @@ fn planted_capability_mint_is_attributed_to_its_production_owner() {
 
 #[test]
 fn cross_brand_slot_from_raw_is_a_capability_mint() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = source_fixture();
     let src = temp.path().join("crates/carrick-vmm-kvm/src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(
         src.join("lib.rs"),
-        "pub fn planted(raw: &RawCarrierCapabilitiesSlot) { let _ = unsafe { CarrierCapabilitiesSlot::<KvmArmCarrier>::from_raw(raw) }; }\n",
+        "use carrick_hal::carrier::CarrierCapabilitiesSlot as Branded;\n\
+         pub fn planted(raw: &RawCarrierCapabilitiesSlot) { let _ = unsafe { CarrierCapabilitiesSlot::<KvmArmCarrier>::from_raw(raw) }; }\n\
+         pub fn aliased(raw: &RawCarrierCapabilitiesSlot) { let _ = unsafe { Branded::<KvmArmCarrier>::from_raw(raw) }; }\n",
     )
     .unwrap();
+    std::fs::remove_file(temp.path().join("Cargo.toml")).unwrap();
+    std::fs::remove_file(temp.path().join("Cargo.lock")).unwrap();
+    fixture_manifests(temp.path());
     let census = load_census(temp.path()).unwrap();
     assert!(census.capability_mints.iter().any(|site| {
         site.owner == "carrick_vmm_kvm::planted"
             && site.operation == "carrier_capability_mint:slot_from_raw"
             && site.lane == Lane::Kvm
     }));
-    let error = carrick_xtask::authority_debt::verify_source(
-        temp.path(),
-        tools_root(),
-        &AuthorityDebtCeilings {
-            schema: 1,
-            counters: vec![],
-        },
-    )
-    .unwrap_err()
-    .to_string();
+    assert!(census.capability_mints.iter().any(|site| {
+        site.owner == "carrick_vmm_kvm::aliased"
+            && site.operation == "carrier_capability_mint:slot_from_raw"
+    }));
+    let error =
+        carrick_xtask::authority_debt::verify_source(temp.path(), tools_root(), &ceilings(1))
+            .unwrap_err()
+            .to_string();
     assert!(
         error.contains("unknown authority API/owner cohort"),
         "{error}"
