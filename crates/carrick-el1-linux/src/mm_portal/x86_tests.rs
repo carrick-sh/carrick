@@ -510,6 +510,90 @@ fn x86_owner_fork_arm_and_abort(shape: X86ForkLeaf) {
     );
 }
 
+/// #3623 on x86: the census sizes the fork from the parent's tables while
+/// the editor is held, the stock crossing releases it, and a sibling's
+/// fault links a new page table and a present leaf without moving the
+/// parent's generation or operation sequence. Prepare finds the grown
+/// tables: contention, so the fork reruns from a fresh census, never ENOMEM.
+#[test]
+fn x86_owner_fork_reruns_when_a_sibling_fault_grew_the_parent_tables_after_census() {
+    use carrick_el1_abi::{
+        PortalForkRequest, PortalForkTableArena, PortalOperation, ReservationMm,
+    };
+    let mut region = Region::new();
+    region.add_bank();
+    let spaces = AddressSpaces::new();
+    // A 4 MiB mapping: the sibling's fault lands in its second 2 MiB.
+    let parent = admit(&region, &spaces, 77, ROOT, 1024, 0);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::MIN, region.table(), &spaces, &view)
+        .with_mmu(carrick_mmu_core::x86::owner_mmu::X86Mmu);
+    let parent_tables = Tables::new(ROOT, IPA, 1);
+    for (entry, offset) in [(0, 4096), (513, 8192), (1024, 12288)] {
+        parent_tables.words[entry]
+            .store((ROOT + offset) | PRESENT | WRITE | USER, Ordering::Release);
+    }
+    parent_tables.words[1536].store(IPA | PRESENT | WRITE | USER | NX, Ordering::Release);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    for arena in [&child, &supply] {
+        for word in arena.words.iter() {
+            word.store(0, Ordering::Release);
+        }
+    }
+    let child_index = spaces.publish_closed(78, child.base, child.base).unwrap();
+    let mut root = region
+        .table()
+        .lock_el1_resolved(spaces.find(parent.raw()).unwrap().index(), parent, &view, 0)
+        .unwrap();
+    let request = PortalForkRequest {
+        operation: PortalOperation {
+            carrier: NonZeroU64::MIN,
+            mm: parent,
+            incarnation: NonZeroU64::new(root.incarnation().raw()).unwrap(),
+            sequence: root.next_transfer_sequence().unwrap(),
+        },
+        parent_generation: root.generation(),
+        child_mm: ReservationMm::new(78).unwrap(),
+        child_tables: PortalForkTableArena::new(child.base, child.words.len() as u64 * 8).unwrap(),
+        parent_tables: PortalForkTableArena::new(supply.base, supply.words.len() as u64 * 8)
+            .unwrap(),
+        kernel_control_ipa: 0xa000_0000,
+    };
+    let layout = root.layout();
+    drop(root);
+    region
+        .table()
+        .publish(child_index.index(), request.child_mm, layout)
+        .unwrap();
+    let arenas = [&parent_tables, &child, &supply];
+    let words = X86ForkWords { arenas: &arenas };
+    let pool = carrick_el1_abi::CowGrantPool::new();
+    let scratch = portal.census_fork(request, &words, 0).unwrap();
+    // The sibling's fault: PD[1] gains a page table holding one present,
+    // writable leaf with high address bits, at VA 1 GiB + 2 MiB.
+    parent_tables.words[1025].store((ROOT + 4 * 4096) | PRESENT | WRITE | USER, Ordering::Release);
+    parent_tables.words[2048].store(
+        (IPA + 0x7f_e000) | PRESENT | WRITE | USER | NX,
+        Ordering::Release,
+    );
+    assert_eq!(
+        portal
+            .prepare_fork(request, scratch, &words, &pool, 0)
+            .map(|_| ())
+            .err(),
+        Some(MmError::ParentChanged),
+        "the grown parent is contention, never ENOMEM"
+    );
+    // The rerun's census counts the grown tables and prepares.
+    let scratch = portal.census_fork(request, &words, 0).unwrap();
+    let plan = portal
+        .prepare_fork(request, scratch, &words, &pool, 0)
+        .unwrap();
+    let mut unpublished = portal.publish_fork(plan, &words, 0).unwrap();
+    unpublished.abort(&portal, &words, 0).unwrap();
+}
+
 #[test]
 fn x86_portal_grant_publishes_only_its_resident_page() {
     use carrick_mmu_core::aarch64::descriptor_txn::{
