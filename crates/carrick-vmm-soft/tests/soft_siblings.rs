@@ -134,7 +134,14 @@ fn soft_x86_production_boot_uses_topology_count() {
             Cpl0BootCarrier::run_cpu(&mut carrier, 1).is_err(),
             "an absent peer must be refused without entering the soft CPU"
         );
-        let parts = carrier.into_worker_parts().expect("worker handoff");
+        drop(carrier);
+        // Production handoff refuses a carrier without a bound initial root
+        // and MM, as KVM does, so hand off one that has them.
+        let dispatcher = SyscallDispatcher::default();
+        let root = dispatcher.capture_one_task_context().expect("issued root");
+        let handoff_carrier =
+            boot_initial_mm(&static_elf(EXIT_SEVEN), &dispatcher, &root).expect("initial MM");
+        let parts = handoff_carrier.into_worker_parts().expect("worker handoff");
         assert_eq!(parts.cpu_count(), 1);
         let (_, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
         assert_eq!(factory.capture_physical_state().vcpus.len(), 1);
