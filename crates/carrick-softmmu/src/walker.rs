@@ -1592,7 +1592,8 @@ mod tests {
             assert!(table.code_page_matches(inside, generation));
             let before = seat.code_epoch();
             let retirement = if replace {
-                let next = ExtentRecord::new(base, 0x2000, OwnerGeneration::FIRST.checked_next().unwrap());
+                let next =
+                    ExtentRecord::new(base, 0x2000, OwnerGeneration::FIRST.checked_next().unwrap());
                 table.replace(next, None).unwrap().unwrap()
             } else {
                 table.remove(base, None).unwrap().unwrap()
