@@ -2365,6 +2365,48 @@ fn mounted_static_x86_root_vfork_exec_matches_native() {
     threads_vfork_exec_matches_native(&["-DWORKERS=0", "-DFROM_MAIN"], "root-vfork-exec");
 }
 
+/// #3589: dash runs a simple command with `vfork()` and a subshell or a
+/// pipeline with `fork()`. The root vforks (on its own stack, as glibc's arm64
+/// `vfork` does, and with stack 0, as x86's `vfork` 58 does), execs this image,
+/// reaps it, then forks; four rounds of both shapes. On HVF a fork after any
+/// vfork answered an errno (dash: `Cannot fork`); the ARM shape is
+/// `el1_fork_exec::dash_forks_after_a_vforked_simple_command`.
+#[test]
+fn mounted_static_x86_fork_after_vfork_exec_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("vfork-then-fork");
+    compile_assembly_with_flags(
+        "x86_vfork_then_fork.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native vfork-then-fork oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"ok=8\n", "native oracle");
+
+    let guest = run_mounted_binary(&elf, "vfork-then-fork", false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "94 a failed vfork, 95 a vfork child that did not exit 0, 96 a fork after \
+         a vfork that answered an errno (dash's `Cannot fork`), 97 a fork child that \
+         did not exit 3, 98 a wait that did not answer its child. \
+         Stdout: {} Stderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// A second thread vforks while the root's thread sleeps. On main the
 /// clone answers -EFAULT (status `0x000e`) in round 0 or 1: Go's
 /// `fork/exec ...: bad address`.
