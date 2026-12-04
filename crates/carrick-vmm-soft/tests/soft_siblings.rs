@@ -110,13 +110,10 @@ fn soft_x86_production_boot_uses_topology_count() {
             Cpl0BootCarrier::run_cpu(&mut carrier, 1).is_err(),
             "an absent peer must be refused without entering the soft CPU"
         );
-        assert_eq!(
-            carrier
-                .into_worker_parts()
-                .expect("worker handoff")
-                .cpu_count(),
-            1
-        );
+        let parts = carrier.into_worker_parts().expect("worker handoff");
+        assert_eq!(parts.cpu_count(), 1);
+        let (_, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+        assert_eq!(factory.capture_physical_state().vcpus.len(), 1);
     }
 }
 
