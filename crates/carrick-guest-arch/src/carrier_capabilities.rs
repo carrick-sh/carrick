@@ -148,6 +148,22 @@ pub struct CarrierCapabilitiesInit {
 
 /// Immutable facts constructed by the carrier before any guest boot code.
 /// There is deliberately no default or zero frequency.
+///
+/// A caller cannot assemble a stamped record directly:
+/// ```compile_fail,E0451
+/// use carrick_guest_arch::carrier_capabilities::{CarrierCapabilities, ThreadExecutors};
+/// let _ = CarrierCapabilities { executors: ThreadExecutors::RootOnly, ..panic!() };
+/// ```
+/// The old safe constructor must stay absent:
+/// ```compile_fail,E0599
+/// use carrick_guest_arch::carrier_capabilities::CarrierCapabilities;
+/// let _ = CarrierCapabilities::new(panic!());
+/// ```
+/// The lower mint requires an explicit unsafe boundary:
+/// ```compile_fail,E0133
+/// use carrick_guest_arch::carrier_capabilities::CarrierCapabilities;
+/// let _ = CarrierCapabilities::from_parts_unchecked(panic!());
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]
 pub struct CarrierCapabilities {
