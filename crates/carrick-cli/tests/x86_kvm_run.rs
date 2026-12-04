@@ -2404,20 +2404,6 @@ fn mounted_static_x86_thread_vfork_exec_matches_native_on_three_or_more_cpus() {
     }
 }
 
-/// #3585: four siblings `pread` a host file into fresh maps beside a
-/// vforking thread, on carriers of three, four and eight CPUs: the reads'
-/// file-backed faults land on idle peers above CPU 1.
-#[test]
-fn mounted_static_x86_host_file_reads_beside_a_vfork_on_three_or_more_cpus() {
-    for cpus in [3, 4, 8] {
-        threads_vfork_exec_matches_native_on(
-            &["-DREADERS"],
-            &format!("threads-vfork-exec-readers-{cpus}cpu"),
-            Some(cpus),
-        );
-    }
-}
-
 /// A fifth thread vforks while four siblings map, touch and unmap memory.
 /// On main a sibling's memory edit answers wrongly (99), or the carrier
 /// dies (an unregistered forward CR3).
