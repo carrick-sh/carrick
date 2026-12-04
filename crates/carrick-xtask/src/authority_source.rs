@@ -2330,8 +2330,23 @@ fn collect_glob_imports(
             let mut modules = Vec::new();
             walk(&item.tree, Vec::new(), &mut modules);
             let scope = self.scope.join("::");
-            self.imports
-                .extend(modules.into_iter().map(|module| (scope.clone(), module)));
+            self.imports.extend(modules.into_iter().map(|module| {
+                let module = if let Some(rest) = module.strip_prefix("crate::") {
+                    format!("{}::{rest}", self.scope[0])
+                } else if let Some(rest) = module.strip_prefix("self::") {
+                    format!("{scope}::{rest}")
+                } else if let Some(rest) = module.strip_prefix("super::") {
+                    format!(
+                        "{}::{rest}",
+                        scope
+                            .rsplit_once("::")
+                            .map_or(scope.as_str(), |(parent, _)| parent)
+                    )
+                } else {
+                    module
+                };
+                (scope.clone(), module)
+            }));
         }
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
             visit_macro_inputs(self, mac.tokens.clone());
@@ -2870,26 +2885,46 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 .last()
                 .map(|segment| segment.ident.unraw().to_string());
             let scope = self.prefix();
-            self.glob_imports.iter().any(|(import_scope, module)| {
-                let Some(name) = name.as_ref() else {
-                    return false;
-                };
-                if scope != *import_scope && !scope.starts_with(&format!("{import_scope}::")) {
-                    return false;
+            let Some(name) = name else {
+                return false;
+            };
+            let mut candidates: Vec<String> = self
+                .glob_imports
+                .iter()
+                .filter(|(import_scope, _)| {
+                    scope == *import_scope || scope.starts_with(&format!("{import_scope}::"))
+                })
+                .map(|(_, module)| module.clone())
+                .collect();
+            let mut seen = BTreeSet::new();
+            let mut index = 0;
+            while index < candidates.len() {
+                let module = candidates[index].clone();
+                index += 1;
+                if !seen.insert(module.clone()) {
+                    continue;
                 }
-                let Ok(aliased) = syn::parse_str::<syn::Type>(&format!("{module}::{name}")) else {
-                    return false;
-                };
-                authority_type(
-                    &aliased,
-                    &self.census.aliases,
-                    &self.census.projections,
-                    &scope,
-                    &mut self.census.alias_resolution,
-                    &["CarrierBackend"],
-                    false,
-                )
-            })
+                if let Ok(aliased) = syn::parse_str::<syn::Type>(&format!("{module}::{name}"))
+                    && authority_type(
+                        &aliased,
+                        &self.census.aliases,
+                        &self.census.projections,
+                        &scope,
+                        &mut self.census.alias_resolution,
+                        &["CarrierBackend"],
+                        false,
+                    )
+                {
+                    return true;
+                }
+                candidates.extend(
+                    self.glob_imports
+                        .iter()
+                        .filter(|(import_scope, _)| *import_scope == module)
+                        .map(|(_, next)| next.clone()),
+                );
+            }
+            false
         });
         if carrier_backend {
             self.census.capability_mints.push(ApiSite {
