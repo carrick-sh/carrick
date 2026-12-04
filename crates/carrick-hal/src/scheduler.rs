@@ -18,7 +18,7 @@ use std::time::Duration;
 /// guest-visible `nproc`/`sched_getaffinity` surface, which is
 /// `host_facts::logical_cpu_count()`; on every host Carrick runs on today the
 /// exposed count is far below this bound and the two are identical.
-pub const MAX_GUEST_CPUS: usize = 64;
+pub use carrick_guest_arch::MAX_GUEST_CPUS;
 
 /// Strongly-typed guest CPU identifier (0-indexed). This is the identity the
 /// guest observes through `sched_getcpu`, `getcpu(2)` and `/proc/<pid>/stat`

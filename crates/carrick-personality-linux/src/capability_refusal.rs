@@ -171,39 +171,43 @@ mod tests {
     use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 
     fn full_caps() -> CarrierCapabilities {
-        CarrierCapabilities::new(CarrierCapabilitiesInit {
-            executors: ThreadExecutors::RingScheduled,
-            cpu_count: CpuCount::new(NonZeroU8::new(2).unwrap()),
-            vcpu_budget: VcpuBudget::new(NonZeroU32::new(2).unwrap()),
-            counter_frequency: carrick_guest_arch::CounterFrequency::new(
-                NonZeroU64::new(1_000_000_000).unwrap(),
-            ),
-            process_fork: ProcessFork::Native,
-            exec_venue: ExecVenue::NativeSuccessor,
-            signal_delivery: SignalDelivery::Full,
-            timer_delivery: TimerDelivery::Full,
-            job_control: JobControl::Served,
-            cow_supply: CowSupply::HostOnly,
-            private_file_venue: PrivateFileVenue::HostEager,
-        })
+        unsafe {
+            CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                executors: ThreadExecutors::RingScheduled,
+                cpu_count: CpuCount::new(NonZeroU8::new(2).unwrap()),
+                vcpu_budget: VcpuBudget::new(NonZeroU32::new(2).unwrap()),
+                counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                    NonZeroU64::new(1_000_000_000).unwrap(),
+                ),
+                process_fork: ProcessFork::Native,
+                exec_venue: ExecVenue::NativeSuccessor,
+                signal_delivery: SignalDelivery::Full,
+                timer_delivery: TimerDelivery::Full,
+                job_control: JobControl::Served,
+                cow_supply: CowSupply::HostOnly,
+                private_file_venue: PrivateFileVenue::HostEager,
+            })
+        }
     }
 
     fn refusing_caps() -> CarrierCapabilities {
-        CarrierCapabilities::new(CarrierCapabilitiesInit {
-            executors: ThreadExecutors::RootOnly,
-            cpu_count: CpuCount::new(NonZeroU8::MIN),
-            vcpu_budget: VcpuBudget::new(NonZeroU32::MIN),
-            counter_frequency: carrick_guest_arch::CounterFrequency::new(
-                NonZeroU64::new(62_500_000).unwrap(),
-            ),
-            process_fork: ProcessFork::Refused,
-            exec_venue: ExecVenue::Refused,
-            signal_delivery: SignalDelivery::DefaultActionOnly,
-            timer_delivery: TimerDelivery::Refused,
-            job_control: JobControl::Refused,
-            cow_supply: CowSupply::HostOnly,
-            private_file_venue: PrivateFileVenue::HostEager,
-        })
+        unsafe {
+            CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                executors: ThreadExecutors::RootOnly,
+                cpu_count: CpuCount::new(NonZeroU8::MIN),
+                vcpu_budget: VcpuBudget::new(NonZeroU32::MIN),
+                counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                    NonZeroU64::new(62_500_000).unwrap(),
+                ),
+                process_fork: ProcessFork::Refused,
+                exec_venue: ExecVenue::Refused,
+                signal_delivery: SignalDelivery::DefaultActionOnly,
+                timer_delivery: TimerDelivery::Refused,
+                job_control: JobControl::Refused,
+                cow_supply: CowSupply::HostOnly,
+                private_file_venue: PrivateFileVenue::HostEager,
+            })
+        }
     }
 
     #[test]
@@ -302,21 +306,23 @@ mod tests {
 
     #[test]
     fn job_control_refusal_triggers_even_with_full_signal_delivery() {
-        let caps = CarrierCapabilities::new(CarrierCapabilitiesInit {
-            executors: ThreadExecutors::RingScheduled,
-            cpu_count: CpuCount::new(NonZeroU8::MIN),
-            vcpu_budget: VcpuBudget::new(NonZeroU32::MIN),
-            counter_frequency: carrick_guest_arch::CounterFrequency::new(
-                NonZeroU64::new(1_000_000_000).unwrap(),
-            ),
-            process_fork: ProcessFork::Native,
-            exec_venue: ExecVenue::NativeSuccessor,
-            signal_delivery: SignalDelivery::Full,
-            timer_delivery: TimerDelivery::Full,
-            job_control: JobControl::Refused,
-            cow_supply: CowSupply::HostOnly,
-            private_file_venue: PrivateFileVenue::HostEager,
-        });
+        let caps = unsafe {
+            CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                executors: ThreadExecutors::RingScheduled,
+                cpu_count: CpuCount::new(NonZeroU8::MIN),
+                vcpu_budget: VcpuBudget::new(NonZeroU32::MIN),
+                counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                    NonZeroU64::new(1_000_000_000).unwrap(),
+                ),
+                process_fork: ProcessFork::Native,
+                exec_venue: ExecVenue::NativeSuccessor,
+                signal_delivery: SignalDelivery::Full,
+                timer_delivery: TimerDelivery::Full,
+                job_control: JobControl::Refused,
+                cow_supply: CowSupply::HostOnly,
+                private_file_venue: PrivateFileVenue::HostEager,
+            })
+        };
         assert_eq!(
             classify_capability_refusal(
                 &caps,

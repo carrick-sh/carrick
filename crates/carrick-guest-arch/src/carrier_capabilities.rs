@@ -181,7 +181,11 @@ pub struct CarrierCapabilities {
 }
 
 impl CarrierCapabilities {
-    pub const fn new(init: CarrierCapabilitiesInit) -> Self {
+    /// # Safety
+    /// Only the carrier topology mint or the checked slot codec may assemble
+    /// this guest-visible record. All fields must agree with the host's
+    /// measured topology and the carrier's implemented policies.
+    pub const unsafe fn from_parts_unchecked(init: CarrierCapabilitiesInit) -> Self {
         Self {
             executors: init.executors,
             cpu_count: init.cpu_count,
@@ -207,19 +211,23 @@ impl CarrierCapabilities {
         counter_frequency: CounterFrequency,
         policies: ImplementedPolicies,
     ) -> Self {
-        Self::new(CarrierCapabilitiesInit {
-            executors,
-            cpu_count,
-            vcpu_budget,
-            counter_frequency,
-            process_fork: policies.process_fork,
-            exec_venue: policies.exec_venue,
-            signal_delivery: policies.signal_delivery,
-            timer_delivery: policies.timer_delivery,
-            job_control: policies.job_control,
-            cow_supply: policies.cow_supply,
-            private_file_venue: policies.private_file_venue,
-        })
+        // SAFETY: temporary compatibility for the existing backend wrappers;
+        // the S1 move removes those wrappers before this branch is pushed.
+        unsafe {
+            Self::from_parts_unchecked(CarrierCapabilitiesInit {
+                executors,
+                cpu_count,
+                vcpu_budget,
+                counter_frequency,
+                process_fork: policies.process_fork,
+                exec_venue: policies.exec_venue,
+                signal_delivery: policies.signal_delivery,
+                timer_delivery: policies.timer_delivery,
+                job_control: policies.job_control,
+                cow_supply: policies.cow_supply,
+                private_file_venue: policies.private_file_venue,
+            })
+        }
     }
 
     pub const fn executors(self) -> ThreadExecutors {
@@ -333,19 +341,22 @@ impl CarrierCapabilities {
             1 => PrivateFileVenue::OwnerGrant,
             _ => PrivateFileVenue::HostEager,
         };
-        Some(Self::new(CarrierCapabilitiesInit {
-            executors,
-            cpu_count: CpuCount::new(cpus),
-            vcpu_budget: VcpuBudget::new(seats),
-            counter_frequency: CounterFrequency::new(freq),
-            process_fork,
-            exec_venue,
-            signal_delivery,
-            timer_delivery,
-            job_control,
-            cow_supply,
-            private_file_venue,
-        }))
+        // SAFETY: every wire field has been checked and decoded above.
+        Some(unsafe {
+            Self::from_parts_unchecked(CarrierCapabilitiesInit {
+                executors,
+                cpu_count: CpuCount::new(cpus),
+                vcpu_budget: VcpuBudget::new(seats),
+                counter_frequency: CounterFrequency::new(freq),
+                process_fork,
+                exec_venue,
+                signal_delivery,
+                timer_delivery,
+                job_control,
+                cow_supply,
+                private_file_venue,
+            })
+        })
     }
 
     /// Admit this stamp against what the carrier actually implements.
@@ -469,19 +480,19 @@ impl RootIdentity {
 /// Separate ABI layout rows for the carrier and process lifetime records.
 pub const CARRIER_CAPABILITIES_LAYOUT_FACTS: [u64; 31] = [
     2,
-    core::mem::size_of::<CarrierCapabilities>() as u64,
-    core::mem::align_of::<CarrierCapabilities>() as u64,
-    core::mem::offset_of!(CarrierCapabilities, executors) as u64,
-    core::mem::offset_of!(CarrierCapabilities, cpu_count) as u64,
-    core::mem::offset_of!(CarrierCapabilities, vcpu_budget) as u64,
-    core::mem::offset_of!(CarrierCapabilities, counter_frequency) as u64,
-    core::mem::offset_of!(CarrierCapabilities, process_fork) as u64,
-    core::mem::offset_of!(CarrierCapabilities, exec_venue) as u64,
-    core::mem::offset_of!(CarrierCapabilities, signal_delivery) as u64,
-    core::mem::offset_of!(CarrierCapabilities, timer_delivery) as u64,
-    core::mem::offset_of!(CarrierCapabilities, job_control) as u64,
-    core::mem::offset_of!(CarrierCapabilities, cow_supply) as u64,
-    core::mem::offset_of!(CarrierCapabilities, private_file_venue) as u64,
+    24,
+    8,
+    0,
+    1,
+    4,
+    8,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
     ThreadExecutors::Siblings as u64,
     ThreadExecutors::RingScheduled as u64,
     ThreadExecutors::RootOnly as u64,
@@ -694,19 +705,21 @@ mod layout_manifest {
     }
 
     fn serving() -> CarrierCapabilities {
-        CarrierCapabilities::new(CarrierCapabilitiesInit {
-            executors: ThreadExecutors::Siblings,
-            cpu_count: CpuCount::new(NonZeroU8::MIN),
-            vcpu_budget: VcpuBudget::new(NonZeroU32::MIN),
-            counter_frequency: CounterFrequency::new(core::num::NonZeroU64::MIN),
-            process_fork: ProcessFork::Native,
-            exec_venue: ExecVenue::NativeSuccessor,
-            signal_delivery: SignalDelivery::Full,
-            timer_delivery: TimerDelivery::Full,
-            job_control: JobControl::Served,
-            cow_supply: CowSupply::GuestGrant,
-            private_file_venue: PrivateFileVenue::OwnerGrant,
-        })
+        unsafe {
+            CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                executors: ThreadExecutors::Siblings,
+                cpu_count: CpuCount::new(NonZeroU8::MIN),
+                vcpu_budget: VcpuBudget::new(NonZeroU32::MIN),
+                counter_frequency: CounterFrequency::new(core::num::NonZeroU64::MIN),
+                process_fork: ProcessFork::Native,
+                exec_venue: ExecVenue::NativeSuccessor,
+                signal_delivery: SignalDelivery::Full,
+                timer_delivery: TimerDelivery::Full,
+                job_control: JobControl::Served,
+                cow_supply: CowSupply::GuestGrant,
+                private_file_venue: PrivateFileVenue::OwnerGrant,
+            })
+        }
     }
 
     const REFUSING: ImplementedPolicies = ImplementedPolicies {

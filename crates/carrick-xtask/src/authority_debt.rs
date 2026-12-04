@@ -14,6 +14,7 @@ pub const CEILINGS_PATH: &str = "scripts/migrate/authority-debt-ceilings.json";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Family {
+    CarrierCapabilityMint,
     ContentionVariant,
     RawLock,
     K1CreateInstall,
@@ -504,6 +505,25 @@ fn source_counts(
         add(
             &mut actual,
             Family::ContentionVariant,
+            &site.operation,
+            &site.owner,
+            site.lane,
+        );
+    }
+    for site in source
+        .capability_mints
+        .iter()
+        .filter(|site| !source.is_outside_production_at(&site.file, site.line, 0))
+    {
+        policy.assign(
+            &[Family::CarrierCapabilityMint],
+            &site.operation,
+            &site.owner,
+            site.lane,
+        )?;
+        add(
+            &mut actual,
+            Family::CarrierCapabilityMint,
             &site.operation,
             &site.owner,
             site.lane,

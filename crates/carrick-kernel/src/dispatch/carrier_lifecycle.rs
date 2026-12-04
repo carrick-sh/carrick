@@ -382,21 +382,23 @@ mod tests {
                     JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, TimerDelivery,
                     VcpuBudget,
                 };
-                CarrierCapabilities::new(CarrierCapabilitiesInit {
-                    executors,
-                    cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
-                    vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
-                    counter_frequency: carrick_guest_arch::CounterFrequency::new(
-                        core::num::NonZeroU64::MIN,
-                    ),
-                    process_fork: ProcessFork::Native,
-                    exec_venue: ExecVenue::NativeSuccessor,
-                    signal_delivery: SignalDelivery::Full,
-                    timer_delivery: TimerDelivery::Full,
-                    job_control: JobControl::Served,
-                    cow_supply: CowSupply::HostOnly,
-                    private_file_venue: PrivateFileVenue::HostEager,
-                })
+                unsafe {
+                    CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                        executors,
+                        cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+                        vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+                        counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                            core::num::NonZeroU64::MIN,
+                        ),
+                        process_fork: ProcessFork::Native,
+                        exec_venue: ExecVenue::NativeSuccessor,
+                        signal_delivery: SignalDelivery::Full,
+                        timer_delivery: TimerDelivery::Full,
+                        job_control: JobControl::Served,
+                        cow_supply: CowSupply::HostOnly,
+                        private_file_venue: PrivateFileVenue::HostEager,
+                    })
+                }
             };
             assert!(zone.publish_carrier_capabilities(capabilities));
             Self {

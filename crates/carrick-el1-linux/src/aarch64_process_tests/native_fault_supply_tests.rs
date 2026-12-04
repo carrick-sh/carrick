@@ -3695,19 +3695,21 @@ fn composed_native_supply_with_prepared(
             JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors,
             TimerDelivery, VcpuBudget,
         };
-        CarrierCapabilities::new(CarrierCapabilitiesInit {
-            executors: ThreadExecutors::Siblings,
-            cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
-            vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
-            counter_frequency: carrick_guest_arch::CounterFrequency::new(NonZeroU64::MIN),
-            process_fork: ProcessFork::Native,
-            exec_venue: ExecVenue::NativeSuccessor,
-            signal_delivery: SignalDelivery::Full,
-            timer_delivery: TimerDelivery::Full,
-            job_control: JobControl::Served,
-            cow_supply: CowSupply::GuestGrant,
-            private_file_venue: PrivateFileVenue::OwnerGrant,
-        })
+        unsafe {
+            CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                executors: ThreadExecutors::Siblings,
+                cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+                vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+                counter_frequency: carrick_guest_arch::CounterFrequency::new(NonZeroU64::MIN),
+                process_fork: ProcessFork::Native,
+                exec_venue: ExecVenue::NativeSuccessor,
+                signal_delivery: SignalDelivery::Full,
+                timer_delivery: TimerDelivery::Full,
+                job_control: JobControl::Served,
+                cow_supply: CowSupply::GuestGrant,
+                private_file_venue: PrivateFileVenue::OwnerGrant,
+            })
+        }
     });
     let admission = carrick_el1_abi::CowSupplyAdmission::of_zone(fixture.zone)
         .expect("a GuestGrant carrier admits guest COW supply");

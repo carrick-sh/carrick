@@ -8,6 +8,8 @@
 #![no_std]
 
 pub mod carrier_capabilities;
+/// Maximum CPU count representable by Carrick's guest topology surfaces.
+pub const MAX_GUEST_CPUS: usize = 64;
 
 use core::num::NonZeroU64;
 
