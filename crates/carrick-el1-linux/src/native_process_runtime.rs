@@ -5697,6 +5697,16 @@ impl RootFsSeed {
     }
 }
 
+/// Where a fork's child takes its cwd and root from (#3079).
+enum ForkParentFs {
+    /// The parent's ring row, copied with the rest of the reservation.
+    Row(Option<carrick_personality_linux::task_fs::TaskFs>),
+    /// A host-served root's live in its host task (the #1393(a) `RootOnly`
+    /// row): read by one crossing once the child's MM is prepared, so a
+    /// fork that reruns on contention never pays it.
+    RootSeedOwed,
+}
+
 /// What a fork reserves and captures from its parent before preparing the
 /// child MM. Boxed so the frame live across `prepare_mm` holds one pointer.
 struct ForkReservation<'a, M> {
@@ -5718,7 +5728,7 @@ struct ForkReservation<'a, M> {
     parent_creds: carrick_personality_linux::identity::TaskCredentials,
     parent_rlimits: carrick_sched_core::process::RlimitSet,
     parent_umask: u32,
-    parent_fs: Option<carrick_personality_linux::task_fs::TaskFs>,
+    parent_fs: ForkParentFs,
     parent_personality: u64,
     parent_dumpable: u32,
     parent_no_new_privs: bool,
@@ -10057,25 +10067,31 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             };
         self.fork_publish(child_tid, reservation, prepared)
     }
+    /// A host-served root's cwd and root, read from its host task by one
+    /// crossing, as the child's own values.
+    #[inline(never)]
+    fn root_fs_seed(
+        &mut self,
+    ) -> Result<Option<carrick_personality_linux::task_fs::TaskFs>, NativeProcessError> {
+        let capability = self
+            .runtime
+            .exec_capability()
+            .ok_or(NativeProcessError::Stale)?;
+        Ok(match self.service.root_fork_seed(capability)? {
+            RootFsSeed::Seeded(seed) => Some(seed),
+            RootFsSeed::Refused => None,
+        })
+    }
     /// Reserve the child's identity and capture everything it inherits.
     #[inline(never)]
     fn fork_reserve(&mut self) -> Result<Box<ForkReservation<'a, M>>, NativeProcessError> {
         let boxed_reservation =
             FallibleBox::try_reserve().map_err(|_| NativeProcessError::Exhausted)?;
         // A host-served root's cwd and root live in its host task, not in
-        // its ring row (the #1393(a) `RootOnly` row): read them once, now,
-        // at this fork, as the child's own values. The root is stopped in
-        // this clone, so its own thread cannot change them meanwhile. Every
-        // other parent's row is the authority and is copied below.
-        let mut root_seed = if self.is_root_process() {
-            let capability = self
-                .runtime
-                .exec_capability()
-                .ok_or(NativeProcessError::Stale)?;
-            Some(self.service.root_fork_seed(capability)?)
-        } else {
-            None
-        };
+        // its ring row (the #1393(a) `RootOnly` row): `fork_publish` reads
+        // them once the child's MM is prepared. Every other parent's row is
+        // the authority and is copied below.
+        let root_seed_owed = self.is_root_process();
         let (
             snapshot,
             permit,
@@ -10137,10 +10153,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .clone();
             let parent_rlimits = row.rlimits;
             let parent_umask = row.umask;
-            let parent_fs = match root_seed.take() {
-                Some(RootFsSeed::Seeded(seed)) => Some(seed),
-                Some(RootFsSeed::Refused) => None,
-                None => row.fs.clone(),
+            let parent_fs = if root_seed_owed {
+                ForkParentFs::RootSeedOwed
+            } else {
+                ForkParentFs::Row(row.fs.clone())
             };
             let parent_personality = row.personality;
             let parent_dumpable = row.dumpable;
@@ -10357,6 +10373,23 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             parent_page,
             parent_file_table,
         } = *reservation;
+        // The root's seed crossing runs only for a fork whose child MM is
+        // prepared: a fork contended before here reruns without it (#3079).
+        // The root is stopped in this clone, so its own thread cannot change
+        // its cwd or root between the reservation and this read.
+        let parent_fs = match parent_fs {
+            ForkParentFs::Row(fs) => fs,
+            ForkParentFs::RootSeedOwed => match self.root_fs_seed() {
+                Ok(fs) => fs,
+                Err(error) => {
+                    self.runtime.graph.lock().owner.rollback_birth(&permit);
+                    if let Err((_, p)) = self.service.abort_mm(prepared) {
+                        self.service.quarantine_prepared(p)
+                    };
+                    return Err(error);
+                }
+            },
+        };
         let address = self.service.prepared_context(&prepared);
         if address.mm != child_mm {
             self.runtime.graph.lock().owner.rollback_birth(&permit);
