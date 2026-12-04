@@ -6293,17 +6293,17 @@ fn loaded_lane_fork_exec_child_retained_host_file_forward_reads_host_file() {
     );
 }
 
-/// Ruling 3 on #542: every idle-lane early return completes the run. With a
+/// Ruling 3 on #542: every idle-lane early return completes the run. A
 /// zero-exit budget is independent per lane, so the child's first carrier
-/// exit (its `ppoll` host-readiness crossing; since #2157 a child's write is
-/// served in ring and costs no exit) exhausts the idle budget while the
-/// loaded root is parked in `wait4`;
-/// before the single `settle_lane` path an idle
-/// lane error skipped the `Err` completion and the run hung, and before the
-/// shutdown kick the root vCPU stayed in `KVM_RUN` under the halted parent.
+/// `SyscallTrap` exit (its last-reference `close(1)` `HostObjectReleaseCrossing`,
+/// since #2157 served child writes in ring and #3599 serves `ppoll` in ring via
+/// `ReadinessSetCtl`) exhausts the idle budget while the loaded root is parked
+/// in `wait4`; before the single `settle_lane` path an idle lane error skipped
+/// the `Err` completion and the run hung, and before the shutdown kick the root
+/// vCPU stayed in `KVM_RUN` under the halted parent.
 #[test]
 fn idle_lane_exit_budget_failure_completes_the_run() {
-    let elf = forward_authority_fixture("CHILD_POLL_WAIT");
+    let elf = forward_authority_fixture("CHILD_STDIO_RELEASE");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result =
@@ -6731,24 +6731,47 @@ fn in_zone_child_pipe_write_uses_shared_ipc_execution() {
 }
 
 /// Ruling 2 on #542: a child's blocking wait never parks on another task's
-/// lease. The child's `ppoll` on never-readable stdout must wait 50 ms; with
-/// no lease of its own the run is refused before any forward token is taken.
-/// Before the ruling the idle lane failed only after taking the token.
+/// lease or takes a forward token. Previously the child's `ppoll` on
+/// never-readable stdout fell through to `HostReadinessCrossing` and hit
+/// `ForwardAuthorityRefusal::BlockingWait`. Now every in-zone `poll`/`ppoll`
+/// (including host-backed descriptors) is served in ring via `ReadinessSetCtl`,
+/// so no in-zone wait reaches the blocking-forward path anymore. Running with a
+/// zero idle-lane `SyscallTrap` exit budget proves the 50 ms wait completes in
+/// ring with no forward token taken and zero ring refusals.
 #[test]
 fn in_zone_child_blocking_wait_is_refused_before_any_token() {
     let elf = forward_authority_fixture("CHILD_POLL_WAIT");
-    let failure = match try_run_pool_fixture_with_typed_failure(&elf, 64, ROOT_AFFINITY_IDLE_PEER) {
-        Ok(outcome) => panic!(
-            "the child's wait parked on another task's lease: exit {}",
-            outcome.run.exit_code
-        ),
-        Err(failure) => failure,
-    };
+    let outcome = try_run_pool_fixture_with_lane_exit_budgets(&elf, 64, 0, ROOT_AFFINITY_IDLE_PEER)
+        .expect("in-zone child ppoll must complete in ring with zero idle-lane SyscallTrap exits");
     assert_eq!(
-        failure.authority_refusals,
-        vec![carrick_runtime::prepare::ForwardAuthorityRefusal::BlockingWait],
-        "unexpected refusal error: {}",
-        failure.error
+        outcome.run.exit_code, 7,
+        "child ppoll must time out cleanly (0) and be reaped by parent: {:?}",
+        outcome.run
+    );
+    assert!(outcome.run.stdout.is_empty());
+    let counters = outcome
+        .physical
+        .syscall_counters()
+        .expect("stopped counters");
+    let ppoll_nr = 271usize;
+    assert_eq!(
+        counters.refused_child[ppoll_nr].load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "in-zone child ppoll must not be refused"
+    );
+    assert_eq!(
+        counters.venue_refused_child[ppoll_nr].load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "in-zone child ppoll must not record a venue refusal"
+    );
+    let total_refusals: u64 = counters
+        .refused
+        .iter()
+        .map(|counter| counter.load(std::sync::atomic::Ordering::Acquire))
+        .sum();
+    assert_eq!(
+        total_refusals, 0,
+        "in-zone child ppoll must run without ring refusals"
     );
 }
 
