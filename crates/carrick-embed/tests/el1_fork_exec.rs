@@ -159,7 +159,10 @@ fn dash_forks_after_a_vforked_simple_command() {
             "/bin/true; /bin/true; /bin/true; /bin/true; echo sub: $(echo hi)",
             "sub: hi\n",
         ),
-        ("/bin/true; /bin/true; /bin/true; /bin/true; echo a | cat", "a\n"),
+        (
+            "/bin/true; /bin/true; /bin/true; /bin/true; echo a | cat",
+            "a\n",
+        ),
         (
             "for i in 1 2 3; do /bin/true; echo $(echo r$i) | cat; done",
             "r1\nr2\nr3\n",
