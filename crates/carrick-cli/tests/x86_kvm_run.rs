@@ -488,11 +488,7 @@ int main(void) {
     )
     .unwrap();
     x86_process_entry::compile_static_fixture(&source, &elf, &[]);
-    let default_count = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .min(2);
-    for (exposure, expected) in [(None, default_count), (Some("1"), 1)] {
+    for (exposure, expected) in [(None, 2), (Some("1"), 1), (Some("2"), 2)] {
         let run_dir = tempfile::tempdir().unwrap();
         let (mut command, _) = mounted_run_command(
             &elf,

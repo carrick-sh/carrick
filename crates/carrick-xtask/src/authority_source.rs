@@ -3011,6 +3011,15 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                             };
                             parent = outer;
                         }
+                        alias_keys.extend(
+                            self.glob_imports
+                                .iter()
+                                .filter(|(import_scope, _)| {
+                                    scope == *import_scope
+                                        || scope.starts_with(&format!("{import_scope}::"))
+                                })
+                                .map(|(_, target)| format!("{target}::{prefix_name}")),
+                        );
                         for key in alias_keys {
                             let Some(targets) = self.census.aliases.get(&key) else {
                                 continue;
