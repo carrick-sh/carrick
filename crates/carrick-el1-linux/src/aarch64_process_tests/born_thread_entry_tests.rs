@@ -1650,6 +1650,124 @@ fn arm_vfork_while_sibling_parked_in_wait4_suspends_parent_until_release() {
     );
 }
 
+/// #3589: dash runs a simple command with glibc's arm64 `vfork()`
+/// (`clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` with the caller's own stack
+/// pointer as the child stack), reaps it, then forks a subshell with glibc's
+/// `fork()` (`clone(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD)`).
+/// The fork after the vfork must create a child, not answer an errno.
+#[test]
+fn arm_fork_after_a_reaped_vfork_child_creates_a_child() {
+    let mut harness = ProductionProcessHarness::new();
+    let mut cpu = crate::sched::FakeCpu::default();
+    let stack = carrick_test_support::GuestUserBuffer::zeroed(8192);
+    let tid_word = carrick_test_support::GuestUserBuffer::from_value(0u32);
+    let status = carrick_test_support::GuestUserBuffer::from_value(-1i32);
+    // Two rounds: the harness's test stock crossing lends a fixed set of
+    // spare pages, which a third round's birth exhausts (EAGAIN).
+    for round in 0..2 {
+        let mut vfork_frame = carrick_el1_abi::TrapFrame::default();
+        vfork_frame.x[8] = 220;
+        vfork_frame.x[0] = 0x4111;
+        vfork_frame.x[1] = stack.arg() + 4096;
+        harness.call_current(&mut vfork_frame, &mut cpu);
+        assert!(
+            matches!(
+                harness.fixture.zone.record(harness.parent_record).claim(),
+                carrick_sched_core::Claim::Parked { .. }
+            ),
+            "round {round}: the vfork parent returned unsuspended (x0 = {})",
+            vfork_frame.x[0] as i64
+        );
+        let mut switched = carrick_el1_abi::TrapFrame::default();
+        if harness
+            .fixture
+            .zone
+            .slot(harness.fixture.slot)
+            .current()
+            .is_none()
+        {
+            assert_eq!(
+                harness.switch_next(&mut cpu, &mut switched),
+                carrick_el1_abi::Action::Served
+            );
+        }
+        let child = harness
+            .fixture
+            .zone
+            .slot(harness.fixture.slot)
+            .current()
+            .expect("the vfork child runs");
+        assert_ne!(child, harness.parent_record);
+        let child_pid = harness.fixture.zone.record(child).identity().tid as u32;
+        let mut exit_frame = carrick_el1_abi::TrapFrame::default();
+        harness.exit_current_child(0, &mut cpu, &mut exit_frame);
+        assert_eq!(
+            harness.fixture.zone.slot(harness.fixture.slot).current(),
+            Some(harness.parent_record),
+            "round {round}: the released vfork parent runs again"
+        );
+        assert_eq!(exit_frame.x[0], u64::from(child_pid), "round {round}");
+
+        let mut reap = carrick_el1_abi::TrapFrame::default();
+        reap.x[8] = 260;
+        reap.x[0] = u64::from(child_pid);
+        reap.x[1] = status.arg();
+        harness.call_current(&mut reap, &mut cpu);
+        assert_eq!(reap.x[0], u64::from(child_pid), "round {round}");
+
+        let mut fork = carrick_el1_abi::TrapFrame::default();
+        fork.x[8] = 220;
+        fork.x[0] = 0x0120_0011;
+        fork.x[4] = tid_word.arg();
+        harness.call_current(&mut fork, &mut cpu);
+        let pid = fork.x[0] as i64;
+        assert!(
+            pid > 0,
+            "round {round}: fork after a reaped vfork child answered {pid}"
+        );
+        let forked = harness
+            .find_record_by_tid(pid as u64)
+            .expect("queued fork child");
+        assert!(
+            harness
+                .fixture
+                .zone
+                .requeue_preempted(
+                    harness.fixture.slot,
+                    harness.parent_record,
+                    &carrick_sched_core::OwedPasses::new()
+                )
+                .is_queued()
+        );
+        assert_eq!(
+            harness.switch_next(&mut cpu, &mut switched),
+            carrick_el1_abi::Action::Served
+        );
+        assert_eq!(
+            harness.fixture.zone.slot(harness.fixture.slot).current(),
+            Some(forked)
+        );
+        harness.exit_current_child(3, &mut cpu, &mut exit_frame);
+        if harness.fixture.zone.slot(harness.fixture.slot).current() != Some(harness.parent_record)
+        {
+            assert_eq!(
+                harness.switch_next(&mut cpu, &mut switched),
+                carrick_el1_abi::Action::Served
+            );
+        }
+        let mut reap = carrick_el1_abi::TrapFrame::default();
+        reap.x[8] = 260;
+        reap.x[0] = pid as u64;
+        reap.x[1] = status.arg();
+        harness.call_current(&mut reap, &mut cpu);
+        assert_eq!(reap.x[0], pid as u64, "round {round}");
+        assert_eq!(
+            status.get::<i32>(0),
+            LinuxWaitStatus::from_wait_encoding(3 << 8).raw()
+        );
+    }
+}
+
 /// #2276: a host-loaded root's zero-stack vfork leaves a child live while a
 /// host-born sibling crosses for `clock_gettime` into the root's armed
 /// private L2 block.  The real owner-copyout path must resolve that COW, its
