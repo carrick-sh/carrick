@@ -2426,6 +2426,35 @@ fn mounted_static_x86_host_file_reads_into_fresh_maps_beside_a_vfork() {
     threads_vfork_exec_matches_native(&["-DREADERS"], "threads-vfork-exec-readers");
 }
 
+/// #3079: fork-stock reserve and host-file readers cross on live CPUs under
+/// the same 5 s fixture bound as the two-CPU row.
+#[test]
+fn mounted_static_x86_host_file_reads_beside_vfork_on_three_cpus() {
+    threads_vfork_exec_matches_native_on(
+        &["-DREADERS"],
+        "threads-vfork-exec-readers-3cpu",
+        Some(3),
+    );
+}
+
+#[test]
+fn mounted_static_x86_host_file_reads_beside_vfork_on_four_cpus() {
+    threads_vfork_exec_matches_native_on(
+        &["-DREADERS"],
+        "threads-vfork-exec-readers-4cpu",
+        Some(4),
+    );
+}
+
+#[test]
+fn mounted_static_x86_host_file_reads_beside_vfork_on_eight_cpus() {
+    threads_vfork_exec_matches_native_on(
+        &["-DREADERS"],
+        "threads-vfork-exec-readers-8cpu",
+        Some(8),
+    );
+}
+
 /// #3170: a first-touch write to a read-only private file mapping. Linux
 /// answers SIGSEGV with `SEGV_ACCERR` at the written byte: the page is mapped
 /// and its protection denies the write. The root admits a host-backed page

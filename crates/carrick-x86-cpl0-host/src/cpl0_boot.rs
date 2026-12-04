@@ -5067,6 +5067,14 @@ fn exec_owner_census_of<Mem: CarrierMemoryIo>(
 }
 
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
+    /// Completing a fork reply requires the whole carrier lease, so a live
+    /// borrow of its L1 custody guard cannot coexist with the guest write.
+    fn write_fork_reply(
+        &mut self,
+        reply: anonymous_owner::PendingForkReply<Mem>,
+    ) -> Result<(), TrapError> {
+        reply.write()
+    }
     pub const fn cpu(&self) -> &CarrierCpu<M> {
         &self.cpu
     }
@@ -5531,6 +5539,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut pending_file = None;
         let mut pending_exec = None;
         let mut pending_backing = None;
+        let mut pending_fork_reply = None;
         let mut exec_rebind = None;
         let mut take_work = false;
         let (exit, register_child, unregister_child) = self.cpu.with_idle_peer_io(|io| {
@@ -5552,7 +5561,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .owner_grant_crossings
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    let child_binding = custody.service_fork_stock(&lease)?;
+                    let (child_binding, reply) = custody.service_fork_stock(&lease)?;
+                    pending_fork_reply = reply;
                     Ok((None, child_binding, None))
                 }
                 carrick_el1_abi::NATIVE_EXEC_PORT => {
@@ -5679,6 +5689,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             custody.native_file_executable(pending.ticket.request().identity.birth, &pending.record)
         });
         drop(custody);
+        if let Some(reply) = pending_fork_reply {
+            self.write_fork_reply(reply)?;
+        }
         if let Some(pending) = pending_exec {
             let loaded = exec(
                 pending.ticket.request().identity.birth.origin,
@@ -6032,6 +6045,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut pending_file = None;
         let mut pending_exec = None;
         let mut pending_backing = None;
+        let mut pending_fork_reply = None;
         let mut exec_rebind = None;
         let mut root_exec = None;
         let mut take_work = false;
@@ -6051,7 +6065,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .owner_grant_crossings
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    let child_binding = custody.service_fork_stock(&lease)?;
+                    let (child_binding, reply) = custody.service_fork_stock(&lease)?;
+                    pending_fork_reply = reply;
                     Ok((None, child_binding, None))
                 }
                 Some(ProductionPort::NativeExec) => {
@@ -6186,6 +6201,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             custody.native_file_executable(pending.ticket.request().identity.birth, &pending.record)
         });
         drop(custody);
+        if let Some(reply) = pending_fork_reply {
+            self.write_fork_reply(reply)?;
+        }
         if let Some(pending) = pending_exec {
             let loaded = exec(
                 pending.ticket.request().identity.birth.origin,

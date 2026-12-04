@@ -309,6 +309,10 @@
   ],
   "authority_debt_admissions": [
     {
+      "owner": "carrick_hal::fork_stock::ForkReserveStartError",
+      "issue": 1395
+    },
+    {
       "owner": "carrick_vmm_soft::build_program::main",
       "issue": 671
     },

@@ -58,6 +58,35 @@ pub const CPL0_CARRIER_PORTS: [u16; 22] = [
     carrick_el1_abi::NATIVE_EXEC_PORT,
 ];
 
+/// A stopped fork crossing's reply, with the retained boot RAM keeping its
+/// authenticated physical record alive after the L1 transition releases it.
+/// The caller writes it before this CPU may run again.
+pub(super) struct PendingForkReply<M: CarrierMemoryIo> {
+    ram: Arc<GuestRam>,
+    backend: Arc<M>,
+    physical: FrameGpa,
+    bytes: [u8; size_of::<carrick_el1_abi::ForkStockSettlement>()],
+}
+
+type ForkStockServiceOutcome<M> = (
+    Option<(GuestArchBinding, carrick_el1_abi::EntryTaskKey)>,
+    Option<PendingForkReply<M>>,
+);
+
+impl<M: CarrierMemoryIo> PendingForkReply<M> {
+    pub(super) fn write(self) -> Result<(), TrapError> {
+        let ptr = self
+            .ram
+            .host_ptr(self.physical.raw(), self.bytes.len())
+            .ok_or_else(|| fail("fork reply lost its retained RAM window"))?;
+        // SAFETY: the stopped CPU owns this exact validated stack record until
+        // the physical doorbell service returns. The Arc retains its mapping.
+        unsafe { std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), ptr, self.bytes.len()) };
+        self.backend.host_wrote_ram(self.physical, self.bytes.len());
+        Ok(())
+    }
+}
+
 const _: () = {
     let ports = CPL0_CARRIER_PORTS;
     let mut i = 0;
@@ -1659,10 +1688,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         self.exec_owner.census()
     }
 
-    pub fn service_fork_stock<I: CarrierCpuIo>(
+    pub(super) fn service_fork_stock<I: CarrierCpuIo>(
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
-    ) -> Result<Option<(GuestArchBinding, carrick_el1_abi::EntryTaskKey)>, TrapError> {
+    ) -> Result<ForkStockServiceOutcome<M>, TrapError> {
         use carrick_el1_abi::ForkStockExchange;
         let execution = self.physical_execution(lease)?;
         self.drain_fork_quarantine(execution)?;
@@ -1673,16 +1702,18 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             Some(carrick_el1_abi::ForkStockKind::Loan) => {}
             Some(carrick_el1_abi::ForkStockKind::Descriptor) => {
                 self.settle_native_descriptor_reply(lease, execution, address)?;
-                return Ok(None);
+                return Ok((None, None));
             }
             Some(carrick_el1_abi::ForkStockKind::Reserve) => {
-                self.reserve_fork_stock(lease, execution, address)?;
-                return Ok(None);
+                let reply = self.reserve_fork_stock(lease, execution, address)?;
+                return Ok((None, Some(reply)));
             }
             Some(
                 carrick_el1_abi::ForkStockKind::Commit | carrick_el1_abi::ForkStockKind::Abort,
             ) => {
-                return self.settle_fork_stock(lease, execution, address);
+                return self
+                    .settle_fork_stock(lease, execution, address)
+                    .map(|child| (child, None));
             }
             None => {
                 return Err(fail("physical fork stock unknown record tag"));
@@ -1728,7 +1759,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         self._vm
             .write(physical, bytes)
             .map_err(|error| fail(error.to_string()))?;
-        Ok(None)
+        Ok((None, None))
     }
 
     /// Settle native table stock by the same exact reply receipt as HVF.
@@ -1840,7 +1871,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         lease: &StoppedCpuLease<'_, I>,
         execution: GrantExecution,
         address: u64,
-    ) -> Result<(), TrapError> {
+    ) -> Result<PendingForkReply<M>, TrapError> {
         use carrick_el1_abi::{ForkStockRefusal, ForkStockSettlement, PortalForkCustody};
         let loan = self
             .fork_stock
@@ -2253,9 +2284,17 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 size_of::<ForkStockSettlement>(),
             )
         };
-        self._vm
-            .write(physical, bytes)
-            .map_err(|e| fail(e.to_string()))
+        if self.ram.host_ptr(physical.raw(), bytes.len()).is_none() {
+            return Err(fail("physical fork reply outside retained RAM"));
+        }
+        let mut reply = [0; size_of::<ForkStockSettlement>()];
+        reply.copy_from_slice(bytes);
+        Ok(PendingForkReply {
+            ram: Arc::clone(&self.ram),
+            backend: self._vm.clone_vm(),
+            physical,
+            bytes: reply,
+        })
     }
 
     fn settle_fork_stock<I: CarrierCpuIo>(

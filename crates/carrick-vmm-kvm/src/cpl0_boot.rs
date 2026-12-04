@@ -295,6 +295,12 @@ pub struct Cpl0Carrier {
     realtime_host_off: Option<u64>,
 }
 
+/// Image bytes and the two optional fixture programs for one CPL0 boot.
+struct Cpl0BootImages<'a> {
+    image: &'a [u8],
+    programs: [&'a [u8]; 2],
+}
+
 /// A live holder of two production-zone readiness-lane locks, from
 /// [`Cpl0Carrier::fixture_hold_ipc_readiness_lanes`]. Dropping it releases.
 #[cfg(feature = "test-fixtures")]
@@ -694,8 +700,10 @@ impl Cpl0Carrier {
         }
         Self::boot_bytes_inner(
             frame_inventory,
-            image,
-            [&[], &[]],
+            Cpl0BootImages {
+                image,
+                programs: [&[], &[]],
+            },
             false,
             Some(initial_extent_bytes),
             false,
@@ -1102,8 +1110,10 @@ impl Cpl0Carrier {
         let bytes = ::std::fs::read(image).map_err(|e| fail(format!("CPL0 image: {e}")))?;
         Self::boot_bytes_inner(
             frame_inventory,
-            &bytes,
-            programs,
+            Cpl0BootImages {
+                image: &bytes,
+                programs,
+            },
             interrupts,
             None,
             fixture_image,
@@ -1114,14 +1124,17 @@ impl Cpl0Carrier {
 
     fn boot_bytes_inner(
         frame_inventory: Arc<dyn PhysicalFrameInventory>,
-        bytes: &[u8],
-        programs: [&[u8]; 2],
+        images: Cpl0BootImages<'_>,
         interrupts: bool,
         initial_extent_bytes: Option<usize>,
         fixture_image: bool,
         ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
         cpu_count: usize,
     ) -> Result<Self, TrapError> {
+        let Cpl0BootImages {
+            image: bytes,
+            programs,
+        } = images;
         if cpu_count == 0 || cpu_count > carrick_x86::cpl0_entry::CPL0_MAX_CPUS {
             return Err(fail("carrier CPU count outside the CPL0 per-CPU capacity"));
         }
@@ -3286,8 +3299,10 @@ mod cpl0_layout_tests {
             .physical_projection(Arc::new(ObjectIdRegistry::new()));
         let result = Cpl0Carrier::boot_bytes_inner(
             inventory,
-            &bytes,
-            [&[], &[]],
+            Cpl0BootImages {
+                image: &bytes,
+                programs: [&[], &[]],
+            },
             false,
             Some(0x20_000),
             false,

@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use carrick_core_abi::mm::{BrokenRelease, ReleaseOutcome, ReleaseWait};
 use carrick_el1_abi::{
@@ -365,6 +366,9 @@ pub enum ForkStockServiceError {
     LoanMismatch,
     ExposedDirtyTable,
     InvalidRecord,
+    /// Exec named an in-flight fork child's MM, which has no runnable task.
+    /// This is a broken owner invariant; carriers must end the run.
+    InvalidExecTarget,
     MemoryAccessFailed,
     Asid(AsidError),
     /// Quarantined stock is waiting, but the carrier holds no zone
@@ -381,6 +385,12 @@ pub enum ForkStockServiceError {
     /// A retired MM's release can't finish yet; the wait names what reruns
     /// it. The predecessor stays owed, with nothing else changed.
     ReleaseNotNow(ReleaseWait),
+    /// An owned backend reserve still holds this loan. Enrol on its release
+    /// before rerunning this stopped crossing; do not answer the guest.
+    ReserveInFlight(ForkReserveRelease),
+    /// A backend dropped its owned ticket without completing or rolling back
+    /// the action. The carrier must fail closed; this is not guest contention.
+    AbandonedReserve,
 }
 
 /// Per-child address-space tag. AArch64 tags every forked root with a
@@ -975,6 +985,162 @@ pub struct AdmittedForkCustody<C> {
     physical: C,
 }
 
+/// One validated fork reserve, owned across the carrier's backend action.
+/// Fields are private so only this stock can mint and complete it.
+///
+/// ```compile_fail,E0616
+/// use carrick_hal::fork_stock::ForkReserveTicket;
+/// fn forge(ticket: &mut ForkReserveTicket) {
+///     ticket.serial = std::num::NonZeroU64::MIN;
+/// }
+/// ```
+/// A caller cannot substitute another crossing's reply record at completion.
+///
+/// ```compile_fail,E0061
+/// use carrick_hal::fork_stock::{ChildAddressTags, ForkReserveTicket, ForkStock};
+/// use carrick_el1_abi::ForkStockSettlement;
+/// fn answer_foreign<T: ChildAddressTags>(
+///     stock: &mut ForkStock<T>,
+///     ticket: ForkReserveTicket,
+///     foreign: &mut ForkStockSettlement,
+/// ) {
+///     let _ = stock.complete_reserve_custody(ticket, foreign, Ok(()));
+/// }
+/// ```
+#[must_use = "complete this reserve ticket to release concurrent crossings"]
+pub struct ForkReserveTicket<'a> {
+    serial: NonZeroU64,
+    loan: ForkStockLoan,
+    execution: GrantExecution,
+    child_key: MmKey,
+    parent_key: MmKey,
+    child_used: usize,
+    parent_used: usize,
+    completion: carrick_el1_abi::PortalForkCompletion,
+    custody_va: carrick_guest_arch::KernelVa,
+    count: u64,
+    settlement_words: [u64; 16],
+    settlement: &'a mut ForkStockSettlement,
+    flight: Arc<ForkReserveFlight>,
+}
+
+impl std::fmt::Debug for ForkReserveTicket<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ForkReserveTicket")
+            .field("serial", &self.serial)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ForkReserveTicket<'_> {
+    pub fn backend_request(
+        &self,
+    ) -> (
+        carrick_el1_abi::PortalForkRequest,
+        carrick_guest_arch::KernelVa,
+        u64,
+    ) {
+        (self.loan.request, self.custody_va, self.count)
+    }
+}
+
+impl Drop for ForkReserveTicket<'_> {
+    fn drop(&mut self) {
+        // A forgotten completion must wake contenders and leave an explicit
+        // broken invariant in the stock, never an eternal Busy marker.
+        self.flight.abandon();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForkReserveFlightStatus {
+    InFlight,
+    Completed,
+    Abandoned,
+}
+
+#[derive(Debug)]
+struct ForkReserveFlight {
+    state: parking_lot::Mutex<ForkReserveFlightState>,
+}
+
+#[derive(Debug)]
+struct ForkReserveFlightState {
+    status: ForkReserveFlightStatus,
+    waiters: Vec<StockReleaseWake>,
+}
+
+impl ForkReserveFlight {
+    fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(ForkReserveFlightState {
+                status: ForkReserveFlightStatus::InFlight,
+                waiters: Vec::new(),
+            }),
+        }
+    }
+
+    fn status(&self) -> ForkReserveFlightStatus {
+        self.state.lock().status
+    }
+
+    fn finish(&self) {
+        let mut state = self.state.lock();
+        state.status = ForkReserveFlightStatus::Completed;
+        for wake in state.waiters.drain(..) {
+            wake.deliver();
+        }
+    }
+
+    fn abandon(&self) {
+        let mut state = self.state.lock();
+        if state.status == ForkReserveFlightStatus::InFlight {
+            state.status = ForkReserveFlightStatus::Abandoned;
+            for wake in state.waiters.drain(..) {
+                wake.deliver();
+            }
+        }
+    }
+
+    fn enrol(&self, wake: StockReleaseWake) -> bool {
+        let mut state = self.state.lock();
+        if state.status == ForkReserveFlightStatus::InFlight {
+            state.waiters.push(wake);
+            false
+        } else {
+            wake.deliver();
+            true
+        }
+    }
+}
+
+/// Busy is host contention, never a guest refusal. The caller enrols on the
+/// reserve release and probes once before rerunning the retained crossing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ForkReserveStartError {
+    Busy(ForkReserveRelease),
+    Refused(ForkStockRefusal),
+    Broken,
+}
+
+impl PartialEq<ForkStockRefusal> for ForkReserveStartError {
+    fn eq(&self, other: &ForkStockRefusal) -> bool {
+        matches!(self, Self::Refused(refusal) if refusal == other)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ForkReserveRelease(Arc<ForkReserveFlight>);
+
+impl PartialEq for ForkReserveRelease {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ForkReserveRelease {}
+
 impl<C> AdmittedForkCustody<C> {
     pub fn completion(&self) -> carrick_el1_abi::PortalForkCompletion {
         self.completion
@@ -996,6 +1162,7 @@ pub struct PendingForkLoan<T, C = ()> {
     pub control: ForkControlCapacity,
     pub tag: T,
     admitted: Option<AdmittedForkCustody<C>>,
+    reserving: Option<NonZeroU64>,
 }
 
 impl<T, C> PendingForkLoan<T, C> {
@@ -1673,6 +1840,9 @@ pub struct ForkStock<T: ChildAddressTags, C = ()> {
     /// Outstanding loans, one per borrowing execution (by its binding),
     /// never per CPU (#3250).
     pending: Vec<PendingForkLoan<T::Tag, C>>,
+    next_reserve: NonZeroU64,
+    reserve_flights: BTreeMap<NonZeroU64, Arc<ForkReserveFlight>>,
+    reserving_children: BTreeMap<MmKey, NonZeroU64>,
     next_loan: NonZeroU64,
     next_exec_predecessor: NonZeroU64,
     children: BTreeMap<MmKey, CommittedChild<T::Tag, C>>,
@@ -1710,6 +1880,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             lifecycles: Vec::new(),
             lifecycle_reserve: LifecycleReserve::EMPTY,
             pending: Vec::new(),
+            next_reserve: NonZeroU64::MIN,
+            reserve_flights: BTreeMap::new(),
+            reserving_children: BTreeMap::new(),
             next_loan: NonZeroU64::MIN,
             next_exec_predecessor: NonZeroU64::MIN,
             children: BTreeMap::new(),
@@ -2722,6 +2895,32 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 successor_physical,
             );
         }
+        if self.reserving_children.contains_key(&successor_key) {
+            // An in-flight fork child has no runnable task and therefore no
+            // execution lane that could legitimately request exec in its MM.
+            // A same-key successor is a broken allocator/owner invariant,
+            // never a guest wait on the fork ticket.
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::InvalidExecTarget,
+                successor_physical,
+            );
+        }
+        if self.pending.iter().any(|pending| {
+            pending
+                .admitted
+                .as_ref()
+                .is_some_and(|admitted| admitted.child_key == successor_key)
+        }) {
+            // Reserve has answered, but the child cannot execute until its
+            // exact commit publishes it. The same-key exec remains an owner
+            // invariant failure throughout this interval.
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::InvalidExecTarget,
+                successor_physical,
+            );
+        }
         let sequence = self.next_exec_predecessor;
         let Some(next) = sequence.get().checked_add(1).and_then(NonZeroU64::new) else {
             return refuse(
@@ -3313,6 +3512,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             control,
             tag,
             admitted: None,
+            reserving: None,
         });
         Ok(loan)
     }
@@ -3420,10 +3620,197 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok((child_key, parent_key, child_used, parent_used))
     }
 
-    /// Validate a prepared child's table completion and retain its inherited
-    /// physical custody into an [`AdmittedForkCustody`] token on the pending
-    /// loan before child publication. Any refusal leaves the loan pending so
-    /// the guest can scrub and abort it into a counted fork failure.
+    /// Validate the stopped lane and take its exact pending loan before any
+    /// backend action. Another crossing sees Busy and may enrol on release.
+    pub fn begin_reserve_custody<'a>(
+        &mut self,
+        execution: GrantExecution,
+        settlement: &'a mut ForkStockSettlement,
+        is_resolvable: impl Fn(&[RootGpa]) -> bool,
+        is_clean: impl Fn(&[RootGpa]) -> bool,
+    ) -> Result<ForkReserveTicket<'a>, ForkReserveStartError> {
+        let loan = match self.settlement_loan(execution) {
+            Ok(loan) => loan,
+            Err(ForkStockServiceError::StaleExecution) => {
+                return Err(ForkReserveStartError::Refused(
+                    self.refuse_settlement(settlement, ForkStockRefusal::Stale),
+                ));
+            }
+            Err(_) => {
+                return Err(ForkReserveStartError::Refused(
+                    self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
+                ));
+            }
+        };
+        let Some(index) = self.pending_index(execution) else {
+            return Err(ForkReserveStartError::Refused(
+                self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
+            ));
+        };
+        if let Some(serial) = self.pending[index].reserving {
+            return match self
+                .reserve_flights
+                .get(&serial)
+                .map(|flight| (flight.status(), Arc::clone(flight)))
+            {
+                Some((ForkReserveFlightStatus::InFlight, flight)) => {
+                    Err(ForkReserveStartError::Busy(ForkReserveRelease(flight)))
+                }
+                _ => Err(ForkReserveStartError::Broken),
+            };
+        }
+        if self
+            .pending
+            .get(index)
+            .is_none_or(|pending| pending.admitted.is_some())
+        {
+            return Err(ForkReserveStartError::Refused(
+                self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
+            ));
+        }
+        let Some((completion, custody_va, count)) = settlement.reservation(loan) else {
+            return Err(ForkReserveStartError::Refused(
+                self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
+            ));
+        };
+        let (child_key, parent_key, child_used, parent_used) =
+            match self.validate_completion(execution, completion, is_resolvable, is_clean) {
+                Ok(validated) => validated,
+                Err(ForkStockServiceError::MemoryAccessFailed) => {
+                    return Err(ForkReserveStartError::Refused(
+                        self.refuse_settlement(settlement, ForkStockRefusal::Inventory),
+                    ));
+                }
+                Err(ForkStockServiceError::StaleExecution) => {
+                    return Err(ForkReserveStartError::Refused(
+                        self.refuse_settlement(settlement, ForkStockRefusal::Stale),
+                    ));
+                }
+                Err(_) => {
+                    return Err(ForkReserveStartError::Refused(
+                        self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
+                    ));
+                }
+            };
+        if let Some(serial) = self.reserving_children.get(&child_key).copied() {
+            return match self
+                .reserve_flights
+                .get(&serial)
+                .map(|flight| (flight.status(), Arc::clone(flight)))
+            {
+                Some((ForkReserveFlightStatus::InFlight, flight)) => {
+                    Err(ForkReserveStartError::Busy(ForkReserveRelease(flight)))
+                }
+                _ => Err(ForkReserveStartError::Broken),
+            };
+        }
+        if self.pending.iter().any(|pending| {
+            pending
+                .admitted
+                .as_ref()
+                .is_some_and(|admitted| admitted.child_key == child_key)
+        }) {
+            return Err(ForkReserveStartError::Refused(
+                self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
+            ));
+        }
+        let serial = self.next_reserve;
+        self.next_reserve = serial
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(ForkReserveStartError::Broken)?;
+        let flight = Arc::new(ForkReserveFlight::new());
+        self.reserve_flights.insert(serial, Arc::clone(&flight));
+        self.reserving_children.insert(child_key, serial);
+        self.pending[index].reserving = Some(serial);
+        Ok(ForkReserveTicket {
+            serial,
+            loan,
+            execution,
+            child_key,
+            parent_key,
+            child_used,
+            parent_used,
+            completion,
+            custody_va,
+            count,
+            settlement_words: settlement.words,
+            settlement,
+            flight,
+        })
+    }
+
+    /// Complete a ticket after backend work and publish its admitted custody.
+    /// A refusal leaves the loan pending for the guest's exact abort.
+    pub fn complete_reserve_custody(
+        &mut self,
+        ticket: ForkReserveTicket<'_>,
+        retained: Result<C, ForkStockRefusal>,
+    ) -> Result<&AdmittedForkCustody<C>, ForkStockRefusal> {
+        let settlement = &mut *ticket.settlement;
+        let index = self
+            .pending_index(ticket.execution)
+            .filter(|&index| self.pending[index].reserving == Some(ticket.serial))
+            .ok_or(ForkStockRefusal::Invalid)?;
+        if self
+            .reserve_flights
+            .get(&ticket.serial)
+            .is_none_or(|flight| !Arc::ptr_eq(flight, &ticket.flight))
+            || self.reserving_children.get(&ticket.child_key) != Some(&ticket.serial)
+            || ticket.flight.status() != ForkReserveFlightStatus::InFlight
+        {
+            return Err(ForkStockRefusal::Invalid);
+        }
+        self.pending[index].reserving = None;
+        self.reserving_children.remove(&ticket.child_key);
+        let result = if settlement.words != ticket.settlement_words {
+            // This wire record is not the crossing that minted the ticket.
+            // Release the reservation, but leave the foreign reply untouched.
+            Err(ForkStockRefusal::Invalid)
+        } else {
+            match retained {
+                Err(refusal) => Err(self.refuse_settlement(settlement, refusal)),
+                Ok(physical) => {
+                    if !settlement.accept(ticket.loan) {
+                        Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid))
+                    } else {
+                        self.pending[index].admitted = Some(AdmittedForkCustody {
+                            loan_id: ticket.loan.id,
+                            child_key: ticket.child_key,
+                            parent_key: ticket.parent_key,
+                            child_used: ticket.child_used,
+                            parent_used: ticket.parent_used,
+                            completion: ticket.completion,
+                            physical,
+                        });
+                        Ok(())
+                    }
+                }
+            }
+        };
+        ticket.flight.finish();
+        self.reserve_flights.remove(&ticket.serial);
+        result?;
+        self.pending[index]
+            .admitted
+            .as_ref()
+            .ok_or(ForkStockRefusal::Invalid)
+    }
+
+    /// The release edge for a crossing refused while the exact loan is in
+    /// flight. A completion between observation and enrolment is delivered by
+    /// this probe; otherwise the waiter runs once at completion.
+    pub fn enrol_reserve_release(
+        &mut self,
+        observed: &ForkReserveRelease,
+        wake: StockReleaseWake,
+    ) -> bool {
+        observed.0.enrol(wake)
+    }
+
+    /// Synchronous adapter for carriers whose backend custody still shares
+    /// the fork-stock lease. The split carrier action boundary is pending.
     pub fn reserve_custody(
         &mut self,
         execution: GrantExecution,
@@ -3435,64 +3822,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             carrick_guest_arch::KernelVa,
             u64,
         ) -> Result<C, ForkStockRefusal>,
-    ) -> Result<&AdmittedForkCustody<C>, ForkStockRefusal> {
-        let loan = match self.settlement_loan(execution) {
-            Ok(loan) => loan,
-            Err(ForkStockServiceError::StaleExecution) => {
-                return Err(self.refuse_settlement(settlement, ForkStockRefusal::Stale));
-            }
-            Err(_) => {
-                return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
-            }
-        };
-        let Some(index) = self.pending_index(execution) else {
-            return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
-        };
-        if self
-            .pending
-            .get(index)
-            .is_none_or(|pending| pending.admitted.is_some())
-        {
-            return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
-        }
-        let Some((completion, custody_va, count)) = settlement.reservation(loan) else {
-            return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
-        };
-        let (child_key, parent_key, child_used, parent_used) =
-            match self.validate_completion(execution, completion, is_resolvable, is_clean) {
-                Ok(validated) => validated,
-                Err(ForkStockServiceError::MemoryAccessFailed) => {
-                    return Err(self.refuse_settlement(settlement, ForkStockRefusal::Inventory));
-                }
-                Err(ForkStockServiceError::StaleExecution) => {
-                    return Err(self.refuse_settlement(settlement, ForkStockRefusal::Stale));
-                }
-                Err(_) => {
-                    return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
-                }
-            };
-        let physical = match retain_physical(loan.request, custody_va, count) {
-            Ok(physical) => physical,
-            Err(refusal) => return Err(self.refuse_settlement(settlement, refusal)),
-        };
-        if !settlement.accept(loan) {
-            return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
-        }
-        if index >= self.pending.len() {
-            return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
-        }
-        let Some(pending) = self.pending.get_mut(index) else {
-            return Err(ForkStockRefusal::Invalid);
-        };
-        Ok(pending.admitted.insert(AdmittedForkCustody {
-            loan_id: loan.id,
-            child_key,
-            parent_key,
-            child_used,
-            parent_used,
-            completion,
-            physical,
-        }))
+    ) -> Result<&AdmittedForkCustody<C>, ForkReserveStartError> {
+        let ticket = self.begin_reserve_custody(execution, settlement, is_resolvable, is_clean)?;
+        let (request, address, count) = ticket.backend_request();
+        self.complete_reserve_custody(ticket, retain_physical(request, address, count))
+            .map_err(ForkReserveStartError::Refused)
     }
 
     fn consume_admitted(
@@ -3554,6 +3888,20 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let index = self
             .pending_index(execution)
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
+        if let Some(serial) = self.pending[index].reserving {
+            return Err(
+                match self
+                    .reserve_flights
+                    .get(&serial)
+                    .map(|flight| (flight.status(), Arc::clone(flight)))
+                {
+                    Some((ForkReserveFlightStatus::InFlight, flight)) => {
+                        ForkStockServiceError::ReserveInFlight(ForkReserveRelease(flight))
+                    }
+                    _ => ForkStockServiceError::AbandonedReserve,
+                },
+            );
+        }
         let (completion, _, count) = settlement
             .request(loan)
             .ok_or(ForkStockServiceError::LoanMismatch)?;
@@ -3603,6 +3951,20 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let index = self
             .pending_index(execution)
             .ok_or(ForkStockServiceError::NoPendingLoan)?;
+        if let Some(serial) = self.pending[index].reserving {
+            return Err(
+                match self
+                    .reserve_flights
+                    .get(&serial)
+                    .map(|flight| (flight.status(), Arc::clone(flight)))
+                {
+                    Some((ForkReserveFlightStatus::InFlight, flight)) => {
+                        ForkStockServiceError::ReserveInFlight(ForkReserveRelease(flight))
+                    }
+                    _ => ForkStockServiceError::AbandonedReserve,
+                },
+            );
+        }
         let pending = self
             .pending
             .get(index)
