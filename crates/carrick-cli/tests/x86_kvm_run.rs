@@ -455,6 +455,62 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
 }
 
 #[test]
+fn production_kvm_sysfs_online_matches_carrier_topology() {
+    carrick_test_support::require_kvm!();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("online.c");
+    let elf = dir.path().join("online");
+    std::fs::write(
+        &source,
+        r#"#include <fcntl.h>
+#include <unistd.h>
+int main(void) {
+    char bytes[16];
+    int fd = open("/sys/devices/system/cpu/online", O_RDONLY);
+    if (fd < 0) return 80;
+    ssize_t n = read(fd, bytes, sizeof bytes);
+    if (n <= 0) return 81;
+    if (write(1, bytes, n) != n) return 82;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    x86_process_entry::compile_static_fixture(&source, &elf, &[]);
+    for (exposure, expected) in [(None, b"0-1\n".as_slice()), (Some("1"), b"0\n".as_slice())] {
+        let run_dir = tempfile::tempdir().unwrap();
+        let (mut command, _) = mounted_run_command(
+            &elf,
+            "online-topology",
+            false,
+            &empty_image_archive(),
+            None,
+            &[],
+            run_dir.path(),
+        );
+        match exposure {
+            Some(count) => {
+                command.env("CARRICK_EXPOSED_CPUS", count);
+            }
+            None => {
+                command.env_remove("CARRICK_EXPOSED_CPUS");
+            }
+        }
+        let output = Command::from_std(command)
+            .timeout(Duration::from_secs(5))
+            .output()
+            .expect("run production KVM topology guest");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected, "exposure {exposure:?}");
+    }
+}
+
+#[test]
 fn mounted_static_x86_elf_matches_native_anonymous_memory() {
     compare_mounted_assembly_with_native("x86_memory_only.S", b"M\n");
     if skip_without_kvm() {

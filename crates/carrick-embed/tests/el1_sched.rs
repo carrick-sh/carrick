@@ -990,7 +990,9 @@ fn run_first_entry_closing_witness() {
         carrier
             .container(common::SMOKE_IMAGE)
             .pull_policy(PullPolicy::Missing)
-            .scheduler(Arc::new(carrick_hal::GuestCpuPolicy::new(4)))
+            .scheduler(Arc::new(carrick_hal::GuestCpuPolicy::new(
+                carrick_runtime::carrier::CarrierRuntime::topology_cpu_count(),
+            )))
             .command([FIXTURE, "exit-group"])
             .vfs_mount("/opt/carrick", Box::new(el1_sched_vfs()))
             .run_blocking(),
