@@ -141,6 +141,8 @@ pub struct RunRequest {
     /// Docker `--pull` policy for image resolution. Defaults to `Missing`.
     pub pull: carrick_image::PullPolicy,
     pub exec_backend: carrick_spec::ExecBackendRequest,
+    /// Virtual CPU backend (`hardware`, `soft`, `auto`). Defaults to `Auto`.
+    pub vcpu: carrick_spec::VcpuBackendRequest,
     /// PID namespace mode (`docker run --pid`). Defaults to `Private`.
     pub pid: PidMode,
     pub network: NetworkMode,
@@ -210,6 +212,7 @@ impl Default for RunRequest {
             fs: None,
             pull: carrick_image::PullPolicy::default(),
             exec_backend: carrick_spec::ExecBackendRequest::default(),
+            vcpu: carrick_spec::VcpuBackendRequest::default(),
             pid: PidMode::default(),
             network: NetworkMode::default(),
             network_bridge: None,
@@ -593,6 +596,7 @@ pub fn resolve_run_spec(req: RunRequest, image: ResolvedImage) -> Result<Resolve
         },
         platform,
         exec_backend: req.exec_backend,
+        vcpu: req.vcpu,
     };
     Ok(Resolved { spec, warnings })
 }
@@ -879,6 +883,7 @@ mod tests {
             },
             platform: Platform::host_native(),
             exec_backend: carrick_spec::ExecBackendRequest::HvPatch,
+            vcpu: carrick_spec::VcpuBackendRequest::Auto,
         }
     }
 

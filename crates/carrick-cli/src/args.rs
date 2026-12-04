@@ -35,7 +35,7 @@ pub(crate) mod debug_a64_census;
 use std::path::PathBuf;
 
 use carrick_kernel::run_state::DEFAULT_MAX_TRAPS;
-use carrick_spec::{ExecBackendRequest, FsBackendKind, PidMode};
+use carrick_spec::{ExecBackendRequest, FsBackendKind, PidMode, VcpuBackendRequest};
 
 use crate::trace_profile::TraceProfileKind;
 
@@ -137,6 +137,18 @@ pub(crate) struct RunArgs {
         display_order = 110
     )]
     pub(crate) exec_backend: ExecBackendRequest,
+
+    /// Virtual CPU backend (`hardware`, `soft`, or `auto`). `auto` prefers a
+    /// hardware hypervisor when available and uses `soft` only when hypervisor
+    /// capability is absent (never after a hardware open error).
+    #[arg(
+        long = "vcpu",
+        value_enum,
+        default_value_t = VcpuBackendRequest::Auto,
+        env = "CARRICK_VCPU",
+        display_order = 115
+    )]
+    pub(crate) vcpu: VcpuBackendRequest,
 
     /// PID namespace mode (like `docker run --pid`). `private` (default)
     /// runs the container in its own PID namespace (init is pid 1); `host`
@@ -286,6 +298,7 @@ impl Default for RunArgs {
             interactive: false,
             fs: None,
             exec_backend: ExecBackendRequest::HvPatch,
+            vcpu: VcpuBackendRequest::Auto,
             pid: PidMode::Private,
             pull: PullArg::Missing,
             network: "host".to_string(),
