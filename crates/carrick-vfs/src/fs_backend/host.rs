@@ -5862,6 +5862,7 @@ impl FsBackend for HostFsBackend {
         }
 
         self.clear_whiteout_normalized(&normalized);
+        self.evict_dir_cache_subtree(rel);
         self.drop_stat_cache_after_rename();
         self.coherence.bump_generation();
         Ok(Some(upper_id))
