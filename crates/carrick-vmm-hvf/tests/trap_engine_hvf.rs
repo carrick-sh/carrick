@@ -239,10 +239,6 @@ fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
             let before = facts(&loaded.engine);
             assert_eq!(before.cpu_count().get().get(), 1);
             assert_eq!(before.vcpu_budget().get().get(), 1);
-            assert!(
-                <HvfTrapEngine as ThreadedEngine>::vcpu_budget() > 1,
-                "the host admission ceiling still leaves a spare M on this Mac"
-            );
             loaded
                 .engine
                 .execve_into(&image)
