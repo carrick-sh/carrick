@@ -1477,3 +1477,85 @@ fn arm_vfork_custody_commits_while_a_sibling_pauses_the_parent_space() {
     assert!(runtime.task_binding(parent_key).is_some());
     assert!(runtime.task_binding(child_key).is_some());
 }
+
+/// #3079 (B), the ARM production entry with the real host settlement: the
+/// runtime's `entry.fork` over the carrick-hal `ForkStock`, whose
+/// `reserve_custody` and `commit_admitted` decode the guest's records. A
+/// sibling edits the parent during the stock crossing; the fork rebases
+/// under the held editor and the host accepts the rebased request by its
+/// identity. One loan, one reservation, one commit, a live child, and the
+/// guest answered on the first attempt.
+#[test]
+fn arm_fork_rebased_during_its_stock_crossing_settles_on_the_host_stock() {
+    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let words = fixture.tables.live(&fixture.maintenance);
+    let runtime = NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+        source,
+        &fixture.task,
+        fixture.page,
+        fixture.control,
+        fixture.address,
+        fixture.address,
+        parked,
+    )
+    .unwrap();
+    let mut crossing =
+        TestStockCrossing::new(&[0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000]);
+    let mut physical = PhysicalStock::new(&fixture.tables);
+    physical.bind_lane(
+        &fixture.task,
+        fixture.zone,
+        carrick_guest_arch::CpuId::new(0),
+        fixture.address.root,
+    );
+    crossing.physical = Some(Mutex::new(physical));
+    super::sibling_edits_parent_during_loan(fixture, &crossing, false);
+    let sequence_before = crate::aarch64_process::Portal::for_zone(
+        NonZeroU64::MIN,
+        fixture.region.table(),
+        fixture.zone,
+    )
+    .root(carrick_core_abi::ReservationMm::new(1).unwrap(), 0)
+    .unwrap()
+    .operation_sequence();
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &crossing,
+    )
+    .with_words(&words);
+    let outcome = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap()
+        .fork(ProcessForkChildTid::NONE);
+    let LifecycleOutcome::Returned { result, .. } = outcome else {
+        panic!("the rebased fork answers on its first attempt");
+    };
+    assert!(result.raw() > 0);
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.settlements_reserved.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.settlements_committed.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.settlements_aborted.load(Ordering::Acquire), 0);
+    let physical = crossing.physical.as_ref().unwrap().lock().unwrap();
+    assert_eq!(physical.owner.live_children(), 1);
+    drop(physical);
+    // The census claimed one sequence, the sibling one, and the rebase a
+    // third: the fork published against the sequence it rebased to.
+    let root = crate::aarch64_process::Portal::for_zone(
+        NonZeroU64::MIN,
+        fixture.region.table(),
+        fixture.zone,
+    )
+    .root(carrick_core_abi::ReservationMm::new(1).unwrap(), 0)
+    .unwrap()
+    .operation_sequence();
+    assert_eq!(root, sequence_before + 3);
+}

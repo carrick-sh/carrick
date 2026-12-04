@@ -4545,26 +4545,17 @@ fn test_fork_prepared_box_allocation_failure_allows_index_reuse_without_collisio
     service.abort_mm(prepared).expect("abort_mm should succeed");
 }
 
-/// #2919 review P0-1: a fork whose parent changes during its stock crossing
-/// is refused at Prepare as `ParentChanged` and reruns (#2890). By then it
-/// has published the child's reservation root at its closed space index.
-/// The refusal must retire that root with the index: the rerun claims the
-/// same index for the same child MM and must publish again, never answer
-/// `Collision` (EFAULT) from the stale root.
-#[test]
-fn fork_rerun_after_parent_changed_at_prepare_reuses_the_child_space() {
-    let fixture = Fixture::new(0x10000, asid(1));
-    let words = fixture.tables.live(&fixture.maintenance);
-    let initial_stock = [
-        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
-        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
-    ];
-    let crossing = TestStockCrossing::new(&initial_stock);
-    // A sibling's edit lands while the fork's editor is released for the
-    // stock crossing: the parent's operation sequence moves past the
-    // fork's snapshot.
+/// The stock-crossing hook of a sibling vCPU's edit to the fork's parent:
+/// it claims the parent's next operation sequence, and, when `grow` is set,
+/// links one more (empty) page table, which the fork's census did not size
+/// its loan for.
+fn sibling_edits_parent_during_loan(fixture: &Fixture, crossing: &TestStockCrossing, grow: bool) {
     let region = core::ptr::from_ref(fixture.region) as usize;
     let zone = core::ptr::from_ref(fixture.zone) as usize;
+    // L2 entry 1 of the fixture's parent tables: page 4 of the arena is a
+    // zeroed table no census counted.
+    let l2_entry = core::ptr::from_ref(&fixture.tables.words[1025]) as usize;
+    let new_table = fixture.tables.base + 4 * 4096;
     *crossing.on_loan.lock().unwrap() = Some(Box::new(move || {
         // SAFETY: the fixture leaks both for the life of the test, and the
         // fork runs this hook synchronously on this thread.
@@ -4579,7 +4570,67 @@ fn fork_rerun_after_parent_changed_at_prepare_reuses_the_child_space() {
             .unwrap()
             .next_transfer_sequence()
             .unwrap();
+        if grow {
+            // SAFETY: the fixture outlives the fork, which runs this hook
+            // synchronously; the word is an atomic in its table arena.
+            let entry = unsafe { &*(l2_entry as *const core::sync::atomic::AtomicU64) };
+            entry.store(new_table | 3, Ordering::Release);
+        }
     }));
+}
+
+/// #3079 (B): a fork whose parent a sibling edits during its stock crossing
+/// keeps its loan. Holding the parent's editor and root, Prepare rebases the
+/// request to the parent's current snapshot: one loan, one prepared child,
+/// no rerun.
+#[test]
+fn a_parent_changed_during_the_stock_crossing_is_rebased_and_keeps_the_loan() {
+    let fixture = Fixture::new(0x10000, asid(1));
+    let words = fixture.tables.live(&fixture.maintenance);
+    let crossing = TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ]);
+    sibling_edits_parent_during_loan(&fixture, &crossing, false);
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &crossing,
+    )
+    .with_words(&words);
+    let child_mm = MmGeneration::new(NonZeroU64::new(2).unwrap());
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+
+    let prepared = service
+        .prepare_mm(&fixture.address, &parked, child_mm)
+        .expect("a parent changed during the crossing rebases, never reruns");
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.settlements_reserved.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.settlements_aborted.load(Ordering::Acquire), 0);
+    assert!(crossing.pending_loan.lock().unwrap().is_some());
+    assert!(fixture.zone.spaces.find(2).is_some());
+    service.abort_mm(prepared).expect("abort_mm should succeed");
+}
+
+/// #2919 review P0-1, with #3079 (B): a parent that a sibling grows during
+/// the fork's stock crossing outgrows the loan the census sized, so Prepare
+/// refuses it as `RebaseOutgrewLoan` and the fork reruns. By then it has
+/// published the child's reservation root at its closed space index. The
+/// refusal must retire that root with the index: the rerun claims the same
+/// index for the same child MM and must publish again, never answer
+/// `Collision` (EFAULT) from the stale root.
+#[test]
+fn fork_rerun_after_the_parent_outgrew_its_loan_reuses_the_child_space() {
+    let fixture = Fixture::new(0x10000, asid(1));
+    let words = fixture.tables.live(&fixture.maintenance);
+    let crossing = TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ]);
+    sibling_edits_parent_during_loan(&fixture, &crossing, true);
     let mut service = Aarch64NativeProcessService::with_crossing(
         &fixture.task,
         fixture.slot,
@@ -4594,25 +4645,26 @@ fn fork_rerun_after_parent_changed_at_prepare_reuses_the_child_space() {
 
     let error = service
         .prepare_mm(&fixture.address, &parked, child_mm)
-        .expect_err("a parent changed during the crossing refuses this attempt");
+        .expect_err("a parent that outgrew the loan refuses this attempt");
     assert_eq!(error.failure(), Err(NativeContention::BUSY));
     let NativeProcessError::ForkRefused(refusal) = error else {
-        panic!("the changed parent lost its refusal site: {error:?}");
+        panic!("the outgrown parent lost its refusal site: {error:?}");
     };
     assert_eq!(
         refusal.cause,
         super::native_fork_refusal::NativeForkCause::Mm(
-            carrick_core::mm::transaction::MmError::ParentChanged
+            carrick_core::mm::transaction::MmError::RebaseOutgrewLoan
         )
     );
     assert!(crossing.pending_loan.lock().unwrap().is_none());
     assert!(fixture.zone.spaces.find(2).is_none());
 
-    // The rerun takes a fresh snapshot, the same child MM and the same
-    // space index.
+    // The rerun takes a fresh census, the same child MM and the same space
+    // index.
     let prepared = service
         .prepare_mm(&fixture.address, &parked, child_mm)
         .expect("the rerun publishes the child root again, without Collision");
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 2);
     service.abort_mm(prepared).expect("abort_mm should succeed");
 }
 
@@ -4825,48 +4877,28 @@ fn a_fork_refused_enomem_at_reserve_is_counted_by_stage_through_fork_owned() {
     assert_eq!(fork_outcomes(&forks.untyped), [0, 0, 0, 0]);
 }
 
-/// #3231 audit P1-1: `refused_prepare` counts. A sibling's edit lands while
-/// the fork's editor is released for the stock crossing, so production
-/// `prepare_fork` refuses `ParentChanged` through `refused_prepare`: one
-/// `prepare/not_now`, no sample, and the fork is retained, not answered:
-/// one attempt, and no final answer.
+/// #3079 (B) through the census: a sibling's edit lands while the fork's
+/// editor is released for the stock crossing. Production `prepare_fork`
+/// rebases the loaned request under the held editor, so the fork is
+/// answered with its child on the first attempt, and no Prepare row counts
+/// a `not_now`. Before (B) this was one `prepare/not_now` and a rerun.
 #[test]
-fn a_parent_changed_at_prepare_is_counted_as_not_now_through_fork_owned() {
+fn a_parent_changed_at_prepare_is_rebased_with_no_not_now_through_fork_owned() {
     use carrick_el1_abi::{ForkRefusalOutcome as O, NativeForkStage};
     let (answer, counters) = census_of_one_fork(
-        |crossing, fixture| {
-            let region = core::ptr::from_ref(fixture.region) as usize;
-            let zone = core::ptr::from_ref(fixture.zone) as usize;
-            *crossing.on_loan.lock().unwrap() = Some(Box::new(move || {
-                // SAFETY: the fixture leaks both for the life of the test,
-                // and the fork runs this hook synchronously on this thread.
-                let region: &'static crate::mm_portal::test_support::Region =
-                    unsafe { &*(region as *const crate::mm_portal::test_support::Region) };
-                // SAFETY: as above.
-                let zone: &'static ZoneTables<Aarch64ParkedContext> =
-                    unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
-                let owner =
-                    super::aarch64_process::Portal::for_zone(NonZeroU64::MIN, region.table(), zone);
-                owner
-                    .root(carrick_core_abi::ReservationMm::new(1).unwrap(), 0)
-                    .unwrap()
-                    .next_transfer_sequence()
-                    .unwrap();
-            }));
-        },
+        |crossing, fixture| sibling_edits_parent_during_loan(fixture, crossing, false),
         false,
     );
-    assert_eq!(answer, None, "contention retains the fork");
+    assert!(
+        answer.is_some_and(|pid| pid > 0),
+        "the rebased fork answers with its child: {answer:?}"
+    );
     let forks = &counters.capacity.fork_refusals;
     assert_eq!(
         O::ALL.map(|outcome| forks.count(NativeForkStage::Prepare, outcome)),
-        [1, 0, 0, 0]
+        [0, 0, 0, 0]
     );
-    let mut sample = [0; carrick_el1_abi::FORK_REFUSAL_SAMPLE_BYTES];
-    assert_eq!(forks.sample(0, &mut sample), None);
-    // One retained attempt, and no answer: the guest has not been answered.
-    assert_eq!(fork_outcomes(&forks.attempts), [1, 0, 0, 0]);
-    assert_eq!(fork_outcomes(&forks.finals), [0, 0, 0, 0]);
+    assert_eq!(fork_outcomes(&forks.attempts), [0, 0, 0, 0]);
     assert_eq!(fork_outcomes(&forks.untyped), [0, 0, 0, 0]);
 }
 
