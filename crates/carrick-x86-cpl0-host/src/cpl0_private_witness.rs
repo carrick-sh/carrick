@@ -24,6 +24,16 @@ impl PeerActivity {
     pub(crate) fn observe(actual_run: &AtomicU32) -> Self {
         Self(actual_run.load(Ordering::Acquire) != 0)
     }
+    /// Whether any CPU but `own` was running guest code (#3585: a carrier
+    /// has as many peers as its topology, not one fixed partner).
+    pub(crate) fn observe_peers(actual_run: &[AtomicU32], own: usize) -> Self {
+        Self(
+            actual_run
+                .iter()
+                .enumerate()
+                .any(|(cpu, run)| cpu != own && run.load(Ordering::Acquire) != 0),
+        )
+    }
     pub(crate) fn combine(self, other: Self) -> Self {
         Self(self.0 || other.0)
     }
