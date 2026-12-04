@@ -3530,7 +3530,9 @@ where
         carrick_kernel::kernel::scheduler::publish_guest_cpu_count(count);
         if let Some(zone) = zone {
             // SAFETY: this stopped engine retains the zone and has not entered EL1.
-            unsafe { &*zone }.publish_carrier_cpu_count(count);
+            unsafe { &*zone }
+                .publish_stamped_carrier_topology()
+                .ok_or_else(|| TrapError::Hypervisor("soft online topology missing".into()))?;
         }
         let mailbox_ptr = stage2
             .host_ptr(

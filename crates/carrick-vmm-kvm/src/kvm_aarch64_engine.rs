@@ -93,7 +93,7 @@ fn publish_carrier_facts(
     expected: Option<carrick_guest_arch::carrier_capabilities::CarrierCapabilities>,
 ) -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
     let local_slot = carrick_sched_core::CarrierCapabilitiesSlot::new();
-    let slot = if has_el1_zone(image) {
+    let zone = if has_el1_zone(image) {
         let ptr = ram
             .host_ptr(
                 carrick_el1_abi::EL1_ZONE_BASE,
@@ -104,10 +104,11 @@ fn publish_carrier_facts(
             })?;
         // SAFETY: the stopped VM owns this aligned retained EL1 zone mapping.
         let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
-        zone.carrier_capabilities_slot()
+        Some(zone)
     } else {
-        &local_slot
+        None
     };
+    let slot = zone.map_or(&local_slot, |zone| zone.carrier_capabilities_slot());
     let topology = carrick_hal::carrier::carrier_topology(&KvmArmCarrier);
     let branded =
         unsafe { carrick_hal::carrier::CarrierCapabilitiesSlot::<KvmArmCarrier>::from_raw(slot) };
@@ -116,6 +117,11 @@ fn publish_carrier_facts(
     let record = slot.read().ok_or_else(|| {
         TrapError::Hypervisor("KVM ARM capability stamp missing after publication".into())
     })?;
+    if let Some(zone) = zone {
+        zone.publish_stamped_carrier_topology().ok_or_else(|| {
+            TrapError::Hypervisor("KVM ARM online topology missing after stamp".into())
+        })?;
+    }
     if expected.is_some_and(|old| old != record) {
         return Err(TrapError::Hypervisor(
             "KVM ARM capability topology changed at exec".into(),

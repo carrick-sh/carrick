@@ -538,7 +538,8 @@ pub fn carrier_initial_boot<P: Personality>(request_va: u64) -> ! {
         zone.publish_counter_frequency(freq);
         // The carrier's CPU topology, before any guest instruction: the
         // affinity venue and the root's initial mask read it.
-        zone.publish_carrier_cpu_count(usize::from(capabilities.cpu_count().get().get()));
+        zone.publish_stamped_carrier_topology()
+            .unwrap_or_else(|| fatal_boot!("carrier topology missing at CPL0 boot"));
         if let Ok(now) = backend.counter() {
             let slot = carrick_sched_core::SlotId::new(0);
             zone.cpu_enter_user(slot, zone.current_record_ref(slot), now);
