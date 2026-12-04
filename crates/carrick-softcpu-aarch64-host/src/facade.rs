@@ -110,18 +110,23 @@ const DEFAULT_CNTFRQ_HZ: u64 = 1_000_000_000;
 /// soft AArch64 carrier before any EL1 boot instruction runs.
 pub fn soft_carrier_capabilities()
 -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
+    let slot = soft_stamped_slot()?;
+    slot.read().ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))
+}
+
+fn soft_stamped_slot() -> Result<carrick_hal::carrier::CarrierCapabilitiesSlot, TrapError> {
     let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
         TrapError::Hypervisor("soft carrier counter frequency absent or zero".into())
     })?;
-    use carrick_guest_arch::carrier_capabilities::{CpuCount, VcpuBudget};
-    Ok(carrick_aarch64::el1_carrier_capabilities::<
-        SoftAarch64Vmm<HostBlockRunner>,
-    >(
-        carrick_el1_abi::ThreadExecutors::RootOnly,
-        CpuCount::new(core::num::NonZeroU8::MIN),
-        VcpuBudget::new(core::num::NonZeroU32::MIN),
+    let topology = carrick_hal::carrier::carrier_topology(&SoftArmCarrier);
+    let slot = carrick_hal::carrier::CarrierCapabilitiesSlot::new();
+    carrick_hal::carrier::stamp_carrier_capabilities::<SoftArmCarrier>(
+        &topology,
+        &slot,
         carrick_guest_arch::CounterFrequency::new(frequency),
-    ))
+    )
+    .map_err(|error| TrapError::Hypervisor(format!("soft capability stamp: {error:?}")))?;
+    Ok(slot)
 }
 
 /// Stamp the soft carrier's `CarrierCapabilities` and matching `CNTFRQ_EL0`
@@ -132,12 +137,12 @@ pub fn stamp_soft_boot_carrier_capabilities(
     cpu: &mut CpuState,
     write_gpa: impl FnOnce(u64, &[u8]) -> Result<(), TrapError>,
 ) -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, TrapError> {
-    let capabilities = soft_carrier_capabilities()?;
-    carrick_aarch64::admit_carrier_capabilities::<SoftAarch64Vmm<HostBlockRunner>>(capabilities)?;
+    let slot = soft_stamped_slot()?;
+    let capabilities = slot.read().ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))?;
     cpu.named.cntfrq = SystemValue(capabilities.counter_frequency().raw().get());
     let slot_gpa = carrick_el1_abi::EL1_ZONE_BASE
         + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64;
-    let slot_bytes = carrick_el1_abi::ZoneTables::encode_carrier_capabilities_slot(capabilities);
+    let slot_bytes = slot.encoded().ok_or_else(|| TrapError::Hypervisor("soft carrier encoded stamp missing".into()))?;
     write_gpa(slot_gpa, &slot_bytes)?;
     Ok(capabilities)
 }
@@ -3492,14 +3497,21 @@ where
                 "soft carrier capability zone unavailable before EL1 boot".into(),
             ));
         }
-        let capabilities = soft_carrier_capabilities()?;
-        if let Some(zone) = zone {
+        let local_slot = carrick_hal::carrier::CarrierCapabilitiesSlot::new();
+        let slot = if let Some(zone) = zone {
             // SAFETY: the boot image owns this retained zone and no guest has run.
-            carrick_aarch64::stamp_el1_carrier_capabilities::<SoftAarch64Vmm<X>>(
-                unsafe { &*zone },
-                capabilities,
-            )?;
-        }
+            unsafe { &*zone }.carrier_capabilities_slot()
+        } else {
+            &local_slot
+        };
+        let topology = carrick_hal::carrier::carrier_topology(&SoftArmCarrier);
+        carrick_hal::carrier::stamp_carrier_capabilities::<SoftArmCarrier>(
+            &topology,
+            slot,
+            carrick_guest_arch::CounterFrequency::new(core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).unwrap_or(core::num::NonZeroU64::MIN)),
+        )
+        .map_err(|error| TrapError::Hypervisor(format!("soft capability stamp: {error:?}")))?;
+        let capabilities = slot.read().ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))?;
         let mailbox_ptr = stage2
             .host_ptr(
                 LINUX_SYSCALL_MAILBOX_BASE,

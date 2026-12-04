@@ -10,8 +10,15 @@
     },
     {
       "family": "carrier_capability_mint",
-      "operation": "carrier_capability_mint:publish_carrier_capabilities",
+      "operation": "carrier_capability_mint:publish_carrier_capabilities_unchecked",
       "owner": "carrick_hal::carrier::stamp_carrier_capabilities",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:publish_carrier_capabilities_unchecked",
+      "owner": "carrick_sched_core::ZoneTables<C>::publish_carrier_capabilities",
       "lane": "shared",
       "ceiling": 1
     },

@@ -201,35 +201,6 @@ impl CarrierCapabilities {
         }
     }
 
-    /// The one way a backend builds its stamp: the carrier facts plus the
-    /// [`ImplementedPolicies`] constant its code branches on. There is no
-    /// second hand-written list of policies to drift from the implementation.
-    pub const fn from_implemented(
-        executors: ThreadExecutors,
-        cpu_count: CpuCount,
-        vcpu_budget: VcpuBudget,
-        counter_frequency: CounterFrequency,
-        policies: ImplementedPolicies,
-    ) -> Self {
-        // SAFETY: temporary compatibility for the existing backend wrappers;
-        // the S1 move removes those wrappers before this branch is pushed.
-        unsafe {
-            Self::from_parts_unchecked(CarrierCapabilitiesInit {
-                executors,
-                cpu_count,
-                vcpu_budget,
-                counter_frequency,
-                process_fork: policies.process_fork,
-                exec_venue: policies.exec_venue,
-                signal_delivery: policies.signal_delivery,
-                timer_delivery: policies.timer_delivery,
-                job_control: policies.job_control,
-                cow_supply: policies.cow_supply,
-                private_file_venue: policies.private_file_venue,
-            })
-        }
-    }
-
     pub const fn executors(self) -> ThreadExecutors {
         self.executors
     }

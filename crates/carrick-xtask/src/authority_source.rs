@@ -2293,7 +2293,7 @@ impl Scanner<'_> {
         if !matches!(
             operation,
             "from_parts_unchecked"
-                | "publish_carrier_capabilities"
+                | "publish_carrier_capabilities_unchecked"
                 | "encode_carrier_capabilities_slot"
         ) {
             return;
