@@ -2420,13 +2420,20 @@ fn mounted_static_x86_nested_fork_pipe_reaches_eof() {
     compile_assembly_with_flags(
         "x86_nested_fork_pipe.c",
         &elf,
-        &["-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-O1"],
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
     );
     let native = Command::new(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native nested-fork pipe oracle");
-    assert_eq!((native.status.code(), native.stdout.as_slice()), (Some(7), b"r1\n".as_slice()));
+    assert_eq!(
+        (native.status.code(), native.stdout.as_slice()),
+        (Some(7), b"r1\n".as_slice())
+    );
 
     let guest = run_mounted_binary(&elf, "nested-fork-pipe", false);
     assert_eq!(
