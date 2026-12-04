@@ -69,6 +69,10 @@ pub const LANES: &[Lane] = &[
         gate: Gate::Derived("test-kvm"),
     },
     Lane {
+        name: "soft-x86",
+        gate: Gate::Derived("test-soft-x86"),
+    },
+    Lane {
         name: "integration",
         gate: Gate::Named(&["test-integration"]),
     },
