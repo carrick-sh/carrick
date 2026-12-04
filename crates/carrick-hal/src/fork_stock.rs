@@ -3659,11 +3659,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .get()
             .checked_add(1)
             .and_then(NonZeroU64::new)
-            .ok_or_else(|| {
-                ForkReserveStartError::Refused(
-                    self.refuse_settlement(settlement, ForkStockRefusal::Invalid),
-                )
-            })?;
+            .ok_or(ForkReserveStartError::Broken)?;
         let flight = Arc::new(ForkReserveFlight::new());
         self.reserve_flights.insert(serial, Arc::clone(&flight));
         self.reserving_children.insert(child_key, serial);
