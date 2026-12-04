@@ -54,7 +54,9 @@
 //! - the fork reruns for a guest reason (an ordinary editor's hold, or a
 //!   changed parent) at most once per intent it takes, whatever the editors
 //!   do (`fork-bounded`); it gives an intent up only to wait for a release
-//!   that needs an ordinary editor;
+//!   that needs an ordinary editor. The intent does not stop the host or a
+//!   passing editor, so each pause and each drain may cost one more rerun
+//!   of each kind (`gate-bounded`, `passer-bounded`);
 //! - no waiter is stranded (I4) and no wake is lost (I1): deferral ends at
 //!   the fork's release, on success and on death alike;
 //! - the host is never held up by the marker, and no editor is admitted
@@ -235,8 +237,9 @@ pub(super) struct World {
     editor_revision: u64,
     gate_revision: u64,
     pending_revision: u64,
-    /// Coverage only, from here down. The gate refused the fork.
-    gate_refused: bool,
+    /// Refusals of the fork by a raised gate.
+    gate_refusals: u8,
+    /// Coverage only, from here down.
     /// An intent with no holder refused an ordinary editor.
     deferred: bool,
     /// The host excluded the editor while an intent was set.
@@ -294,6 +297,8 @@ pub(super) enum Violation {
     Unbounded(#[allow(dead_code)] u8),
     /// A passing editor refused the fork more often than it was asked for.
     PasserUnbounded(#[allow(dead_code)] u8),
+    /// The gate refused the fork more often than the host paused.
+    GateUnbounded(#[allow(dead_code)] u8),
     /// An editor was admitted while the host had excluded the editor.
     EditorBesideHost,
     RevisionOverflow,
@@ -420,7 +425,7 @@ impl Handoff {
         s.fork = Fork::Probe(0);
         match why {
             Yield::Gate => {
-                s.gate_refused = true;
+                s.gate_refusals = s.gate_refusals.saturating_add(1);
                 s.fork_cite = Cite::observe(GATE, ledger);
             }
             Yield::Changed => {
@@ -500,7 +505,7 @@ impl Protocol for Handoff {
             editor_revision: 0,
             gate_revision: 0,
             pending_revision: 0,
-            gate_refused: false,
+            gate_refusals: 0,
             deferred: false,
             excluded_under_intent: false,
             died_marked: false,
@@ -755,6 +760,8 @@ impl Protocol for Handoff {
             Op::HostLower => {
                 s.gate -= 1;
                 s.host = Host::Idle;
+                // The pause was for a host edit of the same tables.
+                s.changed = true;
                 if s.passer == Passer::Returned {
                     s.passer = Passer::Idle;
                 }
@@ -785,6 +792,7 @@ impl Protocol for Handoff {
             }
             Op::PassRelease => {
                 s.holder = Holder::None;
+                s.changed = true;
                 s.passer = if s.passer == Passer::Holding(true) {
                     Passer::Returned
                 } else {
@@ -799,12 +807,22 @@ impl Protocol for Handoff {
     fn check(&self, s: &World) -> Result<(), Violation> {
         // Each intent the fork takes buys it the word. It gives one up only
         // to wait for a pending edit, and may then be refused once more.
+        // The intent does not stop the host or a passing editor: each
+        // pause and each drain may change the parent across a gap once.
+        let passes = self.pauses.saturating_add(self.drains);
         let guest = s.editor_refusals.saturating_add(s.parent_changed);
-        if guest > self.guest_bound.saturating_add(s.pending_refusals) {
+        let allowed = self
+            .guest_bound
+            .saturating_add(s.pending_refusals)
+            .saturating_add(passes);
+        if guest > allowed {
             return Err(Violation::Unbounded(guest));
         }
-        if s.passer_refusals > self.pauses.saturating_add(self.drains) {
+        if s.passer_refusals > passes {
             return Err(Violation::PasserUnbounded(s.passer_refusals));
+        }
+        if s.gate_refusals > self.pauses {
+            return Err(Violation::GateUnbounded(s.gate_refusals));
         }
         let excluded = matches!(s.host, Host::Excluded | Host::AwaitMaintenance);
         let admitted = matches!(s.fork, Fork::Held(_))
@@ -822,6 +840,7 @@ impl Protocol for Handoff {
         match violation {
             Violation::Unbounded(_) => "fork-bounded",
             Violation::PasserUnbounded(_) => "passer-bounded",
+            Violation::GateUnbounded(_) => "gate-bounded",
             Violation::EditorBesideHost => "host-excludes-editor",
             Violation::RevisionOverflow => "revision-overflow",
         }
@@ -840,7 +859,7 @@ impl Protocol for Handoff {
                 (0, 1, 0) => coverage.note("fork: parent changed once, then success"),
                 _ => {}
             }
-            if s.gate_refused && s.editor_refusals != 0 {
+            if s.gate_refusals != 0 && s.editor_refusals != 0 {
                 coverage.note("fork: refused by an editor and by the gate, then success");
             }
             if s.passer_refusals != 0 {
