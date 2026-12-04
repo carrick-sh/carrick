@@ -244,18 +244,6 @@ fn prepare_owner_fork<
     if !root.fork_ready() {
         return Err(pending.map_or(MmError::Busy, MmError::Wait));
     }
-    // A loaned fork keeps its loan: with the parent's editor and root
-    // held, nothing else can move the parent, so the fork adopts its
-    // current generation and claims a fresh operation sequence, as the
-    // census did. The census-sized scratch and the loaned arenas may now
-    // be too small; that, alone, falls back (#3079).
-    if moved {
-        let sequence = root.next_transfer_sequence()?;
-        request = request.rebased(carrick_core_abi::PortalForkSnapshot {
-            generation: root.generation(),
-            sequence,
-        });
-    }
     let outgrown = |error: MmError| {
         if moved && error == MmError::NoMemory {
             MmError::RebaseOutgrewLoan
@@ -324,6 +312,18 @@ fn prepare_owner_fork<
         .any(|(pa, _)| request.child_tables.contains(*pa) || request.parent_tables.contains(*pa))
     {
         return Err(MmError::Stale);
+    }
+    // A loaned fork keeps its loan: with the parent's editor and root
+    // held, nothing else can move the parent, so once the census-sized
+    // scratch and loaned arenas fit, the fork adopts the parent's current
+    // generation and claims a fresh operation sequence. Refusals above
+    // return without advancing the parent's sequence (#3079).
+    if moved {
+        let sequence = root.next_transfer_sequence()?;
+        request = request.rebased(carrick_core_abi::PortalForkSnapshot {
+            generation: root.generation(),
+            sequence,
+        });
     }
     drop(root);
     drop(child_editor);

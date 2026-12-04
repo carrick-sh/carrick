@@ -2383,6 +2383,99 @@ fn reserve_custody_refuses_invalid_completion_before_retaining_physical_custody(
     );
 }
 
+/// #3079 (B): the host fork stock settles a rebased request by identity:
+/// `reserve_custody` decodes the rebased snapshot, passes the rebased request
+/// to `retain_physical`, and `commit_admitted` accepts only the matching
+/// rebased completion while refusing stale or mismatched snapshots.
+#[test]
+fn host_fork_stock_settles_rebased_completion_and_refuses_stale_or_mismatched_snapshot() {
+    let mut stock = stock(UntaggedRoots, 4, 1);
+    let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let rebased_snapshot = carrick_el1_abi::PortalForkSnapshot {
+        generation: ReservationGeneration::new(0x8000_0000_0000_0009).unwrap(),
+        sequence: NonZeroU64::new(0xc000_0000_0000_0042).unwrap(),
+    };
+    let rebased_request = granted.request.rebased(rebased_snapshot);
+    assert_eq!(rebased_request.identity(), granted.request.identity());
+    assert_ne!(rebased_request, granted.request);
+    let completion = |req: carrick_el1_abi::PortalForkRequest| PortalForkCompletion {
+        request: req,
+        // SAFETY: test receipt for the exact admitted loan.
+        child: unsafe { El1MmHandle::from_admitted_owner(CARRIER, req.child_mm, NonZeroU64::MIN) },
+        parent_generation: ReservationGeneration::new(0x8000_0000_0000_000a).unwrap(),
+        child_tables_used: 4096,
+        parent_tables_used: 0,
+    };
+    let rebased_done = completion(rebased_request);
+
+    // Cleared snapshot word is refused before `retain_physical` runs.
+    let mut cleared = ForkStockSettlement::reserve(
+        granted,
+        rebased_done,
+        KernelVa::new(0xffff_8000_0001_0000),
+        0,
+    )
+    .unwrap();
+    let mut words = cleared.raw_words();
+    words[14] = 0;
+    cleared = ForkStockSettlement::from_raw_words(words);
+    assert_eq!(
+        stock
+            .reserve_custody(
+                parent(),
+                &mut cleared,
+                |_| true,
+                |_| true,
+                |_, _, _| panic!("retain_physical must not run on a cleared snapshot")
+            )
+            .unwrap_err(),
+        ForkStockRefusal::Invalid
+    );
+
+    // A valid rebased reservation is accepted and hands `retain_physical` the
+    // rebased request rather than the stale loan snapshot.
+    let mut reserve = ForkStockSettlement::reserve(
+        granted,
+        rebased_done,
+        KernelVa::new(0xffff_8000_0001_0000),
+        0,
+    )
+    .unwrap();
+    let mut retained_request = None;
+    let admitted = stock
+        .reserve_custody(
+            parent(),
+            &mut reserve,
+            |_| true,
+            |_| true,
+            |req, _, _| {
+                retained_request = Some(req);
+                Ok(())
+            },
+        )
+        .expect("rebased reservation settles on the host stock");
+    assert_eq!(retained_request, Some(rebased_request));
+    assert_eq!(admitted.completion, rebased_done);
+
+    // A commit naming the pre-rebase (stale) snapshot disagrees with the
+    // reserved completion and is refused without consuming the loan.
+    let mut stale_commit =
+        ForkStockSettlement::commit_reserved(granted, completion(granted.request)).unwrap();
+    assert_eq!(
+        stock.commit_admitted(&mut NoTableLedger, parent(), &mut stale_commit),
+        Err(ForkStockServiceError::InvalidRecord)
+    );
+    assert!(stock.pending(parent()).is_some());
+
+    // The matching rebased commit succeeds and retires the pending loan.
+    let mut commit = ForkStockSettlement::commit_reserved(granted, rebased_done).unwrap();
+    stock
+        .commit_admitted(&mut NoTableLedger, parent(), &mut commit)
+        .expect("matching rebased commit settles");
+    assert!(stock.pending(parent()).is_none());
+    assert_eq!(stock.live_children(), 1);
+}
+
 /// Every loan refusal is counted by its typed reason and named, so a run
 /// report says why a fork failed.
 #[test]
