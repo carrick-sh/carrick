@@ -721,13 +721,20 @@ fn production_owner_grant_crossing_reruns_a_parked_exec_its_release_woke() {
     };
 
     // 1. Fork, seeded with the root's filesystem as the runtime seeds it;
-    //    the child runs on CPU 1 only.
+    //    the child runs on CPU 1 only. The seed is read once the child's MM
+    //    is prepared, after its stock loan, so a fork that reruns on
+    //    contention never crosses for it (#3079).
+    let mut loans_before_seed = 0;
     for _ in 0..128 {
         let exit = parent.fixture_run_loaded(task).expect("parent forks").exit;
         match exit {
             CarrierRunExit::PhysicalDoorbell { port, .. }
                 if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT =>
             {
+                assert_ne!(
+                    loans_before_seed, 0,
+                    "the root's fork read its seed before its child MM was prepared"
+                );
                 parent
                     .service_root_fork_seed(Some(task), |record| {
                         let root = dispatcher.capture_one_task_context().expect("root context");
@@ -740,7 +747,10 @@ fn production_owner_grant_crossing_reruns_a_parked_exec_its_release_woke() {
                     .expect("root fork seed");
                 break;
             }
-            CarrierRunExit::PhysicalDoorbell { .. } => {
+            CarrierRunExit::PhysicalDoorbell { port, .. } => {
+                if port == carrick_el1_abi::FORK_STOCK_PORT {
+                    loans_before_seed += 1;
+                }
                 assert!(
                     parent
                         .service_physical_doorbell(task, &exit, |_, _| {})
