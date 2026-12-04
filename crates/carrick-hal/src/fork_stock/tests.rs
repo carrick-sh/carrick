@@ -185,6 +185,64 @@ fn reserve_ticket_blocks_a_second_loan_for_the_same_child_mm() {
 }
 
 #[test]
+fn reserve_ticket_rejects_a_different_same_loan_settlement() {
+    let mut stock = stock(UntaggedRoots, 4, 1);
+    let granted = loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    let completion = PortalForkCompletion {
+        request: granted.request,
+        // SAFETY: this fixture holds the exact admitted loan.
+        child: unsafe {
+            El1MmHandle::from_admitted_owner(CARRIER, granted.request.child_mm, NonZeroU64::MIN)
+        },
+        parent_generation: ReservationGeneration::INITIAL,
+        child_tables_used: 4096,
+        parent_tables_used: 0,
+    };
+    let mut reserved =
+        ForkStockSettlement::reserve(granted, completion, KernelVa::new(0xffff_8000_0001_0000), 0)
+            .unwrap();
+    let ticket = stock
+        .begin_reserve_custody(parent(), &mut reserved, |_| true, |_| true)
+        .unwrap();
+    let mut abort = ForkStockSettlement::abort(granted);
+    assert_eq!(
+        stock
+            .complete_reserve_custody(ticket, &mut abort, Ok(()))
+            .unwrap_err(),
+        ForkStockRefusal::Invalid,
+    );
+    assert!(
+        stock
+            .pending(parent())
+            .unwrap()
+            .admitted_custody()
+            .is_none()
+    );
+    assert!(abort.is_answered());
+    for changed_word in [2, 6] {
+        let ticket = stock
+            .begin_reserve_custody(parent(), &mut reserved, |_| true, |_| true)
+            .unwrap();
+        let mut changed = reserved;
+        changed.words[changed_word] ^= 1 << 60;
+        assert_eq!(
+            stock
+                .complete_reserve_custody(ticket, &mut changed, Ok(()))
+                .unwrap_err(),
+            ForkStockRefusal::Invalid,
+            "changed wire word {changed_word} must not inherit the ticket",
+        );
+        assert!(
+            stock
+                .pending(parent())
+                .unwrap()
+                .admitted_custody()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn abandoned_reserve_ticket_wakes_contender_and_fails_closed() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1004,6 +1004,7 @@ pub struct ForkReserveTicket {
     completion: carrick_el1_abi::PortalForkCompletion,
     custody_va: carrick_guest_arch::KernelVa,
     count: u64,
+    settlement_words: [u64; 16],
     flight: Arc<ForkReserveFlight>,
 }
 
@@ -3675,6 +3676,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             completion,
             custody_va,
             count,
+            settlement_words: settlement.words,
             flight,
         })
     }
@@ -3702,22 +3704,26 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         }
         self.pending[index].reserving = None;
         self.reserving_children.remove(&ticket.child_key);
-        let result = match retained {
-            Err(refusal) => Err(self.refuse_settlement(settlement, refusal)),
-            Ok(physical) => {
-                if !settlement.accept(ticket.loan) {
-                    Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid))
-                } else {
-                    self.pending[index].admitted = Some(AdmittedForkCustody {
-                        loan_id: ticket.loan.id,
-                        child_key: ticket.child_key,
-                        parent_key: ticket.parent_key,
-                        child_used: ticket.child_used,
-                        parent_used: ticket.parent_used,
-                        completion: ticket.completion,
-                        physical,
-                    });
-                    Ok(())
+        let result = if settlement.words != ticket.settlement_words {
+            Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid))
+        } else {
+            match retained {
+                Err(refusal) => Err(self.refuse_settlement(settlement, refusal)),
+                Ok(physical) => {
+                    if !settlement.accept(ticket.loan) {
+                        Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid))
+                    } else {
+                        self.pending[index].admitted = Some(AdmittedForkCustody {
+                            loan_id: ticket.loan.id,
+                            child_key: ticket.child_key,
+                            parent_key: ticket.parent_key,
+                            child_used: ticket.child_used,
+                            parent_used: ticket.parent_used,
+                            completion: ticket.completion,
+                            physical,
+                        });
+                        Ok(())
+                    }
                 }
             }
         };
