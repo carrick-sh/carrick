@@ -101,7 +101,8 @@ impl CarrierVmHandle for TestVm {
 
     fn destroy_vm(&self, _seal: &TestSeal) -> Stage2Status {
         self.event("destroy_vm");
-        if let Some(hold) = self.destroy_hold.lock().take() {
+        let hold = self.destroy_hold.lock().take();
+        if let Some(hold) = hold {
             hold.wait();
             hold.wait();
         }
@@ -141,7 +142,8 @@ impl CarrierVmHandle for TestVm {
 
     fn settle_physical_grants(&self, _seal: &TestSeal) -> Result<(), UnsettledPhysicalGrants> {
         self.event("settle");
-        if let Some(hold) = self.settle_hold.lock().take() {
+        let hold = self.settle_hold.lock().take();
+        if let Some(hold) = hold {
             hold.wait();
             hold.wait();
         }
@@ -155,7 +157,8 @@ impl CarrierVmHandle for TestVm {
     fn vm_released(&self, _seal: &TestSeal) {
         let lifecycle = self.ledger.lock(&SEAL).lifecycle();
         self.event(format!("vm_released:{lifecycle:?}"));
-        if let Some(hold) = self.released_hold.lock().take() {
+        let hold = self.released_hold.lock().take();
+        if let Some(hold) = hold {
             hold.wait();
             hold.wait();
         }

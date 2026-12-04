@@ -896,7 +896,8 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
             {
                 slot.waiters -= 1;
                 drop(slot);
-                if let Some(hold) = self.waiter_resume_hold.lock().take() {
+                let hold = self.waiter_resume_hold.lock().take();
+                if let Some(hold) = hold {
                     hold.wait();
                     hold.wait();
                 }
