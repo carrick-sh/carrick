@@ -12792,8 +12792,8 @@ mod guest_cow {
             JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors,
             TimerDelivery, VcpuBudget,
         };
-        carrick_el1_abi::CowSupplyAdmission::of_record(Some(CarrierCapabilities::new(
-            CarrierCapabilitiesInit {
+        carrick_el1_abi::CowSupplyAdmission::of_record(Some(unsafe {
+            CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
                 executors: ThreadExecutors::Siblings,
                 cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
                 vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
@@ -12807,8 +12807,8 @@ mod guest_cow {
                 job_control: JobControl::Served,
                 cow_supply: CowSupply::GuestGrant,
                 private_file_venue: PrivateFileVenue::OwnerGrant,
-            },
-        )))
+            })
+        }))
         .expect("a GuestGrant record admits guest COW supply")
     }
 

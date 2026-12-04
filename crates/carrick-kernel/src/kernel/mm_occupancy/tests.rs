@@ -777,19 +777,21 @@ fn guest_grant_record(
         CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, ExecVenue, JobControl,
         PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
     };
-    CarrierCapabilities::new(CarrierCapabilitiesInit {
-        executors: ThreadExecutors::Siblings,
-        cpu_count: CpuCount::new(std::num::NonZeroU8::MIN),
-        vcpu_budget: VcpuBudget::new(std::num::NonZeroU32::MIN),
-        counter_frequency: carrick_guest_arch::CounterFrequency::new(std::num::NonZeroU64::MIN),
-        process_fork: ProcessFork::Native,
-        exec_venue: ExecVenue::NativeSuccessor,
-        signal_delivery: SignalDelivery::Full,
-        timer_delivery: TimerDelivery::Full,
-        job_control: JobControl::Served,
-        cow_supply,
-        private_file_venue: PrivateFileVenue::HostEager,
-    })
+    unsafe {
+        CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+            executors: ThreadExecutors::Siblings,
+            cpu_count: CpuCount::new(std::num::NonZeroU8::MIN),
+            vcpu_budget: VcpuBudget::new(std::num::NonZeroU32::MIN),
+            counter_frequency: carrick_guest_arch::CounterFrequency::new(std::num::NonZeroU64::MIN),
+            process_fork: ProcessFork::Native,
+            exec_venue: ExecVenue::NativeSuccessor,
+            signal_delivery: SignalDelivery::Full,
+            timer_delivery: TimerDelivery::Full,
+            job_control: JobControl::Served,
+            cow_supply,
+            private_file_venue: PrivateFileVenue::HostEager,
+        })
+    }
 }
 
 /// Row 7 decides the global fallback: a `HostOnly` (or unstamped) carrier

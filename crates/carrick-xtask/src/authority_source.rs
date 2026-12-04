@@ -106,6 +106,7 @@ pub struct SourceCensus {
     owners: BTreeMap<String, Vec<Owner>>,
     pub k1: Vec<ApiSite>,
     pub contention_variants: Vec<ApiSite>,
+    pub capability_mints: Vec<ApiSite>,
     inherent_methods: BTreeMap<String, BTreeSet<String>>,
     unrelated_traits: BTreeMap<String, BTreeSet<String>>,
     trait_implementations: BTreeMap<String, Vec<(syn::TypePath, String)>>,
@@ -2288,6 +2289,31 @@ struct Scanner<'a> {
     generic_types: BTreeSet<String>,
 }
 impl Scanner<'_> {
+    fn capability_mint(&mut self, operation: &str, span: Span) {
+        if !matches!(
+            operation,
+            "from_parts_unchecked"
+                | "publish_carrier_capabilities"
+                | "encode_carrier_capabilities_slot"
+        ) {
+            return;
+        }
+        let Some(owner) = &self.current_owner else {
+            self.census.unknown_apis.push(format!(
+                "{}:{}: capability mint has no production owner",
+                self.file,
+                span.start().line
+            ));
+            return;
+        };
+        self.census.capability_mints.push(ApiSite {
+            file: self.file.clone(),
+            line: span.start().line,
+            owner: owner.clone(),
+            operation: format!("carrier_capability_mint:{operation}"),
+            lane: self.lane(),
+        });
+    }
     fn receiver_authority(&mut self, ty: &syn::Type) -> ReceiverAuthority {
         let scope = self.scope();
         let mut protected = |names: &'static [&'static str]| {
@@ -2559,6 +2585,7 @@ impl Scanner<'_> {
                     || matches!(tokens.get(index + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
                 {
                     self.task_call(&method_name);
+                    self.capability_mint(&method_name, method.span());
                 }
                 match self.census.vocabulary.get(&method_name) {
                     Some(AuthorityOperation::K1) => self.call(&method_name, method.span()),
@@ -2926,6 +2953,9 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 .iter()
                 .map(|s| s.ident.unraw().to_string())
                 .collect();
+            if let Some(name) = segments.last() {
+                self.capability_mint(name, path.span());
+            }
             if segments.ends_with(&["PortalOwnerWait".into(), "from_owner".into()]) {
                 self.census.contention_variants.push(ApiSite {
                     file: self.file.clone(),
@@ -3011,6 +3041,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     }
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         let method = call.method.unraw().to_string();
+        self.capability_mint(&method, call.method.span());
         self.task_call(&method);
         let kind = self.census.vocabulary.get(&method).copied();
         if kind == Some(AuthorityOperation::K1) {
