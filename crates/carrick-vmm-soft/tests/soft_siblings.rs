@@ -118,8 +118,13 @@ fn soft_x86_production_boot_uses_topology_count() {
             Cpl0BootCarrier::run_cpu(&mut carrier, 1).is_err(),
             "an absent peer must be refused without entering the soft CPU"
         );
+        drop(carrier);
+        let dispatcher = SyscallDispatcher::default();
+        let root = dispatcher.capture_one_task_context().expect("issued root");
+        let handoff_carrier =
+            boot_initial_mm(&static_elf(EXIT_SEVEN), &dispatcher, &root).expect("initial MM");
         assert_eq!(
-            carrier
+            handoff_carrier
                 .into_worker_parts()
                 .expect("worker handoff")
                 .cpu_count(),
