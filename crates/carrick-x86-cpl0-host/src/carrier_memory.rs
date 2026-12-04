@@ -72,7 +72,12 @@ pub trait CarrierMemoryIo: Send + Sync + 'static {
 
     /// Whether this carrier requires retained-slot publication into a software
     /// MMU before guest entry. Hardware carriers (`KvmVm`) leave this `false`.
-    const NEEDS_RETAINED_SLOT_PUBLICATION: bool = false;
+    fn needs_retained_slot_publication() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
 
     /// Publish retained carrier slots to a software MMU before guest entry.
     /// Hardware carriers need no software slot publication.

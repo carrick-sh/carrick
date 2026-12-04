@@ -572,23 +572,23 @@ impl CarrierRuntime {
     pub fn topology_cpu_count() -> usize {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            return usize::from(
+            usize::from(
                 carrick_hal::carrier::carrier_topology(
                     &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
                 )
                 .cpu_count()
                 .get()
                 .get(),
-            );
+            )
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            return usize::from(
+            usize::from(
                 carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier)
                     .cpu_count()
                     .get()
                     .get(),
-            );
+            )
         }
         #[cfg(not(any(
             all(target_os = "macos", target_arch = "aarch64"),
@@ -2029,7 +2029,7 @@ pub(crate) mod tests {
         } else {
             (1u64 << ncpu) - 1
         };
-        for (ncpu, expected) in [(ncpu, expected)] {
+        {
             let carrier = CarrierRuntime::new_for_tests().expect("carrier");
             carrier
                 .install_scheduling_policy(Arc::new(carrick_hal::GuestCpuPolicy::new(ncpu)))
