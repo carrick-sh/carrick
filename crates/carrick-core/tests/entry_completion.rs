@@ -2720,8 +2720,8 @@ fn gated_switch_in_retries_a_real_install_and_delivers_the_wake_once() {
 
 /// #3589: `yield_current_to_host` hands a consumed native continuation (whose
 /// saved context already holds its exact `x0`, either a syscall return or a
-/// rewound syscall's original arg0) to the host executor. After `park_service`
-/// + wake + `switch_in_full` + `commit_switch_in` (which clears `handback` to
+/// rewound syscall's original arg0) to the host executor. After `park_service`,
+/// wake, `switch_in_full`, and `commit_switch_in` (which clears `handback` to
 /// `None`), `take_host_wanted` and a racing `claim_for_host` must observe
 /// `Handback::Resumed` so `resume_zone` preserves `x0` verbatim instead of
 /// overwriting it with `0` from `Handback::Woken` / `Handback::Control`.

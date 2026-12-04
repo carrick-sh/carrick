@@ -1912,8 +1912,10 @@ fn serial_host_arm_root_fork_busy_cow_unsettled_preserves_clone_flags_across_hos
     //    frame into `Aarch64ParkedContext` just like production `dispatch.rs:435`.
     let tid_word = carrick_test_support::GuestUserBuffer::from_value(0u32);
     let mut cpu = crate::sched::FakeCpu::default();
-    let mut fork = carrick_el1_abi::TrapFrame::default();
-    fork.elr = 0x400004;
+    let mut fork = carrick_el1_abi::TrapFrame {
+        elr: 0x400004,
+        ..Default::default()
+    };
     fork.x[8] = 220;
     fork.x[0] = 0x0120_0011;
     fork.x[4] = tid_word.arg();
@@ -2089,8 +2091,10 @@ fn serial_host_arm_root_fork_busy_cow_unsettled_preserves_clone_flags_across_hos
 
     // 5. Re-issue the retried `clone` through the production ARM vector: Busy
     //    once, then success (`pid > 0`), never `-38` (`ENOSYS`).
-    let mut retry = carrick_el1_abi::TrapFrame::default();
-    retry.elr = 0x400004;
+    let mut retry = carrick_el1_abi::TrapFrame {
+        elr: 0x400004,
+        ..Default::default()
+    };
     retry.x[8] = 220;
     retry.x[0] = retry_x0;
     retry.x[4] = tid_word.arg();
