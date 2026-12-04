@@ -2408,6 +2408,36 @@ fn mounted_static_x86_fork_after_vfork_exec_matches_native() {
     );
 }
 
+/// #3589: a forked pipeline element forks its substitution writer, drains
+/// that pipe to EOF, then sends its bytes to the outer pipeline reader.
+#[test]
+fn mounted_static_x86_nested_fork_pipe_reaches_eof() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("nested-fork-pipe");
+    compile_assembly_with_flags(
+        "x86_nested_fork_pipe.c",
+        &elf,
+        &["-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-O1"],
+    );
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native nested-fork pipe oracle");
+    assert_eq!((native.status.code(), native.stdout.as_slice()), (Some(7), b"r1\n".as_slice()));
+
+    let guest = run_mounted_binary(&elf, "nested-fork-pipe", false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "nested fork/pipe: stdout {} stderr {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// A second thread vforks while the root's thread sleeps. On main the
 /// clone answers -EFAULT (status `0x000e`) in round 0 or 1: Go's
 /// `fork/exec ...: bad address`.
