@@ -68,6 +68,11 @@ pub(super) struct PendingForkReply<M: CarrierMemoryIo> {
     bytes: [u8; size_of::<carrick_el1_abi::ForkStockSettlement>()],
 }
 
+type ForkStockServiceOutcome<M> = (
+    Option<(GuestArchBinding, carrick_el1_abi::EntryTaskKey)>,
+    Option<PendingForkReply<M>>,
+);
+
 impl<M: CarrierMemoryIo> PendingForkReply<M> {
     pub(super) fn write(self) -> Result<(), TrapError> {
         let ptr = self
@@ -1686,13 +1691,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
     pub(super) fn service_fork_stock<I: CarrierCpuIo>(
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
-    ) -> Result<
-        (
-            Option<(GuestArchBinding, carrick_el1_abi::EntryTaskKey)>,
-            Option<PendingForkReply<M>>,
-        ),
-        TrapError,
-    > {
+    ) -> Result<ForkStockServiceOutcome<M>, TrapError> {
         use carrick_el1_abi::ForkStockExchange;
         let execution = self.physical_execution(lease)?;
         self.drain_fork_quarantine(execution)?;
