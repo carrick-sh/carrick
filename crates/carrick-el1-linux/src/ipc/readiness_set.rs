@@ -394,8 +394,8 @@ enum Build {
 
 /// Flags stored in `op.select.ready` for readiness-set operations (unused by
 /// sets otherwise; single-description host settlement uses it for non-set ops).
-const SET_FLAG_POLL_NVAL: i16 = 1 << 0;
-const SET_FLAG_ZONE_ALIASED: i16 = 1 << 1;
+pub const SET_FLAG_POLL_NVAL: i16 = 1 << 0;
+pub const SET_FLAG_ZONE_ALIASED: i16 = 1 << 1;
 
 struct ZoneEnrol {
     member: IpcObjectHandle,

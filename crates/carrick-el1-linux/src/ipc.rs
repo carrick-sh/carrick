@@ -9380,6 +9380,176 @@ mod tests {
     }
 
     #[test]
+    fn production_zone_ppoll_alias_does_not_widen_interest() {
+        let mut w = world();
+        let table = w.table(w.a_tid);
+        let (r1, w1, _) = w.pipe(table, BLOCK);
+        let r1_dup = w.host().dup(table, Fd(r1)).expect("dup r1").0;
+        let w1_dup = w.host().dup(table, Fd(w1)).expect("dup w1").0;
+        w.map.publish(w.a_tid, table.to_raw()).unwrap();
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        w.mem.map(MM, 0x40000, PAGE);
+        w.mem.write(MM, 0x40000, b"x");
+
+        // Case 1: parked wake on [{r1, events: 0}, {dup(r1), POLLIN}].
+        let parked_fds = GuestUserBuffer::from_values(&[
+            PollFd {
+                fd: r1,
+                events: 0,
+                revents: 0x5a5a,
+            },
+            PollFd {
+                fd: r1_dup,
+                events: LINUX_POLLIN,
+                revents: 0x5a5a,
+            },
+        ]);
+        let mut frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = parked_fds.arg();
+        frame.x[1] = 2;
+        frame.x[2] = 0;
+        w.queue(w.a_tid, MM, &frame, A_SVC);
+        let record = w
+            .zone
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        w.queue(
+            202,
+            MM,
+            &syscall(SYS_READ, r1, 0x30000, 65536, B_SVC),
+            B_SVC,
+        );
+        assert!(matches!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served | CompletionRoute::WithWork
+        ));
+        assert!(
+            w.zone.record(record).has_object_operation(),
+            "unready aliased ppoll must park"
+        );
+        // Write 1 byte to w1 from peer task 202 to wake the parked ppoll.
+        w.fork_table(table, 202);
+        let b_ft = file_table_of(202, w.a_tid);
+        let mut write_frame = syscall(SYS_WRITE, w1, 0x40000, 1, B_SVC);
+        w.task.execution.task.store(202, Ordering::Relaxed);
+        w.task.mm.thread_generation.store(1202, Ordering::Relaxed);
+        w.task.linux.file_table.store(b_ft, Ordering::Relaxed);
+        assert_eq!(w.call(&mut write_frame), RETURNED);
+        assert_eq!(write_frame.x[0], 1);
+        w.zone.clear_current(SLOT);
+        assert!(
+            w.zone
+                .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+                .is_some()
+        );
+        w.task.execution.task.store(w.a_tid, Ordering::Relaxed);
+        w.task.mm.thread_generation.store(1101, Ordering::Relaxed);
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = parked_fds.arg();
+        frame.x[1] = 2;
+        frame.x[2] = 0;
+        assert_eq!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served
+        );
+        assert_eq!(
+            (frame.x[0], revents(&parked_fds, 0), revents(&parked_fds, 1)),
+            (1, 0, LINUX_POLLIN),
+            "parked wake must not widen slot 0 (events=0) with slot 1's POLLIN"
+        );
+
+        // Case 2: already-readable [{r1, events: 0}, {dup(r1), POLLIN}].
+        let fds_zero_in = GuestUserBuffer::from_values(&[
+            PollFd {
+                fd: r1,
+                events: 0,
+                revents: 0x7777,
+            },
+            PollFd {
+                fd: r1_dup,
+                events: LINUX_POLLIN,
+                revents: 0x7777,
+            },
+        ]);
+        frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds_zero_in.arg();
+        frame.x[1] = 2;
+        frame.x[2] = 0;
+        assert_eq!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served
+        );
+        assert_eq!(
+            (
+                frame.x[0],
+                revents(&fds_zero_in, 0),
+                revents(&fds_zero_in, 1)
+            ),
+            (1, 0, LINUX_POLLIN),
+            "slot 0 (events=0) must remain 0 when aliased with POLLIN"
+        );
+
+        // Case 3: POLLOUT-only alias on readable pipe [{r1, POLLOUT}, {dup(r1), POLLIN}].
+        let fds_out_in = GuestUserBuffer::from_values(&[
+            PollFd {
+                fd: r1,
+                events: LINUX_POLLOUT,
+                revents: 0x7777,
+            },
+            PollFd {
+                fd: r1_dup,
+                events: LINUX_POLLIN,
+                revents: 0x7777,
+            },
+        ]);
+        frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds_out_in.arg();
+        frame.x[1] = 2;
+        frame.x[2] = 0;
+        assert_eq!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served
+        );
+        assert_eq!(
+            (frame.x[0], revents(&fds_out_in, 0), revents(&fds_out_in, 1)),
+            (1, 0, LINUX_POLLIN),
+            "POLLOUT-only alias on readable pipe must report 0"
+        );
+
+        // Case 4: POLLOUT-only alias on writable pipe [{w1, events: 0}, {dup(w1), POLLOUT}].
+        let fds_zero_out = GuestUserBuffer::from_values(&[
+            PollFd {
+                fd: w1,
+                events: 0,
+                revents: 0x7777,
+            },
+            PollFd {
+                fd: w1_dup,
+                events: LINUX_POLLOUT,
+                revents: 0x7777,
+            },
+        ]);
+        frame = syscall(73, 0, 0, 0, A_SVC);
+        frame.x[0] = fds_zero_out.arg();
+        frame.x[1] = 2;
+        frame.x[2] = 0;
+        assert_eq!(
+            dispatch_zone_poll(&mut w, &mut frame),
+            CompletionRoute::Served
+        );
+        assert_eq!(
+            (
+                frame.x[0],
+                revents(&fds_zero_out, 0),
+                revents(&fds_zero_out, 1)
+            ),
+            (1, 0, LINUX_POLLOUT),
+            "slot 0 (events=0) on writable pipe must remain 0 when aliased with POLLOUT"
+        );
+    }
+
+    #[test]
     fn x86_cpl0_zone_poll_parks_until_last_writer_closes() {
         for (native, timeout) in [
             (carrick_syscall_abi::syscall_x86_64::X86_PPOLL.raw(), 0u64),
