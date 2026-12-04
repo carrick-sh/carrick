@@ -1878,8 +1878,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             return None;
         }
         self.holds
-            .held_by(key(mm))
-            .filter(|index| self.holds.vacated_by(*index, key(mm)))
+            .vacated_slots(key(mm))
             .filter_map(|index| self.slots.get(&index))
             .find(|slot| {
                 let extent = &slot.backing.extent;
