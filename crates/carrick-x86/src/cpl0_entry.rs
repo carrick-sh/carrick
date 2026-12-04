@@ -164,6 +164,31 @@ impl ShootdownTable {
             members: [const { ShootdownMember::new() }; CPL0_CPU_COUNT],
         }
     }
+
+    /// A stopped member can still cache this address owner until its next
+    /// admitted entry serves the retained request. Physical backing must not
+    /// be recycled while that member owes the drain.
+    pub fn owes_context_drain(
+        &self,
+        context: carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+    ) -> bool {
+        use core::sync::atomic::Ordering;
+        self.requests.iter().any(|request| {
+            let generation = request.generation.load(Ordering::Acquire);
+            generation != 0
+                && request.root.load(Ordering::Relaxed) == context.root.address().raw()
+                && request.mm_key.load(Ordering::Relaxed) == context.mm.raw().get()
+                && request.owner_generation.load(Ordering::Relaxed)
+                    == context.generation.raw().get()
+                && self.members.iter().enumerate().any(|(slot, member)| {
+                    member.matches_or_changing(
+                        context.root.address().raw(),
+                        context.mm.raw().get(),
+                        context.generation.raw().get(),
+                    ) && request.served[slot].load(Ordering::Acquire) < generation
+                })
+        })
+    }
 }
 
 impl Default for ShootdownTable {
@@ -493,6 +518,42 @@ const _: () = {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use carrick_guest_arch::{SavedSyscallPc, SyscallReturnFrame};
+
+    #[test]
+    fn stopped_member_retains_exact_owner_drain_until_served() {
+        use super::ShootdownTable;
+        use carrick_guest_arch::{
+            AddressContext, ContextGeneration, FrameGpa, MmGeneration, RootGpa,
+        };
+        use core::num::NonZeroU64;
+        use core::sync::atomic::Ordering;
+
+        let context = AddressContext {
+            root: RootGpa::page_aligned(FrameGpa::new(0x80_0000)).unwrap(),
+            mm: MmGeneration::new(NonZeroU64::new(0x8000_0000_0000_0101).unwrap()),
+            generation: ContextGeneration::new(NonZeroU64::new(0x7000_0000_0000_0202).unwrap()),
+        };
+        let table = ShootdownTable::new();
+        table.members[1].publish(
+            context.root.address().raw(),
+            context.mm.raw().get(),
+            context.generation.raw().get(),
+        );
+        let request = &table.requests[0];
+        request
+            .root
+            .store(context.root.address().raw(), Ordering::Relaxed);
+        request
+            .mm_key
+            .store(context.mm.raw().get(), Ordering::Relaxed);
+        request
+            .owner_generation
+            .store(context.generation.raw().get(), Ordering::Relaxed);
+        request.generation.store(9, Ordering::Release);
+        assert!(table.owes_context_drain(context));
+        request.served[1].store(9, Ordering::Release);
+        assert!(!table.owes_context_drain(context));
+    }
     /// #1756 S1 resume token: an x86 operation resumes at its 2-byte
     /// `SYSCALL`, which the native dispatch frame's `operation_resume_pc`
     /// and `restart_syscall` hooks both take from here. A fresh trap is after
