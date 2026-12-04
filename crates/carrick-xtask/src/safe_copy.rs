@@ -497,7 +497,8 @@ mod tests {
         }
         let regular = source.join(".git/objects/incoming-regular");
         std::fs::write(&regular, "not a Git quarantine directory").unwrap();
-        let error = repository(&source, &tmp.path().join("copy-regular"), branch, None).unwrap_err();
+        let error =
+            repository(&source, &tmp.path().join("copy-regular"), branch, None).unwrap_err();
         assert!(
             matches!(error, crate::ci_scaler::ScalerError::UnexpectedObjectDirectory(ref found) if found == "incoming-regular"),
             "{error:?}"
