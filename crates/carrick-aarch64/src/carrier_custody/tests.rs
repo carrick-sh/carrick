@@ -15,6 +15,10 @@ const SEAL: TestSeal = TestSeal(());
 impl CarrierCustodyBrand for TestBrand {
     type Seal = TestSeal;
     type Released = Released;
+
+    fn parked_release_leaked(generation: CarrierVmGeneration, released: &Released) {
+        released.1.lock().push(format!("leaked:{generation:?}"));
+    }
 }
 
 type Ledger = CarrierVmLedger<TestBrand>;
@@ -982,12 +986,11 @@ fn live_destroy_entry_retries_a_parked_destroying_generation_to_vacant() {
 /// backing, which only the physical proof may release): the custody leaks.
 #[test]
 fn dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing() {
-    let (ledger, _generation) = live_ledger();
+    let (ledger, generation) = live_ledger();
     let vm = TestVm::new(std::sync::Arc::clone(&ledger));
     vm.settle_ok.set(false);
     assert!(destroy_live(&vm).is_err());
     assert!(ledger.has_parked_release());
-    let leaked = leaked_parked_releases();
     let events = std::sync::Arc::clone(&vm.events);
     events.lock().clear();
     drop(vm);
@@ -1000,8 +1003,9 @@ fn dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing() {
         "parked custody freed without its physical proof: {:?}",
         events.lock()
     );
-    assert!(
-        leaked_parked_releases() > leaked,
-        "the leaked custody is counted"
+    assert_eq!(
+        *events.lock(),
+        vec![format!("leaked:{generation:?}")],
+        "the leak is reported once, for the exact Destroying generation"
     );
 }
