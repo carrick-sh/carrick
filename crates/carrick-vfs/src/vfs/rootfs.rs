@@ -90,6 +90,14 @@ pub enum RenameOutcome {
     SameObject,
 }
 
+/// What an admitted rename's validation decided: the same name (a no-op) or a
+/// real move. Every refusal is the `Err` errno.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameAdmission {
+    SameObject,
+    Moves,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AdmittedEntryInfo {
     pub kind: RootFsEntryKind,
@@ -1727,6 +1735,111 @@ impl RootFsVfs {
         }
     }
 
+    /// Every effect-free verdict a rename owes before it moves anything, in
+    /// the order Linux overlay2 answers them (checked against the Docker
+    /// oracle): `EEXIST` for `RENAME_NOREPLACE`, the same-name no-op,
+    /// `EISDIR`/`ENOTDIR`, `EXDEV` for a lower-backed directory, then
+    /// `ENOTEMPTY` for a non-empty target directory.
+    fn validate_admitted_rename(
+        &self,
+        from: &str,
+        to: &str,
+        no_replace: bool,
+        src_info: &AdmittedEntryInfo,
+        dst_info: Option<&AdmittedEntryInfo>,
+    ) -> Result<RenameAdmission, VfsError> {
+        let dst_kind = dst_info.map(|i| i.kind);
+        if dst_kind.is_some() && no_replace {
+            return Err(LINUX_EEXIST);
+        }
+        if from == to {
+            return Ok(RenameAdmission::SameObject);
+        }
+        let src_is_dir = src_info.kind == RootFsEntryKind::Directory;
+        match dst_kind.map(|kind| kind == RootFsEntryKind::Directory) {
+            Some(true) if !src_is_dir => return Err(LINUX_EISDIR),
+            Some(false) if src_is_dir => return Err(LINUX_ENOTDIR),
+            _ => {}
+        }
+        if self.is_lower_backed_directory(from, src_info) {
+            return Err(LINUX_EXDEV);
+        }
+        if dst_kind == Some(RootFsEntryKind::Directory) {
+            let entries = crate::fs_backend::layered_directory_entries(
+                self.overlay.as_ref(),
+                self.rootfs.as_ref(),
+                to,
+            )
+            .map_err(crate::vfs::errno::rootfs_errno)?;
+            if !entries.is_empty() {
+                return Err(LINUX_ENOTEMPTY);
+            }
+        }
+        Ok(RenameAdmission::Moves)
+    }
+
+    /// A directory the immutable lower contributes to: lower-only, or merged
+    /// with an upper directory of the same name. The layered root has no
+    /// directory redirect, so moving one would either drop its lower children
+    /// (#3577) or cost a recursive copy-up. Like overlay2 without
+    /// `redirect_dir`, rename refuses it with `EXDEV`; `mv`, Go, Python and
+    /// npm then fall back to copy and delete.
+    fn is_lower_backed_directory(&self, path: &str, info: &AdmittedEntryInfo) -> bool {
+        info.kind == RootFsEntryKind::Directory
+            && self.rootfs.is_some()
+            && (info.in_rootfs
+                || self
+                    .dentry_cache
+                    .lower_has_entry(path, self.rootfs.as_ref()))
+    }
+
+    /// The effect-free part of a rename, for a caller that cannot publish a
+    /// move (a native caller without the task's open-name index).
+    /// [`RenameAdmission::Moves`] means the rename would move an entry; the
+    /// same-name no-op and every `Err` are the exact answers
+    /// [`Self::rename_with_flags_and_publish`] gives for the same names under
+    /// the same admission, so the caller may return them as final.
+    pub fn rename_admission(
+        &self,
+        from: &str,
+        to: &str,
+        no_replace: bool,
+    ) -> Result<RenameAdmission, VfsError> {
+        self.with_namespace_batch(&[from, to], false, |permit| {
+            let from_parent = permit.parent(from).ok_or(LINUX_EINVAL)?;
+            let to_parent = permit.parent(to).ok_or(LINUX_EINVAL)?;
+            let src_info = self
+                .admitted_entry_info(from_parent, from)
+                .ok_or(LINUX_ENOENT)?;
+            let dst_info = self.admitted_entry_info(to_parent, to);
+            self.validate_admitted_rename(from, to, no_replace, &src_info, dst_info.as_ref())
+        })?
+    }
+
+    /// [`Self::rename_admission`] for `RENAME_EXCHANGE`: a lower-backed
+    /// directory on either side answers `EXDEV`, as overlay2 does.
+    pub fn exchange_admission(&self, a: &str, b: &str) -> Result<(), VfsError> {
+        self.with_namespace_batch(&[a, b], false, |permit| {
+            self.exchange_admitted_check(permit, a, b)
+        })?
+    }
+
+    fn exchange_admitted_check(
+        &self,
+        permit: &crate::vfs::namespace_mutation::NamespaceMutationPermit<'_>,
+        a: &str,
+        b: &str,
+    ) -> Result<(), VfsError> {
+        for path in [a, b] {
+            let parent = permit.parent(path).ok_or(LINUX_EINVAL)?;
+            let info = self.admitted_entry_info(parent, path).ok_or(LINUX_ENOENT)?;
+            if self.is_lower_backed_directory(path, &info) {
+                return Err(LINUX_EXDEV);
+            }
+        }
+        Ok(())
+    }
+
     fn rename_with_flags_admitted_info(
         &self,
         permit: &crate::vfs::namespace_mutation::NamespaceMutationPermit<'_>,
@@ -1737,38 +1850,13 @@ impl RootFsVfs {
         to_info: Option<AdmittedEntryInfo>,
     ) -> Result<RenameOutcome, VfsError> {
         let src_info = from_info.ok_or(LINUX_ENOENT)?;
-        let src_kind = src_info.kind;
-        let src_in_overlay = src_info.in_overlay;
-        let dst_info = to_info;
-        let dst_kind = dst_info.map(|i| i.kind);
-
-        if dst_kind.is_some() && no_replace {
-            return Err(LINUX_EEXIST);
-        }
-        if from == to {
+        if let RenameAdmission::SameObject =
+            self.validate_admitted_rename(from, to, no_replace, &src_info, to_info.as_ref())?
+        {
             return Ok(RenameOutcome::SameObject);
         }
-        if let Some(dst_kind) = dst_kind {
-            match (
-                src_kind == RootFsEntryKind::Directory,
-                dst_kind == RootFsEntryKind::Directory,
-            ) {
-                (false, true) => return Err(LINUX_EISDIR),
-                (true, false) => return Err(LINUX_ENOTDIR),
-                (true, true) => {
-                    let entries = crate::fs_backend::layered_directory_entries(
-                        self.overlay.as_ref(),
-                        self.rootfs.as_ref(),
-                        to,
-                    )
-                    .map_err(crate::vfs::errno::rootfs_errno)?;
-                    if !entries.is_empty() {
-                        return Err(LINUX_ENOTEMPTY);
-                    }
-                }
-                (false, false) => {}
-            }
-        }
+        let src_kind = src_info.kind;
+        let src_in_overlay = src_info.in_overlay;
         // Prefer the backend's real rename first. For a writable
         // backend (host: cap-std `dir.rename`; memory: in-place map
         // move) this atomically relocates the WHOLE entry — including a
@@ -1874,7 +1962,8 @@ impl RootFsVfs {
         prepare: impl FnOnce() -> P,
         publish: impl FnOnce(P) -> R,
     ) -> Result<R, VfsError> {
-        self.with_paths_topology_admission(&[a, b], |_permit| {
+        self.with_paths_topology_admission(&[a, b], |permit| {
+            self.exchange_admitted_check(permit, a, b)?;
             let prepared = prepare();
             self.exchange_with_flags_admitted(a, b)?;
             Ok(publish(prepared))
