@@ -348,7 +348,7 @@ pub fn repository(
                     if name != "pack"
                         && !(name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()))
                     {
-                        return Err(ScalerError::Guard("unexpected object directory"));
+                        return Err(ScalerError::UnexpectedObjectDirectory(name.to_owned()));
                     }
                     let child = crate::prune_fs::open(&file, &entry, true)?;
                     directory(
