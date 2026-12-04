@@ -4814,6 +4814,7 @@ pub type NativeEntropyService =
 pub struct ProductionCpuFactory<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     native_entropy: NativeEntropyService,
     cpus: std::sync::Mutex<[Option<CarrierCpu<M>>; 2]>,
+    cpu_count: usize,
     custody: Arc<std::sync::Mutex<Cpl0HostCustody<Mem>>>,
     debug_cpus: [Arc<CarrierCpuDebug>; 2],
 }
@@ -6299,7 +6300,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
     pub fn capture_physical_state(&self) -> ProductionPhysicalCapture {
         let mut capture = ProductionPhysicalCapture {
             zone_census: String::new(),
-            vcpus: (0..2)
+            vcpus: (0..self.cpu_count)
                 .map(|index| self.debug_cpus[index].render(index))
                 .collect(),
             unavailable: Vec::new(),
@@ -7153,11 +7154,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionWorkerParts<M, Mem> {
         } = self;
         let debug_cpus: [Arc<CarrierCpuDebug>; 2] =
             std::array::from_fn(|_| Arc::new(CarrierCpuDebug::default()));
+        let cpu_count = cpus.iter().flatten().count();
         (
             root_state,
             ProductionCpuFactory {
                 native_entropy,
                 cpus: std::sync::Mutex::new(cpus),
+                cpu_count,
                 custody: Arc::new(std::sync::Mutex::new(custody)),
                 debug_cpus,
             },

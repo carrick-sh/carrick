@@ -555,10 +555,9 @@ impl SoftCarrier {
         read_guest_bytes(cpu.context_mut(), memory, va, dst, SoftAccessKind::Read)
     }
 
-    /// Hand both physical CPUs to production worker custody, as KVM's
-    /// `Cpl0Carrier::into_worker_parts` does: slot 0 is the stopped root CPU
-    /// whose image becomes the issued root's state; slot 1 is a second soft
-    /// CPU in its stopped boot state, started eagerly before releasing CPU 0.
+    /// Hand the topology's CPUs to production worker custody, as KVM's
+    /// `Cpl0Carrier::into_worker_parts` does. Slot 0 owns the root image;
+    /// slot 1 exists and starts eagerly only when topology exposes it.
     fn start_initial_peer(&mut self) -> Result<(), TrapError> {
         if self.peer.is_none() {
             return Ok(());
@@ -776,6 +775,9 @@ impl Cpl0BootCarrier for SoftCarrier {
     }
 
     fn run_cpu(&mut self, index: usize) -> Result<VcpuExit, TrapError> {
+        if index == 1 && self.peer.is_none() {
+            return Err(fail("unknown soft CPU"));
+        }
         let exit = match index {
             0 => self.run(),
             1 => {
@@ -791,13 +793,23 @@ impl Cpl0BootCarrier for SoftCarrier {
                 {
                     return Err(fail(error.to_string()));
                 }
-                self.peer.as_mut().expect("second soft CPU").run(None)
+                self.peer
+                    .as_mut()
+                    .ok_or_else(|| fail("unknown soft CPU"))?
+                    .run(None)
             }
             _ => return Err(fail("unknown soft CPU")),
         };
         let stop = match index {
             0 => &self.runner.trace().stop,
-            _ => &self.peer.as_ref().expect("second soft CPU").trace().stop,
+            _ => {
+                &self
+                    .peer
+                    .as_ref()
+                    .ok_or_else(|| fail("unknown soft CPU"))?
+                    .trace()
+                    .stop
+            }
         };
         match exit {
             Some(SoftMachineExit::IoOut {

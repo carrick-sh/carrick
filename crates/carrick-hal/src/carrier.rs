@@ -6,7 +6,7 @@ use carrick_guest_arch::carrier_capabilities::{
     CarrierCapabilities, CarrierCapabilitiesInit, CpuCount, ImplementedPolicies, PolicyConflict,
     ThreadExecutors, VcpuBudget,
 };
-use carrick_sched_core::CarrierCapabilitiesSlot as RawCarrierCapabilitiesSlot;
+pub use carrick_sched_core::CarrierCapabilitiesSlot as RawCarrierCapabilitiesSlot;
 
 /// Rows a carrier's production paths implement. The policy fields are the
 /// existing K2 implementation declaration, kept beside the backend code.

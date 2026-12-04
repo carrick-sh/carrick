@@ -331,6 +331,7 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
     let run = Command::new(&cli)
         .current_dir(dir.path())
         .env_remove("CARRICK_EL1_CENSUS")
+        .env("CARRICK_EXPOSED_CPUS", "1")
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .env("CARRICK_RUN_ID", "x86-kvm-hello-test")
@@ -375,6 +376,7 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
     // this from the retired carrick-x86 bringup_fns trap path.
     let observed = Command::new(&cli)
         .timeout(Duration::from_secs(5))
+        .env("CARRICK_EXPOSED_CPUS", "1")
         .env("CARRICK_HOME", &home)
         .env("CARRICK_RUN_ID", "x86-kvm-hello-receipt-test")
         .env("CARRICK_EL1_CENSUS", dir.path().join("census"))
