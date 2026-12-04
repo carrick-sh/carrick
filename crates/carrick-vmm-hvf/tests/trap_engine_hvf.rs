@@ -165,7 +165,7 @@ fn trap_engine_hvf_policy_cpu_count_is_carrier_fact() {
         );
         assert_eq!(
             zone.carrier_affinity_mask(),
-            Some((1_u64 << policy_count) - 1)
+            Some(u64::MAX >> (64 - policy_count))
         );
     });
 }
@@ -217,7 +217,7 @@ fn trap_engine_hvf_exec_restamps_carrier_before_successor_entry() {
                     .expect("carrier facts before guest entry");
                 assert_eq!(
                     zone.carrier_affinity_mask(),
-                    Some((1_u64 << record.cpu_count().get().get()) - 1),
+                    Some(u64::MAX >> (64 - record.cpu_count().get().get())),
                     "the production boot or exec must publish the stamped online mask"
                 );
                 record
