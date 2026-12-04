@@ -16,6 +16,13 @@
       "ceiling": 1
     },
     {
+      "family": "carrier_capability_mint",
+      "operation": "carrier_capability_mint:decode_from_wire",
+      "owner": "carrick_sched_core::CarrierCapabilitiesSlot::read",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
       "family": "fatal_carrier_fault",
       "operation": "fatal:IPC",
       "owner": "carrick_kernel::el1_ipc::HostIpc::region",

@@ -837,7 +837,17 @@ fn contains_authority_tokens(
     }
     tokens.into_iter().any(|token| match token {
         TokenTree::Group(group) => contains_authority_tokens(group.stream(), vocabulary),
-        TokenTree::Ident(name) => vocabulary.contains_key(&name.unraw().to_string()),
+        TokenTree::Ident(name) => {
+            let name = name.unraw().to_string();
+            vocabulary.contains_key(&name)
+                || matches!(
+                    name.as_str(),
+                    "from_parts_unchecked"
+                        | "publish_carrier_capabilities_unchecked"
+                        | "encode_carrier_capabilities_slot"
+                        | "decode_from_wire"
+                )
+        }
         _ => false,
     })
 }
@@ -2295,6 +2305,7 @@ impl Scanner<'_> {
             "from_parts_unchecked"
                 | "publish_carrier_capabilities_unchecked"
                 | "encode_carrier_capabilities_slot"
+                | "decode_from_wire"
         ) {
             return;
         }
@@ -2931,6 +2942,50 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
             ));
         } else if item.ident.is_none() {
             self.visit_macro(&item.mac);
+        }
+    }
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        if test_only(&item.attrs) {
+            self.test_span(item.span());
+            return;
+        }
+        fn mint_imports(tree: &syn::UseTree, found: &mut Vec<(String, Span)>) {
+            match tree {
+                syn::UseTree::Path(path) => mint_imports(&path.tree, found),
+                syn::UseTree::Group(group) => {
+                    for child in &group.items {
+                        mint_imports(child, found);
+                    }
+                }
+                syn::UseTree::Name(name)
+                    if matches!(
+                        name.ident.unraw().to_string().as_str(),
+                        "from_parts_unchecked"
+                            | "publish_carrier_capabilities_unchecked"
+                            | "encode_carrier_capabilities_slot"
+                            | "decode_from_wire"
+                    ) =>
+                {
+                    found.push((name.ident.unraw().to_string(), name.ident.span()))
+                }
+                syn::UseTree::Rename(rename)
+                    if matches!(
+                        rename.ident.unraw().to_string().as_str(),
+                        "from_parts_unchecked"
+                            | "publish_carrier_capabilities_unchecked"
+                            | "encode_carrier_capabilities_slot"
+                            | "decode_from_wire"
+                    ) =>
+                {
+                    found.push((rename.ident.unraw().to_string(), rename.ident.span()))
+                }
+                _ => {}
+            }
+        }
+        let mut imports = Vec::new();
+        mint_imports(&item.tree, &mut imports);
+        for (operation, span) in imports {
+            self.capability_mint(&operation, span);
         }
     }
     fn visit_impl_item_macro(&mut self, item: &'ast syn::ImplItemMacro) {
