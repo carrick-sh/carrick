@@ -587,9 +587,10 @@ fn x86_owner_fork_arm_and_abort(shape: X86ForkLeaf, moved: bool) {
 /// the editor is held, the stock crossing releases it, and a sibling's
 /// fault links a new page table and a present leaf without moving the
 /// parent's generation or operation sequence. Prepare finds the grown
-/// tables: contention, so the fork reruns from a fresh census, never ENOMEM.
+/// tables: contention, reported as ParentChanged rather than ENOMEM. A fresh
+/// census can prepare; the guest caller's rerun is a separate path.
 #[test]
-fn x86_owner_fork_reruns_when_a_sibling_fault_grew_the_parent_tables_after_census() {
+fn x86_owner_fork_reports_parent_changed_when_sibling_fault_grows_tables() {
     use carrick_el1_abi::{
         PortalForkRequest, PortalForkTableArena, PortalOperation, ReservationMm,
     };
@@ -661,7 +662,7 @@ fn x86_owner_fork_reruns_when_a_sibling_fault_grew_the_parent_tables_after_censu
         Some(MmError::ParentChanged),
         "the grown parent is contention, never ENOMEM"
     );
-    // The rerun's census counts the grown tables and prepares.
+    // A fresh census counts the grown tables and prepares.
     let scratch = portal.census_fork(request, &words, 0).unwrap();
     let plan = portal
         .prepare_fork(request, scratch, &words, &pool, 0)
