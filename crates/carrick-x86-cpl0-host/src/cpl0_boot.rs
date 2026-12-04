@@ -6322,8 +6322,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
                 } else {
                     capture.unavailable.push("zone backing absent".to_owned());
                 }
-                for index in 0..2 {
-                    let task = custody.task(carrick_guest_arch::CpuId::new(index));
+                for index in 0..self.cpu_count {
+                    let task = custody.task(carrick_guest_arch::CpuId::new(index as u32));
                     if task
                         .write_census(index as usize, &mut capture.zone_census)
                         .is_err()
