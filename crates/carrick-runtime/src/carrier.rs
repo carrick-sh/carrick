@@ -569,34 +569,36 @@ impl CarrierRuntime {
 
     /// Host exposure constrained by this platform's compiled carrier image
     /// and measured VM limit. Custom scheduling policies must use this count.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn topology_cpu_count() -> usize {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            usize::from(
-                carrick_hal::carrier::carrier_topology(
-                    &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
-                )
+        usize::from(
+            carrick_hal::carrier::carrier_topology(
+                &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
+            )
+            .cpu_count()
+            .get()
+            .get(),
+        )
+    }
+
+    /// Host exposure constrained by the CPL0 carrier image and VM limit.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn topology_cpu_count() -> usize {
+        usize::from(
+            carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier)
                 .cpu_count()
                 .get()
                 .get(),
-            );
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            usize::from(
-                carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier)
-                    .cpu_count()
-                    .get()
-                    .get(),
-            );
-        }
-        #[cfg(not(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        )))]
-        {
-            carrick_kernel::kernel::scheduler::default_guest_cpu_count()
-        }
+        )
+    }
+
+    /// Fallback for hosts without an admitted carrier backend.
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    pub fn topology_cpu_count() -> usize {
+        carrick_kernel::kernel::scheduler::default_guest_cpu_count()
     }
 
     fn allocate(owner_kind: CarrierOwnerKind, retain_implicit: bool) -> Result<Self, RuntimeError> {
