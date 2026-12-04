@@ -274,8 +274,10 @@ pub struct HostCarrierLimits {            // caps only; each can lower the resul
 impl HostCarrierLimits {
     pub fn new<I: CarrierImage>(per_vm_vcpu_max: NonZeroU32) -> Self; // capacity = I::CPU_CAPACITY
 }
-pub trait CarrierImage { const CPU_CAPACITY: NonZeroU8; }  // x86: per-CPU pages compiled into CPL0;
-                                                           // ARM: MAX_GUEST_CPUS
+pub trait CarrierImage: sealed::Sealed { const CPU_CAPACITY: NonZeroU8; }
+// Sealed in carrick-hal; implemented only there, for the two image markers
+// (Cpl0Image, El1Image), from the image ABI's per-CPU section constant
+// (x86: today's CPL0_CPU_COUNT, moved into the image ABI; ARM: MAX_GUEST_CPUS).
 pub struct CarrierTopology { cpu_count: CpuCount, vcpu_budget: VcpuBudget } // private fields
 impl CarrierTopology {
     pub fn cpu_count(&self) -> CpuCount;
@@ -336,8 +338,11 @@ guest-arch`) and still leave the rule callable by backends. It is withdrawn.
      private fields with one generic constructor, so a backend cannot
      assemble either by hand.
    - A backend calls `carrier_topology(self)` and `stamp_carrier_capabilities(..)`.
-     Both take measured or compiled inputs, so a backend cannot supply a
-     count, a budget or a record.
+     Both take measured or compiled inputs. `CarrierImage` is sealed in
+     `carrick-hal`, so the image capacity is not a backend choice. A backend
+     cannot supply a count or a record. It reports one value,
+     `per_vm_vcpu_max`. That is a host measurement which only bounds the
+     vCPU *budget*, never the CPU count.
 2. **The lower primitive is `unsafe` and ratcheted.**
    - In `carrick-guest-arch`, the record's safe four-fact `new` is removed.
      It is replaced by `pub unsafe fn from_parts_unchecked(..)`, whose
@@ -347,7 +352,14 @@ guest-arch`) and still leave the rule callable by backends. It is withdrawn.
      `encode_carrier_capabilities_slot` (`carrick-sched-core/src/lib.rs:2264–2340`,
      `:3367–3400`) become `unsafe` the same way.
    - A new authority-debt family, `CarrierCapabilityMint`, counts every call
-     of these three items by owning crate (`xtask authority-debt`, `just lint-domains`).
+     of these three items. **This is new tooling.** `Family` is a closed
+     enum (`carrick-xtask/src/authority_debt.rs:16–39`), and no existing
+     scanner counts calls of an arbitrary function. S1 therefore adds a
+     `Family` variant and a call scanner in the authority-source pass, and
+     records its known-answer run.
+   - Counters are keyed by owning item path; test code is already excluded.
+     Per AGENTS.md, a backend call can then land only through a recorded
+     cohort admission, which states its reason and links a retiring issue.
      Ceilings:
 
      | Crate | Ceiling |
@@ -364,9 +376,10 @@ guest-arch`) and still leave the rule callable by backends. It is withdrawn.
      `carrick-kernel/src/dispatch/carrier_lifecycle.rs:379` test) and the
      `encode_carrier_capabilities_slot` caller (`facade.rs:127`) all move to
      the HAL route.
-   - The test and its siblings in `carrick-sched-core/src/tests.rs:4782`
-     build their records through a `carrick-hal` test fixture that calls the
-     mint. They need no exemption.
+   - `carrick-sched-core/src/tests.rs:4782` cannot use a `carrick-hal`
+     fixture: `carrick-hal` depends on `carrick-sched-core`, so the types
+     would not match. It calls the `unsafe` constructor directly under
+     `cfg(test)`, which the ratchet already excludes.
 
 Pinned by compile-fail doctests:
 
@@ -651,6 +664,16 @@ no `Clone`, and only the ledger mints it.
 | any owned phase | an operation with a non-matching owner | unchanged; refused, with the argument handed back untouched | — | — |
 | `Creating(g)` | destroy entry | `NoLiveGeneration`, as today | — | — |
 
+- **Every way out of an owned phase is a row, including failures.**
+  - `release_destroyed` can fail after the raw destroy succeeded
+    (`carrier_custody.rs:1291`). Going back to `Live` would be wrong, and
+    nothing is parked yet. That failure moves the ledger to a terminal
+    `Quarantined(g)` and fires the edge. A woken waiter's rerun sees
+    `Quarantined` and returns the ledger's typed invariant, a broken
+    invariant under AGENTS.md (fatal for the carrier), never a wait.
+  - A `DestroyOwner` dropped without being consumed (an error path, or a
+    panic) does the same in its `Drop`: `Quarantined`, then the edge.
+  - So no owned phase can end without firing the edge.
 - **The edge fires on every transition out of an owned phase** that a
   waiter could act on: back to `Live` (the waiter reruns and begins its
   own destroy), `Vacant` (done) or `Parked` (the waiter takes over the
@@ -827,6 +850,17 @@ under-report residency (`arena.rs:54–60`). The design changes this:
 A dead owner can therefore never hold capacity unseen, and a reused pid
 cannot hide one.
 
+**An unqualified host fact.** Freeing the slot on the observed exit
+assumes Hypervisor.framework has already returned that process's VM
+capacity when `NOTE_EXIT` or the pidfd fires. If the release comes later,
+the reprobe gets `HV_NO_RESOURCES` with nothing left to bump the epoch.
+That is a lost wake, or a wrong `HOST_CAPACITY_FOREIGN` verdict.
+- S3c qualifies the fact first with a standalone HVF probe: fill to
+  capacity, SIGKILL one holder, then call `hv_vm_create` immediately on
+  `NOTE_EXIT`.
+- If the release is late, S3c is blocked until a later host edge is found.
+  The note does not paper over it with a retry.
+
 #### 2.8.2 The operation
 
 This is the AGENTS.md contention rule, made concrete for
@@ -856,9 +890,20 @@ This is the AGENTS.md contention rule, made concrete for
    `park` returns at once and no wake is lost.
 
 There is no deadline, no sleep and no retry budget. Every wake is a real
-release. Every Carrick owner eventually destroys its VM or exits, and
-either one fires the edge. So the loop ends in `Ready`, or in the foreign
-verdict once no Carrick owner remains.
+release, so there is no polling.
+
+The wait ends only when a Carrick owner destroys its VM or exits. **That
+is not guaranteed.**
+- A long-lived owner, such as a daemon, holds the capacity for as long as
+  it lives. Waiting is then the correct "not now", but it can be long.
+- Runs joined by a host pipe can form a cross-run wait cycle: the holder
+  blocks on output from the parked run. That is a true deadlock. Today it
+  ends with the 10 s failure.
+
+The parked run publishes a USDT `carrier-admission-parked` event with
+the owner set, so `carrick trace` can name the holder. Whether a
+cross-run cycle needs a typed verdict is escalated to the director
+together with the foreign case.
 
 **The foreign verdict is run-visible, so it is escalated to the director.**
 Today such a run waits up to 10 s, then fails. *Alternative:* park without
@@ -904,7 +949,7 @@ caps.
 
 | Slice | Content | Deletes | Early consumer |
 |---|---|---|---|
-| **S1 Topology** | `CarrierProfile`; `carrier_topology` and `stamp_carrier_capabilities` in `carrick-hal`, the only safe mint; the record constructor `unsafe` plus a `CarrierCapabilityMint` authority-debt family (2.2.1); `CarrierImage::CPU_CAPACITY`; one `MAX_GUEST_CPUS`; pinned literal layout rows | 3 clamps, 5 `CarrierCapabilities::new` sites, `CPL0_CPU_COUNT` as a count, ~25 literal `2`s, 2 capability publication routes | **#3585** (rebase #3587 onto it: its `host_guest_cpu_count` is `carrier_topology`) |
+| **S1 Topology** | `CarrierProfile`; `carrier_topology` and `stamp_carrier_capabilities` in `carrick-hal`, the only safe mint; the record constructor `unsafe` plus a `CarrierCapabilityMint` authority-debt family (2.2.1); `CarrierImage::CPU_CAPACITY`; one `MAX_GUEST_CPUS`; pinned literal layout rows | 3 clamps, 7 `CarrierCapabilities::new` sites, `CPL0_CPU_COUNT` as a count, ~25 literal `2`s, 2 capability publication routes | **#3585** (rebase #3587 onto it: its `host_guest_cpu_count` is `carrier_topology`) |
 | **S2 Thread admission** | ring thread service keys on `ThreadExecutors`: `serves_threads()` is true only when the carrier is not `RootOnly` (`thread_ledger.rs:73`, `carrier_lifecycle.rs:206`, `vcpu_loop/thread_adoption.rs:471`, `personality-linux/src/lifecycle.rs:1119/1784`) | the environment-only hatch as the deciding input | **#3352** (counted refusal instead of a hang) |
 | **S3a CPU trait** | move `CarrierCpuBackend` → `carrick_hal::CarrierCpu`; KVM and soft x86 move over | x86-local trait | — |
 | **S3b One executor, soft A64 first** | `CarrierExecutor<C>` is today's `Cpl0PersistentExecutor` generalized, with `ArmedKick` (2.3.1) and one task-binding directory. The ARM `IsaTaskBinding` moves out of `HvpatchTaskBinding` (`carrick-runtime`, already neutral). Soft A64 implements `CarrierCpu` over its seats, runs in the pool and publishes `RingScheduled`. The kick-between-arm-and-entry witness runs on KVM, soft x86 and soft A64. | `Cpl0PersistentExecutor` as a separate type, `run_single_process`, `SOFT_CARRIER_ACTIVE`, the five hand-written disarms | **#3352** (threads run) |
@@ -1055,10 +1100,14 @@ slice.
 
 Round-2 decisions that are hard to undo or that change behaviour:
 
-1. **A capacity holder outside Carrick** (2.8) becomes a typed refusal at
+1. **A holder outside Carrick** (2.8.2) becomes a typed refusal at
    carrier boot (`HOST_CAPACITY_FOREIGN`). Today the run waits up to 10 s,
    then fails. The run-visible change is the immediate failure. The
    alternative, parking on Carrick's epoch anyway, can hang forever.
+   A related ruling is needed: a **cross-run wait cycle**, where the holder
+   blocks on the parked run, parks forever under the contract. Today it
+   fails after 10 s. Does it need a typed verdict, and on what evidence,
+   given that no timeout is allowed?
 2. **The capability constructor becomes `unsafe` and ratcheted** (2.2.1).
    It is gated by a new `CarrierCapabilityMint` authority-debt family, with
    ceilings only in `carrick-hal`'s mint and the `carrick-sched-core` slot
