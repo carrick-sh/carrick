@@ -587,7 +587,9 @@ fn publish_el1_carrier_capabilities(
     } else {
         &local_slot
     };
-    carrick_hal::carrier::stamp_carrier_capabilities::<HvfCarrier>(topology, slot, counter)
+    let branded =
+        unsafe { carrick_hal::carrier::CarrierCapabilitiesSlot::<HvfCarrier>::from_raw(slot) };
+    carrick_hal::carrier::stamp_carrier_capabilities::<HvfCarrier>(topology, &branded, counter)
         .map_err(|error| TrapError::Hypervisor(format!("HVF capability stamp: {error:?}")))?;
     let record = slot.read().ok_or_else(|| {
         TrapError::Hypervisor("HVF capability stamp missing after publication".into())
@@ -1431,7 +1433,10 @@ impl GuestVmBackend for HvfAarch64Vmm {
     }
 
     fn vcpu_budget() -> usize {
-        crate::trap::hvf_vcpu_budget()
+        carrick_hal::carrier::carrier_topology(&HvfCarrier)
+            .vcpu_budget()
+            .get()
+            .get() as usize
     }
 }
 

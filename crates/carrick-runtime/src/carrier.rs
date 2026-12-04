@@ -530,6 +530,13 @@ impl CarrierRuntime {
         &self,
         policy: Arc<dyn carrick_hal::SchedulingPolicy>,
     ) -> Result<(), RuntimeError> {
+        let topology_count = Self::topology_cpu_count();
+        if policy.cpu_count() != topology_count {
+            return Err(RuntimeError::Configuration(format!(
+                "scheduling policy has {} CPUs but carrier topology has {topology_count}",
+                policy.cpu_count()
+            )));
+        }
         let mut slot = self.inner.scheduling_policy.lock();
         if let Some(installed) = slot.as_ref() {
             if Arc::ptr_eq(installed, &policy) {
@@ -557,10 +564,37 @@ impl CarrierRuntime {
 
     /// The carrier's guest topology, fixed before the first VM image boots.
     pub(crate) fn guest_cpu_count(&self) -> usize {
-        self.inner.scheduling_policy.lock().as_ref().map_or_else(
-            carrick_kernel::kernel::scheduler::default_guest_cpu_count,
-            |policy| policy.cpu_count(),
-        )
+        Self::topology_cpu_count()
+    }
+
+    fn topology_cpu_count() -> usize {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            return usize::from(
+                carrick_hal::carrier::carrier_topology(
+                    &carrick_vmm_hvf::hvf_aarch64_engine::HvfCarrier,
+                )
+                .cpu_count()
+                .get()
+                .get(),
+            );
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            return usize::from(
+                carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier)
+                    .cpu_count()
+                    .get()
+                    .get(),
+            );
+        }
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        )))]
+        {
+            carrick_kernel::kernel::scheduler::default_guest_cpu_count()
+        }
     }
 
     fn allocate(owner_kind: CarrierOwnerKind, retain_implicit: bool) -> Result<Self, RuntimeError> {
@@ -775,9 +809,15 @@ impl CarrierRuntime {
             armed: true,
         };
         let directory = Arc::new(
-            crate::vcpu_loop::HvpatchRuntimeDirectory::with_scheduling_policy(
-                self.inner.scheduling_policy.lock().clone(),
-            ),
+            crate::vcpu_loop::HvpatchRuntimeDirectory::with_scheduling_policy(Some(
+                self.inner
+                    .scheduling_policy
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| {
+                        Arc::new(carrick_hal::GuestCpuPolicy::new(Self::topology_cpu_count()))
+                    }),
+            )),
         );
         // The root can predate publication of the scheduler's CPU topology.
         // Seed its sole mask from this carrier's policy before user setup can
@@ -1949,24 +1989,29 @@ pub(crate) mod tests {
         }
         let carrier =
             CarrierRuntime::allocate(CarrierOwnerKind::Explicit, false).expect("allocate carrier");
-        let four: Arc<dyn carrick_hal::SchedulingPolicy> =
-            Arc::new(carrick_hal::GuestCpuPolicy::new(4));
-        let two: Arc<dyn carrick_hal::SchedulingPolicy> =
-            Arc::new(carrick_hal::GuestCpuPolicy::new(2));
+        let count = CarrierRuntime::topology_cpu_count();
+        let matching: Arc<dyn carrick_hal::SchedulingPolicy> =
+            Arc::new(carrick_hal::GuestCpuPolicy::new(count));
+        let mismatched: Arc<dyn carrick_hal::SchedulingPolicy> =
+            Arc::new(carrick_hal::GuestCpuPolicy::new(if count == 1 {
+                2
+            } else {
+                1
+            }));
         carrier
-            .install_scheduling_policy(Arc::clone(&four))
+            .install_scheduling_policy(Arc::clone(&matching))
             .expect("first install");
-        assert_eq!(carrier.guest_cpu_count(), 4);
+        assert_eq!(carrier.guest_cpu_count(), count);
         // The same policy twice is the same answer, so it is idempotent.
         carrier
-            .install_scheduling_policy(Arc::clone(&four))
+            .install_scheduling_policy(Arc::clone(&matching))
             .expect("re-installing the same policy is idempotent");
         let error = carrier
-            .install_scheduling_policy(two)
-            .expect_err("a different policy must be refused");
+            .install_scheduling_policy(mismatched)
+            .expect_err("a policy with a different CPU count must be refused");
         assert!(
             matches!(error, RuntimeError::Configuration(ref message)
-                if message.contains("carrier-scoped")),
+                if message.contains("carrier topology")),
             "unexpected error: {error:?}",
         );
     }
@@ -1976,7 +2021,13 @@ pub(crate) mod tests {
         if isolated_fixture_process(&[]) {
             return;
         }
-        for (ncpu, expected) in [(1, 1u64), (64, u64::MAX)] {
+        let ncpu = CarrierRuntime::topology_cpu_count();
+        let expected = if ncpu >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << ncpu) - 1
+        };
+        for (ncpu, expected) in [(ncpu, expected)] {
             let carrier = CarrierRuntime::new_for_tests().expect("carrier");
             carrier
                 .install_scheduling_policy(Arc::new(carrick_hal::GuestCpuPolicy::new(ncpu)))

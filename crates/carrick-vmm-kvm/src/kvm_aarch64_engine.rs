@@ -109,7 +109,9 @@ fn publish_carrier_facts(
         &local_slot
     };
     let topology = carrick_hal::carrier::carrier_topology(&KvmArmCarrier);
-    carrick_hal::carrier::stamp_carrier_capabilities::<KvmArmCarrier>(&topology, slot, counter)
+    let branded =
+        unsafe { carrick_hal::carrier::CarrierCapabilitiesSlot::<KvmArmCarrier>::from_raw(slot) };
+    carrick_hal::carrier::stamp_carrier_capabilities::<KvmArmCarrier>(&topology, &branded, counter)
         .map_err(|error| TrapError::Hypervisor(format!("KVM ARM capability stamp: {error:?}")))?;
     let record = slot.read().ok_or_else(|| {
         TrapError::Hypervisor("KVM ARM capability stamp missing after publication".into())

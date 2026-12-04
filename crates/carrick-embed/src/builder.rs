@@ -386,11 +386,10 @@ impl ContainerBuilder {
     /// settlement, close/drain observation — is NOT pluggable, so no policy
     /// can express a wrong invariant.
     ///
-    /// `SchedulingPolicy::cpu_count()` is the single authority for the guest's
-    /// CPU surface: `nproc`, `sched_getaffinity`, `/proc/cpuinfo`,
-    /// `/proc/stat` and `/sys/devices/system/cpu/*` all follow it, so a
-    /// four-`P` policy is a four-CPU guest and there is no second source to
-    /// disagree with it.
+    /// `SchedulingPolicy::cpu_count()` must equal the carrier topology count.
+    /// The topology fixes `nproc`, `sched_getaffinity`, `/proc/cpuinfo`,
+    /// `/proc/stat` and `/sys/devices/system/cpu/*`; a mismatched custom
+    /// policy is rejected at installation.
     ///
     /// The policy is CARRIER-scoped, not container-scoped: HVPatch runs every
     /// Linux task of every container on one run queue. Installing a second,
