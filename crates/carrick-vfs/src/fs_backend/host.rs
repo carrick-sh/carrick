@@ -5782,9 +5782,11 @@ impl FsBackend for HostFsBackend {
         let cleanup_tmp = || {
             let _ = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
         };
-        if let Err(_) = crate::host_size::write_admitted(std::os::fd::AsFd::as_fd(&file), |_| {
+        if crate::host_size::write_admitted(std::os::fd::AsFd::as_fd(&file), |_| {
             (&file).write_all(&contents)
-        }) {
+        })
+        .is_err()
+        {
             drop(file);
             cleanup_tmp();
             return Err(BackendError::Io);
