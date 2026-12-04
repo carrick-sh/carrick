@@ -2892,6 +2892,27 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 successor_physical,
             );
         }
+        if let Some(serial) = self.reserving_children.get(&successor_key) {
+            let error = match self.reserve_flights.get(serial) {
+                Some(flight) if flight.status() == ForkReserveFlightStatus::InFlight => {
+                    ForkStockServiceError::ReserveInFlight(ForkReserveRelease(Arc::clone(flight)))
+                }
+                _ => ForkStockServiceError::AbandonedReserve,
+            };
+            return refuse(&mut self.tags, error, successor_physical);
+        }
+        if self.pending.iter().any(|pending| {
+            pending
+                .admitted
+                .as_ref()
+                .is_some_and(|admitted| admitted.child_key == successor_key)
+        }) {
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::StaleExecution,
+                successor_physical,
+            );
+        }
         let sequence = self.next_exec_predecessor;
         let Some(next) = sequence.get().checked_add(1).and_then(NonZeroU64::new) else {
             return refuse(

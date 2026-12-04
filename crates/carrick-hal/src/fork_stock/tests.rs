@@ -284,6 +284,10 @@ fn exec_cannot_publish_the_child_mm_held_by_a_reserve_ticket() {
             .admitted_custody()
             .is_some()
     );
+    assert!(matches!(
+        stock.replace_root_for_exec_with_tag(parent(), successor, page(0x90_0000), (), ()),
+        Err((ForkStockServiceError::StaleExecution, ()))
+    ));
 }
 
 #[test]
