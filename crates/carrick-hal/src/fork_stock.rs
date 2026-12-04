@@ -3752,8 +3752,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         }
     }
 
-    /// Same transition for carriers whose backend custody already shares the
-    /// fork-stock lease. The x86 shell uses begin/complete across its unlock.
+    /// Synchronous adapter for carriers whose backend custody still shares
+    /// the fork-stock lease. The split carrier action boundary is pending.
     pub fn reserve_custody(
         &mut self,
         execution: GrantExecution,
