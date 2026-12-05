@@ -3294,6 +3294,15 @@ impl<F: FnMut() -> bool> RecordRelease for F {
     fn rollback(&mut self) {}
 }
 
+/// Which owner releases a switched-in record: the host boundary, after which
+/// the thread resumes (a pending call replays), or its terminal owner, after
+/// which it never returns to user mode.
+#[derive(::core::clone::Clone, ::core::marker::Copy)]
+enum ReleaseEnd {
+    HostBoundary,
+    Terminal,
+}
+
 /// The outcome of [`ZoneTables::release_current`]: either way the slot
 /// holds nothing switched in afterwards.
 #[derive(
@@ -6131,11 +6140,16 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             || lane.host_record() != Some(record)
             || owned.claim() != Claim::Free
             || owned.home.load(Ordering::Acquire) != slot.plus_one()
-            || owned.holds_custody()
         {
             return false;
         }
-        if !finish.commit() {
+        // Terminal, like `release_current_with`: the host lane's thread never
+        // replays an unlinked anonymous-edit call it still holds (#3653).
+        let replay = owned.take_terminal_anonymous_operation();
+        if owned.holds_custody() || !finish.commit() {
+            if let Some(index) = replay {
+                owned.restore_terminal_anonymous_operation(index);
+            }
             return false;
         }
         self.discard_unpublished(slot, record);
@@ -6908,19 +6922,47 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         wait: &impl LockWait<C>,
         passes: &OwedPasses,
     ) -> CurrentRelease {
-        self.release_current_with(slot, record, wait, || true, passes)
-            .unwrap_or(CurrentRelease::Requeued)
+        self.release_current_as(
+            slot,
+            record,
+            wait,
+            || true,
+            passes,
+            ReleaseEnd::HostBoundary,
+        )
+        .unwrap_or(CurrentRelease::Requeued)
     }
 
     /// A terminal owner commits only after the requeue alternative is excluded.
     /// A refused commit retains the current record and its membership.
+    ///
+    /// The thread never returns to user mode, so this release is the last
+    /// owner of an unlinked anonymous-edit replay token its record still
+    /// holds (#3653): it retires that token with the commit instead of
+    /// requeueing the record as a pending operation. Every terminal path
+    /// (process close, fatal signal, raw exit, a losing close member, a run
+    /// failure) releases through here or [`Self::release_host_home_with`];
+    /// only the host boundary ([`Self::release_current`]) keeps the token for
+    /// the call's replay.
     pub fn release_current_with(
+        &self,
+        slot: SlotId,
+        record: RecordId,
+        wait: &impl LockWait<C>,
+        finish: impl RecordRelease,
+        passes: &OwedPasses,
+    ) -> Option<CurrentRelease> {
+        self.release_current_as(slot, record, wait, finish, passes, ReleaseEnd::Terminal)
+    }
+
+    fn release_current_as(
         &self,
         slot: SlotId,
         record: RecordId,
         wait: &impl LockWait<C>,
         mut finish: impl RecordRelease,
         passes: &OwedPasses,
+        end: ReleaseEnd,
     ) -> Option<CurrentRelease> {
         if self.has_switched_wake(slot, record) {
             return None;
@@ -6931,6 +6973,10 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         if owned {
             rec.retire_terminal_metadata_operation();
         }
+        let replay = match end {
+            ReleaseEnd::Terminal if owned => rec.take_terminal_anonymous_operation(),
+            ReleaseEnd::Terminal | ReleaseEnd::HostBoundary => None,
+        };
         if owned
             && rec.holds_custody()
             && self.unswitch_with(slot, record, wait, |_| true, || finish.rollback(), passes)
@@ -6938,6 +6984,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             return Some(CurrentRelease::Requeued);
         }
         if owned && !finish.commit() {
+            if let Some(index) = replay {
+                rec.restore_terminal_anonymous_operation(index);
+            }
             return None;
         }
         s.current.store(NIL, Ordering::Release);
