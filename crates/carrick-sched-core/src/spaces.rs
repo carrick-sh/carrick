@@ -2190,7 +2190,7 @@ fn fatal_stale_fork_intent(
     live_incarnation: u64,
     live_free: bool,
 ) -> ! {
-    #[cfg(not(target_os = "none"))]
+    #[cfg(any(test, feature = "host-fatal"))]
     {
         carrick_fatal::carrick_fatal!(
             "spaces::stale_fork_intent",
@@ -2203,12 +2203,12 @@ fn fatal_stale_fork_intent(
             live_free,
         )
     }
-    #[cfg(target_os = "none")]
+    #[cfg(not(any(test, feature = "host-fatal")))]
     #[allow(clippy::panic)]
     {
         let _ = (index, key, intent, live_incarnation, live_free);
         // Bare-metal EL1/CPL0 fatal invariant trap (#3633 ruling 3);
-        // carrick-fatal is excluded from target_os="none" image closures.
+        // carrick-fatal is excluded from target_os="none" and build-dep closures.
         panic!("spaces::stale_fork_intent")
     }
 }
@@ -2221,7 +2221,7 @@ fn fatal_own_record_ordinary_probe(
     intent: ForkIntent,
     slot: crate::SlotId,
 ) -> ! {
-    #[cfg(not(target_os = "none"))]
+    #[cfg(any(test, feature = "host-fatal"))]
     {
         carrick_fatal::carrick_fatal!(
             "spaces::own_record_ordinary_probe",
@@ -2233,12 +2233,12 @@ fn fatal_own_record_ordinary_probe(
             key,
         )
     }
-    #[cfg(target_os = "none")]
+    #[cfg(not(any(test, feature = "host-fatal")))]
     #[allow(clippy::panic)]
     {
         let _ = (index, key, intent, slot);
         // Bare-metal EL1/CPL0 fatal invariant trap (#3633);
-        // carrick-fatal is excluded from target_os="none" image closures.
+        // carrick-fatal is excluded from target_os="none" and build-dep closures.
         panic!("spaces::own_record_ordinary_probe")
     }
 }
@@ -2865,18 +2865,16 @@ mod tests {
         assert!(!zone.spaces.is_editor_word_clear(index));
 
         // Host operations must succeed immediately with zero spins.
-        let excluded = zone
+        let _excluded = zone
             .spaces
             .raise_and_wait_for_editor(index, || panic!("host must never spin on fork intent"));
         assert!(zone.spaces.has_fork_intent(index));
-        drop(excluded);
         assert!(zone.spaces.excluded_without_editor(index).is_some());
         zone.spaces.lower(index);
 
-        let closed = zone
+        let _closed = zone
             .spaces
             .close_and_wait_for_editor(index, || panic!("host close must never spin on intent"));
-        drop(closed);
         assert!(zone.spaces.has_fork_intent(index));
 
         // Abandoning the intent clears the whole word to zero.
