@@ -1899,6 +1899,7 @@ surfaces = [
   { path = "crates/carrick-x86-cpl0-host/src/cpl0_return_settlement.rs", contract = "kernel.el1.anonymous-reservations" },
   { path = "crates/carrick-x86-cpl0-host/src/guest_ram.rs", contract = "kernel.mm.address-space-occupancy" },
   { path = "crates/carrick-x86-cpl0-host/src/guest_ram.rs", contract = "x86.mm.first-touch-stage2-fill" },
+  { path = "crates/carrick-x86-cpl0-host/src/guest_run_lane.rs", contract = "kernel.el1.mm-exclusive-owner" },
   { path = "crates/carrick-x86-cpl0-host/src/host_readiness.rs", contract = "kernel.signal.temporary-wait-mask" },
   { path = "crates/carrick-x86-cpl0-host/src/lib.rs", contract = "kernel.x86.file-region" },
   { path = "crates/carrick-x86-cpl0-host/src/ring_panic.rs", contract = "core.entry.completion" },
