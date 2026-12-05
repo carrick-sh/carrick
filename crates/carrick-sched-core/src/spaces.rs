@@ -2204,8 +2204,11 @@ fn fatal_stale_fork_intent(
         )
     }
     #[cfg(target_os = "none")]
+    #[allow(clippy::panic)]
     {
         let _ = (index, key, intent, live_incarnation, live_free);
+        // Bare-metal EL1/CPL0 fatal invariant trap (#3633 ruling 3);
+        // carrick-fatal is excluded from target_os="none" image closures.
         panic!("spaces::stale_fork_intent")
     }
 }
@@ -2231,8 +2234,11 @@ fn fatal_own_record_ordinary_probe(
         )
     }
     #[cfg(target_os = "none")]
+    #[allow(clippy::panic)]
     {
         let _ = (index, key, intent, slot);
+        // Bare-metal EL1/CPL0 fatal invariant trap (#3633);
+        // carrick-fatal is excluded from target_os="none" image closures.
         panic!("spaces::own_record_ordinary_probe")
     }
 }
