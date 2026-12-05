@@ -2,9 +2,10 @@
 # Mutants of #3675 slice 1 (a carrier-refused fork is a counted refusal),
 # each with the witnesses that must kill it. The unit witnesses run on any
 # Linux host. The production witness boots the production EL1 image on the
-# soft CPU, so it runs only on Linux arm64 with CARRICK_A64_ELF and
-# CARRICK_A64_PYTHON_ROOT set (soft-a64-dispatch.yml); the EL1 image is
-# rebuilt from the mutated tree first, so CARRICK_A64_ELF names the mutant.
+# soft CPU, so it runs only on Linux arm64 with CARRICK_A64_PYTHON_ROOT set
+# (soft-a64-dispatch.yml). The EL1 image is rebuilt from the mutated tree
+# first and CARRICK_A64_ELF is pointed at that build, so the image under
+# test is the mutant's.
 #
 #   M1: the neutral lifecycle asks the venue to fork whatever the record says
 #       -> arm_carrier_refused_fork_leaves_the_ring_for_the_counted_refusal,
@@ -60,8 +61,7 @@ mutate() {
 }
 
 production=no
-if [ "$(uname -s)/$(uname -m)" = "Linux/aarch64" ] && [ -n "${CARRICK_A64_ELF:-}" ] \
-    && [ -n "${CARRICK_A64_PYTHON_ROOT:-}" ]; then
+if [ "$(uname -s)/$(uname -m)" = "Linux/aarch64" ] && [ -n "${CARRICK_A64_PYTHON_ROOT:-}" ]; then
     production=yes
 fi
 
@@ -79,13 +79,20 @@ witnesses() {
 run_production() {
     # The image under test is the mutated tree's.
     (cd "$repo" && cargo build -p carrick-el1-image) || return 3
-    (cd "$repo" && cargo test --release -p carrick-softcpu-aarch64-host --test soft_fork_refusal \
+    local elf
+    elf=$(cd "$repo" && find target/debug/build -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -newer "$repo/$file" -print -quit)
+    [ -n "$elf" ] || { echo "mutated EL1 ELF not found" >&2; return 3; }
+    echo "EL1 image under test: $elf"
+    (cd "$repo" && CARRICK_A64_ELF="$repo/$elf" cargo test --release -p carrick-softcpu-aarch64-host --test soft_fork_refusal \
         -- --ignored --exact --nocapture soft_a64_refused_fork_is_a_counted_refusal_on_the_production_entry)
 }
 
 status=0
 if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(M1 M2); fi
-[ "$production" = yes ] || echo "production witness NOT RUN: needs Linux arm64, CARRICK_A64_ELF and CARRICK_A64_PYTHON_ROOT"
+if [ "$production" != yes ]; then
+    echo "production witness NOT RUN: needs Linux arm64 and CARRICK_A64_PYTHON_ROOT"
+    status=1
+fi
 for m in "${mutants[@]}"; do
     file=$(file_of "$m")
     saved=$(mktemp)
