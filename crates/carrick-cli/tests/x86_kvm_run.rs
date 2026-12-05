@@ -6408,6 +6408,65 @@ fn mounted_static_x86_mixed_select_matches_native() {
     compare_socket_fixture_with_native("x86_mixed_select.c");
 }
 
+/// #3668: readiness waits with a timeout over an in-zone pipe the caller
+/// itself holds both ends of. `select`, `pselect6`, `poll` and `ppoll` on
+/// the read end answer what Linux answers: 0 with every set clear when the
+/// timeout expires, the read end once a byte or a hangup is there. A
+/// descriptor that is not open is still `EBADF` for select and `POLLNVAL`
+/// for poll, alone or beside the open pipe, and the pipe is usable after
+/// the refused call. The native run of the same ELF is the oracle.
+#[test]
+fn mounted_static_x86_pipe_readiness_timeout_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("pipe-readiness-timeout");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join("x86_pipe_readiness_timeout.c");
+    x86_process_entry::compile_static_fixture(&source, &elf, &[]);
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(5))
+        .output()
+        .expect("run native pipe readiness oracle");
+    let native_out = String::from_utf8_lossy(&native.stdout);
+    assert_eq!(native.status.code(), Some(0), "native oracle: {native_out}");
+    // The oracle's own answers, pinned: a drifted oracle must not carry a
+    // drifted run with it.
+    for line in [
+        "empty.select 0 r= w=\n",
+        "empty.pselect6 0 r= w=\n",
+        "empty.poll 0 20:0\n",
+        "empty.ppoll 0 20:0\n",
+        "python.pselect6 0 r= w=\n",
+        "ready.pselect6 1 r=20, w=\n",
+        "ready.ppoll 1 20:0x1\n",
+        "hup.pselect6 1 r=20, w=\n",
+        "hup.ppoll 1 20:0x10\n",
+        "bad.select -9 r= w=\n",
+        "bad.pselect6 -9 r= w=\n",
+        "bad.ppoll 1 23:0x20\n",
+        "badbeside.pselect6 -9 r= w=\n",
+        "badbeside.ppoll 1 20:0 23:0x20\n",
+        "closedend.pselect6 -9 r= w=\n",
+    ] {
+        assert!(native_out.contains(line), "native oracle: {native_out}");
+    }
+
+    let guest = run_mounted_binary(&elf, "pipe-readiness-timeout", false);
+    let guest_out = String::from_utf8_lossy(&guest.stdout);
+    assert_eq!(
+        guest_out,
+        native_out,
+        "each line is `row.call result`, a failure as -errno (-9 EBADF); \
+         left is the run, right the oracle. Status {:?}; stderr: {}",
+        guest.status,
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(guest.status.code(), native.status.code());
+}
+
 /// Run a static socket fixture natively and as the mounted x86 root: the
 /// two outputs match, and the census holds no refusal of the socket family
 /// by any caller.
