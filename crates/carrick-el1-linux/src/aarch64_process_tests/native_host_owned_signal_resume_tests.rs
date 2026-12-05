@@ -213,7 +213,12 @@ fn host_owned_signal_resume(pending_work: bool, inline_ack: bool, defer_race: bo
     let observed =
         notifications.observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor);
     let editor = access
-        .try_begin_edit_bounded(index, handle.mm().raw(), NonZeroU64::new(91).unwrap(), 0)
+        .try_begin_edit_bounded(
+            index,
+            handle.mm().raw(),
+            carrick_sched_core::EditorHolder::from_worker(90).unwrap(),
+            0,
+        )
         .unwrap();
     let wait = unsafe {
         carrick_core_abi::PortalOwnerWait::from_owner(

@@ -873,6 +873,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             .is_some_and(|state| state.relative_futex_wait.is_some())
     }
 
+    pub(crate) fn abandon_record_fork_intent(&self, record: RecordRef, slot: SlotId) {
+        let claim = self.graph.lock().take_fork_intent(&record);
+        if let Some(claim) = claim {
+            crate::sched::object_wait::space_access(self.zone, slot).abandon_fork_intent(claim);
+        }
+    }
+
     pub(crate) fn cancel_service<S: NativeProcessService<'a, C>>(
         &self,
         record: RecordRef,
@@ -1178,6 +1185,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             if let Some(holder) = notice_wait {
                 drop(guard);
                 let Some(holder_key) = ObjectWaitKey::native_service(holder.record) else {
+                    self.abandon_record_fork_intent(record, slot);
                     return Ok(());
                 };
                 let Ok(queue) = self.zone.object_wait(
@@ -1187,6 +1195,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                         crate::sched::object_wait::deliver_host_completion(owned.zone(), owned)
                     },
                 ) else {
+                    self.abandon_record_fork_intent(record, slot);
                     return Ok(());
                 };
                 let link = {
@@ -1243,6 +1252,9 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 drop(guard);
             }
         }
+        // Every wait queue guard is dropped above; abandon any retained fork
+        // intent for this cancelled service without nesting queue locks (#3633).
+        self.abandon_record_fork_intent(record, slot);
         service.wake_effects(effects);
         Ok(())
     }

@@ -955,10 +955,7 @@ impl Protocol for Handoff {
         // Director ruling 3: every exit path clears the intent; a marker
         // left behind by a dead fork is a broken invariant (fatal), never
         // repaired or ignored.
-        if s.fork == Fork::Dead
-            && s.intent
-            && !mutant::is(Mutant::ExitLeaksMarkerUndetected)
-        {
+        if s.fork == Fork::Dead && s.intent && !mutant::is(Mutant::ExitLeaksMarkerUndetected) {
             return Err(Violation::StaleIntent);
         }
         Ok(())

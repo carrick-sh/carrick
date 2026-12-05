@@ -1773,7 +1773,7 @@ fn two_native_children_service_waits(witness: ServiceWitness) {
                 .try_begin_edit_bounded(
                     access.find(handle.mm().raw()).unwrap(),
                     handle.mm().raw(),
-                    NonZeroU64::new(91).unwrap(),
+                    carrick_sched_core::EditorHolder::from_worker(90).unwrap(),
                     0,
                 )
                 .unwrap()
@@ -2951,7 +2951,11 @@ fn arm_contended_root_fork_reads_the_root_seed_once() {
     let editor = owner
         .space_access(1)
         .unwrap()
-        .try_begin_edit(index, 1, NonZeroU64::new(0x40).unwrap())
+        .try_begin_edit(
+            index,
+            1,
+            carrick_sched_core::EditorHolder::from_worker(0x3f).unwrap(),
+        )
         .unwrap();
     let mut entry = runtime
         .enter(source, &fixture.task, parked, &mut service)

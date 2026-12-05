@@ -634,7 +634,7 @@ pub fn native_owner_matrix(mut make: impl FnMut() -> Box<dyn PhysicalTransferFix
                             .try_begin_edit(
                                 spaces.find(mm.raw()).unwrap(),
                                 mm.raw(),
-                                NonZeroU64::new(2).unwrap(),
+                                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
                             )
                             .expect("prepared COMMIT must not hold the MM editor");
                         let mut root = portal.root(mm, 1).unwrap();
@@ -753,7 +753,11 @@ pub fn change_policy(
     use carrick_mmu_core::aarch64::{PtOp, SubstrateGpa, TerminalRule};
     let index = spaces.find(mm.raw()).unwrap();
     let _editor = spaces
-        .try_begin_edit(index, mm.raw(), NonZeroU64::new(2).unwrap())
+        .try_begin_edit(
+            index,
+            mm.raw(),
+            carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+        )
         .unwrap();
     let view = nodes(region);
     let request = {

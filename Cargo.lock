@@ -1065,6 +1065,7 @@ dependencies = [
 name = "carrick-sched-core"
 version = "0.1.0"
 dependencies = [
+ "carrick-fatal",
  "carrick-guest-arch",
  "carrick-model",
  "loom",

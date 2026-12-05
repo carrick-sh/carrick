@@ -539,7 +539,7 @@ pub(super) mod editor_hold {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     /// The borrower: no member of the zone.
-    const HOLDER: NonZeroU64 = NonZeroU64::MAX;
+    const HOLDER: carrick_sched_core::EditorHolder = carrick_sched_core::EditorHolder::FIXTURE;
 
     /// The demand an exclusion probes for: a COW supply names its page and
     /// member; a backing plan names none.
@@ -4663,7 +4663,13 @@ mod custody_tests {
         let index = zone.spaces.publish_closed(77, 0x1000, 0).unwrap();
         let access = SpaceAccess::source_free_with_context(&zone.spaces);
         access.open(index);
-        let editor = access.try_begin_edit(index, 77, NonZeroU64::MIN).unwrap();
+        let editor = access
+            .try_begin_edit(
+                index,
+                77,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
+            .unwrap();
         assert!(matches!(
             return_settlement::unsettled_pause_for_test(access, 77),
             Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy)
@@ -5242,7 +5248,13 @@ mod custody_tests {
         drop(pause);
         assert_eq!(zone.spaces.gate(index), 0);
         assert_eq!(calls.get(), before + 1);
-        let editor = access.try_begin_edit(index, 302, NonZeroU64::MIN).unwrap();
+        let editor = access
+            .try_begin_edit(
+                index,
+                302,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
+            .unwrap();
         assert!(return_settlement::unsettled_pause_for_test(access, 302).is_err());
         assert_eq!(zone.spaces.gate(index), 0);
         drop(editor);
@@ -5270,14 +5282,15 @@ mod custody_tests {
         });
         let index = spaces.publish_closed(302, 0x7000, 0x7000).unwrap();
         spaces.open(index);
-        let editor = spaces.try_begin_edit(index, 302, NonZeroU64::MIN).unwrap();
+        let h = carrick_sched_core::EditorHolder::from_worker(0).unwrap();
+        let editor = spaces.try_begin_edit(index, 302, h).unwrap();
         assert!(return_settlement::unsettled_pause_for_test(access, 302).is_err());
         drop(editor);
         let pause = return_settlement::unsettled_pause_for_test(access, 302).unwrap();
         assert_eq!(pause.proof().key(), 302);
-        assert!(spaces.try_begin_edit(index, 302, NonZeroU64::MIN).is_none());
+        assert!(spaces.try_begin_edit(index, 302, h).is_none());
         drop(pause);
-        assert!(spaces.try_begin_edit(index, 302, NonZeroU64::MIN).is_some());
+        assert!(spaces.try_begin_edit(index, 302, h).is_some());
     }
 
     #[test]

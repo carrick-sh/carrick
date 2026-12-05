@@ -1254,6 +1254,7 @@ fn two_live_processes_reauthenticate_birth_settlement_after_parent_generation_mo
                 &fixture.address,
                 &parked,
                 MmGeneration::new(NonZeroU64::new(3).unwrap()),
+                &mut carrick_sched_core::ForkIntentSlot::none(),
             )
             .unwrap();
         let born = service.commit_mm(prepared).unwrap();

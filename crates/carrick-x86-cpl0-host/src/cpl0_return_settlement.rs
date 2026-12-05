@@ -615,7 +615,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
 /// The editor owner a fixture holder claims with: no vCPU slot owner
 /// (`slot + 1`) reaches it.
 #[cfg(feature = "test-support")]
-const FIXTURE_HOLDER_EDITOR: NonZeroU64 = NonZeroU64::new(u64::MAX - 0x2250).unwrap();
+const FIXTURE_HOLDER_EDITOR: carrick_sched_core::EditorHolder =
+    carrick_sched_core::EditorHolder::FIXTURE;
 
 /// Test-support witness of a full owed-return table whose holders are all
 /// busy (#1482 P0-1): at the first drain that finds the table full, the

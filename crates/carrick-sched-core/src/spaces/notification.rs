@@ -283,7 +283,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEntryHandle<'a, C> {
             "retirement source zone"
         );
         assert!(self.zone.spaces.gate(self.index) & super::GATE_CLOSED != 0);
-        assert!(self.zone.spaces.active_editor(self.index).is_none());
+        assert!(self.zone.spaces.is_editor_word_clear(self.index));
         assert_eq!(self.zone.spaces.key(self.index), self.mm.get());
         let source = &self.zone.spaces.entry(self.index).notifications;
         // Pin before claiming retirement, so a concurrent last borrower cannot
@@ -413,7 +413,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceNotificationLease<'a,
     ) {
         assert!(core::ptr::eq(venue.zone, self.zone), "retiring source zone");
         assert!(self.zone.spaces.gate(self.index) & super::GATE_CLOSED != 0);
-        assert!(self.zone.spaces.active_editor(self.index).is_none());
+        assert!(self.zone.spaces.is_editor_word_clear(self.index));
         self.source.state.fetch_or(CLOSING, Ordering::SeqCst);
         // SAFETY: the caller supplies the same exact exclusive resource custody.
         unsafe { self.release_resource(venue, word, unlocked, &SpaceWaitCause::RESOURCE) };
@@ -661,7 +661,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         venue: SpaceReleaseVenue<'_, C>,
     ) -> Result<(), ObjectWaitError> {
         if self.spaces.gate(index) & super::GATE_CLOSED == 0
-            || self.spaces.active_editor(index).is_some()
+            || !self.spaces.is_editor_word_clear(index)
         {
             return Err(ObjectWaitError::Occupied);
         }
@@ -862,16 +862,41 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceAccess<'a, C> {
         self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: super::EditorHolder,
     ) -> Option<super::SpaceEditor<'a, C>> {
         self.spaces
             .try_begin_edit_with_venue(index, key, owner, self.venue)
+    }
+    pub fn try_begin_passing_edit(
+        self,
+        index: SpaceIndex,
+        key: u64,
+        owner: super::EditorHolder,
+    ) -> Result<super::SpaceEditor<'a, C>, super::EditAdmissionRefusal> {
+        self.spaces
+            .try_begin_passing_edit(index, key, owner, self.venue)
+    }
+    pub fn try_begin_edit_intending(
+        self,
+        index: SpaceIndex,
+        key: u64,
+        owner: super::EditorHolder,
+        slot: &mut super::ForkIntentSlot,
+    ) -> Result<super::SpaceEditor<'a, C>, super::IntendingEditRefusal> {
+        self.spaces
+            .try_begin_edit_intending(index, key, owner, self.venue, slot)
+    }
+    pub fn give_up_fork_intent(self, claim: super::ForkIntentClaim) {
+        self.spaces.give_up_fork_intent(claim, self.venue);
+    }
+    pub fn abandon_fork_intent(self, claim: super::ForkIntentClaim) {
+        self.spaces.abandon_fork_intent(claim, self.venue);
     }
     pub fn try_begin_closed_child_edit(
         self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: super::EditorHolder,
     ) -> Option<super::ClosedChildEditor<'a, C>> {
         self.spaces
             .try_begin_closed_child_edit_with_venue(index, key, owner, self.venue)
@@ -880,14 +905,17 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceAccess<'a, C> {
         self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: super::EditorHolder,
         spins: u32,
     ) -> Option<super::SpaceEditor<'a, C>> {
         for _ in 0..spins.max(1) {
             if let Some(editor) = self.try_begin_edit(index, key, owner) {
                 return Some(editor);
             }
-            if self.spaces.gate(index) != 0 || self.spaces.key(index) != key {
+            if self.spaces.gate(index) != 0
+                || self.spaces.key(index) != key
+                || self.spaces.has_fork_intent(index)
+            {
                 return None;
             }
             core::hint::spin_loop();
@@ -1178,7 +1206,11 @@ mod tests {
         assert_eq!(spaces.gate(entry.index()), 1);
         assert!(
             spaces
-                .try_begin_edit(entry.index(), 77, NonZeroU64::new(1).unwrap())
+                .try_begin_edit(
+                    entry.index(),
+                    77,
+                    super::super::EditorHolder::from_worker(0).unwrap()
+                )
                 .is_none()
         );
         let before = zone.object_queue_census(key.index()).unwrap().epoch;
@@ -1190,7 +1222,11 @@ mod tests {
         );
         assert!(
             spaces
-                .try_begin_edit(entry.index(), 77, NonZeroU64::new(1).unwrap())
+                .try_begin_edit(
+                    entry.index(),
+                    77,
+                    super::super::EditorHolder::from_worker(0).unwrap()
+                )
                 .is_some()
         );
         spaces.close(entry.index());
@@ -1465,7 +1501,11 @@ mod tests {
         let before = lease.observe(SpaceWaitCause::Editor);
         assert!(
             access(&zone)
-                .try_begin_edit(entry.index(), 77, NonZeroU64::new(1).unwrap())
+                .try_begin_edit(
+                    entry.index(),
+                    77,
+                    super::super::EditorHolder::from_worker(0).unwrap()
+                )
                 .is_none()
         );
         assert_ne!(lease.observe(SpaceWaitCause::Editor), before);
@@ -1476,7 +1516,11 @@ mod tests {
         let before = lease.observe(SpaceWaitCause::Editor);
         assert!(
             access(&zone)
-                .try_begin_edit(entry.index(), 77, NonZeroU64::new(1).unwrap())
+                .try_begin_edit(
+                    entry.index(),
+                    77,
+                    super::super::EditorHolder::from_worker(0).unwrap()
+                )
                 .is_none()
         );
         assert_eq!(
@@ -1635,7 +1679,11 @@ mod tests {
         let spaces = access(&zone);
         spaces.open(entry.index());
         let editor = spaces
-            .try_begin_edit(entry.index(), 77, NonZeroU64::new(1).unwrap())
+            .try_begin_edit(
+                entry.index(),
+                77,
+                super::super::EditorHolder::from_worker(0).unwrap(),
+            )
             .unwrap();
         let observed = Arc::new(Mutex::new(None));
         let observer_zone = zone.clone();
@@ -1650,7 +1698,7 @@ mod tests {
                 observer_zone.spaces.try_begin_edit_cause(
                     entry.index(),
                     77,
-                    NonZeroU64::new(2).unwrap(),
+                    super::super::EditorHolder::from_worker(1).unwrap(),
                     access(&observer_zone).venue()
                 ),
                 Err(super::super::EditAdmissionRefusal::Editor)
@@ -1703,7 +1751,11 @@ mod tests {
         let spaces = access(&zone);
         spaces.open(entry.index());
         let editor = spaces
-            .try_begin_edit(entry.index(), 77, NonZeroU64::new(1).unwrap())
+            .try_begin_edit(
+                entry.index(),
+                77,
+                super::super::EditorHolder::from_worker(0).unwrap(),
+            )
             .unwrap();
         let lease = entry.notifications(NonZeroU64::new(1).unwrap()).unwrap();
         let delivered = core::cell::Cell::new(0);
@@ -1805,7 +1857,13 @@ mod tests {
         let access = access(&zone);
         access.open(index);
         let source = entry.notifications(NonZeroU64::MIN).unwrap();
-        let editor = access.try_begin_edit(index, 77, NonZeroU64::MIN).unwrap();
+        let editor = access
+            .try_begin_edit(
+                index,
+                77,
+                super::super::EditorHolder::from_worker(0).unwrap(),
+            )
+            .unwrap();
         let before = source.observe(SpaceWaitCause::Gate);
         let Err(Refusal::Contended(ticket)) = source.contend(|| {
             access
@@ -1853,7 +1911,11 @@ mod tests {
                         .unwrap();
                 });
                 SpaceAccess::source_free(spaces)
-                    .try_begin_edit(index, 77, NonZeroU64::MIN)
+                    .try_begin_edit(
+                        index,
+                        77,
+                        super::super::EditorHolder::from_worker(0).unwrap(),
+                    )
                     .is_some()
             });
             observed_rx
@@ -1902,7 +1964,11 @@ mod tests {
                         .unwrap();
                 });
                 SpaceAccess::source_free(spaces)
-                    .try_begin_edit(index, 78, NonZeroU64::MIN)
+                    .try_begin_edit(
+                        index,
+                        78,
+                        super::super::EditorHolder::from_worker(0).unwrap(),
+                    )
                     .is_some()
             });
             observed_rx
@@ -1918,7 +1984,15 @@ mod tests {
         assert!(zone.spaces.active_editor(index).is_none());
         drop(exclusion);
         assert_eq!(zone.spaces.gate(index), 0);
-        assert!(access.try_begin_edit(index, 78, NonZeroU64::MIN).is_some());
+        assert!(
+            access
+                .try_begin_edit(
+                    index,
+                    78,
+                    super::super::EditorHolder::from_worker(0).unwrap()
+                )
+                .is_some()
+        );
     }
     #[test]
     fn exclusion_retains_notification_custody_through_source_closure() {

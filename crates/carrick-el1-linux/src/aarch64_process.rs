@@ -1680,7 +1680,7 @@ impl<X: ForkStockCrossing> NativeWriteVenue<'_, X> {
         let mm = window.operation.mm.raw();
         let access = crate::sched::object_wait::space_access(self.service.zone, self.service.slot);
         let index = access.find(mm).ok_or(NativeProcessError::Stale)?;
-        let owner = NonZeroU64::MIN.saturating_add(u64::from(self.service.slot.raw()));
+        let owner = carrick_sched_core::EditorHolder::from_slot(self.service.slot);
         let editor = access
             .try_begin_edit(index, mm, owner)
             .ok_or(VenueRefusal::EditorHeld)?;
@@ -2419,6 +2419,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         parent: &Self::Mm,
         words: &Aarch64ParkedContext,
         child_mm: MmGeneration,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<Self::PreparedMm, NativeProcessError> {
         if !words.authenticates(*parent) {
             return Err(NativeProcessError::Stale);
@@ -2464,10 +2465,14 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 .admitted_handle(mm, self.worker())
                 .map_err(|e| refused(NativeForkStage::SpaceAccess, e))?;
             // A held editor or root is the holder's release to enrol on
-            // (`MmError::Wait`), never a bare retry (#2306).
+            // (`MmError::Wait`), never a bare retry (#2306). Intending class
+            // marks the fork's intent when refused by a held editor (#3633).
             let _editor = owner
-                .editor_for(handle, self.worker())
-                .map_err(|e| refused(NativeForkStage::ParentSpaceEdit, e))?;
+                .editor_for_fork(handle, self.worker(), fork_intent)
+                .map_err(|refusal| {
+                    super::native_fork_refusal::record_fork_editor_refusal(refusal);
+                    refused(NativeForkStage::ParentSpaceEdit, refusal.error)
+                })?;
             let mut root = owner
                 .root_for(handle, self.worker())
                 .map_err(|e| refused(NativeForkStage::ParentRoot, e))?;
@@ -2711,12 +2716,13 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         // Sampled before publish locks the roots: a node bank demand names
         // the capacity it found too small (#3085).
         let nodes = owner.roots.node_capacity();
-        let mut child = match owner.prepare_and_publish_loaned_fork(
+        let mut child = match owner.prepare_and_publish_loaned_fork_with_intent(
             loan.request,
             scratch,
             &*live,
             cow,
             self.worker(),
+            fork_intent,
         ) {
             Ok(child) => {
                 let _ = child_space.keep();

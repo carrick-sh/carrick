@@ -20,6 +20,23 @@ mod native_stage;
 
 use carrick_el1_abi::Action;
 
+// Literal layout pins for the packed editor word on the x86 CPL0 image ABI (#3633).
+const _: () = assert!(core::mem::size_of::<carrick_sched_core::spaces::SpaceEntry>() == 384);
+const _: () = assert!(core::mem::align_of::<carrick_sched_core::spaces::SpaceEntry>() == 64);
+const _: () = assert!(carrick_sched_core::SPACE_ENTRY_ACTIVE_EDITOR_OFFSET == 48);
+const _: () = assert!(carrick_sched_core::EDITOR_WORD_LAYOUT_VERSION == 1);
+const _: () = assert!(
+    carrick_sched_core::EDITOR_HOLDER_SHIFT == 0 && carrick_sched_core::EDITOR_HOLDER_BITS == 16
+);
+const _: () = assert!(
+    carrick_sched_core::FORK_INTENT_RECORD_SHIFT == 16
+        && carrick_sched_core::FORK_INTENT_RECORD_BITS == 12
+);
+const _: () = assert!(
+    carrick_sched_core::FORK_INTENT_SERIAL_SHIFT == 28
+        && carrick_sched_core::FORK_INTENT_SERIAL_BITS == 36
+);
+
 #[cfg(any(
     test,
     all(feature = "test-support", target_os = "none", target_arch = "x86_64")
@@ -653,7 +670,8 @@ mod test_support {
         core::sync::atomic::AtomicU64::new(0);
     static FORK_COW_SETTLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     /// The editor an injected fork hold names: no member of this zone.
-    const FORK_COW_EDITOR_HOLDER: core::num::NonZeroU64 = core::num::NonZeroU64::MAX;
+    const FORK_COW_EDITOR_HOLDER: carrick_sched_core::EditorHolder =
+        carrick_sched_core::EditorHolder::FIXTURE;
     /// The held editor and the fork whose park releases it.
     struct HeldForkEditor {
         editor: carrick_sched_core::spaces::SpaceEditor<
@@ -2651,7 +2669,11 @@ mod tests {
         let slot_id = carrick_sched_core::SlotId::new(0);
         let editor = zone
             .spaces
-            .try_begin_edit(mm_index, mm.get(), core::num::NonZeroU64::MIN)
+            .try_begin_edit(
+                mm_index,
+                mm.get(),
+                carrick_sched_core::EditorHolder::from_slot(slot_id),
+            )
             .expect("begin edit");
 
         let fault_va = 0x4000_u64;

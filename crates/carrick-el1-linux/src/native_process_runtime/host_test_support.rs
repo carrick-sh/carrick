@@ -140,7 +140,7 @@ fn publish_test_fault_selection<C: ProcessContext>(
     let mm = window.operation.mm.raw();
     let access = crate::sched::object_wait::space_access(zone, slot);
     let index = access.find(mm).expect("a faulting member has a live MM");
-    let owner = NonZeroU64::MIN.saturating_add(u64::from(slot.raw()));
+    let owner = carrick_sched_core::EditorHolder::from_slot(slot);
     access
         .try_begin_edit(index, mm, owner)
         .expect("the fixture MM editor is available")
@@ -656,6 +656,7 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         parent: &Self::Mm,
         _: &C,
         child: MmGeneration,
+        _: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<Self::PreparedMm, NativeProcessError> {
         #[cfg(test)]
         if let Some(error) = PREPARE_MM_ERRORS.with(|errors| errors.borrow_mut().pop_front()) {

@@ -119,7 +119,6 @@ mod tests {
     use crate::dispatch::mem::{MemAuthority, SemanticVma, VmaBackingProvenance, VmaMap};
     use carrick_sched_core::{AddressSpaces, VMA_JOURNAL_ENTRIES};
     use carrick_vfs::{ProcMapSharing, ProcMapsEntry};
-    use std::num::NonZeroU64;
     use std::sync::Arc;
 
     const KEY: u64 = 41;
@@ -168,7 +167,11 @@ mod tests {
     fn el1_serves(spaces: &AddressSpaces, page: u64, prot: u8) {
         let index = spaces.find(KEY).unwrap();
         let editor = spaces
-            .try_begin_edit(index, KEY, NonZeroU64::new(1).unwrap())
+            .try_begin_edit(
+                index,
+                KEY,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
             .unwrap();
         editor
             .journal_protect(BASE + page * PAGE, BASE + (page + 1) * PAGE, prot)
@@ -315,7 +318,8 @@ mod tests {
                 for round in 0..400u64 {
                     let prot = if round % 2 == 0 { R } else { RW };
                     let index = spaces.find(KEY).unwrap();
-                    let owner = NonZeroU64::new(writer + 1).unwrap();
+                    let owner =
+                        carrick_sched_core::EditorHolder::from_worker(writer as u32).unwrap();
                     let editor = spaces
                         .try_begin_edit_bounded(index, KEY, owner, u32::MAX)
                         .unwrap();
@@ -431,7 +435,8 @@ mod tests {
                     }
                     // mprotect RO (EL1 serves: journal, or host commit when full).
                     let index = spaces.find(KEY).unwrap();
-                    let owner = NonZeroU64::new(thread + 1).unwrap();
+                    let owner =
+                        carrick_sched_core::EditorHolder::from_worker(thread as u32).unwrap();
                     let editor = spaces
                         .try_begin_edit_bounded(index, KEY, owner, u32::MAX)
                         .unwrap();

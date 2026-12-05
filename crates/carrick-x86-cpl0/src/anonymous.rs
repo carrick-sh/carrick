@@ -962,12 +962,10 @@ pub(super) fn park_contended_fault(
         return ContendedFault::Refused;
     };
     let table = shared_x86_cpl0_guest();
-    let (Some(index), Some(owner)) = (
-        zone.spaces.find(mm.raw()),
-        NonZeroU64::new(slot.index() as u64 + 1),
-    ) else {
+    let Some(index) = zone.spaces.find(mm.raw()) else {
         return ContendedFault::Refused;
     };
+    let owner = carrick_sched_core::EditorHolder::from_slot(slot);
     if !table.admitted(index.index(), mm) {
         return ContendedFault::Refused;
     }

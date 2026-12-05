@@ -119,7 +119,7 @@ impl<'a> UserWriteVenue<ParkedContextWords> for NativeWriteVenue<'a> {
             let access = Venue::space_access(zone, self.slot);
             let mm = window.operation.mm.raw();
             let index = access.find(mm).ok_or(NativeProcessError::Stale)?;
-            let owner = NonZeroU64::MIN.saturating_add(u64::from(self.slot.raw()));
+            let owner = carrick_sched_core::EditorHolder::from_slot(self.slot);
             let editor = access
                 .try_begin_edit(index, mm, owner)
                 .ok_or(VenueRefusal::EditorHeld)?;

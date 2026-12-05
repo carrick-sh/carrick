@@ -61,7 +61,11 @@ pub(super) fn transfer_revalidates_exact_mm_before_copy() {
     let index = spaces.find(mm.raw()).unwrap();
     {
         let _editor = spaces
-            .try_begin_edit(index, mm.raw(), NonZeroU64::new(2).unwrap())
+            .try_begin_edit(
+                index,
+                mm.raw(),
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+            )
             .unwrap();
         tables.words[1537].store((IPA + 0x20000) | RW, Ordering::Release);
     }
@@ -137,7 +141,7 @@ pub(super) fn prepared_copy_commit_and_cancel_never_acquire_held_root_or_editor(
         .try_begin_edit(
             spaces.find(mm.raw()).unwrap(),
             mm.raw(),
-            NonZeroU64::new(2).unwrap(),
+            carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
         )
         .unwrap();
     let mut commit = slot.submit_commit(request, permit, 23).unwrap();
@@ -199,7 +203,7 @@ pub(super) fn prepared_copy_commit_and_cancel_never_acquire_held_root_or_editor(
         .try_begin_edit(
             spaces.find(mm.raw()).unwrap(),
             mm.raw(),
-            NonZeroU64::new(2).unwrap(),
+            carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
         )
         .unwrap();
     portal

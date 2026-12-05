@@ -178,6 +178,168 @@ impl NativeForkRefusal {
     }
 }
 
+/// Whether a contended fork keeps its [`carrick_sched_core::ForkIntentClaim`]
+/// across the wait, or gives it up first so any ordinary editor needed to
+/// release the wait is never deferred (#3633, director ruling 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkIntentPolicy {
+    /// Kept waits: `Editor`, `Gate`, and the carrier-work park after a
+    /// parent change (`ParentChanged` / `RebaseOutgrewLoan`).
+    Keep,
+    /// Every other wait gives the intent up before parking.
+    GiveUp,
+}
+
+/// The one neutral classification of a fork error into [`ForkIntentPolicy`],
+/// shared by both ARM EL1 and x86 CPL0 beside `mm_error` (#3633).
+pub fn fork_intent_policy(
+    error: &super::native_process_runtime::NativeProcessError,
+) -> ForkIntentPolicy {
+    use super::native_process_runtime::NativeProcessError as E;
+    use carrick_core_abi::PortalWaitCause as C;
+    match error {
+        E::OwnerWait(wait) => match wait.cause() {
+            C::Editor | C::Gate => ForkIntentPolicy::Keep,
+            C::Reservations
+            | C::PendingEdit
+            | C::Metadata
+            | C::Selection
+            | C::Transfer
+            | C::ReservationPool
+            | C::HostReadiness => ForkIntentPolicy::GiveUp,
+        },
+        E::ForkRefused(refusal) => match refusal.cause {
+            NativeForkCause::Mm(MmError::Wait(wait)) => match wait.cause() {
+                C::Editor | C::Gate => ForkIntentPolicy::Keep,
+                C::Reservations
+                | C::PendingEdit
+                | C::Metadata
+                | C::Selection
+                | C::Transfer
+                | C::ReservationPool
+                | C::HostReadiness => ForkIntentPolicy::GiveUp,
+            },
+            NativeForkCause::Mm(MmError::ParentChanged | MmError::RebaseOutgrewLoan)
+            | NativeForkCause::Fork(ForkError::ParentChanged) => ForkIntentPolicy::Keep,
+            NativeForkCause::Busy
+            | NativeForkCause::GateShut
+            | NativeForkCause::Mm(_)
+            | NativeForkCause::Reservation(_)
+            | NativeForkCause::Fork(_)
+            | NativeForkCause::StockReservation(_)
+            | NativeForkCause::StockCrossing { .. }
+            | NativeForkCause::SiblingBirth { .. }
+            | NativeForkCause::NodeBank(_)
+            | NativeForkCause::SpacesFull
+            | NativeForkCause::KernelMemory
+            | NativeForkCause::Birth(_) => ForkIntentPolicy::GiveUp,
+        },
+        E::Busy
+        | E::Stale
+        | E::Invalid
+        | E::Exhausted
+        | E::NoMemory
+        | E::Fault
+        | E::NeedsSupply
+        | E::SupplySelected
+        | E::Unsupported
+        | E::GroupExitCustody
+        | E::Quarantined
+        | E::ServiceQuarantined(_)
+        | E::NoChild => ForkIntentPolicy::GiveUp,
+    }
+}
+
+/// Record a refusal directly from [`carrick_core::mm::transaction::MmPortal::editor_for_fork`]
+/// into the shared per-cause rerun census (#3633).
+pub fn record_fork_editor_refusal(refusal: carrick_core::mm::transaction::ForkEditorRefusal) {
+    use carrick_core_abi::PortalWaitCause;
+    use carrick_el1_abi::ForkRerunCause;
+    use carrick_sched_core::EditorRefusalKind;
+    let Some(counters) = super::native_diagnostic::counters() else {
+        return;
+    };
+    let census = &counters.capacity.fork_refusals;
+    if refusal.newly_marked {
+        census.record_intent_mark();
+    }
+    if let Some(kind) = refusal.editor_kind {
+        let cause = match kind {
+            EditorRefusalKind::OrdinaryHolder => ForkRerunCause::EditorHeldByOrdinary,
+            EditorRefusalKind::PassingHolder => ForkRerunCause::EditorHeldByPassing,
+            EditorRefusalKind::ForeignIntent => ForkRerunCause::EditorHeldByForeignIntent,
+        };
+        census.record_rerun_cause(cause);
+    } else if matches!(
+        refusal.error,
+        MmError::Wait(wait) if wait.cause() == PortalWaitCause::Gate
+    ) {
+        census.record_rerun_cause(ForkRerunCause::Gate);
+    }
+}
+
+pub fn record_fork_intent_mark() {
+    if let Some(counters) = super::native_diagnostic::counters() {
+        counters.capacity.fork_refusals.record_intent_mark();
+    }
+}
+
+pub fn record_fork_intent_give_up() {
+    if let Some(counters) = super::native_diagnostic::counters() {
+        counters.capacity.fork_refusals.record_intent_give_up();
+    }
+}
+
+pub fn record_fork_completed() {
+    if let Some(counters) = super::native_diagnostic::counters() {
+        counters.capacity.fork_refusals.record_completed();
+    }
+}
+
+pub fn record_fork_rerun_cause_direct(cause: carrick_el1_abi::ForkRerunCause) {
+    if let Some(counters) = super::native_diagnostic::counters() {
+        counters.capacity.fork_refusals.record_rerun_cause(cause);
+    }
+}
+
+/// Count a contended fork rerun in `fork_answer` without double-counting
+/// editor/gate refusals already classified by [`record_fork_editor_refusal`].
+pub fn record_fork_rerun_cause(
+    error: &super::native_process_runtime::NativeProcessError,
+    gave_up_intent: bool,
+) {
+    use super::native_process_runtime::NativeProcessError as E;
+    use carrick_core_abi::PortalWaitCause as C;
+    use carrick_el1_abi::ForkRerunCause;
+    let Some(counters) = super::native_diagnostic::counters() else {
+        return;
+    };
+    let census = &counters.capacity.fork_refusals;
+    match error {
+        E::ForkRefused(NativeForkRefusal {
+            stage:
+                NativeForkStage::ParentSpaceEdit | NativeForkStage::Prepare | NativeForkStage::Publish,
+            cause: NativeForkCause::Mm(MmError::Wait(wait)),
+        }) if matches!(wait.cause(), C::Editor | C::Gate) => {
+            // Already recorded with exact holder/foreign/gate detail by `record_fork_editor_refusal`.
+        }
+        E::ForkRefused(NativeForkRefusal {
+            stage: NativeForkStage::Publish,
+            cause:
+                NativeForkCause::Mm(MmError::ParentChanged)
+                | NativeForkCause::Fork(ForkError::ParentChanged),
+        }) => census.record_rerun_cause(ForkRerunCause::ParentChangedWord),
+        E::ForkRefused(NativeForkRefusal {
+            cause:
+                NativeForkCause::Mm(MmError::ParentChanged | MmError::RebaseOutgrewLoan)
+                | NativeForkCause::Fork(ForkError::ParentChanged),
+            ..
+        }) => census.record_rerun_cause(ForkRerunCause::ParentChangedMetadata),
+        _ if gave_up_intent => census.record_rerun_cause(ForkRerunCause::IntentGiveUp),
+        _ => census.record_rerun_cause(ForkRerunCause::Other),
+    }
+}
+
 fn mm_error(error: MmError) -> super::native_process_runtime::NativeProcessError {
     use super::native_process_runtime::NativeProcessError as E;
     use carrick_mmu_core::aarch64::PageTableError;

@@ -163,12 +163,16 @@ impl<B: OwnerForkMmu> UnpublishedEl1Child<B> {
     ) -> Result<(), MmError> {
         let parent = self.inner.completion.request.operation.mm;
         let child = self.inner.completion.child.mm();
-        let owner = NonZeroU64::new(u64::from(worker) + 1).ok_or(MmError::Invalid)?;
+        let owner =
+            carrick_sched_core::EditorHolder::from_worker(worker).ok_or(MmError::Invalid)?;
         let parent_index = portal.spaces.find(parent.raw()).ok_or(MmError::Stale)?;
+        // Fork abort is a Passing editor (#3633 section 3.1): a refused abort
+        // quarantines the carrier, so it takes the holder part only and passes
+        // any fork intent held by another forker on the parent MM.
         let _parent_editor = portal
             .space_access(worker)?
-            .try_begin_edit(parent_index, parent.raw(), owner)
-            .ok_or(MmError::Busy)?;
+            .try_begin_passing_edit(parent_index, parent.raw(), owner)
+            .map_err(|_| MmError::Busy)?;
         let child_index = portal.spaces.find(child.raw()).ok_or(MmError::Stale)?;
         let child_editor = portal
             .space_access(worker)?
@@ -226,6 +230,7 @@ fn run_owner_fork_prepare<
     worker: u32,
     rule: ForkSnapshotRule,
     publish: bool,
+    fork_intent: &mut carrick_sched_core::ForkIntentSlot,
 ) -> Result<ForkPrepareOutcome<B>, LoanedForkError> {
     if !request.valid() || request.operation.carrier != portal.carrier {
         return Err(LoanedForkError::Prepare(MmError::Invalid));
@@ -246,8 +251,8 @@ fn run_owner_fork_prepare<
     } else {
         None
     };
-    let owner =
-        NonZeroU64::new(u64::from(worker) + 1).ok_or(LoanedForkError::Prepare(MmError::Invalid))?;
+    let owner = carrick_sched_core::EditorHolder::from_worker(worker)
+        .ok_or(LoanedForkError::Prepare(MmError::Invalid))?;
     let parent_index = if publish {
         Some(
             portal
@@ -258,9 +263,12 @@ fn run_owner_fork_prepare<
     } else {
         None
     };
-    let editor = portal
-        .editor_for(handle, worker)
-        .map_err(LoanedForkError::Prepare)?;
+    let mut editor = portal
+        .editor_for_fork(handle, worker, fork_intent)
+        .map_err(|refusal| {
+            crate::native_fork_refusal::record_fork_editor_refusal(refusal);
+            LoanedForkError::Prepare(refusal.error)
+        })?;
     // The fork gate (#3422): check before copying tables when publishing under
     // this same held editor, so a bound selection parks immediately without
     // walking the page tables or leaving any gap between prepare and publish.
@@ -296,6 +304,9 @@ fn run_owner_fork_prepare<
     let moved = root.generation() != request.parent_generation
         || root.operation_sequence() != request.operation.sequence.get();
     if moved && rule == ForkSnapshotRule::Exact {
+        if editor.mark_fork_intent(fork_intent) {
+            crate::native_fork_refusal::record_fork_intent_mark();
+        }
         return Err(LoanedForkError::Prepare(MmError::ParentChanged));
     }
     if !root.fork_ready() {
@@ -303,8 +314,11 @@ fn run_owner_fork_prepare<
             pending.map_or(MmError::Busy, MmError::Wait),
         ));
     }
-    let outgrown = |error: MmError| {
+    let outgrown = |error: MmError, fork_intent: &mut carrick_sched_core::ForkIntentSlot| {
         LoanedForkError::Prepare(if moved && error == MmError::NoMemory {
+            if editor.mark_fork_intent(fork_intent) {
+                crate::native_fork_refusal::record_fork_intent_mark();
+            }
             MmError::RebaseOutgrewLoan
         } else {
             error
@@ -351,7 +365,7 @@ fn run_owner_fork_prepare<
     })
     .map_err(|e| LoanedForkError::Prepare(e.into()))?;
     if capacity_refused {
-        return Err(outgrown(MmError::NoMemory));
+        return Err(outgrown(MmError::NoMemory, fork_intent));
     }
     let parent_root = grant.ttbr0 & B::ADDRESS_MASK;
     copy_table::<B, _, _>(
@@ -366,7 +380,7 @@ fn run_owner_fork_prepare<
             child_offset: 0,
         },
     )
-    .map_err(|error| outgrown(error.into()))?;
+    .map_err(|error| outgrown(error.into(), fork_intent))?;
     if scratch
         .reads
         .iter()
@@ -403,11 +417,23 @@ fn run_owner_fork_prepare<
     };
     let mmap_next = editor.mmap_next();
     let brk = root.brk_current();
-    let inner = plan
-        .publish(words, root, child, child_handle)
-        .map_err(|e| LoanedForkError::Publish(e.into()))?;
+    let inner = match plan.publish(words, root, child, child_handle) {
+        Ok(inner) => inner,
+        Err(error) => {
+            let mm_err: MmError = error.into();
+            if mm_err == MmError::ParentChanged && editor.mark_fork_intent(fork_intent) {
+                crate::native_fork_refusal::record_fork_intent_mark();
+            }
+            return Err(LoanedForkError::Publish(mm_err));
+        }
+    };
     child_editor.set_mmap_next(mmap_next);
     child_editor.set_brk_current(brk);
+    // Clear the fork intent under this publish hold so the editor guard's one
+    // release clears both holder and intent and publishes `Editor` once (#3633).
+    if let Some(claim) = fork_intent.take_claim() {
+        editor.clear_fork_intent(claim);
+    }
     drop(child_editor);
     drop(editor);
     Ok(ForkPrepareOutcome::Published(UnpublishedEl1Child { inner }))
@@ -451,11 +477,30 @@ pub trait NativeForkPortal<P: PinnedMetadataExtent, B: OwnerForkMmu = NativeFork
         cow: &carrick_el1_abi::CowGrantPool,
         worker: u32,
     ) -> Result<UnpublishedEl1Child<B>, LoanedForkError>;
+    /// Same as [`Self::prepare_and_publish_loaned_fork`], carrying the fork's
+    /// [`carrick_sched_core::ForkIntentSlot`] through editor admission,
+    /// parent-change marking, and publish-hold clearing (#3633).
+    fn prepare_and_publish_loaned_fork_with_intent<W: LiveDescriptorWords + ?Sized>(
+        &self,
+        request: PortalForkRequest,
+        scratch: ForkScratch,
+        words: &W,
+        cow: &carrick_el1_abi::CowGrantPool,
+        worker: u32,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
+    ) -> Result<UnpublishedEl1Child<B>, LoanedForkError>;
     fn publish_fork<W: LiveDescriptorWords + ?Sized>(
         &self,
         plan: PreparedOwnerFork<B>,
         words: &W,
         worker: u32,
+    ) -> Result<UnpublishedEl1Child<B>, MmError>;
+    fn publish_fork_with_intent<W: LiveDescriptorWords + ?Sized>(
+        &self,
+        plan: PreparedOwnerFork<B>,
+        words: &W,
+        worker: u32,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<UnpublishedEl1Child<B>, MmError>;
 }
 impl<
@@ -566,6 +611,7 @@ impl<
         cow: &carrick_el1_abi::CowGrantPool,
         worker: u32,
     ) -> Result<PreparedOwnerFork<B>, MmError> {
+        let mut none = carrick_sched_core::ForkIntentSlot::none();
         match run_owner_fork_prepare(
             self,
             request,
@@ -575,6 +621,7 @@ impl<
             worker,
             ForkSnapshotRule::Exact,
             false,
+            &mut none,
         ) {
             Ok(ForkPrepareOutcome::Prepared(plan)) => Ok(plan),
             Ok(ForkPrepareOutcome::Published(_)) => Err(MmError::Invalid),
@@ -589,6 +636,20 @@ impl<
         cow: &carrick_el1_abi::CowGrantPool,
         worker: u32,
     ) -> Result<UnpublishedEl1Child<B>, LoanedForkError> {
+        let mut none = carrick_sched_core::ForkIntentSlot::none();
+        self.prepare_and_publish_loaned_fork_with_intent(
+            request, scratch, words, cow, worker, &mut none,
+        )
+    }
+    fn prepare_and_publish_loaned_fork_with_intent<W: LiveDescriptorWords + ?Sized>(
+        &self,
+        request: PortalForkRequest,
+        scratch: ForkScratch,
+        words: &W,
+        cow: &carrick_el1_abi::CowGrantPool,
+        worker: u32,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
+    ) -> Result<UnpublishedEl1Child<B>, LoanedForkError> {
         match run_owner_fork_prepare(
             self,
             request,
@@ -598,6 +659,7 @@ impl<
             worker,
             ForkSnapshotRule::RebaseUnderEditor,
             true,
+            fork_intent,
         ) {
             Ok(ForkPrepareOutcome::Published(child)) => Ok(child),
             Ok(ForkPrepareOutcome::Prepared(_)) => Err(LoanedForkError::Prepare(MmError::Invalid)),
@@ -613,8 +675,19 @@ impl<
         words: &W,
         worker: u32,
     ) -> Result<UnpublishedEl1Child<B>, MmError> {
+        let mut none = carrick_sched_core::ForkIntentSlot::none();
+        self.publish_fork_with_intent(plan, words, worker, &mut none)
+    }
+    fn publish_fork_with_intent<W: LiveDescriptorWords + ?Sized>(
+        &self,
+        plan: PreparedOwnerFork<B>,
+        words: &W,
+        worker: u32,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
+    ) -> Result<UnpublishedEl1Child<B>, MmError> {
         let request = plan.request;
-        let owner = NonZeroU64::new(u64::from(worker) + 1).ok_or(MmError::Invalid)?;
+        let owner =
+            carrick_sched_core::EditorHolder::from_worker(worker).ok_or(MmError::Invalid)?;
         let index = self
             .spaces
             .find(request.operation.mm.raw())
@@ -629,7 +702,12 @@ impl<
             return Err(MmError::Stale);
         }
         let selection = self.observe_wait(handle, carrick_core_abi::PortalWaitCause::Selection)?;
-        let editor = self.editor_for(handle, worker)?;
+        let mut editor = self
+            .editor_for_fork(handle, worker, fork_intent)
+            .map_err(|refusal| {
+                crate::native_fork_refusal::record_fork_editor_refusal(refusal);
+                refusal.error
+            })?;
         if self.spaces.bound_selections(index) != 0 {
             return Err(selection.map_or(MmError::Busy, MmError::Wait));
         }
@@ -652,9 +730,23 @@ impl<
         };
         let mmap_next = editor.mmap_next();
         let brk = root.brk_current();
-        let inner = plan.publish(words, root, child, child_handle)?;
+        let inner = match plan.publish(words, root, child, child_handle) {
+            Ok(inner) => inner,
+            Err(error) => {
+                let mm_err: MmError = error.into();
+                if mm_err == MmError::ParentChanged && editor.mark_fork_intent(fork_intent) {
+                    crate::native_fork_refusal::record_fork_intent_mark();
+                }
+                return Err(mm_err);
+            }
+        };
         child_editor.set_mmap_next(mmap_next);
         child_editor.set_brk_current(brk);
+        if let Some(claim) = fork_intent.take_claim() {
+            editor.clear_fork_intent(claim);
+        }
+        drop(child_editor);
+        drop(editor);
         Ok(UnpublishedEl1Child { inner })
     }
 }

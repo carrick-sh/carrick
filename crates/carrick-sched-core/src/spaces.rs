@@ -36,7 +36,7 @@ pub mod notification;
 use crate::ThreadCtx;
 use notification::{NotificationSource, SpaceNotificationLease, SpaceReleaseVenue, SpaceWaitCause};
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "test-support")]
@@ -105,6 +105,427 @@ struct JournalSlot {
     /// `end | prot`: both bounds are page aligned, so `prot` (three bits)
     /// rides in the low bits of `end`.
     end_prot: AtomicU64,
+}
+
+/// Encoding version for `SpaceEntry::active_editor`, folded into the image
+/// ABI layout hash so a guest image and host that disagree refuse to boot.
+pub const EDITOR_WORD_LAYOUT_VERSION: u64 = 1;
+/// Bit offset of the running editor holder inside `SpaceEntry::active_editor`.
+pub const EDITOR_HOLDER_SHIFT: u32 = 0;
+/// Bit width of the running editor holder (`slot + 1`, plus passing tag bit 15).
+pub const EDITOR_HOLDER_BITS: u32 = 16;
+/// Bit offset of the forking record id inside `SpaceEntry::active_editor`.
+pub const FORK_INTENT_RECORD_SHIFT: u32 = 16;
+/// Bit width of the forking record id (`1..ZONE_RECORDS`).
+pub const FORK_INTENT_RECORD_BITS: u32 = 12;
+/// Bit offset of the forking record's incarnation serial inside
+/// `SpaceEntry::active_editor`.
+pub const FORK_INTENT_SERIAL_SHIFT: u32 = 28;
+/// Bit width of the forking record's incarnation serial (low 36 bits).
+pub const FORK_INTENT_SERIAL_BITS: u32 = 36;
+/// Byte offset of `active_editor` inside [`SpaceEntry`], pinned as a literal
+/// on both image ABIs.
+pub const SPACE_ENTRY_ACTIVE_EDITOR_OFFSET: usize =
+    core::mem::offset_of!(SpaceEntry, active_editor);
+
+const HOLDER_MASK: u64 = (1u64 << EDITOR_HOLDER_BITS) - 1;
+const INTENT_RECORD_MASK: u64 = (1u64 << FORK_INTENT_RECORD_BITS) - 1;
+const INTENT_SERIAL_MASK: u64 = (1u64 << FORK_INTENT_SERIAL_BITS) - 1;
+
+/// Layout hash for the packed editor word (`SpaceEntry::active_editor`),
+/// folded into `EL1_ABI_LAYOUT_HASH`. Each field occupies a disjoint byte so
+/// shifting any position, width, offset, or version changes the hash.
+pub const EDITOR_WORD_LAYOUT_HASH: u64 = 0x4544_4954_574f_5244
+    ^ ((FORK_INTENT_SERIAL_BITS as u64) << 56)
+    ^ (EDITOR_WORD_LAYOUT_VERSION << 48)
+    ^ ((SPACE_ENTRY_ACTIVE_EDITOR_OFFSET as u64) << 40)
+    ^ ((EDITOR_HOLDER_SHIFT as u64) << 32)
+    ^ ((EDITOR_HOLDER_BITS as u64) << 24)
+    ^ ((FORK_INTENT_RECORD_SHIFT as u64) << 16)
+    ^ ((FORK_INTENT_RECORD_BITS as u64) << 8)
+    ^ (FORK_INTENT_SERIAL_SHIFT as u64);
+
+/// The holder part of `SpaceEntry::active_editor`: the running page-table
+/// editor (`slot + 1` in bits 0..15; bit 15 tags a passing editor so fork
+/// refusals classify ordinary vs passing holders without growing the entry).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EditorHolder(NonZeroU16);
+
+impl EditorHolder {
+    const PASSING_BIT: u16 = 1 << 15;
+    const OWNER_MASK: u16 = !Self::PASSING_BIT;
+
+    /// Non-slot holder used by test-support editor holds. Stays inside the
+    /// 15-bit non-passing owner range and never overlaps intent bits.
+    #[cfg(any(test, feature = "test-support", feature = "host-test"))]
+    pub const FIXTURE: Self = Self(NonZeroU16::new(Self::OWNER_MASK).unwrap());
+
+    /// The exact editor holder for execution slot `slot` (`slot + 1`).
+    pub const fn from_slot(slot: crate::SlotId) -> Self {
+        match NonZeroU16::new(slot.raw() as u16 + 1) {
+            Some(holder) => Self(holder),
+            None => unreachable!(),
+        }
+    }
+
+    /// The exact editor holder for worker index `worker` (`worker + 1`).
+    pub const fn from_worker(worker: u32) -> Option<Self> {
+        if worker >= Self::OWNER_MASK as u32 {
+            return None;
+        }
+        match NonZeroU16::new((worker + 1) as u16) {
+            Some(holder) => Some(Self(holder)),
+            None => None,
+        }
+    }
+
+    /// Convert a `slot + 1` owner integer into an ordinary [`EditorHolder`].
+    /// Values outside the 15-bit ordinary owner range (`1..=0x7FFF`) are
+    /// rejected so callers cannot truncate high words or forge the passing bit.
+    pub const fn from_owner_u64(owner: NonZeroU64) -> Option<Self> {
+        let raw = owner.get();
+        if raw > Self::OWNER_MASK as u64 {
+            return None;
+        }
+        match NonZeroU16::new(raw as u16) {
+            Some(holder) => Some(Self(holder)),
+            None => None,
+        }
+    }
+
+    /// The raw 16-bit holder field (including the passing tag bit if set).
+    pub const fn raw(self) -> u16 {
+        self.0.get()
+    }
+
+    /// The 15-bit owner identity (`slot + 1`), stripped of the passing tag.
+    pub const fn owner_raw(self) -> u16 {
+        self.0.get() & Self::OWNER_MASK
+    }
+
+    /// Whether this holder was admitted through the Passing class.
+    pub const fn is_passing(self) -> bool {
+        self.0.get() & Self::PASSING_BIT != 0
+    }
+
+    pub(crate) const fn with_passing(self) -> Self {
+        match NonZeroU16::new(self.0.get() | Self::PASSING_BIT) {
+            Some(holder) => Self(holder),
+            None => unreachable!(),
+        }
+    }
+
+    pub(crate) const fn from_word_raw(raw: u16) -> Option<Self> {
+        match NonZeroU16::new(raw) {
+            Some(holder) => Some(Self(holder)),
+            None => None,
+        }
+    }
+}
+
+/// Low 36 bits of the forking record's incarnation carried in
+/// `SpaceEntry::active_editor`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IntentSerial(u64);
+
+impl IntentSerial {
+    pub const BITS: u32 = FORK_INTENT_SERIAL_BITS;
+    pub const MASK: u64 = INTENT_SERIAL_MASK;
+
+    pub(crate) const fn from_incarnation(incarnation: u64) -> Self {
+        Self(incarnation & Self::MASK)
+    }
+
+    pub const fn matches_incarnation(self, incarnation: u64) -> bool {
+        self.0 == (incarnation & Self::MASK)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// The intent part of `SpaceEntry::active_editor`, naming the live zone
+/// record of a forking thread.
+///
+/// Sealed: cannot be constructed, cloned, or mutated outside `carrick-sched-core`.
+/// Minted only from a live `RecordRef` by [`crate::ZoneTables::live_fork_intent`].
+///
+/// ```compile_fail,E0451
+/// use carrick_sched_core::spaces::{ForkIntent, IntentSerial};
+/// use carrick_sched_core::RecordId;
+/// let _ = ForkIntent { record: RecordId::PLACEHOLDER, serial: unsafe { core::mem::zeroed::<IntentSerial>() } };
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_clone<T: Clone>() {}
+/// fn main() {
+///     require_clone::<carrick_sched_core::spaces::ForkIntent>();
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_copy<T: Copy>() {}
+/// fn main() {
+///     require_copy::<carrick_sched_core::spaces::ForkIntent>();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn cannot_mutate(intent: &mut carrick_sched_core::spaces::ForkIntent) {
+///     intent.record = carrick_sched_core::RecordId::PLACEHOLDER;
+/// }
+/// ```
+#[derive(Debug, Eq, PartialEq)]
+pub struct ForkIntent {
+    record: crate::RecordId,
+    serial: IntentSerial,
+}
+
+impl ForkIntent {
+    pub(crate) const fn new(record: crate::RecordId, serial: IntentSerial) -> Self {
+        Self { record, serial }
+    }
+
+    pub(crate) const fn clone_internal(&self) -> Self {
+        Self {
+            record: self.record,
+            serial: self.serial,
+        }
+    }
+
+    pub const fn record(&self) -> crate::RecordId {
+        self.record
+    }
+
+    pub const fn serial(&self) -> IntentSerial {
+        self.serial
+    }
+}
+
+/// Linear ownership of a fork intent currently published on one exact
+/// `SpaceEntry::active_editor`.
+///
+/// Not `Clone` and not `Copy`: minted only by the marking probe
+/// ([`AddressSpaces::try_begin_edit_intending`] or
+/// [`SpaceEditor::mark_fork_intent`]) and consumed by one of three consumers:
+/// 1. [`SpaceEditor::clear_fork_intent`] (publish under the fork's hold),
+/// 2. [`AddressSpaces::give_up_fork_intent`] (before an unkept wait),
+/// 3. [`AddressSpaces::abandon_fork_intent`] (abort, errno, signal frame, cancel, retire).
+///
+/// ```compile_fail,E0451
+/// use carrick_sched_core::spaces::{ForkIntentClaim, SpaceIndex};
+/// let _ = ForkIntentClaim {
+///     index: SpaceIndex::from_index(0).unwrap(),
+///     key: 1,
+///     intent: loop {},
+/// };
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_clone<T: Clone>() {}
+/// fn main() {
+///     require_clone::<carrick_sched_core::spaces::ForkIntentClaim>();
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_copy<T: Copy>() {}
+/// fn main() {
+///     require_copy::<carrick_sched_core::spaces::ForkIntentClaim>();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn cannot_mutate(claim: &mut carrick_sched_core::spaces::ForkIntentClaim) {
+///     claim.key = 2;
+/// }
+/// ```
+#[must_use = "a ForkIntentClaim must be cleared on publish, given up, or abandoned"]
+#[derive(Debug, Eq, PartialEq)]
+pub struct ForkIntentClaim {
+    index: SpaceIndex,
+    key: u64,
+    intent: ForkIntent,
+}
+
+impl ForkIntentClaim {
+    pub const fn index(&self) -> SpaceIndex {
+        self.index
+    }
+
+    pub const fn key(&self) -> u64 {
+        self.key
+    }
+
+    pub const fn record(&self) -> crate::RecordId {
+        self.intent.record
+    }
+
+    pub const fn serial(&self) -> IntentSerial {
+        self.intent.serial
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ForkIntentSlotState {
+    None,
+    Unmarked(ForkIntent),
+    Marked(ForkIntentClaim),
+}
+
+/// Per-fork intent carrier passed through census, prepare, and publish.
+/// Holds at most one live [`ForkIntent`] (unmarked) or [`ForkIntentClaim`]
+/// (currently marked on a space entry). Not `Clone` and not `Copy`.
+#[must_use = "any marked ForkIntentClaim in a ForkIntentSlot must be consumed or stored"]
+#[derive(Debug, Eq, PartialEq)]
+pub struct ForkIntentSlot(ForkIntentSlotState);
+
+impl ForkIntentSlot {
+    /// No fork intent (e.g. a non-fork caller or an unallocated test record).
+    pub const fn none() -> Self {
+        Self(ForkIntentSlotState::None)
+    }
+
+    /// Start an attempt with an optional live unmarked [`ForkIntent`].
+    pub const fn from_intent(intent: Option<ForkIntent>) -> Self {
+        match intent {
+            Some(intent) => Self(ForkIntentSlotState::Unmarked(intent)),
+            None => Self(ForkIntentSlotState::None),
+        }
+    }
+
+    /// Adopt an already-marked [`ForkIntentClaim`] across a rerun.
+    pub const fn from_claim(claim: ForkIntentClaim) -> Self {
+        Self(ForkIntentSlotState::Marked(claim))
+    }
+
+    /// Adopt a retained claim if present, or mint an unmarked intent from the
+    /// live zone record.
+    pub fn from_zone<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        zone: &crate::ZoneTables<C>,
+        record: crate::RecordRef,
+        retained: Option<ForkIntentClaim>,
+    ) -> Self {
+        match retained {
+            Some(claim) => Self::from_claim(claim),
+            None => Self::from_intent(zone.live_fork_intent(record)),
+        }
+    }
+
+    pub const fn is_marked(&self) -> bool {
+        matches!(self.0, ForkIntentSlotState::Marked(_))
+    }
+
+    pub fn take_claim(&mut self) -> Option<ForkIntentClaim> {
+        if !self.is_marked() {
+            return None;
+        }
+        match core::mem::replace(&mut self.0, ForkIntentSlotState::None) {
+            ForkIntentSlotState::Marked(claim) => Some(claim),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn into_claim(self) -> Option<ForkIntentClaim> {
+        match self.0 {
+            ForkIntentSlotState::Marked(claim) => Some(claim),
+            ForkIntentSlotState::None | ForkIntentSlotState::Unmarked(_) => None,
+        }
+    }
+}
+
+/// The whole packed `active_editor` word. Private to `spaces.rs`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EditorWord(u64);
+
+impl EditorWord {
+    const EMPTY: Self = Self(0);
+
+    const fn raw(self) -> u64 {
+        self.0
+    }
+
+    const fn holder(self) -> Option<EditorHolder> {
+        EditorHolder::from_word_raw((self.0 & HOLDER_MASK) as u16)
+    }
+
+    const fn intent(self) -> Option<ForkIntent> {
+        let raw_record = ((self.0 >> FORK_INTENT_RECORD_SHIFT) & INTENT_RECORD_MASK) as u32;
+        let Some(record) = crate::RecordId::from_raw(raw_record) else {
+            return None;
+        };
+        let serial = IntentSerial((self.0 >> FORK_INTENT_SERIAL_SHIFT) & INTENT_SERIAL_MASK);
+        Some(ForkIntent::new(record, serial))
+    }
+
+    const fn with_holder(self, holder: EditorHolder) -> Self {
+        Self((self.0 & !HOLDER_MASK) | holder.raw() as u64)
+    }
+
+    const fn without_holder(self) -> Self {
+        Self(self.0 & !HOLDER_MASK)
+    }
+
+    const fn with_intent(self, intent: &ForkIntent) -> Self {
+        let intent_bits = ((intent.record.raw() as u64) << FORK_INTENT_RECORD_SHIFT)
+            | ((intent.serial.raw() & INTENT_SERIAL_MASK) << FORK_INTENT_SERIAL_SHIFT);
+        Self((self.0 & HOLDER_MASK) | intent_bits)
+    }
+
+    const fn without_intent(self) -> Self {
+        Self(self.0 & HOLDER_MASK)
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "host-test"))]
+    const fn from_parts(holder: Option<EditorHolder>, intent: Option<&ForkIntent>) -> Self {
+        let mut word = Self::EMPTY;
+        if let Some(holder) = holder {
+            word = word.with_holder(holder);
+        }
+        if let Some(intent) = intent {
+            word = word.with_intent(intent);
+        }
+        word
+    }
+}
+
+/// Why an editor admission met a busy editor word.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditorRefusalKind {
+    /// An ordinary guest editor (or unmarked fork) held the holder part.
+    OrdinaryHolder,
+    /// A passing editor (maintenance borrow, descriptor drain, or fork abort)
+    /// held the holder part.
+    PassingHolder,
+    /// Another fork's intent reserved the word (holder part was zero).
+    ForeignIntent,
+}
+
+/// Refusal from an intending fork's editor probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntendingEditRefusal {
+    /// The entry no longer names the MM, or its release source is gone.
+    Stale,
+    /// The entry names the MM but its gate is [`GATE_CLOSED`].
+    Closed,
+    /// The editor word was held or reserved by another fork's intent.
+    Editor {
+        kind: EditorRefusalKind,
+        newly_marked: bool,
+    },
+    /// A counted page-table pause is raised on the open MM.
+    Gate,
+}
+
+impl IntendingEditRefusal {
+    pub fn wait_cause(self) -> Option<SpaceWaitCause> {
+        match self {
+            Self::Editor { .. } => Some(SpaceWaitCause::Editor),
+            Self::Gate => Some(SpaceWaitCause::Gate),
+            Self::Stale | Self::Closed => None,
+        }
+    }
 }
 
 /// Refusal from the exact admission observation, never inferred afterward.
@@ -178,13 +599,22 @@ pub struct SpaceEntry {
 // padding. Preserve every prior entry field offset and the original 384-byte
 // stride (no zone table moves).
 const _: () = assert!(core::mem::size_of::<SpaceEntry>() == 384);
+const _: () = assert!(core::mem::align_of::<SpaceEntry>() == 64);
+const _: () = assert!(core::mem::offset_of!(SpaceEntry, active_editor) == 48);
+const _: () = assert!(core::mem::size_of::<AtomicU64>() == 8);
+const _: () = assert!(core::mem::align_of::<AtomicU64>() == 8);
+const _: () = assert!(EDITOR_HOLDER_SHIFT == 0 && EDITOR_HOLDER_BITS == 16);
+const _: () = assert!(FORK_INTENT_RECORD_SHIFT == 16 && FORK_INTENT_RECORD_BITS == 12);
+const _: () = assert!(FORK_INTENT_SERIAL_SHIFT == 28 && FORK_INTENT_SERIAL_BITS == 36);
+const _: () = assert!(EDITOR_HOLDER_BITS + FORK_INTENT_RECORD_BITS + FORK_INTENT_SERIAL_BITS == 64);
 const _: () = assert!(core::mem::offset_of!(SpaceEntry, journal) == 88);
 const _: () = assert!(core::mem::offset_of!(SpaceEntry, notifications) == 344);
 const _: () = assert!(core::mem::offset_of!(SpaceEntry, bound_selections) == 376);
 pub const SPACE_NOTIFICATION_LAYOUT_HASH: u64 = 0x534e_4f54_4946_0002
     ^ (core::mem::offset_of!(SpaceEntry, notifications) as u64)
     ^ ((core::mem::size_of::<NotificationSource>() as u64) << 32)
-    ^ ((core::mem::offset_of!(SpaceEntry, bound_selections) as u64) << 16);
+    ^ ((core::mem::offset_of!(SpaceEntry, bound_selections) as u64) << 16)
+    ^ EDITOR_WORD_LAYOUT_HASH;
 
 /// The table, in the shared EL1 region inside the zone.
 #[repr(C, align(64))]
@@ -255,7 +685,8 @@ pub(super) mod editor_test_hook {
 /// it closed the entry's gate.
 pub struct SpaceEditor<'a, C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
     entry: &'a SpaceEntry,
-    owner: NonZeroU64,
+    owner: EditorHolder,
+    clear_intent: Option<ForkIntent>,
     release: Option<(SpaceReleaseVenue<'a, C>, SpaceNotificationLease<'a, C>)>,
     venue: Option<SpaceReleaseVenue<'a, C>>,
     index: SpaceIndex,
@@ -382,16 +813,105 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'a, C> {
 }
 
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'_, C> {
-    fn release_editor(&self) {
+    /// Mark this fork's intent on the space entry while holding the editor
+    /// (for example when the parent changed across a crossing gap). Does not
+    /// overwrite another fork's intent. Returns `true` iff a new mark was
+    /// placed.
+    pub fn mark_fork_intent(&self, slot: &mut ForkIntentSlot) -> bool {
+        if !matches!(slot.0, ForkIntentSlotState::Unmarked(_)) {
+            return false;
+        }
+        if self.entry.key.load(Ordering::SeqCst) != self.key
+            || self.entry.gate.load(Ordering::SeqCst) & GATE_CLOSED != 0
+        {
+            return false;
+        }
+        let intent_ref = match &slot.0 {
+            ForkIntentSlotState::Unmarked(intent) => intent,
+            _ => unreachable!(),
+        };
+        let mut current = EditorWord(self.entry.active_editor.load(Ordering::SeqCst));
+        loop {
+            assert_eq!(
+                current.holder(),
+                Some(self.owner),
+                "held editor word lost its holder"
+            );
+            if current.intent().is_some() {
+                return false;
+            }
+            let next = current.with_intent(intent_ref);
+            match self.entry.active_editor.compare_exchange(
+                current.raw(),
+                next.raw(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = EditorWord(actual),
+            }
+        }
+        let intent = match core::mem::replace(&mut slot.0, ForkIntentSlotState::None) {
+            ForkIntentSlotState::Unmarked(intent) => intent,
+            _ => unreachable!(),
+        };
+        slot.0 = ForkIntentSlotState::Marked(ForkIntentClaim {
+            index: self.index,
+            key: self.key,
+            intent,
+        });
+        true
+    }
+
+    /// Consume `claim` under this publish hold so dropping the guard clears
+    /// both the holder and the fork intent atomically and publishes `Editor`
+    /// once for both (consumer #1 of [`ForkIntentClaim`]).
+    pub fn clear_fork_intent(&mut self, claim: ForkIntentClaim) {
+        assert_eq!(
+            claim.index, self.index,
+            "fork intent claim space index mismatch"
+        );
+        assert_eq!(claim.key, self.key, "fork intent claim MM key mismatch");
+        assert!(
+            self.clear_intent.is_none(),
+            "fork intent already scheduled for clear on this editor"
+        );
+        self.clear_intent = Some(claim.intent);
+    }
+
+    fn release_editor(&mut self) {
         #[cfg(test)]
         editor_test_hook::before_release();
-        let released = self.entry.active_editor.compare_exchange(
-            self.owner.get(),
-            0,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
-        assert_eq!(released, Ok(self.owner.get()));
+        let expected_holder = self.owner;
+        let clear_intent = self.clear_intent.take();
+        let mut current = EditorWord(self.entry.active_editor.load(Ordering::SeqCst));
+        loop {
+            assert_eq!(
+                current.holder(),
+                Some(expected_holder),
+                "held editor word lost its holder"
+            );
+            let next = match clear_intent.as_ref() {
+                Some(intent) => {
+                    assert_eq!(
+                        current.intent().as_ref(),
+                        Some(intent),
+                        "fork publish clear met mismatched intent"
+                    );
+                    EditorWord::EMPTY
+                }
+                None => current.without_holder(),
+            };
+            match self.entry.active_editor.compare_exchange(
+                current.raw(),
+                next.raw(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = EditorWord(actual),
+            }
+        }
     }
 }
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for SpaceEditor<'_, C> {
@@ -411,7 +931,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for SpaceEditor<'_, C> {
             !needs_late_release || late_release.is_some(),
             "held admitted editor requires exact source release"
         );
-        if let Some((venue, lease)) = self.release.as_ref().or(late_release.as_ref()) {
+        if let Some((venue, lease)) = self.release.take().or(late_release) {
             let completion = |effects: crate::object_wait::OwnedObjectWakeEffects<'_, C>| {
                 venue.deliver.invoke(venue.zone, venue.waker, effects)
             };
@@ -612,14 +1132,18 @@ impl AddressSpaces {
     }
 
     /// Host: permanently close the entry and wait for its admitted guest
-    /// editor before retiring the roots or reusing the entry.
+    /// editor before retiring the roots or reusing the entry. Reads the holder
+    /// part only: the host never spins on a fork intent.
     pub fn close_and_wait_for_editor(
         &self,
         index: SpaceIndex,
         mut wait: impl FnMut(),
     ) -> ExcludedEditor<'_> {
         self.close(index);
-        while self.entry(index).active_editor.load(Ordering::SeqCst) != 0 {
+        while EditorWord(self.entry(index).active_editor.load(Ordering::SeqCst))
+            .holder()
+            .is_some()
+        {
             wait();
         }
         self.excluded(index)
@@ -634,13 +1158,17 @@ impl AddressSpaces {
     /// Host: raise the page-table gate and wait until an already admitted
     /// guest editor acknowledges completion. SeqCst ordering makes the race
     /// exhaustive: the host sees the editor, or the guest sees the gate.
+    /// Reads the holder part only: the host never spins on a fork intent.
     pub fn raise_and_wait_for_editor(
         &self,
         index: SpaceIndex,
         mut wait: impl FnMut(),
     ) -> ExcludedEditor<'_> {
         self.raise(index);
-        while self.entry(index).active_editor.load(Ordering::SeqCst) != 0 {
+        while EditorWord(self.entry(index).active_editor.load(Ordering::SeqCst))
+            .holder()
+            .is_some()
+        {
             wait();
         }
         self.excluded(index)
@@ -650,9 +1178,13 @@ impl AddressSpaces {
     /// guest editor remains. `None` while one holds the space: the caller
     /// lowers the gate it raised instead of waiting the holder out. SeqCst
     /// as in [`Self::raise_and_wait_for_editor`]: an editor admitted before
-    /// the raise is seen here, and a later one sees the gate.
+    /// the raise is seen here, and a later one sees the gate. Reads the holder
+    /// part only.
     pub fn excluded_without_editor(&self, index: SpaceIndex) -> Option<ExcludedEditor<'_>> {
-        (self.entry(index).active_editor.load(Ordering::SeqCst) == 0).then(|| self.excluded(index))
+        EditorWord(self.entry(index).active_editor.load(Ordering::SeqCst))
+            .holder()
+            .is_none()
+            .then(|| self.excluded(index))
     }
 
     fn excluded(&self, index: SpaceIndex) -> ExcludedEditor<'_> {
@@ -820,14 +1352,14 @@ impl AddressSpaces {
             .fetch_max(published, Ordering::AcqRel);
     }
 
-    /// Guest EL1: try to become the only page-table editor for the exact MM.
-    /// Ownership is visible before the gate is re-read, so a racing host pause
-    /// either waits for this guard or makes this attempt release and fail.
+    /// Guest EL1: try to become the only page-table editor for the exact MM
+    /// (Ordinary class: admits only from a wholly zero word, deferring to any
+    /// set fork intent).
     pub fn try_begin_edit(
         &self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: EditorHolder,
     ) -> Option<SpaceEditor<'_>> {
         self.try_begin_edit_with_venue::<ThreadCtx>(index, key, owner, None)
     }
@@ -835,7 +1367,7 @@ impl AddressSpaces {
         &'a self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: EditorHolder,
         venue: Option<SpaceReleaseVenue<'a, C>>,
     ) -> Option<SpaceEditor<'a, C>> {
         self.try_begin_edit_cause(index, key, owner, venue).ok()
@@ -844,28 +1376,331 @@ impl AddressSpaces {
         &'a self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: EditorHolder,
         venue: Option<SpaceReleaseVenue<'a, C>>,
     ) -> Result<SpaceEditor<'a, C>, EditAdmissionRefusal> {
         #[cfg(feature = "test-support")]
         if injected_editor_busy() {
             return Err(EditAdmissionRefusal::Editor);
         }
-        self.try_begin_edit_mode(index, key, owner, venue, false)
+        self.try_begin_edit_mode(index, key, owner, venue, false, false)
     }
 
-    /// Borrow the paused MM's editor for its owner's pending maintenance.
-    /// This does not install a runnable root or lower the host's exclusion.
-    /// The caller authenticates the exact pending operation before any effect;
-    /// the host must not settle physical grants until this borrow returns.
+    /// Passing class: take the holder part only, preserving any fork intent.
+    /// Used exclusively by paths a spin or must-not-fail rollback depends on
+    /// (descriptor drain, fork abort).
+    pub fn try_begin_passing_edit<'a, C: Copy + Send + Sync + zerocopy::FromZeros>(
+        &'a self,
+        index: SpaceIndex,
+        key: u64,
+        owner: EditorHolder,
+        venue: Option<SpaceReleaseVenue<'a, C>>,
+    ) -> Result<SpaceEditor<'a, C>, EditAdmissionRefusal> {
+        self.try_begin_edit_mode(index, key, owner, venue, false, true)
+    }
+
+    /// Borrow the paused MM's editor for its owner's pending maintenance
+    /// (Passing class: the host waits for this borrow under its pause, so it
+    /// takes the holder part only and preserves any fork intent).
     pub fn try_begin_maintenance_edit<'a, C: Copy + Send + Sync + zerocopy::FromZeros>(
         &'a self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: EditorHolder,
         venue: Option<SpaceReleaseVenue<'a, C>>,
     ) -> Result<SpaceEditor<'a, C>, EditAdmissionRefusal> {
-        self.try_begin_edit_mode(index, key, owner, venue, true)
+        self.try_begin_edit_mode(index, key, owner, venue, true, true)
+    }
+
+    /// Intending class: a forking thread's single logical editor probe.
+    /// - Under its own intent: takes the holder part when free, keeping intent.
+    /// - Unmarked against a free word: takes the holder part without marking.
+    /// - Unmarked against a held word (open, matching key): atomically marks
+    ///   its intent on the word, transitioning `slot` to `Marked`, and refuses
+    ///   as `Editor { newly_marked: true }`.
+    /// - Against another fork's intent: validates liveness (fatal on stale)
+    ///   and defers as `Editor { kind: ForeignIntent, newly_marked: false }`.
+    pub fn try_begin_edit_intending<'a, C: Copy + Send + Sync + zerocopy::FromZeros>(
+        &'a self,
+        index: SpaceIndex,
+        key: u64,
+        owner: EditorHolder,
+        venue: Option<SpaceReleaseVenue<'a, C>>,
+        slot: &mut ForkIntentSlot,
+    ) -> Result<SpaceEditor<'a, C>, IntendingEditRefusal> {
+        #[cfg(feature = "test-support")]
+        if injected_editor_busy() {
+            return Err(IntendingEditRefusal::Editor {
+                kind: EditorRefusalKind::OrdinaryHolder,
+                newly_marked: false,
+            });
+        }
+        let entry = self.entry(index);
+        assert!(
+            !entry.notifications.attached() || venue.is_some(),
+            "admitted editor requires release venue"
+        );
+        if venue.is_some_and(|v| !core::ptr::eq(&v.zone.spaces, self)) {
+            return Err(IntendingEditRefusal::Stale);
+        }
+        let release = if entry.notifications.attached() {
+            let venue = venue.ok_or(IntendingEditRefusal::Stale)?;
+            Some((
+                venue,
+                venue
+                    .zone
+                    .editor_notification(index, key)
+                    .ok_or(IntendingEditRefusal::Stale)?,
+            ))
+        } else {
+            None
+        };
+        let mut current = EditorWord(entry.active_editor.load(Ordering::SeqCst));
+        match &slot.0 {
+            ForkIntentSlotState::Marked(claim) if claim.index == index && claim.key == key => {
+                loop {
+                    if current.intent().as_ref() != Some(&claim.intent) {
+                        if entry.key.load(Ordering::SeqCst) != key {
+                            return Err(IntendingEditRefusal::Stale);
+                        }
+                        return Err(IntendingEditRefusal::Closed);
+                    }
+                    if let Some(holder) = current.holder() {
+                        return Err(IntendingEditRefusal::Editor {
+                            kind: if holder.is_passing() {
+                                EditorRefusalKind::PassingHolder
+                            } else {
+                                EditorRefusalKind::OrdinaryHolder
+                            },
+                            newly_marked: false,
+                        });
+                    }
+                    let next = current.with_holder(owner);
+                    match entry.active_editor.compare_exchange(
+                        current.raw(),
+                        next.raw(),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => current = EditorWord(actual),
+                    }
+                }
+            }
+            ForkIntentSlotState::Unmarked(_) => {
+                let mut newly_marked = false;
+                let mut refused_kind = None;
+                let intent_ref = match &slot.0 {
+                    ForkIntentSlotState::Unmarked(intent) => intent,
+                    _ => unreachable!(),
+                };
+                loop {
+                    if let Some(existing) = current.intent() {
+                        if let Some(venue) = venue {
+                            check_intent_live(entry, index, key, &existing, venue.zone);
+                        }
+                        refused_kind = Some(match current.holder() {
+                            Some(holder) if holder.is_passing() => EditorRefusalKind::PassingHolder,
+                            Some(_) => EditorRefusalKind::OrdinaryHolder,
+                            None => EditorRefusalKind::ForeignIntent,
+                        });
+                        break;
+                    }
+                    let Some(holder) = current.holder() else {
+                        let next = EditorWord::EMPTY.with_holder(owner);
+                        match entry.active_editor.compare_exchange(
+                            0,
+                            next.raw(),
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => {
+                                current = EditorWord(actual);
+                                continue;
+                            }
+                        }
+                    };
+                    if entry.key.load(Ordering::SeqCst) != key {
+                        return Err(IntendingEditRefusal::Stale);
+                    }
+                    if entry.gate.load(Ordering::SeqCst) & GATE_CLOSED != 0 {
+                        return Err(IntendingEditRefusal::Closed);
+                    }
+                    let next = current.with_intent(intent_ref);
+                    match entry.active_editor.compare_exchange(
+                        current.raw(),
+                        next.raw(),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            let stale = entry.key.load(Ordering::SeqCst) != key;
+                            let closed = entry.gate.load(Ordering::SeqCst) & GATE_CLOSED != 0;
+                            if stale || closed {
+                                Self::clear_exact_intent_bits(entry, intent_ref, release.as_ref());
+                                return Err(if stale {
+                                    IntendingEditRefusal::Stale
+                                } else {
+                                    IntendingEditRefusal::Closed
+                                });
+                            }
+                            newly_marked = true;
+                            refused_kind = Some(if holder.is_passing() {
+                                EditorRefusalKind::PassingHolder
+                            } else {
+                                EditorRefusalKind::OrdinaryHolder
+                            });
+                            break;
+                        }
+                        Err(actual) => current = EditorWord(actual),
+                    }
+                }
+                if let Some(kind) = refused_kind {
+                    if newly_marked {
+                        let intent =
+                            match core::mem::replace(&mut slot.0, ForkIntentSlotState::None) {
+                                ForkIntentSlotState::Unmarked(intent) => intent,
+                                _ => unreachable!(),
+                            };
+                        slot.0 =
+                            ForkIntentSlotState::Marked(ForkIntentClaim { index, key, intent });
+                    }
+                    return Err(IntendingEditRefusal::Editor { kind, newly_marked });
+                }
+            }
+            ForkIntentSlotState::None | ForkIntentSlotState::Marked(_) => {
+                // No live intent for this space: behave like Ordinary.
+                if let Err(actual) = entry.active_editor.compare_exchange(
+                    0,
+                    u64::from(owner.raw()),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    let word = EditorWord(actual);
+                    if let Some(existing) = word.intent()
+                        && let Some(venue) = venue
+                    {
+                        check_intent_live(entry, index, key, &existing, venue.zone);
+                    }
+                    let kind = match word.holder() {
+                        Some(holder) if holder.is_passing() => EditorRefusalKind::PassingHolder,
+                        Some(_) => EditorRefusalKind::OrdinaryHolder,
+                        None => EditorRefusalKind::ForeignIntent,
+                    };
+                    return Err(IntendingEditRefusal::Editor {
+                        kind,
+                        newly_marked: false,
+                    });
+                }
+            }
+        }
+        let editor = SpaceEditor {
+            entry,
+            owner,
+            clear_intent: None,
+            release,
+            venue,
+            index,
+            key,
+        };
+        #[cfg(test)]
+        editor_test_hook::run();
+        if entry.key.load(Ordering::SeqCst) != key {
+            return Err(IntendingEditRefusal::Stale);
+        }
+        let gate = entry.gate.load(Ordering::SeqCst);
+        if gate & GATE_CLOSED != 0 {
+            return Err(IntendingEditRefusal::Closed);
+        }
+        if gate != 0 {
+            return Err(IntendingEditRefusal::Gate);
+        }
+        Ok(editor)
+    }
+
+    /// Give up a fork intent before waiting on a cause whose release may need
+    /// an ordinary editor of this MM (consumer #2 of [`ForkIntentClaim`]).
+    /// Clears the intent bits (preserving any concurrent Passing holder) and
+    /// publishes `Editor` so deferred editors wake.
+    pub fn give_up_fork_intent<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        &self,
+        claim: ForkIntentClaim,
+        venue: Option<SpaceReleaseVenue<'_, C>>,
+    ) {
+        self.clear_unheld_fork_intent(claim, venue);
+    }
+
+    /// Abandon a fork intent on abort, errno answer, signal frame setup,
+    /// cancellation, or thread retirement (consumer #3 of [`ForkIntentClaim`]).
+    /// Clears the intent bits (preserving any concurrent Passing holder) and
+    /// publishes `Editor` so deferred editors wake.
+    pub fn abandon_fork_intent<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        &self,
+        claim: ForkIntentClaim,
+        venue: Option<SpaceReleaseVenue<'_, C>>,
+    ) {
+        self.clear_unheld_fork_intent(claim, venue);
+    }
+
+    fn clear_unheld_fork_intent<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        &self,
+        claim: ForkIntentClaim,
+        venue: Option<SpaceReleaseVenue<'_, C>>,
+    ) {
+        let entry = self.entry(claim.index);
+        if entry.key.load(Ordering::SeqCst) != claim.key {
+            return;
+        }
+        let release = if entry.notifications.attached() {
+            venue.and_then(|venue| {
+                if !core::ptr::eq(&venue.zone.spaces, self) {
+                    return None;
+                }
+                venue
+                    .zone
+                    .editor_notification(claim.index, claim.key)
+                    .map(|lease| (venue, lease))
+            })
+        } else {
+            None
+        };
+        Self::clear_exact_intent_bits(entry, &claim.intent, release.as_ref());
+    }
+
+    fn clear_exact_intent_bits<C: Copy + Send + Sync + zerocopy::FromZeros>(
+        entry: &SpaceEntry,
+        intent: &ForkIntent,
+        release: Option<&(SpaceReleaseVenue<'_, C>, SpaceNotificationLease<'_, C>)>,
+    ) {
+        let clear = || {
+            let mut current = EditorWord(entry.active_editor.load(Ordering::SeqCst));
+            loop {
+                if current.intent().as_ref() != Some(intent) {
+                    return false;
+                }
+                let next = current.without_intent();
+                match entry.active_editor.compare_exchange(
+                    current.raw(),
+                    next.raw(),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => current = EditorWord(actual),
+                }
+            }
+        };
+        if let Some((venue, lease)) = release {
+            let completion = |effects: crate::object_wait::OwnedObjectWakeEffects<'_, C>| {
+                venue.deliver.invoke(venue.zone, venue.waker, effects)
+            };
+            let ticket = lease.reserve(SpaceWaitCause::Editor);
+            let _ = clear();
+            ticket.publish(venue.waker, &completion);
+        } else {
+            let _ = clear();
+        }
     }
 
     /// What authenticates a kept occupancy word for `key` (#1100):
@@ -903,9 +1738,10 @@ impl AddressSpaces {
         &'a self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: EditorHolder,
         venue: Option<SpaceReleaseVenue<'a, C>>,
         maintenance: bool,
+        passing: bool,
     ) -> Result<SpaceEditor<'a, C>, EditAdmissionRefusal> {
         let entry = self.entry(index);
         assert!(
@@ -929,13 +1765,43 @@ impl AddressSpaces {
         } else {
             None
         };
-        entry
-            .active_editor
-            .compare_exchange(0, owner.get(), Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| EditAdmissionRefusal::Editor)?;
+        let stored_owner = if passing { owner.with_passing() } else { owner };
+        if passing {
+            let mut current = EditorWord(entry.active_editor.load(Ordering::SeqCst));
+            loop {
+                if current.holder().is_some() {
+                    return Err(EditAdmissionRefusal::Editor);
+                }
+                let next = current.with_holder(stored_owner);
+                match entry.active_editor.compare_exchange(
+                    current.raw(),
+                    next.raw(),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = EditorWord(actual),
+                }
+            }
+        } else if let Err(actual) = entry.active_editor.compare_exchange(
+            0,
+            u64::from(stored_owner.raw()),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            let word = EditorWord(actual);
+            if let Some(intent) = word.intent()
+                && let Some(venue) = venue
+            {
+                check_intent_live(entry, index, key, &intent, venue.zone);
+                check_own_record_ordinary_probe(entry, index, key, &intent, venue);
+            }
+            return Err(EditAdmissionRefusal::Editor);
+        }
         let editor = SpaceEditor {
             entry,
-            owner,
+            owner: stored_owner,
+            clear_intent: None,
             release,
             venue,
             index,
@@ -969,7 +1835,7 @@ impl AddressSpaces {
         &self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: EditorHolder,
     ) -> Option<ClosedChildEditor<'_>> {
         self.try_begin_closed_child_edit_with_venue::<ThreadCtx>(index, key, owner, None)
     }
@@ -980,7 +1846,7 @@ impl AddressSpaces {
         &'a self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: EditorHolder,
         venue: Option<SpaceReleaseVenue<'a, C>>,
     ) -> Option<ClosedChildEditor<'a, C>> {
         let entry = self.entry(index);
@@ -999,11 +1865,17 @@ impl AddressSpaces {
         };
         entry
             .active_editor
-            .compare_exchange(0, owner.get(), Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(
+                0,
+                u64::from(owner.raw()),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
             .ok()?;
         let editor = SpaceEditor {
             entry,
             owner,
+            clear_intent: None,
             release,
             venue,
             index,
@@ -1035,13 +1907,13 @@ impl AddressSpaces {
 
     /// Guest EL1: [`Self::try_begin_edit`], waiting up to `spins` attempts
     /// while only another EL1 editor (a bounded critical section on another
-    /// vCPU) holds the space. A raised or closed gate (the host) refuses at
-    /// once: the host must not wait on a guest that waits on it.
+    /// vCPU) holds the space. A raised or closed gate (the host), or a set
+    /// fork intent (which is not a bounded critical section), refuses at once.
     pub fn try_begin_edit_bounded(
         &self,
         index: SpaceIndex,
         key: u64,
-        owner: NonZeroU64,
+        owner: EditorHolder,
         spins: u32,
     ) -> Option<SpaceEditor<'_>> {
         let entry = self.entry(index);
@@ -1049,7 +1921,10 @@ impl AddressSpaces {
             if let Some(editor) = self.try_begin_edit(index, key, owner) {
                 return Some(editor);
             }
-            if entry.gate.load(Ordering::SeqCst) != 0 || entry.key.load(Ordering::SeqCst) != key {
+            if entry.gate.load(Ordering::SeqCst) != 0
+                || entry.key.load(Ordering::SeqCst) != key
+                || self.has_fork_intent(index)
+            {
                 return None;
             }
             core::hint::spin_loop();
@@ -1099,9 +1974,55 @@ impl AddressSpaces {
         })
     }
 
-    /// Exact active guest editor (tests and diagnostics).
-    pub fn active_editor(&self, index: SpaceIndex) -> Option<NonZeroU64> {
-        NonZeroU64::new(self.entry(index).active_editor.load(Ordering::SeqCst))
+    /// Exact active guest editor holder (holder part only: host waits,
+    /// exclusion checks, and `holder_fence_raised` never see the fork intent).
+    pub fn active_editor(&self, index: SpaceIndex) -> Option<EditorHolder> {
+        EditorWord(self.entry(index).active_editor.load(Ordering::SeqCst)).holder()
+    }
+
+    /// Whether a fork intent is currently set on `index` (diagnostics, bounded
+    /// spin exit, and tests).
+    pub fn has_fork_intent(&self, index: SpaceIndex) -> bool {
+        EditorWord(self.entry(index).active_editor.load(Ordering::SeqCst))
+            .intent()
+            .is_some()
+    }
+
+    /// Read-only `(RecordId, IntentSerial)` of any fork intent currently set on
+    /// `index` (diagnostics and tests; never mints a [`ForkIntent`] capability).
+    pub fn fork_intent_owner(&self, index: SpaceIndex) -> Option<(crate::RecordId, IntentSerial)> {
+        EditorWord(self.entry(index).active_editor.load(Ordering::SeqCst))
+            .intent()
+            .map(|intent| (intent.record, intent.serial))
+    }
+
+    /// True iff both the holder part and the fork intent part are zero
+    /// (required before MM retirement).
+    pub fn is_editor_word_clear(&self, index: SpaceIndex) -> bool {
+        self.entry(index).active_editor.load(Ordering::SeqCst) == 0
+    }
+
+    /// Test-only seam: plant a fork intent for `(record, incarnation)` on an
+    /// idle space entry to witness the stale-marker fatal invariant. Never
+    /// mints a [`ForkIntent`] or [`ForkIntentClaim`].
+    #[cfg(any(test, feature = "test-support", feature = "host-test"))]
+    pub fn plant_fork_intent_for_test(
+        &self,
+        index: SpaceIndex,
+        key: u64,
+        record: crate::RecordId,
+        incarnation: u64,
+    ) -> bool {
+        let entry = self.entry(index);
+        if entry.key.load(Ordering::SeqCst) != key {
+            return false;
+        }
+        let intent = ForkIntent::new(record, IntentSerial::from_incarnation(incarnation));
+        let word = EditorWord::from_parts(None, Some(&intent));
+        entry
+            .active_editor
+            .compare_exchange(0, word.raw(), Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     /// The MM's live fault selections on lanes and in replies.
@@ -1143,22 +2064,156 @@ impl AddressSpaces {
     /// The holder must give it back with [`Self::fixture_release_editor`]
     /// and then publish the space's exact `Editor` release itself.
     #[cfg(any(test, feature = "host-test"))]
-    pub fn fixture_claim_editor(&self, index: SpaceIndex, key: u64, owner: NonZeroU64) -> bool {
+    pub fn fixture_claim_editor(&self, index: SpaceIndex, key: u64, owner: EditorHolder) -> bool {
         let entry = self.entry(index);
         entry.key.load(Ordering::SeqCst) == key
             && entry
                 .active_editor
-                .compare_exchange(0, owner.get(), Ordering::SeqCst, Ordering::SeqCst)
+                .compare_exchange(
+                    0,
+                    u64::from(owner.raw()),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
                 .is_ok()
     }
 
-    /// Give back an editor word [`Self::fixture_claim_editor`] took.
+    /// Give back an editor word [`Self::fixture_claim_editor`] took,
+    /// preserving any fork intent placed while it was held.
     #[cfg(any(test, feature = "host-test"))]
-    pub fn fixture_release_editor(&self, index: SpaceIndex, owner: NonZeroU64) -> bool {
-        self.entry(index)
-            .active_editor
-            .compare_exchange(owner.get(), 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+    pub fn fixture_release_editor(&self, index: SpaceIndex, owner: EditorHolder) -> bool {
+        let entry = self.entry(index);
+        let mut current = EditorWord(entry.active_editor.load(Ordering::SeqCst));
+        loop {
+            if current.holder() != Some(owner) {
+                return false;
+            }
+            let next = current.without_holder();
+            match entry.active_editor.compare_exchange(
+                current.raw(),
+                next.raw(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = EditorWord(actual),
+            }
+        }
+    }
+}
+
+/// Director ruling 3 (#3633): a fork intent whose record is dead or free is a
+/// broken invariant (a clear was missed), never repaired or waited out.
+/// Re-reads the editor word and space key with `SeqCst` after seeing the
+/// mismatch so a legitimate clear-then-retire race never false-positives.
+#[inline]
+fn check_intent_live<C: Copy + Send + Sync + zerocopy::FromZeros>(
+    entry: &SpaceEntry,
+    index: SpaceIndex,
+    key: u64,
+    intent: &ForkIntent,
+    zone: &crate::ZoneTables<C>,
+) {
+    let rec = zone.record(intent.record);
+    let live_incarnation = rec.incarnation();
+    let live_free = rec.claim() == crate::Claim::Free;
+    if intent.serial.matches_incarnation(live_incarnation) && !live_free {
+        return;
+    }
+    let rechecked = EditorWord(entry.active_editor.load(Ordering::SeqCst));
+    if rechecked.intent().as_ref() == Some(intent) && entry.key.load(Ordering::SeqCst) == key {
+        fatal_stale_fork_intent(
+            index,
+            key,
+            intent.clone_internal(),
+            live_incarnation,
+            live_free,
+        );
+    }
+}
+
+/// Enforce the own-record rule (#3633 section 3.3): a record must clear its
+/// own fork intent before making any Ordinary editor probe, or it would defer
+/// to itself and deadlock.
+#[inline]
+fn check_own_record_ordinary_probe<C: Copy + Send + Sync + zerocopy::FromZeros>(
+    entry: &SpaceEntry,
+    index: SpaceIndex,
+    key: u64,
+    intent: &ForkIntent,
+    venue: SpaceReleaseVenue<'_, C>,
+) {
+    let crate::Waker::El1 { slot } = venue.waker else {
+        return;
+    };
+    let lane = venue.zone.slot(slot);
+    let running = lane.current().or_else(|| lane.host_record());
+    if running != Some(intent.record) {
+        return;
+    }
+    let rec = venue.zone.record(intent.record);
+    if !intent.serial.matches_incarnation(rec.incarnation()) {
+        return;
+    }
+    let rechecked = EditorWord(entry.active_editor.load(Ordering::SeqCst));
+    if rechecked.intent().as_ref() == Some(intent) && entry.key.load(Ordering::SeqCst) == key {
+        fatal_own_record_ordinary_probe(index, key, intent.clone_internal(), slot);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fatal_stale_fork_intent(
+    index: SpaceIndex,
+    key: u64,
+    intent: ForkIntent,
+    live_incarnation: u64,
+    live_free: bool,
+) -> ! {
+    #[cfg(not(target_os = "none"))]
+    {
+        carrick_fatal::carrick_fatal!(
+            "spaces::stale_fork_intent",
+            "stale fork intent on space index={} key={:#x} record={} intent_serial={:#x} live_incarnation={:#x} free={}",
+            index.index(),
+            key,
+            intent.record.raw(),
+            intent.serial.raw(),
+            live_incarnation,
+            live_free,
+        )
+    }
+    #[cfg(target_os = "none")]
+    {
+        let _ = (index, key, intent, live_incarnation, live_free);
+        panic!("spaces::stale_fork_intent")
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fatal_own_record_ordinary_probe(
+    index: SpaceIndex,
+    key: u64,
+    intent: ForkIntent,
+    slot: crate::SlotId,
+) -> ! {
+    #[cfg(not(target_os = "none"))]
+    {
+        carrick_fatal::carrick_fatal!(
+            "spaces::own_record_ordinary_probe",
+            "record {} (serial={:#x}) on slot {} made an ordinary editor probe while holding fork intent on space index={} key={:#x}",
+            intent.record.raw(),
+            intent.serial.raw(),
+            slot.index(),
+            index.index(),
+            key,
+        )
+    }
+    #[cfg(target_os = "none")]
+    {
+        let _ = (index, key, intent, slot);
+        panic!("spaces::own_record_ordinary_probe")
     }
 }
 
@@ -1222,11 +2277,15 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::vec::Vec;
 
+    fn holder(n: u64) -> EditorHolder {
+        EditorHolder::from_owner_u64(NonZeroU64::new(n).unwrap()).unwrap()
+    }
+
     #[test]
     fn unpublished_fork_child_editor_keeps_the_root_closed() {
         let spaces = AddressSpaces::new();
         let child = spaces.publish_closed(71, 0x40000, 0x40000).unwrap();
-        let owner = NonZeroU64::new(4).unwrap();
+        let owner = holder(4);
         let editor = spaces
             .try_begin_closed_child_edit(child, 71, owner)
             .unwrap();
@@ -1252,7 +2311,7 @@ mod tests {
         let spaces = Arc::new(AddressSpaces::new());
         let index = spaces.publish_closed(7, 0x1_0000, 0x1_0000).unwrap();
         spaces.open(index);
-        let nz = |v| NonZeroU64::new(v).unwrap();
+        let nz = holder;
         // Another EL1 editor holds it for a bounded section, then leaves.
         let held = spaces.try_begin_edit(index, 7, nz(1)).unwrap();
         assert!(spaces.try_begin_edit_bounded(index, 7, nz(2), 16).is_none());
@@ -1283,9 +2342,7 @@ mod tests {
         let spaces = AddressSpaces::new();
         let index = spaces.publish_closed(9, 0x1_0000, 0x1_0000).unwrap();
         spaces.open(index);
-        let editor = spaces
-            .try_begin_edit(index, 9, NonZeroU64::new(1).unwrap())
-            .unwrap();
+        let editor = spaces.try_begin_edit(index, 9, holder(1)).unwrap();
         for n in 0..VMA_JOURNAL_ENTRIES as u64 {
             assert!(editor.journal_has_room());
             editor
@@ -1326,7 +2383,7 @@ mod tests {
         let spaces = AddressSpaces::new();
         let child = spaces.publish_closed(77, 0x1000, 0).unwrap();
         let editor = spaces
-            .try_begin_closed_child_edit(child, 77, NonZeroU64::MIN)
+            .try_begin_closed_child_edit(child, 77, holder(1))
             .expect("an admitted primary root does not require a secondary root");
         assert_eq!((editor.grant().ttbr0, editor.grant().ttbr1), (0x1000, 0));
         drop(editor);
@@ -1335,19 +2392,19 @@ mod tests {
         assert_eq!(spaces.grant(child, 77).unwrap().ttbr0, 0x1000);
         assert!(
             spaces
-                .try_begin_closed_child_edit(child, 77, NonZeroU64::MIN)
+                .try_begin_closed_child_edit(child, 77, holder(1))
                 .is_none()
         );
         spaces.close(child);
         assert!(
             spaces
-                .try_begin_closed_child_edit(child, 78, NonZeroU64::MIN)
+                .try_begin_closed_child_edit(child, 78, holder(1))
                 .is_none()
         );
         let absent = spaces.publish_closed(79, 0, 0x2000).unwrap();
         assert!(
             spaces
-                .try_begin_closed_child_edit(absent, 79, NonZeroU64::MIN)
+                .try_begin_closed_child_edit(absent, 79, holder(1))
                 .is_none()
         );
     }
@@ -1366,9 +2423,7 @@ mod tests {
         let proof = spaces.raise_and_wait_for_editor(index, || unreachable!());
         assert_eq!(proof.key(), 7);
         assert!(
-            spaces
-                .try_begin_edit(index, 7, NonZeroU64::new(1).unwrap())
-                .is_none(),
+            spaces.try_begin_edit(index, 7, holder(1)).is_none(),
             "no EL1 editor while the proof's gate is raised"
         );
         spaces.lower(index);
@@ -1463,15 +2518,13 @@ mod tests {
         let index = spaces.publish_closed(7, 0x1_0000, 0x1_0000).unwrap();
         spaces.open(index);
 
-        let owner = NonZeroU64::new(11).unwrap();
+        let owner = holder(11);
         let editor = spaces
             .try_begin_edit(index, 7, owner)
             .expect("open exact space admits its first editor");
         assert_eq!(spaces.active_editor(index), Some(owner));
         assert!(
-            spaces
-                .try_begin_edit(index, 7, NonZeroU64::new(12).unwrap())
-                .is_none(),
+            spaces.try_begin_edit(index, 7, holder(12)).is_none(),
             "a second editor cannot mutate the same live tables"
         );
         assert!(
@@ -1490,7 +2543,7 @@ mod tests {
         let index = spaces.publish_closed(9, 0x2_0000, 0x2_0000).unwrap();
         spaces.open(index);
         let editor = spaces
-            .try_begin_edit(index, 9, NonZeroU64::new(21).unwrap())
+            .try_begin_edit(index, 9, holder(21))
             .expect("guest editor enters before the pause");
 
         let (waiting_tx, waiting_rx) = mpsc::channel();
@@ -1511,9 +2564,7 @@ mod tests {
         waiting_rx.recv().unwrap();
         assert_ne!(spaces.gate(index), 0, "the gate closes before the wait");
         assert!(
-            spaces
-                .try_begin_edit(index, 9, NonZeroU64::new(22).unwrap())
-                .is_none(),
+            spaces.try_begin_edit(index, 9, holder(22)).is_none(),
             "no editor may enter behind the raised host pause"
         );
         assert!(
@@ -1527,9 +2578,7 @@ mod tests {
         assert_eq!(spaces.active_editor(index), None);
         spaces.lower(index);
         assert!(
-            spaces
-                .try_begin_edit(index, 9, NonZeroU64::new(23).unwrap())
-                .is_some(),
+            spaces.try_begin_edit(index, 9, holder(23)).is_some(),
             "ending the pause admits the next exact editor"
         );
     }
@@ -1538,7 +2587,7 @@ mod tests {
     fn a_closed_space_refuses_an_editor_without_leaking_the_claim() {
         let spaces = AddressSpaces::new();
         let index = spaces.publish_closed(13, 0x3_0000, 0x3_0000).unwrap();
-        let owner = NonZeroU64::new(31).unwrap();
+        let owner = holder(31);
 
         assert!(spaces.try_begin_edit(index, 13, owner).is_none());
         assert_eq!(spaces.active_editor(index), None);
@@ -1583,12 +2632,12 @@ mod tests {
             .unwrap();
         let editor = zone
             .spaces
-            .try_begin_edit_with_venue(index, 13, NonZeroU64::new(1).unwrap(), Some(venue))
+            .try_begin_edit_with_venue(index, 13, holder(1), Some(venue))
             .unwrap();
         let before = zone.object_queue_census(key.index()).unwrap().epoch;
         assert!(
             zone.spaces
-                .try_begin_edit_with_venue(index, 13, NonZeroU64::new(2).unwrap(), Some(venue))
+                .try_begin_edit_with_venue(index, 13, holder(2), Some(venue))
                 .is_none()
         );
         drop(editor);

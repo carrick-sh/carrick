@@ -2673,7 +2673,11 @@ fn composed_native_supply_with_prepared(
             if prepared == PreparedScenario::UntouchedGrant {
                 let index = access.find(identity.mm).unwrap();
                 let held = access
-                    .try_begin_edit(index, identity.mm, NonZeroU64::new(2).unwrap())
+                    .try_begin_edit(
+                        index,
+                        identity.mm,
+                        carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+                    )
                     .unwrap();
                 let busy = OwnerFaultSupply::new(portal).with_handle(handle);
                 assert_eq!(
@@ -2791,7 +2795,7 @@ fn composed_native_supply_with_prepared(
                     .try_begin_edit(
                         access.find(identity.mm).unwrap(),
                         identity.mm,
-                        NonZeroU64::new(2).unwrap(),
+                        carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
                     )
                     .unwrap();
                 assert!(matches!(
@@ -3344,7 +3348,11 @@ fn composed_native_supply_with_prepared(
             let child_root = access.grant(index, identity.mm).unwrap().ttbr0;
             let mut held_editor = (cause == carrick_el1_abi::PortalWaitCause::Editor).then(|| {
                 access
-                    .try_begin_edit(index, identity.mm, NonZeroU64::new(99).unwrap())
+                    .try_begin_edit(
+                        index,
+                        identity.mm,
+                        carrick_sched_core::EditorHolder::from_worker(98).unwrap(),
+                    )
                     .unwrap()
             });
             let mut held_root =
@@ -4465,7 +4473,7 @@ fn composed_native_supply_with_prepared(
             .try_begin_edit(
                 access.find(identity.mm).unwrap(),
                 identity.mm,
-                NonZeroU64::new(99).unwrap(),
+                carrick_sched_core::EditorHolder::from_worker(98).unwrap(),
             )
             .unwrap();
         let injection = crate::native_process_runtime::InjectTryReserveFailure::activate();
@@ -4963,7 +4971,11 @@ fn arm_two_live_threads_wait_for_sibling_first_touch_publication() {
     // 2. Native owner venue (`native = true`): sibling B holds the MM editor
     // while preparing publication; thread A waits on `PortalWaitCause::Editor`.
     let editor = access
-        .try_begin_edit(index, handle.mm().raw(), NonZeroU64::new(2).unwrap())
+        .try_begin_edit(
+            index,
+            handle.mm().raw(),
+            carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+        )
         .unwrap();
     let supply = OwnerFaultSupply::new(portal).with_handle(handle);
     let mut frame = carrick_el1_abi::TrapFrame {
