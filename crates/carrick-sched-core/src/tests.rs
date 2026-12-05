@@ -2553,6 +2553,42 @@ fn a_migration_put_back_kicks_an_idle_slot_it_could_not_place_on() {
     );
 }
 
+/// #3653: an EL1 wake whose placement found an idle slot that may run the
+/// thread, but could not take that slot's lock (its scan holds it to decide
+/// its sleep), queues the thread on the waker's own run queue. That queueing
+/// is the other half of the idle scan's pair: it owes the idle slot a kick,
+/// or the slot sleeps in WFI past a thread stranded behind a waker that does
+/// not reschedule soon (a held settlement doorbell, a long crossing). Main
+/// owed none: the KVM witness found the woken thread queued on the holder's
+/// slot and the idle slot in WFI for the hold's whole bound.
+#[test]
+fn an_el1_wake_queued_on_the_waker_kicks_an_idle_slot_it_could_not_place_on() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    let woken = park(&zone, 41, 0x8000);
+    assert!(!zone.enter_idle(OTHER, false, &OwedPasses::new()));
+    let held_passes = OwedPasses::new();
+    let held = zone.slot_lock(OTHER, &SpinForever, &held_passes).unwrap();
+    let (records, effects) = wake_effects(&zone, 0x8000, 1, SLOT);
+    drop(held);
+    assert_eq!(records, [woken]);
+    assert_eq!(
+        zone.record(woken).claim(),
+        Claim::Queued { slot: SLOT, seq: 1 },
+        "the idle slot's lock was busy: queued on the waker's own run queue"
+    );
+    assert!(effects.queued_own);
+    assert_eq!(
+        effects.sgi_slots().collect::<Vec<_>>(),
+        [OTHER],
+        "the idle slot is owed a kick"
+    );
+    // The kicked scan steals it.
+    let taken = zone.take_idle_work(OTHER, &OwedPasses::new()).unwrap();
+    assert_eq!(taken.record(), woken);
+}
+
 /// Stealing never takes a home record or a record needing the thief's host
 /// executor. Such a move would wake an idle vCPU only to exit immediately.
 #[test]
