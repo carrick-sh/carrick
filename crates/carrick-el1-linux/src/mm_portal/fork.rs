@@ -380,21 +380,7 @@ fn run_owner_fork_prepare<
             child_offset: 0,
         },
     )
-    .map_err(|error| match error {
-        // The copy found more table work than the census sized. A moved
-        // parent is the rebase's own case. An unmoved one means the census
-        // counted these tables with this editor released since: a sibling's
-        // fault linked a table without moving the generation or operation
-        // sequence. Both are contention: the fork reruns from a fresh
-        // census and never answers ENOMEM (#3623).
-        carrick_core::mm::fork::ForkError::Outgrown if moved => {
-            LoanedForkError::Prepare(MmError::RebaseOutgrewLoan)
-        }
-        carrick_core::mm::fork::ForkError::Outgrown => {
-            LoanedForkError::Prepare(MmError::ParentChanged)
-        }
-        other => outgrown(other.into(), fork_intent),
-    })?;
+    .map_err(|error| outgrown(error.into(), fork_intent))?;
     if scratch
         .reads
         .iter()

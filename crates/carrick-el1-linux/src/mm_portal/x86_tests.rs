@@ -583,21 +583,19 @@ fn x86_owner_fork_arm_and_abort(shape: X86ForkLeaf, moved: bool) {
     );
 }
 
-/// #3623 on x86: the census sizes the fork from the parent's tables while
-/// the editor is held, the stock crossing releases it, and a sibling's
-/// fault links a new page table and a present leaf without moving the
-/// parent's generation or operation sequence. Prepare finds the grown
-/// tables: contention, reported as ParentChanged rather than ENOMEM. A fresh
-/// census can prepare; the guest caller's rerun is a separate path.
+/// #3623 on x86: an outgrown copy against an unmoved parent (generation
+/// and operation sequence unchanged since census) must refuse as `NoMemory`,
+/// never `ParentChanged`/`Busy` with no release edge. A fresh census
+/// counting the extra table still prepares.
 #[test]
-fn x86_owner_fork_reports_parent_changed_when_sibling_fault_grows_tables() {
+fn x86_owner_fork_refuses_unmoved_outgrown_tables_without_busy() {
     use carrick_el1_abi::{
         PortalForkRequest, PortalForkTableArena, PortalOperation, ReservationMm,
     };
     let mut region = Region::new();
     region.add_bank();
     let spaces = AddressSpaces::new();
-    // A 4 MiB mapping: the sibling's fault lands in its second 2 MiB.
+    // A 4 MiB mapping: the extra table lands in its second 2 MiB.
     let parent = admit(&region, &spaces, 77, ROOT, 1024, 0);
     let view = nodes(&region);
     let portal = MmPortal::new(NonZeroU64::MIN, region.table(), &spaces, &view)
@@ -644,8 +642,9 @@ fn x86_owner_fork_reports_parent_changed_when_sibling_fault_grows_tables() {
     let words = X86ForkWords { arenas: &arenas };
     let pool = carrick_el1_abi::CowGrantPool::new();
     let scratch = portal.census_fork(request, &words, 0).unwrap();
-    // The sibling's fault: PD[1] gains a page table holding one present,
-    // writable leaf with high address bits, at VA 1 GiB + 2 MiB.
+    // Simulate a table-census mismatch with an unmoved parent: PD[1] gains a
+    // page table holding one present, writable leaf with high address bits,
+    // at VA 1 GiB + 2 MiB, while neither generation nor sequence advances.
     parent_tables.words[1025].store(
         (ROOT + 4 * 4096) | PRESENT | WRITE | USER,
         Ordering::Release,
@@ -659,10 +658,10 @@ fn x86_owner_fork_reports_parent_changed_when_sibling_fault_grows_tables() {
             .prepare_fork(request, scratch, &words, &pool, 0)
             .map(|_| ())
             .err(),
-        Some(MmError::ParentChanged),
-        "the grown parent is contention, never ENOMEM"
+        Some(MmError::NoMemory),
+        "an unmoved outgrown copy must refuse, never answer ParentChanged/Busy without a release edge"
     );
-    // A fresh census counts the grown tables and prepares.
+    // A fresh census counts the extra table and prepares.
     let scratch = portal.census_fork(request, &words, 0).unwrap();
     let plan = portal
         .prepare_fork(request, scratch, &words, &pool, 0)

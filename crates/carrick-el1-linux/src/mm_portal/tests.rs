@@ -3499,14 +3499,12 @@ fn owner_fork_child_drops_only_reservation_placeholders() {
     unpublished.abort(&portal, &fork_words, 0).unwrap();
 }
 
-/// #3623: the fork's census sizes its scratch from the parent's tables
-/// before the stock crossing, which runs with the parent's editor released.
-/// A sibling's fault in an already-mapped range links a new page table
-/// without moving the parent's generation or operation sequence. Prepare
-/// then finds more tables than its census counted and reports ParentChanged.
-/// A fresh census can prepare; the guest caller's rerun is a separate path.
+/// #3623: an outgrown copy against an unmoved parent (generation and
+/// operation sequence unchanged since census) must refuse as `NoMemory`,
+/// never `ParentChanged`/`Busy` with no release edge. A fresh census
+/// counting the extra table still prepares.
 #[test]
-fn owner_fork_reports_parent_changed_when_sibling_fault_grows_tables() {
+fn owner_fork_refuses_unmoved_outgrown_tables_without_busy() {
     let region = Region::new();
     let spaces = AddressSpaces::new();
     let parent = admit_kind(&region, &spaces, 77, ROOT, 1, 0, false);
@@ -3522,9 +3520,8 @@ fn owner_fork_reports_parent_changed_when_sibling_fault_grows_tables() {
         loads: core::cell::Cell::new(0),
     };
     let scratch = portal.census_fork(request, &words, 0).unwrap();
-    // The sibling's fault, while the fork's editor is released: a new last
-    // level table under the parent's L2, holding one present leaf. Neither
-    // the generation nor the operation sequence moves.
+    // Simulate a table-census mismatch with an unmoved parent: neither the
+    // generation nor the operation sequence advances.
     parent_tables.words[1024 + 1].store((ROOT + 4 * 4096) | 3, Ordering::Release);
     parent_tables.words[2048].store((IPA + 0x20_0000) | RW, Ordering::Release);
     assert_eq!(
@@ -3532,10 +3529,10 @@ fn owner_fork_reports_parent_changed_when_sibling_fault_grows_tables() {
             .prepare_fork(request, scratch, &words, no_cow(), 0)
             .map(|_| ())
             .err(),
-        Some(MmError::ParentChanged),
-        "the grown parent is contention, never ENOMEM"
+        Some(MmError::NoMemory),
+        "an unmoved outgrown copy must refuse, never answer ParentChanged/Busy without a release edge"
     );
-    // A fresh census counts the grown tables and prepares.
+    // A fresh census counts the extra table and prepares.
     let scratch = portal.census_fork(request, &words, 0).unwrap();
     let plan = portal
         .prepare_fork(request, scratch, &words, no_cow(), 0)
