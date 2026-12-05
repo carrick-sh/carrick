@@ -3270,6 +3270,7 @@ fn build_launch_request(
                 .map(|p| p.to_string_lossy().into_owned()),
             fs: run_args.fs,
             exec_backend: run_args.exec_backend,
+            vcpu: run_args.vcpu,
             pid: run_args.pid,
             network: parsed_network.mode,
             network_bridge: parsed_network.bridge,

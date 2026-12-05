@@ -303,6 +303,14 @@ impl CarrierMemoryIo for SoftVm {
             slots.host_writes.insert(FrameGpa::new(page), seq);
         }
     }
+
+    fn needs_retained_slot_publication() -> bool {
+        true
+    }
+
+    fn publish_retained_slots(slots: RetainedCarrierSlots<'_, Self>) -> Result<(), TrapError> {
+        Self::publish_backings(slots)
+    }
 }
 
 /// The soft CPU's view of the registered slots. Each view retains its

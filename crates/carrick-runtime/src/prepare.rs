@@ -133,39 +133,84 @@ pub struct Runtime;
 pub use crate::vcpu_loop::executor::cpl0::ForwardAuthorityRefusal;
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-pub struct PreparedKvmPoolOutcome {
+pub struct PreparedCpl0PoolOutcome<
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo = M,
+> {
     pub run: RunResult,
-    pub physical: Arc<carrick_vmm_kvm::cpl0_boot::ProductionCpuFactory>,
+    pub physical: Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>,
     pub fault_record: Option<carrick_x86::FaultDoorbellRecord>,
+}
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+pub type PreparedKvmPoolOutcome =
+    PreparedCpl0PoolOutcome<carrick_vmm_kvm::carrier_cpu::KvmCpuIo, carrick_vmm_kvm::KvmVm>;
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+trait Cpl0PhysicalDebugTarget: Send + Sync + 'static {
+    fn capture_physical_state(&self)
+    -> carrick_x86_cpl0_host::cpl0_boot::ProductionPhysicalCapture;
+}
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+impl<M, Mem> Cpl0PhysicalDebugTarget
+    for carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>
+where
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo,
+{
+    fn capture_physical_state(
+        &self,
+    ) -> carrick_x86_cpl0_host::cpl0_boot::ProductionPhysicalCapture {
+        carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory::capture_physical_state(self)
+    }
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 #[derive(Default)]
 struct KvmPhysicalDebug {
-    physical: std::sync::OnceLock<Arc<carrick_vmm_kvm::cpl0_boot::ProductionCpuFactory>>,
+    physical: std::sync::OnceLock<Arc<dyn Cpl0PhysicalDebugTarget>>,
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 impl KvmPhysicalDebug {
-    fn attach(&self, physical: &Arc<carrick_vmm_kvm::cpl0_boot::ProductionCpuFactory>) {
-        if self.physical.set(Arc::clone(physical)).is_ok() {
+    fn attach<M, Mem>(
+        &self,
+        physical: &Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>,
+    ) where
+        M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+        Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo,
+    {
+        let target: Arc<dyn Cpl0PhysicalDebugTarget> = Arc::clone(physical) as _;
+        if self.physical.set(target).is_ok() {
             physical.attach_debug();
         }
     }
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-pub struct PreparedKvmPoolFailure {
+pub struct PreparedCpl0PoolFailure<
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo = M,
+> {
     pub error: RuntimeError,
     pub authority_refusals: Vec<ForwardAuthorityRefusal>,
-    pub physical: Option<Arc<carrick_vmm_kvm::cpl0_boot::ProductionCpuFactory>>,
+    pub physical: Option<Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>>,
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-impl std::fmt::Debug for PreparedKvmPoolFailure {
+pub type PreparedKvmPoolFailure =
+    PreparedCpl0PoolFailure<carrick_vmm_kvm::carrier_cpu::KvmCpuIo, carrick_vmm_kvm::KvmVm>;
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+impl<M, Mem> std::fmt::Debug for PreparedCpl0PoolFailure<M, Mem>
+where
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo,
+{
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("PreparedKvmPoolFailure")
+            .debug_struct("PreparedCpl0PoolFailure")
             .field("error", &self.error)
             .field("authority_refusals", &self.authority_refusals)
             .field("has_physical", &self.physical.is_some())
@@ -174,14 +219,22 @@ impl std::fmt::Debug for PreparedKvmPoolFailure {
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-impl std::fmt::Display for PreparedKvmPoolFailure {
+impl<M, Mem> std::fmt::Display for PreparedCpl0PoolFailure<M, Mem>
+where
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo,
+{
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.error, formatter)
     }
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-impl From<RuntimeError> for PreparedKvmPoolFailure {
+impl<M, Mem> From<RuntimeError> for PreparedCpl0PoolFailure<M, Mem>
+where
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo,
+{
     fn from(error: RuntimeError) -> Self {
         Self {
             error,
@@ -192,7 +245,11 @@ impl From<RuntimeError> for PreparedKvmPoolFailure {
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-impl From<carrick_hal::TrapError> for PreparedKvmPoolFailure {
+impl<M, Mem> From<carrick_hal::TrapError> for PreparedCpl0PoolFailure<M, Mem>
+where
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo,
+{
     fn from(error: carrick_hal::TrapError) -> Self {
         Self::from(RuntimeError::from(error))
     }
@@ -361,7 +418,7 @@ pub fn witness_kvm_exec_retarget(
     fn configuration(error: impl std::fmt::Display) -> RuntimeError {
         RuntimeError::Configuration(error.to_string())
     }
-    let KvmRootPool {
+    let Cpl0RootPool {
         scheduler,
         state,
         generation,
@@ -370,7 +427,7 @@ pub fn witness_kvm_exec_retarget(
         dormant,
         factory,
         ..
-    } = assemble_kvm_root_pool(
+    } = assemble_cpl0_root_pool(
         machine,
         &root_context,
         dispatcher,
@@ -660,6 +717,50 @@ impl KvmOffRootKickProbe {
     }
 }
 
+#[doc(hidden)]
+#[cfg(all(
+    feature = "platform-linux",
+    feature = "kvm-pool-test-control",
+    target_arch = "x86_64"
+))]
+pub struct Cpl0PoolTestControl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> {
+    pub loaded_pre_entry_hook: Option<crate::vcpu_loop::executor::cpl0::LoadedPreEntryHook<K>>,
+    pub injected_death: Option<KvmInjectedExecutorDeath>,
+    pub off_root_kick_probe: Option<KvmOffRootKickProbe>,
+}
+
+#[cfg(all(
+    feature = "platform-linux",
+    feature = "kvm-pool-test-control",
+    target_arch = "x86_64"
+))]
+impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Clone for Cpl0PoolTestControl<K> {
+    fn clone(&self) -> Self {
+        Self {
+            loaded_pre_entry_hook: self.loaded_pre_entry_hook.clone(),
+            injected_death: self.injected_death,
+            off_root_kick_probe: self.off_root_kick_probe.clone(),
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "platform-linux",
+    feature = "kvm-pool-test-control",
+    target_arch = "x86_64"
+))]
+impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Default
+    for Cpl0PoolTestControl<K>
+{
+    fn default() -> Self {
+        Self {
+            loaded_pre_entry_hook: None,
+            injected_death: None,
+            off_root_kick_probe: None,
+        }
+    }
+}
+
 /// Test control for the production KVM pool, compiled only into test
 /// targets.
 #[doc(hidden)]
@@ -668,12 +769,7 @@ impl KvmOffRootKickProbe {
     feature = "kvm-pool-test-control",
     target_arch = "x86_64"
 ))]
-#[derive(Clone, Default)]
-pub struct KvmPoolTestControl {
-    pub loaded_pre_entry_hook: Option<KvmLoadedPreEntryHook>,
-    pub injected_death: Option<KvmInjectedExecutorDeath>,
-    pub off_root_kick_probe: Option<KvmOffRootKickProbe>,
-}
+pub type KvmPoolTestControl = Cpl0PoolTestControl<carrick_vmm_kvm::KvmKickHandle>;
 
 /// Run the production KVM pool under `test_control`.
 #[doc(hidden)]
@@ -702,17 +798,18 @@ pub fn try_run_prepared_kvm_pool_with_test_control(
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-type KvmExecutorFactory = crate::vcpu_loop::executor::cpl0::Cpl0PersistentExecutorFactory<
-    carrick_vmm_kvm::carrier_cpu::KvmCpuIo,
-    carrick_vmm_kvm::KvmVm,
->;
+type Cpl0ExecutorFactory<M, Mem> =
+    crate::vcpu_loop::executor::cpl0::Cpl0PersistentExecutorFactory<M, Mem>;
 
-/// The production KVM root, published dormant under its scheduler and
+/// The production CPL0 root, published dormant under its scheduler and
 /// binding directory, with the executor factory that will run it.
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-struct KvmRootPool {
+struct Cpl0RootPool<
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo,
+> {
     vcpu_budget: usize,
-    physical: Arc<carrick_vmm_kvm::cpl0_boot::ProductionCpuFactory>,
+    physical: Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>,
     reporter: Arc<carrick_kernel::compat::CompatReporter>,
     stats: Arc<crate::vcpu_loop::executor::cpl0::Cpl0ForwardStats>,
     dispatcher: Arc<std::sync::Mutex<carrick_kernel::dispatch::SyscallDispatcher>>,
@@ -724,22 +821,25 @@ struct KvmRootPool {
     dormant: crate::vcpu_loop::executor::PreparedTaskSubmission<
         crate::vcpu_loop::executor::cpl0::Cpl0TaskBinding,
     >,
-    factory: Arc<KvmExecutorFactory>,
-    completed:
-        std::sync::mpsc::Receiver<Result<carrick_vmm_kvm::cpl0_boot::InitialProcessExit, String>>,
+    factory: Arc<Cpl0ExecutorFactory<M, Mem>>,
+    completed: std::sync::mpsc::Receiver<
+        Result<crate::vcpu_loop::executor::cpl0::InitialProcessExit, String>,
+    >,
 }
 
 /// Hand a booted carrier's CPUs to the executor factory and publish its
 /// issued root task dormant, ready for activation once executors exist.
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-fn assemble_kvm_root_pool(
-    machine: carrick_vmm_kvm::cpl0_boot::Cpl0Carrier,
+fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>(
+    machine: C,
     root_context: &carrick_kernel::kernel::KernelContext,
     dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
     max_traps: usize,
     lane_exit_budgets: Option<(usize, usize)>,
-    #[cfg(feature = "kvm-pool-test-control")] test_control: KvmPoolTestControl,
-) -> Result<KvmRootPool, RuntimeError> {
+    #[cfg(feature = "kvm-pool-test-control")] test_control: Cpl0PoolTestControl<
+        <C::CpuIo as carrick_hal::CarrierCpu>::Kick,
+    >,
+) -> Result<Cpl0RootPool<C::CpuIo, C::Memory>, RuntimeError> {
     use crate::vcpu_loop::executor;
     use carrick_hal::threaded::GuestCpuState;
     use carrick_kernel::kernel::objects::MigratableTaskState;
@@ -809,7 +909,7 @@ fn assemble_kvm_root_pool(
             off_root_kick_probe: test_control.off_root_kick_probe,
         },
     )?);
-    Ok(KvmRootPool {
+    Ok(Cpl0RootPool {
         vcpu_budget,
         physical,
         reporter,
@@ -828,10 +928,13 @@ fn assemble_kvm_root_pool(
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
-fn settle_kvm_pool_completion(
+fn settle_cpl0_pool_completion<
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo,
+>(
     census: Result<(), std::io::Error>,
     completion: Result<
-        Result<carrick_vmm_kvm::cpl0_boot::InitialProcessExit, String>,
+        Result<crate::vcpu_loop::executor::cpl0::InitialProcessExit, String>,
         std::sync::mpsc::RecvError,
     >,
     shutdown: Result<(), String>,
@@ -839,8 +942,8 @@ fn settle_kvm_pool_completion(
     exec_drain: Result<usize, carrick_hal::TrapError>,
     authority_refusals: Vec<ForwardAuthorityRefusal>,
     stats: &crate::vcpu_loop::executor::cpl0::Cpl0ForwardStats,
-    physical: Option<Arc<carrick_vmm_kvm::cpl0_boot::ProductionCpuFactory>>,
-) -> Result<carrick_vmm_kvm::cpl0_boot::InitialProcessExit, PreparedKvmPoolFailure> {
+    physical: Option<Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>>,
+) -> Result<crate::vcpu_loop::executor::cpl0::InitialProcessExit, PreparedCpl0PoolFailure<M, Mem>> {
     let failure_with_drain =
         |error: RuntimeError, authority_refusals: Vec<ForwardAuthorityRefusal>| {
             let error = match &exec_drain {
@@ -848,14 +951,14 @@ fn settle_kvm_pool_completion(
                 Err(drain_error) => {
                     tracing::error!(
                         %drain_error,
-                        "carrier-exit exec drain failed after KVM pool run failure"
+                        "carrier-exit exec drain failed after CPL0 pool run failure"
                     );
                     RuntimeError::Configuration(format!(
                         "{error}; carrier-exit exec drain: {drain_error}"
                     ))
                 }
             };
-            PreparedKvmPoolFailure {
+            PreparedCpl0PoolFailure {
                 error,
                 authority_refusals,
                 physical: physical.clone(),
@@ -901,12 +1004,108 @@ fn settle_kvm_pool_completion(
             ));
         }
     }
-    exec_drain.map_err(|error| PreparedKvmPoolFailure {
+    exec_drain.map_err(|error| PreparedCpl0PoolFailure {
         error: RuntimeError::from(error),
         authority_refusals: Vec::new(),
         physical,
     })?;
     Ok(outcome)
+}
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn run_prepared_x86_cpl0_carrier<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>(
+    mut machine: C,
+    kernel_stats: Option<carrick_vmm_kvm::kvm::CarrierKernelStats>,
+    image: &carrick_mem::x86_initial_image::X86InitialImage<'_>,
+    argv: &[String],
+    env: &[String],
+    root_context: carrick_kernel::kernel::KernelContext,
+    dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
+    max_traps: usize,
+    debug_server: Option<PreparedKvmDebugServer>,
+) -> Result<RunResult, RuntimeError> {
+    {
+        let owner = root_context
+            .kernel()
+            .ipc()
+            .map_err(|e| RuntimeError::Unsupported(format!("x86 IPC authority: {e:?}")))?;
+        root_context
+            .resources()
+            .files()
+            .publish_ipc(
+                owner,
+                carrick_kernel::kernel::objects::IpcTableMapBinding::Retained(
+                    machine.custody().ipc_table_map()?,
+                ),
+            )
+            .map_err(|e| RuntimeError::Unsupported(format!("x86 IPC publication: {e:?}")))?;
+    }
+    root_context
+        .kernel()
+        .bind_initial_birth_source(machine.custody().birth_serial_source()?)
+        .map_err(|error| {
+            RuntimeError::Unsupported(format!("bind initial x86 carrier birth source: {error}"))
+        })?;
+    machine.custody_mut().bind_initial_task_identity(
+        carrick_x86_cpl0_host::cpl0_boot::InitialTaskBinding {
+            task: root_context.task().key(),
+            mm: carrick_hal::MmGeneration::new(root_context.shared().mm().id().nonzero()),
+            thread: carrick_sched_core::ThreadIdentity {
+                tid: carrick_el1_abi::El1TaskId::from_linux_tid(
+                    root_context.thread().key().tid.raw(),
+                )
+                .raw(),
+                serial: root_context.thread().key().serial.raw(),
+                mm: 0,
+                file_table: root_context.resources().files().id().raw(),
+                generation: carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL.raw(),
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 3,
+                lifecycle_page: 0,
+                control_slot: 0,
+            },
+            visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                carrick_kernel::namespace::pid::ns_visible_task_pid(root_context.task()),
+                carrick_kernel::namespace::pid::ns_visible_thread_tid(root_context.thread()),
+            )
+            .ok_or_else(|| {
+                RuntimeError::Unsupported("x86 run root has no PID-namespace identity".into())
+            })?,
+        },
+    )?;
+    let limits = carrick_x86_cpl0_host::cpl0_boot::InitialReservationLimits {
+        address: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::As),
+        data: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::Data),
+    };
+    let container = root_context.task().container();
+    let clock = container.clock();
+    let native_realtime_delta = (!clock.is_frozen()
+        && !clock.is_scaled()
+        && !clock.is_deterministic()
+        && carrick_kernel::vdso_policy::raw_clock_fast_path_allowed_for_debug())
+    .then(|| clock.realtime_offset_ns());
+    carrick_x86_cpl0_host::cpl0_boot::load_guest_mm_for_clock(
+        &mut machine,
+        image,
+        argv,
+        env,
+        limits,
+        native_realtime_delta,
+    )?;
+    run_prepared_cpl0_pool_with_debug(
+        machine,
+        root_context,
+        dispatcher,
+        max_traps,
+        debug_server,
+        kernel_stats,
+        #[cfg(feature = "kvm-pool-test-control")]
+        Cpl0PoolTestControl::default(),
+        None,
+    )
+    .map_err(|failure| failure.error)
+    .map(|outcome| outcome.run)
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
@@ -919,6 +1118,46 @@ fn run_prepared_kvm_pool_with_debug(
     #[cfg(feature = "kvm-pool-test-control")] test_control: KvmPoolTestControl,
     lane_exit_budgets: Option<(usize, usize)>,
 ) -> Result<PreparedKvmPoolOutcome, PreparedKvmPoolFailure> {
+    let kernel_stats = machine.kernel_stats().ok();
+    run_prepared_cpl0_pool_with_debug(
+        machine,
+        root_context,
+        dispatcher,
+        max_traps,
+        debug_server,
+        kernel_stats,
+        #[cfg(feature = "kvm-pool-test-control")]
+        test_control,
+        lane_exit_budgets,
+    )
+}
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+type PreparedCpl0PoolResult<C> = Result<
+    PreparedCpl0PoolOutcome<
+        <C as carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>::CpuIo,
+        <C as carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier>::Memory,
+    >,
+    PreparedCpl0PoolFailure<
+        <C as carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>::CpuIo,
+        <C as carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier>::Memory,
+    >,
+>;
+
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>(
+    machine: C,
+    root_context: carrick_kernel::kernel::KernelContext,
+    dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
+    max_traps: usize,
+    debug_server: Option<PreparedKvmDebugServer>,
+    kernel_stats: Option<carrick_vmm_kvm::kvm::CarrierKernelStats>,
+    #[cfg(feature = "kvm-pool-test-control")] test_control: Cpl0PoolTestControl<
+        <C::CpuIo as carrick_hal::CarrierCpu>::Kick,
+    >,
+    lane_exit_budgets: Option<(usize, usize)>,
+) -> PreparedCpl0PoolResult<C> {
     use crate::vcpu_loop::executor::{self, PersistentTaskBinding};
     // Host IPC releases (exit drains) wake tasks parked in this carrier's
     // zone, which lives in its guest RAM rather than a process-global table.
@@ -926,13 +1165,13 @@ fn run_prepared_kvm_pool_with_debug(
         .kernel()
         .ipc()
         .map_err(|error| RuntimeError::Configuration(format!("x86 IPC authority: {error:?}")))?
-        .bind_carrier_zone(machine.carrier_zone_wake()?)
+        .bind_carrier_zone(machine.custody().carrier_zone_wake()?)
         .map_err(|_| {
             RuntimeError::Configuration("x86 IPC authority already bound a carrier zone".into())
         })?;
     // The container's clock owns the ring realtime word from here on: every
     // offset change (clock_settime, settimeofday, adjtimex) re-publishes it.
-    if let Some((host_off, publish)) = machine.ring_realtime_word() {
+    if let Some((host_off, publish)) = machine.custody().ring_realtime_word() {
         root_context
             .task()
             .container()
@@ -945,9 +1184,7 @@ fn run_prepared_kvm_pool_with_debug(
             })?;
     }
     let census_scope = dispatcher.container().launch().carrier_scope_id.clone();
-    // Opened before the carrier is consumed; read after the run settles.
-    let kernel_stats = machine.kernel_stats().ok();
-    let KvmRootPool {
+    let Cpl0RootPool {
         vcpu_budget,
         physical,
         reporter,
@@ -961,7 +1198,7 @@ fn run_prepared_kvm_pool_with_debug(
         dormant,
         factory,
         completed: completed_rx,
-    } = assemble_kvm_root_pool(
+    } = assemble_cpl0_root_pool(
         machine,
         &root_context,
         dispatcher,
@@ -1045,7 +1282,7 @@ fn run_prepared_kvm_pool_with_debug(
     // before any `?` so `Err` exits never leave sealed rows live.
     let exec_drain = physical.retire_exec_preparations_at_carrier_exit();
     let authority_refusals = stats.authority_refusals().unwrap_or_default();
-    let outcome = settle_kvm_pool_completion(
+    let outcome = settle_cpl0_pool_completion(
         census,
         completion,
         shutdown,
@@ -1088,7 +1325,7 @@ fn run_prepared_kvm_pool_with_debug(
         carrick_spec::syscall_census::CensusIsa::X86_64,
     ));
     report.execution_witness = Some(crate::compat::ExecutionWitness {
-        backend: "kvm-x86-cpl0".to_owned(),
+        backend: C::BACKEND_LABEL.to_owned(),
         guest_entries,
         portal_exits: portal_exits + physical_exits,
         host_forwards,
@@ -1131,7 +1368,7 @@ fn run_prepared_kvm_pool_with_debug(
             .collect(),
     });
     let (exit_code, terminating_signal, traps, fault_record, run_failure) = match outcome {
-        carrick_vmm_kvm::cpl0_boot::InitialProcessExit::OwnedExit { status, exits } => {
+        crate::vcpu_loop::executor::cpl0::InitialProcessExit::OwnedExit { status, exits } => {
             let signal = status.term_signal().map(i32::from);
             (
                 signal.map_or(status.raw() >> 8, |signal| 128 + signal),
@@ -1141,13 +1378,13 @@ fn run_prepared_kvm_pool_with_debug(
                 None,
             )
         }
-        carrick_vmm_kvm::cpl0_boot::InitialProcessExit::RunFailed { cause, exits } => {
+        crate::vcpu_loop::executor::cpl0::InitialProcessExit::RunFailed { cause, exits } => {
             (125, None, exits, None, Some(cause))
         }
-        carrick_vmm_kvm::cpl0_boot::InitialProcessExit::Exited { code, exits } => {
+        crate::vcpu_loop::executor::cpl0::InitialProcessExit::Exited { code, exits } => {
             (code, None, exits, None, None)
         }
-        carrick_vmm_kvm::cpl0_boot::InitialProcessExit::Fault { record, exits } => {
+        crate::vcpu_loop::executor::cpl0::InitialProcessExit::Fault { record, exits } => {
             if record.cs & 3 != 3 {
                 return Err(
                     RuntimeError::Unsupported(format!("CPL0 kernel fault: {record:?}")).into(),
@@ -1169,7 +1406,7 @@ fn run_prepared_kvm_pool_with_debug(
         // The cause names the kernel site that raised it (#2853).
         stderr.extend_from_slice(format!("carrick: run failed: {cause}\n").as_bytes());
     }
-    Ok(PreparedKvmPoolOutcome {
+    Ok(PreparedCpl0PoolOutcome {
         run: RunResult {
             exit_code,
             terminating_signal,
@@ -1664,7 +1901,7 @@ fn prepare_host_backend(
         record_detached_scratch(id, scratch);
     }
 
-    let mut dispatcher = if plan.page.backend == ExecutionBackend::KvmX86Cpl0 {
+    let mut dispatcher = if plan.page.backend.is_x86_cpl0() {
         SyscallDispatcher::with_prepared_launch(
             Arc::clone(&plan.network),
             plan.host_resolver.as_ref(),
@@ -1718,7 +1955,7 @@ fn prepare_memory_backend(
 ) -> Result<(SyscallDispatcher, carrick_vfs::rootfs::RootFs), RuntimeError> {
     let rootfs = carrick_vfs::rootfs::RootFs::from_layer_paths(&layer_paths(spec))
         .map_err(|e| RuntimeError::FsBackend(anyhow::anyhow!("failed to compose rootfs: {e}")))?;
-    let mut dispatcher = if plan.page.backend == ExecutionBackend::KvmX86Cpl0 {
+    let mut dispatcher = if plan.page.backend.is_x86_cpl0() {
         let mut dispatcher = SyscallDispatcher::with_prepared_launch(
             Arc::clone(&plan.network),
             plan.host_resolver.as_ref(),
@@ -1939,7 +2176,7 @@ fn prepare_with_lease(
     };
 
     #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-    let kvm_debug = if plan.page.backend == ExecutionBackend::KvmX86Cpl0 {
+    let kvm_debug = if plan.page.backend.is_x86_cpl0() {
         install_kvm_debug_server(
             &dispatcher,
             &dispatcher.container().launch().carrier_scope_id,
@@ -2077,7 +2314,7 @@ impl PreparedRun {
             feature = "platform-linux",
             target_arch = "x86_64"
         ))]
-        let run = if backend == ExecutionBackend::KvmX86Cpl0 {
+        let run = if backend.is_x86_cpl0() {
             classify_run_outcome(
                 (|| {
                     let dispatcher = dispatcher;
@@ -2133,116 +2370,60 @@ impl PreparedRun {
                             )
                         },
                     )?;
-                    let extent_bytes =
-                        carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::initial_extent_bytes_for(
-                            &image, &argv, &env,
-                        )?;
-                    let mut machine =
-                        carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::boot_production_with_topology(
-                            // This per-VM facade owns only physical inventory/ID
-                            // custody. CPL0 retains Linux process and MM semantics.
-                            Arc::new(carrick_kernel::kernel::FrameInventoryAuthority::new())
-                                .physical_projection(Arc::new(
-                                    carrick_kernel::kernel::ObjectIdRegistry::new(),
-                                )),
-                            extent_bytes,
-                            carrick_kernel::kernel::continuation::ipc::host_window_backing(
-                                &dispatcher,
-                            ),
-                            carrier.kvm_x86_topology(),
-                        )?;
-                    {
-                        let owner = root_context.kernel().ipc().map_err(|e| {
-                            RuntimeError::Unsupported(format!("x86 IPC authority: {e:?}"))
-                        })?;
-                        root_context
-                            .resources()
-                            .files()
-                            .publish_ipc(
-                                owner,
-                                carrick_kernel::kernel::objects::IpcTableMapBinding::Retained(
-                                    machine.ipc_table_map()?,
-                                ),
+                    let extent_bytes = carrick_x86_cpl0_host::cpl0_boot::initial_extent_bytes_for(
+                        &image, &argv, &env,
+                    )?;
+                    // This per-VM facade owns only physical inventory/ID
+                    // custody. CPL0 retains Linux process and MM semantics.
+                    let frame_inventory =
+                        Arc::new(carrick_kernel::kernel::FrameInventoryAuthority::new())
+                            .physical_projection(Arc::new(
+                                carrick_kernel::kernel::ObjectIdRegistry::new(),
+                            ));
+                    let ipc =
+                        carrick_kernel::kernel::continuation::ipc::host_window_backing(&dispatcher);
+                    match backend {
+                        ExecutionBackend::KvmX86Cpl0 => {
+                            let machine =
+                                carrick_vmm_kvm::cpl0_boot::Cpl0Carrier::boot_production_with_topology(
+                                    frame_inventory,
+                                    extent_bytes,
+                                    ipc,
+                                    carrier.kvm_x86_topology(),
+                                )?;
+                            let kernel_stats = machine.kernel_stats().ok();
+                            run_prepared_x86_cpl0_carrier(
+                                machine,
+                                kernel_stats,
+                                &image,
+                                &argv,
+                                &env,
+                                root_context,
+                                dispatcher,
+                                max_traps,
+                                kvm_debug,
                             )
-                            .map_err(|e| {
-                                RuntimeError::Unsupported(format!("x86 IPC publication: {e:?}"))
-                            })?;
+                        }
+                        ExecutionBackend::SoftX86Cpl0 => {
+                            let machine = carrick_vmm_soft::SoftCarrier::boot_production(
+                                frame_inventory,
+                                extent_bytes,
+                                ipc,
+                            )?;
+                            run_prepared_x86_cpl0_carrier(
+                                machine,
+                                None,
+                                &image,
+                                &argv,
+                                &env,
+                                root_context,
+                                dispatcher,
+                                max_traps,
+                                kvm_debug,
+                            )
+                        }
+                        ExecutionBackend::HvfAarch64 => unreachable!("guarded by is_x86_cpl0()"),
                     }
-                    root_context
-                        .kernel()
-                        .bind_initial_birth_source(machine.birth_serial_source()?)
-                        .map_err(|error| {
-                            RuntimeError::Unsupported(format!(
-                                "bind initial x86 carrier birth source: {error}"
-                            ))
-                        })?;
-                    machine.bind_initial_task_identity(
-                        carrick_vmm_kvm::cpl0_boot::InitialTaskBinding {
-                            task: root_context.task().key(),
-                            mm: carrick_hal::MmGeneration::new(
-                                root_context.shared().mm().id().nonzero(),
-                            ),
-                            thread: carrick_sched_core::ThreadIdentity {
-                                tid: carrick_el1_abi::El1TaskId::from_linux_tid(
-                                    root_context.thread().key().tid.raw(),
-                                )
-                                .raw(),
-                                serial: root_context.thread().key().serial.raw(),
-                                mm: 0,
-                                file_table: root_context.resources().files().id().raw(),
-                                generation:
-                                    carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL
-                                        .raw(),
-                                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                                affinity: 3,
-                                lifecycle_page: 0,
-                                control_slot: 0,
-                            },
-                            visible: carrick_vmm_kvm::cpl0_boot::VisibleRootIdentity::of_namespace(
-                                carrick_kernel::namespace::pid::ns_visible_task_pid(
-                                    root_context.task(),
-                                ),
-                                carrick_kernel::namespace::pid::ns_visible_thread_tid(
-                                    root_context.thread(),
-                                ),
-                            )
-                            .ok_or_else(|| {
-                                RuntimeError::Unsupported(
-                                    "x86 run root has no PID-namespace identity".into(),
-                                )
-                            })?,
-                        },
-                    )?;
-                    let limits = carrick_vmm_kvm::cpl0_boot::InitialReservationLimits {
-                        address: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::As),
-                        data: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::Data),
-                    };
-                    let container = root_context.task().container();
-                    let clock = container.clock();
-                    let native_realtime_delta = (!clock.is_frozen()
-                        && !clock.is_scaled()
-                        && !clock.is_deterministic()
-                        && carrick_kernel::vdso_policy::raw_clock_fast_path_allowed_for_debug())
-                    .then(|| clock.realtime_offset_ns());
-                    machine.load_guest_mm_for_clock(
-                        &image,
-                        &argv,
-                        &env,
-                        limits,
-                        native_realtime_delta,
-                    )?;
-                    run_prepared_kvm_pool_with_debug(
-                        machine,
-                        root_context,
-                        dispatcher,
-                        max_traps,
-                        kvm_debug,
-                        #[cfg(feature = "kvm-pool-test-control")]
-                        KvmPoolTestControl::default(),
-                        None,
-                    )
-                    .map_err(|failure| failure.error)
-                    .map(|outcome| outcome.run)
                 })(),
                 "failed to run x86 image",
             )
@@ -2527,6 +2708,7 @@ mod tests {
             },
             platform: BackendCapabilities::current().host_isa,
             exec_backend: ExecBackendRequest::HvPatch,
+            vcpu: carrick_spec::VcpuBackendRequest::Auto,
         }
     }
 
@@ -2848,14 +3030,18 @@ mod tests {
     #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     #[test]
     fn settle_kvm_pool_completion_preserves_original_error_and_reports_drain_error_on_success() {
+        use crate::vcpu_loop::executor::cpl0::InitialProcessExit;
         use carrick_hal::TrapError;
-        use carrick_vmm_kvm::cpl0_boot::InitialProcessExit;
+        let settle = super::settle_cpl0_pool_completion::<
+            carrick_vmm_kvm::carrier_cpu::KvmCpuIo,
+            carrick_vmm_kvm::KvmVm,
+        >;
 
         let stats = crate::vcpu_loop::executor::cpl0::Cpl0ForwardStats::default();
         let exited = || Ok(Ok(InitialProcessExit::Exited { code: 0, exits: 1 }));
 
         // Success path reports drain failure as before.
-        let err = super::settle_kvm_pool_completion(
+        let err = settle(
             Ok(()),
             exited(),
             Ok(()),
@@ -2869,7 +3055,7 @@ mod tests {
         assert!(err.error.to_string().contains("drain boom"), "{err:?}");
 
         // Each of the 4 Err exits keeps its original error even when drain fails too.
-        let census_err = super::settle_kvm_pool_completion(
+        let census_err = settle(
             Err(std::io::Error::other("census broken")),
             exited(),
             Ok(()),
@@ -2888,7 +3074,7 @@ mod tests {
             "{census_msg}"
         );
 
-        let recv_err = super::settle_kvm_pool_completion(
+        let recv_err = settle(
             Ok(()),
             Err(std::sync::mpsc::RecvError),
             Ok(()),
@@ -2907,7 +3093,7 @@ mod tests {
             "{recv_msg}"
         );
 
-        let run_err = super::settle_kvm_pool_completion(
+        let run_err = settle(
             Ok(()),
             Ok(Err("worker died".into())),
             Ok(()),
@@ -2926,7 +3112,7 @@ mod tests {
             "{run_msg}"
         );
 
-        let shutdown_err = super::settle_kvm_pool_completion(
+        let shutdown_err = settle(
             Ok(()),
             exited(),
             Err("join failed".into()),

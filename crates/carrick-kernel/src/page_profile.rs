@@ -1,7 +1,9 @@
 //! Backend selection + page-geometry plumbing for a run.
 
 use crate::run_result::RuntimeError;
-use carrick_spec::{BackendCapabilities, ExecBackendRequest, HostOs, Platform, RunSpec};
+use carrick_spec::{
+    BackendCapabilities, ExecBackendRequest, HostOs, Platform, RunSpec, VcpuBackendRequest,
+};
 
 pub use carrick_mem::page_geometry::DEFAULT_LINUX_PAGE_SIZE;
 pub use carrick_mem::page_geometry::{
@@ -20,6 +22,13 @@ pub struct ExecutionPlan {
 pub enum ExecutionBackend {
     HvfAarch64,
     KvmX86Cpl0,
+    SoftX86Cpl0,
+}
+
+impl ExecutionBackend {
+    pub const fn is_x86_cpl0(self) -> bool {
+        matches!(self, Self::KvmX86Cpl0 | Self::SoftX86Cpl0)
+    }
 }
 
 #[cfg_attr(
@@ -30,7 +39,9 @@ pub fn resolve_execution_plan(spec: &RunSpec) -> Result<ExecutionPlan, RuntimeEr
     resolve_execution_plan_for_request_for_host(
         spec.platform,
         spec.exec_backend,
+        spec.vcpu,
         BackendCapabilities::current(),
+        host_kvm_device_present(),
         host_page_size(),
     )
 }
@@ -42,7 +53,9 @@ pub fn resolve_execution_plan_for_request(
     resolve_execution_plan_for_request_for_host(
         platform,
         exec_backend,
+        VcpuBackendRequest::Auto,
         BackendCapabilities::current(),
+        host_kvm_device_present(),
         host_page_size(),
     )
 }
@@ -51,20 +64,44 @@ pub fn resolve_execution_plan_for_request(
 fn resolve_execution_plan_for_host(
     spec: &RunSpec,
     host_caps: BackendCapabilities,
+    kvm_device_present: bool,
     host_page_size: u64,
 ) -> Result<ExecutionPlan, RuntimeError> {
     resolve_execution_plan_for_request_for_host(
         spec.platform,
         spec.exec_backend,
+        spec.vcpu,
         host_caps,
+        kvm_device_present,
         host_page_size,
     )
+}
+
+/// Auto chooses soft ONLY for absent hypervisor capability (`ENOENT` on
+/// `/dev/kvm`), never after a permission, busy, or other hardware error
+/// (#1486, `docs/design/soft-x86-cpl0-bringup.md`).
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn kvm_device_present_from_metadata<T>(metadata: std::io::Result<T>) -> bool {
+    !matches!(metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn host_kvm_device_present() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        kvm_device_present_from_metadata(std::fs::metadata("/dev/kvm"))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        false
+    }
 }
 
 fn resolve_execution_plan_for_request_for_host(
     platform: Platform,
     exec_backend: ExecBackendRequest,
+    vcpu: VcpuBackendRequest,
     host_caps: BackendCapabilities,
+    kvm_device_present: bool,
     _host_page_size: u64,
 ) -> Result<ExecutionPlan, RuntimeError> {
     match exec_backend {
@@ -73,8 +110,19 @@ fn resolve_execution_plan_for_request_for_host(
                 && host_caps.host_isa == Platform::Amd64
                 && platform == Platform::Amd64
             {
+                let backend = match vcpu {
+                    VcpuBackendRequest::Hardware => ExecutionBackend::KvmX86Cpl0,
+                    VcpuBackendRequest::Soft => ExecutionBackend::SoftX86Cpl0,
+                    VcpuBackendRequest::Auto => {
+                        if kvm_device_present {
+                            ExecutionBackend::KvmX86Cpl0
+                        } else {
+                            ExecutionBackend::SoftX86Cpl0
+                        }
+                    }
+                };
                 return Ok(ExecutionPlan {
-                    backend: ExecutionBackend::KvmX86Cpl0,
+                    backend,
                     page_geometry: PageGeometry {
                         host_page_size: DEFAULT_LINUX_PAGE_SIZE,
                         linux_page_size: DEFAULT_LINUX_PAGE_SIZE,
@@ -91,6 +139,11 @@ fn resolve_execution_plan_for_request_for_host(
                     "hvpatch requires macOS/AArch64 host and AArch64 guest; got host={:?}/{:?} guest={platform:?}",
                     host_caps.host_os, host_caps.host_isa
                 )));
+            }
+            if vcpu == VcpuBackendRequest::Soft {
+                return Err(RuntimeError::Unsupported(
+                    "soft vCPU is not wired to production macOS/AArch64 runs yet".into(),
+                ));
             }
             Ok(ExecutionPlan {
                 backend: ExecutionBackend::HvfAarch64,
@@ -128,6 +181,14 @@ mod tests {
         platform: carrick_spec::Platform,
         exec_backend: ExecBackendRequest,
     ) -> RunSpec {
+        spec_with_platform_and_vcpu(platform, exec_backend, VcpuBackendRequest::Auto)
+    }
+
+    fn spec_with_platform_and_vcpu(
+        platform: carrick_spec::Platform,
+        exec_backend: ExecBackendRequest,
+        vcpu: VcpuBackendRequest,
+    ) -> RunSpec {
         RunSpec {
             arm_ring_first: Default::default(),
             process: carrick_spec::ProcessSpec {
@@ -162,6 +223,7 @@ mod tests {
             },
             platform,
             exec_backend,
+            vcpu,
         }
     }
 
@@ -178,6 +240,7 @@ mod tests {
         let plan = resolve_execution_plan_for_host(
             &spec(ExecBackendRequest::HvPatch),
             caps(HostOs::Macos, Platform::Aarch64),
+            false,
             DARWIN_NATIVE_PAGE_SIZE,
         )
         .expect("macOS/AArch64 hvpatch plan");
@@ -193,6 +256,7 @@ mod tests {
         let plan = resolve_execution_plan_for_host(
             &spec_with_platform(Platform::Amd64, ExecBackendRequest::HvPatch),
             caps(HostOs::Linux, Platform::Amd64),
+            true,
             DEFAULT_LINUX_PAGE_SIZE,
         )
         .expect("Linux x86_64 shared CPL0 plan");
@@ -200,6 +264,78 @@ mod tests {
         assert_eq!(plan.page_geometry.linux_page_size, DEFAULT_LINUX_PAGE_SIZE);
         assert_eq!(plan.page_geometry.native_profile, None);
         assert_eq!(plan.backend, ExecutionBackend::KvmX86Cpl0);
+    }
+
+    #[test]
+    fn linux_amd64_vcpu_selection_respects_hardware_soft_and_auto() {
+        let linux_amd64 = caps(HostOs::Linux, Platform::Amd64);
+        // Explicit soft selects SoftX86Cpl0 even when /dev/kvm is present.
+        let soft = resolve_execution_plan_for_host(
+            &spec_with_platform_and_vcpu(
+                Platform::Amd64,
+                ExecBackendRequest::HvPatch,
+                VcpuBackendRequest::Soft,
+            ),
+            linux_amd64,
+            true,
+            DEFAULT_LINUX_PAGE_SIZE,
+        )
+        .expect("soft vCPU plan");
+        assert_eq!(soft.backend, ExecutionBackend::SoftX86Cpl0);
+
+        // Explicit hardware selects KvmX86Cpl0 even when /dev/kvm is absent.
+        let hardware = resolve_execution_plan_for_host(
+            &spec_with_platform_and_vcpu(
+                Platform::Amd64,
+                ExecBackendRequest::HvPatch,
+                VcpuBackendRequest::Hardware,
+            ),
+            linux_amd64,
+            false,
+            DEFAULT_LINUX_PAGE_SIZE,
+        )
+        .expect("hardware vCPU plan");
+        assert_eq!(hardware.backend, ExecutionBackend::KvmX86Cpl0);
+
+        // Auto selects SoftX86Cpl0 ONLY when /dev/kvm is absent (ENOENT).
+        let auto_absent = resolve_execution_plan_for_host(
+            &spec_with_platform_and_vcpu(
+                Platform::Amd64,
+                ExecBackendRequest::HvPatch,
+                VcpuBackendRequest::Auto,
+            ),
+            linux_amd64,
+            kvm_device_present_from_metadata::<()>(Err(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            ))),
+            DEFAULT_LINUX_PAGE_SIZE,
+        )
+        .expect("auto without /dev/kvm selects soft");
+        assert_eq!(auto_absent.backend, ExecutionBackend::SoftX86Cpl0);
+
+        // Auto NEVER falls back to soft after a permission or other open error.
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::ResourceBusy,
+            std::io::ErrorKind::Other,
+        ] {
+            let auto_err = resolve_execution_plan_for_host(
+                &spec_with_platform_and_vcpu(
+                    Platform::Amd64,
+                    ExecBackendRequest::HvPatch,
+                    VcpuBackendRequest::Auto,
+                ),
+                linux_amd64,
+                kvm_device_present_from_metadata::<()>(Err(std::io::Error::from(kind))),
+                DEFAULT_LINUX_PAGE_SIZE,
+            )
+            .expect("auto keeps KVM on non-ENOENT metadata error");
+            assert_eq!(
+                auto_err.backend,
+                ExecutionBackend::KvmX86Cpl0,
+                "auto must not fall back to soft on {kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -212,6 +348,7 @@ mod tests {
             let error = resolve_execution_plan_for_host(
                 &spec_with_platform(guest, ExecBackendRequest::HvPatch),
                 caps(host_os, host_isa),
+                false,
                 DARWIN_NATIVE_PAGE_SIZE,
             )
             .expect_err("hvpatch must be scoped to macOS/AArch64 host and guest");
