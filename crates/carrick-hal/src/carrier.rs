@@ -437,7 +437,10 @@ mod tests {
             fn write_image(&mut self, _: &()) -> Result<(), crate::TrapError> {
                 Ok(())
             }
-            fn run(&mut self, armed: &ArmedKick<Self>) -> Result<crate::VcpuExit, crate::TrapError> {
+            fn run(
+                &mut self,
+                armed: &ArmedKick<Self>,
+            ) -> Result<crate::VcpuExit, crate::TrapError> {
                 let kick = armed.kick();
                 if let Ok(mut runs) = self.0.runs.lock() {
                     runs.push((
@@ -489,7 +492,11 @@ mod tests {
             drop(armed);
             assert_eq!(counts.disarmed.load(Ordering::SeqCst), 1);
             assert_eq!(
-                counts.runs.lock().map(|runs| runs.clone()).unwrap_or_default(),
+                counts
+                    .runs
+                    .lock()
+                    .map(|runs| runs.clone())
+                    .unwrap_or_default(),
                 vec![(1, 0), (1, 0)]
             );
         }
