@@ -6564,27 +6564,55 @@ fn arm_fork_intent_kept_across_gate_and_parent_changed_carrier_work() {
     }
 }
 
-/// Witness 7 (#3633): a marked fork encountering a wait outside `{Editor, Gate,
-/// ParentChanged/RebaseOutgrewLoan}` (`PendingEdit` here) MUST give up its
-/// intent marker and publish `Editor` before parking, so an ordinary editor can
-/// enter without deadlocking and the fork completes once `PendingEdit` clears.
+/// Witness 7 (#3633): a marked fork encountering a real `MmError::Wait(PendingEdit)`
+/// refusal through production `fork_answer` (a wait outside `{Editor, Gate,
+/// ParentChanged/RebaseOutgrewLoan}`) MUST give up its intent marker and
+/// publish `Editor` before parking on `PendingEdit`, so an ordinary editor can
+/// enter without deadlocking and the fork wakes directly from `PendingEdit`
+/// publication (no carrier-work settlement) and completes once `PendingEdit`
+/// clears.
 #[test]
 fn arm_fork_intent_given_up_before_pending_edit_wait() {
     let mut env = TwoVcpuForkFixture::new();
     let fixture = env.harness.fixture;
+    let parent_index = env.parent_index;
     let parent_mm = carrick_el1_abi::ReservationMm::new(env.parent_mm).unwrap();
 
     // 1. Mark fork intent by contending once against vCPU 0's ordinary editor.
     let held = env.ordinary_edit_slot0().unwrap();
     let _ = env.sibling_call_fork();
-    assert!(fixture.zone.spaces.has_fork_intent(env.parent_index));
+    assert!(fixture.zone.spaces.has_fork_intent(parent_index));
     drop(held);
 
-    // 2. Open a pending host reservation edit on the parent root so the fork's
-    //    rerun hits `MmError::PendingEdit` (`GiveUp` policy).
-    let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
-    let view = crate::mm_portal::test_support::nodes(fixture.region);
-    let pending = {
+    // 2. Switch the sibling back in, then install an `on_loan` hook that opens
+    //    a pending host `brk` proposal on the parent root during the fork's
+    //    stock crossing (after `prepare_mm`'s pre-loan census sees
+    //    `root.fork_ready() == true`, before `run_owner_fork_prepare` runs).
+    //    That drives a real `MmError::Wait(PendingEdit)` refusal from
+    //    `run_owner_fork_prepare` into production `fork_answer`.
+    let (on_second, mut resumed) = env.switch_in_sibling();
+    let pending_slot = Arc::new(std::sync::Mutex::new(None));
+    let pending_hook = Arc::clone(&pending_slot);
+    let fixture_address = core::ptr::from_ref(fixture) as usize;
+    let on_loan_target = if on_second {
+        &env.second.dispatch_service.crossing.on_loan
+    } else {
+        &env.harness.dispatch_service.crossing.on_loan
+    };
+    *on_loan_target.lock().unwrap() = Some(Box::new(move || {
+        let mut slot = pending_hook.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        // SAFETY: the harness leaks `fixture` for the life of the test and
+        // invokes `on_loan` synchronously on the test thread.
+        let fixture: &'static Fixture = unsafe { &*(fixture_address as *const Fixture) };
+        assert!(
+            fixture.zone.spaces.has_fork_intent(parent_index),
+            "fork must still hold its intent across the stock crossing before PendingEdit"
+        );
+        let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
+        let view = crate::mm_portal::test_support::nodes(fixture.region);
         let venue = carrick_el1::memory::reservations::RootReleaseVenue::new(
             fixture.region.table(),
             access.venue().unwrap(),
@@ -6592,7 +6620,7 @@ fn arm_fork_intent_given_up_before_pending_edit_wait() {
         .unwrap();
         let mut root = venue
             .lock_resolved(
-                env.parent_index.index(),
+                parent_index.index(),
                 parent_mm,
                 &view,
                 &carrick_el1::memory::reservations::NoRootWait,
@@ -6603,21 +6631,37 @@ fn arm_fork_intent_given_up_before_pending_edit_wait() {
         else {
             panic!("expected pending brk work");
         };
-        work
-    };
+        *slot = Some(work);
+    }));
 
-    // 3. Sibling reruns: hits PendingEdit -> MUST clear intent & publish Editor
-    //    before parking on PendingEdit.
+    // 3. Sibling reruns: `run_owner_fork_prepare` observes `!root.fork_ready()`
+    //    and returns `MmError::Wait(PendingEdit)` to `fork_answer`, which MUST
+    //    give up fork intent & publish `Editor` before parking on `PendingEdit`.
     let epoch_before = env.editor_queue_epoch();
-    let (on_second, mut resumed) = env.switch_in_sibling();
     env.rerun_sibling(on_second, &mut resumed);
+    let pending =
+        pending_slot.lock().unwrap().take().expect(
+            "on_loan must have planted the pending host brk proposal during stock crossing",
+        );
     assert!(matches!(
         fixture.zone.record(env.sibling).claim(),
         carrick_sched_core::Claim::Parked { .. }
     ));
+    let task = if on_second {
+        env.second.task
+    } else {
+        env.harness.task
+    };
     assert!(
-        fixture.zone.spaces.is_editor_word_clear(env.parent_index),
-        "PendingEdit wait must give up fork intent before parking (red under KeepsIntentAcrossOtherWait)"
+        task.service_notice
+            .take()
+            .expect("readable service notice")
+            .is_none(),
+        "MmError::Wait(PendingEdit) must park on PendingEdit, not publish CarrierDemand::Work"
+    );
+    assert!(
+        fixture.zone.spaces.is_editor_word_clear(parent_index),
+        "PendingEdit wait must give up fork intent before parking (red under PendingEdit -> Keep)"
     );
     assert!(
         env.editor_queue_epoch() > epoch_before,
@@ -6630,7 +6674,11 @@ fn arm_fork_intent_given_up_before_pending_edit_wait() {
         .expect("ordinary editor must not deadlock behind a PendingEdit waiter");
     drop(editor);
 
-    // 5. Complete the pending proposal on parent root -> wakes sibling -> fork succeeds.
+    // 5. Complete the pending proposal on parent root and publish `PendingEdit`:
+    //    wakes sibling directly from the `PendingEdit` wait queue (no carrier-work
+    //    settlement) and the fork succeeds.
+    let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
+    let view = crate::mm_portal::test_support::nodes(fixture.region);
     {
         let venue = carrick_el1::memory::reservations::RootReleaseVenue::new(
             fixture.region.table(),
@@ -6639,7 +6687,7 @@ fn arm_fork_intent_given_up_before_pending_edit_wait() {
         .unwrap();
         let mut root = venue
             .lock_resolved(
-                env.parent_index.index(),
+                parent_index.index(),
                 parent_mm,
                 &view,
                 &carrick_el1::memory::reservations::NoRootWait,
@@ -6671,7 +6719,14 @@ fn arm_fork_intent_given_up_before_pending_edit_wait() {
                 .reserve(carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit),
         );
     }
-    env.settle_sibling_carrier_work(on_second);
+    assert!(
+        matches!(
+            fixture.zone.record(env.sibling).claim(),
+            carrick_sched_core::Claim::Queued { .. }
+        ),
+        "publishing SpaceWaitCause::PendingEdit must directly wake the parked fork (not carrier work), got {:?}",
+        fixture.zone.record(env.sibling).claim()
+    );
     let (on_second, mut resumed) = env.switch_in_sibling();
     env.rerun_sibling(on_second, &mut resumed);
     assert!(
@@ -6679,7 +6734,7 @@ fn arm_fork_intent_given_up_before_pending_edit_wait() {
         "fork after PendingEdit completion must succeed, got {}",
         resumed.x[0] as i64
     );
-    assert!(fixture.zone.spaces.is_editor_word_clear(env.parent_index));
+    assert!(fixture.zone.spaces.is_editor_word_clear(parent_index));
 }
 
 /// Witness 8 (#3633, Binding Amendment 2): every exit path of a marked forker
