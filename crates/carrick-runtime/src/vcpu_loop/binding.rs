@@ -8013,7 +8013,7 @@ mod tests {
                     ),
                     carrick_el1_abi::HostClaim::Claimed
                 );
-                crate::test_host_globals::with_test_zone(zone, || {
+                crate::host_globals_tests::with_test_zone(zone, || {
                     carrick_kernel::el1_zone::hand_back(&[record]);
                 });
                 let carrick_el1_abi::Claim::Queued {
@@ -8044,7 +8044,7 @@ mod tests {
             page.publish_exit_wait(carrick_core_abi::EntryMmKey::from_raw(mm), 0x9900);
             // This is the existing runtime batch, not a duplicate wake algorithm.
             assert_eq!(
-                crate::test_host_globals::with_test_zone(zone, || kernel
+                crate::host_globals_tests::with_test_zone(zone, || kernel
                     .wake_native_terminal_members(&root)
                     .unwrap()),
                 1
@@ -8411,7 +8411,7 @@ mod tests {
         );
         let host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
-        crate::test_host_globals::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
+        crate::host_globals_tests::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
             retry_thread_exit_terminal_save(Some(&region));
         });
     }
@@ -9410,7 +9410,7 @@ mod tests {
         let region = carrick_test_support::TestEl1Region::zeroed();
         let host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let _published = host_globals.publish_el1_region(region.as_ptr());
-        crate::test_host_globals::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
+        crate::host_globals_tests::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
             let lower = tempfile::tempdir().unwrap();
             std::fs::create_dir(lower.path().join("stdlib")).unwrap();
             std::fs::write(lower.path().join("stdlib/module.py"), b"").unwrap();
@@ -10027,7 +10027,7 @@ mod tests {
         let region = carrick_test_support::TestEl1Region::zeroed();
         let host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let _published = host_globals.publish_el1_region(region.as_ptr());
-        crate::test_host_globals::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
+        crate::host_globals_tests::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
             let dispatcher = SyscallDispatcher::new();
             let (runtime, scheduler, kernel, root, process, generation) =
                 test_carrier_graph_with_dispatcher!(72_759, dispatcher);
@@ -10470,7 +10470,7 @@ mod tests {
 
         let host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             let frame = carrick_hal::RawSyscall {
                 current_guest_sp: None,
                 number: carrick_abi::CanonicalNr(435),
@@ -10712,7 +10712,7 @@ mod tests {
         let host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let _published = host_globals.publish_el1_region(region.as_ptr());
         let zone = carrick_el1_abi::zone_tables().unwrap();
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             let clock = Arc::new(ClockDomain::deterministic(
                 std::time::SystemTime::UNIX_EPOCH,
             ));
@@ -11600,7 +11600,7 @@ mod tests {
             )
         );
         let zone: &'static carrick_el1_abi::ZoneTables = region.zone();
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             let pool = carrick_el1_abi::cow_grant_pool_host().unwrap();
             let index = zone
                 .spaces

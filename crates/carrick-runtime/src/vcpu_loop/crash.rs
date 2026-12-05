@@ -1881,7 +1881,7 @@ pub(crate) mod tests {
         )
         .lower(index);
         assert_eq!(zone.spaces.gate(index), 0);
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             assert!(
                 carrick_kernel::kernel::mm_occupancy::bind_test_zone_space_gate(
                     root.shared().mm().id(),
@@ -1944,7 +1944,7 @@ pub(crate) mod tests {
         let fixture = core_gate_fixture(70_280);
         let mut engine = fixture.engine();
         let zone = fixture.zone;
-        let prepared = crate::test_host_globals::with_test_zone(zone, || {
+        let prepared = crate::host_globals_tests::with_test_zone(zone, || {
             fixture
                 .state
                 .capture_core_for_publication(&fixture.kernel, &mut engine, fixture.fatal)
@@ -1974,7 +1974,7 @@ pub(crate) mod tests {
         let mut engine = fixture.engine();
         engine.staged_page = Some(fixture.target);
         let zone = fixture.zone;
-        let result = crate::test_host_globals::with_test_zone(zone, || {
+        let result = crate::host_globals_tests::with_test_zone(zone, || {
             fixture
                 .state
                 .capture_core_for_publication(&fixture.kernel, &mut engine, fixture.fatal)
@@ -2047,7 +2047,7 @@ pub(crate) mod tests {
         };
         let zone = fixture.zone;
         let capture = |engine: &mut CrashCaptureTestEngine| {
-            crate::test_host_globals::with_test_zone(zone, || {
+            crate::host_globals_tests::with_test_zone(zone, || {
                 fixture
                     .state
                     .capture_core_for_publication(&fixture.kernel, engine, fixture.fatal)
