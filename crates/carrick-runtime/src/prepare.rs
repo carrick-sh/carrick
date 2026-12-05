@@ -636,6 +636,10 @@ pub enum KvmInjectedExecutorDeath {
     /// The executor dies right after sealing an exec row (before the guest
     /// resumes to adopt it), leaving the sealed row live at carrier exit.
     AfterExecSealed,
+    /// The idle peer's guest idle skips its arm, so the pool reaches the idle
+    /// lane unarmed: the lane must refuse that entry, and the refusal is the
+    /// worker's death (#3669).
+    IdlePeerUnarmedEntry,
 }
 
 /// Which off-loaded-root CPL0 boundary a test-control probe should kick (#2962).

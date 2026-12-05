@@ -1671,9 +1671,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
         self.physical.publish_retained_slots()?;
         // The pool arms every idle wait (`arm_guest_idle`) before its final
         // runnable check; an unarmed idle entry could lose that kick.
-        let armed = self.idle_armed.as_ref().ok_or_else(|| {
-            TrapError::Hypervisor("idle CPL0 peer entered without an armed kick".into())
-        })?;
+        let armed = self.idle_armed.as_ref().ok_or(TrapError::ArmedKickRefused(
+            carrick_hal::ArmRefusal::Unarmed,
+        ))?;
         match self.physical.run_idle_peer(armed)? {
             exit @ CarrierRunExit::PhysicalDoorbell { port, .. } => {
                 let kernel = self.scheduler.kernel();
@@ -1992,6 +1992,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> PersistentExecutor for Cpl0Persisten
         // Retire an earlier token first: its drop must not land after the
         // new arm.
         self.idle_armed = None;
+        #[cfg(feature = "kvm-pool-test-control")]
+        if self.injected_death
+            == Some(crate::prepare::KvmInjectedExecutorDeath::IdlePeerUnarmedEntry)
+        {
+            return Ok(());
+        }
         if self.physical.is_idle_peer_slot() {
             self.idle_armed = Some(self.physical.arm_idle_kick(&self.idle_kick)?);
         }

@@ -264,6 +264,8 @@ pub enum ArmRefusal {
     /// The token armed a different CPU; entering this one would run it
     /// unarmed.
     ForeignCpu,
+    /// An executor lane reached its entry holding no live token.
+    Unarmed,
 }
 
 /// One CPU's arm state. The CPU owns it and shares it only with its live
@@ -300,6 +302,15 @@ impl Default for ArmCell {
 /// # use carrick_hal::carrier::KickCustody;
 /// fn disarm_live<C: carrick_hal::CarrierCpu>(kick: &C::Kick) {
 ///     C::disarm_run_kick(kick, KickCustody { _sealed: () });
+/// }
+/// ```
+///
+/// The review's mutant B3 (#3669): disarming a live token's kick before its
+/// entry, through the pre-custody signature.
+///
+/// ```compile_fail,E0061
+/// fn disarm_before_entry<C: carrick_hal::CarrierCpu>(armed: &carrick_hal::ArmedKick<C>) {
+///     C::disarm_run_kick(armed.kick());
 /// }
 /// ```
 ///
