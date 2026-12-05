@@ -578,9 +578,10 @@ fn append_result_check(code: &mut Vec<u8>, failures: &mut Vec<usize>, expected: 
 /// the successor; the real vCPU save then captures the successor's MM and
 /// ASID generation. A predecessor that still owns its terminal role, and a
 /// repeat retarget of the already-loaded successor, are both refused.
-/// A lease generation the loaded task does not hold (one past it, or the
-/// predecessor's older generation once the successor is loaded) is refused
-/// as a lost predecessor and leaves the loaded and root custody in place.
+/// The witness preempts the loaded root once first, so its lease rolls to a
+/// new generation (#3654). A lease generation the loaded root does not hold
+/// (one past it, or the older one its preemption rolled past) is refused as
+/// a lost predecessor and leaves the loaded and root custody in place.
 #[test]
 fn production_root_exec_retargets_the_loaded_kvm_executor() {
     // exit_group(0); the witness never enters the guest root.
