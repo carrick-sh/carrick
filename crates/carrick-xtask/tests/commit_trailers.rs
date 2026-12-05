@@ -363,8 +363,9 @@ fn cli_check_range_invalid_range_fails() {
     assert!(res.is_err(), "check-range must fail on non-existent refs");
 }
 
+#[allow(clippy::expect_used)]
 fn init_temp_repo() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create temp repo");
     let run_git = |args: &[&str]| {
         let output = std::process::Command::new("git")
             .args(args)
@@ -373,7 +374,7 @@ fn init_temp_repo() -> tempfile::TempDir {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .output()
-            .unwrap();
+            .expect("spawn git");
         assert!(
             output.status.success(),
             "git {:?} failed: {}",
@@ -385,7 +386,7 @@ fn init_temp_repo() -> tempfile::TempDir {
     run_git(&["config", "user.name", "Test User"]);
     run_git(&["config", "user.email", "test@example.com"]);
     run_git(&["config", "commit.gpgSign", "false"]);
-    std::fs::write(dir.path().join("README.md"), "base\n").unwrap();
+    std::fs::write(dir.path().join("README.md"), "base\n").expect("write README.md");
     run_git(&["add", "README.md"]);
     run_git(&[
         "commit",
@@ -396,8 +397,9 @@ fn init_temp_repo() -> tempfile::TempDir {
     dir
 }
 
+#[allow(clippy::expect_used)]
 fn commit_subject(repo: &std::path::Path, file: &str, subject: &str) {
-    std::fs::write(repo.join(file), format!("{subject}\n")).unwrap();
+    std::fs::write(repo.join(file), format!("{subject}\n")).expect("write commit fixture file");
     for args in [
         vec!["add", file],
         vec![
@@ -416,7 +418,7 @@ fn commit_subject(repo: &std::path::Path, file: &str, subject: &str) {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .output()
-            .unwrap();
+            .expect("spawn git");
         assert!(
             output.status.success(),
             "git {:?} failed: {}",
@@ -444,7 +446,7 @@ fn cli_check_range_rejects_wip_and_revert_commits() {
             [
                 "carrick-xtask",
                 "--root",
-                repo.path().to_str().unwrap(),
+                repo.path().to_str().expect("utf-8 repo path"),
                 "commit-trailers",
                 "check-range",
                 "HEAD~1..HEAD",
@@ -477,7 +479,7 @@ fn cli_check_range_rejects_wip_and_revert_pr_title_and_accepts_clean() {
             [
                 "carrick-xtask",
                 "--root",
-                repo.path().to_str().unwrap(),
+                repo.path().to_str().expect("utf-8 repo path"),
                 "commit-trailers",
                 "check-range",
                 "HEAD~1..HEAD",
@@ -485,11 +487,11 @@ fn cli_check_range_rejects_wip_and_revert_pr_title_and_accepts_clean() {
             ],
             &mut out,
         );
-        assert!(
-            res.is_err(),
-            "check-range must reject PR title '{bad_title}', got Ok"
-        );
-        let err = res.unwrap_err().to_string();
+        let err = res
+            .expect_err(&format!(
+                "check-range must reject PR title '{bad_title}', got Ok"
+            ))
+            .to_string();
         assert!(
             err.contains("PR title"),
             "error should identify PR title violation: {err}"
@@ -501,7 +503,7 @@ fn cli_check_range_rejects_wip_and_revert_pr_title_and_accepts_clean() {
         [
             "carrick-xtask",
             "--root",
-            repo.path().to_str().unwrap(),
+            repo.path().to_str().expect("utf-8 repo path"),
             "commit-trailers",
             "check-range",
             "HEAD~1..HEAD",
@@ -525,23 +527,23 @@ fn cli_check_range_reads_pr_title_from_github_event_path() {
         "wip(salvage): uncommitted work from worker",
         "Revert \"feat(core): something\"",
     ] {
-        let mut event = NamedTempFile::new().unwrap();
+        let mut event = NamedTempFile::new().expect("create event file");
         serde_json::to_writer(
             &mut event,
             &serde_json::json!({ "pull_request": { "title": bad_title } }),
         )
-        .unwrap();
+        .expect("write event json");
         let output = std::process::Command::new(bin)
             .args([
                 "--root",
-                repo.path().to_str().unwrap(),
+                repo.path().to_str().expect("utf-8 repo path"),
                 "commit-trailers",
                 "check-range",
                 "HEAD~1..HEAD",
             ])
             .env("GITHUB_EVENT_PATH", event.path())
             .output()
-            .unwrap();
+            .expect("run carrick-xtask");
         assert!(
             !output.status.success(),
             "check-range must reject GITHUB_EVENT_PATH PR title '{bad_title}'"
@@ -553,23 +555,23 @@ fn cli_check_range_reads_pr_title_from_github_event_path() {
         );
     }
 
-    let mut clean_event = NamedTempFile::new().unwrap();
+    let mut clean_event = NamedTempFile::new().expect("create clean event file");
     serde_json::to_writer(
         &mut clean_event,
         &serde_json::json!({ "pull_request": { "title": "chore(ci): mechanical hygiene" } }),
     )
-    .unwrap();
+    .expect("write clean event json");
     let ok = std::process::Command::new(bin)
         .args([
             "--root",
-            repo.path().to_str().unwrap(),
+            repo.path().to_str().expect("utf-8 repo path"),
             "commit-trailers",
             "check-range",
             "HEAD~1..HEAD",
         ])
         .env("GITHUB_EVENT_PATH", clean_event.path())
         .output()
-        .unwrap();
+        .expect("run carrick-xtask");
     assert!(
         ok.status.success(),
         "clean GITHUB_EVENT_PATH PR title must pass: {}",
