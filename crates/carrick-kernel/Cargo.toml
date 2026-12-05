@@ -64,7 +64,7 @@ carrick-personality-linux = { path = "../carrick-personality-linux" }
 carrick-fatal.workspace = true
 carrick-abi = { path = "../carrick-abi" }
 carrick-el1-abi = { path = "../carrick-el1-abi" }
-carrick-sched-core = { path = "../carrick-sched-core", features = ["host-fatal"] }
+carrick-sched-core = { path = "../carrick-sched-core" }
 carrick-el1 = { path = "../carrick-el1" }
 carrick-el1-linux = { path = "../carrick-el1-linux" }
 carrick-inotify-core = { path = "../carrick-inotify-core" }

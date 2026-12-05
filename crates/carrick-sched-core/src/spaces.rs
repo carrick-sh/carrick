@@ -2183,6 +2183,7 @@ fn check_own_record_ordinary_probe<C: Copy + Send + Sync + zerocopy::FromZeros>(
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::panic)]
 fn fatal_stale_fork_intent(
     index: SpaceIndex,
     key: u64,
@@ -2190,57 +2191,28 @@ fn fatal_stale_fork_intent(
     live_incarnation: u64,
     live_free: bool,
 ) -> ! {
-    #[cfg(any(test, feature = "host-fatal"))]
-    {
-        carrick_fatal::carrick_fatal!(
-            "spaces::stale_fork_intent",
-            "stale fork intent on space index={} key={:#x} record={} intent_serial={:#x} live_incarnation={:#x} free={}",
-            index.index(),
-            key,
-            intent.record.raw(),
-            intent.serial.raw(),
-            live_incarnation,
-            live_free,
-        )
-    }
-    #[cfg(not(any(test, feature = "host-fatal")))]
-    #[allow(clippy::panic)]
-    {
-        let _ = (index, key, intent, live_incarnation, live_free);
-        // Bare-metal EL1/CPL0 fatal invariant trap (#3633 ruling 3);
-        // carrick-fatal is excluded from target_os="none" and build-dep closures.
-        panic!("spaces::stale_fork_intent")
-    }
+    let _ = (index, key, intent, live_incarnation, live_free);
+    // A broken invariant in every build (#3633 ruling 3). Literal message,
+    // following `object_wait.rs`'s convention: no `Debug` formatting in the
+    // EL1/CPL0 images, and `carrick-sched-core` has no `carrick-fatal`
+    // dependency so the `target_os = "none"` image closure stays clean.
+    panic!("spaces::stale_fork_intent")
 }
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::panic)]
 fn fatal_own_record_ordinary_probe(
     index: SpaceIndex,
     key: u64,
     intent: ForkIntent,
     slot: crate::SlotId,
 ) -> ! {
-    #[cfg(any(test, feature = "host-fatal"))]
-    {
-        carrick_fatal::carrick_fatal!(
-            "spaces::own_record_ordinary_probe",
-            "record {} (serial={:#x}) on slot {} made an ordinary editor probe while holding fork intent on space index={} key={:#x}",
-            intent.record.raw(),
-            intent.serial.raw(),
-            slot.index(),
-            index.index(),
-            key,
-        )
-    }
-    #[cfg(not(any(test, feature = "host-fatal")))]
-    #[allow(clippy::panic)]
-    {
-        let _ = (index, key, intent, slot);
-        // Bare-metal EL1/CPL0 fatal invariant trap (#3633);
-        // carrick-fatal is excluded from target_os="none" and build-dep closures.
-        panic!("spaces::own_record_ordinary_probe")
-    }
+    let _ = (index, key, intent, slot);
+    // A broken invariant in every build (#3633). Literal message, following
+    // `object_wait.rs`'s convention so `carrick-sched-core` stays free of
+    // host-only `carrick-fatal`.
+    panic!("spaces::own_record_ordinary_probe")
 }
 
 #[cfg(test)]
@@ -2980,7 +2952,7 @@ mod tests {
                 );
                 assert!(
                     stderr.contains(expected_site),
-                    "case {case} must report `{expected_site}` via carrick_fatal!; stderr:\n{stderr}"
+                    "case {case} must report `{expected_site}` via named fatal panic; stderr:\n{stderr}"
                 );
                 return;
             }
@@ -3064,9 +3036,8 @@ mod tests {
     }
 
     /// Witness 9 (#3633, amended): a live ordinary editor meeting a planted
-    /// stale fork-intent marker for a dead incarnation hits the named
-    /// `carrick_fatal!` invariant (`spaces::stale_fork_intent`), never silently
-    /// reclaims it.
+    /// stale fork-intent marker for a dead incarnation hits the named fatal
+    /// invariant (`spaces::stale_fork_intent`), never silently reclaims it.
     #[test]
     fn stale_fork_intent_dead_incarnation_is_fatal() {
         run_fatal_child("dead_incarnation", "spaces::stale_fork_intent");
