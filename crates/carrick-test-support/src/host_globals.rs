@@ -106,12 +106,11 @@ impl PublishedEl1Region<'_> {
 impl Drop for PublishedEl1Region<'_> {
     fn drop(&mut self) {
         let withdrawn = carrick_el1_abi::clear_el1_region_host_ptr_if(self.address);
-        if !withdrawn && !std::thread::panicking() {
-            panic!(
-                "EL1 region {:#x} was replaced while leased: {:#x} is published",
-                self.address,
-                carrick_el1_abi::get_el1_region_host_ptr()
-            );
-        }
+        assert!(
+            withdrawn || std::thread::panicking(),
+            "EL1 region {:#x} was replaced while leased: {:#x} is published",
+            self.address,
+            carrick_el1_abi::get_el1_region_host_ptr()
+        );
     }
 }
