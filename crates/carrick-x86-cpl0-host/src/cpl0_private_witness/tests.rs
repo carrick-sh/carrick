@@ -342,3 +342,27 @@ fn an_armed_leaf_under_a_held_editor_is_still_a_mismatch() {
     );
     assert_eq!(witness.private_pages(), 0);
 }
+
+/// #3638: the peer CPU entered the guest and left it again while this grant
+/// was in flight, between its prepare and its settlement. Two instant samples
+/// at those ends both read "not in the guest", so the peer's overlap with the
+/// grant was lost; the grant's lifetime, not its two ends, is the overlap.
+#[test]
+fn peer_run_inside_the_grant_lifetime_counts_as_overlap() {
+    let actual = AtomicU32::new(0);
+    let selected = PeerActivity::observe(&actual);
+    actual.store(1, Ordering::Release);
+    actual.store(0, Ordering::Release);
+    let settled = PeerActivity::observe(&actual);
+    let mut witness = PrivateAnonymousWitness::default();
+    witness
+        .record(
+            CpuId::new(0),
+            (7, 0x1000, 1, 4),
+            1,
+            &[(0x8000, 0x20000, 19)],
+            selected.combine(settled),
+        )
+        .unwrap();
+    assert_eq!(witness.peer_active_private_grants(), 1);
+}
