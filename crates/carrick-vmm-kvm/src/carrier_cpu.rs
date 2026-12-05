@@ -32,6 +32,7 @@ impl carrick_hal::CarrierCpu for KvmCpuBackend {
     type SysReg = X86SysReg;
     type Kick = crate::KvmKickHandle;
     type Watchdog = crate::cpl0_boot::Watchdog;
+    type Exit = VcpuExit;
 
     fn for_current_thread_kick() -> Self::Kick {
         crate::KvmKickHandle::for_current_thread()

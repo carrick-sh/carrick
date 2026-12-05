@@ -22,7 +22,7 @@ pub mod cpu;
 pub mod memory;
 pub mod probe;
 
-pub use backend::{SoftCpuBackend, SoftKick, SoftRunContext, SoftWatchdog};
+pub use backend::{SoftCpuBackend, SoftKick, SoftRunContext};
 pub use carrier::{
     SoftBootImage, SoftCarrier, SoftCpuIo, SoftRunTrace, SoftRunner, SoftStop, SoftWorkerParts,
     soft_cpuid,

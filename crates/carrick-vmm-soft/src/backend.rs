@@ -84,29 +84,6 @@ impl carrick_hal::VcpuKick for SoftKick {
     }
 }
 
-/// Bounds a fixture's guest interval in wall-clock time. The soft CPU is
-/// stopped between blocks by its block budget, so the watchdog only reports.
-pub struct SoftWatchdog {
-    started: Instant,
-}
-
-/// The guest interval a fixture run may take before it is a deadline.
-const SOFT_FIXTURE_DEADLINE: Duration = Duration::from_secs(30);
-
-impl carrick_hal::CarrierWatchdog for SoftWatchdog {
-    fn start() -> Self {
-        Self {
-            started: Instant::now(),
-        }
-    }
-    fn during_guest<T>(&self, run: impl FnOnce() -> T) -> T {
-        run()
-    }
-    fn expired(&self) -> bool {
-        self.started.elapsed() > SOFT_FIXTURE_DEADLINE
-    }
-}
-
 /// The physical run authority a worker CPU retains from the carrier's
 /// custody: the shootdown table's RAM, the shared actual-run flags, the
 /// file-execution admission, its slot and the boot maintenance root.
@@ -217,7 +194,8 @@ impl carrick_hal::CarrierCpu for SoftCpuBackend {
     type Reg = X86Reg;
     type SysReg = X86SysReg;
     type Kick = SoftKick;
-    type Watchdog = SoftWatchdog;
+    type Watchdog = carrick_hal::ReportingWatchdog;
+    type Exit = VcpuExit;
 
     fn for_current_thread_kick() -> Self::Kick {
         SoftKick::default()

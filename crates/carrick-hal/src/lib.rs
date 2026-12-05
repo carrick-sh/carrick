@@ -9,6 +9,7 @@
 pub mod carrier;
 pub use carrier::{
     ArmCell, ArmRefusal, ArmedEntry, ArmedKick, CarrierCpu, CarrierWatchdog, KickCustody,
+    ReportingWatchdog,
 };
 pub mod container;
 pub use container::ContainerId;

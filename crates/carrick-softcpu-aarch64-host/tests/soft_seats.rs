@@ -3283,3 +3283,129 @@ fn soft_fatal_and_unallocated_el1_hvcs_end_the_run_by_name() {
         "hvc #0x7ff: got {error:?}"
     );
 }
+
+/// s3b-plan commit 5: a soft A64 vCPU is a `carrick_hal::CarrierCpu`. The
+/// executor's kick, created before the CPU exists, is armed onto this seat;
+/// a kick from another thread after the arm and before the entry makes
+/// `CarrierCpu::run` return `Kicked` before any guest block runs, with the
+/// PC and X0..X30 exactly the loaded image. Once the token drops, the same
+/// kick reaches no seat, and the next entry runs the guest.
+#[test]
+fn soft_a64_armed_kick_before_entry_retires_nothing() {
+    use carrick_hal::{ArmedKick, CarrierCpu};
+    let _carrier_lock = lock_soft_carrier_test();
+    let entry = sibling_entry_va();
+    let (mut engine, seen, root) = watched(&[A64_HVC_IDLE]);
+    place(&engine, entry, &[A64_NOP, A64_NOP, A64_NOP, A64_HVC_IDLE]);
+    let vcpu = engine.vcpu_mut();
+    program_entry(vcpu, root, entry);
+    // Asymmetric high-bit values: a truncated or sign-extended register
+    // would not compare equal.
+    let gpr = |n: u8| 0x8000_0000_0000_0000 | (u64::from(n) << 40) | 0x5a00 | u64::from(n);
+    for n in 0..31u8 {
+        Aarch64Vcpu::set_reg(vcpu, Reg::X(u32::from(n)), gpr(n)).unwrap();
+    }
+    let loaded = CarrierCpu::read_image(vcpu).unwrap();
+    assert_eq!(loaded.pc, entry);
+
+    let kick = <carrick_softcpu_aarch64_host::SoftAarch64Vcpu<WatchExecutor> as CarrierCpu>::for_current_thread_kick();
+    let armed = ArmedKick::arm(vcpu, &kick).expect("arm the soft seat");
+    let kicker = kick.clone();
+    std::thread::spawn(move || kicker.kick())
+        .join()
+        .expect("the kicker thread");
+    let exit = armed.run(vcpu);
+    assert!(
+        matches!(exit, Ok(Aarch64Exit::Kicked)),
+        "a kick between the arm and the entry must stop the entry, got {exit:?}"
+    );
+    assert!(
+        seen.pcs.lock().unwrap().is_empty(),
+        "no guest block may run before the kicked entry returns: {:?}",
+        seen.pcs.lock().unwrap()
+    );
+    let after = CarrierCpu::read_image(vcpu).unwrap();
+    assert_eq!(
+        after.pc, loaded.pc,
+        "the kicked entry retired an instruction"
+    );
+    assert_eq!(after.gprs, loaded.gprs, "the kicked entry changed X0..X30");
+    for n in 0..31u8 {
+        assert_eq!(
+            CarrierCpu::get_reg(vcpu, Reg::X(u32::from(n))).unwrap(),
+            gpr(n)
+        );
+    }
+    drop(armed);
+
+    // Disarmed: the executor's kick no longer names this seat.
+    kick.kick();
+    let exit = Aarch64Vcpu::run(vcpu);
+    assert!(
+        matches!(exit, Ok(Aarch64Exit::Halt)),
+        "a kick after the disarm must not reach the seat, got {exit:?}"
+    );
+    assert!(
+        seen.pcs.lock().unwrap().contains(&entry),
+        "the disarmed entry runs the guest"
+    );
+}
+
+/// #3669: a soft A64 token is bound to the seat it armed, and the executor's
+/// kick binds one seat at a time. Another seat's token is refused before any
+/// guest block runs; a second seat cannot arm the same kick while the first
+/// is live (the first token's drop would unbind it); once the first drops,
+/// the second arms and enters.
+#[test]
+fn soft_a64_armed_kick_is_bound_to_its_seat() {
+    use carrick_hal::{ArmRefusal, ArmedKick, CarrierCpu};
+    let _carrier_lock = lock_soft_carrier_test();
+    let entry = sibling_entry_va();
+    let (mut engine0, seen0, root0) = watched(&[A64_HVC_IDLE]);
+    let (mut engine1, seen1, root1) = watched(&[A64_HVC_IDLE]);
+    place(&engine0, entry, &[A64_NOP, A64_HVC_IDLE]);
+    place(&engine1, entry, &[A64_NOP, A64_HVC_IDLE]);
+    program_entry(engine0.vcpu_mut(), root0, entry);
+    program_entry(engine1.vcpu_mut(), root1, entry);
+
+    let kick = <carrick_softcpu_aarch64_host::SoftAarch64Vcpu<WatchExecutor> as CarrierCpu>::for_current_thread_kick();
+    let armed0 = ArmedKick::arm(engine0.vcpu_mut(), &kick).expect("arm seat 0");
+    let foreign = armed0.run(engine1.vcpu_mut());
+    assert!(
+        matches!(
+            foreign,
+            Err(carrick_hal::TrapError::ArmedKickRefused(
+                ArmRefusal::ForeignCpu
+            ))
+        ),
+        "seat 0's token entered seat 1: {foreign:?}"
+    );
+    assert!(seen1.pcs.lock().unwrap().is_empty(), "seat 1 ran a block");
+    let second = ArmedKick::arm(engine1.vcpu_mut(), &kick);
+    assert!(
+        matches!(
+            second,
+            Err(carrick_hal::TrapError::ArmedKickRefused(
+                ArmRefusal::AlreadyArmed
+            ))
+        ),
+        "the kick bound a second seat while the first was armed"
+    );
+    drop(second);
+    // Seat 0's arm is intact: a kick still stops its entry.
+    kick.kick();
+    assert!(matches!(
+        armed0.run(engine0.vcpu_mut()),
+        Ok(Aarch64Exit::Kicked)
+    ));
+    assert!(seen0.pcs.lock().unwrap().is_empty());
+    drop(armed0);
+
+    let armed1 = ArmedKick::arm(engine1.vcpu_mut(), &kick).expect("arm seat 1");
+    let exit = armed1.run(engine1.vcpu_mut());
+    assert!(
+        matches!(exit, Ok(Aarch64Exit::Halt)),
+        "seat 1's own armed entry runs the guest, got {exit:?}"
+    );
+    assert!(seen1.pcs.lock().unwrap().contains(&entry));
+}

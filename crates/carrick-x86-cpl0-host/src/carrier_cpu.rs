@@ -94,7 +94,12 @@ mod sealed {
 
 /// Physical I/O retained exclusively by the carrier CPU.
 pub trait CarrierCpuIo:
-    carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg> + sealed::Sealed
+    carrick_hal::CarrierCpu<
+        Image = X86VcpuSnapshot,
+        Reg = X86Reg,
+        SysReg = X86SysReg,
+        Exit = carrick_hal::VcpuExit,
+    > + sealed::Sealed
 {
 }
 
@@ -102,11 +107,22 @@ pub trait CarrierCpuIo:
 /// arm cell, arm and disarm are the backend's, so one [`carrick_hal::ArmedKick`]
 /// arms and disarms the backend exactly once (#3669).
 pub struct OwnedCpuIo<
-    B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>,
+    B: carrick_hal::CarrierCpu<
+            Image = X86VcpuSnapshot,
+            Reg = X86Reg,
+            SysReg = X86SysReg,
+            Exit = carrick_hal::VcpuExit,
+        >,
 >(B);
 
-impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
-    OwnedCpuIo<B>
+impl<
+    B: carrick_hal::CarrierCpu<
+            Image = X86VcpuSnapshot,
+            Reg = X86Reg,
+            SysReg = X86SysReg,
+            Exit = carrick_hal::VcpuExit,
+        >,
+> OwnedCpuIo<B>
 {
     fn new(backend: B) -> Self {
         Self(backend)
@@ -116,29 +132,53 @@ impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = 
 /// Consume a hardware backend into the neutral crate's sealed I/O custody.
 /// The returned owner has no public constructor or backend accessor.
 pub fn claim_carrier_cpu_io<
-    B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>,
+    B: carrick_hal::CarrierCpu<
+            Image = X86VcpuSnapshot,
+            Reg = X86Reg,
+            SysReg = X86SysReg,
+            Exit = carrick_hal::VcpuExit,
+        >,
 >(
     backend: B,
 ) -> OwnedCpuIo<B> {
     OwnedCpuIo::new(backend)
 }
 
-impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
-    sealed::Sealed for OwnedCpuIo<B>
+impl<
+    B: carrick_hal::CarrierCpu<
+            Image = X86VcpuSnapshot,
+            Reg = X86Reg,
+            SysReg = X86SysReg,
+            Exit = carrick_hal::VcpuExit,
+        >,
+> sealed::Sealed for OwnedCpuIo<B>
 {
 }
-impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
-    CarrierCpuIo for OwnedCpuIo<B>
+impl<
+    B: carrick_hal::CarrierCpu<
+            Image = X86VcpuSnapshot,
+            Reg = X86Reg,
+            SysReg = X86SysReg,
+            Exit = carrick_hal::VcpuExit,
+        >,
+> CarrierCpuIo for OwnedCpuIo<B>
 {
 }
-impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
-    carrick_hal::CarrierCpu for OwnedCpuIo<B>
+impl<
+    B: carrick_hal::CarrierCpu<
+            Image = X86VcpuSnapshot,
+            Reg = X86Reg,
+            SysReg = X86SysReg,
+            Exit = carrick_hal::VcpuExit,
+        >,
+> carrick_hal::CarrierCpu for OwnedCpuIo<B>
 {
     type Image = X86VcpuSnapshot;
     type Reg = X86Reg;
     type SysReg = X86SysReg;
     type Kick = B::Kick;
     type Watchdog = B::Watchdog;
+    type Exit = carrick_hal::VcpuExit;
     fn for_current_thread_kick() -> Self::Kick {
         B::for_current_thread_kick()
     }
@@ -1147,6 +1187,7 @@ pub(crate) mod tests {
         type Reg = X86Reg;
         type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
+        type Exit = VcpuExit;
         type Kick = ArmLedger;
         fn for_current_thread_kick() -> Self::Kick {
             ArmLedger::default()
@@ -1274,6 +1315,7 @@ pub(crate) mod tests {
         type Reg = X86Reg;
         type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
+        type Exit = VcpuExit;
         type Kick = NoopKick;
         fn for_current_thread_kick() -> Self::Kick {
             NoopKick
@@ -1455,6 +1497,7 @@ pub(crate) mod tests {
         type Reg = X86Reg;
         type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
+        type Exit = VcpuExit;
         type Kick = NoopKick;
         fn for_current_thread_kick() -> Self::Kick {
             NoopKick
@@ -2123,6 +2166,7 @@ pub(crate) mod tests {
         type Reg = X86Reg;
         type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
+        type Exit = VcpuExit;
         type Kick = NoopKick;
         fn for_current_thread_kick() -> Self::Kick {
             NoopKick
@@ -2329,6 +2373,7 @@ pub(crate) mod tests {
         type Reg = X86Reg;
         type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
+        type Exit = VcpuExit;
         type Kick = NoopKick;
         fn for_current_thread_kick() -> Self::Kick {
             NoopKick
@@ -2524,6 +2569,7 @@ pub(crate) mod tests {
         type Reg = X86Reg;
         type SysReg = X86SysReg;
         type Watchdog = UnusedWatchdog;
+        type Exit = VcpuExit;
         type Kick = NoopKick;
         fn for_current_thread_kick() -> Self::Kick {
             NoopKick
