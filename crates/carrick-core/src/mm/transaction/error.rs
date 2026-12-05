@@ -16,10 +16,10 @@ impl From<crate::mm::fork::ForkError> for MmError {
         use crate::mm::fork::{ForkError, ForkOwnerRefusal};
         match e {
             ForkError::Invalid => Self::Invalid,
-            // A caller that held the editor from census to copy has no
-            // parent change to blame: its census was too small, a broken
-            // bound answered as before. The owner fork prepare, which
-            // released it, answers contention itself (#3623).
+            // An outgrown scratch or loan arena maps to `NoMemory` here; a
+            // loaned fork whose parent moved converts that into
+            // `RebaseOutgrewLoan` (contention), while an unmoved mismatch
+            // stays a refusal rather than looping as `Busy` (#3623).
             ForkError::NoMemory | ForkError::Outgrown => Self::NoMemory,
             ForkError::Busy => Self::Busy,
             ForkError::Stale => Self::Stale,

@@ -40,12 +40,12 @@ pub enum ForkError {
     ParentChanged,
     /// The copy found more table work than its [`ForkScratch`] (sized by a
     /// census of the parent) or the loaned table arenas hold (#3623). Under
-    /// an editor held from census to copy this cannot happen; across a
-    /// released editor it means the parent's tables grew since the census
-    /// (a sibling's fault links a table without moving the parent's
-    /// generation or operation sequence), which the caller that released
-    /// the editor answers as [`Self::ParentChanged`]. It is never the
-    /// host's memory running out: the scratch was allocated up front.
+    /// a loaned fork whose parent moved since the census, the caller answers
+    /// this as `RebaseOutgrewLoan` (contention: rerun on a fresh census and
+    /// loan). For an unmoved parent, census and copy disagreed on unchanged
+    /// tables, so callers treat it as a refusal (`NoMemory`), never `Busy`
+    /// with no release edge. It is distinct from host memory exhaustion: the
+    /// scratch was allocated up front.
     Outgrown,
     /// Owner metadata backing must be supplied before publication can finish.
     MetadataRequired,
