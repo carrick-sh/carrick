@@ -3288,16 +3288,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             self.record,
             None,
         );
-        // A woken anonymous edit's replay token: this closing lane retires
-        // the thread instead of replaying its call, so it is the token's
-        // terminal owner (#3653). It is scheduler-owned, never an installed
-        // adapter, so neither `Closing` arm forbids it.
-        carrick_core::wait::retire_closing_anonymous_edit(
-            self.source.zone,
-            self.source.slot,
-            self.source.zone.record(self.record.id).identity(),
-        )
-        .map_err(|_| NativeProcessError::Stale)?;
         let record = self.source.zone.record(self.record.id);
         if !record.has_adapter_operation() {
             return Ok(());

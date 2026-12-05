@@ -412,57 +412,6 @@ pub fn complete_anonymous_edit_replay<C: carrick_core_abi::EntryContext>(
         .ok_or(ObjectWaitError::Stale)
 }
 
-/// Retire a woken anonymous-edit replay token when its thread exits instead
-/// of replaying its call (#3653).
-///
-/// The token is scheduler-owned (no adapter arena entry, no endpoint pin),
-/// and a successful replay is its ordinary terminal owner
-/// ([`complete_anonymous_edit_replay`]). A thread that a process close
-/// retires at its checkpoint never replays, so the closing owner is the
-/// token's terminal owner instead. Left on the record, the token makes the
-/// terminal release requeue the record as a pending operation, which the
-/// closing retirement treats as a broken invariant. Only an unlinked token is
-/// taken: a linked wait still belongs to its queue's waker or canceller.
-pub fn retire_closing_anonymous_edit<C: carrick_core_abi::EntryContext>(
-    zone: &ZoneTables<C>,
-    slot: SlotId,
-    expected: ThreadIdentity,
-) -> Result<bool, ObjectWaitError> {
-    let Some(record) = zone
-        .slot(slot)
-        .current()
-        .or_else(|| zone.slot(slot).host_record())
-    else {
-        return Ok(false);
-    };
-    let Some(census) = zone.record(record).object_wait_census() else {
-        return Ok(false);
-    };
-    // A service park owns the owner's slot until its resume (#3368 P1):
-    // the terminal retirement reports that invariant itself.
-    if census.queue != 0
-        || zone.record(record).service_parked()
-        || zone.record(record).object_operation_kind()
-            != Some(carrick_sched_core::object_wait::OperationKind::AnonymousEdit)
-    {
-        return Ok(false);
-    }
-    match take_object_operation(zone, slot, expected)? {
-        Some(token)
-            if token.kind() == carrick_sched_core::object_wait::OperationKind::AnonymousEdit =>
-        {
-            Ok(true)
-        }
-        Some(token) => {
-            // Not the replay token the census named: give it back to its
-            // owner untouched.
-            restore_object_operation(zone, slot, expected, token).map_err(|(error, _)| error)?;
-            Ok(false)
-        }
-        None => Ok(false),
-    }
-}
-
 /// Authenticate exact record ownership, identity and address space, then take the operation token.
 pub fn take_object_operation<C: carrick_core_abi::EntryContext>(
     zone: &ZoneTables<C>,

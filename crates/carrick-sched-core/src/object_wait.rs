@@ -2378,6 +2378,39 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         );
     }
 
+    /// A terminal release takes an unlinked anonymous-edit replay token
+    /// (#3653). The token is scheduler-owned (no adapter arena entry, no
+    /// endpoint pin) and its ordinary terminal owner is the call's replay. A
+    /// thread its owner retires instead of returning to user mode never
+    /// replays, so the terminal release is the token's last owner: left on
+    /// the record it would read as a pending operation and requeue a thread
+    /// that has already chosen to exit. A linked wait still belongs to its
+    /// queue's waker or canceller, a service park's slot to the service's
+    /// resume, and an adapter or prepared-edit token to its own settle.
+    /// Returns the taken index so a refused commit can put it back.
+    pub(crate) fn take_terminal_anonymous_operation(&self) -> Option<u64> {
+        if self.service_parked() || self.object.queue.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let index = self.object.operation.load(Ordering::Acquire);
+        if index == 0 || !matches!(operation_kind(index), OperationKind::AnonymousEdit) {
+            return None;
+        }
+        self.object
+            .operation
+            .compare_exchange(index, 0, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+    }
+
+    /// Undo [`Self::take_terminal_anonymous_operation`] when the terminal
+    /// owner's commit refused: the record and its token stay as they were.
+    pub(crate) fn restore_terminal_anonymous_operation(&self, index: u64) {
+        let _ =
+            self.object
+                .operation
+                .compare_exchange(0, index, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Retire an anonymous-edit replay token after its queue link is removed.
     /// The retained operation index and generation preserve the typed identity
     /// until the transfer owner settles cancellation. Unlike adapter operations
