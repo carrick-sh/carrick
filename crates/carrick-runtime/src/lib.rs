@@ -514,6 +514,7 @@ mod rosetta_detection_tests {
 }
 
 #[cfg(test)]
+#[path = "tests/host_globals.rs"]
 mod host_globals_tests;
 #[cfg(test)]
 mod test_hooks;
