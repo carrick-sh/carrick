@@ -155,12 +155,18 @@ impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = 
         &mut self,
         entry: carrick_hal::ArmedEntry<'_, Self::Kick>,
     ) -> Result<VcpuExit, TrapError> {
-        if carrick_hal::vcpu_run::PhysicalRunEntry::current().shutdown_requested() {
+        // The guard publishes this worker as entered until the backend run
+        // returns: a shutdown requested meanwhile kicks it (`ENTERED`), so it
+        // must outlive the run, not just the check.
+        let physical = carrick_hal::vcpu_run::PhysicalRunEntry::current();
+        if physical.shutdown_requested() {
             // The entry's kick is armed on this backend. Its backend owns the
             // pending-entry cancellation (KVM immediate_exit).
             carrick_hal::VcpuKickDyn::kick(entry.kick());
         }
-        self.0.run(entry)
+        let exit = self.0.run(entry);
+        drop(physical);
+        exit
     }
     fn complete_pending_io(&mut self) -> Result<(), TrapError> {
         self.0.complete_pending_io()
