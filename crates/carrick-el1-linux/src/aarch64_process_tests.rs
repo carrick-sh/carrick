@@ -6166,6 +6166,7 @@ fn arm_signal_setup_then_plain_fork_returns_one_child() {
 /// dispatch entry, on a zone whose carrier record says `process_fork`.
 /// Returns the route, the guest's x0, the fork stock loans the process venue
 /// requested, and the fork census's answered errnos.
+#[cfg(test)]
 fn arm_plain_fork_on_a_carrier_that(
     process_fork: carrick_core_abi::carrier_capabilities::ProcessFork,
 ) -> (
