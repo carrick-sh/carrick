@@ -381,6 +381,23 @@ pub fn dispatch_anonymous_with_reservations(
 #[used]
 pub static CARRICK_EL1_ABI_HASH: u64 = carrick_el1_abi::EL1_ABI_LAYOUT_HASH;
 
+// Literal layout pins for the packed editor word on the ARM EL1 image ABI (#3633).
+const _: () = assert!(core::mem::size_of::<carrick_sched_core::spaces::SpaceEntry>() == 384);
+const _: () = assert!(core::mem::align_of::<carrick_sched_core::spaces::SpaceEntry>() == 64);
+const _: () = assert!(carrick_sched_core::SPACE_ENTRY_ACTIVE_EDITOR_OFFSET == 48);
+const _: () = assert!(carrick_sched_core::EDITOR_WORD_LAYOUT_VERSION == 1);
+const _: () = assert!(
+    carrick_sched_core::EDITOR_HOLDER_SHIFT == 0 && carrick_sched_core::EDITOR_HOLDER_BITS == 16
+);
+const _: () = assert!(
+    carrick_sched_core::FORK_INTENT_RECORD_SHIFT == 16
+        && carrick_sched_core::FORK_INTENT_RECORD_BITS == 12
+);
+const _: () = assert!(
+    carrick_sched_core::FORK_INTENT_SERIAL_SHIFT == 28
+        && carrick_sched_core::FORK_INTENT_SERIAL_BITS == 36
+);
+
 /// Dispatch an in-guest Linux syscall at EL1.
 pub fn dispatch_syscall(frame: &mut TrapFrame, counters: &Counters) -> Action {
     #[cfg(target_os = "none")]

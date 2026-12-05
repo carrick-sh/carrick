@@ -1293,7 +1293,11 @@ fn guest_protection_journal_preserves_owner_file_source_for_fork() {
         .state
         .bind_test_spaces(key, Arc::clone(&spaces));
     let editor = spaces
-        .try_begin_edit(index, key, std::num::NonZeroU64::new(1).unwrap())
+        .try_begin_edit(
+            index,
+            key,
+            carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+        )
         .unwrap();
     editor
         .journal_protect(file + PAGE, file + 3 * PAGE, 1)

@@ -55,7 +55,12 @@ fn editor_admission_classifies_closure_apart_from_a_counted_pause() {
     access.open(index);
     let admit = || {
         zone.spaces
-            .try_begin_edit_cause(index, MM, NonZeroU64::MIN, access.venue())
+            .try_begin_edit_cause(
+                index,
+                MM,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+                access.venue(),
+            )
             .map(drop)
     };
 
@@ -99,7 +104,12 @@ fn source_free_admission_classifies_closure_apart_from_a_counted_pause() {
     let index = zone.spaces.publish_closed(MM, 0x30000, 0x30000).unwrap();
     assert_eq!(
         zone.spaces
-            .try_begin_edit_cause::<carrick_sched_core::ThreadCtx>(index, MM, NonZeroU64::MIN, None)
+            .try_begin_edit_cause::<carrick_sched_core::ThreadCtx>(
+                index,
+                MM,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+                None,
+            )
             .map(drop),
         Err(EditAdmissionRefusal::Closed),
         "a never-opened publication is closed, not paused"
@@ -108,7 +118,12 @@ fn source_free_admission_classifies_closure_apart_from_a_counted_pause() {
     zone.spaces.raise(index);
     let admit = || {
         zone.spaces
-            .try_begin_edit_cause::<carrick_sched_core::ThreadCtx>(index, MM, NonZeroU64::MIN, None)
+            .try_begin_edit_cause::<carrick_sched_core::ThreadCtx>(
+                index,
+                MM,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+                None,
+            )
             .map(drop)
     };
     assert_eq!(admit(), Err(EditAdmissionRefusal::Gate));

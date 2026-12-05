@@ -313,7 +313,7 @@ fn pipe2_copyout_waits_for_live_sibling_editor_and_commits_once() {
                 .try_begin_edit(
                     zone.spaces.find(sibling.shared().mm().id().raw()).unwrap(),
                     mm.raw(),
-                    NonZeroU64::new(2).unwrap(),
+                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
                 )
                 .unwrap();
             // Hold the sibling's real editor admission at the copyout
@@ -478,7 +478,7 @@ fn stat_path_copyin(nr: u64) {
                 .try_begin_edit(
                     zone.spaces.find(sibling.shared().mm().id().raw()).unwrap(),
                     mm.raw(),
-                    NonZeroU64::new(2).unwrap(),
+                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
                 )
                 .unwrap();
             // Hold the sibling's real editor admission at the copyout

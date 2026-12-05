@@ -2179,7 +2179,11 @@ mod forward_execution_tests {
         };
         let grant_slot = portal.grant(0).unwrap();
         let editor = access
-            .try_begin_edit(mm_index, mm, NonZeroU64::MIN)
+            .try_begin_edit(
+                mm_index,
+                mm,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
             .unwrap();
         assert!(
             editor.publish_selection(
@@ -2293,7 +2297,11 @@ mod forward_execution_tests {
             io: &mut lease_io,
         };
         let editor = access
-            .try_begin_edit(mm_index, mm, NonZeroU64::MIN)
+            .try_begin_edit(
+                mm_index,
+                mm,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
             .unwrap();
         assert!(editor.publish_selection(|| {
             grant_slot.publish_prepared_fault_selection(seq2.get(), window2)

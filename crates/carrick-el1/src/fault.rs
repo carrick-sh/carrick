@@ -678,7 +678,7 @@ pub fn serve_descriptor_txns<X: DescriptorTxnApplier>(
     }
     let index = spaces.find(mm_key)?;
     let grant = spaces.grant(index, mm_key)?;
-    let owner = NonZeroU64::new(frame.slot + 1)?;
+    let owner = carrick_sched_core::EditorHolder::from_worker(u32::try_from(frame.slot).ok()?)?;
     // A closed gate (host pause or retirement) leaves the submission for the
     // host boundary, which recognizes it as in flight.
     let _editor = spaces.try_begin_edit(index, mm_key, owner)?;
@@ -883,8 +883,10 @@ where
     if space.ttbr0 & 0x0000_FFFF_FFFF_F000 != grant.root.raw() {
         return Err(CowCopyError::Refused(DescriptorRefusal::StaleRoot));
     }
+    let holder = carrick_sched_core::EditorHolder::from_owner_u64(owner)
+        .ok_or(CowCopyError::Refused(DescriptorRefusal::Contended))?;
     let _editor = spaces
-        .try_begin_edit(index, mm_key, owner)
+        .try_begin_edit(index, mm_key, holder)
         .ok_or(CowCopyError::Refused(DescriptorRefusal::Contended))?;
     let (source, destination) = window.frames(&grant).ok_or(CowCopyError::BadWindow)?;
     carrick_mmu_core::aarch64::descriptor_txn::copy_granted_cow_page(
@@ -973,7 +975,10 @@ fn try_drain_mm_descriptor_txns<X: DescriptorTxnApplier>(
             DrainOutcome::Blocked
         });
     }
-    if let Some(_editor) = spaces.try_begin_edit(index, mm_key, owner) {
+    let holder = carrick_sched_core::EditorHolder::from_owner_u64(owner)?;
+    // Descriptor drain spins and never enrols, so it takes the holder part
+    // only (Passing class, #3633) and never spins on a fork intent.
+    if spaces.try_begin_passing_edit(index, mm_key, holder).is_ok() {
         return Some(apply_all(applier));
     }
     // Another editor applied them and published every receipt, each after
@@ -1603,7 +1608,7 @@ impl<'s> FaultSupply<'s> {
         mm: u64,
         slot: u64,
     ) -> Option<carrick_sched_core::spaces::SpaceEditor<'a, C>> {
-        let owner = NonZeroU64::new(slot.checked_add(1)?)?;
+        let owner = carrick_sched_core::EditorHolder::from_worker(u32::try_from(slot).ok()?)?;
         // Every fault on the MM, a Mailbox one included, answers to the
         // same pending publication.
         let publication_settled = || match (roots, carrick_el1_abi::ReservationMm::new(mm)) {
@@ -3430,7 +3435,7 @@ mod tests {
                             .try_begin_edit_with_venue(
                                 space,
                                 MM,
-                                NonZeroU64::new(9).unwrap(),
+                                carrick_sched_core::EditorHolder::from_worker(8).unwrap(),
                                 Some(venue),
                             )
                             .expect("fixture editor must be available"),
@@ -4358,7 +4363,11 @@ mod tests {
         );
         assert!(
             spaces
-                .try_begin_edit(spaces.find(mm).unwrap(), mm, NonZeroU64::new(2).unwrap())
+                .try_begin_edit(
+                    spaces.find(mm).unwrap(),
+                    mm,
+                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+                )
                 .is_some()
         );
     }
@@ -4999,7 +5008,13 @@ mod tests {
             assert!(slots.submit(0, &txn));
             let spaces = published_space(77, ROOT | ASID);
             let index = spaces.find(77).unwrap();
-            let other = spaces.try_begin_edit(index, 77, nz(9)).unwrap();
+            let other = spaces
+                .try_begin_edit(
+                    index,
+                    77,
+                    carrick_sched_core::EditorHolder::from_worker(8).unwrap(),
+                )
+                .unwrap();
             let claimed = slots.slot(0).unwrap().claim_for_mm(77).unwrap();
             let mut applier = ArenaApplier::new(&_arena);
             let mut step = || {
@@ -5556,7 +5571,12 @@ mod tests {
             let idx = spaces.find(mm).unwrap();
             Some(
                 spaces
-                    .try_begin_edit_bounded(idx, mm, NonZeroU64::new(99).unwrap(), 1)
+                    .try_begin_edit_bounded(
+                        idx,
+                        mm,
+                        carrick_sched_core::EditorHolder::from_worker(98).unwrap(),
+                        1,
+                    )
                     .unwrap(),
             )
         } else {

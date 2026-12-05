@@ -536,16 +536,18 @@ impl<
             .ok()
             .flatten()
     }
-    /// Take the exact admitted MM's editor. A held editor, raised gate or closed target
-    /// returns [`MmError::Wait`] carrying the observed release, so the caller
-    /// enrols on the holder instead of retrying a bare `Busy`.
+    /// Take the exact admitted MM's editor (Ordinary class: admits only from a
+    /// wholly zero word, deferring to any set fork intent). A held editor,
+    /// raised gate or closed target returns [`MmError::Wait`] carrying the
+    /// observed release, so the caller enrols on the holder instead of retrying
+    /// a bare `Busy`.
     pub fn editor_for(
         &self,
         handle: El1MmHandle,
         slot: u32,
     ) -> Result<SpaceEditor<'_, Context>, MmError> {
         use carrick_core_abi::PortalWaitCause;
-        use carrick_sched_core::spaces::EditAdmissionRefusal;
+        use carrick_sched_core::spaces::{EditAdmissionRefusal, EditorHolder};
         let editor = self.observe_wait(handle, PortalWaitCause::Editor)?;
         let gate = self.observe_wait(handle, PortalWaitCause::Gate)?;
         let index = self.spaces.find(handle.mm().raw()).ok_or(MmError::Stale)?;
@@ -554,7 +556,7 @@ impl<
             .try_begin_edit_cause(
                 index,
                 handle.mm().raw(),
-                NonZeroU64::new(u64::from(slot) + 1).ok_or(MmError::Invalid)?,
+                EditorHolder::from_worker(slot).ok_or(MmError::Invalid)?,
                 access.venue(),
             )
             .map_err(|cause| match cause {
@@ -566,6 +568,58 @@ impl<
                     gate.map_or(MmError::Busy, MmError::Wait)
                 }
                 EditAdmissionRefusal::Stale => MmError::Stale,
+            })
+    }
+    /// Take the exact admitted MM's editor for a forking thread (Intending
+    /// class: marks the fork's intent when refused by a held editor, wins its
+    /// probe under its own intent, and defers to a foreign fork intent).
+    /// Returns the typed refusal cause and whether a new intent mark was
+    /// placed so the caller can account reruns by cause (#3633).
+    pub fn editor_for_fork(
+        &self,
+        handle: El1MmHandle,
+        slot: u32,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
+    ) -> Result<SpaceEditor<'_, Context>, ForkEditorRefusal> {
+        use carrick_core_abi::PortalWaitCause;
+        use carrick_sched_core::spaces::{EditorHolder, IntendingEditRefusal};
+        let fail = |error| ForkEditorRefusal {
+            error,
+            editor_kind: None,
+            newly_marked: false,
+        };
+        let editor = self
+            .observe_wait(handle, PortalWaitCause::Editor)
+            .map_err(fail)?;
+        let gate = self
+            .observe_wait(handle, PortalWaitCause::Gate)
+            .map_err(fail)?;
+        let index = self
+            .spaces
+            .find(handle.mm().raw())
+            .ok_or_else(|| fail(MmError::Stale))?;
+        let access = self.space_access(slot).map_err(fail)?;
+        let holder = EditorHolder::from_worker(slot).ok_or_else(|| fail(MmError::Invalid))?;
+        self.spaces
+            .try_begin_edit_intending(
+                index,
+                handle.mm().raw(),
+                holder,
+                access.venue(),
+                fork_intent,
+            )
+            .map_err(|cause| match cause {
+                IntendingEditRefusal::Editor { kind, newly_marked } => ForkEditorRefusal {
+                    error: editor.map_or(MmError::Busy, MmError::Wait),
+                    editor_kind: Some(kind),
+                    newly_marked,
+                },
+                IntendingEditRefusal::Gate | IntendingEditRefusal::Closed => ForkEditorRefusal {
+                    error: gate.map_or(MmError::Busy, MmError::Wait),
+                    editor_kind: None,
+                    newly_marked: false,
+                },
+                IntendingEditRefusal::Stale => fail(MmError::Stale),
             })
     }
     /// Acquire the root of an already authenticated MM handle, observing its
@@ -1274,6 +1328,15 @@ impl<
         self.armed = false;
         self.index
     }
+}
+
+/// Detailed refusal from [`MmPortal::editor_for_fork`], preserving both the
+/// owner wait/error and the exact editor-word cause for rerun accounting (#3633).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForkEditorRefusal {
+    pub error: MmError,
+    pub editor_kind: Option<carrick_sched_core::EditorRefusalKind>,
+    pub newly_marked: bool,
 }
 
 impl<

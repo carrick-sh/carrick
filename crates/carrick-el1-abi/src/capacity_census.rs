@@ -144,6 +144,52 @@ impl ForkRefusalOutcome {
     }
 }
 
+/// Typed cause of a native fork rerun ("not now"), counted per run so the
+/// part bounded by the fork-intent handoff (`EditorHeldByOrdinary`) is split
+/// cleanly from host pauses (`Gate`), passing holds (`EditorHeldByPassing`),
+/// foreign fork intents (`EditorHeldByForeignIntent`), parent changes
+/// (`ParentChangedMetadata`, `ParentChangedWord`), and intent give-ups
+/// (`IntentGiveUp`) (#3633).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ForkRerunCause {
+    EditorHeldByOrdinary,
+    EditorHeldByPassing,
+    EditorHeldByForeignIntent,
+    Gate,
+    ParentChangedMetadata,
+    ParentChangedWord,
+    IntentGiveUp,
+    Other,
+}
+
+impl ForkRerunCause {
+    pub const COUNT: usize = 8;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::EditorHeldByOrdinary,
+        Self::EditorHeldByPassing,
+        Self::EditorHeldByForeignIntent,
+        Self::Gate,
+        Self::ParentChangedMetadata,
+        Self::ParentChangedWord,
+        Self::IntentGiveUp,
+        Self::Other,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::EditorHeldByOrdinary => "editor_held_ordinary",
+            Self::EditorHeldByPassing => "editor_held_passing",
+            Self::EditorHeldByForeignIntent => "editor_held_foreign_intent",
+            Self::Gate => "gate",
+            Self::ParentChangedMetadata => "parent_changed_metadata",
+            Self::ParentChangedWord => "parent_changed_word",
+            Self::IntentGiveUp => "intent_give_up",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// The first [`FORK_REFUSAL_SAMPLES`] fork refusals that answered an errno,
 /// each as up to [`FORK_REFUSAL_SAMPLE_BYTES`] bytes of its rendered stage
 /// and cause. Word 0 of a row commits it: the text length plus one.
@@ -167,6 +213,14 @@ pub struct ForkRefusalCensus {
     /// The part of [`Self::finals`] that carried no typed refusal, so no
     /// stage row names it.
     pub untyped: [AtomicU64; ForkRefusalOutcome::COUNT],
+    /// Contended ("not now") fork reruns split by typed cause (#3633).
+    pub rerun_causes: [AtomicU64; ForkRerunCause::COUNT],
+    /// Completed native forks (successful `fork_answer` returns).
+    pub completed: AtomicU64,
+    /// Times a fork newly placed its intent marker on the parent space entry.
+    pub intent_marks: AtomicU64,
+    /// Times a marked fork gave up its intent before an unkept wait.
+    pub intent_give_ups: AtomicU64,
     rows: [[AtomicU64; SAMPLE_WORDS]; FORK_REFUSAL_SAMPLES],
     claimed: AtomicU64,
 }
@@ -201,6 +255,10 @@ impl ForkRefusalCensus {
             attempts: [const { AtomicU64::new(0) }; ForkRefusalOutcome::COUNT],
             finals: [const { AtomicU64::new(0) }; ForkRefusalOutcome::COUNT],
             untyped: [const { AtomicU64::new(0) }; ForkRefusalOutcome::COUNT],
+            rerun_causes: [const { AtomicU64::new(0) }; ForkRerunCause::COUNT],
+            completed: AtomicU64::new(0),
+            intent_marks: AtomicU64::new(0),
+            intent_give_ups: AtomicU64::new(0),
             rows: [const { [const { AtomicU64::new(0) }; SAMPLE_WORDS] }; FORK_REFUSAL_SAMPLES],
             claimed: AtomicU64::new(0),
         }
@@ -251,6 +309,27 @@ impl ForkRefusalCensus {
         }
     }
 
+    /// Count one contended fork rerun by typed cause (#3633).
+    pub fn record_rerun_cause(&self, cause: ForkRerunCause) {
+        self.rerun_causes[cause as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn rerun_cause_count(&self, cause: ForkRerunCause) -> u64 {
+        self.rerun_causes[cause as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn record_completed(&self) {
+        self.completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_intent_mark(&self) {
+        self.intent_marks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_intent_give_up(&self) {
+        self.intent_give_ups.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn count(&self, stage: NativeForkStage, outcome: ForkRefusalOutcome) -> u64 {
         self.counts
             .get(stage.ordinal())
@@ -296,6 +375,19 @@ impl ForkRefusalCensus {
         {
             target.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+        for (target, source) in self.rerun_causes.iter().zip(&source.rerun_causes) {
+            target.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.completed
+            .store(source.completed.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.intent_marks.store(
+            source.intent_marks.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.intent_give_ups.store(
+            source.intent_give_ups.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         for (target, source) in self.rows.iter().zip(&source.rows) {
             if source[0].load(Ordering::Acquire) == 0 {
                 continue;

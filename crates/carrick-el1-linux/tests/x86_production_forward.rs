@@ -400,6 +400,7 @@ fn child_exit_releases_control_custody_before_retire_mm_reclaims_stock() {
             parent: &Self::Mm,
             _: &ParkedContextWords,
             child: MmGeneration,
+            _: &mut carrick_sched_core::ForkIntentSlot,
         ) -> Result<Self::PreparedMm, NativeProcessError> {
             assert_ne!(
                 child, parent.mm,
@@ -1429,6 +1430,7 @@ fn x86_clone_child_serves_stdout_stat_write_and_own_redirect() {
             parent: &Self::Mm,
             _: &ParkedContextWords,
             child: MmGeneration,
+            _: &mut carrick_sched_core::ForkIntentSlot,
         ) -> Result<Self::PreparedMm, NativeProcessError> {
             assert_ne!(child, parent.mm);
             let gpa = self.next_root_page;

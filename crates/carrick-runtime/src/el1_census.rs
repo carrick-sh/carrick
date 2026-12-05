@@ -221,6 +221,18 @@ pub struct CapacityCensus {
     /// The part of `fork_finals` no stage row names (nonzero only).
     #[serde(default)]
     pub fork_untyped: std::collections::BTreeMap<String, u64>,
+    /// Contended ("not now") fork reruns split by typed cause (#3633).
+    #[serde(default)]
+    pub fork_rerun_causes: std::collections::BTreeMap<String, u64>,
+    /// Completed native forks.
+    #[serde(default)]
+    pub fork_completed: u64,
+    /// Times a fork newly placed its intent marker.
+    #[serde(default)]
+    pub fork_intent_marks: u64,
+    /// Times a marked fork gave up its intent before an unkept wait.
+    #[serde(default)]
+    pub fork_intent_give_ups: u64,
     /// Owner fault selections that ended with no supply, by step (nonzero
     /// only).
     #[serde(default)]
@@ -283,6 +295,16 @@ impl CapacityCensus {
         let fork_attempts = outcomes(&forks.attempts);
         let fork_finals = outcomes(&forks.finals);
         let fork_untyped = outcomes(&forks.untyped);
+        let fork_rerun_causes = carrick_el1_abi::ForkRerunCause::ALL
+            .into_iter()
+            .filter_map(|cause| {
+                let count = forks.rerun_cause_count(cause);
+                (count != 0).then(|| (cause.name().to_owned(), count))
+            })
+            .collect();
+        let fork_completed = forks.completed.load(Ordering::Relaxed);
+        let fork_intent_marks = forks.intent_marks.load(Ordering::Relaxed);
+        let fork_intent_give_ups = forks.intent_give_ups.load(Ordering::Relaxed);
         let fault_selection_steps = FaultSelectionStep::ALL
             .into_iter()
             .filter_map(|step| {
@@ -322,6 +344,10 @@ impl CapacityCensus {
             fork_attempts,
             fork_finals,
             fork_untyped,
+            fork_rerun_causes,
+            fork_completed,
+            fork_intent_marks,
+            fork_intent_give_ups,
             fault_selection_steps,
             kernel_heap,
         }

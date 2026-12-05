@@ -12,7 +12,6 @@ use carrick_mmu_core::aarch64::descriptor_txn::{
 #[cfg(target_os = "none")]
 use carrick_personality_linux::mm::MmErrorLinux;
 use carrick_sched_core::SpaceEditor;
-use core::num::NonZeroU64;
 
 const PA: u64 = 0x0000_ffff_ffff_f000;
 
@@ -51,7 +50,7 @@ impl<P: PinnedMetadataExtent, B: carrick_mmu_core::owner_mmu::OwnerMmu> NativeBa
             .try_begin_maintenance_edit(
                 index,
                 handle.mm().raw(),
-                NonZeroU64::new(u64::from(slot) + 1).ok_or(MmError::Invalid)?,
+                carrick_sched_core::EditorHolder::from_worker(slot).ok_or(MmError::Invalid)?,
                 access.venue(),
             )
             .map_err(|_| MmError::Busy)?;
