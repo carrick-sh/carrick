@@ -1504,6 +1504,9 @@ fn binary_runs_in_receipt_lane(
                     }
             }
             "manual" => false,
+            // `soft-x86` runs under `just test-soft-x86` and is not a
+            // per-SHA receipt lane (#1486, #3664).
+            "soft-x86" => false,
             // A lane the candidate registers and this (baseline) build does
             // not (#3664): no receipt this build grades runs it, as with
             // `manual`. A lane registered here but missing from this match
