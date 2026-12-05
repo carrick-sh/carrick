@@ -6162,29 +6162,19 @@ fn arm_signal_setup_then_plain_fork_returns_one_child() {
     assert_eq!(service.crossing.loans_requested.load(Ordering::Acquire), 1);
 }
 
-/// Drive one plain fork (`clone(SIGCHLD, 0)`) through the production ARM
-/// dispatch entry, on a zone whose carrier record says `process_fork`.
-/// Returns the route, the guest's x0, the fork stock loans the process venue
-/// requested, and the fork census's answered errnos.
+/// Publish a carrier record whose only varied row is `process_fork`.
 #[cfg(test)]
-fn arm_plain_fork_on_a_carrier_that(
+fn publish_test_carrier_record(
+    zone: &carrick_el1_abi::ZoneTables,
     process_fork: carrick_core_abi::carrier_capabilities::ProcessFork,
-) -> (
-    carrick_personality_linux::dispatch::CompletionRoute,
-    u64,
-    u64,
-    u64,
 ) {
     use carrick_core_abi::carrier_capabilities::{
         CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
         PrivateFileVenue, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
     };
-    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
-    // SAFETY: the fixture's zone is fresh and published once, before entry.
+    // SAFETY: a fresh fixture zone, published once before any entry reads it.
     assert!(unsafe {
-        fixture
-            .zone
-            .carrier_capabilities_slot()
+        zone.carrier_capabilities_slot()
             .publish_carrier_capabilities_unchecked(CarrierCapabilities::from_parts_unchecked(
                 CarrierCapabilitiesInit {
                     executors: ThreadExecutors::Siblings,
@@ -6201,6 +6191,54 @@ fn arm_plain_fork_on_a_carrier_that(
                 },
             ))
     });
+}
+
+/// #3675 slice 1: the ARM entry's owner claim. A clone that creates a
+/// process is the ring owner's (whose refusal is an uncounted ENOSYS) only
+/// on a carrier that forks; on a refusing carrier it is the carrier's
+/// counted refusal. Thread clones and other calls are unchanged.
+#[test]
+fn arm_owner_never_claims_a_carrier_refused_process_creation() {
+    use super::dispatch::arm_carrier_refuses_process_creation as refuses;
+    use carrick_core_abi::carrier_capabilities::ProcessFork;
+    const SIGCHLD: u64 = 17;
+    const GLIBC_FORK: u64 = 0x0120_0000 | SIGCHLD;
+    const VFORK: u64 = 0x4000 | 0x100 | SIGCHLD;
+    const THREAD: u64 = 0x003d_0f00;
+    let unpublished = Fixture::new(0x10000, asid(1));
+    let refusing = Fixture::new(0x10000, asid(1));
+    publish_test_carrier_record(refusing.zone, ProcessFork::Refused);
+    let forking = Fixture::new(0x10000, asid(1));
+    publish_test_carrier_record(forking.zone, ProcessFork::Native);
+    for flags in [SIGCHLD, GLIBC_FORK, VFORK] {
+        assert!(refuses(refusing.zone, 220, flags), "{flags:#x}");
+        assert!(!refuses(forking.zone, 220, flags), "{flags:#x}");
+        assert!(!refuses(unpublished.zone, 220, flags), "{flags:#x}");
+    }
+    assert!(
+        !refuses(refusing.zone, 220, THREAD),
+        "a thread clone stays the owner's"
+    );
+    for nr in [221, 260, 435] {
+        assert!(!refuses(refusing.zone, nr, SIGCHLD), "nr {nr}");
+    }
+}
+
+/// Drive one plain fork (`clone(SIGCHLD, 0)`) through the production ARM
+/// dispatch entry, on a zone whose carrier record says `process_fork`.
+/// Returns the route, the guest's x0, the fork stock loans the process venue
+/// requested, and the fork census's answered errnos.
+#[cfg(test)]
+fn arm_plain_fork_on_a_carrier_that(
+    process_fork: carrick_core_abi::carrier_capabilities::ProcessFork,
+) -> (
+    carrick_personality_linux::dispatch::CompletionRoute,
+    u64,
+    u64,
+    u64,
+) {
+    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    publish_test_carrier_record(fixture.zone, process_fork);
     let crossing = Box::leak(Box::new(TestStockCrossing::new(&[
         0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000,
     ])));

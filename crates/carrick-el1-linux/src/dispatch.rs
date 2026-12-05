@@ -430,8 +430,12 @@ pub fn dispatch_syscall(frame: &mut TrapFrame, counters: &Counters) -> Action {
             use super::native_process_runtime::NativeThreadGroupOwner;
 
             let (nr, flags) = (frame.x[8], frame.x[0]);
+            // A process creation this carrier refuses is never the owner's:
+            // it leaves the ring for the carrier's counted refusal (#3675).
+            let carrier_refused = arm_carrier_refuses_process_creation(zone, nr, flags);
             // Without a published lifecycle no owner can retain this thread.
-            let unowned = arm_process_call_claimed(nr, flags, || NativeThreadGroupOwner::Unowned);
+            let unowned = !carrier_refused
+                && arm_process_call_claimed(nr, flags, || NativeThreadGroupOwner::Unowned);
             let (Some(slot), Some(task)) = (slot, current_tasks.get(frame.slot as usize)) else {
                 return refuse_owner_process_call(frame, counters, current_tasks);
             };
@@ -456,12 +460,13 @@ pub fn dispatch_syscall(frame: &mut TrapFrame, counters: &Counters) -> Action {
                 );
             };
             let refused = || {
-                arm_owner_must_serve(
-                    nr,
-                    flags,
-                    || arm_thread_group_owner(zone, task, page),
-                    carrick_el1_abi::Lifecycle::live(page),
-                )
+                !carrier_refused
+                    && arm_owner_must_serve(
+                        nr,
+                        flags,
+                        || arm_thread_group_owner(zone, task, page),
+                        carrick_el1_abi::Lifecycle::live(page),
+                    )
             };
             let mut saved = alloc::boxed::Box::new(carrick_el1_abi::Aarch64ParkedContext::ZERO);
             sched::ThreadCpu::save(&mut sched::HardwareCpu, frame, &mut saved);
@@ -729,6 +734,30 @@ pub(super) fn arm_process_call_claimed(
             260 | 93 | 94 | 95 | 58 | 139 => owner() != NativeThreadGroupOwner::Unowned,
             _ => false,
         }
+}
+
+/// Whether `zone`'s carrier record refuses the process creation that
+/// `clone(flags, ...)` asks for, by the one shared classifier
+/// ([`carrick_personality_linux::capability_refusal::classify_capability_refusal`]).
+/// Such a call is never the ring owner's to answer: the owner's refusal is
+/// an `ENOSYS` the refusal census never sees. It leaves the ring, and the
+/// carrier's crossing classifies it again and answers a counted `ENOSYS`
+/// (#3675). A thread clone (`CLONE_THREAD`) and every other call stay the
+/// owner's. `clone3` keeps its own routing: its flags live in guest memory.
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+pub(super) fn arm_carrier_refuses_process_creation(zone: &ZoneTables, nr: u64, flags: u64) -> bool {
+    use carrick_personality_linux::capability_refusal::{
+        CapabilityRefusal, classify_capability_refusal,
+    };
+    nr == carrick_syscall_abi::nr::CLONE.raw()
+        && zone.carrier_capabilities().is_some_and(|capabilities| {
+            classify_capability_refusal(
+                &capabilities,
+                carrick_syscall_abi::nr::CLONE,
+                &[flags, 0, 0, 0, 0, 0],
+                |_| None,
+            ) == Some(CapabilityRefusal::ProcessFork)
+        })
 }
 
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
