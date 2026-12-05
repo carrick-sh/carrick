@@ -4200,11 +4200,7 @@ impl<
     }
     fn may_serve_poll(&self) -> bool {
         if carrick_personality_linux::dispatch::select_ordinal(self.frame.canonical_ordinal()) {
-            return self.process.as_deref().is_some_and(|process| {
-                self.frame.crossing_set()
-                    == carrick_personality_linux::crossing::HostCrossingSet::X86
-                    || (!process.is_root_process() && process.owns_descriptor_namespace())
-            });
+            return self.select_members().is_some();
         }
         self.frame.may_serve_poll()
     }
@@ -5922,6 +5918,26 @@ impl<
         }
     }
 
+    /// Which descriptors this caller's `select` or `pselect6` may name in
+    /// the ring's readiness owner; `None` when the owner does not serve the
+    /// caller at all. A native owner's table (the x86 root, a fork child) is
+    /// the ring's alone. The ARM root's is borrowed from the host, which has
+    /// no slot for an object made in ring: the root's select over those
+    /// alone is the ring's (#3668, #2678), and every other set keeps its
+    /// host route.
+    fn select_members(&self) -> Option<ipc::SelectMembers> {
+        let process = self.process.as_deref()?;
+        if self.frame.crossing_set() == carrick_personality_linux::crossing::HostCrossingSet::X86
+            || (!process.is_root_process() && process.owns_descriptor_namespace())
+        {
+            Some(ipc::SelectMembers::Venue)
+        } else if process.is_root_process() {
+            Some(ipc::SelectMembers::ZoneOnly)
+        } else {
+            None
+        }
+    }
+
     fn native_descriptor_namespace(&self) -> NativeDescriptorNamespace {
         let native = self
             .process
@@ -7286,6 +7302,9 @@ impl<
         let arguments = core::array::from_fn(|i| self.frame.argument(i).unwrap_or(0));
         let ordinal = self.frame.canonical_ordinal();
         let pc = self.frame.arm_frame_ref().map_or(0, |frame| frame.elr);
+        let members = self
+            .select_members()
+            .unwrap_or(ipc::SelectMembers::ZoneOnly);
         if let Some(process) = self.process.as_deref_mut() {
             process.prepare_object_park();
         }
@@ -7323,7 +7342,14 @@ impl<
         let disposition = if ordinal.raw() == 73
             || carrick_personality_linux::dispatch::select_ordinal(ordinal)
         {
-            ipc::serve_single_zone_ppoll(&mut exec, &mut *self.frame, venue, &mut user, &mut output)
+            ipc::serve_readiness(
+                &mut exec,
+                &mut *self.frame,
+                venue,
+                &mut user,
+                &mut output,
+                members,
+            )
         } else {
             let (disposition, owed) = ipc::serve_ipc_with_signals(
                 &mut exec,
@@ -7598,6 +7624,9 @@ impl<
         let Some(venue) = self.ipc else {
             return PollAnswer::Done(FamilyCompletion::Forward);
         };
+        let members = self
+            .select_members()
+            .unwrap_or(ipc::SelectMembers::ZoneOnly);
         let Some(frame) = self.frame.arm_frame() else {
             return PollAnswer::Done(FamilyCompletion::Forward);
         };
@@ -7632,7 +7661,7 @@ impl<
             };
             let mut output = None;
             let disposition =
-                ipc::serve_single_zone_ppoll(&mut sched, frame, venue, &mut user, &mut output);
+                ipc::serve_readiness(&mut sched, frame, venue, &mut user, &mut output, members);
             if let Some(request) = user.input_wait.take() {
                 let outcome = lifecycle::LifecycleNative::wait_guest_copy(self, request);
                 return PollAnswer::Done(carrick_personality_linux::lifecycle::lifecycle_effect(
@@ -8637,7 +8666,8 @@ mod tests {
         }
         // The selected descriptor is an in-zone pipe: the venue stages
         // nothing. A child's call is a counted ENOSYS, never a host
-        // crossing; the root's keeps its existing route.
+        // crossing; the root's keeps its existing route. (The readiness
+        // owner serves both before this stage is asked: #3668.)
         let pipe = |_| {
             Some(NativeDescriptor::InZone(InZoneKind::Pipe(
                 carrick_syscall_abi::LinuxPipeIdentity::new(1, 1),

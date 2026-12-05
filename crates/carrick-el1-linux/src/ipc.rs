@@ -753,6 +753,57 @@ enum SelectInterest {
     Many(alloc::vec::Vec<u64>),
 }
 
+/// Which descriptors a caller's `select` or `pselect6` may name for the
+/// ring's readiness owner to serve the call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SelectMembers {
+    /// Every kind the venue's readiness set serves: zone objects, and host
+    /// descriptors where the venue publishes ring records. A native owner's
+    /// table (a fork child, the x86 root) is the ring's alone.
+    Venue,
+    /// Zone objects only (#3668): the ARM root's table is borrowed from
+    /// the host, which holds its host descriptors but has no slot for a
+    /// pipe, eventfd or stream end made in ring. A set naming only those is
+    /// the ring's; any other set (a host descriptor, a number that is not
+    /// open, an empty set) leaves on the caller's existing host route
+    /// before any effect.
+    ZoneOnly,
+}
+
+/// Whether every descriptor the three `words`-long bitmaps in `sets` name
+/// is, in `table`, a zone object the readiness owner waits on. A snapshot,
+/// taken before any effect: a number that is not open, a host descriptor
+/// or an epoll answers `false`.
+fn select_names_zone_members_only(
+    region: &IpcRegion<'_>,
+    table: TableId,
+    words: usize,
+    sets: &[u64],
+) -> bool {
+    use carrick_el1_abi::ipc::epoll::EpollMember;
+    let authority = region.fd(EL1_WAIT);
+    for index in 0..words {
+        let mut any = SELECT_INTERESTS
+            .iter()
+            .enumerate()
+            .fold(0, |any, (set, _)| any | sets[set * words + index]);
+        while any != 0 {
+            let fd = (index * 64 + any.trailing_zeros() as usize) as i32;
+            any &= any - 1;
+            let zone = authority
+                .get(table, Fd(fd))
+                .ok()
+                .and_then(|description| IpcBacking::decode(description.backing))
+                .and_then(EpollMember::of_backing)
+                .is_some();
+            if !zone {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Whether a one-descriptor select names a host descriptor the readiness set
 /// serves (#1051), of any kind: the single-description owner waits on zone
 /// objects only.
@@ -1111,6 +1162,35 @@ fn select_input_error(
 /// signal's EINTR leaves the mask armed for the signal checkpoint, which runs
 /// the handler under the temporary mask and restores the persistent one; every
 /// other non-parked exit disarms it here.
+///
+/// `members` says which descriptors a fresh `select` may name here
+/// ([`SelectMembers`]); it does not narrow `poll` or `ppoll`.
+pub(crate) fn serve_readiness<E: IpcExecution, M: UserCopy>(
+    sched: &mut E,
+    frame: &mut E::Frame,
+    venue: &IpcVenue<'_>,
+    user: &mut M,
+    output: &mut Option<PollOutput>,
+    members: SelectMembers,
+) -> IpcServed {
+    let mut keep_sigmask = false;
+    let served = serve_zone_readiness(
+        sched,
+        frame,
+        venue,
+        user,
+        output,
+        &mut keep_sigmask,
+        members,
+    );
+    if !keep_sigmask {
+        user.disarm_wait_sigmask();
+    }
+    served
+}
+
+/// [`serve_readiness`] on a venue whose table is the ring's alone.
+#[cfg(test)]
 pub(crate) fn serve_single_zone_ppoll<E: IpcExecution, M: UserCopy>(
     sched: &mut E,
     frame: &mut E::Frame,
@@ -1118,12 +1198,7 @@ pub(crate) fn serve_single_zone_ppoll<E: IpcExecution, M: UserCopy>(
     user: &mut M,
     output: &mut Option<PollOutput>,
 ) -> IpcServed {
-    let mut keep_sigmask = false;
-    let served = serve_zone_readiness(sched, frame, venue, user, output, &mut keep_sigmask);
-    if !keep_sigmask {
-        user.disarm_wait_sigmask();
-    }
-    served
+    serve_readiness(sched, frame, venue, user, output, SelectMembers::Venue)
 }
 
 fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
@@ -1133,6 +1208,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
     user: &mut M,
     output: &mut Option<PollOutput>,
     keep_sigmask: &mut bool,
+    members: SelectMembers,
 ) -> IpcServed {
     use crate::dispatch::PollTimeoutKind;
     use crate::file_table::{LINUX_POLLERR, LINUX_POLLHUP, PollFd};
@@ -1326,6 +1402,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                         deadline,
                         sigmask: None,
                         arg0,
+                        members: SelectMembers::Venue,
                     };
                     return readiness_set::serve(
                         sched,
@@ -1368,6 +1445,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                         deadline,
                         sigmask: None,
                         arg0,
+                        members,
                     };
                     return readiness_set::serve(
                         sched,
@@ -1383,6 +1461,28 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
             }
             (pollfd, deadline, None)
         } else {
+            // A zone-only caller's fresh select is decided here, before the
+            // mask, the timeout or any pin: a set this owner may not serve
+            // whole leaves exactly as it entered.
+            if members == SelectMembers::ZoneOnly
+                && let Some(layout) = &mut select
+            {
+                let Ok(capacity) = authority.backing_capacity(table) else {
+                    return IpcServed::Forward;
+                };
+                // Bits at or past the table's capacity name nothing, as on
+                // Linux (and as the decode below reads them).
+                let nfds = (arg0 as i32 as usize).min(capacity);
+                let zone_only = match read_select_interest(layout, nfds, user) {
+                    Ok(SelectInterest::One(_, sets) | SelectInterest::Many(sets)) => {
+                        select_names_zone_members_only(region, table, layout.words as usize, &sets)
+                    }
+                    Ok(SelectInterest::None) | Err(_) => false,
+                };
+                if !zone_only {
+                    return IpcServed::Forward;
+                }
+            }
             if let Some(layout) = &select {
                 if !layout.timeval {
                     match read_select_sigmask(argument_word(frame, 5), user) {
@@ -1479,6 +1579,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                         deadline,
                         sigmask: sigmask.take(),
                         arg0,
+                        members,
                     };
                     return readiness_set::serve(
                         sched,
@@ -1517,6 +1618,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                         deadline,
                         sigmask: sigmask.take(),
                         arg0,
+                        members: SelectMembers::Venue,
                     };
                     return readiness_set::serve(
                         sched,
@@ -4733,6 +4835,241 @@ mod tests {
         );
         assert_eq!(third, SWITCHED, "it parks on the set");
         assert!(retained(), "with its one operation");
+    }
+
+    /// #3668, #2678: a zone-only caller (the ARM root, whose table is
+    /// borrowed from the host) has its `pselect6` served here exactly when
+    /// every descriptor it names is a zone object: the empty pipe's read
+    /// end times out with 0, its write end is writable, two pipes in one
+    /// set answer as one set. Any other set leaves as it entered, for the
+    /// caller's host route: a host descriptor (alone, or beside the pipe,
+    /// even where the venue would publish a carrier record), a number
+    /// that is not open, an empty set. Nothing is staged, retained, pinned
+    /// or armed, and the registers are untouched. The same sets on a
+    /// venue-wide caller show the scope is what refuses them: the mixed
+    /// set stages its record, the closed number is EBADF.
+    #[test]
+    fn zone_only_select_serves_zone_sets_and_leaves_every_other_set_untouched() {
+        let mut w = world();
+        let a = w.table(w.a_tid);
+        let (r1, w1, _) = w.pipe(a, BLOCK);
+        let (r2, _w2, _) = w.pipe(a, BLOCK);
+        let token = carrick_el1_abi::ipc::HostResourceToken::new(77).unwrap();
+        let host = w
+            .host()
+            .open(
+                a,
+                Fd(0),
+                Description::new(
+                    IpcBacking::Host(token).encode(),
+                    AccessMode::ReadWrite,
+                    BLOCK,
+                ),
+                false,
+            )
+            .unwrap()
+            .0;
+        // A number above every open one: not open.
+        let closed = r1.max(w1).max(r2).max(host) + 9;
+        assert!(closed < 64);
+        let va = 0x20000;
+        w.mem.map(MM, va, PAGE);
+        // A zero timespec: every served call answers at once. And one no
+        // call accepts (two seconds of nanoseconds, EINVAL).
+        w.mem.write(MM, va + 0x40, &[0u8; 16]);
+        let mut invalid = [0u8; 16];
+        invalid[8..].copy_from_slice(&2_000_000_000i64.to_ne_bytes());
+        w.mem.write(MM, va + 0x60, &invalid);
+        let timeout = Cell::new(va + 0x40);
+        // `nfds` past the highest named descriptor, when a row asks.
+        let beyond = Cell::new(0u64);
+        let mask = MaskState {
+            armed: Default::default(),
+            arms: Default::default(),
+            accept: Cell::new(true),
+        };
+        let mut cpu = core::mem::take(&mut w.cpu);
+        cpu.now = 1_000;
+        cpu.freq = 1_000_000_000;
+        let mut owner = NativeOwner::new(&w, 0x90000, &mask);
+        let venue = IpcVenue {
+            region: *w.region,
+            tables: &w.tables,
+        };
+        w.map.publish(w.a_tid, a.to_raw()).unwrap();
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        let entry = TrapFrame {
+            esr: 0x15 << 26,
+            elr: A_SVC + 4,
+            slot: u64::from(SLOT.raw()),
+            ..Default::default()
+        };
+        w.queue(w.a_tid, MM, &entry, A_SVC);
+        let record = w
+            .zone
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        w.task.execution.task.store(w.a_tid, Ordering::Relaxed);
+        w.task.mm.thread_generation.store(1101, Ordering::Relaxed);
+        crate::dispatch::test_ring_record::accept();
+
+        // `pselect6(nfds, &read, &write, NULL, &{0, 0}, NULL)` over the
+        // two bitmaps, as `members` scopes it.
+        // With `past_entry`, the set owner alone is entered, as it is once
+        // the entry's check has passed.
+        let mut select_from = |past_entry: bool, members: SelectMembers, read: u64, write: u64| {
+            w.mem.write(MM, va, &read.to_ne_bytes());
+            w.mem.write(MM, va + 8, &write.to_ne_bytes());
+            let mut frame = entry;
+            frame.x[0] = 64 - u64::from((read | write | 1).leading_zeros()) + beyond.get();
+            frame.x[1] = va;
+            frame.x[2] = va + 8;
+            frame.x[4] = timeout.get();
+            frame.x[8] = 72;
+            let before = frame;
+            let mut out = None;
+            let mut sched = Sched {
+                handoff: None,
+                zone: &w.zone,
+                slot: SLOT,
+                task: &w.task,
+                cpu: &mut cpu,
+                user: &HardwareUserWord,
+                counters: w.counters,
+            };
+            let served = if past_entry {
+                let call = readiness_set::SetCall {
+                    kind: IpcOpKind::SelectWait,
+                    layout: IpcSelectOutput {
+                        sets: [IpcUserVa(va), IpcUserVa(va + 8), IpcUserVa(0)],
+                        words: 1,
+                        ..IpcSelectOutput::EMPTY
+                    },
+                    input: readiness_set::SetInput::Select(vec![read, write, 0]),
+                    timeout: IpcUserVa(timeout.get()),
+                    deadline: carrick_el1_abi::ipc::IpcCounterDeadline::at(1_000),
+                    sigmask: None,
+                    arg0: frame.x[0],
+                    members,
+                };
+                readiness_set::serve(
+                    &mut sched, &mut frame, &venue, &mut owner, &mut out, &mut false, a, call,
+                )
+            } else {
+                serve_readiness(
+                    &mut sched, &mut frame, &venue, &mut owner, &mut out, members,
+                )
+            };
+            (served, frame, before, out)
+        };
+        let bit = |fd: i32| 1u64 << fd;
+        let pins = |fd: i32| w.host().refcount(a, Fd(fd)).unwrap();
+        let (r1_pins, r2_pins, host_pins) = (pins(r1), pins(r2), pins(host));
+        let untouched = |what: &str| {
+            assert!(
+                crate::dispatch::test_ring_record::take().is_none(),
+                "{what}: no carrier record is staged"
+            );
+            assert!(
+                !w.zone.record(record).has_adapter_operation(),
+                "{what}: no operation is retained"
+            );
+            assert_eq!(
+                (pins(r1), pins(r2), pins(host)),
+                (r1_pins, r2_pins, host_pins),
+                "{what}: no pin is left"
+            );
+            assert_eq!(mask.arms.get(), 0, "{what}: no mask is armed");
+        };
+
+        // Served: zone objects only.
+        for (what, read, write, result) in [
+            ("an empty pipe's read end", bit(r1), 0, 0),
+            ("an empty pipe's write end", 0, bit(w1), 1),
+            ("two empty pipes in one set", bit(r1) | bit(r2), 0, 0),
+            ("both ends of one pipe", bit(r1), bit(w1), 1),
+        ] {
+            let (served, frame, _, out) = select_from(false, SelectMembers::ZoneOnly, read, write);
+            assert_eq!(served, RETURNED, "{what}");
+            assert_eq!(frame.x[0] as i64, result, "{what}");
+            let Some(PollOutput::Select { result: copied, .. }) = out else {
+                panic!("{what}: a served select owns its output");
+            };
+            assert_eq!(copied, result, "{what}");
+            untouched(what);
+        }
+
+        // Left exactly as entered: anything that is not a zone object.
+        for (what, read, write) in [
+            ("a host descriptor", bit(host), 0),
+            ("a host descriptor beside the pipe", bit(r1) | bit(host), 0),
+            ("a host descriptor in the write set", bit(r1), bit(host)),
+            ("a number that is not open", bit(closed), 0),
+            ("a closed number beside the pipe", bit(r1) | bit(closed), 0),
+            ("an empty set", 0, 0),
+        ] {
+            let (served, frame, before, out) =
+                select_from(false, SelectMembers::ZoneOnly, read, write);
+            assert_eq!(served, IpcServed::Forward, "{what}");
+            assert_eq!(frame.x, before.x, "{what}: the registers are the entry's");
+            assert!(out.is_none(), "{what}: nothing is copied out");
+            untouched(what);
+        }
+
+        // The entry decides before it reads the timeout: a host set's
+        // invalid timeout is the host's to refuse, a zone set's is refused
+        // here (EINVAL).
+        timeout.set(va + 0x60);
+        let (served, frame, before, out) =
+            select_from(false, SelectMembers::ZoneOnly, bit(host), 0);
+        assert_eq!(served, IpcServed::Forward, "a host set's invalid timeout");
+        assert_eq!(frame.x, before.x);
+        assert!(out.is_none());
+        untouched("a host set's invalid timeout");
+        let (served, frame, _, _) = select_from(false, SelectMembers::ZoneOnly, bit(r1), 0);
+        assert_eq!(served, RETURNED, "a zone set's invalid timeout");
+        assert_eq!(
+            frame.x[0] as i64,
+            carrick_syscall_abi::LINUX_EINVAL.guest_retval()
+        );
+        untouched("a zone set's invalid timeout");
+        timeout.set(va + 0x40);
+
+        // `nfds` past the table (a caller passing FD_SETSIZE): the bits
+        // past it name nothing, as on Linux, and the pipe is still served.
+        beyond.set(1 << 20);
+        let (served, frame, _, _) = select_from(false, SelectMembers::ZoneOnly, 0, bit(w1));
+        assert_eq!(served, RETURNED, "nfds past the table");
+        assert_eq!(frame.x[0] as i64, 1, "nfds past the table");
+        untouched("nfds past the table");
+        beyond.set(0);
+
+        // Past the entry's check (a host descriptor installed over a
+        // checked number while the call builds its set), the set owner
+        // itself never hands the carrier a zone-only caller's host member.
+        let (served, frame, before, out) =
+            select_from(true, SelectMembers::ZoneOnly, bit(r1) | bit(host), 0);
+        assert_eq!(served, IpcServed::Forward);
+        assert_eq!(frame.x, before.x);
+        assert!(out.is_none());
+        untouched("a host descriptor found by the set owner");
+
+        // The scope, not the set, refused those: a venue-wide caller's
+        // mixed set stages its carrier record and keeps its operation, and
+        // its closed number is EBADF in ring.
+        let (served, frame, _, _) = select_from(false, SelectMembers::Venue, bit(closed), 0);
+        assert_eq!(served, RETURNED);
+        assert_eq!(
+            frame.x[0] as i64,
+            carrick_syscall_abi::LINUX_EBADF.guest_retval()
+        );
+        let (served, ..) = select_from(false, SelectMembers::Venue, bit(r1) | bit(host), 0);
+        assert_eq!(served, IpcServed::Forward);
+        assert!(
+            crate::dispatch::test_ring_record::take().is_some(),
+            "a venue-wide mixed set stages its carrier record"
+        );
+        assert!(w.zone.record(record).has_adapter_operation());
     }
 
     /// The shared setup of an owed set: `pselect6` over an in-zone pipe and
@@ -9069,6 +9406,22 @@ mod tests {
     /// Production entry, including the scheduler venue required to retain a
     /// not-ready zone wait. Test buffers are real guarded user allocations.
     fn dispatch_zone_poll(w: &mut World, frame: &mut TrapFrame) -> CompletionRoute {
+        dispatch_zone_poll_as(w, frame, None::<&mut ArmRootProcess<'_>>)
+    }
+
+    /// The ARM production dispatch entry over the world's zone, for a caller
+    /// with `process` as its ring process owner.
+    fn dispatch_zone_poll_as<P>(
+        w: &mut World,
+        frame: &mut TrapFrame,
+        process: Option<&mut P>,
+    ) -> CompletionRoute
+    where
+        P: for<'ipc> carrick_personality_linux::lifecycle::ProcessNative<
+                'ipc,
+                carrick_sched_core::Aarch64ParkedContext,
+            >,
+    {
         let tables = delegated();
         let venue = IpcVenue {
             region: *w.region,
@@ -9106,7 +9459,13 @@ mod tests {
             }),
             Some(&venue),
             None,
-            None,
+            process.map(|process| {
+                process
+                    as &mut dyn carrick_personality_linux::lifecycle::ProcessNative<
+                        '_,
+                        carrick_sched_core::Aarch64ParkedContext,
+                    >
+            }),
             None,
             None,
             |_| core::ptr::null_mut(),
@@ -9150,6 +9509,164 @@ mod tests {
         );
         assert_eq!(frame.x[0], 0);
         assert_eq!(revents(&fds, 0), 0);
+    }
+
+    /// A root process owner stand-in for the ARM dispatch entry: it is the
+    /// graph's root, its table is borrowed (it owns no descriptor
+    /// namespace), and it completes a select's value-result spans in the
+    /// caller's memory.
+    struct ArmRootProcess<'a> {
+        task: &'a CurrentTask,
+    }
+    impl
+        carrick_personality_linux::lifecycle::ProcessNative<
+            '_,
+            carrick_sched_core::Aarch64ParkedContext,
+        > for ArmRootProcess<'_>
+    {
+        fn is_root_process(&self) -> bool {
+            true
+        }
+        fn binding(&self) -> carrick_el1_abi::ExecutionBinding {
+            crate::common_entry::execution_binding(self.task)
+        }
+        fn complete_copyout_spans(
+            &mut self,
+            spans: Vec<(carrick_guest_arch::UserVa, Vec<u8>)>,
+            result: carrick_personality_linux::abi::entry::SyscallResult,
+        ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            let mut copy = crate::file::ValidatedCopy {
+                task: self.task,
+                validator: &crate::file::HardwareValidator,
+            };
+            let copied = spans.iter().all(|(address, bytes)| {
+                crate::file::UserCopy::copy_out(&mut copy, address.raw(), bytes)
+            });
+            carrick_personality_linux::lifecycle::LifecycleOutcome::Returned {
+                result: if copied {
+                    result
+                } else {
+                    carrick_personality_linux::abi::entry::SyscallResult::new(
+                        carrick_syscall_abi::LINUX_EFAULT.guest_retval(),
+                    )
+                },
+                work: false,
+            }
+        }
+        fn wait_guest_copy(
+            &mut self,
+            _: carrick_core::user_copy::GuestCopyRequest,
+        ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            panic!("unexpected copy wait")
+        }
+        fn fork(
+            &mut self,
+            _: carrick_personality_linux::lifecycle::ProcessForkChildTid,
+        ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            panic!("unexpected fork")
+        }
+        fn wait4(
+            &mut self,
+            _: carrick_personality_linux::lifecycle::ProcessWaitPid,
+            _: carrick_guest_arch::UserVa,
+            _: carrick_personality_linux::lifecycle::LinuxWaitOptions,
+            _: carrick_guest_arch::UserVa,
+        ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            panic!("unexpected wait4")
+        }
+        fn exit_group(&mut self, _: u8) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            panic!("unexpected exit_group")
+        }
+    }
+
+    /// #3668, #2678 (ARM production dispatch entry): the root's `pselect6`
+    /// over a pipe made in ring is the ring's. The host has no slot for
+    /// that pipe, so the call's old host route answered EBADF. An empty
+    /// pipe's read end answers 0 with its set cleared; its write end
+    /// answers 1 with its bit kept. A number that is not open, and a caller
+    /// with no process owner, keep the host route with their registers
+    /// untouched: the host still answers a truly bad descriptor's EBADF.
+    #[test]
+    fn arm_root_pselect6_over_a_zone_pipe_is_served_in_ring() {
+        let mut w = world();
+        let table = w.table(w.a_tid);
+        let (read, write, _) = w.pipe(table, BLOCK);
+        let closed = read.max(write) + 9;
+        w.map.publish(w.a_tid, table.to_raw()).unwrap();
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        let zero = carrick_test_support::GuestUserBuffer::zeroed(16);
+        // `pselect6(nfds, &set, NULL, NULL, &{0, 0}, NULL)`, or with the
+        // set as the write set.
+        let call = |set: &carrick_test_support::GuestUserBuffer, fd: i32, writing: bool| {
+            let mut frame = syscall(72, 0, 0, 0, A_SVC);
+            frame.x[0] = fd as u64 + 1;
+            frame.x[if writing { 2 } else { 1 }] = set.arg();
+            frame.x[4] = zero.arg();
+            frame
+        };
+        w.queue(w.a_tid, MM, &call(&zero, read, false), A_SVC);
+        w.zone
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        let root_task = CurrentTask::new();
+        root_task.set(
+            El1TaskId::from_linux_tid(101),
+            carrick_el1_abi::SnapshotGeneration::from_raw(1),
+            w.a_tid,
+        );
+        root_task.mm.key.store(MM, Ordering::Relaxed);
+        root_task
+            .mm
+            .thread_generation
+            .store(1101, Ordering::Relaxed);
+        let mut root = ArmRootProcess { task: &root_task };
+
+        // The empty pipe's read end: 0, and the read set is cleared.
+        let set = carrick_test_support::GuestUserBuffer::from_value(1u64 << read);
+        let mut frame = call(&set, read, false);
+        // Served, or served with the slot's owed host work to settle: both
+        // carry the ring's answer, never a host replay of the call.
+        let served = |route| matches!(route, CompletionRoute::Served | CompletionRoute::WithWork);
+        assert!(
+            served(dispatch_zone_poll_as(&mut w, &mut frame, Some(&mut root))),
+            "the root's select over a zone pipe is served in ring"
+        );
+        assert_eq!(frame.x[0] as i64, 0);
+        assert_eq!(set.get::<u64>(0), 0, "a timed-out select clears its set");
+
+        // Its write end: writable, the bit kept.
+        let set = carrick_test_support::GuestUserBuffer::from_value(1u64 << write);
+        let mut frame = call(&set, write, true);
+        assert!(served(dispatch_zone_poll_as(
+            &mut w,
+            &mut frame,
+            Some(&mut root)
+        )));
+        assert_eq!(frame.x[0] as i64, 1);
+        assert_eq!(set.get::<u64>(0), 1u64 << write);
+
+        // A number that is not open keeps the host route, untouched.
+        let set = carrick_test_support::GuestUserBuffer::from_value(1u64 << closed);
+        let mut frame = call(&set, closed, false);
+        let entry = frame.x;
+        assert_eq!(
+            dispatch_zone_poll_as(&mut w, &mut frame, Some(&mut root)),
+            CompletionRoute::Forward,
+            "a bad descriptor is the host's to answer (EBADF)"
+        );
+        assert_eq!(frame.x, entry);
+        assert_eq!(set.get::<u64>(0), 1u64 << closed);
+
+        // So does a caller the ring holds no process owner for.
+        let set = carrick_test_support::GuestUserBuffer::from_value(1u64 << read);
+        let mut frame = call(&set, read, false);
+        let entry = frame.x;
+        assert_eq!(
+            dispatch_zone_poll_as(&mut w, &mut frame, None::<&mut ArmRootProcess<'_>>),
+            CompletionRoute::Forward
+        );
+        assert_eq!(frame.x, entry);
+        assert_eq!(set.get::<u64>(0), 1u64 << read);
     }
 
     #[test]
