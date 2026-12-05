@@ -438,7 +438,10 @@ pub fn retire_closing_anonymous_edit<C: carrick_core_abi::EntryContext>(
     let Some(census) = zone.record(record).object_wait_census() else {
         return Ok(false);
     };
+    // A service park owns the owner's slot until its resume (#3368 P1):
+    // the terminal retirement reports that invariant itself.
     if census.queue != 0
+        || zone.record(record).service_parked()
         || zone.record(record).object_operation_kind()
             != Some(carrick_sched_core::object_wait::OperationKind::AnonymousEdit)
     {
