@@ -52,8 +52,8 @@ use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, Submis
 
 use super::{
     ExactHardwareKick, ExecutorCpuReceipt, ExecutorExit, ExecutorSaveError,
-    ExecutorSubmissionContext, GuestIdleExit, PersistentExecutor, PersistentExecutorFactory,
-    RunnableTask, SavedRunnable, SettledIdleSlot,
+    ExecutorSubmissionContext, GuestIdleExit, LoadedExecRetarget, PersistentExecutor,
+    PersistentExecutorFactory, RunnableTask, SavedRunnable, SettledIdleSlot,
 };
 use super::{
     ExecBindingReplacement, ExecBindingTransition, ExecSuccessorCustody, PersistentTaskBinding,
@@ -864,10 +864,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
         let retained_loaded_custody = cpu.loaded_binding() == Some(armed.expected_binding)
             && self.task == Some(armed.expected_binding.task())
             && self.loaded_generation == Some(armed.expected_generation)
-            && self.binding.as_ref().is_some_and(|loaded| {
-                loaded.arch() == armed.expected_binding
-                    && loaded.generation() == armed.expected_generation
-            });
+            && self
+                .binding
+                .as_ref()
+                .is_some_and(|loaded| loaded.arch() == armed.expected_binding);
         tracker
             .probe
             .record(crate::prepare::KvmOffRootKickObservation {
@@ -1847,13 +1847,21 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> PersistentExecutor for Cpl0Persisten
     /// its terminal role; the physical CPU custody, the carrier's root
     /// binding and forward leader rule, and this executor's root binding and
     /// loaded task all move to the successor together, or none does.
-    fn retarget_loaded_task(&mut self, successor: Arc<Self::TaskBinding>) -> Result<(), TrapError> {
+    fn retarget_loaded_task(
+        &mut self,
+        retarget: LoadedExecRetarget<Self::TaskBinding>,
+    ) -> Result<(), TrapError> {
+        let LoadedExecRetarget {
+            predecessor: predecessor_generation,
+            successor,
+            successor_generation,
+        } = retarget;
         let predecessor = self
             .binding
             .clone()
             .ok_or_else(|| TrapError::Hypervisor("CPL0 exec retarget has no loaded task".into()))?;
         if self.task != Some(predecessor.arch().task())
-            || self.loaded_generation != Some(predecessor.generation())
+            || self.loaded_generation != Some(predecessor_generation)
         {
             return Err(TrapError::Hypervisor(
                 "CPL0 exec retarget lost its loaded predecessor".into(),
@@ -1874,7 +1882,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> PersistentExecutor for Cpl0Persisten
             )
         })?;
         self.task = Some(successor.arch().task());
-        self.loaded_generation = Some(successor.generation());
+        self.loaded_generation = Some(successor_generation);
         self.binding = Some(successor);
         Ok(())
     }
@@ -2001,8 +2009,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> PersistentExecutor for Cpl0Persisten
 pub(crate) struct Cpl0TaskBinding {
     identity: TaskLoadIdentity,
     arch: GuestArchBinding,
+    /// The Kernel thread this record binds. Its execution generation is the
+    /// directory key's, never stored here: a preemption or park re-keys the
+    /// record to the lease's successor generation (#3654).
     thread: ThreadKey,
-    generation: ExecutionGeneration,
     /// Set once when an `execve` successor takes over this binding's task.
     /// A transferred binding is stale: it refuses every saved image and
     /// cannot mint a second successor.
@@ -2131,21 +2141,21 @@ impl Cpl0TaskBinding {
                 "CPL0 task binding differs from the issued kernel root".to_owned(),
             ));
         }
-        let binding = Self::issue(context, identity, arch, generation)?;
+        let binding = Self::issue(context, identity, arch)?;
         binding.validate_task_state(state)?;
         Ok(binding)
     }
 
-    /// The binding of `context`'s task at `generation`, loading `identity`
-    /// through the issued x86 `arch` binding. `arch`'s execution generation
-    /// is the ring thread's, which the Kernel's `generation` need not equal:
-    /// exec advances the ring's, while the Kernel's successor thread starts
-    /// at the initial generation (#2142).
+    /// The binding of `context`'s task, loading `identity` through the
+    /// issued x86 `arch` binding. `arch`'s execution generation is the ring
+    /// thread's, which the Kernel's need not equal: exec advances the
+    /// ring's, while the Kernel's successor thread starts at the initial
+    /// generation (#2142), and a Kernel preemption or park advances the
+    /// Kernel's alone (#3654).
     fn issue(
         context: &KernelContext,
         identity: TaskLoadIdentity,
         arch: GuestArchBinding,
-        generation: ExecutionGeneration,
     ) -> Result<Self, TrapError> {
         if identity.mm != context.shared().mm().id()
             || arch.context().mm.raw() != identity.mm.nonzero()
@@ -2160,7 +2170,6 @@ impl Cpl0TaskBinding {
             identity,
             arch,
             thread: context.thread().key(),
-            generation,
             exec_transferred: AtomicBool::new(false),
             kernel_binding: context.task_binding(),
             host_root_resources: carrick_kernel::dispatch::resources::HostRootResources::capture(
@@ -2182,7 +2191,6 @@ impl Cpl0TaskBinding {
         context: &KernelContext,
         identity: TaskLoadIdentity,
         arch: GuestArchBinding,
-        generation: ExecutionGeneration,
     ) -> Result<Self, TrapError> {
         if self.is_exec_transferred()
             || identity.abi != self.identity.abi
@@ -2203,12 +2211,7 @@ impl Cpl0TaskBinding {
                 "CPL0 exec predecessor still retains a blocked forward".to_owned(),
             ));
         }
-        Self::issue(
-            context,
-            identity,
-            self.arch.exec_successor(arch)?,
-            generation,
-        )
+        Self::issue(context, identity, self.arch.exec_successor(arch)?)
     }
 
     fn is_exec_transferred(&self) -> bool {
@@ -2217,10 +2220,6 @@ impl Cpl0TaskBinding {
 
     pub(crate) const fn arch(&self) -> GuestArchBinding {
         self.arch
-    }
-
-    pub(crate) const fn generation(&self) -> ExecutionGeneration {
-        self.generation
     }
 
     pub(crate) fn futex(&self) -> &Arc<carrick_thread::thread::FutexTable> {
@@ -2337,12 +2336,7 @@ impl TaskBindingResolver<Cpl0TaskBinding> for Cpl0TaskBindingDirectory {
                     "CPL0 exec replacement requires the successor's x86 binding".to_owned(),
                 ));
             };
-            predecessor.exec_successor(
-                &successor.context,
-                successor.identity,
-                arch,
-                successor.generation,
-            )
+            predecessor.exec_successor(&successor.context, successor.identity, arch)
         })
     }
 }
