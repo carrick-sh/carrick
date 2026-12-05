@@ -1807,7 +1807,7 @@ fn pre_fork_exec_hardware_and_shutdown_guards_are_fail_closed() {
     );
 
     let concrete_retarget = backend_source
-        .split(concat!("fn retarget_loaded_", "task(&mut self, binding:"))
+        .split(concat!("let binding = ", "retarget.successor;"))
         .nth(1)
         .and_then(|tail| tail.split("fn save(").next())
         .expect("concrete HVPatch loaded retarget");
