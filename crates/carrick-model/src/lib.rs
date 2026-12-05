@@ -192,6 +192,8 @@ pub mod explore;
 #[cfg(test)]
 mod fault_selection_custody;
 #[cfg(test)]
+mod fork_intent_handoff;
+#[cfg(test)]
 mod host_signal_blocked_root;
 #[cfg(test)]
 mod kats;
