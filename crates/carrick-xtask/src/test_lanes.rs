@@ -191,8 +191,34 @@ pub fn declared_lanes(metadata: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// Resolve every test target in the workspace and every declaration error.
+/// How [`resolve_lanes`] treats a declared lane this build's [`LANES`]
+/// does not name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignLanes {
+    /// The metadata belongs to the tree this xtask was built from, so every
+    /// lane it names must be registered here: an unknown name is a typo or a
+    /// missing registration, and a declaration error.
+    Reject,
+    /// The metadata belongs to another tree: the receipt gate reads a
+    /// candidate's manifests with the receipted baseline's xtask (#3664). A
+    /// lane the candidate registers in its own `test_lanes.rs` is unknown to
+    /// the baseline, so the target resolves to that lane name, which is no
+    /// lane this baseline requires or runs. The candidate's own
+    /// `test-lanes check` (`just lint-domains-source`) validates the name
+    /// against the candidate's registry. Every other declaration error is
+    /// still reported.
+    Admit,
+}
+
+/// Resolve every test target in the workspace and every declaration error,
+/// against this build's own lane registry.
 pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
+    resolve_lanes(metadata, ForeignLanes::Reject)
+}
+
+/// Resolve every test target and declaration error, treating a lane this
+/// build does not register as `foreign` says.
+pub fn resolve_lanes(metadata: &Value, foreign: ForeignLanes) -> (Vec<TestTarget>, Vec<String>) {
     let mut targets = Vec::new();
     let mut errors = Vec::new();
     let packages = metadata
@@ -272,7 +298,7 @@ pub fn resolve(metadata: &Value) -> (Vec<TestTarget>, Vec<String>) {
                         "{name}: test-lanes names `{key}`, which is not a test target of the package"
                     ));
                 }
-                if lane_of(&lane).is_none() {
+                if lane_of(&lane).is_none() && foreign == ForeignLanes::Reject {
                     errors.push(format!(
                         "{name}: test-lanes.{key} uses unknown lane `{lane}`"
                     ));

@@ -1504,6 +1504,11 @@ fn binary_runs_in_receipt_lane(
                     }
             }
             "manual" => false,
+            // A lane the candidate registers and this (baseline) build does
+            // not (#3664): no receipt this build grades runs it, as with
+            // `manual`. A lane registered here but missing from this match
+            // still fails closed below.
+            foreign if crate::test_lanes::lane_of(foreign).is_none() => false,
             unknown => {
                 return Err(ReceiptError::Retired(format!(
                     "unknown test lane '{unknown}' for {bin}"
@@ -1541,9 +1546,19 @@ fn required_lanes(receipt: &AcceptReceipt) -> BTreeSet<&'static str> {
 /// Count executed tests by manifest lane. Excluded profiles (for example
 /// signed-cli's Docker suites in no-docker) are not required by this gate.
 /// Source manifests are read as data; no candidate build script is executed.
+/// `foreign` is [`ForeignLanes::Reject`] when `root` is the tree this xtask
+/// was built from (`accept`), and [`ForeignLanes::Admit`] when it is a
+/// candidate graded by a baseline's xtask (the receipt gate, #3664). The
+/// required lanes come from this build and the receipt alone, so a lane the
+/// candidate adds is never required and its targets count for no required
+/// lane.
+///
+/// [`ForeignLanes::Reject`]: crate::test_lanes::ForeignLanes::Reject
+/// [`ForeignLanes::Admit`]: crate::test_lanes::ForeignLanes::Admit
 pub fn lane_census(
     receipt: &AcceptReceipt,
     root: &Path,
+    foreign: crate::test_lanes::ForeignLanes,
 ) -> Result<BTreeMap<String, usize>, ReceiptError> {
     let required = required_lanes(receipt);
     // Supply source-only target metadata to the canonical lane resolver. Never
@@ -1608,7 +1623,7 @@ pub fn lane_census(
         }));
     }
     let metadata = serde_json::json!({"packages": packages});
-    let (targets, errors) = crate::test_lanes::resolve(&metadata);
+    let (targets, errors) = crate::test_lanes::resolve_lanes(&metadata, foreign);
     let declared = crate::test_lanes::declared_lanes(&metadata);
     if !errors.is_empty() {
         return Err(ReceiptError::Mismatch(errors.join("; ")));
@@ -1911,7 +1926,10 @@ pub fn diff_with_retired(
         }
     }
     if !candidate_tree.as_os_str().is_empty() {
-        for (lane, executed) in lane_census(candidate, candidate_tree)? {
+        // The candidate's manifests are graded by this (baseline) build,
+        // which cannot know a lane the candidate registers (#3664).
+        let foreign = crate::test_lanes::ForeignLanes::Admit;
+        for (lane, executed) in lane_census(candidate, candidate_tree, foreign)? {
             if executed == 0 {
                 new.insert(format!("not-run:lane:{lane}:zero executed tests"));
             }
@@ -3676,5 +3694,71 @@ mod include_inventory_tests {
                 .is_none_or(|reason| reason.contains("generator"))
         }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod receipt_lane_tests {
+    use super::*;
+
+    fn tree_with_lane(lane: &str) -> tempfile::TempDir {
+        let tree = tempfile::tempdir().unwrap();
+        let krate = tree.path().join("crates/fixture");
+        std::fs::create_dir_all(krate.join("tests")).unwrap();
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\n\n\
+                 [package.metadata.carrick.test-lanes]\nlaned = \"{lane}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(krate.join("tests/laned.rs"), "#[test]\nfn t() {}\n").unwrap();
+        tree
+    }
+
+    fn el1_native() -> AcceptReceipt {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "timestamp": "t", "head": "a".repeat(40),
+            "clean_tree": true, "phase": "host", "profile": "el1-native",
+            "overall": "PASS", "steps": [], "failures": []
+        }))
+        .unwrap()
+    }
+
+    /// Every lane this build registers is decided by the retirement lane
+    /// match; a registered lane missing from it would fail closed as unknown.
+    /// A lane added to `LANES` must be given an arm (#3664).
+    #[test]
+    fn every_registered_lane_has_a_receipt_lane_arm() {
+        for lane in crate::test_lanes::LANES {
+            let tree = tree_with_lane(lane.name);
+            let receipt = el1_native();
+            assert!(
+                binary_runs_in_receipt_lane(tree.path(), "laned", &receipt).is_ok(),
+                "lane `{}` has no arm in binary_runs_in_receipt_lane",
+                lane.name
+            );
+        }
+    }
+
+    /// A lane only the candidate registers runs in no receipt this build
+    /// grades, exactly like `manual` (#3664).
+    #[test]
+    fn a_candidate_defined_lane_runs_in_no_receipt_this_build_grades() {
+        let foreign = "soft-x86-fixture";
+        assert!(crate::test_lanes::lane_of(foreign).is_none());
+        let tree = tree_with_lane(foreign);
+        for (phase, profile) in [
+            ("host", "el1-native"),
+            ("host", "kvm"),
+            ("host", "linux-portable"),
+            ("signed", "full"),
+        ] {
+            let mut receipt = el1_native();
+            receipt.phase = phase.into();
+            receipt.profile = profile.into();
+            assert!(!binary_runs_in_receipt_lane(tree.path(), "laned", &receipt).unwrap());
+        }
     }
 }
