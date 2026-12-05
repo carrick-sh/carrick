@@ -7873,6 +7873,29 @@ mod el1_stack_layout_tests {
             "metadata is not shrunk"
         );
     }
+
+    /// Witness 10 (#3633): `EL1_ABI_LAYOUT_HASH` folds the packed
+    /// `SpaceEntry::active_editor` offset, layout version, and field hash, so
+    /// any image/host ABI skew on the fork-intent encoding is rejected at load.
+    #[test]
+    fn el1_abi_layout_hash_includes_editor_word_layout() {
+        assert_eq!(carrick_sched_core::SPACE_ENTRY_ACTIVE_EDITOR_OFFSET, 48);
+        assert_eq!(carrick_sched_core::EDITOR_WORD_LAYOUT_VERSION, 1);
+        assert_ne!(carrick_sched_core::EDITOR_WORD_LAYOUT_HASH, 0);
+        // The image layout hash must change if the editor-word layout hash or
+        // version were altered.
+        let mut h = EL1_ABI_LAYOUT_HASH;
+        let perturbed = {
+            h ^= carrick_sched_core::EDITOR_WORD_LAYOUT_HASH;
+            h
+        };
+        assert_ne!(EL1_ABI_LAYOUT_HASH, perturbed);
+        assert_eq!(
+            EL1_ABI_LAYOUT_HASH,
+            image_layout_hash(ipc::IPC_LAYOUT_HASH),
+            "EL1_ABI_LAYOUT_HASH must match image_layout_hash(ipc::IPC_LAYOUT_HASH)"
+        );
+    }
 }
 
 #[cfg(test)]

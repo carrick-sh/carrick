@@ -2025,6 +2025,26 @@ impl AddressSpaces {
             .is_ok()
     }
 
+    /// Test-only counterpart to [`Self::plant_fork_intent_for_test`]: clears
+    /// a planted intent on an idle space entry before fixture teardown.
+    #[cfg(any(test, feature = "test-support", feature = "host-test"))]
+    pub fn clear_fork_intent_for_test(&self, index: SpaceIndex) {
+        let entry = self.entry(index);
+        let mut word = EditorWord(entry.active_editor.load(Ordering::SeqCst));
+        loop {
+            let next = word.without_intent();
+            match entry.active_editor.compare_exchange_weak(
+                word.raw(),
+                next.raw(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => word = EditorWord(actual),
+            }
+        }
+    }
+
     /// The MM's live fault selections on lanes and in replies.
     /// The fork gate reads this count under the MM editor.
     pub fn bound_selections(&self, index: SpaceIndex) -> u64 {
@@ -2648,5 +2668,419 @@ mod tests {
         zone.spaces.close(index);
         zone.close_space_notifications(index, identity, venue)
             .unwrap();
+    }
+
+    fn zeroed_zone() -> std::boxed::Box<crate::ZoneTables> {
+        // SAFETY: `ZoneTables` is valid when all-zeroed (atomic words and `MaybeUninit`s).
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(std::alloc::Layout::new::<crate::ZoneTables>());
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr.cast::<crate::ZoneTables>())
+        }
+    }
+
+    fn test_identity(tid: u64, mm: u64) -> crate::ThreadIdentity {
+        crate::ThreadIdentity {
+            tid,
+            serial: tid,
+            mm,
+            file_table: 1,
+            generation: 1,
+            affinity: 0,
+            affinity_source: crate::AffinitySource::from_retained_raw(0, 0),
+            lifecycle_page: 0,
+            control_slot: 0,
+        }
+    }
+
+    fn alloc_running_record(
+        zone: &crate::ZoneTables,
+        tid: u64,
+        mm: u64,
+        slot: crate::SlotId,
+    ) -> crate::RecordId {
+        let id = zone.alloc_record(test_identity(tid, mm)).unwrap();
+        zone.record(id).claim.store(
+            crate::Claim::OnCpu { slot, seq: 1 }.encode(),
+            Ordering::Release,
+        );
+        id
+    }
+
+    /// Witness 10 (#3633): literal layout pins and asymmetric high-bit
+    /// round-trips for the packed `SpaceEntry::active_editor` word, plus
+    /// layout-hash sensitivity to version and field bit constants.
+    #[test]
+    fn editor_word_layout_literal_pins_and_asymmetric_high_bit_round_trips() {
+        assert_eq!(EDITOR_WORD_LAYOUT_VERSION, 1);
+        assert_eq!(EDITOR_HOLDER_SHIFT, 0);
+        assert_eq!(EDITOR_HOLDER_BITS, 16);
+        assert_eq!(FORK_INTENT_RECORD_SHIFT, 16);
+        assert_eq!(FORK_INTENT_RECORD_BITS, 12);
+        assert_eq!(FORK_INTENT_SERIAL_SHIFT, 28);
+        assert_eq!(FORK_INTENT_SERIAL_BITS, 36);
+        assert_eq!(
+            EDITOR_HOLDER_BITS + FORK_INTENT_RECORD_BITS + FORK_INTENT_SERIAL_BITS,
+            64
+        );
+        assert_eq!(SPACE_ENTRY_ACTIVE_EDITOR_OFFSET, 48);
+        assert_eq!(core::mem::offset_of!(SpaceEntry, active_editor), 48);
+        assert_eq!(core::mem::size_of::<SpaceEntry>(), 384);
+
+        // Asymmetric high-bit round-trips across all three packed fields.
+        let holders = [
+            None,
+            Some(EditorHolder::from_slot(crate::SlotId::new(0))),
+            Some(EditorHolder::from_slot(crate::SlotId::new(255))),
+            Some(EditorHolder::FIXTURE),
+            Some(EditorHolder::from_slot(crate::SlotId::new(255)).with_passing()),
+            Some(EditorHolder::FIXTURE.with_passing()),
+        ];
+        let records = [
+            crate::RecordId::from_raw(1).unwrap(),
+            crate::RecordId::from_raw(0x801).unwrap(),
+            crate::RecordId::from_raw(0x0FFF).unwrap(),
+        ];
+        let serials = [
+            IntentSerial::from_incarnation(0),
+            IntentSerial::from_incarnation(1),
+            IntentSerial::from_incarnation(0x0008_0000_0001),
+            IntentSerial::from_incarnation(0x000F_FFFF_FFFF),
+        ];
+
+        for holder in holders {
+            let word = EditorWord::from_parts(holder, None);
+            assert_eq!(word.holder(), holder);
+            assert_eq!(word.intent(), None);
+            for record in records {
+                for serial in serials {
+                    let intent = ForkIntent { record, serial };
+                    let packed = EditorWord::from_parts(holder, Some(&intent));
+                    assert_eq!(packed.holder(), holder);
+                    assert_eq!(
+                        packed.intent().map(|i| (i.record, i.serial)),
+                        Some((record, serial))
+                    );
+                    assert_eq!(
+                        packed.holder().is_some_and(EditorHolder::is_passing),
+                        holder.is_some_and(EditorHolder::is_passing)
+                    );
+                    assert_eq!(packed.without_holder().holder(), None);
+                    assert_eq!(
+                        packed
+                            .without_holder()
+                            .intent()
+                            .map(|i| (i.record, i.serial)),
+                        Some((record, serial))
+                    );
+                    assert_eq!(packed.without_intent().holder(), holder);
+                    assert_eq!(packed.without_intent().intent(), None);
+                    // Verify literal bit positions directly on the raw u64.
+                    let raw = packed.raw();
+                    assert_eq!(raw & 0xFFFF, u64::from(holder.map_or(0, EditorHolder::raw)));
+                    assert_eq!((raw >> 16) & 0x0FFF, u64::from(record.raw()));
+                    assert_eq!(raw >> 28, serial.raw());
+                }
+            }
+        }
+
+        // Hash changes when version, offset, or any field bit constant shifts.
+        let baseline = EDITOR_WORD_LAYOUT_HASH;
+        let recompute =
+            |v: u64, off: u64, hs: u32, hb: u32, rs: u32, rb: u32, ss: u32, sb: u32| -> u64 {
+                0x4544_4954_574f_5244
+                    ^ ((sb as u64) << 56)
+                    ^ (v << 48)
+                    ^ (off << 40)
+                    ^ ((hs as u64) << 32)
+                    ^ ((hb as u64) << 24)
+                    ^ ((rs as u64) << 16)
+                    ^ ((rb as u64) << 8)
+                    ^ (ss as u64)
+            };
+        assert_eq!(baseline, recompute(1, 48, 0, 16, 16, 12, 28, 36));
+        assert_ne!(baseline, recompute(2, 48, 0, 16, 16, 12, 28, 36));
+        assert_ne!(baseline, recompute(1, 56, 0, 16, 16, 12, 28, 36));
+        assert_ne!(baseline, recompute(1, 48, 0, 15, 15, 13, 28, 36));
+        assert_ne!(baseline, recompute(1, 48, 0, 16, 16, 11, 27, 37));
+    }
+
+    /// Witness 4 (#3633): host pause, host exclusion, and host close never wait
+    /// on a set fork-intent marker; only a live running holder causes the host
+    /// to wait, and dropping that holder unblocks the host immediately while
+    /// preserving the intent marker.
+    #[test]
+    fn host_exclusion_and_close_never_wait_on_fork_intent_marker() {
+        let zone = zeroed_zone();
+        let index = zone.spaces.publish_closed(19, 0x4_0000, 0x4_0000).unwrap();
+        zone.spaces.open(index);
+        let forker_id = alloc_running_record(&zone, 101, 19, crate::SlotId::new(1));
+        let forker_ref = zone.record_ref(forker_id);
+        let mut slot = ForkIntentSlot::from_intent(zone.live_fork_intent(forker_ref));
+        assert!(!slot.is_marked());
+
+        fn deliver(
+            _: &crate::ZoneTables,
+            _: crate::Waker,
+            owned: crate::object_wait::OwnedObjectWakeEffects<'_>,
+        ) {
+            let _ = owned.deliver_handbacks(&mut |_| {});
+        }
+        let venue = SpaceReleaseVenue {
+            zone: &zone,
+            waker: crate::Waker::Host,
+            deliver: notification::SpaceWakeDelivery::Function(deliver),
+        };
+
+        // Hold an ordinary editor, let forker mark intent and refuse, then
+        // release the ordinary editor so only the intent marker remains.
+        let ordinary = zone
+            .spaces
+            .try_begin_edit_cause(index, 19, holder(1), Some(venue))
+            .expect("ordinary editor admitted");
+        let Err(IntendingEditRefusal::Editor {
+            kind: EditorRefusalKind::OrdinaryHolder,
+            newly_marked: true,
+        }) = zone
+            .spaces
+            .try_begin_edit_intending(index, 19, holder(2), Some(venue), &mut slot)
+        else {
+            panic!("intending fork must mark intent while ordinary editor holds");
+        };
+        assert!(slot.is_marked());
+        let claim = slot.into_claim().expect("marked claim");
+        assert!(zone.spaces.has_fork_intent(index));
+        assert_eq!(zone.spaces.active_editor(index), Some(holder(1)));
+        drop(ordinary);
+
+        // No running holder remains, only the intent marker.
+        assert_eq!(zone.spaces.active_editor(index), None);
+        assert!(zone.spaces.has_fork_intent(index));
+        assert!(!zone.spaces.is_editor_word_clear(index));
+
+        // Host operations must succeed immediately with zero spins.
+        let excluded = zone
+            .spaces
+            .raise_and_wait_for_editor(index, || panic!("host must never spin on fork intent"));
+        assert!(zone.spaces.has_fork_intent(index));
+        drop(excluded);
+        assert!(zone.spaces.excluded_without_editor(index).is_some());
+        zone.spaces.lower(index);
+
+        let closed = zone
+            .spaces
+            .close_and_wait_for_editor(index, || panic!("host close must never spin on intent"));
+        drop(closed);
+        assert!(zone.spaces.has_fork_intent(index));
+
+        // Abandoning the intent clears the whole word to zero.
+        zone.spaces.abandon_fork_intent(claim, Some(venue));
+        assert!(zone.spaces.is_editor_word_clear(index));
+        zone.free_record(forker_id);
+    }
+
+    /// Witness 9 (#3633, retirement half): `close_space_notifications` refuses
+    /// to retire a space whose `active_editor` word still carries a fork-intent
+    /// marker even when holder == 0, and succeeds once the marker is cleared.
+    #[test]
+    fn close_space_notifications_refuses_occupied_fork_intent_word() {
+        use crate::{BoundedSpin, object_wait::ObjectWaitKey};
+        let zone = zeroed_zone();
+        let index = zone.spaces.publish_closed(23, 0x5_0000, 0x5_0000).unwrap();
+        zone.spaces.open(index);
+        let identity = notification::SpaceNotificationIdentity {
+            mm: NonZeroU64::new(23).unwrap(),
+            incarnation: NonZeroU64::new(1).unwrap(),
+        };
+        fn deliver(
+            _: &crate::ZoneTables,
+            _: crate::Waker,
+            owned: crate::object_wait::OwnedObjectWakeEffects<'_>,
+        ) {
+            let _ = owned.deliver_handbacks(&mut |_| {});
+        }
+        let venue = SpaceReleaseVenue {
+            zone: &zone,
+            waker: crate::Waker::Host,
+            deliver: notification::SpaceWakeDelivery::Function(deliver),
+        };
+        let completion = |owned: crate::object_wait::OwnedObjectWakeEffects<'_>| {
+            let _ = owned.deliver_handbacks(&mut |_| {});
+        };
+        zone.admit_space_notifications(index, identity, &BoundedSpin(0), &completion)
+            .unwrap();
+
+        let forker_id = alloc_running_record(&zone, 201, 23, crate::SlotId::new(1));
+        let forker_ref = zone.record_ref(forker_id);
+        let mut slot = ForkIntentSlot::from_intent(zone.live_fork_intent(forker_ref));
+
+        let ordinary = zone
+            .spaces
+            .try_begin_edit_cause(index, 23, holder(1), Some(venue))
+            .unwrap();
+        let Err(IntendingEditRefusal::Editor {
+            newly_marked: true, ..
+        }) = zone
+            .spaces
+            .try_begin_edit_intending(index, 23, holder(2), Some(venue), &mut slot)
+        else {
+            panic!("expected intent mark");
+        };
+        let claim = slot.into_claim().expect("marked claim");
+        drop(ordinary);
+
+        // Close space while marker is still present: retirement must refuse.
+        zone.spaces.close(index);
+        assert!(
+            matches!(
+                zone.close_space_notifications(index, identity, venue),
+                Err(crate::object_wait::ObjectWaitError::Occupied)
+            ),
+            "space retirement must require the whole active_editor word to be zero"
+        );
+
+        // Clearing the unheld intent must publish an Editor edge and allow retirement.
+        let key =
+            ObjectWaitKey::address_space_cause(index.index(), 1, SpaceWaitCause::Editor).unwrap();
+        let epoch_before = zone.object_queue_census(key.index()).unwrap().epoch;
+        zone.spaces.abandon_fork_intent(claim, Some(venue));
+        assert!(zone.spaces.is_editor_word_clear(index));
+        assert!(
+            zone.object_queue_census(key.index()).unwrap().epoch > epoch_before,
+            "clearing an unheld fork intent must publish an Editor producer edge"
+        );
+        zone.close_space_notifications(index, identity, venue)
+            .unwrap();
+        zone.free_record(forker_id);
+    }
+
+    fn run_fatal_child(case: &str, expected_site: &str) {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("spaces::tests::fork_intent_fatal_child_entry")
+            .arg("--nocapture")
+            .env("CARRICK_FORK_INTENT_FATAL_CASE", case)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn fatal witness child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll child") {
+                let output = child.wait_with_output().expect("collect child output");
+                let stderr = std::string::String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !status.success(),
+                    "case {case} must terminate fatally, got {status:?}; stderr:\n{stderr}"
+                );
+                assert!(
+                    stderr.contains(expected_site),
+                    "case {case} must report `{expected_site}` via carrick_fatal!; stderr:\n{stderr}"
+                );
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("fatal witness child `{case}` exceeded 10s watchdog");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn fork_intent_fatal_child_entry() {
+        let Ok(case) = std::env::var("CARRICK_FORK_INTENT_FATAL_CASE") else {
+            return;
+        };
+        let zone = zeroed_zone();
+        let index = zone.spaces.publish_closed(29, 0x6_0000, 0x6_0000).unwrap();
+        zone.spaces.open(index);
+
+        fn deliver(
+            _: &crate::ZoneTables,
+            _: crate::Waker,
+            owned: crate::object_wait::OwnedObjectWakeEffects<'_>,
+        ) {
+            let _ = owned.deliver_handbacks(&mut |_| {});
+        }
+        let host_venue = SpaceReleaseVenue {
+            zone: &zone,
+            waker: crate::Waker::Host,
+            deliver: notification::SpaceWakeDelivery::Function(deliver),
+        };
+
+        match case.as_str() {
+            "dead_incarnation" => {
+                let id = zone.alloc_record(test_identity(301, 29)).unwrap();
+                let stale_incarnation = zone.record(id).incarnation();
+                zone.free_record(id);
+                // Reallocate the same record id so it is live at a newer incarnation.
+                let id2 = zone.alloc_record(test_identity(302, 29)).unwrap();
+                assert_eq!(id2, id);
+                assert_ne!(zone.record(id2).incarnation(), stale_incarnation);
+                assert!(
+                    zone.spaces
+                        .plant_fork_intent_for_test(index, 29, id, stale_incarnation)
+                );
+                let _ = zone
+                    .spaces
+                    .try_begin_edit_cause(index, 29, holder(1), Some(host_venue));
+            }
+            "free_record" => {
+                let id = zone.alloc_record(test_identity(303, 29)).unwrap();
+                let inc = zone.record(id).incarnation();
+                zone.free_record(id);
+                assert!(zone.spaces.plant_fork_intent_for_test(index, 29, id, inc));
+                let _ = zone
+                    .spaces
+                    .try_begin_edit_cause(index, 29, holder(1), Some(host_venue));
+            }
+            "own_record" => {
+                let slot_id = crate::SlotId::new(0);
+                let id = alloc_running_record(&zone, 304, 29, slot_id);
+                let inc = zone.record(id).incarnation();
+                zone.slot(slot_id)
+                    .current
+                    .store(id.raw(), Ordering::Release);
+                assert!(zone.spaces.plant_fork_intent_for_test(index, 29, id, inc));
+                let slot_venue = SpaceReleaseVenue {
+                    zone: &zone,
+                    waker: crate::Waker::El1 { slot: slot_id },
+                    deliver: notification::SpaceWakeDelivery::Function(deliver),
+                };
+                let _ = zone
+                    .spaces
+                    .try_begin_edit_cause(index, 29, holder(1), Some(slot_venue));
+            }
+            other => panic!("unknown fatal case: {other}"),
+        }
+        panic!("fatal case {case} returned instead of aborting");
+    }
+
+    /// Witness 9 (#3633, amended): a live ordinary editor meeting a planted
+    /// stale fork-intent marker for a dead incarnation hits the named
+    /// `carrick_fatal!` invariant (`spaces::stale_fork_intent`), never silently
+    /// reclaims it.
+    #[test]
+    fn stale_fork_intent_dead_incarnation_is_fatal() {
+        run_fatal_child("dead_incarnation", "spaces::stale_fork_intent");
+    }
+
+    /// Witness 9 (#3633, amended): a live ordinary editor meeting a planted
+    /// stale fork-intent marker for a `Claim::Free` record hits
+    /// `spaces::stale_fork_intent`.
+    #[test]
+    fn stale_fork_intent_free_record_is_fatal() {
+        run_fatal_child("free_record", "spaces::stale_fork_intent");
+    }
+
+    /// Invariant: the record whose fork-intent marker is currently set must
+    /// never enter as an ordinary editor on that MM without first clearing its
+    /// marker.
+    #[test]
+    fn own_record_ordinary_probe_is_fatal() {
+        run_fatal_child("own_record", "spaces::own_record_ordinary_probe");
     }
 }

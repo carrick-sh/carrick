@@ -5930,3 +5930,972 @@ fn arm_ring_born_member_raw_exit_during_group_close_retires_in_ring() {
         LinuxWaitStatus::from_wait_encoding(38 << 8).raw()
     );
 }
+
+struct TwoVcpuForkFixture {
+    harness: ProductionProcessHarness,
+    cpu0: crate::sched::FakeCpu,
+    second: &'static mut SecondVcpu,
+    sibling_tid: u32,
+    sibling: RecordId,
+    parent_mm: u64,
+    parent_index: carrick_sched_core::SpaceIndex,
+    _stack: carrick_test_support::GuestUserBuffer,
+}
+
+impl TwoVcpuForkFixture {
+    fn new() -> Self {
+        let mut harness = ProductionProcessHarness::new();
+        let fixture = harness.fixture;
+        let slot0 = fixture.slot;
+        let mut cpu0 = crate::sched::FakeCpu::default();
+        let stack = carrick_test_support::GuestUserBuffer::zeroed(16384);
+        let (sibling_tid, sibling) = harness.spawn_thread(&stack, &mut cpu0);
+        let mut frame = carrick_el1_abi::TrapFrame::default();
+        if fixture.zone.slot(slot0).current() != Some(harness.parent_record) {
+            let current = fixture.zone.slot(slot0).current().unwrap();
+            assert!(
+                fixture
+                    .zone
+                    .requeue_preempted(slot0, current, &carrick_sched_core::OwedPasses::new())
+                    .is_queued()
+            );
+            assert_eq!(
+                harness.switch_next(&mut cpu0, &mut frame),
+                carrick_el1_abi::Action::Served
+            );
+        }
+        assert_eq!(
+            fixture.zone.slot(slot0).current(),
+            Some(harness.parent_record)
+        );
+        let second: &'static mut SecondVcpu = Box::leak(Box::new(SecondVcpu::new(fixture)));
+        let words = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+        second.dispatch_service.words = Some(words);
+        second.resume_service.words = Some(words);
+        // Transfer spare stock pages to vCPU 1 so sibling's fork can cross for stock.
+        let spare: Vec<RootGpa> = core::mem::take(
+            &mut *harness
+                .dispatch_service
+                .crossing
+                .grant_tables
+                .lock()
+                .unwrap(),
+        );
+        *second
+            .dispatch_service
+            .crossing
+            .grant_tables
+            .lock()
+            .unwrap() = spare;
+        let mut idle = carrick_el1_abi::TrapFrame::default();
+        assert_eq!(
+            second.switch_next(fixture, &mut idle),
+            carrick_el1_abi::Action::Served
+        );
+        assert_eq!(fixture.zone.slot(second.slot).current(), Some(sibling));
+        let parent_mm = fixture.zone.record(harness.parent_record).identity().mm;
+        let parent_index = fixture.zone.spaces.find(parent_mm).unwrap();
+        Self {
+            harness,
+            cpu0,
+            second,
+            sibling_tid,
+            sibling,
+            parent_mm,
+            parent_index,
+            _stack: stack,
+        }
+    }
+
+    fn non_sibling_slot(&self) -> SlotId {
+        let fixture = self.harness.fixture;
+        if fixture.zone.slot(fixture.slot).current() != Some(self.sibling) {
+            fixture.slot
+        } else {
+            self.second.slot
+        }
+    }
+
+    fn ordinary_edit_slot0(
+        &self,
+    ) -> Result<
+        carrick_sched_core::SpaceEditor<'static, carrick_sched_core::Aarch64ParkedContext>,
+        carrick_sched_core::spaces::EditAdmissionRefusal,
+    > {
+        let fixture = self.harness.fixture;
+        let slot = self.non_sibling_slot();
+        let access = crate::sched::object_wait::space_access(fixture.zone, slot);
+        fixture.zone.spaces.try_begin_edit_cause(
+            self.parent_index,
+            self.parent_mm,
+            carrick_sched_core::EditorHolder::from_slot(slot),
+            access.venue(),
+        )
+    }
+
+    fn parent_call(&mut self, frame: &mut carrick_el1_abi::TrapFrame) {
+        let fixture = self.harness.fixture;
+        if fixture.zone.slot(fixture.slot).current() == Some(self.harness.parent_record) {
+            self.harness.call_current(frame, &mut self.cpu0);
+        } else if fixture.zone.slot(self.second.slot).current() == Some(self.harness.parent_record)
+        {
+            self.second.call_current(fixture, frame);
+        } else {
+            panic!("parent_record is not currently running on either vCPU");
+        }
+    }
+
+    fn editor_queue_epoch(&self) -> u64 {
+        let fixture = self.harness.fixture;
+        let view = crate::mm_portal::test_support::nodes(&fixture.region);
+        let portal = crate::mm_portal::MmPortal::new(
+            NonZeroU64::MIN,
+            fixture.region.table(),
+            &fixture.zone.spaces,
+            &view,
+        )
+        .with_zone(fixture.zone)
+        .unwrap();
+        let handle = portal
+            .admitted_handle(
+                carrick_el1_abi::ReservationMm::new(self.parent_mm).unwrap(),
+                0,
+            )
+            .unwrap();
+        let notifications = fixture
+            .zone
+            .space_entry(NonZeroU64::new(self.parent_mm).unwrap())
+            .unwrap()
+            .notifications(handle.incarnation())
+            .unwrap();
+        let key =
+            notifications.key(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor);
+        fixture.zone.object_queue_census(key.index()).unwrap().epoch
+    }
+
+    fn fork_frame() -> carrick_el1_abi::TrapFrame {
+        let mut clone = carrick_el1_abi::TrapFrame::default();
+        clone.x[8] = 220;
+        clone.x[0] = 17; // SIGCHLD
+        clone.elr = 0x40_0008;
+        clone
+    }
+
+    /// Issue sibling's `clone(SIGCHLD)` on vCPU 1 while saving its trapped SVC
+    /// frame just as the EL1 vector does.
+    fn sibling_call_fork(&mut self) -> carrick_el1_abi::TrapFrame {
+        let fixture = self.harness.fixture;
+        let mut clone = Self::fork_frame();
+        // SAFETY: `sibling` is currently running on `second.slot`.
+        let words = unsafe { fixture.zone.record(self.sibling).ctx_mut() };
+        crate::sched::ThreadCpu::save(&mut self.second.cpu, &clone, words);
+        self.second.call_current(fixture, &mut clone);
+        clone
+    }
+
+    /// Resume the woken sibling onto whichever vCPU received its wake and
+    /// return `(on_second, resumed_frame)`.
+    fn switch_in_sibling(&mut self) -> (bool, carrick_el1_abi::TrapFrame) {
+        let fixture = self.harness.fixture;
+        let slot0 = fixture.slot;
+        let mut resumed = carrick_el1_abi::TrapFrame::default();
+        if fixture.zone.slot(self.second.slot).current() == Some(self.sibling) {
+            return (true, resumed);
+        }
+        if fixture.zone.slot(self.second.slot).queued() > 0 {
+            if let Some(cur) = fixture.zone.slot(self.second.slot).current() {
+                assert!(
+                    fixture
+                        .zone
+                        .requeue_preempted(
+                            self.second.slot,
+                            cur,
+                            &carrick_sched_core::OwedPasses::new()
+                        )
+                        .is_queued()
+                );
+            }
+            for _ in 0..8 {
+                assert_eq!(
+                    self.second.switch_next(fixture, &mut resumed),
+                    carrick_el1_abi::Action::Served
+                );
+                let now = fixture.zone.slot(self.second.slot).current().unwrap();
+                if now == self.sibling {
+                    return (true, resumed);
+                }
+                assert!(
+                    fixture
+                        .zone
+                        .requeue_preempted(
+                            self.second.slot,
+                            now,
+                            &carrick_sched_core::OwedPasses::new()
+                        )
+                        .is_queued()
+                );
+            }
+            panic!(
+                "sibling {:?} not found on second.slot (claim={:?})",
+                self.sibling,
+                fixture.zone.record(self.sibling).claim()
+            );
+        }
+        if fixture.zone.slot(slot0).current() != Some(self.sibling) {
+            if let Some(current) = fixture.zone.slot(slot0).current() {
+                assert!(
+                    fixture
+                        .zone
+                        .requeue_preempted(slot0, current, &carrick_sched_core::OwedPasses::new())
+                        .is_queued()
+                );
+            }
+            let mut found = false;
+            for _ in 0..8 {
+                let action = self.harness.switch_next(&mut self.cpu0, &mut resumed);
+                assert_eq!(
+                    action,
+                    carrick_el1_abi::Action::Served,
+                    "slot0 idle while looking for sibling {:?} (claim={:?}, slot0_q={}, slot1_q={})",
+                    self.sibling,
+                    fixture.zone.record(self.sibling).claim(),
+                    fixture.zone.slot(slot0).queued(),
+                    fixture.zone.slot(self.second.slot).queued(),
+                );
+                let now = fixture.zone.slot(slot0).current().unwrap();
+                if now == self.sibling {
+                    found = true;
+                    break;
+                }
+                assert!(
+                    fixture
+                        .zone
+                        .requeue_preempted(slot0, now, &carrick_sched_core::OwedPasses::new())
+                        .is_queued()
+                );
+            }
+            assert!(
+                found,
+                "sibling {:?} not found on slot0 after 8 switches (claim={:?}, slot0_cur={:?}, slot0_q={}, slot1_cur={:?}, slot1_q={})",
+                self.sibling,
+                fixture.zone.record(self.sibling).claim(),
+                fixture.zone.slot(slot0).current(),
+                fixture.zone.slot(slot0).queued(),
+                fixture.zone.slot(self.second.slot).current(),
+                fixture.zone.slot(self.second.slot).queued(),
+            );
+        }
+        // If sibling woke on slot 0, hand spare stock pages to slot 0's service.
+        let spare: Vec<RootGpa> = core::mem::take(
+            &mut *self
+                .second
+                .dispatch_service
+                .crossing
+                .grant_tables
+                .lock()
+                .unwrap(),
+        );
+        if !spare.is_empty() {
+            *self
+                .harness
+                .dispatch_service
+                .crossing
+                .grant_tables
+                .lock()
+                .unwrap() = spare;
+        }
+        (false, resumed)
+    }
+
+    fn rerun_sibling(&mut self, on_second: bool, frame: &mut carrick_el1_abi::TrapFrame) {
+        let fixture = self.harness.fixture;
+        frame.elr = 0x40_0008;
+        if on_second {
+            self.second.call_current(fixture, frame);
+        } else {
+            self.harness.call_current(frame, &mut self.cpu0);
+        }
+    }
+
+    fn settle_sibling_carrier_work(&mut self, on_second: bool) {
+        let fixture = self.harness.fixture;
+        let slot = if on_second {
+            self.second.slot
+        } else {
+            fixture.slot
+        };
+        let task = if on_second {
+            self.second.task
+        } else {
+            self.harness.task
+        };
+        let reference = fixture.zone.record_ref(self.sibling);
+        let identity = fixture.zone.record(self.sibling).identity();
+        // SAFETY: native owner retains the sibling's control slot.
+        let sibling_control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
+        let notice = task
+            .service_notice
+            .take()
+            .expect("readable service notice")
+            .expect("parked sibling must have published a CarrierDemand::Work notice");
+        assert_eq!(notice.record, reference);
+        let key =
+            carrick_sched_core::object_wait::ObjectWaitKey::native_service(reference).unwrap();
+        let complete: &dyn Fn(
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, Aarch64ParkedContext>,
+        ) = &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned);
+        let queue = fixture
+            .zone
+            .object_wait(key, &carrick_sched_core::ShortLockSpin, complete)
+            .unwrap();
+        // SAFETY: test owns this exact announced service notice.
+        let ticket = unsafe {
+            carrick_core_abi::service::ServiceCell::claim_notice(
+                &sibling_control.service,
+                notice,
+                NonZeroU64::MIN,
+                identity,
+            )
+        }
+        .unwrap();
+        drop(queue);
+        ticket
+            .complete(
+                carrick_core_abi::service::CarrierWorkReply::Delivered
+                    .supplied_for(carrick_core_abi::service::CarrierDemand::Work)
+                    .unwrap(),
+            )
+            .unwrap_or_else(|_| panic!("complete carrier work ticket"));
+        fixture
+            .zone
+            .object_wait(key, &carrick_sched_core::ShortLockSpin, complete)
+            .unwrap()
+            .notify_object(slot, &mut Default::default())
+            .unwrap();
+    }
+
+    /// Park `sibling` on `Gate` with its fork-intent marker set and no running
+    /// editor holder (`active_editor == None`, `has_fork_intent == true`).
+    fn park_sibling_on_gate_with_marked_intent(&mut self) {
+        let fixture = self.harness.fixture;
+        let held = self
+            .ordinary_edit_slot0()
+            .expect("vCPU 0 acquires ordinary editor");
+        let _ = self.sibling_call_fork();
+        assert!(fixture.zone.spaces.has_fork_intent(self.parent_index));
+        assert!(matches!(
+            fixture.zone.record(self.sibling).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
+        drop(held);
+
+        // Switch sibling in FIRST while Gate is open (a thread cannot be
+        // newly switched into an MM whose host pause Gate is raised), ensure
+        // `parent_record` is also running on the other vCPU while Gate is open,
+        // THEN raise Gate right before sibling's rerun enters `fork_answer`.
+        let (on_second, mut resumed) = self.switch_in_sibling();
+        if !on_second && fixture.zone.slot(self.second.slot).current().is_none() {
+            let mut parent_frame = carrick_el1_abi::TrapFrame::default();
+            assert_eq!(
+                self.second.switch_next(fixture, &mut parent_frame),
+                carrick_el1_abi::Action::Served
+            );
+            assert_eq!(
+                fixture.zone.slot(self.second.slot).current(),
+                Some(self.harness.parent_record)
+            );
+        }
+        let excluded = fixture
+            .zone
+            .spaces
+            .raise_and_wait_for_editor(self.parent_index, || {
+                panic!("host gate raise must never spin on fork intent")
+            });
+        drop(excluded);
+
+        self.rerun_sibling(on_second, &mut resumed);
+        assert!(matches!(
+            fixture.zone.record(self.sibling).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
+        assert!(
+            fixture.zone.spaces.has_fork_intent(self.parent_index),
+            "Gate park must keep fork intent"
+        );
+        assert_eq!(fixture.zone.spaces.active_editor(self.parent_index), None);
+    }
+}
+
+/// Witness 3 (#3633, Binding Amendment 1): two-live-vCPU production witness
+/// with NO `inject_editor_busy_once`. vCPU 0 holds a real ordinary in-ring
+/// editor on the shared MM; vCPU 1 calls `fork_answer` via `call_current`,
+/// marks intent, refuses & parks; vCPU 0 releases and publishes the release;
+/// a subsequent ordinary editor on vCPU 0 DEFERS to the intent (both before
+/// rerun and during the fork's stock-loan crossing); vCPU 1 wins its probe,
+/// publishes the child, clears the whole editor word to zero & publishes
+/// `Editor`; vCPU 0's deferred ordinary editor then completes.
+#[test]
+fn arm_two_vcpu_fork_intent_handoff_beats_ordinary_editors() {
+    let mut env = TwoVcpuForkFixture::new();
+    let fixture = env.harness.fixture;
+
+    // 1. vCPU 0 holds a real ordinary editor on the shared parent MM.
+    let ordinary = env
+        .ordinary_edit_slot0()
+        .expect("vCPU 0 acquires initial ordinary editor");
+    assert_eq!(
+        fixture.zone.spaces.active_editor(env.parent_index),
+        Some(carrick_sched_core::EditorHolder::from_slot(fixture.slot))
+    );
+
+    // 2. vCPU 1 runs production `fork_answer` while vCPU 0 holds the editor.
+    let _ = env.sibling_call_fork();
+    assert!(
+        fixture.zone.spaces.has_fork_intent(env.parent_index),
+        "contended fork must mark intent on SpaceEntry::active_editor"
+    );
+    assert!(
+        matches!(
+            fixture.zone.record(env.sibling).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ),
+        "contended fork must park on Editor"
+    );
+
+    // 3. vCPU 0 releases its editor: publishes Editor wake, clears holder, keeps intent.
+    let epoch_before_release = env.editor_queue_epoch();
+    drop(ordinary);
+    assert!(
+        env.editor_queue_epoch() > epoch_before_release,
+        "releasing ordinary editor must publish Editor notification"
+    );
+    assert_eq!(fixture.zone.spaces.active_editor(env.parent_index), None);
+    assert!(
+        fixture.zone.spaces.has_fork_intent(env.parent_index),
+        "releasing ordinary editor must preserve the fork-intent marker"
+    );
+
+    // 4. Subsequent ordinary editor on vCPU 0 MUST DEFER to the set fork intent.
+    assert_eq!(
+        env.ordinary_edit_slot0().err(),
+        Some(carrick_sched_core::spaces::EditAdmissionRefusal::Editor),
+        "ordinary editor must defer to marked fork intent (red under NoMarker mutant)"
+    );
+
+    // 5. Fork resumes, crosses for stock (ordinary editor STILL defers during
+    //    the stock-loan crossing!), wins its probe, publishes child, and
+    //    atomically clears the whole editor word to zero + publishes Editor.
+    let (on_second, mut resumed) = env.switch_in_sibling();
+    let crossing_deferred = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let crossing_deferred_hook = Arc::clone(&crossing_deferred);
+    let parent_index = env.parent_index;
+    let parent_mm = env.parent_mm;
+    let other_slot = if on_second {
+        fixture.slot
+    } else {
+        env.second.slot
+    };
+    let fixture_address = core::ptr::from_ref(fixture) as usize;
+    let hook = Box::new(move || {
+        // SAFETY: the harness leaks `fixture` for the life of the test and
+        // invokes `on_loan` synchronously on the test thread.
+        let fixture: &'static Fixture = unsafe { &*(fixture_address as *const Fixture) };
+        let access = crate::sched::object_wait::space_access(fixture.zone, other_slot);
+        let refused = fixture
+            .zone
+            .spaces
+            .try_begin_edit_cause(
+                parent_index,
+                parent_mm,
+                carrick_sched_core::EditorHolder::from_slot(other_slot),
+                access.venue(),
+            )
+            .err();
+        assert_eq!(
+            refused,
+            Some(carrick_sched_core::spaces::EditAdmissionRefusal::Editor),
+            "ordinary editor must continue deferring while marked fork crosses for stock"
+        );
+        crossing_deferred_hook.store(true, Ordering::SeqCst);
+    });
+    if on_second {
+        *env.second.dispatch_service.crossing.on_loan.lock().unwrap() = Some(hook);
+    } else {
+        *env.harness
+            .dispatch_service
+            .crossing
+            .on_loan
+            .lock()
+            .unwrap() = Some(hook);
+    }
+
+    let epoch_before_publish = env.editor_queue_epoch();
+    env.rerun_sibling(on_second, &mut resumed);
+    assert!(
+        resumed.x[0] as i64 > 0,
+        "fork rerun must publish child, got {}",
+        resumed.x[0] as i64
+    );
+    assert!(
+        crossing_deferred.load(Ordering::SeqCst),
+        "on_loan hook must have witnessed ordinary-editor deferral during stock crossing"
+    );
+    assert!(
+        fixture.zone.spaces.is_editor_word_clear(env.parent_index),
+        "publish must clear both holder and fork-intent marker to wholly zero"
+    );
+    assert!(
+        env.editor_queue_epoch() > epoch_before_publish,
+        "publish release must publish Editor notification to wake deferred ordinary editors"
+    );
+
+    // 6. Deferred ordinary editor on vCPU 0 now succeeds cleanly.
+    let completed = env
+        .ordinary_edit_slot0()
+        .expect("deferred ordinary editor must succeed after fork publishes and clears intent");
+    drop(completed);
+    assert!(fixture.zone.spaces.is_editor_word_clear(env.parent_index));
+}
+
+/// Witness 6 (#3633): kept waits (`Gate` and `RebaseOutgrewLoan` / parent-changed
+/// carrier-work park) keep the fork-intent marker across the park so ordinary
+/// editors keep deferring, and never depend on any deferring editor to settle.
+#[test]
+fn arm_fork_intent_kept_across_gate_and_parent_changed_carrier_work() {
+    // Part A: Gate wait keeps intent while ordinary editors defer.
+    {
+        let mut env = TwoVcpuForkFixture::new();
+        let fixture = env.harness.fixture;
+        env.park_sibling_on_gate_with_marked_intent();
+
+        // Host lowers Gate: sibling wakes, intent stays set, ordinary editor still defers.
+        crate::sched::object_wait::space_access(fixture.zone, fixture.slot).lower(env.parent_index);
+        assert!(fixture.zone.spaces.has_fork_intent(env.parent_index));
+        assert_eq!(
+            env.ordinary_edit_slot0().err(),
+            Some(carrick_sched_core::spaces::EditAdmissionRefusal::Editor),
+            "ordinary editor must defer after Gate lowers while fork wakes"
+        );
+
+        let (on_second, mut resumed) = env.switch_in_sibling();
+        env.rerun_sibling(on_second, &mut resumed);
+        assert!(resumed.x[0] as i64 > 0, "fork after Gate must publish");
+        assert!(fixture.zone.spaces.is_editor_word_clear(env.parent_index));
+        drop(
+            env.ordinary_edit_slot0()
+                .expect("ordinary editor admitted after Gate fork completes"),
+        );
+    }
+
+    // Part B: ParentChanged / RebaseOutgrewLoan carrier-work park keeps intent.
+    {
+        let mut env = TwoVcpuForkFixture::new();
+        let fixture = env.harness.fixture;
+        let parent_index = env.parent_index;
+        let parent_mm = carrick_el1_abi::ReservationMm::new(env.parent_mm).unwrap();
+        let mutated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mutated_hook = Arc::clone(&mutated);
+        let fixture_address = core::ptr::from_ref(fixture) as usize;
+
+        // During the first fork's stock crossing, add a fresh reservation mapping
+        // to the parent root so the moved parent outgrows the initial census loan
+        // (`RebaseOutgrewLoan`), forcing the fork to mark intent under its held
+        // editor and take the carrier-work rerun path with intent kept.
+        *env.second.dispatch_service.crossing.on_loan.lock().unwrap() = Some(Box::new(move || {
+            if mutated_hook.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            // SAFETY: the harness leaks `fixture` for the life of the test and
+            // invokes `on_loan` synchronously on the test thread.
+            let fixture: &'static Fixture = unsafe { &*(fixture_address as *const Fixture) };
+            let view = crate::mm_portal::test_support::nodes(&fixture.region);
+            let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
+            let venue = carrick_el1::memory::reservations::RootReleaseVenue::new(
+                fixture.region.table(),
+                access.venue().unwrap(),
+            )
+            .unwrap();
+            let mut root = venue
+                .lock_resolved(
+                    parent_index.index(),
+                    parent_mm,
+                    &view,
+                    &carrick_el1::memory::reservations::NoRootWait,
+                )
+                .unwrap();
+            let _ = root.next_transfer_sequence().unwrap();
+            root.insert_opaque_backed(
+                carrick_el1_abi::ReservationRange::new(0x9000_0000, 0x9000_1000).unwrap(),
+                carrick_el1_abi::ReservationProtection::READ_WRITE,
+                carrick_el1_abi::ReservationNodeFlags::ANONYMOUS_PRIVATE,
+                None,
+            )
+            .unwrap();
+        }));
+
+        let _ = env.sibling_call_fork();
+        assert!(mutated.load(Ordering::SeqCst));
+        assert!(
+            fixture.zone.spaces.has_fork_intent(env.parent_index),
+            "RebaseOutgrewLoan must mark and keep fork intent across carrier-work rerun"
+        );
+        assert_eq!(
+            env.ordinary_edit_slot0().err(),
+            Some(carrick_sched_core::spaces::EditAdmissionRefusal::Editor),
+            "ordinary editor must defer while fork reruns after RebaseOutgrewLoan"
+        );
+
+        // Settle the carrier-work service notice that `RebaseOutgrewLoan`
+        // published on `second.task` so sibling wakes to rerun from a fresh census.
+        env.settle_sibling_carrier_work(true);
+
+        // Sibling was woken by carrier-work settlement; resume and complete the fork.
+        let (on_second, mut resumed) = env.switch_in_sibling();
+        env.rerun_sibling(on_second, &mut resumed);
+        assert!(
+            resumed.x[0] as i64 > 0,
+            "fork rerun after RebaseOutgrewLoan must publish, got {}",
+            resumed.x[0] as i64
+        );
+        assert!(fixture.zone.spaces.is_editor_word_clear(env.parent_index));
+        drop(
+            env.ordinary_edit_slot0()
+                .expect("ordinary editor admitted after RebaseOutgrewLoan fork completes"),
+        );
+    }
+}
+
+/// Witness 7 (#3633): a marked fork encountering a wait outside `{Editor, Gate,
+/// ParentChanged/RebaseOutgrewLoan}` (`PendingEdit` here) MUST give up its
+/// intent marker and publish `Editor` before parking, so an ordinary editor can
+/// enter without deadlocking and the fork completes once `PendingEdit` clears.
+#[test]
+fn arm_fork_intent_given_up_before_pending_edit_wait() {
+    let mut env = TwoVcpuForkFixture::new();
+    let fixture = env.harness.fixture;
+    let parent_mm = carrick_el1_abi::ReservationMm::new(env.parent_mm).unwrap();
+
+    // 1. Mark fork intent by contending once against vCPU 0's ordinary editor.
+    let held = env.ordinary_edit_slot0().unwrap();
+    let _ = env.sibling_call_fork();
+    assert!(fixture.zone.spaces.has_fork_intent(env.parent_index));
+    drop(held);
+
+    // 2. Open a pending host reservation edit on the parent root so the fork's
+    //    rerun hits `MmError::PendingEdit` (`GiveUp` policy).
+    let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
+    let view = crate::mm_portal::test_support::nodes(&fixture.region);
+    let pending = {
+        let venue = carrick_el1::memory::reservations::RootReleaseVenue::new(
+            fixture.region.table(),
+            access.venue().unwrap(),
+        )
+        .unwrap();
+        let mut root = venue
+            .lock_resolved(
+                env.parent_index.index(),
+                parent_mm,
+                &view,
+                &carrick_el1::memory::reservations::NoRootWait,
+            )
+            .unwrap();
+        root.begin_host_proposal().unwrap();
+        let carrick_el1::memory::reservations::Decision::Work(work) = root.brk(0x20_0000).unwrap()
+        else {
+            panic!("expected pending brk work");
+        };
+        work
+    };
+
+    // 3. Sibling reruns: hits PendingEdit -> MUST clear intent & publish Editor
+    //    before parking on PendingEdit.
+    let epoch_before = env.editor_queue_epoch();
+    let (on_second, mut resumed) = env.switch_in_sibling();
+    env.rerun_sibling(on_second, &mut resumed);
+    assert!(matches!(
+        fixture.zone.record(env.sibling).claim(),
+        carrick_sched_core::Claim::Parked { .. }
+    ));
+    assert!(
+        fixture.zone.spaces.is_editor_word_clear(env.parent_index),
+        "PendingEdit wait must give up fork intent before parking (red under KeepsIntentAcrossOtherWait)"
+    );
+    assert!(
+        env.editor_queue_epoch() > epoch_before,
+        "giving up intent before PendingEdit must publish Editor to wake waiting ordinary editors"
+    );
+
+    // 4. Ordinary editor on vCPU 0 is immediately admitted while sibling waits on PendingEdit.
+    let editor = env
+        .ordinary_edit_slot0()
+        .expect("ordinary editor must not deadlock behind a PendingEdit waiter");
+    drop(editor);
+
+    // 5. Complete the pending proposal on parent root -> wakes sibling -> fork succeeds.
+    {
+        let venue = carrick_el1::memory::reservations::RootReleaseVenue::new(
+            fixture.region.table(),
+            access.venue().unwrap(),
+        )
+        .unwrap();
+        let mut root = venue
+            .lock_resolved(
+                env.parent_index.index(),
+                parent_mm,
+                &view,
+                &carrick_el1::memory::reservations::NoRootWait,
+            )
+            .unwrap();
+        // SAFETY: fixture completes the test brk proposal cleanly.
+        root.complete(unsafe {
+            carrick_el1_abi::ReservationCompletion::after_descriptor_and_backing_commit(
+                pending,
+                carrick_el1_abi::ReservationBackingReceipt {
+                    receipt: 1,
+                    granted_bytes: 0,
+                    returned_bytes: 0,
+                },
+            )
+            .unwrap()
+        })
+        .unwrap();
+        let incarnation = root.incarnation();
+        drop(root);
+        let notifications = fixture
+            .zone
+            .space_entry(NonZeroU64::new(env.parent_mm).unwrap())
+            .unwrap()
+            .notifications(NonZeroU64::new(incarnation.raw()).unwrap())
+            .unwrap();
+        access.venue().unwrap().publish(
+            notifications
+                .reserve(carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit),
+        );
+    }
+    env.settle_sibling_carrier_work(on_second);
+    let (on_second, mut resumed) = env.switch_in_sibling();
+    env.rerun_sibling(on_second, &mut resumed);
+    assert!(
+        resumed.x[0] as i64 > 0,
+        "fork after PendingEdit completion must succeed, got {}",
+        resumed.x[0] as i64
+    );
+    assert!(fixture.zone.spaces.is_editor_word_clear(env.parent_index));
+}
+
+/// Witness 8 (#3633, Binding Amendment 2): every exit path of a marked forker
+/// clears `SpaceEntry::active_editor` wholly to zero and wakes waiting ordinary
+/// editors (no reclaim path, no leaked marker):
+/// 1. Fatal signal (`SIGKILL`) to the parked forker
+/// 2. Sibling `exit_group`
+/// 3. `ENOMEM` from stock loan failure on rerun
+/// 4. Non-fatal caught signal (`SIGUSR1`) delivered on wake whose handler never returns
+/// (Sibling `execve` is covered for both ARM and x86 in
+/// `native_process_runtime::host_test_support::sibling_execve_clears_parked_fork_intent_*`.)
+#[test]
+fn arm_fork_intent_cleared_on_every_exit_path() {
+    // Exit 1: Fatal SIGKILL to parked marked forker.
+    {
+        let mut env = TwoVcpuForkFixture::new();
+        let fixture = env.harness.fixture;
+        env.park_sibling_on_gate_with_marked_intent();
+        let epoch_before = env.editor_queue_epoch();
+
+        let mut kill = carrick_el1_abi::TrapFrame::default();
+        kill.x[8] = 129; // SYS_kill
+        kill.x[0] = u64::from(env.harness._parent_pid);
+        kill.x[1] = 9; // SIGKILL
+        env.parent_call(&mut kill);
+
+        assert!(
+            fixture.zone.spaces.is_editor_word_clear(env.parent_index),
+            "SIGKILL exit must leave active_editor wholly zero"
+        );
+        assert!(env.editor_queue_epoch() > epoch_before);
+        crate::sched::object_wait::space_access(fixture.zone, fixture.slot).lower(env.parent_index);
+        drop(
+            env.ordinary_edit_slot0()
+                .expect("ordinary editor admitted after SIGKILL cleared fork intent"),
+        );
+    }
+
+    // Exit 2: Sibling `exit_group`.
+    {
+        let mut env = TwoVcpuForkFixture::new();
+        let fixture = env.harness.fixture;
+        env.park_sibling_on_gate_with_marked_intent();
+        let epoch_before = env.editor_queue_epoch();
+
+        let mut exit_group = carrick_el1_abi::TrapFrame::default();
+        exit_group.x[8] = 94; // SYS_exit_group
+        exit_group.x[0] = 0;
+        env.parent_call(&mut exit_group);
+
+        assert!(
+            fixture.zone.spaces.is_editor_word_clear(env.parent_index),
+            "sibling exit_group must leave active_editor wholly zero"
+        );
+        assert!(env.editor_queue_epoch() > epoch_before);
+        crate::sched::object_wait::space_access(fixture.zone, fixture.slot).lower(env.parent_index);
+        drop(
+            env.ordinary_edit_slot0()
+                .expect("ordinary editor admitted after exit_group cleared fork intent"),
+        );
+    }
+
+    // Exit 3: `ENOMEM` from stock loan failure on rerun.
+    {
+        let mut env = TwoVcpuForkFixture::new();
+        let fixture = env.harness.fixture;
+        env.park_sibling_on_gate_with_marked_intent();
+        // Force stock loan reservation to return NoMemory (-ENOMEM) on rerun.
+        *env.second
+            .dispatch_service
+            .crossing
+            .refuse_reserve
+            .lock()
+            .unwrap() = Some(carrick_el1_abi::ForkStockRefusal::NoMemory);
+        *env.harness
+            .dispatch_service
+            .crossing
+            .refuse_reserve
+            .lock()
+            .unwrap() = Some(carrick_el1_abi::ForkStockRefusal::NoMemory);
+        let epoch_before = env.editor_queue_epoch();
+        crate::sched::object_wait::space_access(fixture.zone, fixture.slot).lower(env.parent_index);
+
+        let (on_second, mut resumed) = env.switch_in_sibling();
+        env.rerun_sibling(on_second, &mut resumed);
+        assert_eq!(
+            resumed.x[0] as i64, -12,
+            "NoMemory stock loan refusal must return -ENOMEM"
+        );
+        assert!(
+            fixture.zone.spaces.is_editor_word_clear(env.parent_index),
+            "ENOMEM fork return must leave active_editor wholly zero"
+        );
+        assert!(env.editor_queue_epoch() > epoch_before);
+        drop(
+            env.ordinary_edit_slot0()
+                .expect("ordinary editor admitted after ENOMEM cleared fork intent"),
+        );
+    }
+
+    // Exit 4: Non-fatal caught signal (`SIGUSR1`) delivered on wake whose
+    // handler never returns to rerun `clone`.
+    {
+        let mut env = TwoVcpuForkFixture::new();
+        let fixture = env.harness.fixture;
+
+        // Install a user SIGUSR1 handler (`rt_sigaction`, sa_handler = 0x55_0000).
+        const HANDLER_PC: u64 = 0x55_0000;
+        let action_buf = carrick_test_support::GuestUserBuffer::from_values(&[
+            HANDLER_PC,
+            0x0400_0000,
+            0x56_0000,
+            0,
+        ]);
+        let mut sa = carrick_el1_abi::TrapFrame::default();
+        sa.x[8] = 134; // SYS_rt_sigaction
+        sa.x[0] = 10; // SIGUSR1
+        sa.x[1] = action_buf.arg();
+        sa.x[2] = 0;
+        sa.x[3] = 8;
+        env.harness.call_current(&mut sa, &mut env.cpu0);
+        assert_eq!(sa.x[0], 0, "install SIGUSR1 handler");
+
+        env.park_sibling_on_gate_with_marked_intent();
+
+        // Send SIGUSR1 specifically to the parked forking sibling (`tgkill`),
+        // then lower Gate so sibling wakes and receives the signal frame
+        // instead of rerunning `clone`.
+        let epoch_before = env.editor_queue_epoch();
+        let mut tgkill = carrick_el1_abi::TrapFrame::default();
+        tgkill.x[8] = 131; // SYS_tgkill
+        tgkill.x[0] = u64::from(env.harness._parent_pid);
+        tgkill.x[1] = u64::from(env.sibling_tid);
+        tgkill.x[2] = 10; // SIGUSR1
+        env.parent_call(&mut tgkill);
+        assert_eq!(tgkill.x[0], 0, "tgkill(sibling, SIGUSR1)");
+
+        crate::sched::object_wait::space_access(fixture.zone, fixture.slot).lower(env.parent_index);
+        let (on_second, mut resumed) = env.switch_in_sibling();
+        // Run the production ARM user-return signal checkpoint before EL0
+        // re-executes the `clone` SVC: `prepare_signal_frame` must clear the
+        // retained fork intent and publish `Editor` before redirecting to the
+        // SIGUSR1 handler (which never returns).
+        let sig_stack = carrick_test_support::GuestUserBuffer::zeroed(16384);
+        let slot = if on_second {
+            env.second.slot
+        } else {
+            fixture.slot
+        };
+        let task = if on_second {
+            env.second.task
+        } else {
+            env.harness.task
+        };
+        let identity = fixture.zone.record(env.sibling).identity();
+        // SAFETY: native owner retains the sibling's lifecycle page and control slot.
+        let sibling_page = unsafe { &*(identity.lifecycle_page as *const ThreadLifecyclePage) };
+        let sibling_control = unsafe { &*(identity.control_slot as *const ThreadControlSlot) };
+        // SAFETY: `sibling` is currently running on `slot`.
+        let saved = unsafe { *fixture.zone.record(env.sibling).ctx_mut() };
+        let ttbr0 = saved
+            .address_context()
+            .expect("sibling address context")
+            .root
+            .address()
+            .raw();
+        let mut delivered = 0usize;
+        let service = if on_second {
+            &mut env.second.dispatch_service
+        } else {
+            &mut env.harness.dispatch_service
+        };
+        let sig_action = super::super::dispatch::arm_signal_user_return_entry(
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot,
+            },
+            task,
+            Aarch64EntryContext::saved(&saved),
+            ttbr0,
+            sibling_page,
+            sibling_control,
+            (resumed.esr, resumed.x[0]),
+            true,
+            service,
+            |process| {
+                super::super::arm_signal::deliver_on_user_return_at(
+                    task,
+                    sibling_control,
+                    process,
+                    &mut resumed,
+                    |_, _| {
+                        delivered += 1;
+                        sig_stack.va_at(sig_stack.len())
+                    },
+                )
+            },
+        );
+        assert_eq!(sig_action, Ok(carrick_el1_abi::Action::Served));
+        assert_eq!(
+            delivered, 1,
+            "SIGUSR1 must be delivered at user-return checkpoint"
+        );
+        assert_eq!(
+            resumed.elr, HANDLER_PC,
+            "signal frame must redirect sibling to its SIGUSR1 handler (never returning to clone)"
+        );
+        assert!(
+            fixture.zone.spaces.is_editor_word_clear(env.parent_index),
+            "prepare_signal_frame must clear fork intent before entering handler"
+        );
+        assert!(env.editor_queue_epoch() > epoch_before);
+        drop(
+            env.ordinary_edit_slot0()
+                .expect("ordinary editor admitted after signal-frame delivery cleared fork intent"),
+        );
+    }
+}

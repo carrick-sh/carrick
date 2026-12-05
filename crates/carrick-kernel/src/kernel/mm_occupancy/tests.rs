@@ -1538,3 +1538,45 @@ fn successor_image_import_failure_keeps_old_root_and_success_stays_closed() {
     assert!(region.zone.spaces.find(43_002).is_some());
     drop(old);
 }
+
+/// Witness 4 (#3633): host `exclude_el1_editor_in` and `SpaceGate::raise`
+/// never wait on a set fork-intent marker (they check only the running holder
+/// part of `SpaceEntry::active_editor`) and preserve the marker while raised.
+#[test]
+fn host_exclude_el1_editor_and_gate_raise_ignore_fork_intent_marker() {
+    let (spaces, occupancy) = space_tables();
+    let mm_fence = fence();
+    let target = mm(43_110);
+    let publication = publish_for_test(spaces, occupancy, target, &mm_fence, 0x4100).unwrap();
+    let index = spaces.find(target.raw()).unwrap();
+
+    let forker_record = carrick_sched_core::RecordId::from_raw(7).unwrap();
+    assert!(spaces.plant_fork_intent_for_test(index, target.raw(), forker_record, 11));
+    assert!(spaces.has_fork_intent(index));
+    assert_eq!(spaces.active_editor(index), None);
+
+    let tables = SpaceTables {
+        spaces,
+        occupancy,
+        zone: None,
+        backing: None,
+    };
+
+    // Host editor exclusion succeeds immediately without spinning and keeps intent.
+    let exclusion = exclude_el1_editor_in(tables.clone(), target)
+        .expect("exclude_el1_editor_in must succeed when only fork intent is set");
+    assert!(spaces.has_fork_intent(index));
+    drop(exclusion);
+
+    // SpaceGate::raise succeeds immediately without spinning and keeps intent.
+    let gate = SpaceGate { tables, index };
+    carrick_thread::fork_quiesce::FenceMirror::raise(&gate);
+    assert!(spaces.has_fork_intent(index));
+    carrick_thread::fork_quiesce::FenceMirror::lower(&gate);
+
+    // Clear the planted intent before retirement.
+    spaces.clear_fork_intent_for_test(index);
+    assert!(spaces.is_editor_word_clear(index));
+    drop(publication);
+    mm_fence.end();
+}
