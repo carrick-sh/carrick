@@ -2618,6 +2618,11 @@ mod ring_first_tests {
         ) -> Option<&'a crate::abi::thread::ThreadControlSlot> {
             None
         }
+        fn carrier_capabilities(
+            &self,
+        ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+            None
+        }
         fn record_decline(&self, _: crate::abi::thread::LifecycleDecline) {}
         fn has_scheduler(&self) -> bool {
             false

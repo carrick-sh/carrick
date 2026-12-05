@@ -1202,6 +1202,11 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
             .then(|| self.page.pool_control(self.controls, entry.index()))
             .flatten()
     }
+    fn carrier_capabilities(
+        &self,
+    ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+        self.zone.carrier_capabilities()
+    }
     fn record_decline(&self, reason: LifecycleDecline) {
         self.counters.record_lifecycle_decline(reason);
     }

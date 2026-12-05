@@ -645,6 +645,17 @@ impl<
     ) -> Option<&'a ThreadControlSlot> {
         self.lifecycle?.born_slot(page, entry)
     }
+    fn carrier_capabilities(
+        &self,
+    ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+        // The dispatch zone, or the zone the admitted process entry was
+        // born in: one carrier publishes one record to both.
+        match (&self.zone, &self.source) {
+            (Some(zone), _) => zone.tables.carrier_capabilities(),
+            (None, Some(source)) => source.zone.carrier_capabilities(),
+            (None, None) => None,
+        }
+    }
     fn record_decline(&self, reason: LifecycleDecline) {
         self.counters.record_lifecycle_decline(reason);
     }

@@ -3847,3 +3847,162 @@ fn native_cross_page_copy_without_owner_returns_fault() {
         "a lane without an owner cannot retain a cross-page output"
     );
 }
+
+/// A process venue that only counts the forks it is asked for.
+struct ForkCountingOwner {
+    binding: carrick_el1_abi::ExecutionBinding,
+    forks: usize,
+}
+impl<C: carrick_el1_abi::EntryContext> ProcessNative<'_, C> for ForkCountingOwner {
+    fn wait_guest_copy(
+        &mut self,
+        _: carrick_core::user_copy::GuestCopyRequest,
+    ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+        panic!("eager test venue cannot suspend guest memory")
+    }
+    fn is_root_process(&self) -> bool {
+        true
+    }
+    fn binding(&self) -> carrick_el1_abi::ExecutionBinding {
+        self.binding
+    }
+    fn fork(&mut self, _child_tid: ProcessForkChildTid) -> LifecycleOutcome {
+        self.forks += 1;
+        LifecycleOutcome::Returned {
+            result: SyscallResult::new(0x5a),
+            work: false,
+        }
+    }
+    fn wait4(
+        &mut self,
+        _: ProcessWaitPid,
+        _: UserVa,
+        _: LinuxWaitOptions,
+        _: UserVa,
+    ) -> LifecycleOutcome {
+        panic!("unexpected wait4")
+    }
+    fn exit_group(&mut self, _: u8) -> LifecycleOutcome {
+        panic!("unexpected exit_group")
+    }
+}
+
+fn publish_process_fork(
+    zone: &ZoneTables,
+    process_fork: carrick_core_abi::carrier_capabilities::ProcessFork,
+) {
+    use carrick_core_abi::carrier_capabilities::{
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+        PrivateFileVenue, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+    };
+    // SAFETY: a fresh test zone, published once before any entry reads it.
+    assert!(unsafe {
+        zone.carrier_capabilities_slot()
+            .publish_carrier_capabilities_unchecked(CarrierCapabilities::from_parts_unchecked(
+                CarrierCapabilitiesInit {
+                    executors: ThreadExecutors::Siblings,
+                    cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+                    vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+                    counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                        core::num::NonZeroU64::MIN,
+                    ),
+                    process_fork,
+                    exec_venue: ExecVenue::NativeSuccessor,
+                    signal_delivery: SignalDelivery::Full,
+                    timer_delivery: TimerDelivery::Full,
+                    job_control: JobControl::Served,
+                    cow_supply: CowSupply::GuestGrant,
+                    private_file_venue: PrivateFileVenue::OwnerGrant,
+                },
+            ))
+    });
+}
+
+/// #3675 slice 1, x86 CPL0's dispatch shape: the CPL0 personality enters
+/// `dispatch_syscall_with_native` with no dispatch zone and the process's
+/// born-in zone as its source (`carrick-x86-cpl0/src/linux_personality.rs`).
+/// The carrier record read through that source gates process creation: a
+/// refusing record leaves every fork shape (plain, glibc's CHILD_SETTID |
+/// CHILD_CLEARTID, vfork) unserved, the venue is never asked, and the
+/// unrouted clone is a counted ENOSYS; a serving record reaches the venue.
+#[test]
+fn x86_cpl0_carrier_refused_fork_never_reaches_the_process_venue() {
+    use carrick_core_abi::carrier_capabilities::ProcessFork;
+    const SIGCHLD: u64 = 17;
+    let shapes: [[u64; 6]; 3] = [
+        [
+            SIGCHLD,
+            0,
+            0xdead_beef_0000_0002,
+            0x8000_0000_0000_0003,
+            0x1234,
+            0x5678,
+        ],
+        [0x0120_0000 | SIGCHLD, 0, 0, 0, 0x9000_0000_0000_6000, 0],
+        [0x4000 | 0x100 | SIGCHLD, 0x7fff_0000_1000, 0, 0, 0, 0],
+    ];
+    for (process_fork, expected_forks) in [(ProcessFork::Refused, 0), (ProcessFork::Native, 1)] {
+        for args in shapes {
+            let w = World::new(LifecycleHatches::ON);
+            publish_process_fork(&w.zone, process_fork);
+            let mut owner = ForkCountingOwner {
+                binding: crate::common_entry::execution_binding(w.task()),
+                forks: 0,
+            };
+            let mut frame = Cpl0IdentityFrame(TrapFrame {
+                slot: SLOT_IDX as u64,
+                ..Default::default()
+            });
+            frame.0.x[..6].copy_from_slice(&args);
+            frame.0.x[8] = carrick_syscall_abi::nr::CLONE.raw();
+            let names = InotifyNameCache::new();
+            let route = crate::dispatch::dispatch_syscall_with_native::<
+                _,
+                FakeCpu,
+                HardwareUserWord,
+                _,
+                carrick_sched_core::Aarch64ParkedContext,
+            >(
+                &mut frame,
+                &w.counters,
+                &w.tasks,
+                &[],
+                &[],
+                &[],
+                &[],
+                &names,
+                None,
+                None,
+                Some(&*w.venue),
+                Some(&mut owner),
+                Some(carrick_el1_abi::BornInZoneSource {
+                    zone: &w.zone,
+                    slot: carrick_guest_arch::SlotId::from_index(SLOT_IDX).unwrap(),
+                }),
+                None,
+                |_| core::ptr::null_mut(),
+            );
+            assert_eq!(owner.forks, expected_forks, "{process_fork:?} {args:#x?}");
+            if expected_forks == 0 {
+                let refused: u64 = (0..w.counters.refused.len())
+                    .map(|nr| {
+                        w.counters.refused[nr].load(Ordering::Relaxed)
+                            + w.counters.venue_refused[nr].load(Ordering::Relaxed)
+                    })
+                    .sum();
+                // x86 has no host crossing for clone: the unserved fork is
+                // the ring's own counted ENOSYS (an unrouted call).
+                assert_eq!(route, CompletionRoute::Served, "{args:#x?}");
+                assert_eq!(
+                    frame.0.x[0],
+                    carrick_syscall_abi::LINUX_ENOSYS.guest_retval() as u64,
+                    "{args:#x?}"
+                );
+                assert_eq!(refused, 1, "the refusal is counted once: {args:#x?}");
+                assert_eq!(frame.0.x[1..6], args[1..], "{args:#x?}");
+            } else {
+                assert_eq!(frame.0.x[0], 0x5a, "{args:#x?}");
+            }
+        }
+    }
+}
