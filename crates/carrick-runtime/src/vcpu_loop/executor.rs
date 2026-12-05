@@ -368,16 +368,15 @@ where
                 },
             )?;
             binding.mark_exec_transferred()?;
-            if backend
-                .retarget_loaded_task(Arc::clone(&replacement_record.binding))
-                .is_err()
+            if let Err(error) =
+                backend.retarget_loaded_task(Arc::clone(&replacement_record.binding))
             {
                 // The combined record now names the replacement;
                 // allowing the old Arc to receive saved state would
                 // split immutable MM/ASID identity.
                 carrick_fatal!(
                     "vcpu_loop::executor_exec_transfer",
-                    "backend task retarget failed during exec transfer: executor_id={:?}",
+                    "backend task retarget failed during exec transfer: executor_id={:?}, error={error}",
                     executor_id
                 );
             }
