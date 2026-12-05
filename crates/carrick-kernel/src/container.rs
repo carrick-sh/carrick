@@ -131,6 +131,9 @@ pub struct RunConfig {
     /// Execution backend request preserved across start/restart/exec.
     #[serde(default)]
     pub exec_backend: carrick_spec::ExecBackendRequest,
+    /// Virtual CPU backend request preserved across start/restart/exec.
+    #[serde(default)]
+    pub vcpu: carrick_spec::VcpuBackendRequest,
     /// Container env overrides (`-e`/`--env-file`), re-applied over the image env.
     pub env: Vec<String>,
     /// `-w/--workdir`.
@@ -261,6 +264,7 @@ impl Default for RunConfig {
             arm_ring_first: carrick_spec::ArmRingFirst::Strict,
             platform: None,
             exec_backend: carrick_spec::ExecBackendRequest::HvPatch,
+            vcpu: carrick_spec::VcpuBackendRequest::Auto,
             env: Vec::new(),
             workdir: None,
             user: None,

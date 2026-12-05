@@ -920,6 +920,29 @@ test-kvm *ARGS:
         exit 1
     fi
 
+# Soft x86_64 CPU lane (Linux x86_64, no /dev/kvm required): runs the soft-x86
+# lane tests and the production CLI x86_kvm_run suite under CARRICK_VCPU=soft.
+test-soft-x86 *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{os()}}" != "linux" ] || [ "{{arch()}}" != "x86_64" ]; then
+        echo "test-soft-x86: needs Linux x86_64 (this host: {{os()}}/{{arch()}})" >&2
+        exit 1
+    fi
+    export CARRICK_VCPU=soft
+    selections="$({{_admit}} {{_xtask}} test-lanes args --lane soft-x86 --platform-features "{{_platform_features}}")"
+    red=()
+    while IFS= read -r selection; do
+        [ -n "$selection" ] || continue
+        {{_admit}} {{_cargo}} test --release --locked --no-fail-fast $selection "$@" </dev/null || red+=("$selection")
+    done <<< "$selections"
+    {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" -- --skip serial_host </dev/null || red+=("x86_kvm_run")
+    env RUST_TEST_THREADS=1 {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" serial_host </dev/null || red+=("x86_kvm_run (serial_host)")
+    if [ "${#red[@]}" -ne 0 ]; then
+        printf 'test-soft-x86: red soft-x86 selection: %s\n' "${red[@]}" >&2
+        exit 1
+    fi
+
 # Rustdoc gate: broken intra-doc links / unclosed-tag lints fail the build (matches CI).
 doc *ARGS:
     #!/usr/bin/env bash

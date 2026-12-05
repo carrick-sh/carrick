@@ -69,6 +69,26 @@ pub trait CarrierMemoryIo: Send + Sync + 'static {
     /// Report a successful host write to retained RAM before the stopped
     /// carrier may reenter. Hardware carriers need no software cache update.
     fn host_wrote_ram(&self, _start: FrameGpa, _len: usize) {}
+
+    /// Whether this carrier requires retained-slot publication into a software
+    /// MMU before guest entry. Hardware carriers (`KvmVm`) leave this `false`.
+    fn needs_retained_slot_publication() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Publish retained carrier slots to a software MMU before guest entry.
+    /// Hardware carriers need no software slot publication.
+    fn publish_retained_slots(
+        _slots: crate::cpl0_boot::retained_slots::RetainedCarrierSlots<'_, Self>,
+    ) -> Result<(), carrick_hal::TrapError>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
 }
 
 #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq, ::core::cmp::Eq)]

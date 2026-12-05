@@ -52,6 +52,7 @@ fn hvpatch_run_spec() -> RunSpec {
         },
         platform: BackendCapabilities::current().host_isa,
         exec_backend: ExecBackendRequest::HvPatch,
+        vcpu: carrick_spec::VcpuBackendRequest::Hardware,
     }
 }
 

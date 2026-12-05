@@ -404,6 +404,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-host-jit"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "carrick-host-linux"
 version = "0.1.0"
 dependencies = [
@@ -601,6 +608,7 @@ dependencies = [
  "carrick-vfs",
  "carrick-vmm-hvf",
  "carrick-vmm-kvm",
+ "carrick-vmm-soft",
  "carrick-x86",
  "carrick-x86-cpl0-host",
  "clap",
@@ -651,6 +659,27 @@ dependencies = [
  "carrick-signal-core",
  "libc",
  "tempfile",
+]
+
+[[package]]
+name = "carrick-softcpu-x86"
+version = "0.1.0"
+dependencies = [
+ "carrick-host-jit",
+ "carrick-softmmu",
+ "carrick-x86",
+ "iced-x86",
+ "libc",
+]
+
+[[package]]
+name = "carrick-softmmu"
+version = "0.1.0"
+dependencies = [
+ "carrick-core",
+ "carrick-core-abi",
+ "carrick-guest-arch",
+ "carrick-mmu-core",
 ]
 
 [[package]]
@@ -799,6 +828,25 @@ dependencies = [
  "toml",
  "vmm-sys-util",
  "zerocopy",
+]
+
+[[package]]
+name = "carrick-vmm-soft"
+version = "0.1.0"
+dependencies = [
+ "carrick-abi",
+ "carrick-el1-abi",
+ "carrick-guest-arch",
+ "carrick-hal",
+ "carrick-mem",
+ "carrick-softcpu-x86",
+ "carrick-softmmu",
+ "carrick-x86",
+ "carrick-x86-cpl0-host",
+ "goblin",
+ "iced-x86",
+ "rustc-demangle",
+ "toml",
 ]
 
 [[package]]
@@ -1531,6 +1579,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "iced-x86"
+version = "1.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c23ad4d19dca41180e835ef6fbd2c1ee655777eca086ad80dd517e0513322879"
+dependencies = [
+ "lazy_static",
 ]
 
 [[package]]
@@ -2341,6 +2398,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"

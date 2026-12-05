@@ -24,8 +24,8 @@ use carrick_x86_cpl0_host::carrier_cpu::{
 use carrick_x86_cpl0_host::cpl0_boot::retained_slots::RetainedCarrierSlots;
 use carrick_x86_cpl0_host::cpl0_boot::{
     BINDING_OFFSET, BootCpuState, BootMemory, BootstrapCustody, Cpl0BootCarrier, KernelEntry,
-    LAYOUT, META_GPA, METADATA_VA, PreparedBoot, ProductionWorkerParts, ROUTES_OFFSET, STRIDE,
-    fail, install_boot_memory, prepare_boot,
+    LAYOUT, META_GPA, PreparedBoot, ProductionCpl0Carrier, ProductionWorkerParts, ROUTES_OFFSET,
+    STRIDE, fail, install_boot_memory, prepare_boot, validate_initial_extent_bytes,
 };
 
 use crate::backend::{SoftCpuBackend, SoftRunContext};
@@ -311,9 +311,32 @@ pub struct SoftCarrier {
     peer: Option<SoftRunner>,
     custody: BootstrapCustody<SoftVm>,
     entry: u64,
+    topology: carrick_hal::carrier::CarrierTopology<SoftX86Carrier>,
 }
 
 impl SoftCarrier {
+    /// Boot the compiled production CPL0 ring image in the VM-free soft
+    /// carrier, matching `Cpl0Carrier::boot_production`.
+    pub fn boot_production(
+        frame_inventory: Arc<dyn PhysicalFrameInventory>,
+        initial_extent_bytes: usize,
+        ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
+    ) -> Result<Self, TrapError> {
+        const IMAGE: &[u8] = include_bytes!(env!("CARRICK_X86_CPL0_IMAGE"));
+        validate_initial_extent_bytes(initial_extent_bytes)?;
+        Self::boot(
+            frame_inventory,
+            SoftBootImage {
+                elf: IMAGE,
+                programs: [&[], &[]],
+                initial_extent_bytes: Some(initial_extent_bytes),
+                fixture_image: false,
+                ipc,
+            },
+            u64::MAX,
+        )
+    }
+
     /// Boot `image` on one stopped soft CPU through the shared neutral
     /// preparation, memory installation and CPU state, in the KVM carrier's
     /// order. `max_blocks` bounds every later run.
@@ -477,6 +500,7 @@ impl SoftCarrier {
             }
         }
         Ok(Self {
+            topology,
             runner: SoftRunner::new(machine, max_blocks),
             peer: peer_machine.map(|machine| SoftRunner::new(machine, max_blocks)),
             custody: BootstrapCustody::new(
@@ -555,36 +579,17 @@ impl SoftCarrier {
         read_guest_bytes(cpu.context_mut(), memory, va, dst, SoftAccessKind::Read)
     }
 
-    /// Hand the topology's CPUs to production worker custody, as KVM's
-    /// `Cpl0Carrier::into_worker_parts` does. Slot 0 owns the root image;
-    /// slot 1 exists and starts eagerly only when topology exposes it.
-    fn start_initial_peer(&mut self) -> Result<(), TrapError> {
-        if self.peer.is_none() {
-            return Ok(());
-        }
-        if self.custody.peer_ready() {
-            return Ok(());
-        }
-        let Some(peer_entry) = self.custody.peer_entry() else {
-            return Ok(());
-        };
-        let stack =
-            unsafe { self.custody.metadata::<CpuBinding>(BINDING_OFFSET + STRIDE) }.kernel_stack;
-        let initial = self
-            .custody
-            .memory()
-            .root(NonZeroU64::new(self.custody.initial_mm_key()).ok_or_else(|| fail("initial MM"))?)
-            .ok_or_else(|| fail("initial peer root"))?;
+    /// Program CPU 1's soft registers and memory view for the neutral peer handoff.
+    fn program_initial_peer(
+        &mut self,
+        launch: carrick_x86_cpl0_host::cpl0_boot::InitialPeerLaunch,
+    ) -> Result<(), TrapError> {
         let cpuid1 = soft_cpuid_for(1);
+        let peer = self.peer.as_mut().ok_or_else(|| fail("second soft CPU"))?;
         {
-            let ctx = self
-                .peer
-                .as_mut()
-                .expect("second soft CPU")
-                .machine_mut()
-                .context_mut();
+            let ctx = peer.machine_mut().context_mut();
             let mut vcpu = SoftBootVcpu::new(ctx, &cpuid1);
-            vcpu.set_gpr(X86Reg::Cr3, initial.root.address().raw())?;
+            vcpu.set_gpr(X86Reg::Cr3, launch.cr3)?;
             vcpu.set_segment(X86Seg::Cs, SegmentDescriptor::code64(SegmentDpl::Kernel))?;
             vcpu.set_segment(
                 X86Seg::Ss,
@@ -592,52 +597,34 @@ impl SoftCarrier {
             )?;
             vcpu.set_segment(
                 X86Seg::Gs,
-                SegmentDescriptor::flat_data(
-                    SegmentDpl::Kernel,
-                    METADATA_VA + BINDING_OFFSET + STRIDE,
-                ),
+                SegmentDescriptor::flat_data(SegmentDpl::Kernel, launch.gs_base),
             )?;
-            vcpu.set_gpr(X86Reg::Rip, peer_entry.raw())?;
-            vcpu.set_gpr(
-                X86Reg::Rsp,
-                stack
-                    .checked_sub(8)
-                    .ok_or_else(|| fail("initial peer entry stack"))?,
-            )?;
+            vcpu.set_gpr(X86Reg::Rip, launch.rip)?;
+            vcpu.set_gpr(X86Reg::Rsp, launch.rsp)?;
             vcpu.set_gpr(X86Reg::Rflags, 2)?;
             ctx.set_kernel_gs_base(0)
                 .map_err(|_| fail("initial peer UserGS"))?;
         }
-        self.peer
-            .as_mut()
-            .expect("second soft CPU")
-            .machine_mut()
-            .mem_mut()
-            .refresh()?;
-        self.peer
-            .as_mut()
-            .expect("second soft CPU")
-            .machine_mut()
-            .mem_mut()
-            .admit_root(initial.root.address().raw())?;
-        match self.run_cpu(1)? {
-            VcpuExit::IoOut {
-                port: carrick_el1_abi::NATIVE_PEER_READY_PORT,
-                ..
-            } => {
-                if self.cpu_gpr(1, X86Reg::Rax)? != 1 {
-                    return Err(fail("initial peer ready physical slot"));
-                }
-                self.custody.admit_peer();
-                Ok(())
-            }
-            VcpuExit::Kicked => Err(fail("initial peer cancelled")),
-            _ => Err(fail("initial peer readiness exit before READY")),
-        }
+        peer.machine_mut().mem_mut().refresh()?;
+        peer.machine_mut().mem_mut().admit_root(launch.cr3)?;
+        Ok(())
     }
 
-    pub fn into_worker_parts(mut self) -> Result<SoftWorkerParts, TrapError> {
-        self.start_initial_peer()?;
+    pub fn into_worker_parts(self) -> Result<SoftWorkerParts, TrapError> {
+        self.into_worker_parts_inner(None, false)
+    }
+
+    fn into_worker_parts_inner(
+        mut self,
+        max_exits: Option<usize>,
+        production_checks: bool,
+    ) -> Result<SoftWorkerParts, TrapError> {
+        carrick_x86_cpl0_host::cpl0_boot::prepare_worker_handoff(
+            &mut self,
+            max_exits,
+            production_checks,
+            Self::program_initial_peer,
+        )?;
         let root_state = self
             .custody
             .worker_root_state(&carrick_x86::snapshot(&SoftCpuView(
@@ -842,6 +829,24 @@ impl Cpl0BootCarrier for SoftCarrier {
             ctx.gpr[carrick_softcpu_x86::reg::RAX],
             runner.trace().blocks
         ));
+    }
+}
+
+impl ProductionCpl0Carrier for SoftCarrier {
+    const BACKEND_LABEL: &'static str = "soft-x86-cpl0";
+    type CpuIo = SoftCpuIo;
+
+    fn cpu0_tsc(&self) -> Option<u64> {
+        use carrick_softcpu_x86::TscClock as _;
+        Some(self.custody.memory().vm().tsc_clock().now_tsc(SOFT_TSC_HZ))
+    }
+
+    fn vcpu_budget(&self) -> usize {
+        self.topology.vcpu_budget().get().get() as usize
+    }
+
+    fn into_worker_parts(self, max_exits: usize) -> Result<SoftWorkerParts, TrapError> {
+        self.into_worker_parts_inner(Some(max_exits), true)
     }
 }
 

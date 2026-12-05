@@ -8,7 +8,7 @@ use carrick_hal::TrapError;
 use crate::carrier_cpu::CarrierCpuIo;
 use crate::carrier_memory::{BackingExtent, CarrierMemory, CarrierMemoryIo, CarrierMemoryRegion};
 
-use super::{ProductionCpuFactory, fail};
+use super::{ProductionCpuFactory, ProductionCpuLease, fail};
 
 /// The VM's installed allocations, borrowed with its custody still held.
 pub struct RetainedCarrierSlots<'a, M: CarrierMemoryIo>(&'a CarrierMemory<M>);
@@ -42,6 +42,30 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         publish(RetainedCarrierSlots::new(&custody._vm)?)
+    }
+
+    /// Publish retained carrier slots for software MMU carriers; no-op for
+    /// hardware carriers.
+    pub fn publish_retained_slots(&self) -> Result<(), TrapError> {
+        if !Mem::needs_retained_slot_publication() {
+            return Ok(());
+        }
+        self.with_retained_slots(Mem::publish_retained_slots)
+    }
+}
+
+impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
+    /// Publish retained carrier slots for software MMU carriers before guest
+    /// entry; no-op for hardware carriers.
+    pub fn publish_retained_slots(&self) -> Result<(), TrapError> {
+        if !Mem::needs_retained_slot_publication() {
+            return Ok(());
+        }
+        let custody = self
+            ._custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?;
+        Mem::publish_retained_slots(RetainedCarrierSlots::new(&custody._vm)?)
     }
 }
 
