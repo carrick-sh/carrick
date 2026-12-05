@@ -10641,3 +10641,89 @@ fn kvm_x86_armed_kick_before_entry_retires_nothing() {
         "no guest instruction may retire after an armed kick"
     );
 }
+
+/// #3623: the production anonymous grant cannot reclaim X's private memslot
+/// while a sibling that read X is stopped in the host with an unserved MM
+/// shootdown. Once that sibling has reentered and served its debt, a later
+/// same-size anonymous grant takes back a vacated slot. The two live vCPUs
+/// run real clone, mmap, munmap, fault and native-service instructions.
+#[test]
+fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_stopped_reuse.S");
+    let (parts, root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let sibling_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let mut leader = factory.claim(0).expect("leader executor");
+    let mut sibling = factory.claim(1).expect("sibling executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+    run_to_marker(&mut leader, task, 1, &factory);
+    factory
+        .fixture_pin_native_thread(sibling_tid, carrick_guest_arch::CpuId::new(1))
+        .expect("pin sibling to peer vCPU");
+
+    let mut retained_service = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling warm read and service");
+        match exit {
+            CarrierRunExit::PhysicalDoorbell {
+                port: carrick_x86::cpl0_entry::NATIVE_SERVICE_PORT,
+                ..
+            } => {
+                retained_service = Some(exit);
+                break;
+            }
+            exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling setup service")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit before service: {other:?}"),
+        }
+    }
+    let retained_service = retained_service.expect("warm sibling stopped in host service");
+    let before = factory.live_memslots().expect("before unmap memslots");
+    run_to_marker(&mut leader, task, 2, &factory);
+    let while_stopped = factory.live_memslots().expect("unmap and remap memslots");
+    assert!(
+        while_stopped > before,
+        "a stopped sibling still owes X's drain; reuse before its reentry: {before} -> {while_stopped}"
+    );
+
+    assert!(
+        sibling
+            .service_idle_peer_doorbell(&retained_service, |_, _| {})
+            .expect("complete retained service")
+            .is_none()
+    );
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(1),
+        || {
+            let exit = sibling
+                .fixture_run_idle_peer()
+                .expect("sibling serves debt and exits");
+            if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
+                sibling
+                    .service_idle_peer_doorbell(&exit, |_, _| {})
+                    .expect("sibling exit service");
+            }
+            exit
+        },
+        || false,
+    );
+    run_to_marker(&mut leader, task, 3, &factory);
+    let after_drain = factory.live_memslots().expect("after drain memslots");
+    assert!(
+        after_drain <= while_stopped,
+        "a served sibling permits subsequent same-size reuse: {while_stopped} -> {after_drain}"
+    );
+}
