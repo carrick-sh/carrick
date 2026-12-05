@@ -9,7 +9,7 @@
 //! actual-run flag) and executes soft blocks until the next carrier exit or
 //! an armed kick.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -90,7 +90,7 @@ impl carrick_hal::VcpuKick for SoftKick {
 #[derive(Clone)]
 pub struct SoftRunContext {
     pub ram: Arc<GuestRam>,
-    pub actual_run: Arc<[AtomicU32; 2]>,
+    pub actual_run: Arc<[carrick_x86_cpl0_host::guest_run_lane::GuestRunLane; 2]>,
     pub file_execution: Arc<RwLock<()>>,
     pub slot: CpuId,
     pub maintenance_root: Option<RootGpa>,

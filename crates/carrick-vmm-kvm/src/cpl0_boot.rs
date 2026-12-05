@@ -245,7 +245,7 @@ pub(crate) fn run_member(
     table: &ShootdownTable,
     slot: usize,
     vm: &VmFd,
-    actual_run: Option<&AtomicU32>,
+    actual_run: Option<&carrick_x86_cpl0_host::guest_run_lane::GuestRunLane>,
     execution: &RwLock<()>,
 ) -> Result<VcpuExit, TrapError> {
     run_production_member(
@@ -264,7 +264,7 @@ pub(crate) fn run_member(
 pub(crate) struct ProductionRunContext {
     ram: Arc<GuestRam>,
     vm: Arc<VmFd>,
-    actual_run: Arc<[AtomicU32; 2]>,
+    actual_run: Arc<[carrick_x86_cpl0_host::guest_run_lane::GuestRunLane; 2]>,
     file_execution: Arc<RwLock<()>>,
     slot: usize,
     pub(crate) maintenance_root: Option<RootGpa>,
@@ -3330,7 +3330,7 @@ mod cpl0_layout_tests {
                 error.to_string(),
                 "fatal vCPU execution admission: protection lock poisoned"
             );
-            assert_eq!(carrier.custody.actual_run()[0].load(Ordering::Acquire), 0);
+            assert!(!carrier.custody.actual_run()[0].is_running());
         }
     }
 
@@ -3463,7 +3463,7 @@ mod cpl0_layout_tests {
                 .recv_timeout(Duration::from_secs(2))
                 .expect("worker ready");
             let start = std::time::Instant::now();
-            while custody.actual_run()[0].load(Ordering::Acquire) == 0
+            while !custody.actual_run()[0].is_running()
                 || unsafe {
                     (&*custody
                         .ram()

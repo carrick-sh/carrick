@@ -67,19 +67,20 @@ fn an_unrepresentable_cpu_cannot_publish_partial_evidence() {
 
 #[test]
 fn actual_peer_samples_and_repeated_settlement_count_one_grant() {
-    let actual = AtomicU32::new(0);
-    let selected = PeerActivity::observe(&actual);
-    actual.store(1, Ordering::Release);
-    let settled = PeerActivity::observe(&actual);
+    let actual = crate::guest_run_lane::GuestRunLane::default();
+    let selected = PeerRunWindow::open(&actual);
+    let running = actual.enter();
+    let settled = selected.close(&actual);
     let mut witness = PrivateAnonymousWitness::default();
     let key = (7, 0x1000, 1, 4);
     let leaves = [(0x8000, 0x20000, 19)];
     witness
-        .record(CpuId::new(0), key, 1, &leaves, selected.combine(settled))
+        .record(CpuId::new(0), key, 1, &leaves, settled)
         .unwrap();
     witness
         .record(CpuId::new(0), key, 1, &leaves, settled)
         .unwrap();
+    drop(running);
     assert_eq!(witness.rows()[0].private_pages, 1);
     assert_eq!(witness.private_pages(), 1);
     assert_eq!(witness.peer_active_private_grants(), 1);
@@ -349,11 +350,10 @@ fn an_armed_leaf_under_a_held_editor_is_still_a_mismatch() {
 /// grant was lost; the grant's lifetime, not its two ends, is the overlap.
 #[test]
 fn peer_run_inside_the_grant_lifetime_counts_as_overlap() {
-    let actual = AtomicU32::new(0);
-    let selected = PeerActivity::observe(&actual);
-    actual.store(1, Ordering::Release);
-    actual.store(0, Ordering::Release);
-    let settled = PeerActivity::observe(&actual);
+    let actual = crate::guest_run_lane::GuestRunLane::default();
+    let selected = PeerRunWindow::open(&actual);
+    drop(actual.enter());
+    let settled = selected.close(&actual);
     let mut witness = PrivateAnonymousWitness::default();
     witness
         .record(
@@ -361,8 +361,31 @@ fn peer_run_inside_the_grant_lifetime_counts_as_overlap() {
             (7, 0x1000, 1, 4),
             1,
             &[(0x8000, 0x20000, 19)],
-            selected.combine(settled),
+            settled,
         )
         .unwrap();
     assert_eq!(witness.peer_active_private_grants(), 1);
+}
+
+/// The refusal side of #3638: a peer that ran only before the grant was
+/// prepared, and stayed out of the guest until it settled, did not overlap
+/// it, and the grant is not counted.
+#[test]
+fn peer_run_outside_the_grant_lifetime_is_not_overlap() {
+    let actual = crate::guest_run_lane::GuestRunLane::default();
+    drop(actual.enter());
+    let selected = PeerRunWindow::open(&actual);
+    let settled = selected.close(&actual);
+    let mut witness = PrivateAnonymousWitness::default();
+    witness
+        .record(
+            CpuId::new(0),
+            (7, 0x1000, 1, 4),
+            1,
+            &[(0x8000, 0x20000, 19)],
+            settled,
+        )
+        .unwrap();
+    assert_eq!(witness.peer_active_private_grants(), 0);
+    assert_eq!(witness.private_pages(), 1);
 }

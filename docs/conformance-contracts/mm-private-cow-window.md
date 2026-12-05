@@ -21,7 +21,9 @@ launch grants separately from user mapping transaction identities.
 The production KVM binding is
 `mounted_static_x86_two_live_mms_have_private_anonymous_leaves`: shared-owner
 fork, CPU1 child, CPL0 wait/exit, sixteen new PRIVATE pages in each MM, distinct
-roots and physical pages, and an active peer. Kernel-owned user-copy crossings
+roots and physical pages, and an active peer: the peer CPU was in its guest
+run at some point between a grant's prepare and its settlement, read from the
+peer's guest-run sequence rather than two instant samples (#3638). Kernel-owned user-copy crossings
 carry their selected user address explicitly; hardware CR2 is not their demand.
 The existing five-second bound is unchanged. No ARM runtime or ratio claim is
 conferred by this x86 binding.
