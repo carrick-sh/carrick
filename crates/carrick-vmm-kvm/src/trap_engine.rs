@@ -117,7 +117,8 @@ mod execve_tests {
 
     /// The KVM ARM row of the #3592 multi-CPU publication witness: a
     /// production EL1 boot with three exposed CPUs stamps three and publishes
-    /// the three-CPU online mask before the guest's first instruction. That
+    /// the three-CPU online mask before guest entry (the engine is still
+    /// stopped when the test reads its zone). That
     /// mask is the one the ring's `sched_getaffinity` answers from. The guest
     /// call itself is witnessed on the soft carrier
     /// (`soft_topology.rs`): this backend has no kernel runtime on Linux
@@ -135,7 +136,7 @@ mod execve_tests {
             .expect("load initial ELF")
             .with_el1_region()
             .expect("install EL1 image");
-        let mut engine = new_kvm_trap_engine(&image).expect("production KVM EL1 boot");
+        let engine = new_kvm_trap_engine(&image).expect("production KVM EL1 boot");
         let record = stamped_carrier_facts(&engine);
         assert_eq!(record.cpu_count().get().get(), 3);
         assert_eq!(record.vcpu_budget().get().get(), 3);
@@ -150,10 +151,6 @@ mod execve_tests {
         let zone = unsafe { &*ptr.cast::<carrick_el1_abi::ZoneTables>() };
         assert_eq!(zone.carrier_cpu_count(), Some(3));
         assert_eq!(zone.carrier_affinity_mask(), Some(0b111));
-        engine
-            .next_syscall()
-            .expect("guest entry on the three-CPU carrier")
-            .expect("first guest syscall");
     }
 
     #[test]

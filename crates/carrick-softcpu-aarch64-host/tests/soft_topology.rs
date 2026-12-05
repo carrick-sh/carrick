@@ -136,7 +136,11 @@ fn soft_guest_affinity_is_the_stamped_carrier_topology() {
         boot_and_check();
         return;
     }
-    let output = Command::new(std::env::current_exe().expect("this test binary"))
+    // The bound never decides a pass: a passing child ends in seconds. It
+    // turns a hung guest into this test's failure instead of the job's.
+    let output = Command::new("timeout")
+        .arg("600")
+        .arg(std::env::current_exe().expect("this test binary"))
         .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
         .env(CHILD_MARKER, "1")
         .env("CARRICK_EXPOSED_CPUS", EXPOSED_CPUS)
