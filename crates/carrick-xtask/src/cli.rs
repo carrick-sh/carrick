@@ -890,7 +890,7 @@ where
 }
 
 fn run_lint_source<W: Write>(root: Option<PathBuf>, writer: &mut W) -> Result<(), CliError> {
-    let checks: [&[&str]; 8] = [
+    let checks: [&[&str]; 9] = [
         &["workflow-patches"],
         &["terminal-custody"],
         &["copyout-debt"],
@@ -899,6 +899,7 @@ fn run_lint_source<W: Write>(root: Option<PathBuf>, writer: &mut W) -> Result<()
         &["probe-coverage"],
         &["probe-emitters", "check"],
         &["authority-debt", "--source-only"],
+        &["retired-tests"],
     ];
     let io = |source| CliError::Io {
         path: PathBuf::from("stdout"),

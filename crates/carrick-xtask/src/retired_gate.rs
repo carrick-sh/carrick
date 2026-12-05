@@ -13,7 +13,8 @@
 //! gate reads it.
 
 use crate::ci_receipt::{
-    CrateTestInventory, RETIRED_TESTS_PATH, ReceiptError, load_retired_tests, tree_test_inventory,
+    CrateTestInventory, RETIRED_TESTS_PATH, ReceiptError, RetiredTest, is_receipt_graded_lane,
+    load_retired_tests, tree_has_macro_tests, tree_test_inventory,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -48,25 +49,59 @@ impl UndeclaredRetirement {
     }
 }
 
-/// Pure comparison of two inventories against the head's declarations.
-pub fn undeclared(
+/// Why a `[[retired]]` entry in head's `.github/retired-tests.toml` is invalid
+/// against the base and head inventories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InvalidDeclarationKind {
+    /// Absent in both base and head source; remove the stale entry.
+    Stale,
+    /// Still present in head source; cannot be retired while it exists.
+    StillPresent,
+}
+
+/// An invalid `[[retired]]` entry in head's `.github/retired-tests.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidDeclaration {
+    pub test: String,
+    pub pr: u64,
+    pub kind: InvalidDeclarationKind,
+}
+
+/// Result of comparing base and head test inventories against head's
+/// `.github/retired-tests.toml` declarations.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RetiredGateReport {
+    pub undeclared: Vec<UndeclaredRetirement>,
+    pub invalid_declarations: Vec<InvalidDeclaration>,
+}
+
+/// Pure comparison of base and head inventories against head's declarations.
+pub fn compare(
     base: &[CrateTestInventory],
     head: &[CrateTestInventory],
-    declared: &BTreeSet<(String, String)>,
+    retired: &[RetiredTest],
     warnings: &mut Vec<String>,
-) -> Vec<UndeclaredRetirement> {
+) -> RetiredGateReport {
+    let in_base: BTreeSet<&(String, String)> = base.iter().flat_map(|c| c.tests.keys()).collect();
     let in_head: BTreeSet<&(String, String)> = head.iter().flat_map(|c| c.tests.keys()).collect();
-    let mut out = Vec::new();
+    let declared: BTreeSet<(String, String)> = retired
+        .iter()
+        .filter_map(|entry| {
+            let (bin, path) = entry.test.split_once("::")?;
+            Some((bin.to_string(), path.to_string()))
+        })
+        .collect();
+    let mut undeclared = Vec::new();
     let mut generators: Vec<&str> = Vec::new();
     for krate in base {
         if krate.unresolved.is_some() {
             generators.push(krate.crate_name.as_str());
         }
         for (key, lane) in &krate.tests {
-            if lane == "manual" || in_head.contains(key) || declared.contains(key) {
+            if !is_receipt_graded_lane(lane) || in_head.contains(key) || declared.contains(key) {
                 continue;
             }
-            out.push(UndeclaredRetirement {
+            undeclared.push(UndeclaredRetirement {
                 bin: key.0.clone(),
                 test: key.1.clone(),
                 lane: lane.clone(),
@@ -80,9 +115,55 @@ pub fn undeclared(
             generators.join(", ")
         ));
     }
-    out.sort_by(|a, b| (&a.bin, &a.test).cmp(&(&b.bin, &b.test)));
-    out.dedup();
-    out
+    undeclared.sort_by(|a, b| (&a.bin, &a.test).cmp(&(&b.bin, &b.test)));
+    undeclared.dedup();
+
+    let mut invalid_declarations = Vec::new();
+    for entry in retired {
+        let Some((bin, path)) = entry.test.split_once("::") else {
+            continue;
+        };
+        let key = (bin.to_string(), path.to_string());
+        if in_head.contains(&key) {
+            invalid_declarations.push(InvalidDeclaration {
+                test: entry.test.clone(),
+                pr: entry.pr,
+                kind: InvalidDeclarationKind::StillPresent,
+            });
+        } else if !in_base.contains(&key) {
+            invalid_declarations.push(InvalidDeclaration {
+                test: entry.test.clone(),
+                pr: entry.pr,
+                kind: InvalidDeclarationKind::Stale,
+            });
+        }
+    }
+    invalid_declarations.sort_by(|a, b| (&a.kind, &a.test, a.pr).cmp(&(&b.kind, &b.test, b.pr)));
+    invalid_declarations.dedup();
+
+    RetiredGateReport {
+        undeclared,
+        invalid_declarations,
+    }
+}
+
+/// Pure comparison of two inventories against a set of declared retirements.
+pub fn undeclared(
+    base: &[CrateTestInventory],
+    head: &[CrateTestInventory],
+    declared: &BTreeSet<(String, String)>,
+    warnings: &mut Vec<String>,
+) -> Vec<UndeclaredRetirement> {
+    let retired: Vec<RetiredTest> = declared
+        .iter()
+        .map(|(bin, test)| RetiredTest {
+            test: format!("{bin}::{test}"),
+            reason: String::new(),
+            replaced_by: None,
+            pr: 1,
+        })
+        .collect();
+    compare(base, head, &retired, warnings).undeclared
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, ReceiptError> {
@@ -178,48 +259,102 @@ pub fn run(root: &Path, args: &RetiredTestsArgs) -> Result<(), ReceiptError> {
     let head_dir = tempfile::tempdir().map_err(io)?;
     extract(root, &base, base_dir.path())?;
     extract(root, &head, head_dir.path())?;
-    let declared: BTreeSet<(String, String)> = load_retired_tests(head_dir.path())?
-        .iter()
-        .filter_map(|entry| {
-            let (bin, path) = entry.test.split_once("::")?;
-            Some((bin.to_string(), path.to_string()))
-        })
-        .collect();
+    let retired = load_retired_tests(head_dir.path())?;
+    let base_inventory = tree_test_inventory(base_dir.path())?;
+    let head_inventory = tree_test_inventory(head_dir.path())?;
     let mut warnings = Vec::new();
-    let missing = undeclared(
-        &tree_test_inventory(base_dir.path())?,
-        &tree_test_inventory(head_dir.path())?,
-        &declared,
-        &mut warnings,
-    );
+    let mut report = compare(&base_inventory, &head_inventory, &retired, &mut warnings);
+    // If a base crate has macro-generated tests outside the attributed
+    // inventory, confirm staleness with `ci_receipt::tree_has_macro_tests` so a
+    // legitimate retirement of a macro-generated test is not flagged stale.
+    if base_inventory.iter().any(|k| k.unresolved.is_some()) {
+        let stale_queries: Vec<(&str, &str)> = report
+            .invalid_declarations
+            .iter()
+            .filter(|d| d.kind == InvalidDeclarationKind::Stale)
+            .filter_map(|d| d.test.split_once("::"))
+            .collect();
+        if !stale_queries.is_empty() {
+            let macro_present = tree_has_macro_tests(base_dir.path(), &stale_queries)?;
+            report.invalid_declarations.retain(|decl| {
+                if decl.kind != InvalidDeclarationKind::Stale {
+                    return true;
+                }
+                let Some((bin, test_path)) = decl.test.split_once("::") else {
+                    return true;
+                };
+                !macro_present.contains(&(bin.to_string(), test_path.to_string()))
+            });
+        }
+    }
     for warning in &warnings {
         println!("WARNING: {warning}");
     }
-    if missing.is_empty() {
+    if report.undeclared.is_empty() && report.invalid_declarations.is_empty() {
         println!("retired-tests: no gated test dropped or renamed without a declaration");
         return Ok(());
     }
-    let mut message = format!(
-        "{} gated test(s) exist at base {} but not at head {} and have no [[retired]] entry in {RETIRED_TESTS_PATH}; main's receipt gate would read them as `missing:`.\nAdd, per test:\n",
-        missing.len(),
-        &base[..12],
-        &head[..12]
-    );
-    for m in &missing {
-        message.push_str(&format!(
-            "\n  {}::{} (lane {})\n{}\n",
-            m.bin,
-            m.test,
-            m.lane,
-            m.entry()
-                .lines()
-                .map(|l| format!("    {l}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ));
+    let mut sections = Vec::new();
+    if !report.undeclared.is_empty() {
+        let mut message = format!(
+            "{} gated test(s) exist at base {} but not at head {} and have no [[retired]] entry in {RETIRED_TESTS_PATH}; main's receipt gate would read them as `missing:`.\nAdd, per test:\n",
+            report.undeclared.len(),
+            &base[..12],
+            &head[..12]
+        );
+        for m in &report.undeclared {
+            message.push_str(&format!(
+                "\n  {}::{} (lane {})\n{}\n",
+                m.bin,
+                m.test,
+                m.lane,
+                m.entry()
+                    .lines()
+                    .map(|l| format!("    {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        sections.push(message);
     }
-    message.push_str("\nSee docs/ci/mac-hvf-runner.md, \"Retiring or renaming gated tests\".");
-    Err(ReceiptError::Retired(message))
+    let stale: Vec<&InvalidDeclaration> = report
+        .invalid_declarations
+        .iter()
+        .filter(|d| d.kind == InvalidDeclarationKind::Stale)
+        .collect();
+    if !stale.is_empty() {
+        let mut message = format!(
+            "{} stale [[retired]] declaration(s) in {RETIRED_TESTS_PATH} (absent in both base {} and head {}); remove them (and delete {RETIRED_TESTS_PATH} when empty):\n",
+            stale.len(),
+            &base[..12],
+            &head[..12]
+        );
+        for decl in stale {
+            message.push_str(&format!("\n  {} (PR #{})", decl.test, decl.pr));
+        }
+        message.push('\n');
+        sections.push(message);
+    }
+    let still_present: Vec<&InvalidDeclaration> = report
+        .invalid_declarations
+        .iter()
+        .filter(|d| d.kind == InvalidDeclarationKind::StillPresent)
+        .collect();
+    if !still_present.is_empty() {
+        let mut message = format!(
+            "{} [[retired]] declaration(s) in {RETIRED_TESTS_PATH} still exist in head {} source:\n",
+            still_present.len(),
+            &head[..12]
+        );
+        for decl in still_present {
+            message.push_str(&format!("\n  {} (PR #{})", decl.test, decl.pr));
+        }
+        message.push('\n');
+        sections.push(message);
+    }
+    let mut combined = sections.join("\n");
+    combined.push_str("\nSee docs/ci/mac-hvf-runner.md, \"Retiring or renaming gated tests\".");
+    Err(ReceiptError::Retired(combined))
 }
 
 #[cfg(test)]
@@ -277,6 +412,60 @@ mod tests {
         assert_eq!(
             undeclared(&base, &head, &BTreeSet::new(), &mut warnings).len(),
             1
+        );
+    }
+
+    #[test]
+    fn soft_x86_lane_tests_are_not_gated() {
+        let base = [krate(&[("soft", "soft_only", "soft-x86")])];
+        let mut warnings = Vec::new();
+        assert!(undeclared(&base, &[krate(&[])], &BTreeSet::new(), &mut warnings).is_empty());
+    }
+
+    #[test]
+    fn compare_flags_stale_and_still_present_declarations() {
+        let base = [krate(&[
+            ("kvm_bin", "retired_ok", "kvm"),
+            ("kvm_bin", "still_here", "kvm"),
+        ])];
+        let head = [krate(&[("kvm_bin", "still_here", "kvm")])];
+        let retired = vec![
+            RetiredTest {
+                test: "kvm_bin::retired_ok".into(),
+                reason: "ok".into(),
+                replaced_by: None,
+                pr: 1,
+            },
+            RetiredTest {
+                test: "kvm_bin::ghost".into(),
+                reason: "stale".into(),
+                replaced_by: None,
+                pr: 2,
+            },
+            RetiredTest {
+                test: "kvm_bin::still_here".into(),
+                reason: "premature".into(),
+                replaced_by: None,
+                pr: 3,
+            },
+        ];
+        let mut warnings = Vec::new();
+        let report = compare(&base, &head, &retired, &mut warnings);
+        assert!(report.undeclared.is_empty());
+        assert_eq!(
+            report.invalid_declarations,
+            [
+                InvalidDeclaration {
+                    test: "kvm_bin::ghost".into(),
+                    pr: 2,
+                    kind: InvalidDeclarationKind::Stale,
+                },
+                InvalidDeclaration {
+                    test: "kvm_bin::still_here".into(),
+                    pr: 3,
+                    kind: InvalidDeclarationKind::StillPresent,
+                },
+            ]
         );
     }
 }

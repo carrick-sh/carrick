@@ -365,6 +365,7 @@ fn lint_source_reports_later_checks_after_a_ratchet_failure() {
             "lint-source: probe-coverage: ok",
             "lint-source: probe-emitters check: ok",
             "lint-source: authority-debt --source-only: ok",
+            "lint-source: retired-tests: ok",
         ],
         "stdout: {stdout}\nstderr: {}",
         String::from_utf8_lossy(&failed.stderr)

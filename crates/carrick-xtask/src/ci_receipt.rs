@@ -1145,6 +1145,64 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
     Ok(found)
 }
 
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(ident) {
+        let pos = start + offset;
+        let end = pos + ident.len();
+        let before_ok = pos == 0 || !is_ident(bytes[pos - 1]);
+        let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Batch fallback for macro-generated tests: returns the subset of `(bin, test_path)`
+/// queries whose final function name appears as a whole identifier in a matching
+/// crate that contains an opaque item macro generator. Scans each matching crate at most once.
+pub fn tree_has_macro_tests(
+    tree_root: &Path,
+    queries: &[(&str, &str)],
+) -> Result<BTreeSet<(String, String)>, ReceiptError> {
+    let mut found = BTreeSet::new();
+    if queries.is_empty() {
+        return Ok(found);
+    }
+    for crate_dir in candidate_crate_dirs(tree_root)? {
+        let manifest = crate_manifest(&crate_dir)?;
+        let mut matching = Vec::new();
+        for &(bin, test_path) in queries {
+            if crate_matches_bin(&crate_dir, &manifest, bin)? {
+                matching.push((bin, test_path));
+            }
+        }
+        if matching.is_empty() {
+            continue;
+        }
+        check_target_paths(&crate_dir, &manifest)?;
+        let scans = scan_crate_sources(tree_root, &crate_dir, &manifest, None)?;
+        let has_generator = scans.values().any(|scan| scan.item_generator.is_some());
+        if !has_generator {
+            continue;
+        }
+        for file in scans.keys() {
+            let source = std::fs::read_to_string(file).map_err(|e| source_io(file, e))?;
+            for &(bin, test_path) in &matching {
+                let fn_name = test_path.rsplit("::").next().unwrap_or(test_path);
+                if contains_ident(&source, fn_name) {
+                    found.insert((bin.to_string(), test_path.to_string()));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The `[package.metadata.carrick.test-lanes]` lane of one test binary; a
 /// binary with no declaration is in the default (`host`) lane.
 fn declared_lane<'m>(manifest: &'m toml::Value, bin: &str) -> &'m str {
@@ -1465,6 +1523,16 @@ fn lib_bin_name(manifest: &toml::Value) -> Option<String> {
                 .and_then(toml::Value::as_str)
                 .map(|name| name.replace('-', "_"))
         })
+}
+
+/// Whether `lane` is graded by any per-SHA receipt gate (`kvm`, `signed-hvf`,
+/// `signed-cli`, `host`, `integration`). `manual`, `soft-x86`, and unknown
+/// candidate-defined lanes are not receipt-graded.
+pub fn is_receipt_graded_lane(lane: &str) -> bool {
+    matches!(
+        lane,
+        "kvm" | "signed-hvf" | "signed-cli" | "host" | "integration"
+    )
 }
 
 fn binary_runs_in_receipt_lane(
@@ -3740,6 +3808,13 @@ mod receipt_lane_tests {
             assert!(
                 binary_runs_in_receipt_lane(tree.path(), "laned", &receipt).is_ok(),
                 "lane `{}` has no arm in binary_runs_in_receipt_lane",
+                lane.name
+            );
+            let graded = is_receipt_graded_lane(lane.name);
+            let expected_graded = !matches!(lane.name, "manual" | "soft-x86");
+            assert_eq!(
+                graded, expected_graded,
+                "is_receipt_graded_lane disagrees with binary_runs_in_receipt_lane for `{}`",
                 lane.name
             );
         }
