@@ -8253,6 +8253,17 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 s.timer_cval(),
             )?;
         }
+        for index in 0..ZONE_SLOTS {
+            let serving = timer_index::Serving::SlotTimer(SlotId::new(index as u8));
+            let len = self.timers.heap_len(serving);
+            if len != 0 {
+                writeln!(out, "zone slot {index} timers: len={len}")?;
+            }
+        }
+        let carrier = self.timers.heap_len(timer_index::Serving::CarrierDeadline);
+        if carrier != 0 {
+            writeln!(out, "zone carrier timers: len={carrier}")?;
+        }
         write!(out, "zone maps: idle_slots=[")?;
         write_set_bits(out, &self.idle_map)?;
         write!(out, "] queued_slots=[")?;
@@ -8342,6 +8353,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 record.entry_count(),
                 record.deadline(),
             )?;
+            if let Some((serving, active, ticket)) = self.timers.lease_census(RecordId(index as u32)) {
+                writeln!(
+                    out,
+                    "zone record {index} timer: serving={serving:?} active={active} seq={} deadline={} live={}",
+                    ticket.seq,
+                    ticket.deadline,
+                    self.timer_ticket_live(ticket),
+                )?;
+            }
             writeln!(
                 out,
                 "zone record {index} owner: incarnation={} resume={:?} lifecycle_page={:#x} control_slot={:#x}",
