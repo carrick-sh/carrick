@@ -10736,11 +10736,11 @@ fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served()
 /// now" and rerun on a fresh census and loan, and the guest's fork must
 /// return a child pid, never ENOMEM.
 ///
-/// Today the request's snapshot check (`prepare_fork`'s generation and
-/// operation sequence) refuses the first copy, because the sibling's grant
-/// crossings advance the sequence, so this test passes on main too. The
-/// copy's typed `Outgrown` answer is the second line behind that check:
-/// with the snapshot check removed, this interleaving outgrows the census,
+/// Today the sibling's grant crossings advance the parent's operation
+/// sequence, so the loaned fork sees a moved parent and its outgrown copy is
+/// the rebase's own "not now" (`RebaseOutgrewLoan`), and this test passes on
+/// main too. The copy's typed `Outgrown` answer covers the unmoved parent:
+/// with the moved check forced off, this interleaving outgrows the census,
 /// the head still reruns, and without `Outgrown -> ParentChanged` the guest
 /// sees -12 (ENOMEM). See the PR's mutant table.
 #[test]
