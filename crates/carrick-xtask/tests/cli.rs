@@ -615,3 +615,42 @@ fn guest_copy_debt_cli_rejects_new_bool_trait_and_existing_call_collapse() {
         assert!(String::from_utf8_lossy(&refused.stderr).contains("guest-copy debt differs"));
     }
 }
+
+#[test]
+fn crates_readme_matches_workspace_member_count() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let readme =
+        std::fs::read_to_string(root.join("crates/README.md")).expect("read crates/README.md");
+    let stated: usize = readme
+        .split_whitespace()
+        .find_map(|token| {
+            let digits = token.strip_suffix("-crate")?;
+            digits.parse::<usize>().ok()
+        })
+        .expect("crates/README.md must state '<N>-crate' count");
+
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(root)
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse cargo metadata JSON");
+    let actual = meta["workspace_members"]
+        .as_array()
+        .expect("workspace_members array")
+        .len();
+    assert_eq!(
+        stated, actual,
+        "crates/README.md states {stated}-crate workspace, but Cargo workspace has {actual} workspace members"
+    );
+}
