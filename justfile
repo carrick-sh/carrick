@@ -314,9 +314,6 @@ actionlint *ARGS:
 # pending; a partial local pass is not matrix completeness.
 lint-domains: lint-domains-source
     {{_admit}} {{_xtask}} authority-debt
-    # A gated test dropped or renamed without a `.github/retired-tests.toml`
-    # entry (#2228). Base: CARRICK_AUTHORITY_BASE, as for authority-debt.
-    {{_admit}} {{_xtask}} retired-tests
 
 # Emit exact compiler diagnostics for the selected native host profiles.
 # Output is transient; accepted authority identity uses symbolic cohorts only.
@@ -382,8 +379,9 @@ _lint-domains-source:
     python3 scripts/migrate/check-mm-authority.py --check
     python3 scripts/migrate/check-address-domains.py --check
     python3 scripts/migrate/check-host-authority-transitions.py --static
-    # Keep scanner self-tests before production checks. All six Rust ratchets
-    # share the standalone dispatch and run even if an earlier ratchet fails.
+    # Keep scanner self-tests before production checks. All Rust source ratchets
+    # (including `retired-tests`, #3681) share the standalone dispatch and run
+    # even if an earlier ratchet fails.
     {{_xtask}} lint-source
     python3 scripts/migrate/check-serial-host-tests.py
     python3 scripts/migrate/check-pipe-core-boundary.py
@@ -639,11 +637,11 @@ _test-xtask-shards:
 
 [private]
 _test-xtask-domain-unit:
-    {{_cargo}} test --locked -p carrick-xtask --all-features --lib -- terminal_custody copyout_debt guest_copy_debt fixture_leaf_closure trusted_steps
+    {{_cargo}} test --locked -p carrick-xtask --all-features --lib -- terminal_custody copyout_debt guest_copy_debt fixture_leaf_closure trusted_steps retired_gate
 
 [private]
 _test-xtask-domain-integration:
-    {{_cargo}} test --locked -p carrick-xtask --all-features --test probe_coverage --test authority_debt --test trusted_steps
+    {{_cargo}} test --locked -p carrick-xtask --all-features --test probe_coverage --test authority_debt --test trusted_steps --test retired_gate
 
 # The fallback fixture makes sccache unavailable itself, independently of CI setup.
 check-build-cache:

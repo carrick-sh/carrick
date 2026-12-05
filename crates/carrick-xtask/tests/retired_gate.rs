@@ -242,3 +242,155 @@ fn the_printed_entry_for_a_nested_test_is_the_one_the_receipt_gate_consumes() {
     .unwrap();
     assert!(diff.new.is_empty(), "{:?}", diff.new);
 }
+
+#[test]
+fn a_stale_retired_declaration_fails_until_removed() {
+    let dir = repo();
+    let root = dir.path();
+    write(
+        root,
+        "crates/demo/Cargo.toml",
+        &manifest("kvm_witness = \"kvm\"", ""),
+    );
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "#[test]\nfn kept() {}\n",
+    );
+    let base = commit(root, "base");
+
+    write(
+        root,
+        ".github/retired-tests.toml",
+        "[[retired]]\ntest = \"kvm_witness::already_gone\"\nreason = \"old rename\"\npr = 42\n",
+    );
+    let stale = commit(root, "add stale declaration");
+
+    let (code, err) = check(root, &base, &stale);
+    assert_eq!(code, 1, "stale declaration must fail: {err}");
+    assert!(err.contains("kvm_witness::already_gone"), "{err}");
+    assert!(err.contains("stale"), "{err}");
+
+    remove(root, ".github/retired-tests.toml");
+    let cleaned = commit(root, "remove stale declaration");
+    let (code, out) = check(root, &base, &cleaned);
+    assert_eq!(code, 0, "cleaned tree must pass: {out}");
+}
+
+#[test]
+fn a_retired_declaration_for_a_still_present_test_fails() {
+    let dir = repo();
+    let root = dir.path();
+    write(
+        root,
+        "crates/demo/Cargo.toml",
+        &manifest("kvm_witness = \"kvm\"", ""),
+    );
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "#[test]\nfn still_here() {}\n",
+    );
+    let base = commit(root, "base");
+
+    write(
+        root,
+        ".github/retired-tests.toml",
+        "[[retired]]\ntest = \"kvm_witness::still_here\"\nreason = \"premature\"\npr = 42\n",
+    );
+    let bad = commit(root, "retire existing test");
+
+    let (code, err) = check(root, &base, &bad);
+    assert_eq!(code, 1, "still-present retired test must fail: {err}");
+    assert!(err.contains("kvm_witness::still_here"), "{err}");
+    assert!(err.contains("still exist"), "{err}");
+}
+
+#[test]
+fn soft_x86_lane_tests_are_not_receipt_gated() {
+    let dir = repo();
+    let root = dir.path();
+    write(
+        root,
+        "crates/demo/Cargo.toml",
+        &manifest("soft_witness = \"soft-x86\"", ""),
+    );
+    write(
+        root,
+        "crates/demo/tests/soft_witness.rs",
+        "#[test]\nfn soft_only() {}\n",
+    );
+    let base = commit(root, "base");
+
+    write(
+        root,
+        "crates/demo/tests/soft_witness.rs",
+        "// removed soft-x86 test\n",
+    );
+    let removed = commit(root, "drop soft-x86 test");
+
+    let (code, out) = check(root, &base, &removed);
+    assert_eq!(code, 0, "soft-x86 is not a receipt lane: {out}");
+}
+
+#[test]
+fn lint_source_runs_retired_tests_with_authority_base() {
+    let dir = repo();
+    let root = dir.path();
+    write(
+        root,
+        "crates/demo/Cargo.toml",
+        &manifest("kvm_witness = \"kvm\"", ""),
+    );
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "#[test]\nfn dropped_kvm_test() {}\n#[test]\nfn kept() {}\n",
+    );
+    let base = commit(root, "base");
+
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "#[test]\nfn kept() {}\n",
+    );
+    let _dropped = commit(root, "drop kvm test");
+
+    let run_lint_source = |base_rev: &str| {
+        Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+            .arg("--root")
+            .arg(root)
+            .arg("lint-source")
+            .env("CARRICK_AUTHORITY_BASE", base_rev)
+            .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+            .output()
+            .unwrap()
+    };
+
+    let undeclared_out = run_lint_source(&base);
+    let undeclared_stdout = String::from_utf8_lossy(&undeclared_out.stdout);
+    assert!(
+        undeclared_stdout.contains("lint-source: retired-tests: FAIL"),
+        "expected lint-source to fail retired-tests on undeclared KVM deletion:\nstdout: {undeclared_stdout}\nstderr: {}",
+        String::from_utf8_lossy(&undeclared_out.stderr)
+    );
+    assert!(
+        undeclared_stdout.contains("kvm_witness::dropped_kvm_test"),
+        "stdout: {undeclared_stdout}"
+    );
+
+    write(
+        root,
+        ".github/retired-tests.toml",
+        "[[retired]]\ntest = \"kvm_witness::dropped_kvm_test\"\nreason = \"declared\"\npr = 3681\n",
+    );
+    let _declared = commit(root, "declare retired kvm test");
+
+    let declared_out = run_lint_source(&base);
+    let declared_stdout = String::from_utf8_lossy(&declared_out.stdout);
+    assert!(
+        declared_stdout.contains("lint-source: retired-tests: ok"),
+        "expected lint-source retired-tests to pass once declared:\nstdout: {declared_stdout}\nstderr: {}",
+        String::from_utf8_lossy(&declared_out.stderr)
+    );
+}
