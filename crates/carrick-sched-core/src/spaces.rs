@@ -1766,7 +1766,7 @@ impl AddressSpaces {
             None
         };
         let stored_owner = if passing { owner.with_passing() } else { owner };
-        if passing {
+        if passing || !passing {
             let mut current = EditorWord(entry.active_editor.load(Ordering::SeqCst));
             loop {
                 if current.holder().is_some() {
