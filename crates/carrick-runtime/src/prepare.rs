@@ -378,6 +378,12 @@ pub fn try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
 pub struct KvmExecRetargetWitness {
     /// Retargeting while the predecessor still owns its terminal role.
     pub untransferred_refusal: Option<String>,
+    /// Retargeting the loaded root with a lease generation one past the
+    /// loaded one, before any transfer.
+    pub newer_generation_refusal: Option<String>,
+    /// The loaded binding and every executor's root binding still name the
+    /// predecessor after the mismatched-generation refusal.
+    pub mismatch_keeps_custody: bool,
     /// The executor's loaded binding is the directory's successor record.
     pub loaded_follows_successor: bool,
     /// Every executor's root binding is the successor.
@@ -386,6 +392,14 @@ pub struct KvmExecRetargetWitness {
     pub predecessor_resolves: bool,
     /// Retargeting the loaded successor again, as if it were a predecessor.
     pub repeat_refusal: Option<String>,
+    /// Retargeting the loaded successor under the predecessor's older lease
+    /// generation, which the successor's lease has rolled past.
+    pub stale_generation_refusal: Option<String>,
+    /// The loaded binding and every executor's root binding still name the
+    /// successor after the stale-generation refusal.
+    pub stale_keeps_custody: bool,
+    /// The (predecessor, successor) lease generations, raw.
+    pub lease_generations: (u64, u64),
     /// The successor's issued (MM, ASID generation).
     pub successor_identity: (u64, u64),
     /// The (MM, ASID generation) the real vCPU save captured afterwards.
@@ -538,6 +552,22 @@ pub fn witness_kvm_exec_retarget(
         },
     );
 
+    // A lease generation the loaded task does not hold is refused before the
+    // transfer check, and moves no custody.
+    let newer_generation_refusal = backend
+        .retarget_loaded_task(executor::LoadedExecRetarget {
+            predecessor: carrick_kernel::kernel::objects::ExecutionGeneration::from_raw(
+                generation.raw() + 1,
+            ),
+            successor: Arc::clone(&binding),
+            successor_generation,
+        })
+        .err()
+        .map(|error| error.to_string());
+    let mismatch_keeps_custody = backend
+        .loaded_binding()
+        .is_some_and(|loaded| Arc::ptr_eq(loaded, &binding))
+        && Arc::ptr_eq(&backend.root_binding()?, &binding);
     let untransferred_refusal = backend
         .retarget_loaded_task(executor::LoadedExecRetarget {
             predecessor: generation,
@@ -579,6 +609,18 @@ pub fn witness_kvm_exec_retarget(
         })
         .err()
         .map(|error| error.to_string());
+    let stale_generation_refusal = backend
+        .retarget_loaded_task(executor::LoadedExecRetarget {
+            predecessor: generation,
+            successor: Arc::clone(&successor),
+            successor_generation,
+        })
+        .err()
+        .map(|error| error.to_string());
+    let stale_keeps_custody = backend
+        .loaded_binding()
+        .is_some_and(|loaded| Arc::ptr_eq(loaded, &successor))
+        && Arc::ptr_eq(&backend.root_binding()?, &successor);
     let lease = running.take_lease();
     let saved = backend
         .save(lease)
@@ -613,6 +655,11 @@ pub fn witness_kvm_exec_retarget(
         root_follows_successor,
         predecessor_resolves,
         repeat_refusal,
+        newer_generation_refusal,
+        mismatch_keeps_custody,
+        stale_generation_refusal,
+        stale_keeps_custody,
+        lease_generations: (generation.raw(), successor_generation.raw()),
         successor_identity: (successor_mm.raw(), successor_asid),
         saved_identity,
     })
