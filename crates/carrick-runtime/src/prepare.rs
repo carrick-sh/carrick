@@ -539,7 +539,11 @@ pub fn witness_kvm_exec_retarget(
     );
 
     let untransferred_refusal = backend
-        .retarget_loaded_task(Arc::clone(&binding))
+        .retarget_loaded_task(executor::LoadedExecRetarget {
+            predecessor: generation,
+            successor: Arc::clone(&binding),
+            successor_generation,
+        })
         .err()
         .map(|error| error.to_string());
     let (replacement, _) = executor::retarget_exec_replacement(
@@ -568,7 +572,11 @@ pub fn witness_kvm_exec_retarget(
     let root_follows_successor = Arc::ptr_eq(&backend.root_binding()?, &successor);
     let predecessor_resolves = directory.resolve(thread, generation).is_ok();
     let repeat_refusal = backend
-        .retarget_loaded_task(Arc::clone(&successor))
+        .retarget_loaded_task(executor::LoadedExecRetarget {
+            predecessor: successor_generation,
+            successor: Arc::clone(&successor),
+            successor_generation,
+        })
         .err()
         .map(|error| error.to_string());
     let lease = running.take_lease();

@@ -692,6 +692,16 @@ pub(crate) trait PersistentExecutorFactory: Send + Sync + 'static {
     ) -> Result<Self::Executor, TrapError>;
 }
 
+/// A committed exec's loaded-task retarget, keyed by the running lease. The
+/// predecessor is the lease the worker ran (its generation may have rolled
+/// over since its binding record was issued); the successor is the record
+/// the directory just published, at the successor lease's generation.
+pub(crate) struct LoadedExecRetarget<B> {
+    pub(crate) predecessor: ExecutionGeneration,
+    pub(crate) successor: Arc<B>,
+    pub(crate) successor_generation: ExecutionGeneration,
+}
+
 pub(crate) trait PersistentExecutor: 'static {
     type TaskBinding: PersistentTaskBinding + Send + Sync + 'static;
 
@@ -715,7 +725,15 @@ pub(crate) trait PersistentExecutor: 'static {
         Ok(())
     }
 
-    fn retarget_loaded_task(&mut self, _binding: Arc<Self::TaskBinding>) -> Result<(), TrapError> {
+    /// Follow the loaded task to its committed exec successor inside the
+    /// scheduler's retarget transaction. `retarget` names both sides by the
+    /// running lease's execution generations, never a binding record's: a
+    /// preemption or park re-keys the record to the lease's successor
+    /// generation, so its issue-time generation is stale by then (#3654).
+    fn retarget_loaded_task(
+        &mut self,
+        _retarget: LoadedExecRetarget<Self::TaskBinding>,
+    ) -> Result<(), TrapError> {
         Err(TrapError::Hypervisor(
             "persistent executor does not support loaded exec replacement".to_owned(),
         ))
@@ -1494,7 +1512,11 @@ impl<V: Aarch64PersistentCarrier> PersistentExecutor for HvpatchPersistentExecut
         )
     }
 
-    fn retarget_loaded_task(&mut self, binding: Arc<Self::TaskBinding>) -> Result<(), TrapError> {
+    fn retarget_loaded_task(
+        &mut self,
+        retarget: LoadedExecRetarget<Self::TaskBinding>,
+    ) -> Result<(), TrapError> {
+        let binding = retarget.successor;
         if self.current.is_none() || self.binding.is_none() {
             return Err(TrapError::Hypervisor(
                 "HVPatch exec replacement has no loaded worker task".into(),

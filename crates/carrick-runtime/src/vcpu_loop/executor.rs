@@ -368,9 +368,11 @@ where
                 },
             )?;
             binding.mark_exec_transferred()?;
-            if let Err(error) =
-                backend.retarget_loaded_task(Arc::clone(&replacement_record.binding))
-            {
+            if let Err(error) = backend.retarget_loaded_task(LoadedExecRetarget {
+                predecessor: predecessor.generation,
+                successor: Arc::clone(&replacement_record.binding),
+                successor_generation,
+            }) {
                 // The combined record now names the replacement;
                 // allowing the old Arc to receive saved state would
                 // split immutable MM/ASID identity.
