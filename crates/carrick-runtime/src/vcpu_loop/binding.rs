@@ -7758,17 +7758,10 @@ mod tests {
         use carrick_el1_abi::ipc::{EventMode, IpcBacking};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct ClearEl1Region;
-        impl Drop for ClearEl1Region {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(0);
-            }
-        }
-
         const SLOT: usize = 3;
         let region = carrick_test_support::TestEl1Region::zeroed();
-        carrick_el1_abi::record_el1_region_host_ptr(region.as_ptr() as usize);
-        let _clear = ClearEl1Region;
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
         let at = region.as_ptr() as usize
             + carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
             + SLOT * core::mem::size_of::<carrick_el1_abi::CurrentTask>();
@@ -7930,14 +7923,8 @@ mod tests {
             let entry = claim.entry();
             let identity = page.identity(entry).unwrap();
             let region = carrick_test_support::TestEl1Region::zeroed();
-            struct Restore(usize);
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    carrick_el1_abi::record_el1_region_host_ptr(self.0);
-                }
-            }
-            let _restore = Restore(carrick_el1_abi::get_el1_region_host_ptr());
-            carrick_el1_abi::record_el1_region_host_ptr(region.as_ptr() as usize);
+            let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+            let _published = host_globals.publish_el1_region(region.as_ptr());
             let zone = carrick_el1_abi::zone_tables().unwrap();
             let slot = carrick_el1_abi::SlotId::new(0);
             let mm = root.shared().mm().id().raw();
@@ -8026,7 +8013,7 @@ mod tests {
                     ),
                     carrick_el1_abi::HostClaim::Claimed
                 );
-                carrick_kernel::el1_zone::with_test_zone(zone, || {
+                crate::test_host_globals::with_test_zone(zone, || {
                     carrick_kernel::el1_zone::hand_back(&[record]);
                 });
                 let carrick_el1_abi::Claim::Queued {
@@ -8057,7 +8044,7 @@ mod tests {
             page.publish_exit_wait(carrick_core_abi::EntryMmKey::from_raw(mm), 0x9900);
             // This is the existing runtime batch, not a duplicate wake algorithm.
             assert_eq!(
-                carrick_kernel::el1_zone::with_test_zone(zone, || kernel
+                crate::test_host_globals::with_test_zone(zone, || kernel
                     .wake_native_terminal_members(&root)
                     .unwrap()),
                 1
@@ -8416,21 +8403,15 @@ mod tests {
     #[test]
     fn serial_host_unkeyed_thread_exit_retry_parks_on_exact_memory_owner() {
         use carrick_el1_linux::mm_portal::test_support::Region;
-        struct Restore(usize);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(self.0);
-            }
-        }
         let region = Region::new();
         assert!(
             region
                 .portal_slots()
                 .bind_carrier(NonZeroU64::new(1709).unwrap())
         );
-        let _restore = Restore(carrick_el1_abi::get_el1_region_host_ptr());
-        carrick_el1_abi::record_el1_region_host_ptr(region.ptr.as_ptr() as usize);
-        carrick_kernel::el1_zone::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
+        crate::test_host_globals::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
             retry_thread_exit_terminal_save(Some(&region));
         });
     }
@@ -9426,16 +9407,10 @@ mod tests {
             DirectoryPhysicalScenario::NonLeaderKillParked
                 | DirectoryPhysicalScenario::NonLeaderKillDuringEnrollment
         );
-        struct Restore(usize);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(self.0);
-            }
-        }
         let region = carrick_test_support::TestEl1Region::zeroed();
-        let _restore = Restore(carrick_el1_abi::get_el1_region_host_ptr());
-        carrick_el1_abi::record_el1_region_host_ptr(region.as_ptr() as usize);
-        carrick_kernel::el1_zone::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
+        crate::test_host_globals::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
             let lower = tempfile::tempdir().unwrap();
             std::fs::create_dir(lower.path().join("stdlib")).unwrap();
             std::fs::write(lower.path().join("stdlib/module.py"), b"").unwrap();
@@ -10049,16 +10024,10 @@ mod tests {
                 OwnerPhysicalScenario::NonLeaderKillParked
                     | OwnerPhysicalScenario::NonLeaderKillDuringEnrollment
             );
-        struct Restore(usize);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(self.0);
-            }
-        }
         let region = carrick_test_support::TestEl1Region::zeroed();
-        let _restore = Restore(carrick_el1_abi::get_el1_region_host_ptr());
-        carrick_el1_abi::record_el1_region_host_ptr(region.as_ptr() as usize);
-        carrick_kernel::el1_zone::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
+        crate::test_host_globals::with_test_zone(carrick_el1_abi::zone_tables().unwrap(), || {
             let dispatcher = SyscallDispatcher::new();
             let (runtime, scheduler, kernel, root, process, generation) =
                 test_carrier_graph_with_dispatcher!(72_759, dispatcher);
@@ -10499,15 +10468,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        struct RestoreRegion(usize);
-        impl Drop for RestoreRegion {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(self.0);
-            }
-        }
-        let _restore = RestoreRegion(carrick_el1_abi::get_el1_region_host_ptr());
-        carrick_el1_abi::record_el1_region_host_ptr(region.ptr.as_ptr() as usize);
-        carrick_kernel::el1_zone::with_test_zone(zone, || {
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
+        crate::test_host_globals::with_test_zone(zone, || {
             let frame = carrick_hal::RawSyscall {
                 current_guest_sp: None,
                 number: carrick_abi::CanonicalNr(435),
@@ -10745,17 +10708,11 @@ mod tests {
         use carrick_guest_mem::{MemoryError, OwnedMemoryWait};
         use carrick_kernel::kernel::container::ClockDomain;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        struct Restore(usize);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(self.0);
-            }
-        }
         let region = carrick_test_support::TestEl1Region::zeroed();
-        let _restore = Restore(carrick_el1_abi::get_el1_region_host_ptr());
-        carrick_el1_abi::record_el1_region_host_ptr(region.as_ptr() as usize);
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
         let zone = carrick_el1_abi::zone_tables().unwrap();
-        carrick_kernel::el1_zone::with_test_zone(zone, || {
+        crate::test_host_globals::with_test_zone(zone, || {
             let clock = Arc::new(ClockDomain::deterministic(
                 std::time::SystemTime::UNIX_EPOCH,
             ));
@@ -11059,20 +11016,15 @@ mod tests {
         let dispatcher = SyscallDispatcher::new();
         let (_runtime, scheduler, kernel, root, process, _generation) =
             test_carrier_graph_with_dispatcher!(72_431, dispatcher);
-        struct ClearRegion;
-        impl Drop for ClearRegion {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(0);
-            }
-        }
-        let _clear_region = native.then_some(ClearRegion);
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let mut _published = None;
         root.thread()
             .set_affinity(carrick_hal::CpuAffinity::from_words(&[1]));
         let native_owner = if native {
             use carrick_el1_linux::mm_portal::test_support::{ROOT, Region, admit_notified};
             let region = Box::leak(Box::new(Region::new()));
             let zone = region.zone();
-            carrick_el1_abi::record_el1_region_host_ptr(region.ptr.as_ptr() as usize);
+            _published = Some(host_globals.publish_el1_region(region.ptr.as_ptr()));
             admit_notified(region, root.shared().mm().id().raw(), ROOT, 1, 0);
             let mut owner = tests::native_owner_fixture(&root, zone);
             let sibling = root
@@ -11593,12 +11545,6 @@ mod tests {
             }
             fn release(&self, _: &ExcludedEditor<'_>) {}
         }
-        struct ClearRegion;
-        impl Drop for ClearRegion {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(0);
-            }
-        }
         fn backing(n: u64) -> carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity {
             let id = NonZeroU64::new(n).unwrap();
             carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity {
@@ -11640,8 +11586,8 @@ mod tests {
         let region = Box::leak(Box::new(Region::new()));
         admit_notified(region, mm.raw(), ROOT, 1, 0);
         admit_notified(region, child_mm.raw(), ROOT + 0x4000_0000, 1, 0);
-        carrick_el1_abi::record_el1_region_host_ptr(region.ptr.as_ptr() as usize);
-        let _clear_region = ClearRegion;
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
         // A `GuestGrant` carrier (row 7): the settlement is installed.
         assert!(
             carrick_kernel::kernel::mm_occupancy::install_guest_cow_settlement(
@@ -11654,7 +11600,7 @@ mod tests {
             )
         );
         let zone: &'static carrick_el1_abi::ZoneTables = region.zone();
-        carrick_kernel::el1_zone::with_test_zone(zone, || {
+        crate::test_host_globals::with_test_zone(zone, || {
             let pool = carrick_el1_abi::cow_grant_pool_host().unwrap();
             let index = zone
                 .spaces

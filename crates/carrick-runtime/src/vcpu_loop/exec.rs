@@ -4817,18 +4817,9 @@ pub(crate) mod tests {
             crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(
                 "serial_host_synchronous_signal_return_publishes_bridge_before_native_checkpoint",
             );
-        struct IngressRegion(carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>);
-        impl Drop for IngressRegion {
-            fn drop(&mut self) {
-                assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(
-                    self.0.as_ptr() as usize
-                ));
-            }
-        }
-        let mut region = IngressRegion(carrick_test_support::TestEl1Region::zeroed());
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
         let ptr = unsafe {
             region
-                .0
                 .as_mut_ptr()
                 .add(carrick_el1_abi::EL1_SIGNAL_INGRESS_OFFSET as usize)
                 .cast::<carrick_el1_abi::SharedSignalIngressQueue>()
@@ -4836,7 +4827,7 @@ pub(crate) mod tests {
         // SAFETY: TestEl1Region provides ABI alignment and exclusively owns
         // the reservation until the pointer is withdrawn by the guard.
         unsafe { carrick_el1_abi::SharedSignalIngressQueue::initialize_at(ptr) };
-        carrick_el1_abi::record_el1_region_host_ptr(region.0.as_ptr() as usize);
+        let _published = _signal_guard.lease().publish_el1_region(region.as_ptr());
 
         let (kernel, context, mut state) =
             typed_completion_fixture(72_424, SyscallDispatcher::new());
@@ -7809,7 +7800,8 @@ pub(crate) mod tests {
             // SAFETY: a zeroed, page-aligned region is a valid empty zone.
             let region = unsafe { std::alloc::alloc_zeroed(layout) };
             assert!(!region.is_null());
-            carrick_el1_abi::record_el1_region_host_ptr(region as usize);
+            let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+            let published = host_globals.publish_el1_region(region);
             let zone = carrick_el1_abi::zone_tables().expect("recorded region");
             let record =
                 carrick_core_abi::carrier_capabilities::CarrierCapabilities::decode_from_wire(
@@ -7870,7 +7862,7 @@ pub(crate) mod tests {
                 );
                 state.retire_syscall().unwrap();
             }
-            carrick_el1_abi::record_el1_region_host_ptr(0);
+            drop(published);
             // SAFETY: allocated above with `layout`; no reference outlives it.
             unsafe { std::alloc::dealloc(region, layout) };
         }
@@ -7902,7 +7894,8 @@ pub(crate) mod tests {
                 .unwrap();
         let region = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!region.is_null());
-        carrick_el1_abi::record_el1_region_host_ptr(region as usize);
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let published = host_globals.publish_el1_region(region);
 
         let offset = carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
             + slot * std::mem::size_of::<carrick_el1_abi::CurrentTask>();
@@ -7949,7 +7942,7 @@ pub(crate) mod tests {
         }
         state.retire_syscall().unwrap();
 
-        carrick_el1_abi::record_el1_region_host_ptr(0);
+        drop(published);
         unsafe { std::alloc::dealloc(region, layout) };
     }
 

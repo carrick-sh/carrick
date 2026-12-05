@@ -4765,13 +4765,7 @@ pub(crate) mod tests {
         use carrick_kernel::kernel::objects::TaskWakeEnrollment;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct ClearRegion;
-        impl Drop for ClearRegion {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(0);
-            }
-        }
-        let _clear = ClearRegion;
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let mut violations = Vec::new();
         for n in [1, 8, 32, 128] {
             let (_runtime, _scheduler, _kernel, root, _process, _generation) =
@@ -4780,7 +4774,7 @@ pub(crate) mod tests {
                 .set_affinity(carrick_hal::CpuAffinity::from_words(&[1]));
             let region = Box::leak(Box::new(Region::new()));
             let zone = region.zone();
-            carrick_el1_abi::record_el1_region_host_ptr(region.ptr.as_ptr() as usize);
+            let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
             admit_notified(region, root.shared().mm().id().raw(), ROOT, 1, 0);
             let mut owner = native_owner_fixture(&root, zone);
             let callbacks = Arc::new(AtomicUsize::new(0));
@@ -5228,14 +5222,8 @@ pub(crate) mod tests {
                 .portal_slots()
                 .bind_carrier(NonZeroU64::new(712).unwrap())
         );
-        carrick_el1_abi::record_el1_region_host_ptr(region.ptr.as_ptr() as usize);
-        struct ClearRegion;
-        impl Drop for ClearRegion {
-            fn drop(&mut self) {
-                carrick_el1_abi::record_el1_region_host_ptr(0);
-            }
-        }
-        let _clear_region = ClearRegion;
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
         struct ClearStopBridge(i32);
         impl Drop for ClearStopBridge {
             fn drop(&mut self) {
@@ -5497,7 +5485,7 @@ pub(crate) mod tests {
             }
         });
         carrick_kernel::el1_zone::with_test_handback_publisher(handback, || {
-            carrick_kernel::el1_zone::with_test_zone(zone, || {
+            crate::test_host_globals::with_test_zone(zone, || {
                 std::thread::scope(|scope| {
                     struct ReleaseOnDrop<'a>(&'a mpsc::SyncSender<()>);
                     impl Drop for ReleaseOnDrop<'_> {

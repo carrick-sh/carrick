@@ -515,6 +515,8 @@ mod rosetta_detection_tests {
 
 #[cfg(test)]
 mod test_hooks;
+#[cfg(test)]
+mod test_host_globals;
 
 // Exercise the production mailbox protocol without linking the macOS VMM.
 // The implementation has no platform calls; its hardware adapter stays in HVF.
