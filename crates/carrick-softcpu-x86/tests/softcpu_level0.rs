@@ -5621,6 +5621,167 @@ fn peer_native_store_cross_modification() {
     assert_eq!(cpu.step_block(&mut mem).unwrap(), sys(va, va + 2));
 }
 
+/// A code page whose frame is its own extent, so the extent can be retired
+/// and reinstalled while the page tables and the stack stay live.
+fn setup_retirable_code(code: &[u8]) -> (TestSoftMmuMemory, u64, FrameGpa) {
+    let (code_va, stack_va) = (0x0040_0000u64, 0x0080_0000u64);
+    let mut mem = TestSoftMmuMemory::new();
+    mem.map_range(code_va, 4096, PagePerms::USER_RX);
+    mem.write_direct(code_va, code);
+    mem.map_range(stack_va, 8192, PagePerms::USER_RW);
+    let frame = mem.frame_for_va(code_va).unwrap();
+    let pool = mem
+        .extents_mut()
+        .remove(FrameGpa::new(0), None)
+        .unwrap()
+        .unwrap();
+    let completion = pool.pending.try_complete().expect("no CPU seated");
+    mem.extents_mut().reclaim(&completion);
+    let page = SOFT_TLB_PAGE_SIZE;
+    let tail = TestSoftMmuMemory::POOL_BYTES - frame.raw() - page;
+    for (base, len) in [
+        (0, frame.raw()),
+        (frame.raw(), page),
+        (frame.raw() + page, tail),
+    ] {
+        assert!(mem.extents_mut().install(ExtentRecord::new(
+            FrameGpa::new(base),
+            len,
+            TestSoftMmuMemory::GEN
+        )));
+    }
+    (mem, code_va, frame)
+}
+
+/// Extent removal clears the code pages in its span (`ExtentTable::remove` →
+/// `clear_code_pages_in_span`) and must move the domain's code epoch: a block
+/// two CPUs cached before the removal is stale once the same guest frame is
+/// reinstalled over the same host bytes with new contents. The TLB check
+/// alone cannot see it (same VA, same frame, same host page), so the
+/// epoch-fresh shortcut at block entry is what a missed bump would poison.
+#[test]
+fn extent_removal_and_reinstall_cannot_resurrect_cached_translations_on_two_cpus() {
+    let (mut mem, va, frame) = setup_retirable_code(&[0xeb, 0xfe]);
+    let mut cpu = retirable_cpu(&mem, va);
+    let mut peer = retirable_cpu(&mem, va);
+    // Both CPUs cache `jmp .` and re-enter it on a validated epoch.
+    for cpu in [&mut cpu, &mut peer] {
+        for _ in 0..3 {
+            assert_eq!(
+                cpu.step_block(&mut mem).unwrap(),
+                SoftCpuExit::Continue { next_rip: va }
+            );
+        }
+        assert_eq!(cpu.translation_count(), 1);
+    }
+    let host = mem.host_byte_ptr(va).unwrap();
+    let retirement = mem.extents_mut().remove(frame, None).unwrap().unwrap();
+    let completion = retirement
+        .pending
+        .try_complete()
+        .expect("parked CPUs never hold a retirement");
+    mem.extents_mut().reclaim(&completion);
+    // The frame has no owner: its next owner initialises the same host bytes.
+    // SAFETY: the fixture owns the live backing and both CPUs are parked.
+    unsafe { std::ptr::copy_nonoverlapping([0x0f_u8, 0x05].as_ptr(), host, 2) };
+    assert!(mem.extents_mut().install(ExtentRecord::new(
+        frame,
+        SOFT_TLB_PAGE_SIZE,
+        TestSoftMmuMemory::GEN
+    )));
+    for (name, cpu) in [("remover", &mut cpu), ("peer", &mut peer)] {
+        assert_eq!(
+            cpu.step_block(&mut mem).unwrap(),
+            sys(va, va + 2),
+            "{name} ran the translation of the removed extent"
+        );
+        assert_eq!(cpu.translation_count(), 2, "{name}");
+    }
+}
+
+/// A [`SoftMmuMemory`] that lets a real peer CPU write a code page at one
+/// exact point of another CPU's block planning: right after the planner
+/// activated `trigger` as a code page (so after it fetched the bytes of the
+/// page before it).
+struct PeerWriteWhilePlanning {
+    inner: TestSoftMmuMemory,
+    peer: SoftCpu,
+    trigger: carrick_softcpu_x86::AuthenticatedGpa,
+    write_va: u64,
+    bytes: [u8; 1],
+    fired: bool,
+}
+
+// SAFETY: delegates every access to the inner fixture, which owns the backing.
+unsafe impl SoftMmuMemory for PeerWriteWhilePlanning {
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        self.inner.with_placement(f)
+    }
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        self.inner.with_extents(f)
+    }
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        let result = self.inner.with_extents_mut(f);
+        if !self.fired && self.inner.extents().is_code_page(self.trigger) {
+            self.fired = true;
+            write_guest_bytes(
+                self.peer.context_mut(),
+                &mut self.inner,
+                self.write_va,
+                &self.bytes,
+            )
+            .expect("peer code write");
+        }
+        result
+    }
+}
+
+/// A peer's code write that lands while this CPU is still planning a block
+/// (after it fetched the written page, before the block is cached) may be
+/// missed by that one execution, as on hardware. It must not be missed
+/// forever: the cached block may only be stamped with the code epoch read
+/// before planning started, so the next entry re-checks the generation.
+#[test]
+fn peer_code_write_during_planning_cannot_stamp_the_stale_block_fresh() {
+    let (cpu, mut mem, va) = setup_snippet(&[0x90]);
+    mem.map_range(va + 4096, 4096, PagePerms::USER_RX);
+    // `nop` on the first page's last byte, `syscall` on the second page.
+    mem.write_direct(va + 4095, &[0x90, 0x0f, 0x05]);
+    let alias = 0x5000_0000;
+    mem.map_alias(alias, mem.frame_for_va(va).unwrap(), PagePerms::USER_RW);
+    let mut peer = SoftCpu::new(mem.extents()).unwrap();
+    let (_, trigger) = translate_with_frame(
+        peer.context_mut(),
+        &mut mem,
+        va + 4096,
+        SoftAccessKind::Read,
+    )
+    .unwrap();
+    assert!(!mem.extents().is_code_page(trigger));
+    let mut cpu = cpu;
+    let mut mem = PeerWriteWhilePlanning {
+        inner: mem,
+        peer,
+        trigger,
+        write_va: alias + 4095,
+        bytes: [0xf4], // hlt (#GP at CPL3) replaces the nop
+        fired: false,
+    };
+    cpu.context_mut().rip = va + 4095;
+    // The racing execution may run the bytes it fetched.
+    assert_eq!(cpu.step_block(&mut mem).unwrap(), sys(va + 4096, va + 4098));
+    assert!(mem.fired, "the peer write landed inside planning");
+    assert_eq!(cpu.translation_count(), 1);
+    // Every later entry must see the peer's write.
+    cpu.context_mut().rip = va + 4095;
+    assert_eq!(
+        cpu.step_block(&mut mem).unwrap(),
+        gp(va + 4095),
+        "the block planned before the peer's write was re-entered as current"
+    );
+    assert_eq!(cpu.translation_count(), 2);
+}
+
 #[test]
 fn hot_set_over_128_blocks_translates_once_per_key() {
     for count in [129, 201, 1001] {

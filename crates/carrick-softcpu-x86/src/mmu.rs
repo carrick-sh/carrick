@@ -625,27 +625,22 @@ pub(crate) fn check_guest_alignment<M: SoftMmuMemory>(
 
 /// Validate a translation dependency without walking a warm executable TLB entry.
 /// A miss must authenticate the physical frame again after remap or shootdown.
-pub(crate) fn code_page_matches<M: SoftMmuMemory>(
+/// Re-authenticate execute permission and physical frame identity for `page`
+/// when `ctx` is already admitted in `mem`'s domain (inside `step_block_in_run`).
+/// Hits the local `SoftTlb` without touching `mem.with_extents`.
+#[inline]
+pub(crate) fn code_page_tlb_matches_running<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
     mem: &mut M,
     page: &crate::block::CodePage,
 ) -> bool {
-    if !mem.with_extents(|extents| {
-        extents.is_code_page(page.frame) && extents.code_generation(page.frame) == page.generation
-    }) {
-        return false;
+    let mode = ctx.access_mode();
+    if let Some(host) = ctx.tlb.probe(page.va, 1, SoftAccessKind::Execute, mode) {
+        return host == page.host_page.raw();
     }
     let Ok(mut access) = admit(ctx, mem, page.va.raw()) else {
         return false;
     };
-    let mode = access.access_mode();
-    if let Some(host) = access
-        .context_mut()
-        .tlb
-        .probe(page.va, 1, SoftAccessKind::Execute, mode)
-    {
-        return host == page.host_page.raw();
-    }
     walk_with_frame_mode(
         &mut access,
         mem,
