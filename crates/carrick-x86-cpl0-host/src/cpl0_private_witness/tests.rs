@@ -67,7 +67,7 @@ fn an_unrepresentable_cpu_cannot_publish_partial_evidence() {
 
 #[test]
 fn actual_peer_samples_and_repeated_settlement_count_one_grant() {
-    let actual = crate::guest_run_lane::GuestRunLane::default();
+    let actual = crate::guest_run_lane::GuestRunLane::new();
     let selected = PeerRunWindow::open(&actual);
     let running = actual.enter();
     let settled = selected.close(&actual);
@@ -350,7 +350,7 @@ fn an_armed_leaf_under_a_held_editor_is_still_a_mismatch() {
 /// grant was lost; the grant's lifetime, not its two ends, is the overlap.
 #[test]
 fn peer_run_inside_the_grant_lifetime_counts_as_overlap() {
-    let actual = crate::guest_run_lane::GuestRunLane::default();
+    let actual = crate::guest_run_lane::GuestRunLane::new();
     let selected = PeerRunWindow::open(&actual);
     drop(actual.enter());
     let settled = selected.close(&actual);
@@ -372,7 +372,7 @@ fn peer_run_inside_the_grant_lifetime_counts_as_overlap() {
 /// it, and the grant is not counted.
 #[test]
 fn peer_run_outside_the_grant_lifetime_is_not_overlap() {
-    let actual = crate::guest_run_lane::GuestRunLane::default();
+    let actual = crate::guest_run_lane::GuestRunLane::new();
     drop(actual.enter());
     let selected = PeerRunWindow::open(&actual);
     let settled = selected.close(&actual);

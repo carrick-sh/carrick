@@ -8980,7 +8980,10 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             files: files.0,
             frame_inventory,
             private_anonymous_witness: Default::default(),
-            actual_run: Arc::default(),
+            actual_run: Arc::new([
+                crate::guest_run_lane::GuestRunLane::new(),
+                crate::guest_run_lane::GuestRunLane::new(),
+            ]),
             kernel_pod_storage,
             initial_inventory: None,
             initial_rollback_fault: Arc::default(),
