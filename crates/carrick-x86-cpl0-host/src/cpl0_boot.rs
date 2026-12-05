@@ -6896,6 +6896,94 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
         Ok(table.next_generation.load(Ordering::Acquire))
     }
 
+    /// Stage a foreign-owner overwrite into `sender`'s shootdown request row
+    /// while CPUs are stopped, advancing `next_generation` just as
+    /// `publish_root_request` does for another MM on a >2-CPU carrier (#3623).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_overwrite_shootdown_request(
+        &self,
+        sender: usize,
+        root: u64,
+        mm_key: u64,
+        owner_generation: u64,
+    ) -> Result<u64, TrapError> {
+        let custody = self
+            .custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?;
+        let pointer = custody
+            .ram
+            .host_ptr(META_GPA + SHOOTDOWN_OFFSET, size_of::<ShootdownTable>())
+            .ok_or_else(|| fail("shootdown table backing"))?;
+        // SAFETY: boot initialized the retained atomic table before any CPU ran.
+        let table = unsafe { &*pointer.cast::<ShootdownTable>() };
+        let request = table
+            .requests
+            .get(sender)
+            .ok_or_else(|| fail("unknown shootdown sender"))?;
+        let generation = table
+            .next_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .checked_add(1)
+            .filter(|generation| *generation != 0)
+            .ok_or_else(|| fail("shootdown generation overflow"))?;
+        request.root.store(root, Ordering::Relaxed);
+        request.mm_key.store(mm_key, Ordering::Relaxed);
+        request
+            .owner_generation
+            .store(owner_generation, Ordering::Relaxed);
+        request.generation.store(generation, Ordering::Release);
+        Ok(generation)
+    }
+
+    /// Read a stopped CPU's served shootdown generation for `sender` (#3623).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_shootdown_served(&self, sender: usize, slot: usize) -> Result<u64, TrapError> {
+        let custody = self
+            .custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?;
+        let pointer = custody
+            .ram
+            .host_ptr(META_GPA + SHOOTDOWN_OFFSET, size_of::<ShootdownTable>())
+            .ok_or_else(|| fail("shootdown table backing"))?;
+        // SAFETY: boot initialized the retained atomic table before any CPU ran.
+        let table = unsafe { &*pointer.cast::<ShootdownTable>() };
+        let request = table
+            .requests
+            .get(sender)
+            .ok_or_else(|| fail("unknown shootdown sender"))?;
+        let served = request
+            .served
+            .get(slot)
+            .ok_or_else(|| fail("unknown shootdown CPU"))?;
+        Ok(served.load(Ordering::Acquire))
+    }
+
+    /// Read a stopped CPU's last seen shootdown generation recorded by its CR3
+    /// reload path (#3623).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_last_seen_generation(&self, slot: usize) -> Result<u64, TrapError> {
+        let custody = self
+            .custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?;
+        if slot >= carrick_x86::cpl0_entry::CPL0_CPU_COUNT {
+            return Err(fail("unknown CPL0 CPU slot"));
+        }
+        let offset = u64::try_from(slot)
+            .ok()
+            .and_then(|index| index.checked_mul(STRIDE))
+            .ok_or_else(|| fail("unknown CPL0 CPU slot"))?;
+        let pointer = custody
+            .ram
+            .host_ptr(META_GPA + BINDING_OFFSET + offset, size_of::<CpuBinding>())
+            .ok_or_else(|| fail("CPU binding backing"))?;
+        // SAFETY: boot initialized the retained binding before any CPU ran.
+        let binding = unsafe { &*pointer.cast::<CpuBinding>() };
+        Ok(binding.last_seen_generation.load(Ordering::Acquire))
+    }
+
     /// Node banks the shared reservation pool holds: each one a fork or
     /// mapping supplied after its tree outgrew the pool (#3085). Banks are
     /// owned until carrier teardown, so the count only grows.

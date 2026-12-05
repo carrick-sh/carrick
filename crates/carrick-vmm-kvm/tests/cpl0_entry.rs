@@ -3719,6 +3719,99 @@ fn stopped_cpl0_cpu_drops_stale_translation_before_cpl0_access() {
     );
 }
 
+/// #3623: a stopped CPL0 CPU owes a shootdown for its live owner, and before
+/// it reenters the sender's request cell is overwritten with a newer
+/// generation naming a different owner (as on >2 CPUs when the sender drains
+/// another MM). `service_shootdowns` must still reload the member's current
+/// CR3 before acknowledging the newer generation: with CR3 reloaded the
+/// resumed CPL0 user read faults (-14), whereas reverting to tuple-match-only
+/// reload skips CR3, leaves the hardware TLB warm and reads the rewritten
+/// backing byte (0x22) while still marking the request served.
+#[test]
+fn stopped_cpl0_cpu_drops_stale_translation_after_overwritten_shootdown() {
+    let mut editor = Vec::new();
+    for phase in [2_u64, 3] {
+        editor.extend_from_slice(&[0x48, 0xbf]); // mov rdi, phase
+        editor.extend_from_slice(&phase.to_le_bytes());
+        editor.extend_from_slice(&[0x48, 0xb8]); // mov rax, fixture edit
+        editor.extend_from_slice(&OBSERVE_RETIRE_REPOINT.to_le_bytes());
+        editor.extend_from_slice(&[0x0f, 0x05, 0x48, 0x89, 0xc7, 0x48, 0xb8]);
+        editor.extend_from_slice(&OBSERVE_NATIVE.to_le_bytes());
+        editor.extend_from_slice(&[0x0f, 0x05]);
+    }
+    editor.extend_from_slice(&[0x0f, 0x0b]);
+
+    let mut reader = vec![0x48, 0xbf]; // mov rdi, 0x3_7000
+    reader.extend_from_slice(&0x3_7000_u64.to_le_bytes());
+    reader.extend_from_slice(&[0x48, 0xb8]); // mov rax, OBSERVE_CPL0_UACCESS_SHOOTDOWN
+    reader
+        .extend_from_slice(&carrick_x86::cpl0_entry::OBSERVE_CPL0_UACCESS_SHOOTDOWN.to_le_bytes());
+    reader.extend_from_slice(&[0x0f, 0x05]); // warm TLB, stop on FORWARD_PORT, resume, read again
+    reader.extend_from_slice(&[0x48, 0x89, 0xc7, 0x48, 0xb8]);
+    reader.extend_from_slice(&OBSERVE_NATIVE.to_le_bytes());
+    reader.extend_from_slice(&[0x0f, 0x05, 0x0f, 0x0b]);
+
+    let mut carrier =
+        Cpl0Carrier::boot_with_interrupts(physical_inventory(), &image(), [&editor, &reader])
+            .expect("two native KVM CPUs with one retained page-table root");
+    carrier.fixture_share_root(1, 0).expect("same MM root");
+    carrier.fixture_write_backing_byte(0xd1_1000, 0x11).unwrap();
+    assert_eq!(carrier.observe(0).expect("prepare old page").result, 1);
+
+    let frame1 = carrier
+        .fixture_run_until_forward(1)
+        .expect("reader stopped on first FORWARD_PORT in CPL0");
+    assert_eq!(
+        frame1.rbx, 0x11,
+        "reader must hold proven warm translation reading 0x11 before stop"
+    );
+
+    assert_eq!(carrier.observe(0).expect("retire old page").result, 1);
+    let [(root, first_gen, ack), _] = carrier.fixture_shootdown_state();
+    assert_eq!(root, 0x80_0000);
+    assert_ne!(first_gen, 0);
+    assert!(ack[1] < first_gen);
+    assert!(carrier.fixture_shootdown_served(0, 1).unwrap() < first_gen);
+
+    // Stage the multi-CPU overwrite into sender 0's request cell with a
+    // distinct foreign owner tuple (asymmetric high-bit words) before CPU 1
+    // reenters. On CPL0_CPU_COUNT=2 no second peer holds another MM, so the
+    // test stages the exact >2-CPU sender publication here.
+    let overwritten_gen = carrier
+        .fixture_overwrite_shootdown_request(
+            0,
+            0xdead_0000,
+            0x8000_0000_0000_0002,
+            0x7000_0000_0000_0002,
+        )
+        .expect("stage overwritten shootdown request");
+    assert!(overwritten_gen > first_gen);
+
+    // Overwrite the retired backing frame in place (no madvise/EPT flush) so
+    // a missed CR3 reload reads 0x22 through CPU 1's warm hardware TLB.
+    carrier.fixture_write_backing_byte(0xd1_1000, 0x22).unwrap();
+
+    let frame2 = carrier
+        .fixture_run_until_forward(1)
+        .expect("resumed CPL0 user access stopped on second FORWARD_PORT");
+    assert_eq!(
+        frame2.rax as i64, -14,
+        "resumed CPL0 user access must fault (-EFAULT) after overwritten shootdown, \
+         not read stale TLB byte {:#x}",
+        frame2.rax
+    );
+    assert_eq!(
+        carrier.fixture_shootdown_served(0, 1).unwrap(),
+        overwritten_gen,
+        "overwritten shootdown must be served after CPL0 settlement"
+    );
+    assert_eq!(
+        carrier.fixture_last_seen_generation(1).unwrap(),
+        overwritten_gen,
+        "CR3 must be reloaded across an overwritten shootdown tuple"
+    );
+}
+
 #[test]
 fn shared_kernel_scheduler_routes_reschedule_to_peer_apic() {
     const INTERRUPT_WITNESS: u64 = 0xffff_ffff_ffff_ff40;
