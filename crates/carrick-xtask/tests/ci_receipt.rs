@@ -5718,3 +5718,204 @@ fn a_key_both_fresh_and_carried_is_carried_once_against_its_first_base() {
     );
     assert_eq!(verdict.record(Lane::Kvm, &candidate, "r").unresolved, once);
 }
+
+/// #3664: the receipt gate runs the receipted baseline's xtask against the
+/// candidate's sources. A candidate that registers a new test lane in its own
+/// `test_lanes.rs` and assigns a target to it must not be rejected because the
+/// older, trusted baseline registry does not know that lane yet. Driven
+/// through the exact `ci-receipt gate --lane el1-native --base-sha ...`
+/// invocation of ci.yml's `el1-native-gate`, which archives both trees from
+/// git. The existing required lane keeps its census: a candidate receipt that
+/// starts zero host tests is still NEW.
+mod foreign_lane_gate {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn write(root: &Path, rel: &str, body: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// A lane name no shipped registry has: the candidate defines it.
+    const NEW_LANE: &str = "soft-x86-fixture";
+
+    #[test]
+    fn el1_native_gate_accepts_a_lane_the_candidate_defines() {
+        assert!(
+            carrick_xtask::test_lanes::lane_of(NEW_LANE).is_none(),
+            "fixture lane must be unknown to the gate's own registry"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("baseline");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        write(
+            &repo,
+            "crates/carrick-el1-linux/Cargo.toml",
+            "[package]\nname = \"carrick-el1-linux\"\nversion = \"0.0.0\"\n",
+        );
+        write(
+            &repo,
+            "crates/carrick-el1-linux/src/lib.rs",
+            "#[test]\nfn native() {}\n",
+        );
+        write(
+            &repo,
+            "crates/carrick-cli/Cargo.toml",
+            "[package]\nname = \"carrick-cli\"\nversion = \"0.0.0\"\n\n\
+             [package.metadata.carrick.test-lanes]\nx86_kvm_run = \"kvm\"\n",
+        );
+        write(&repo, "crates/carrick-cli/src/lib.rs", "pub fn f() {}\n");
+        write(
+            &repo,
+            "crates/carrick-cli/tests/x86_kvm_run.rs",
+            "#[test]\nfn kvm() {}\n",
+        );
+        git(&repo, &["add", "crates"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        let base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        // The candidate registers a lane (in its own xtask, not modelled here)
+        // and maps a new test target to it, as #3604 does.
+        write(
+            &repo,
+            "crates/carrick-cli/Cargo.toml",
+            &format!(
+                "[package]\nname = \"carrick-cli\"\nversion = \"0.0.0\"\n\n\
+                 [package.metadata.carrick.test-lanes]\nx86_kvm_run = \"kvm\"\n\
+                 x86_soft_run = \"{NEW_LANE}\"\n"
+            ),
+        );
+        write(
+            &repo,
+            "crates/carrick-cli/tests/x86_soft_run.rs",
+            "#[test]\nfn soft() {}\n",
+        );
+        git(&repo, &["add", "crates"]);
+        git(&repo, &["commit", "-q", "-m", "candidate adds a lane"]);
+        let candidate_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        let mut trusted = run("push", "main", ".github/workflows/kernel-runtime.yml");
+        trusted["id"] = 301.into();
+        trusted["head_sha"] = base_sha.clone().into();
+        trusted["status"] = "completed".into();
+        trusted["artifacts"] = serde_json::json!([
+            {"name": format!("receipt-el1-native-{base_sha}-1"), "expired": false}
+        ]);
+        let api_fixture = temp.path().join("api.json");
+        std::fs::write(&api_fixture, serde_json::to_vec(&[trusted]).unwrap()).unwrap();
+
+        let el1 = |head: &str, started: &[&str]| {
+            let mut s = step("el1-native-tests", true, &[]);
+            s.command = "cargo test -p carrick-el1-linux --lib".into();
+            s.started_tests = started.iter().map(|t| (*t).to_owned()).collect();
+            let mut r = receipt(vec![s]);
+            r.head = head.to_owned();
+            r.phase = "host".into();
+            r.profile = "el1-native".into();
+            r.overall = "PASS".into();
+            r
+        };
+        let base_receipt_path = temp.path().join("base-receipt.json");
+        std::fs::write(
+            &base_receipt_path,
+            serde_json::to_vec(&el1(&base_sha, &["carrick_el1_linux::native"])).unwrap(),
+        )
+        .unwrap();
+
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        carrick_test_support::executable::write_executable(
+            &bin.join("gh"),
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, shutil, sys
+args = sys.argv[1:]
+if args[:2] == ["run", "download"]:
+    dest = pathlib.Path(args[args.index("--dir") + 1])
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(os.environ["BASE_RECEIPT_FILE"], dest / "receipt.json")
+    raise SystemExit(0)
+rows = json.loads(pathlib.Path(os.environ["RECEIPT_API_FIXTURE"]).read_text())
+endpoint = args[-1]
+if "/runs?head_sha=" in endpoint:
+    sha = endpoint.split("head_sha=")[1].split("&")[0]
+    print(json.dumps({"workflow_runs": [r for r in rows if r["head_sha"] == sha]}))
+elif "/artifacts?" in endpoint:
+    rid = int(endpoint.split("/runs/")[1].split("/")[0])
+    row = next(r for r in rows if r["id"] == rid)
+    print(json.dumps({"artifacts": row["artifacts"]}))
+else:
+    raise SystemExit(f"unexpected gh invocation: {args}")
+"#,
+        );
+        let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+        let run_gate = |started: &[&str]| {
+            let cand_dir = tempfile::tempdir().unwrap();
+            let artifact = cand_dir
+                .path()
+                .join(format!("receipt-el1-native-{candidate_sha}-1"));
+            std::fs::create_dir_all(&artifact).unwrap();
+            std::fs::write(
+                artifact.join("receipt.json"),
+                serde_json::to_vec(&el1(&candidate_sha, started)).unwrap(),
+            )
+            .unwrap();
+            let dl_dir = tempfile::tempdir().unwrap();
+            Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+                .current_dir(&repo)
+                .args(["ci-receipt", "gate", "--lane", "el1-native"])
+                .args(["--base-sha", &base_sha, "--candidate-dir"])
+                .arg(cand_dir.path())
+                .args(["--candidate-sha", &candidate_sha, "--run-attempt", "1"])
+                .arg("--download-dir")
+                .arg(dl_dir.path())
+                .args(["--wait-minutes", "0"])
+                .env("PATH", &path_env)
+                .env("RECEIPT_API_FIXTURE", &api_fixture)
+                .env("BASE_RECEIPT_FILE", &base_receipt_path)
+                .output()
+                .unwrap()
+        };
+
+        let accepted = run_gate(&["carrick_el1_linux::native"]);
+        let stdout = String::from_utf8_lossy(&accepted.stdout);
+        let stderr = String::from_utf8_lossy(&accepted.stderr);
+        assert!(
+            accepted.status.success(),
+            "a candidate-defined lane must not fail the gate\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("selected baseline ancestor {base_sha}")),
+            "{stdout}"
+        );
+        assert!(stdout.contains("0 NEW"), "{stdout}");
+
+        // The baseline-known required lane keeps its census.
+        let empty = run_gate(&[]);
+        let stdout = String::from_utf8_lossy(&empty.stdout);
+        assert!(!empty.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("NEW   not-run:lane:host:zero executed tests"),
+            "{stdout}"
+        );
+    }
+}
