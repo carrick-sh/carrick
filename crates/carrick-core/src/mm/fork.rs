@@ -1216,3 +1216,38 @@ pub fn validate_fork_completion(
     }
     Ok(completion)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_core_abi::{PortalForkTableArena, PortalOperation, ReservationMm};
+    use core::num::NonZeroU64;
+
+    #[test]
+    fn fork_scratch_overflow_reports_outgrown() {
+        let one = NonZeroU64::MIN;
+        let request = PortalForkRequest {
+            operation: PortalOperation {
+                carrier: one,
+                mm: ReservationMm::new(1).expect("parent mm"),
+                incarnation: one,
+                sequence: one,
+            },
+            parent_generation: ReservationGeneration::new(1).expect("parent generation"),
+            child_mm: ReservationMm::new(2).expect("child mm"),
+            child_tables: PortalForkTableArena::new(0x20_0000, 4096).expect("child arena"),
+            parent_tables: PortalForkTableArena::new(0x40_0000, 4096).expect("parent arena"),
+            kernel_control_ipa: 0x60_0000,
+        };
+        let mut scratch = ForkScratch::bounded(request, 0, 512, 0, 0, 0).expect("bounded scratch");
+        assert_eq!(scratch.allocate_child(), Err(ForkError::Outgrown));
+        assert_eq!(scratch.allocate_parent(), Err(ForkError::Outgrown));
+        assert_eq!(
+            scratch.custody(PortalForkCustody::HostBacking {
+                handle: one,
+                generation: one,
+            }),
+            Err(ForkError::Outgrown)
+        );
+    }
+}

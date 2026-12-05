@@ -948,7 +948,7 @@ fn x2_fork_control_alias_destination_comes_from_adapter() {
             3,
             TEST_ALIAS_BASE + 4096,
         ),
-        Err(ForkError::Outgrown)
+        Err(ForkError::NoMemory)
     );
 }
 
