@@ -70,6 +70,29 @@ fn idle_peer_death_ends_the_run_with_its_verdict() {
     );
 }
 
+/// #3669: the pool reaches the idle peer's guest wait without arming its
+/// kick. The idle lane refuses that entry with its typed refusal instead of
+/// entering the guest unarmed (or arming a kick of its own), and the refusal
+/// ends the run with that error. The root parks in a futex wait
+/// nothing wakes, so a lane that entered anyway would never end the run.
+#[test]
+fn idle_peer_unarmed_entry_is_refused() {
+    if bounded("idle_peer_unarmed_entry_is_refused") {
+        return;
+    }
+    let failure = run(
+        &["-DPARK_FOREVER"],
+        KvmInjectedExecutorDeath::IdlePeerUnarmedEntry,
+    )
+    .err()
+    .expect("an unarmed idle entry ends the run with an error");
+    let error = failure.error.to_string();
+    assert!(
+        error.contains("armed kick refused: Unarmed"),
+        "the run's error names the idle lane's typed refusal: {error}"
+    );
+}
+
 /// The guest's exit reached the run's completion first; the worker that sent
 /// it dies right after. The exit stays the run's result: the death, and the
 /// pool shutdown failure it leaves, do not turn a completed run into a
