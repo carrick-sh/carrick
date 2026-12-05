@@ -26,7 +26,14 @@
 # `receipt_tmp`, `requested_filter_json`, `binary_deadline_secs`,
 # `test_deadline_secs`, `scratch` (array), and the functions
 # `reap_run_id <id>`, `capture_deadline_diagnostics <exe> <pid> <id>` and
-# `stop_watchdog <pid>`. Sets `failed=1` on any failure.
+# `stop_watchdog <pid>`. Callers may also override `test_signed_now_secs`
+# and `test_signed_watchdog_wait <secs> <exe> <id_base>` after sourcing.
+# Sets `failed=1` on any failure.
+
+# Default clock and watchdog wait; tests may override these after sourcing to
+# drive budget and deadline transitions deterministically without wall time.
+test_signed_now_secs() { date +%s; }
+test_signed_watchdog_wait() { exec sleep "$1"; }
 
 # test_signed_record_execution <executable_id> <test> <status>
 test_signed_record_execution() {
@@ -98,13 +105,21 @@ test_signed_run_binary_whole() {
 }
 
 # Kill `active_exe_pid` after <secs>, capturing diagnostics and reaping <id>.
+# Wait for the watchdog subshell to finish initializing (clearing any inherited
+# EXIT trap and installing its own TERM/INT trap) before returning, so an
+# immediate `stop_watchdog` cannot kill it mid-fork (#2437).
 test_signed_arm_watchdog() {
     local exe="$1" id_base="$2" secs="$3" marker="$4" diag="$5"
+    local ready_dir ready_fifo
+    ready_dir="$(mktemp -d "${TMPDIR:-/tmp}/carrick-test-signed-wd.XXXXXX")"
+    ready_fifo="$ready_dir/ready"
+    mkfifo "$ready_fifo"
     (
         set +e
-        sleep "$secs" >/dev/null 2>&1 &
+        test_signed_watchdog_wait "$secs" "$exe" "$id_base" >/dev/null 2>&1 &
         sleep_pid=$!
         trap 'kill -9 "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
+        printf '1\n' >"$ready_fifo"
         wait "$sleep_pid" 2>/dev/null || exit 0
         if kill -0 "$active_exe_pid" 2>/dev/null; then
             printf '1\n' >"$marker"
@@ -116,6 +131,8 @@ test_signed_arm_watchdog() {
         fi
     ) >/dev/null 2>&1 &
     active_watchdog_pid=$!
+    IFS= read -r _ <"$ready_fifo" || true
+    rm -rf "$ready_dir"
 }
 
 test_signed_disarm_watchdog() {
@@ -148,21 +165,23 @@ test_signed_run_tests_isolated() {
     echo "test-signed: running $exe $* (${#tests[@]} test(s), one process each)"
     local budget_end=0
     if [ "$binary_deadline_secs" -gt 0 ]; then
-        budget_end=$(($(date +%s) + binary_deadline_secs))
+        budget_end=$(($(test_signed_now_secs) + binary_deadline_secs))
     fi
     local index=0 name
     for name in ${tests[@]+"${tests[@]}"}; do
         index=$((index + 1))
         local tid="$run_id-b$exe_index-t$index"
-        if [ "$budget_end" -gt 0 ] && [ "$(date +%s)" -ge "$budget_end" ]; then
-            echo "test-signed: NOT-RUN $exe $name (binary budget of ${binary_deadline_secs}s spent)" >&2
-            test_signed_record_execution "$executable_id" "$name" not-run
-            failed=1
-            continue
-        fi
         local deadline=$test_deadline_secs
         if [ "$budget_end" -gt 0 ]; then
-            local left=$((budget_end - $(date +%s)))
+            local now left
+            now="$(test_signed_now_secs)"
+            left=$((budget_end - now))
+            if [ "$left" -le 0 ]; then
+                echo "test-signed: NOT-RUN $exe $name (binary budget of ${binary_deadline_secs}s spent)" >&2
+                test_signed_record_execution "$executable_id" "$name" not-run
+                failed=1
+                continue
+            fi
             if [ "$deadline" -eq 0 ] || [ "$left" -lt "$deadline" ]; then
                 deadline=$left
             fi
