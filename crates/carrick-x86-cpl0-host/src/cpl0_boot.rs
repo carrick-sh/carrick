@@ -5398,12 +5398,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         Ok(record)
     }
 
-    /// Arm an entry no other thread holds a kick for (see
-    /// [`CarrierCpu::arm_unshared_kick`](crate::carrier_cpu::CarrierCpu)).
-    pub fn arm_unshared_kick(&mut self) -> Result<carrick_hal::ArmedKick<M>, TrapError> {
-        self.cpu.arm_unshared_kick()
-    }
-
     pub fn run_idle_peer(
         &mut self,
         armed: &carrick_hal::ArmedKick<M>,
