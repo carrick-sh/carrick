@@ -1669,21 +1669,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
             return Ok(GuestIdleExit::Unsupported);
         }
         self.physical.publish_retained_slots()?;
-        // The pool armed this wait (`arm_guest_idle`); a zone wait that
-        // was not armed by the pool takes a kick no other thread holds,
-        // which is what an unarmed entry admitted before the token.
-        let unshared = match self.idle_armed {
-            Some(_) => None,
-            None => Some(self.physical.arm_unshared_kick()?),
-        };
-        let armed = self
-            .idle_armed
-            .as_ref()
-            .or(unshared.as_ref())
-            .ok_or_else(|| TrapError::Hypervisor("idle entry has no armed kick".into()))?;
-        let exit = self.physical.run_idle_peer(armed);
-        drop(unshared);
-        match exit? {
+        // The pool arms every idle wait (`arm_guest_idle`) before its final
+        // runnable check; an unarmed idle entry could lose that kick.
+        let armed = self.idle_armed.as_ref().ok_or_else(|| {
+            TrapError::Hypervisor("idle CPL0 peer entered without an armed kick".into())
+        })?;
+        match self.physical.run_idle_peer(armed)? {
             exit @ CarrierRunExit::PhysicalDoorbell { port, .. } => {
                 let kernel = self.scheduler.kernel();
                 let root = self.root_binding.current()?;
