@@ -35,7 +35,7 @@ fn compile_affinity_fixture() -> Vec<u8> {
     let mut rustc = Command::new("rustc");
     rustc.args([
         "--edition",
-        "2021",
+        "2024",
         "--target",
         "aarch64-unknown-linux-musl",
         "-C",
@@ -61,8 +61,7 @@ fn compile_affinity_fixture() -> Vec<u8> {
 /// The line the fixture prints for a guest whose affinity is CPUs `0..count`.
 fn expected_line(count: usize) -> String {
     let cpus: Vec<usize> = (0..count).collect();
-    // The raw call reports the bytes of mask written: one 64-bit word here.
-    format!("sched_getaffinity ret=8 cpus={cpus:?} available_parallelism={count}\n")
+    format!("sched_getaffinity ret=0 errno=0 cpus={cpus:?} available_parallelism={count}\n")
 }
 
 /// Boot the carrier in this process and check what the guest saw.
