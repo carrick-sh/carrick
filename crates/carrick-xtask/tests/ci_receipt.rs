@@ -3472,7 +3472,12 @@ fn review_lib_only_does_not_satisfy_signed_lane_in_all_phase() {
         "{result:?}"
     );
     std::fs::remove_file(dir.join("tests/probe.rs")).unwrap();
-    let counts = carrick_xtask::ci_receipt::lane_census(&r, tree.path()).unwrap();
+    let counts = carrick_xtask::ci_receipt::lane_census(
+        &r,
+        tree.path(),
+        carrick_xtask::test_lanes::ForeignLanes::Reject,
+    )
+    .unwrap();
     assert_eq!(
         counts["signed-hvf"], 0,
         "a wildcard declaration with no integration targets still needs execution"
@@ -3551,11 +3556,21 @@ fn review_duplicate_binary_cannot_satisfy_two_lanes() {
     s.started_tests = vec!["shared::live".into()];
     let mut r = receipt(vec![s]);
     r.phase = "all".into();
-    let counts = carrick_xtask::ci_receipt::lane_census(&r, tree.path()).unwrap();
+    let counts = carrick_xtask::ci_receipt::lane_census(
+        &r,
+        tree.path(),
+        carrick_xtask::test_lanes::ForeignLanes::Reject,
+    )
+    .unwrap();
     assert_eq!(counts["signed-hvf"], 0);
     assert_eq!(counts["host"], 0);
     r.steps[0].command = "cargo test -p first --test shared".into();
-    let counts = carrick_xtask::ci_receipt::lane_census(&r, tree.path()).unwrap();
+    let counts = carrick_xtask::ci_receipt::lane_census(
+        &r,
+        tree.path(),
+        carrick_xtask::test_lanes::ForeignLanes::Reject,
+    )
+    .unwrap();
     assert_eq!(
         counts["signed-hvf"], 1,
         "an explicit package selection identifies the owner"
@@ -5916,6 +5931,20 @@ else:
         assert!(
             stdout.contains("NEW   not-run:lane:host:zero executed tests"),
             "{stdout}"
+        );
+
+        // A tree grading its own metadata (`accept`) still rejects a lane its
+        // registry does not name: there it is a typo, not a candidate's lane.
+        let own = carrick_xtask::ci_receipt::lane_census(
+            &el1(&candidate_sha, &["carrick_el1_linux::native"]),
+            &repo,
+            carrick_xtask::test_lanes::ForeignLanes::Reject,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            own.contains(&format!("x86_soft_run uses unknown lane `{NEW_LANE}`")),
+            "{own}"
         );
     }
 }

@@ -2785,8 +2785,9 @@ fn run_inner(
         failures: failures.clone(),
     };
 
-    let census = crate::ci_receipt::lane_census(&receipt, &root)
-        .map_err(|error| AcceptError::Failed(error.to_string()))?;
+    let census =
+        crate::ci_receipt::lane_census(&receipt, &root, crate::test_lanes::ForeignLanes::Reject)
+            .map_err(|error| AcceptError::Failed(error.to_string()))?;
     for (lane, executed) in census {
         if executed == 0 {
             failures.push(format_zero_executed_lane_failure(&lane));
