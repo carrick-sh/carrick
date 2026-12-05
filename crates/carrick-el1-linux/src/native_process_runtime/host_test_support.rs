@@ -5079,6 +5079,181 @@ mod anonymous_wait_cancellation_tests {
             "exec cancellation must retire the unpinned anonymous record"
         );
     }
+
+    fn sibling_execve_clears_parked_fork_intent_for<
+        C: ProcessContext + 'static,
+        B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+    >(
+        make_words: fn(AddressContext<RootGpa>) -> C,
+    ) {
+        let fixture = native_exec_fixture_for::<C, B>(make_words);
+        let sibling = add_signal_sibling(&fixture, None, false);
+        fixture.zone.publish_park(sibling.record.id, 1);
+        let parent_mm = fixture.address.mm.raw().get();
+        let parent_index = fixture
+            .zone
+            .spaces
+            .find(parent_mm)
+            .expect("published parent space");
+        fixture.zone.spaces.open(parent_index);
+
+        // Mint a real live ForkIntent for the parked sibling and mark it on
+        // `parent_index` against a held ordinary editor, then release the
+        // ordinary editor and store the claim on `MemberWaitState::fork_intent`
+        // just as `fork_answer` does before parking.
+        let mut slot = carrick_sched_core::ForkIntentSlot::from_intent(
+            fixture.zone.live_fork_intent(sibling.record),
+        );
+        fn deliver<C: Copy + Send + Sync + zerocopy::FromZeros>(
+            zone: &carrick_sched_core::ZoneTables<C>,
+            _: carrick_sched_core::Waker,
+            effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, C>,
+        ) {
+            crate::sched::object_wait::deliver_host_completion(zone, effects);
+        }
+        let access = carrick_core::wait::space_access(fixture.zone, fixture.slot, deliver::<C>);
+        let ordinary = fixture
+            .zone
+            .spaces
+            .try_begin_edit_cause(
+                parent_index,
+                parent_mm,
+                carrick_sched_core::EditorHolder::from_slot(fixture.slot),
+                access.venue(),
+            )
+            .expect("ordinary editor admitted");
+        assert!(matches!(
+            fixture.zone.spaces.try_begin_edit_intending(
+                parent_index,
+                parent_mm,
+                carrick_sched_core::EditorHolder::from_worker(2).unwrap(),
+                access.venue(),
+                &mut slot,
+            ),
+            Err(carrick_sched_core::IntendingEditRefusal::Editor {
+                newly_marked: true,
+                ..
+            })
+        ));
+        let claim = slot.into_claim().expect("marked claim");
+        drop(ordinary);
+        fixture
+            .runtime
+            .graph
+            .lock()
+            .store_fork_intent(sibling.record, claim);
+        assert!(fixture.zone.spaces.has_fork_intent(parent_index));
+        assert_eq!(
+            fixture
+                .zone
+                .spaces
+                .try_begin_edit_cause(
+                    parent_index,
+                    parent_mm,
+                    carrick_sched_core::EditorHolder::from_slot(fixture.slot),
+                    access.venue(),
+                )
+                .err(),
+            Some(carrick_sched_core::spaces::EditAdmissionRefusal::Editor),
+            "ordinary editor must defer before sibling execve clears fork intent"
+        );
+
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: fixture.slot,
+        };
+        let mut service = fixture.service();
+        {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    fixture.task,
+                    fixture.address,
+                    &make_words(fixture.address),
+                    &mut service,
+                )
+                .unwrap();
+            assert!(matches!(
+                entry.begin_exec_service(
+                    test_exec_payload(b"/bin/static"),
+                    None,
+                    NativeServiceCall::new(
+                        carrick_guest_arch::NativeOrdinal::new(221),
+                        &carrick_el1_abi::Counters::new()
+                    )
+                ),
+                Ok(NativeResume::Left(None))
+            ));
+            assert!(entry.take_handoff_receipt().is_some());
+        }
+        let _successor =
+            publish_test_exec_reply(&fixture, fixture.control, fixture.slot, 0x1847, 0xb0_0000);
+        let selected = fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        assert_eq!(selected, fixture.record.id);
+        // SAFETY: the production service completion selected this exact root record.
+        let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+            .unwrap()
+            .words;
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.resume_checkpoint(|_| Ok(None)),
+            Ok(NativeResume::Left(None))
+        ));
+        assert!(entry.take_run_failure().is_none());
+
+        // Sibling execve's `begin_closing` MUST clear the parked sibling's
+        // fork intent to wholly zero so waiting ordinary editors can proceed.
+        assert!(
+            fixture.zone.spaces.is_editor_word_clear(parent_index),
+            "sibling execve must leave parent active_editor wholly zero"
+        );
+        let admitted = fixture
+            .zone
+            .spaces
+            .try_begin_edit_cause(
+                parent_index,
+                parent_mm,
+                carrick_sched_core::EditorHolder::from_slot(fixture.slot),
+                access.venue(),
+            )
+            .expect("ordinary editor must be admitted after sibling execve cleared fork intent");
+        drop(admitted);
+    }
+
+    /// Witness 8 (#3633, sibling execve, ARM64): sibling `execve` clears a
+    /// parked forker's intent marker wholly to zero and admits ordinary editors.
+    #[test]
+    fn sibling_execve_clears_parked_fork_intent_aarch64() {
+        sibling_execve_clears_parked_fork_intent_for::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words);
+    }
+
+    /// Witness 8 (#3633, sibling execve, x86_64): sibling `execve` clears a
+    /// parked forker's intent marker wholly to zero and admits ordinary editors.
+    #[test]
+    fn sibling_execve_clears_parked_fork_intent_x86() {
+        sibling_execve_clears_parked_fork_intent_for::<
+            ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(words);
+    }
 }
 
 #[path = "tests/terminal_park.rs"]

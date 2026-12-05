@@ -5125,6 +5125,60 @@ mod tests {
             assert!(slots.take_receipt(2, retire.id).is_some());
         }
 
+        /// Witness 5 (#3633, descriptor drain): `drain_mm_descriptor_txns`
+        /// enters as a `Passing` editor, completes in-flight descriptor
+        /// submissions while a fork-intent marker is set on the MM, and
+        /// preserves the intent marker across the drain.
+        #[test]
+        fn drain_mm_descriptor_txns_passes_under_fork_intent_and_preserves_it() {
+            let mm = 79;
+            let arena = Arena::new();
+            let mut grant = grant_txn(mm, ROOT, VA);
+            grant.id.generation = nz(4);
+            let slots = carrick_el1_abi::DescriptorTxnSlots::new();
+            assert!(slots.submit(1, &grant));
+            let spaces = published_space(mm, ROOT | ASID);
+            let index = spaces.find(mm).unwrap();
+            let forker = carrick_sched_core::RecordId::from_raw(5).unwrap();
+            assert!(spaces.plant_fork_intent_for_test(index, mm, forker, 9));
+            assert!(spaces.has_fork_intent(index));
+
+            // Ordinary editor must defer to the set fork intent.
+            assert!(
+                spaces
+                    .try_begin_edit(
+                        index,
+                        mm,
+                        carrick_sched_core::EditorHolder::from_worker(2).unwrap(),
+                    )
+                    .is_none(),
+                "ordinary editor must defer while fork intent is set"
+            );
+
+            // Descriptor drain uses Passing admission: must drain and keep intent.
+            let mut applier = ArenaApplier::new(&arena);
+            assert_eq!(
+                drain_mm_descriptor_txns(
+                    carrick_sched_core::spaces::notification::SpaceAccess::source_free(&spaces),
+                    &slots,
+                    mm,
+                    ROOT | ASID,
+                    nz(1),
+                    &mut applier,
+                    false,
+                ),
+                DrainOutcome::Drained(1)
+            );
+            assert!(
+                spaces.has_fork_intent(index),
+                "passing descriptor drain must preserve the fork-intent marker"
+            );
+            assert_eq!(spaces.active_editor(index), None);
+            let receipt = slots.take_receipt(1, grant.id).unwrap();
+            assert!(matches!(receipt.outcome, DescriptorOutcome::Applied(_)));
+            spaces.clear_fork_intent_for_test(index);
+        }
+
         struct Frames {
             source: Vec<u8>,
             destination: Vec<u8>,
