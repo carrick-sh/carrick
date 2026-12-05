@@ -295,6 +295,11 @@ impl<'a> LifecycleNative<'a> for Turn<'a> {
             .then(|| self.process.slots.get(entry.index() + 1))
             .flatten()
     }
+    fn carrier_capabilities(
+        &self,
+    ) -> Option<carrick_core_abi::carrier_capabilities::CarrierCapabilities> {
+        None
+    }
     fn record_decline(&self, reason: LifecycleDecline) {
         if reason == LifecycleDecline::CloneNoExecutor {
             self.process.no_executor.fetch_add(1, Ordering::Relaxed);

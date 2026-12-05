@@ -4,6 +4,7 @@ use crate::abi::thread::{
     AltStack, BlockedMask, BornRecord, EntryRef, EntryState, GateState, Lifecycle,
     LifecycleDecline, ThreadControlSlot, ThreadExecutors, ThreadLifecyclePage, TransitionError,
 };
+use carrick_core_abi::carrier_capabilities::{CarrierCapabilities, ProcessFork};
 use carrick_personality_api::{NativeRunFailureCause, NativeRunFailureReason};
 use carrick_sched_core::process::{TerminationKind, TerminationStatus};
 pub use carrick_syscall_abi::LinuxWaitOptions;
@@ -815,6 +816,9 @@ pub trait LifecycleNative<'a>: UserCopy {
     fn run_next(&mut self, timeout_result: SyscallResult) -> (Served, SyscallResult);
     fn result(&self) -> SyscallResult;
     fn set_result(&mut self, result: SyscallResult);
+    /// The carrier's published capability record, read from the zone this
+    /// entry runs in; `None` when the zone has none published.
+    fn carrier_capabilities(&self) -> Option<CarrierCapabilities>;
     /// Native custody for an admitted process fork through the guest process venue.
     fn process_fork(&mut self, _child_tid: ProcessForkChildTid) -> Option<LifecycleOutcome> {
         None
@@ -1017,6 +1021,32 @@ pub const fn is_lifecycle_syscall(nr: usize) -> bool {
     )
 }
 
+/// Process creation enters the ring's process venue only when the carrier's
+/// capability record does not refuse it. On a carrier whose record says
+/// `ProcessFork::Refused`, the call leaves the ring unserved, so the one
+/// shared refusal path,
+/// [`crate::capability_refusal::classify_capability_refusal`] at the
+/// carrier's crossing, answers it as a counted `ENOSYS` (#3675). The venue
+/// is never asked: a venue that cannot serve the child's custody would
+/// answer an uncounted errno (soft A64's fork `EINVAL`).
+///
+/// A missing record never reaches here in production: both ring entries
+/// fail closed on it first (ARM's `CarrierCapabilitiesMissing` entry fatal,
+/// x86's CPL0 boot fatal). `None` is a hosted fixture's zone, which keeps
+/// the venue's own answer.
+fn admitted_process_fork(
+    native: &mut dyn LifecycleNative<'_>,
+    child_tid: ProcessForkChildTid,
+) -> Option<LifecycleOutcome> {
+    if native
+        .carrier_capabilities()
+        .is_some_and(|capabilities| capabilities.process_fork() == ProcessFork::Refused)
+    {
+        return None;
+    }
+    native.process_fork(child_tid)
+}
+
 /// Execute Linux policy, leaving ordinary result installation and completion
 /// publication to the authenticated entry owner.
 fn returned(result: SyscallResult, work: bool) -> LifecycleOutcome {
@@ -1052,7 +1082,7 @@ pub fn invoke<'a>(
         && args[0] == carrick_signal_core::policy::Signal::CHLD.number() as u64
         && args[1] == 0
     {
-        return native.process_fork(ProcessForkChildTid::NONE);
+        return admitted_process_fork(native, ProcessForkChildTid::NONE);
     }
     // Child-local TID effects preserve fork's separate MM. All other clone
     // sharing flags and exit signals stay on the existing thread/refusal path.
@@ -1062,12 +1092,15 @@ pub fn invoke<'a>(
         && args[0] & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0
         && args[1] == 0
     {
-        return native.process_fork(ProcessForkChildTid {
-            address: UserVa::new(args[4]),
-            set: args[0] & CLONE_CHILD_SETTID != 0,
-            clear: args[0] & CLONE_CHILD_CLEARTID != 0,
-            ..ProcessForkChildTid::NONE
-        });
+        return admitted_process_fork(
+            native,
+            ProcessForkChildTid {
+                address: UserVa::new(args[4]),
+                set: args[0] & CLONE_CHILD_SETTID != 0,
+                clear: args[0] & CLONE_CHILD_CLEARTID != 0,
+                ..ProcessForkChildTid::NONE
+            },
+        );
     }
     // vfork(2) as every libc issues it (glibc/musl `vfork`, dash, x86's
     // decoded vfork 58): exactly CLONE_VM|CLONE_VFORK|SIGCHLD. Linux ignores
@@ -1076,10 +1109,10 @@ pub fn invoke<'a>(
     // process venue serves it as a copy-on-write fork whose parent stays
     // suspended until the child execs or exits; no venue keeps the fallback.
     if call == LifecycleCall::Clone && args[0] == VFORK_CLONE_FLAGS {
-        return native.process_fork(ProcessForkChildTid::vfork(UserVa::new(args[1])));
+        return admitted_process_fork(native, ProcessForkChildTid::vfork(UserVa::new(args[1])));
     }
     match call {
-        LifecycleCall::Fork => return native.process_fork(ProcessForkChildTid::NONE),
+        LifecycleCall::Fork => return admitted_process_fork(native, ProcessForkChildTid::NONE),
         LifecycleCall::Wait4 => {
             return native.process_wait4(
                 ProcessWaitPid::from_syscall_argument(args[0]),

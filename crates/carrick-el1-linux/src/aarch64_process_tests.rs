@@ -6162,6 +6162,131 @@ fn arm_signal_setup_then_plain_fork_returns_one_child() {
     assert_eq!(service.crossing.loans_requested.load(Ordering::Acquire), 1);
 }
 
+/// Drive one plain fork (`clone(SIGCHLD, 0)`) through the production ARM
+/// dispatch entry, on a zone whose carrier record says `process_fork`.
+/// Returns the route, the guest's x0, the fork stock loans the process venue
+/// requested, and the fork census's answered errnos.
+fn arm_plain_fork_on_a_carrier_that(
+    process_fork: carrick_core_abi::carrier_capabilities::ProcessFork,
+) -> (
+    carrick_personality_linux::dispatch::CompletionRoute,
+    u64,
+    u64,
+    u64,
+) {
+    use carrick_core_abi::carrier_capabilities::{
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+        PrivateFileVenue, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+    };
+    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    // SAFETY: the fixture's zone is fresh and published once, before entry.
+    assert!(unsafe {
+        fixture
+            .zone
+            .carrier_capabilities_slot()
+            .publish_carrier_capabilities_unchecked(CarrierCapabilities::from_parts_unchecked(
+                CarrierCapabilitiesInit {
+                    executors: ThreadExecutors::Siblings,
+                    cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+                    vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+                    counter_frequency: carrick_guest_arch::CounterFrequency::new(NonZeroU64::MIN),
+                    process_fork,
+                    exec_venue: ExecVenue::NativeSuccessor,
+                    signal_delivery: SignalDelivery::Full,
+                    timer_delivery: TimerDelivery::Full,
+                    job_control: JobControl::Served,
+                    cow_supply: CowSupply::GuestGrant,
+                    private_file_venue: PrivateFileVenue::OwnerGrant,
+                },
+            ))
+    });
+    let crossing = Box::leak(Box::new(TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000,
+    ])));
+    let words = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &*crossing,
+    )
+    .with_words(&*words);
+    let ttbr0 = (u64::from(asid(1).raw()) << 48) | fixture.address.root.address().raw();
+    let counters = carrick_el1_abi::Counters::new();
+    let cache = carrick_el1_abi::InotifyNameCache::new();
+    let mut frame = carrick_el1_abi::TrapFrame::default();
+    // Distinct, high-bit argument words: a refusal must leave every one.
+    let args = [
+        17,
+        0,
+        0xdead_beef_0000_0002,
+        0x8000_0000_0000_0003,
+        0x1234,
+        0x5678,
+    ];
+    frame.x[..6].copy_from_slice(&args);
+    frame.x[8] = 220;
+    let route = super::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        core::slice::from_ref(&fixture.task),
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        None::<crate::dispatch::Zone<'_, crate::sched::FakeCpu, crate::sched::HardwareUserWord>>,
+        None,
+        Some(&*fixture),
+        fixture.page,
+        fixture.control,
+        Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
+        ttbr0,
+        &mut service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    if route == carrick_personality_linux::dispatch::CompletionRoute::Forward {
+        assert_eq!(frame.x[..6], args, "an unserved fork leaves its arguments");
+    }
+    let finals = carrick_el1_abi::ForkRefusalOutcome::ALL
+        .into_iter()
+        .map(|outcome| {
+            counters.capacity.fork_refusals.finals[outcome as usize].load(Ordering::Relaxed)
+        })
+        .sum();
+    (
+        route,
+        frame.x[0],
+        service.crossing.loans_requested.load(Ordering::Acquire) as u64,
+        finals,
+    )
+}
+
+/// #3675 slice 1: on a carrier whose record refuses process fork (soft
+/// A64), the ring never asks its process venue to fork. The call leaves the
+/// ring unserved, for the carrier's shared capability classifier to answer
+/// as a counted ENOSYS; no fork errno is answered in ring. The same entry
+/// on a carrier that serves fork returns the child.
+#[test]
+fn arm_carrier_refused_fork_leaves_the_ring_for_the_counted_refusal() {
+    use carrick_core_abi::carrier_capabilities::ProcessFork;
+    use carrick_personality_linux::dispatch::CompletionRoute;
+    let (route, x0, loans, finals) = arm_plain_fork_on_a_carrier_that(ProcessFork::Refused);
+    assert_eq!(route, CompletionRoute::Forward, "x0 {x0:#x}");
+    assert_eq!(x0, 17, "the refused fork's x0 is still its flags");
+    assert_eq!(loans, 0, "the process venue was asked to fork");
+    assert_eq!(finals, 0, "the ring answered a fork errno");
+
+    let (route, x0, loans, finals) = arm_plain_fork_on_a_carrier_that(ProcessFork::Native);
+    assert_eq!(route, CompletionRoute::WithWork);
+    assert_eq!(x0, 42, "a served fork returns the child");
+    assert_eq!(loans, 1);
+    assert_eq!(finals, 0);
+}
+
 #[test]
 fn arm_sigprocmask_nonresident_input_is_not_efault() {
     let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
