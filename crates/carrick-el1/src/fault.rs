@@ -978,7 +978,7 @@ fn try_drain_mm_descriptor_txns<X: DescriptorTxnApplier>(
     let holder = carrick_sched_core::EditorHolder::from_owner_u64(owner)?;
     // Descriptor drain spins and never enrols, so it takes the holder part
     // only (Passing class, #3633) and never spins on a fork intent.
-    if spaces.try_begin_passing_edit(index, mm_key, holder).is_ok() {
+    if let Ok(_editor) = spaces.try_begin_passing_edit(index, mm_key, holder) {
         return Some(apply_all(applier));
     }
     // Another editor applied them and published every receipt, each after
@@ -4439,6 +4439,61 @@ mod tests {
     }
 
     mod descriptor_txns {
+
+        /// Review witness (#3648): the descriptor drain must apply every
+        /// submission while it holds the MM's editor (the
+        /// `DescriptorTxnApplier` contract: "The caller holds the exact editor").
+        #[test]
+        fn review_descriptor_drain_applies_while_holding_the_editor() {
+            struct Checking<'a> {
+                inner: ArenaApplier<'a>,
+                spaces: &'a AddressSpaces,
+                index: carrick_sched_core::spaces::SpaceIndex,
+                held: Vec<bool>,
+            }
+            impl DescriptorTxnApplier for Checking<'_> {
+                fn apply(
+                    &mut self,
+                    slot: &DescriptorTxnSlot,
+                    mm_key: u64,
+                    ttbr0: u64,
+                ) -> Option<DescriptorReceipt> {
+                    self.held.push(self.spaces.active_editor(self.index).is_some());
+                    self.inner.apply(slot, mm_key, ttbr0)
+                }
+            }
+            let mm = 79;
+            let arena = Arena::new();
+            let mut grant = grant_txn(mm, ROOT, VA);
+            grant.id.generation = nz(4);
+            let slots = carrick_el1_abi::DescriptorTxnSlots::new();
+            assert!(slots.submit(1, &grant));
+            let spaces = published_space(mm, ROOT | ASID);
+            let index = spaces.find(mm).unwrap();
+            let mut applier = Checking {
+                inner: ArenaApplier::new(&arena),
+                spaces: &spaces,
+                index,
+                held: Vec::new(),
+            };
+            assert_eq!(
+                drain_mm_descriptor_txns(
+                    carrick_sched_core::spaces::notification::SpaceAccess::source_free(&spaces),
+                    &slots,
+                    mm,
+                    ROOT | ASID,
+                    nz(1),
+                    &mut applier,
+                    false,
+                ),
+                DrainOutcome::Drained(1)
+            );
+            assert_eq!(
+                applier.held,
+                vec![true],
+                "descriptor drain applied a submission without holding the MM editor"
+            );
+        }
         use super::*;
         use carrick_mmu_core::aarch64::descriptor_txn::{
             BackingIdentity, DescriptorOp, DescriptorRefusal, DescriptorTxn, DescriptorTxnId,
