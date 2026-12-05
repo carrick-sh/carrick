@@ -844,3 +844,264 @@ fn x86_wrong_output_pin_refuses_before_preparing_copy() {
             .has_prepared_copy()
     );
 }
+
+/// Witness 5 (#3633, x86 maintenance): `begin_backing_maintenance` enters as a
+/// `Passing` editor under a raised host pause AND a set fork-intent marker,
+/// preserves the marker across the maintenance borrow, and releases cleanly.
+#[test]
+fn x86_backing_maintenance_passes_under_host_pause_and_fork_intent() {
+    use carrick_el1::memory::reservations::{Decision, RootReleaseVenue};
+    use carrick_el1_abi::{
+        PortalBackingMaintenance, ReservationBackingReceipt, ReservationCompletion,
+    };
+    let region = Region::new();
+    let zone = region.zone();
+    let mm = admit_notified(&region, 77, ROOT, 1, 0);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::MIN, region.table(), &zone.spaces, &view)
+        .with_zone(zone)
+        .unwrap()
+        .with_mmu(carrick_mmu_core::x86::owner_mmu::X86Mmu);
+    let handle = portal.admitted_handle(mm, 0).unwrap();
+    {
+        let mut root = portal.root(mm, 1).unwrap();
+        let Decision::Work(grow) = root.brk(0x3000).unwrap() else {
+            panic!("heap growth proposal");
+        };
+        // SAFETY: fixture installs owned backing under this root.
+        root.complete(unsafe {
+            ReservationCompletion::after_descriptor_and_backing_commit(
+                grow,
+                ReservationBackingReceipt {
+                    receipt: 1,
+                    granted_bytes: 8192,
+                    returned_bytes: 0,
+                },
+            )
+            .unwrap()
+        })
+        .unwrap();
+    }
+    let index = zone.spaces.find(mm.raw()).unwrap();
+    let access = portal.space_access(1).unwrap();
+    access.raise(index);
+    let pending = {
+        let venue = RootReleaseVenue::new(region.table(), access.venue().unwrap()).unwrap();
+        let mut root = venue
+            .lock_resolved(
+                index.index(),
+                mm,
+                &view,
+                &carrick_el1::memory::reservations::NoRootWait,
+            )
+            .unwrap();
+        root.begin_host_proposal().unwrap();
+        let Decision::Work(shrink) = root.brk(0x2000).unwrap() else {
+            panic!("pending shrink proposal");
+        };
+        shrink
+    };
+    let request = PortalBackingMaintenance::new(handle, pending, 0x2000).unwrap();
+
+    // Plant a live fork intent on the paused MM.
+    let forker = carrick_sched_core::RecordId::from_raw(3).unwrap();
+    assert!(
+        zone.spaces
+            .plant_fork_intent_for_test(index, mm.raw(), forker, 5)
+    );
+    assert!(zone.spaces.has_fork_intent(index));
+
+    // Passing maintenance borrow must be admitted despite the fork intent and
+    // preserve the intent both while held and after drop.
+    let maint = portal
+        .begin_backing_maintenance(request, 0)
+        .expect("passing maintenance editor must not defer to fork intent");
+    assert!(zone.spaces.has_fork_intent(index));
+    assert!(
+        zone.spaces
+            .active_editor(index)
+            .is_some_and(carrick_sched_core::EditorHolder::is_passing)
+    );
+    drop(maint);
+    assert!(zone.spaces.has_fork_intent(index));
+    assert_eq!(zone.spaces.active_editor(index), None);
+
+    zone.spaces.clear_fork_intent_for_test(index);
+    access.lower(index);
+}
+
+/// Witness 5 (#3633, x86 fork abort + loaned fork intent lifecycle):
+/// - `UnpublishedEl1Child::abort` enters as a `Passing` editor under a foreign
+///   fork-intent marker without quarantining, restoring the parent leaf and
+///   preserving the foreign intent marker.
+/// - `prepare_and_publish_loaned_fork_with_intent` marks intent under its held
+///   editor on `RebaseOutgrewLoan` and clears intent atomically under its
+///   publish hold when the rerun succeeds.
+#[test]
+fn x86_unpublished_child_abort_passes_under_foreign_fork_intent_and_loaned_fork_intent_lifecycle() {
+    use carrick_el1_abi::{
+        PortalForkRequest, PortalForkTableArena, PortalOperation, ReservationMm,
+    };
+    use carrick_mmu_core::x86::descriptor_txn::MAY_WRITE;
+    use carrick_sched_core::{AffinitySource, ForkIntentSlot, ThreadIdentity};
+
+    let mut region = Region::new();
+    region.add_bank();
+    let zone = region.zone();
+    let parent = admit_notified(&region, 77, ROOT, 1, 0);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::MIN, region.table(), &zone.spaces, &view)
+        .with_zone(zone)
+        .unwrap()
+        .with_mmu(carrick_mmu_core::x86::owner_mmu::X86Mmu);
+    let parent_index = zone.spaces.find(parent.raw()).unwrap();
+
+    let parent_tables = Tables::new(ROOT, IPA, 1);
+    for (entry, offset) in [(0, 4096), (513, 8192), (1024, 12288)] {
+        parent_tables.words[entry]
+            .store((ROOT + offset) | PRESENT | WRITE | USER, Ordering::Release);
+    }
+    let original = IPA | PRESENT | WRITE | USER | MAY_WRITE | NX;
+    parent_tables.words[1536].store(original, Ordering::Release);
+
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    for arena in [&child, &supply] {
+        for word in arena.words.iter() {
+            word.store(0, Ordering::Release);
+        }
+    }
+    let child_index = zone
+        .spaces
+        .publish_closed(78, child.base, child.base)
+        .unwrap();
+    let mut root = portal.root(parent, 0).unwrap();
+    let request = PortalForkRequest {
+        operation: PortalOperation {
+            carrier: NonZeroU64::MIN,
+            mm: parent,
+            incarnation: NonZeroU64::new(root.incarnation().raw()).unwrap(),
+            sequence: root.next_transfer_sequence().unwrap(),
+        },
+        parent_generation: root.generation(),
+        child_mm: ReservationMm::new(78).unwrap(),
+        child_tables: PortalForkTableArena::new(child.base, child.words.len() as u64 * 8).unwrap(),
+        parent_tables: PortalForkTableArena::new(supply.base, supply.words.len() as u64 * 8)
+            .unwrap(),
+        kernel_control_ipa: 0xa000_0000,
+    };
+    let layout = root.layout();
+    drop(root);
+    region
+        .table()
+        .publish(child_index.index(), request.child_mm, layout)
+        .unwrap();
+
+    let arenas = [&parent_tables, &child, &supply];
+    let words = X86ForkWords { arenas: &arenas };
+
+    // Allocate a live forker record so it can mint a real ForkIntent.
+    let forker = zone
+        .alloc_record(ThreadIdentity {
+            tid: 501,
+            serial: 501,
+            mm: parent.raw(),
+            file_table: 1,
+            generation: 1,
+            affinity: 0,
+            affinity_source: AffinitySource::UNBOUND,
+            lifecycle_page: 0,
+            control_slot: 0,
+        })
+        .unwrap();
+    zone.publish_park(forker, 1);
+    let forker_ref = zone.record_ref(forker);
+    let mut intent_slot = ForkIntentSlot::from_intent(zone.live_fork_intent(forker_ref));
+    assert!(!intent_slot.is_marked());
+
+    // Advance parent sequence to simulate a sibling edit during stock crossing.
+    let _ = portal
+        .root(parent, 0)
+        .unwrap()
+        .next_transfer_sequence()
+        .unwrap();
+
+    // Outgrown loan: must mark fork intent under the held editor before returning
+    // `RebaseOutgrewLoan`, so ordinary editors defer while the fork reruns.
+    let err = portal
+        .prepare_and_publish_loaned_fork_with_intent(
+            request,
+            ForkScratch::new(request, 0).unwrap(),
+            &words,
+            &carrick_el1_abi::CowGrantPool::new(),
+            0,
+            &mut intent_slot,
+        )
+        .err();
+    assert_eq!(
+        err,
+        Some(crate::mm_portal::LoanedForkError::Prepare(
+            MmError::RebaseOutgrewLoan
+        ))
+    );
+    assert!(
+        intent_slot.is_marked(),
+        "RebaseOutgrewLoan must mark fork intent under the held editor"
+    );
+    assert!(zone.spaces.has_fork_intent(parent_index));
+
+    // Ordinary editor must defer while fork holds intent.
+    assert_eq!(
+        zone.spaces
+            .try_begin_edit_cause(
+                parent_index,
+                parent.raw(),
+                carrick_sched_core::EditorHolder::from_worker(2).unwrap(),
+                portal.space_access(2).unwrap().venue(),
+            )
+            .err(),
+        Some(carrick_sched_core::spaces::EditAdmissionRefusal::Editor)
+    );
+
+    // Rerun with sufficient scratch: wins under its own intent, publishes child,
+    // and atomically clears the entire editor word to zero under the publish hold.
+    let scratch = ForkScratch::new(request, portal.fork_mapping_count(parent, 0).unwrap()).unwrap();
+    let mut unpublished = portal
+        .prepare_and_publish_loaned_fork_with_intent(
+            request,
+            scratch,
+            &words,
+            &carrick_el1_abi::CowGrantPool::new(),
+            0,
+            &mut intent_slot,
+        )
+        .expect("marked fork must win under its own intent and publish");
+    assert!(
+        !intent_slot.is_marked(),
+        "publish must consume and clear the fork-intent claim"
+    );
+    assert!(
+        zone.spaces.is_editor_word_clear(parent_index),
+        "publish must leave active_editor wholly zero"
+    );
+
+    // Now plant a foreign fork intent on parent before aborting the unpublished
+    // child: abort uses Passing admission, must succeed (no quarantine), restore
+    // parent_tables leaf, and preserve the foreign intent marker.
+    let foreign = carrick_sched_core::RecordId::from_raw(9).unwrap();
+    assert!(
+        zone.spaces
+            .plant_fork_intent_for_test(parent_index, parent.raw(), foreign, 17)
+    );
+    unpublished
+        .abort(&portal, &words, 0)
+        .expect("passing unpublished child abort must succeed under foreign fork intent");
+    assert_eq!(parent_tables.words[1536].load(Ordering::Acquire), original);
+    assert!(
+        zone.spaces.has_fork_intent(parent_index),
+        "passing abort must preserve foreign fork intent"
+    );
+    assert_eq!(zone.spaces.active_editor(parent_index), None);
+    zone.spaces.clear_fork_intent_for_test(parent_index);
+    zone.free_record(forker);
+}

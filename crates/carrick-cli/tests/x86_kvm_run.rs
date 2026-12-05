@@ -2465,6 +2465,106 @@ fn mounted_static_x86_host_file_reads_into_fresh_maps_beside_a_vfork() {
     threads_vfork_exec_matches_native(&["-DREADERS"], "threads-vfork-exec-readers");
 }
 
+/// Witnesses 1 & 2 (#3633): under continuous shared-MM editors (four readers
+/// doing host-file preads into fresh maps beside a vforking thread) across 2,
+/// 3, and 8 exposed CPUs, fork-intent handoff bounds ordinary-editor reruns to
+/// at most one per completed fork (plus any give-ups):
+/// `editor_held_ordinary <= fork_completed + fork_intent_give_ups`.
+/// Red on `origin/main` and under the `NoMarker` mutant, where readers re-enter
+/// `active_editor` ahead of the woken vfork.
+#[test]
+fn mounted_static_x86_host_file_reads_beside_vfork_bounds_editor_reruns_by_intent() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("threads-vfork-exec-readers-intent");
+    compile_assembly_with_flags(
+        "x86_threads_vfork_exec.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+            "-DREADERS",
+        ],
+    );
+
+    for cpus in [2u32, 3, 8] {
+        let census_dir = dir.path().join(format!("census-{cpus}"));
+        std::fs::create_dir_all(&census_dir).unwrap();
+        let run_dir = dir.path().join(format!("run-{cpus}"));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let label = format!("threads-vfork-readers-intent-{cpus}cpu");
+        let (mut command, _scope) = mounted_run_command(
+            &elf,
+            &label,
+            false,
+            &empty_image_archive(),
+            Some(&census_dir),
+            &[],
+            &run_dir,
+        );
+        command.env("CARRICK_EXPOSED_CPUS", cpus.to_string());
+        let mut child = command
+            .spawn()
+            .expect("spawn x86_threads_vfork_exec -DREADERS with census");
+        assert!(
+            child
+                .wait_timeout(Duration::from_secs(10))
+                .expect("wait for x86_threads_vfork_exec")
+                .is_some(),
+            "cpus={cpus}: x86_threads_vfork_exec -DREADERS timed out after 10s"
+        );
+        let output = child
+            .wait_with_output()
+            .expect("collect x86_threads_vfork_exec output");
+        assert_eq!(
+            (output.status.code(), output.stdout.as_slice()),
+            (Some(7), b"ok=16\n".as_slice()),
+            "cpus={cpus}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let census_files: Vec<_> = std::fs::read_dir(&census_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(census_files.len(), 1, "cpus={cpus}: expected 1 census json");
+        let census: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&census_files[0]).unwrap()).unwrap();
+        let capacity = &census["capacity"];
+        let completed = capacity["fork_completed"].as_u64().unwrap_or(0);
+        let give_ups = capacity["fork_intent_give_ups"].as_u64().unwrap_or(0);
+        let marks = capacity["fork_intent_marks"].as_u64().unwrap_or(0);
+        let causes = &capacity["fork_rerun_causes"];
+        let editor_ordinary = causes["editor_held_ordinary"].as_u64().unwrap_or(0);
+        let editor_passing = causes["editor_held_passing"].as_u64().unwrap_or(0);
+        let editor_foreign = causes["editor_held_foreign_intent"].as_u64().unwrap_or(0);
+        let gate = causes["gate"].as_u64().unwrap_or(0);
+        let pc_meta = causes["parent_changed_metadata"].as_u64().unwrap_or(0);
+        let pc_word = causes["parent_changed_word"].as_u64().unwrap_or(0);
+        let other = causes["other"].as_u64().unwrap_or(0);
+        eprintln!(
+            "cpus={cpus} completed={completed} marks={marks} give_ups={give_ups} \
+             editor_ordinary={editor_ordinary} editor_passing={editor_passing} \
+             editor_foreign={editor_foreign} gate={gate} pc_meta={pc_meta} \
+             pc_word={pc_word} other={other}"
+        );
+        assert!(
+            completed >= 16,
+            "cpus={cpus}: expected at least 16 completed forks, got {completed}"
+        );
+        assert!(
+            editor_ordinary <= completed + give_ups,
+            "cpus={cpus}: ordinary-editor fork reruns ({editor_ordinary}) exceeded \
+             fork_completed ({completed}) + fork_intent_give_ups ({give_ups}); \
+             fork-intent handoff failed to bound ordinary-editor starvation"
+        );
+    }
+}
+
 /// #3170: a first-touch write to a read-only private file mapping. Linux
 /// answers SIGSEGV with `SEGV_ACCERR` at the written byte: the page is mapped
 /// and its protection denies the write. The root admits a host-backed page
