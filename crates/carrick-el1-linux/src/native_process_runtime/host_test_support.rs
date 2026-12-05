@@ -3920,8 +3920,8 @@ fn add_signal_sibling_with_generation<C: ProcessContext + 'static>(
 }
 
 #[cfg(test)]
-fn park_anonymous_sibling(
-    fixture: &NativeSignalFixture,
+fn park_anonymous_sibling<C: ProcessContext + 'static>(
+    fixture: &NativeSignalFixture<C>,
     sibling: &ExecSibling,
 ) -> carrick_sched_core::object_wait::ObjectWaitKey {
     park_anonymous_sibling_on(
@@ -3932,8 +3932,8 @@ fn park_anonymous_sibling(
 }
 
 #[cfg(test)]
-fn park_anonymous_sibling_on(
-    fixture: &NativeSignalFixture,
+fn park_anonymous_sibling_on<C: ProcessContext + 'static>(
+    fixture: &NativeSignalFixture<C>,
     sibling: &ExecSibling,
     cause: carrick_sched_core::spaces::notification::SpaceWaitCause,
 ) -> carrick_sched_core::object_wait::ObjectWaitKey {
@@ -3980,7 +3980,8 @@ fn park_anonymous_sibling_on(
                         .or_else(|| fixture.zone.slot(sibling.slot).host_record())
                         .ok_or(ObjectWaitError::Stale)?;
                     // SAFETY: this fixture owns the selected sibling record until park publishes.
-                    *unsafe { fixture.zone.record(record).ctx_mut() } = words(fixture.address);
+                    *unsafe { fixture.zone.record(record).ctx_mut() } =
+                        (fixture.make_words)(fixture.address);
                     Ok((record, false))
                 },
             );
@@ -4719,7 +4720,28 @@ mod anonymous_wait_cancellation_tests {
     /// run quarantined ("native process quarantined").
     #[test]
     fn exit_group_retires_a_woken_anonymous_edit_member_without_quarantine() {
-        let fixture = native_exec_fixture();
+        woken_anonymous_edit_member_retires_on_close::<
+            ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(words);
+    }
+
+    /// The same close on the ARM lane's context and MMU.
+    #[test]
+    fn arm_exit_group_retires_a_woken_anonymous_edit_member_without_quarantine() {
+        woken_anonymous_edit_member_retires_on_close::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words);
+    }
+
+    fn woken_anonymous_edit_member_retires_on_close<
+        C: ProcessContext + 'static,
+        B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+    >(
+        make_words: fn(AddressContext<RootGpa>) -> C,
+    ) {
+        let fixture = native_exec_fixture_for::<C, B>(make_words);
         let sibling = add_signal_sibling(&fixture, None, false);
         let key = park_anonymous_sibling(&fixture, &sibling);
         fixture
@@ -4749,7 +4771,7 @@ mod anonymous_wait_cancellation_tests {
                     source,
                     fixture.task,
                     fixture.address,
-                    &words(fixture.address),
+                    &make_words(fixture.address),
                     &mut service,
                 )
                 .unwrap();
