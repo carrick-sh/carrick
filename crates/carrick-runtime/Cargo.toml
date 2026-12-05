@@ -198,5 +198,6 @@ path = "../../experiments/native-syscall-slice"
 [package.metadata.carrick.test-lanes]
 integration = "integration"
 syscall_process = "integration"
+kvm_topology = "kvm"
 live_nvmm_x86 = { lane = "manual", reason = "needs a NetBSD x86_64 host with /dev/nvmm as root plus off-box musl fixtures; no runner or recipe provides one" }
 interactive_tty = { lane = "manual", reason = "every case is #[ignore]: needs the signed release binary, Docker images and a real pty; no recipe runs it" }
