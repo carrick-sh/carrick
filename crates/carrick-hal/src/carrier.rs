@@ -255,6 +255,31 @@ pub trait CarrierWatchdog {
     fn expired(&self) -> bool;
 }
 
+/// A watchdog that only reports: a soft carrier stops its guest between
+/// blocks by its own block budget, so nothing has to interrupt the interval.
+pub struct ReportingWatchdog {
+    started: std::time::Instant,
+}
+
+impl ReportingWatchdog {
+    /// The guest interval a fixture run may take before it is a deadline.
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+}
+
+impl CarrierWatchdog for ReportingWatchdog {
+    fn start() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+        }
+    }
+    fn during_guest<T>(&self, run: impl FnOnce() -> T) -> T {
+        run()
+    }
+    fn expired(&self) -> bool {
+        self.started.elapsed() > Self::DEADLINE
+    }
+}
+
 /// Why [`ArmedKick`] refused to arm or to enter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArmRefusal {
@@ -401,7 +426,7 @@ impl<C: CarrierCpu> ArmedKick<C> {
     }
 
     /// Enter `cpu`, which must be the CPU this token armed.
-    pub fn run(&self, cpu: &mut C) -> Result<crate::VcpuExit, crate::TrapError> {
+    pub fn run(&self, cpu: &mut C) -> Result<C::Exit, crate::TrapError> {
         if !std::sync::Arc::ptr_eq(&self.cell, &cpu.arm_cell().0) {
             return Err(crate::TrapError::ArmedKickRefused(ArmRefusal::ForeignCpu));
         }
@@ -446,6 +471,11 @@ pub trait CarrierCpu: Send + 'static {
     type SysReg: Copy;
     type Kick: crate::VcpuKickDyn + Clone + Send + Sync + 'static;
     type Watchdog: CarrierWatchdog;
+    /// What one entry returns: the ISA's exit vocabulary. An x86 carrier
+    /// exits through the hypervisor's [`crate::VcpuExit`]; an AArch64 carrier
+    /// returns its decoded `Aarch64Exit`, whose syscall frame and fault
+    /// registers a raw syndrome would lose.
+    type Exit;
 
     fn for_current_thread_kick() -> Self::Kick;
     fn read_image(&self) -> Result<Self::Image, crate::TrapError>;
@@ -457,10 +487,7 @@ pub trait CarrierCpu: Send + 'static {
     /// Enter the guest. Callers enter through [`ArmedKick::run`]: only it
     /// mints the [`ArmedEntry`], after checking the token armed this CPU, so
     /// no caller can enter with its kick unarmed. The token's drop disarms.
-    fn run(
-        &mut self,
-        entry: ArmedEntry<'_, Self::Kick>,
-    ) -> Result<crate::VcpuExit, crate::TrapError>;
+    fn run(&mut self, entry: ArmedEntry<'_, Self::Kick>) -> Result<Self::Exit, crate::TrapError>;
     fn complete_pending_io(&mut self) -> Result<(), crate::TrapError>;
     /// Arm `kick` for the next guest entry, idle or loaded, so a kick sent
     /// between the caller's final reschedule check and entry is not lost.
@@ -561,6 +588,7 @@ mod tests {
             type SysReg = ();
             type Kick = Counts;
             type Watchdog = Watch;
+            type Exit = crate::VcpuExit;
             fn for_current_thread_kick() -> Counts {
                 Counts::default()
             }

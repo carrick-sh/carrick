@@ -2180,6 +2180,37 @@ impl SoftKickHandle {
     }
 }
 
+/// The executor's kick for one soft AArch64 carrier CPU.
+///
+/// The executor creates it before the CPU it stops exists
+/// ([`carrick_hal::CarrierCpu::for_current_thread_kick`]), so it names no
+/// seat. [`carrick_hal::ArmedKick::arm`] binds it to the entering CPU's run
+/// seat and the token's drop unbinds it; it binds one seat at a time. A kick while it is bound sets the
+/// seat's `KICK` stop bit, which the block runner reads before every block,
+/// the first one included, so an entry after the arm returns
+/// [`Aarch64Exit::Kicked`] before any guest instruction retires. A kick while
+/// it is unbound reaches no seat: the kicker published its reason first, and
+/// the binding goes through the same lock, so the executor's final check
+/// after the next arm sees that reason.
+#[derive(Clone, Default)]
+pub struct SoftA64Kick(Arc<Mutex<Option<SoftKickHandle>>>);
+
+impl SoftA64Kick {
+    fn bound(&self) -> std::sync::MutexGuard<'_, Option<SoftKickHandle>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl VcpuKick for SoftA64Kick {
+    fn kick(&self) {
+        if let Some(seat) = self.bound().as_ref() {
+            seat.kick();
+        }
+    }
+}
+
 /// The stage-2 hand-offs a soft vCPU served, how many of them its hand-off
 /// rule forced through an open exclusive monitor (each fires
 /// `carrick:soft-handoff-forced`, and its guest's STXR fails), and the block
@@ -2224,6 +2255,8 @@ pub struct SoftAarch64Vcpu<X: ExecuteBlock> {
     /// The vCPU has run guest code. Until its first run it caches no
     /// translation: its stage-1 TLB model and block cache start empty.
     ran: bool,
+    /// Binds each `carrick_hal::ArmedKick` to this seat (#3669).
+    arm: carrick_hal::ArmCell,
 }
 
 impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
@@ -3020,6 +3053,88 @@ where
     }
 }
 
+/// One soft AArch64 vCPU is a carrier CPU: the executor arms its kick, then
+/// enters it through [`Aarch64Vcpu::run`] (s3b-plan section 2.1, commit 5).
+impl<X: ExecuteBlock + Send + 'static> carrick_hal::CarrierCpu for SoftAarch64Vcpu<X>
+where
+    X::Error: core::fmt::Debug,
+    X::Code: Send + Sync,
+{
+    type Image = Aarch64VcpuSnapshot;
+    type Reg = Reg;
+    type SysReg = SysReg;
+    type Kick = SoftA64Kick;
+    type Watchdog = carrick_hal::ReportingWatchdog;
+    type Exit = Aarch64Exit;
+
+    fn for_current_thread_kick() -> Self::Kick {
+        SoftA64Kick::default()
+    }
+
+    fn read_image(&self) -> Result<Aarch64VcpuSnapshot, TrapError> {
+        Aarch64Vcpu::snapshot(self)
+    }
+
+    fn write_image(&mut self, image: &Aarch64VcpuSnapshot) -> Result<(), TrapError> {
+        Aarch64Vcpu::restore(self, image)
+    }
+
+    fn arm_cell(&self) -> &carrick_hal::ArmCell {
+        &self.arm
+    }
+
+    fn run(
+        &mut self,
+        _: carrick_hal::ArmedEntry<'_, SoftA64Kick>,
+    ) -> Result<Aarch64Exit, TrapError> {
+        Aarch64Vcpu::run(self)
+    }
+
+    /// A soft exit already left the guest at its resume point.
+    fn complete_pending_io(&mut self) -> Result<(), TrapError> {
+        Ok(())
+    }
+
+    /// A kick binds one seat at a time: binding a second while the first is
+    /// armed would let the first token's drop unbind the second seat's live
+    /// arm, so the second arm is refused.
+    fn arm_run_kick(
+        &mut self,
+        kick: &SoftA64Kick,
+        _: carrick_hal::KickCustody,
+    ) -> Result<(), TrapError> {
+        let mut bound = kick.bound();
+        if bound.is_some() {
+            return Err(TrapError::ArmedKickRefused(
+                carrick_hal::ArmRefusal::AlreadyArmed,
+            ));
+        }
+        *bound = Some(self.kick_handle());
+        Ok(())
+    }
+
+    fn disarm_run_kick(kick: &SoftA64Kick, _: carrick_hal::KickCustody) {
+        *kick.bound() = None;
+    }
+
+    fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
+        let slot = self.seat_lease.as_ref().map_or(0, |(slot, _)| *slot);
+        u32::try_from(slot).ok().map(carrick_guest_arch::CpuId::new)
+    }
+
+    fn get_reg(&self, reg: Reg) -> Result<u64, TrapError> {
+        Aarch64Vcpu::get_reg(self, reg)
+    }
+
+    fn read_sys_reg(&self, reg: SysReg) -> Result<u64, TrapError> {
+        Aarch64Vcpu::get_sys_reg(self, reg)
+    }
+
+    fn write_sys_reg(&mut self, reg: SysReg, value: u64) -> Result<(), TrapError> {
+        Aarch64Vcpu::set_sys_reg(self, reg, value)
+    }
+}
+
 enum PendingAliasInventory {
     Armed(FrameInventoryReservation),
     Committed(FrameInventoryCommit<()>),
@@ -3117,6 +3232,7 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
             tenure: Tenure::new(default_handoff_rule()),
             handoffs: HandoffCensus::default(),
             ran: false,
+            arm: carrick_hal::ArmCell::new(),
         }
     }
 }
