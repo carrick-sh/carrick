@@ -1332,7 +1332,13 @@ impl<
 
 /// Detailed refusal from [`MmPortal::editor_for_fork`], preserving both the
 /// owner wait/error and the exact editor-word cause for rerun accounting (#3633).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
 pub struct ForkEditorRefusal {
     pub error: MmError,
     pub editor_kind: Option<carrick_sched_core::EditorRefusalKind>,

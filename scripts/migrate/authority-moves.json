@@ -551,6 +551,14 @@
     {
       "owner": "carrick_aarch64::resume_invalidation::ISSUED_BY_HOST",
       "issue": 3481
+    },
+    {
+      "owner": "carrick_sched_core::spaces::fatal_own_record_ordinary_probe",
+      "issue": 3633
+    },
+    {
+      "owner": "carrick_sched_core::spaces::fatal_stale_fork_intent",
+      "issue": 3633
     }
   ],
   "terminal_custody": []
