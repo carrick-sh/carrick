@@ -4710,6 +4710,98 @@ mod anonymous_wait_cancellation_tests {
         assert!(!retained.has_adapter_operation());
     }
 
+    /// #3653: a sibling woken from an anonymous-edit park holds its replay
+    /// token until its call replays. When a sibling's `exit_group` closes the
+    /// process first, the woken member's next selection retires it through
+    /// `resume_checkpoint` -> `retire_closing_member` instead of replaying,
+    /// so the closing lane owns that token. Before, nothing took it: the
+    /// terminal release requeued the record as a pending operation and the
+    /// run quarantined ("native process quarantined").
+    #[test]
+    fn exit_group_retires_a_woken_anonymous_edit_member_without_quarantine() {
+        let fixture = native_exec_fixture();
+        let sibling = add_signal_sibling(&fixture, None, false);
+        let key = park_anonymous_sibling(&fixture, &sibling);
+        fixture
+            .zone
+            .object_wait_with_completion(key, &carrick_sched_core::ShortLockSpin, &|effects| {
+                crate::sched::object_wait::deliver_completion(fixture.zone, sibling.slot, effects)
+            })
+            .unwrap()
+            .notify_object(sibling.slot, &mut Default::default())
+            .unwrap();
+        let woken = fixture.zone.record(sibling.record.id);
+        assert_eq!(
+            woken.object_operation_kind(),
+            Some(carrick_sched_core::object_wait::OperationKind::AnonymousEdit),
+            "the woken member keeps its replay token until it replays"
+        );
+        {
+            let source = BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            };
+            let mut service = fixture.service();
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    fixture.task,
+                    fixture.address,
+                    &words(fixture.address),
+                    &mut service,
+                )
+                .unwrap();
+            let _ = entry.exit_group(23);
+            assert!(entry.take_run_failure().is_none());
+        }
+        if fixture.zone.live(sibling.record).is_none() {
+            panic!("the woken member must still be selectable after the close");
+        }
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in(sibling.slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap(),
+            sibling.record.id
+        );
+        // SAFETY: the production scheduler selected this exact sibling record.
+        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+            .unwrap()
+            .words;
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: sibling.slot,
+        };
+        let mut service = fixture.service();
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                sibling.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
+        // Before: `release_current_with` requeued the record as a pending
+        // operation, `retire_zone_current` refused, and the lane left through
+        // `run_failed(NativeQuarantined)`.
+        assert!(
+            resumed.is_ok(),
+            "the closing member must retire, not quarantine: {:?}",
+            resumed.err()
+        );
+        assert!(entry.take_run_failure().is_none());
+        assert!(
+            fixture.zone.live(sibling.record).is_none(),
+            "the retired member's record is not requeued"
+        );
+    }
+
     #[test]
     fn anonymous_host_handback_preserves_replay_domain() {
         let fixture = native_exec_fixture();
