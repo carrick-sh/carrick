@@ -583,7 +583,7 @@ impl CarrierRuntime {
     }
 
     /// The carrier's guest topology, fixed before the first VM image boots.
-    pub(crate) fn guest_cpu_count(&self) -> usize {
+    pub fn guest_cpu_count(&self) -> usize {
         #[cfg(any(
             all(
                 target_os = "macos",
