@@ -19,6 +19,78 @@ use wait_timeout::ChildExt;
 #[path = "fixtures/x86_process_entry.rs"]
 mod x86_process_entry;
 
+/// Mark every descriptor >= 3 `FD_CLOEXEC` in the forked child so `execve`
+/// leaves only standard descriptors (0, 1, 2) open.
+///
+/// Using `CLOSE_RANGE_CLOEXEC` (rather than closing immediately) preserves
+/// Rust's internal `O_CLOEXEC` exec-error reporting pipe until `execve`, at
+/// which point the kernel atomically closes every descriptor >= 3.
+fn mark_fds_above_stdio_cloexec() -> std::io::Result<()> {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: `close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` is an
+        // async-signal-safe syscall wrapper valid between `fork` and `execve`.
+        let ret = unsafe {
+            libc::close_range(
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+            )
+        };
+        if ret == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOSYS) && err.raw_os_error() != Some(libc::EINVAL) {
+            return Err(err);
+        }
+    }
+    // Fallback for kernels older than Linux 5.11 (`CLOSE_RANGE_CLOEXEC`) or
+    // non-glibc targets without a `close_range` libc wrapper.
+    // SAFETY: `getrlimit` and `fcntl` are async-signal-safe.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        limit.rlim_cur.min(65536) as libc::c_int
+    } else {
+        1024
+    };
+    for fd in 3..max_fd {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0
+            && (flags & libc::FD_CLOEXEC) == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Configure a child command so only stdio (0, 1, 2) survives `execve`,
+/// preventing leaked launcher descriptors from skewing oracle comparisons.
+fn clean_child_fds(command: &mut std::process::Command) {
+    // SAFETY: `mark_fds_above_stdio_cloexec` invokes only async-signal-safe
+    // syscalls and does not allocate or touch shared Rust state.
+    unsafe {
+        command.pre_exec(mark_fds_above_stdio_cloexec);
+    }
+}
+
+/// Build a `std::process::Command` whose child starts with only stdio (0..=2).
+fn clean_std_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    clean_child_fds(&mut command);
+    command
+}
+
+/// Build an `assert_cmd::Command` whose child starts with only stdio (0..=2).
+fn clean_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    Command::from_std(clean_std_command(program))
+}
+
 fn append_tar(builder: &mut tar::Builder<&mut Vec<u8>>, name: &str, bytes: &[u8]) {
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);
@@ -135,7 +207,7 @@ fn image_path_and_shebang_entrypoints_use_the_shared_resolver() {
         &bad_interp,
         Some(("/opt/image/bin/not-elf", &ld_test)),
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .args([
             "script-option",
@@ -219,7 +291,7 @@ fn image_path_and_shebang_entrypoints_use_the_shared_resolver() {
     std::fs::write(&archive_path, archive).unwrap();
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let home = dir.path().join("home");
-    let load = Command::new(&cli)
+    let load = clean_command(&cli)
         .timeout(Duration::from_secs(10))
         .env("CARRICK_HOME", &home)
         .args(["load", "--input", archive_path.to_str().unwrap()])
@@ -227,7 +299,7 @@ fn image_path_and_shebang_entrypoints_use_the_shared_resolver() {
         .unwrap();
     assert!(load.status.success(), "load: {:?}", load);
     for command in [None, Some("python3"), Some("go"), Some("interp-ok")] {
-        let mut run = Command::new(&cli);
+        let mut run = clean_command(&cli);
         run.timeout(Duration::from_secs(10))
             .env("CARRICK_HOME", &home)
             .env("CARRICK_RUN_ID", "issue-1713-image-path")
@@ -259,7 +331,7 @@ fn image_path_and_shebang_entrypoints_use_the_shared_resolver() {
         ("bad-interp", 126),
         ("invalid-entry", 126),
     ] {
-        let output = Command::new(&cli)
+        let output = clean_command(&cli)
             .timeout(Duration::from_secs(10))
             .env("CARRICK_HOME", &home)
             .env("CARRICK_RUN_ID", "issue-1713-image-path-err")
@@ -304,7 +376,7 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
     // in this process could be inherited by a concurrent fork and make the
     // native oracle fail ETXTBSY even after the parent closes its own fd.
     compile_assembly("x86_hello.S", &elf);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .expect("run native x86 Linux oracle");
@@ -316,7 +388,7 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
     std::fs::write(&archive, empty_image_archive()).unwrap();
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let home = dir.path().join("home");
-    let load = Command::new(&cli)
+    let load = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .args(["load", "--input", archive.to_str().unwrap()])
@@ -328,7 +400,7 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
         String::from_utf8_lossy(&load.stderr)
     );
 
-    let run = Command::new(&cli)
+    let run = clean_command(&cli)
         .current_dir(dir.path())
         .env_remove("CARRICK_EL1_CENSUS")
         .env("CARRICK_EXPOSED_CPUS", "1")
@@ -374,7 +446,7 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
     // The JSON run exposes a guest-entry receipt. Exact CPL0 lane identity
     // plus two shared-kernel entries and the write's host forward distinguish
     // this from the retired carrick-x86 bringup_fns trap path.
-    let observed = Command::new(&cli)
+    let observed = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_EXPOSED_CPUS", "1")
         .env("CARRICK_HOME", &home)
@@ -607,7 +679,7 @@ fn mounted_static_x86_two_live_mms_have_private_anonymous_leaves() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("two-mm-private");
     compile_assembly("x86_two_mm_private.S", &elf);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .expect("native two-MM oracle");
@@ -704,7 +776,7 @@ fn fork_child_cow_pages_with(
         .chain(extra.iter().copied())
         .collect();
     compile_assembly_with_flags("x86_fork_cow_pages.S", &elf, &flags);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(60))
         .output()
         .expect("native fork COW oracle");
@@ -859,7 +931,7 @@ fn private_map_rounds(fixture: &str, rounds: u64, run_id: &str) -> Option<Memslo
             rounds_flag.as_str(),
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(60))
         .output()
         .expect("native private map cycles oracle");
@@ -960,7 +1032,7 @@ fn fork_rounds_beyond_stock(flags: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("fork-reuse");
     compile_assembly_with_flags("x86_fork_reuse.S", &elf, flags);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .expect("native fork reuse oracle");
@@ -1063,14 +1135,14 @@ fn mounted_static_x86_root_is_pid_1_of_its_namespace_matches_unshare_init() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("pid-view");
     compile_assembly("x86_pid_namespace_view.S", &elf);
-    let oracle_ns = std::process::Command::new("unshare")
+    let oracle_ns = clean_std_command("unshare")
         .args(ORACLE)
         .arg("true")
         .status()
         .is_ok_and(|status| status.success());
     eprintln!("pid-namespace oracle available: {oracle_ns}");
     if oracle_ns {
-        let mut native = std::process::Command::new("unshare");
+        let mut native = clean_std_command("unshare");
         native.args(ORACLE).arg(&elf);
         let native = output_with_null_stdin(native, Duration::from_secs(10), "unshare init");
         assert_eq!(
@@ -1102,7 +1174,7 @@ fn mounted_static_x86_set_tid_address_returns_native_positive_tid() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("clear-tid-dependency");
     compile_assembly("x86_clear_tid_dependency.S", &elf);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .expect("run native set_tid_address oracle");
@@ -1203,7 +1275,7 @@ fn mounted_static_x86_first_call_after_exec_is_not_refused_for_owed_work() {
             })
             .collect()
     };
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native first-call oracle");
@@ -1250,7 +1322,7 @@ fn mounted_static_x86_sysinfo_output_to_an_untouched_page_matches_native() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native sysinfo-output oracle");
@@ -1297,7 +1369,7 @@ fn mounted_static_x86_exec_child_member_reads_a_host_file() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native exec-child-member oracle");
@@ -1367,7 +1439,7 @@ fn shared_file_write_rows() -> Option<SharedFileWriteRows> {
         ],
     );
     let work = tempfile::tempdir().unwrap();
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .current_dir(work.path())
         .timeout(Duration::from_secs(10))
         .output()
@@ -1459,7 +1531,7 @@ fn mounted_static_x86_shared_file_window_futex_is_fenced_never_hangs() {
         ],
     );
     let work = tempfile::tempdir().unwrap();
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .current_dir(work.path())
         .timeout(Duration::from_secs(10))
         .output()
@@ -1508,7 +1580,7 @@ fn mounted_static_x86_shared_file_window_shrink_is_fenced_before_the_host() {
         ],
     );
     let work = tempfile::tempdir().unwrap();
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .current_dir(work.path())
         .timeout(Duration::from_secs(10))
         .output()
@@ -1567,7 +1639,7 @@ fn mounted_static_x86_shared_file_window_mixed_range_edits_are_served_or_counted
         ],
     );
     let work = tempfile::tempdir().unwrap();
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .current_dir(work.path())
         .timeout(Duration::from_secs(10))
         .output()
@@ -1640,7 +1712,7 @@ fn mounted_static_x86_shared_file_window_shrink_through_a_bind_mount_is_fenced()
     );
     let work = tempfile::tempdir().unwrap();
     std::fs::create_dir(work.path().join("data")).unwrap();
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .current_dir(work.path())
         .timeout(Duration::from_secs(10))
         .output()
@@ -1786,7 +1858,7 @@ fn mounted_static_x86_fork_child_execs_after_the_node_pool_grew() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native exec-after-node-pool-growth oracle");
@@ -1817,7 +1889,7 @@ fn mounted_static_x86_concurrent_thread_exec_matches_native() {
     compile_assembly(fixture, &elf);
     compile_assembly_with_flags(fixture, &successor, &["-DSUCCESSOR"]);
 
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .arg(&successor)
         .timeout(Duration::from_secs(10))
         .output()
@@ -1862,7 +1934,7 @@ fn mounted_static_x86_non_leader_thread_exec_matches_native() {
     compile_assembly_with_flags(fixture, &elf, &["-DNON_LEADER_ONLY"]);
     compile_assembly_with_flags(fixture, &successor, &["-DSUCCESSOR"]);
 
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .arg(&successor)
         .timeout(Duration::from_secs(10))
         .output()
@@ -1918,7 +1990,7 @@ fn mounted_static_x86_fork_children_exec_a_large_image_at_once() {
         &successor,
         &[flags.as_slice(), &["-DSUCCESSOR"]].concat(),
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .arg(&successor)
         .timeout(Duration::from_secs(30))
         .output()
@@ -1969,7 +2041,7 @@ fn mounted_static_x86_fork_supplies_node_banks_for_a_large_tree() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native fork-supplies-node-banks oracle");
@@ -2023,7 +2095,7 @@ fn mounted_static_x86_exec_child_threads_rerun_contended_mapping_edits() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native exec-child-edits oracle");
@@ -2065,7 +2137,7 @@ fn mounted_static_x86_fork_children_close_a_pipe_over_stdout() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native stdio pipe close oracle");
@@ -2145,7 +2217,7 @@ fn mounted_static_x86_close_range_matches_native() {
         ],
     );
     // The fixture makes `cr_work` in its working directory.
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .current_dir(dir.path())
         .timeout(Duration::from_secs(10))
         .output()
@@ -2175,6 +2247,82 @@ fn mounted_static_x86_close_range_matches_native() {
     assert_eq!(guest.status.code(), native.status.code());
 }
 
+/// #3373 regression witness: even when run from a clean launching shell,
+/// prove `clean_child_fds` strips inherited non-CLOEXEC descriptors (>= 3)
+/// before `execve` without mutating the parent test process's fd table.
+#[test]
+fn clean_child_fds_strips_inherited_non_cloexec_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("close-range");
+    compile_assembly_with_flags(
+        "x86_close_range.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    // Leak non-CLOEXEC descriptors at exact fds 4 and 7 inside the forked
+    // child only (matching the worker harness leak in #3373), then run
+    // `clean_child_fds` after that hook so both hooks run in registration order.
+    fn leak_fd_in_child(fd: libc::c_int) -> std::io::Result<()> {
+        // SAFETY: `fcntl` and `dup2` are async-signal-safe and run only in the
+        // forked child between `fork` and `execve`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        } else if unsafe { libc::dup2(0, fd) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    let mut oracle = std::process::Command::new(&elf);
+    oracle.current_dir(dir.path());
+    // SAFETY: `leak_fd_in_child` calls only async-signal-safe syscalls in the child.
+    unsafe {
+        oracle.pre_exec(|| {
+            leak_fd_in_child(4)?;
+            leak_fd_in_child(7)
+        });
+    }
+    clean_child_fds(&mut oracle);
+    let out = output_with_null_stdin(oracle, Duration::from_secs(10), "clean_child_fds oracle");
+    assert_eq!(out.status.code(), Some(7), "native oracle status");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("c open=3 0 0 0 0\n") && stdout.contains("r open=3 0 0 0 0\n"),
+        "clean_child_fds must strip leaked fds 4 and 7 before execve:\n{stdout}"
+    );
+
+    // Also witness a leaked fd 3 (which would shift `base` without changing
+    // `fds[3] - fds[0]` in `x86_close_range.c`) plus fds 4 and 7 directly.
+    let mut probe = std::process::Command::new("/bin/sh");
+    probe.args([
+        "-c",
+        "for fd in 3 4 5 6 7; do [ ! -e \"/proc/self/fd/$fd\" ] || exit \"$fd\"; done",
+    ]);
+    // SAFETY: `leak_fd_in_child` calls only async-signal-safe syscalls in the child.
+    unsafe {
+        probe.pre_exec(|| {
+            leak_fd_in_child(3)?;
+            leak_fd_in_child(4)?;
+            leak_fd_in_child(7)
+        });
+    }
+    clean_child_fds(&mut probe);
+    let probe_out = output_with_null_stdin(probe, Duration::from_secs(5), "clean_child_fds probe");
+    assert_eq!(
+        probe_out.status.code(),
+        Some(0),
+        "clean_child_fds left an inherited fd >= 3 open (exit code is the leaked fd): stderr={}",
+        String::from_utf8_lossy(&probe_out.stderr)
+    );
+}
+
 /// #2832 record B: the run root and its thread sleep. The sleep family
 /// declined for the run root, leaving the call to a host continuation the
 /// x86 crossing set does not carry, so every root `nanosleep` and
@@ -2196,7 +2344,7 @@ fn mounted_static_x86_root_and_its_thread_sleep_in_ring() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native root-threads-sleep oracle");
@@ -2231,7 +2379,7 @@ fn exit_group_beside_sleepers_matches_native(defines: &[&str], label: &str) {
     ];
     flags.extend_from_slice(defines);
     compile_assembly_with_flags("x86_exit_group_beside_sleepers.c", &elf, &flags);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native exit-group-beside-sleepers oracle");
@@ -2314,7 +2462,7 @@ fn mounted_static_x86_threads_first_touch_publishes_no_shootdown_per_fault() {
                 &define,
             ],
         );
-        let native = Command::new(&elf)
+        let native = clean_command(&elf)
             .timeout(Duration::from_secs(10))
             .output()
             .expect("run native threads-first-touch oracle");
@@ -2439,7 +2587,7 @@ fn mounted_static_x86_threads_first_touch_of_large_windows_takes_no_stage2_fault
                 &define,
             ],
         );
-        let native = Command::new(&elf)
+        let native = clean_command(&elf)
             .timeout(Duration::from_secs(10))
             .output()
             .expect("run native threads-first-touch oracle");
@@ -2519,7 +2667,7 @@ fn threads_vfork_exec_matches_native(flags: &[&str], run_id: &str) {
     ];
     all.extend_from_slice(flags);
     compile_assembly_with_flags("x86_threads_vfork_exec.c", &elf, &all);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native threads-vfork-exec oracle");
@@ -2714,7 +2862,7 @@ fn first_write_segv_code_matches_native(defines: &[&str], wrong: &str) {
     ];
     flags.extend_from_slice(defines);
     compile_assembly_with_flags("x86_write_readonly_file_map.c", &elf, &flags);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native read-only file map oracle");
@@ -2753,7 +2901,7 @@ fn mounted_static_x86_thread_handlers_run_on_untouched_alternate_stacks() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native untouched-altstack oracle");
@@ -2798,7 +2946,7 @@ fn mounted_static_x86_timed_futex_bitset_matches_native_in_root_and_fork_child()
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(20))
         .output()
         .expect("run native timed-futex oracle");
@@ -2866,7 +3014,7 @@ fn mounted_static_x86_futex_bucket_hammer_matches_native_in_root_and_fork_child(
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(20))
         .output()
         .expect("run native futex-hammer oracle");
@@ -2921,7 +3069,7 @@ fn mounted_static_x86_fault_death_leaves_the_cpu_to_faulting_siblings() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native fault-death oracle");
@@ -2960,7 +3108,7 @@ fn mounted_static_x86_fork_cow_keeps_residency_when_the_table_is_full() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native fork-COW residency oracle");
@@ -2999,7 +3147,7 @@ fn mounted_static_x86_munmap_split_keeps_residency_when_the_table_is_full() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native munmap-split residency oracle");
@@ -3046,7 +3194,7 @@ fn mounted_static_x86_mremap_grows_shrinks_and_moves_anonymous_rows_as_native() 
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native mremap oracle");
@@ -3091,7 +3239,7 @@ fn mounted_static_x86_mremap_shrink_across_mappings_answers_as_native() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native mremap shrink oracle");
@@ -3171,7 +3319,7 @@ fn mounted_static_x86_mremap_moves_a_populated_row_as_native() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native populated mremap oracle");
@@ -3224,7 +3372,7 @@ fn mounted_static_x86_glibc_apt_cache_growth_matches_native() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/x86_glibc_apt_cache_growth.c");
     x86_process_entry::compile_static_fixture(&source, &elf, &["-O2"]);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(20))
         .output()
         .expect("run native apt cache growth oracle");
@@ -3283,7 +3431,7 @@ fn mounted_static_x86_ring_refusal_appears_in_the_compat_report() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native tuxcall oracle");
@@ -3343,7 +3491,7 @@ fn mounted_static_x86_exec_refuses_before_replacement_identity() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("exec-dependency");
     compile_assembly("x86_exec_dependency.S", &elf);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .unwrap();
@@ -3488,7 +3636,7 @@ fn mounted_static_x86_affinity_matches_native() {
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/x86_affinity.c");
     x86_process_entry::compile_static_fixture(&source, &elf, &[]);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .expect("run native x86 affinity oracle");
@@ -3523,7 +3671,7 @@ fn mounted_static_x86_native_child_owed_retouch_matches_native() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/native_child_owed_retouch.c");
     x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native x86 owed-retouch oracle");
@@ -3559,7 +3707,7 @@ fn mounted_static_x86_native_child_owed_retouch_nothread_matches_native() {
         &elf,
         &["-O2", "-pthread", "-DOWED_RETOUCH_NOTHREAD"],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native x86 owed-retouch oracle");
@@ -3584,7 +3732,7 @@ fn mounted_static_x86_descriptor_stdio_matches_native() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("descriptor-stdio");
     compile_assembly("x86_descriptor_stdio.S", &elf);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .unwrap();
@@ -3609,7 +3757,7 @@ fn mounted_static_x86_remapped_writev_matches_native() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("descriptor-writev");
     compile_assembly("x86_descriptor_writev.S", &elf);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .unwrap();
@@ -3634,14 +3782,14 @@ fn mounted_static_x86_poll_empty_stdin_matches_native() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("poll-empty-stdin");
     compile_assembly("x86_poll_empty_stdin.S", &elf);
-    let native = run_poll_with_open_empty_stdin(std::process::Command::new(&elf));
+    let native = run_poll_with_open_empty_stdin(clean_std_command(&elf));
     assert_eq!(native, (b"E\n".to_vec(), Some(7)));
 
     let archive = dir.path().join("image.tar");
     std::fs::write(&archive, empty_image_archive()).unwrap();
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let home = dir.path().join("home");
-    let load = Command::new(&cli)
+    let load = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .args(["load", "--input", archive.to_str().unwrap()])
@@ -3652,7 +3800,7 @@ fn mounted_static_x86_poll_empty_stdin_matches_native() {
         "{}",
         String::from_utf8_lossy(&load.stderr)
     );
-    let mut command = std::process::Command::new(&cli);
+    let mut command = clean_std_command(&cli);
     command
         .env("CARRICK_HOME", &home)
         .env("CARRICK_RUN_ID", "x86-kvm-empty-poll-test")
@@ -3677,7 +3825,7 @@ fn mounted_static_x86_blocking_poll_wakes_once_on_stdin_data() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("poll-blocking-stdin");
     compile_assembly("x86_poll_blocking_stdin.S", &elf);
-    let native = run_with_empty_stdin_then_write(std::process::Command::new(&elf));
+    let native = run_with_empty_stdin_then_write(clean_std_command(&elf));
     assert_eq!(native, (b"R\nP\n".to_vec(), Some(7)));
     let command = mounted_poll_command(dir.path(), &elf);
     assert_eq!(run_with_empty_stdin_then_write(command), native);
@@ -3691,7 +3839,7 @@ fn mounted_static_x86_poll_timeout_returns_zero() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("poll-timeout");
     compile_assembly("x86_poll_timeout.S", &elf);
-    let native = run_poll_with_open_empty_stdin(std::process::Command::new(&elf));
+    let native = run_poll_with_open_empty_stdin(clean_std_command(&elf));
     assert_eq!(native, (b"T\n".to_vec(), Some(7)));
     let command = mounted_poll_command(dir.path(), &elf);
     assert_eq!(run_poll_with_open_empty_stdin(command), native);
@@ -3705,8 +3853,7 @@ fn mounted_static_x86_poll_empty_sets_sleep_until_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("poll-empty-sets");
     compile_assembly("x86_poll_empty_sets.S", &elf);
-    let native =
-        run_poll_timeout_markers(std::process::Command::new(&elf), &[b"B\n", b"N\n", b"T\n"]);
+    let native = run_poll_timeout_markers(clean_std_command(&elf), &[b"B\n", b"N\n", b"T\n"]);
     assert_eq!(native, (b"B\nN\nT\n".to_vec(), Some(7)));
     let command = mounted_poll_command(dir.path(), &elf);
     assert_eq!(
@@ -3723,7 +3870,7 @@ fn mounted_static_x86_ppoll_waits_and_rejects_bad_nsec() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("ppoll-timeout");
     compile_assembly("x86_ppoll_timeout.S", &elf);
-    let native = run_poll_timeout_markers(std::process::Command::new(&elf), &[b"B\n", b"T\n"]);
+    let native = run_poll_timeout_markers(clean_std_command(&elf), &[b"B\n", b"T\n"]);
     assert_eq!(native, (b"B\nT\n".to_vec(), Some(7)));
     let command = mounted_poll_command(dir.path(), &elf);
     assert_eq!(run_poll_timeout_markers(command, &[b"B\n", b"T\n"]), native);
@@ -4125,7 +4272,7 @@ fn mounted_poll_command(dir: &std::path::Path, elf: &std::path::Path) -> std::pr
     std::fs::write(&archive, empty_image_archive()).unwrap();
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let home = dir.join("home");
-    let load = Command::new(&cli)
+    let load = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .args(["load", "--input", archive.to_str().unwrap()])
@@ -4136,7 +4283,7 @@ fn mounted_poll_command(dir: &std::path::Path, elf: &std::path::Path) -> std::pr
         "{}",
         String::from_utf8_lossy(&load.stderr)
     );
-    let mut command = std::process::Command::new(&cli);
+    let mut command = clean_std_command(&cli);
     let scope = std::env::var("CARRICK_RUN_ID").unwrap_or_else(|_| "local".to_owned());
     let run_id = format!(
         "{scope}-x86-kvm-poll-{}-{}",
@@ -4251,7 +4398,7 @@ fn mounted_static_x86_blocking_stdin_read_matches_native() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("blocking-stdin");
     compile_assembly("x86_blocking_stdin.S", &elf);
-    let native = run_with_empty_stdin_then_write(std::process::Command::new(&elf));
+    let native = run_with_empty_stdin_then_write(clean_std_command(&elf));
     assert_eq!(native.0, b"R\nB\n");
     assert_eq!(native.1, Some(7));
 
@@ -4259,7 +4406,7 @@ fn mounted_static_x86_blocking_stdin_read_matches_native() {
     std::fs::write(&archive, empty_image_archive()).unwrap();
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let home = dir.path().join("home");
-    let load = Command::new(&cli)
+    let load = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .args(["load", "--input", archive.to_str().unwrap()])
@@ -4270,7 +4417,7 @@ fn mounted_static_x86_blocking_stdin_read_matches_native() {
         "{}",
         String::from_utf8_lossy(&load.stderr)
     );
-    let mut command = std::process::Command::new(&cli);
+    let mut command = clean_std_command(&cli);
     command
         .env("CARRICK_HOME", &home)
         .env("CARRICK_RUN_ID", "x86-kvm-blocking-read-test")
@@ -4305,7 +4452,7 @@ fn mounted_static_x86_blocked_read_has_live_kernel_capture() {
     std::fs::write(&archive, empty_image_archive()).unwrap();
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let home = dir.path().join("home");
-    let load = Command::new(&cli)
+    let load = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .args(["load", "--input", archive.to_str().unwrap()])
@@ -4319,7 +4466,7 @@ fn mounted_static_x86_blocked_read_has_live_kernel_capture() {
 
     let run_id = format!("x86-kvm-blocked-capture-{}", std::process::id());
     let mut child = ReapChild(
-        std::process::Command::new(&cli)
+        clean_std_command(&cli)
             .env("CARRICK_HOME", &home)
             .env("CARRICK_RUN_ID", &run_id)
             .args([
@@ -4353,7 +4500,7 @@ fn mounted_static_x86_blocked_read_has_live_kernel_capture() {
     std::fs::create_dir_all(&capture_dir).unwrap();
     let capture_dir = capture_dir.join(&run_id);
     let capture_path = capture_dir.join("post-mortem.json");
-    let capture = Command::new(&cli)
+    let capture = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .args(["debug", "capture", "--run-id", &run_id, "--output-dir"])
         .arg(&capture_dir)
@@ -4711,7 +4858,7 @@ fn compare_mounted_fault_with_native(fixture: &str) {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("fault-guest");
     compile_assembly(fixture, &elf);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .expect("run native x86 fault oracle");
@@ -4766,7 +4913,7 @@ fn compare_mounted_binary_with_native(
     expected_exit: i32,
     run_id: &str,
 ) {
-    let mut native_command = std::process::Command::new(elf);
+    let mut native_command = clean_std_command(elf);
     if run_id == "x86_signal_abort.S" {
         // Only the native oracle child changes its limit. A core-class signal
         // must not imply that a core file was actually written.
@@ -4951,7 +5098,7 @@ fn mounted_run_command(
     std::fs::write(&archive, image_archive).unwrap();
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let home = dir.join("home");
-    let load = Command::new(&cli)
+    let load = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .args(["load", "--input", archive.to_str().unwrap()])
@@ -4962,7 +5109,7 @@ fn mounted_run_command(
         "load stderr: {}",
         String::from_utf8_lossy(&load.stderr)
     );
-    let mut command = std::process::Command::new(&cli);
+    let mut command = clean_std_command(&cli);
     let scoped_run_id = mounted_carrier_scope(run_id, dir);
     command
         .env("CARRICK_HOME", &home)
@@ -5043,7 +5190,7 @@ fn run_mounted_binary_within(
         .expect("reserve KVM capture directory")
         .keep();
     let capture_path = capture_dir.join("post-mortem.json");
-    let capture = Command::new(&cli)
+    let capture = clean_command(&cli)
         .timeout(Duration::from_secs(4))
         .args([
             "debug",
@@ -5056,7 +5203,7 @@ fn run_mounted_binary_within(
         .output();
     // #2646: the same live endpoint serves the zone dump; keep it beside the
     // capture for the deadline witness.
-    let zonedump = Command::new(&cli)
+    let zonedump = clean_command(&cli)
         .timeout(Duration::from_secs(4))
         .args(["debug", "zonedump", "--run-id", &scoped_run_id])
         .output()
@@ -5157,7 +5304,7 @@ mod serial_host {
         assert!(live.contains("zone maps: idle_slots=["), "{live}");
         assert!(live.contains("el1 task slot "), "{live}");
         let cli = assert_cmd::cargo::cargo_bin("carrick");
-        let replay = Command::new(&cli)
+        let replay = clean_command(&cli)
             .timeout(Duration::from_secs(5))
             .args(["debug", "zonedump", "--post-mortem"])
             .arg(&capture_path)
@@ -5384,7 +5531,7 @@ mod serial_host {
                 "-O1",
             ],
         );
-        let native = Command::new(&elf)
+        let native = clean_command(&elf)
             .timeout(Duration::from_secs(10))
             .output()
             .expect("run native threads-stop-cont oracle");
@@ -5396,7 +5543,7 @@ mod serial_host {
         std::fs::write(&archive, empty_image_archive()).unwrap();
         let cli = assert_cmd::cargo::cargo_bin("carrick");
         let home = dir.path().join("home");
-        let load = Command::new(&cli)
+        let load = clean_command(&cli)
             .timeout(Duration::from_secs(5))
             .env("CARRICK_HOME", &home)
             .args(["load", "--input", archive.to_str().unwrap()])
@@ -5409,7 +5556,7 @@ mod serial_host {
         );
 
         let scoped_run_id = mounted_carrier_scope("threads-stop-cont", dir.path());
-        let mut command = std::process::Command::new(&cli);
+        let mut command = clean_std_command(&cli);
         command
             .env("CARRICK_HOME", &home)
             .env("CARRICK_RUN_ID", &scoped_run_id)
@@ -5563,7 +5710,7 @@ mod serial_host {
         std::fs::write(&archive, empty_image_archive()).unwrap();
         let cli = assert_cmd::cargo::cargo_bin("carrick");
         let home = dir.path().join("home");
-        let load = Command::new(&cli)
+        let load = clean_command(&cli)
             .timeout(Duration::from_secs(5))
             .env("CARRICK_HOME", &home)
             .args(["load", "--input", archive.to_str().unwrap()])
@@ -5572,7 +5719,7 @@ mod serial_host {
         assert!(load.status.success());
 
         let scoped_run_id = mounted_carrier_scope("gdb-parked-wait", dir.path());
-        let mut child = std::process::Command::new(&cli)
+        let mut child = clean_std_command(&cli)
             .env("CARRICK_HOME", &home)
             .env("CARRICK_RUN_ID", &scoped_run_id)
             .args([
@@ -5596,7 +5743,7 @@ mod serial_host {
         let park_deadline = Instant::now() + Duration::from_secs(5);
         let mut parked = false;
         while Instant::now() < park_deadline {
-            let dump = Command::new(&cli)
+            let dump = clean_command(&cli)
                 .timeout(Duration::from_secs(2))
                 .args(["debug", "zonedump", "--run-id", &scoped_run_id])
                 .output()
@@ -6027,7 +6174,7 @@ fn mounted_x86_exec_child_allowlisted_crossings_class_witness() {
 
     let work = dir.path().join("native-work");
     std::fs::create_dir(&work).unwrap();
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .current_dir(&work)
         .timeout(Duration::from_secs(10))
         .output()
@@ -6253,7 +6400,7 @@ fn compare_socket_fixture_with_native(fixture: &str) {
         .join("tests/fixtures")
         .join(fixture);
     x86_process_entry::compile_static_fixture(&source, &elf, &[]);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .expect("run native x86 network oracle");
@@ -6528,7 +6675,7 @@ fn wait_for_kvm_host_wait(run_id: &str) -> usize {
     let capture_dir = tempfile::tempdir().expect("capture wait enrollment");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let capture = Command::new(&cli)
+        let capture = clean_command(&cli)
             .timeout(Duration::from_secs(2))
             .args(["debug", "capture", "--run-id", run_id, "--output-dir"])
             .arg(capture_dir.path())
@@ -6695,7 +6842,7 @@ fn mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending() {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join("masked-host-term-read");
     compile_assembly_with_flags("x86_signal_host_term_ring.S", &elf, &["-DBLOCK_MASK_READ"]);
-    let mut native = std::process::Command::new(&elf);
+    let mut native = clean_std_command(&elf);
     native.process_group(0);
     signal_read_then_complete(native, None, false);
 
@@ -6797,7 +6944,7 @@ fn mounted_static_x86_signal_handler_read_refreshes_retained_mask() {
         &elf,
         &["-DBLOCK_HANDLER_READ"],
     );
-    signal_handler_read_retains_masked_pending(std::process::Command::new(&elf), None);
+    signal_handler_read_retains_masked_pending(clean_std_command(&elf), None);
 
     let run_dir = tempfile::tempdir().unwrap();
     let (command, run_id) = mounted_run_command(
@@ -6824,7 +6971,7 @@ fn mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read() {
         &elf,
         &["-DBLOCK_RESTART_READ"],
     );
-    let mut native = std::process::Command::new(&elf);
+    let mut native = clean_std_command(&elf);
     native.process_group(0);
     signal_read_then_complete(native, None, true);
 
@@ -6857,7 +7004,7 @@ fn mounted_static_x86_nonrestart_read_nested_fault_keeps_handler_registers() {
         &elf,
         &["-DBLOCK_NESTED_FAULT_READ"],
     );
-    let mut native = std::process::Command::new(&elf);
+    let mut native = clean_std_command(&elf);
     native
         .process_group(0)
         .stdin(Stdio::piped())
@@ -6933,7 +7080,7 @@ fn mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native() {
                 Stdio::null()
             }
         };
-        let mut native = std::process::Command::new(&elf);
+        let mut native = clean_std_command(&elf);
         native
             .process_group(0)
             .stdin(stdin())
@@ -7015,7 +7162,7 @@ fn mounted_static_x86_host_default_signal_to_init_is_dropped_matches_pid_namespa
     if skip_without_kvm() {
         return;
     }
-    let oracle_ns = std::process::Command::new("unshare")
+    let oracle_ns = clean_std_command("unshare")
         .args(["--user", "--map-root-user", "--pid", "--fork", "true"])
         .status()
         .is_ok_and(|status| status.success());
@@ -7038,7 +7185,7 @@ fn mounted_static_x86_host_default_signal_to_init_is_dropped_matches_pid_namespa
         let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
         compile_assembly_with_flags("x86_signal_host_init_default.S", &elf, &flags);
         if oracle_ns {
-            let mut native = std::process::Command::new("unshare");
+            let mut native = clean_std_command("unshare");
             native
                 .args(["--user", "--map-root-user", "--pid", "--fork"])
                 .arg(&elf)
@@ -7105,7 +7252,7 @@ fn mounted_static_x86_signal_group_exit_names_its_custody_dependency() {
     let elf = dir.path().join("group-exit");
     let fixture = "x86_signal_group_exit_dependency.S";
     compile_assembly(fixture, &elf);
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(5))
         .output()
         .unwrap();
@@ -7146,7 +7293,7 @@ fn run_crossing_fixture(
     } else {
         let work = dir.path().join("work");
         std::fs::create_dir(&work).unwrap();
-        let output = Command::new(&elf)
+        let output = clean_command(&elf)
             .current_dir(&work)
             .timeout(Duration::from_secs(5))
             .output()
@@ -7238,7 +7385,7 @@ fn mounted_static_x86_sync_returns_zero() {
     compile_assembly(fixture, &elf);
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .current_dir(&work)
         .timeout(SYNC_ORACLE_BOUND)
         .output()
@@ -7335,7 +7482,7 @@ fn mounted_static_x86_xattr_crossings_in_a_fork_child_refuse_in_ring() {
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let home = dir.path().join("home");
     let census_dir = dir.path().join("census");
-    let load = Command::new(&cli)
+    let load = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .args(["load", "--input", archive.to_str().unwrap()])
@@ -7350,7 +7497,7 @@ fn mounted_static_x86_xattr_crossings_in_a_fork_child_refuse_in_ring() {
         Ok(scope) => format!("{scope}-x86-kvm-xattr-child-test"),
         Err(_) => "x86-kvm-xattr-child-test".to_owned(),
     };
-    let run = Command::new(&cli)
+    let run = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .env("CARRICK_RUN_ID", &scoped_run_id)
@@ -7397,7 +7544,7 @@ fn mounted_static_x86_xattr_crossings_in_a_fork_child_refuse_in_ring() {
     );
     // #2646: the operator view ranks the child's refusal first, by name,
     // without anyone reading the counters by hand.
-    let ranked = Command::new(&cli)
+    let ranked = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .args(["debug", "el1-census", "--refusals"])
         .arg(&census_dir)
@@ -7417,7 +7564,7 @@ fn mounted_static_x86_xattr_crossings_in_a_fork_child_refuse_in_ring() {
         top, "| 1 | removexattr | x86_64 | 197 | 14 | native_child | 2 | 0 | 2 | yes |",
         "{table}"
     );
-    let json = Command::new(&cli)
+    let json = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .args(["debug", "el1-census", "--refusals", "--json"])
         .arg(&census_dir)
@@ -7469,7 +7616,7 @@ fn run_fork_waves(tag: &str, children: u64, waves: u64) -> ForkUntilRefused {
             &define_waves,
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native fork-until-refused oracle");
@@ -7485,7 +7632,7 @@ fn run_fork_waves(tag: &str, children: u64, waves: u64) -> ForkUntilRefused {
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let home = dir.path().join("home");
     let census_dir = dir.path().join("census");
-    let load = Command::new(&cli)
+    let load = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .env("CARRICK_HOME", &home)
         .args(["load", "--input", archive.to_str().unwrap()])
@@ -7500,7 +7647,7 @@ fn run_fork_waves(tag: &str, children: u64, waves: u64) -> ForkUntilRefused {
         Ok(scope) => format!("{scope}-x86-kvm-{tag}"),
         Err(_) => format!("x86-kvm-{tag}"),
     };
-    let run = Command::new(&cli)
+    let run = clean_command(&cli)
         .timeout(Duration::from_secs(60))
         .env("CARRICK_HOME", &home)
         .env("CARRICK_RUN_ID", &scoped_run_id)
@@ -7667,7 +7814,7 @@ fn mounted_static_x86_fork_refusal_names_its_resource() {
             .is_none_or(serde_json::Map::is_empty),
         "the answer carried its stage: {kernel}"
     );
-    let ranked = Command::new(&cli)
+    let ranked = clean_command(&cli)
         .timeout(Duration::from_secs(5))
         .args(["debug", "el1-census", "--refusals"])
         .arg(&census_dir)
@@ -7787,7 +7934,7 @@ fn mounted_static_x86_empty_select_sleep() {
             "-O1",
         ],
     );
-    let native = Command::new(&elf)
+    let native = clean_command(&elf)
         .timeout(Duration::from_secs(10))
         .output()
         .expect("run native empty-select-sleep oracle");
@@ -7839,7 +7986,7 @@ fn mounted_static_x86_root_select_host_descriptors_match_native() {
     // once its wait begins: a select that ran before that saw an idle pipe,
     // and the verdict followed host load.
     let native = output_with_null_stdin(
-        std::process::Command::new(&elf),
+        clean_std_command(&elf),
         Duration::from_secs(10),
         "native root-select-host oracle",
     );
