@@ -3076,6 +3076,20 @@
     },
     {
       "family": "fatal_carrier_fault",
+      "operation": "fatal:spaces::own_record_ordinary_probe",
+      "owner": "carrick_sched_core::spaces::fatal_own_record_ordinary_probe",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "fatal_carrier_fault",
+      "operation": "fatal:spaces::stale_fork_intent",
+      "owner": "carrick_sched_core::spaces::fatal_stale_fork_intent",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "fatal_carrier_fault",
       "operation": "fatal:thread::clear_child_tid",
       "owner": "carrick_thread::thread::RegistryInner::new_clear",
       "lane": "shared",
