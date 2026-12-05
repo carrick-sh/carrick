@@ -22,6 +22,11 @@
 # and host-settlement revents copyout), serving loopback TCP sockets and multi-
 # pipe PollSelector waits without falling through to ENOSYS. Guest semantics
 # and budgets are unchanged.
+# #3668 / #2678: the ARM root's select/pselect6 over zone objects alone (a
+# pipe, eventfd or stream end made in ring, which its borrowed host table has
+# no slot for) is served by this owner; before, the call crossed to the host,
+# which answered EBADF. Every other root set keeps its host route, decided
+# before any effect. Witnesses are bound below; budgets are unchanged.
 schema_version = 1
 id = "kernel.el1.poll-select-owner"
 title = "One readiness owner for zone and mixed waitsets"
@@ -53,6 +58,8 @@ vm_free = [
   "carrick-el1-linux::native_process_runtime::host_test_support::{production_trap_frame_ppoll_retains_completed_output_across_owner_wait,poll_revents_crossing_a_page_retains_partial_copy_and_fault}",
   "carrick-el1-linux::ipc::tests::arm_empty_set_pselect6_and_ppoll_sleep_and_interrupt",
   "carrick-el1-linux::ipc::tests::{production_zone_ppoll_multi_fd_parks_and_dedups_dups,production_zone_ppoll_host_descriptor_stages_readiness_set_ctl}",
+  "carrick-el1-linux::ipc::tests::arm_root_pselect6_over_a_zone_pipe_is_served_in_ring (#3668 ARM production dispatch entry: the root's pselect6 over a ring pipe is served; a closed number and an ownerless caller keep the host route untouched)",
+  "carrick-el1-linux::ipc::tests::zone_only_select_serves_zone_sets_and_leaves_every_other_set_untouched (#3668: a zone-only caller's host, closed, mixed and empty sets leave before any effect; the set owner never hands the carrier its host member)",
 ]
 
 embed = [
@@ -62,6 +69,8 @@ embed = [
   "carrick-vmm-kvm::cpl0_shared_entry::{native_child_pselect6_wakes_on_parent_pipe_write,native_child_pselect6_wakes_on_exec_successor_write,native_exec_child_pselect6_wakes_on_parent_pipe_write,native_child_pselect6_sigmask_holds_a_signal_until_the_wait_ends,native_two_children_pselect6_release_default_pool_capacity}",
   "carrick-vmm-kvm::cpl0_initial_mm::native_child_pselect6_wakes_on_sibling_pipe_write (production CPL0 guest; a ready pipe and a parked pselect6 on that same pipe; the sibling writes only after the test has observed enrollment)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_empty_select_sleep",
+  "carrick-cli::x86_kvm_run::mounted_static_x86_pipe_readiness_timeout_matches_native (#3668: select, pselect6, poll and ppoll with a timeout over a pipe the root holds both ends of, and a closed number's EBADF / POLLNVAL, against the native run)",
+  "carrick-softcpu-aarch64-host::soft_pipe_readiness::soft_root_pipe_readiness_timeouts_match_the_native_oracle (#3668 soft AArch64 production entry: pselect6 and ppoll over the root's ring pipe against the native arm64 run; Linux arm64 host only)",
 ]
 
 [bindings.unresolved]

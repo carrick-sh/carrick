@@ -56,7 +56,9 @@
 //! A host descriptor on any other venue, a nested epoll, a member already
 //! watched by [`carrick_el1_abi::ipc::epoll::MAX_MEMBER_ITEMS`] epolls, or
 //! a host half too large for one record leaves the call unrouted before
-//! any effect.
+//! any effect. A zone-only caller's set (`SelectMembers::ZoneOnly`: the ARM
+//! root, whose host descriptors stay with the host, #3668) never carries a
+//! host member, whatever its venue publishes.
 
 extern crate alloc;
 
@@ -384,6 +386,9 @@ pub(super) struct SetCall {
     /// A pselect6/ppoll mask not yet armed (a slot-wait replay armed it already).
     pub sigmask: Option<u64>,
     pub arg0: u64,
+    /// Which descriptors the caller's set may name: a zone-only caller's
+    /// set never hands the carrier a host member.
+    pub members: super::SelectMembers,
 }
 
 enum Build {
@@ -435,7 +440,7 @@ pub(super) fn serve<E: IpcExecution, M: UserCopy>(
 ) -> IpcServed {
     let region = &venue.region;
     loop {
-        let carrier = frame.accepts_ring_record();
+        let carrier = call.members == super::SelectMembers::Venue && frame.accepts_ring_record();
         let BuiltSet {
             pin,
             epoll,
