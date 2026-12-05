@@ -7703,3 +7703,51 @@ fn retained_park_rerun_returns_the_selection_after_a_release() {
     let resumed = zone.switch_in_full(SLOT, &passes).unwrap();
     assert_eq!(zone.commit_switch_in(SLOT, resumed), None);
 }
+
+/// #3656: a record's `deadline` is its owner's last timed-wait word and
+/// outlives the park it timed, so the census names the timer lease itself.
+/// A timed park shows its serving heap and live ticket; once its timer has
+/// ended it, the record keeps `deadline=Some(..)` but owns no ticket and no
+/// slot heap holds one, which is what an untimed park (a host crossing's
+/// service wait) looks like too.
+#[test]
+fn census_names_each_timed_park_lease_and_no_lease_for_a_stale_deadline() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    let timed = el1_park(&zone, SLOT, 1, 0x1000, 0x5_0000_0123);
+    let mut census = std::string::String::new();
+    zone.write_census(&mut census).unwrap();
+    let raw = timed.raw();
+    assert!(
+        census.contains(&std::format!(
+            "zone record {raw} timer: serving=SlotTimer(SlotId(3)) active=true seq=1 deadline={} live=true",
+            0x5_0000_0123u64
+        )),
+        "{census}"
+    );
+    assert!(census.contains("zone slot 3 timers: len=1"), "{census}");
+    assert_eq!(
+        zone.expire_timer(
+            SLOT,
+            0x5_0000_0123,
+            0xdead_beef,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+            &OwedPasses::new(),
+            &mut WakeEffects::default()
+        ),
+        Ok(true)
+    );
+    let mut ended = std::string::String::new();
+    zone.write_census(&mut ended).unwrap();
+    assert!(
+        ended.contains(&std::format!("deadline=Some({})", 0x5_0000_0123u64)),
+        "the record keeps its owner's deadline word: {ended}"
+    );
+    assert!(
+        !ended.contains(&std::format!("zone record {raw} timer:")),
+        "{ended}"
+    );
+    assert!(!ended.contains(" timers: len="), "{ended}");
+}
