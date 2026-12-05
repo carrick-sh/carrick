@@ -10728,21 +10728,247 @@ fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served()
     );
 }
 
+/// #3623: a stopped sibling that warmed `old_map` owes a shootdown from the
+/// leader's `munmap(old_map)`. Before the sibling reenters, the sender's
+/// request cell is overwritten with a newer generation for a foreign owner
+/// tuple (staging the >2-CPU sender overwrite, since on `CPL0_CPU_COUNT=2`
+/// no third CPU holds another MM for `rendezvous_context`). The debt check
+/// keeps blocking reuse across the overwrite; when the sibling reenters and
+/// serves the newer generation, `service_shootdowns` reloads its current CR3
+/// before acknowledging, so the leader can reclaim `old_map`'s vacated slot
+/// and the sibling's later user-mode load of `old_map` faults with `SIGSEGV`
+/// rather than reading through a stale TLB entry.
+#[test]
+fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+    use carrick_vmm_kvm::cpl0_boot::PhysicalProcessExit;
+
+    let elf = native_exit_fixture("native_overwritten_reuse.S");
+    let (parts, root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let sibling_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let mut leader = factory.claim(0).expect("leader executor");
+    let mut sibling = factory.claim(1).expect("sibling executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+    run_to_marker(&mut leader, task, 1, &factory);
+    factory
+        .fixture_pin_native_thread(sibling_tid, carrick_guest_arch::CpuId::new(1))
+        .expect("pin sibling to peer vCPU");
+
+    // 1. Sibling warms CPU 1's hardware TLB on old_map and stops at forwarded
+    //    write #1 (keeping MM installed on CPU 1 with no context switch on return).
+    let mut write1 = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling warm read and write #1");
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                write1 = Some(exit);
+                break;
+            }
+            exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling setup service")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit before write #1: {other:?}"),
+        }
+    }
+    let write1 = write1.expect("warm sibling stopped at forwarded write #1");
+
+    // 2. Leader unmaps old_map (publishing G1 into requests[0]) and stops at
+    //    marker 2 while sibling is still stopped with unserved debt.
+    run_to_marker(&mut leader, task, 2, &factory);
+    let first_gen = factory.shootdown_rendezvous().expect("first shootdown gen");
+    assert!(first_gen >= 1, "munmap must publish a shootdown request");
+    assert!(
+        factory
+            .fixture_shootdown_served(0, 1)
+            .expect("served before overwrite")
+            < first_gen
+    );
+
+    // 3. Stage the foreign-owner overwrite (G2 > G1) into sender 0's row.
+    let overwritten_gen = factory
+        .fixture_overwrite_shootdown_request(
+            0,
+            0xdead_0000,
+            0x8000_0000_0000_beef,
+            0x7000_0000_0000_cafe,
+        )
+        .expect("stage foreign-owner shootdown overwrite");
+    assert!(overwritten_gen > first_gen);
+
+    // 4. Leader maps mid_map while sibling still owes G2: reuse must stay deferred.
+    let before = factory.live_memslots().expect("memslots before mid_map");
+    run_to_marker(&mut leader, task, 3, &factory);
+    let while_stopped = factory.live_memslots().expect("memslots after mid_map");
+    assert!(
+        while_stopped > before,
+        "overwritten debt must still defer reuse while sibling is stopped: {before} -> {while_stopped}"
+    );
+
+    // 5. Complete write #1 so sibling reenters KVM directly through
+    //    check_user_return_generation -> service_shootdowns (no context switch),
+    //    and pauses at forwarded write #2.
+    assert_eq!(
+        sibling
+            .fixture_idle_peer_write(&write1)
+            .expect("complete sibling write #1"),
+        vec![11]
+    );
+    let mut write2 = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling serves overwritten shootdown to write #2");
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                write2 = Some(exit);
+                break;
+            }
+            exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling intermediate service")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit before write #2: {other:?}"),
+        }
+    }
+    let write2 = write2.expect("sibling stopped at forwarded write #2");
+    assert_eq!(
+        factory
+            .fixture_shootdown_served(0, 1)
+            .expect("served after write #1"),
+        overwritten_gen,
+        "sibling must serve the overwritten generation on reentry"
+    );
+    let last_seen = factory
+        .fixture_last_seen_generation(1)
+        .expect("last_seen_generation after write #1");
+    assert!(
+        last_seen >= overwritten_gen,
+        "service_shootdowns must reload CR3 and advance last_seen_generation across an overwritten tuple: last_seen={last_seen}, overwritten_gen={overwritten_gen}, first_gen={first_gen}, served={}",
+        factory.fixture_shootdown_served(0, 1).unwrap()
+    );
+
+    // 6. Leader maps reuse_map (reclaiming old_map's vacated slot and writing
+    //    0x73) and stops at marker 4.
+    run_to_marker(&mut leader, task, 4, &factory);
+    let after_drain = factory.live_memslots().expect("memslots after reuse_map");
+    assert!(
+        after_drain <= while_stopped,
+        "served sibling permits subsequent same-size slot reuse: {while_stopped} -> {after_drain}"
+    );
+
+    // 7. Complete write #2 so sibling executes its user-mode load of old_map.
+    //    With CR3 reloaded across the overwrite, the load takes a hardware #PF
+    //    into segv_handler (writing marker 77) rather than reading the stale
+    //    TLB entry (marker 92).
+    assert_eq!(
+        sibling
+            .fixture_idle_peer_write(&write2)
+            .expect("complete sibling write #2"),
+        vec![12]
+    );
+    let mut probe_marker = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling stale-VA load");
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                probe_marker = Some(
+                    sibling
+                        .fixture_idle_peer_write(&exit)
+                        .expect("sibling probe marker"),
+                );
+                break;
+            }
+            exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling fault doorbell")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit during stale-VA load: {other:?}"),
+        }
+    }
+    assert_eq!(
+        probe_marker,
+        Some(vec![77]),
+        "sibling reading unmapped old_map after serving overwritten shootdown must fault into SIGSEGV handler (77), not read stale TLB (92); got {probe_marker:?}"
+    );
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(1),
+        || {
+            let exit = sibling
+                .fixture_run_idle_peer()
+                .expect("sibling exit after probe");
+            if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling exit doorbell")
+                        .is_none()
+                );
+            }
+            exit
+        },
+        || false,
+    );
+    let mut process_exit = None;
+    for _ in 0..128 {
+        let exit = leader
+            .fixture_run_loaded(task)
+            .expect("leader final exit")
+            .exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                if let Some(done) = leader
+                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .expect("leader exit doorbell")
+                {
+                    process_exit = Some(done);
+                    break;
+                }
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit: {other:?}"),
+        }
+    }
+    assert_eq!(
+        process_exit,
+        Some(PhysicalProcessExit::Exited(
+            carrick_sched_core::process::TerminationStatus::exited(7)
+        )),
+        "leader must exit 7 after sibling probe; got {process_exit:?}"
+    );
+}
+
 /// #3623: a live sibling's first touch links a page table into the parent
 /// after the fork's census released the editor, while the leader's fork is
 /// stopped at its real stock crossing. Two live vCPUs run the real clone,
 /// mmap, first-touch fault (two owner-grant crossings) and fork
-/// instructions; nothing edits a table by hand. The fork must answer "not
-/// now" and rerun on a fresh census and loan, and the guest's fork must
-/// return a child pid, never ENOMEM.
-///
-/// Today the sibling's grant crossings advance the parent's operation
-/// sequence, so the loaned fork sees a moved parent and its outgrown copy is
-/// the rebase's own "not now" (`RebaseOutgrewLoan`), and this test passes on
-/// main too. The copy's typed `Outgrown` answer covers the unmoved parent:
-/// with the moved check forced off, this interleaving outgrows the census,
-/// the head still reruns, and without `Outgrown -> ParentChanged` the guest
-/// sees -12 (ENOMEM). See the PR's mutant table.
+/// instructions; nothing edits a table by hand. The sibling's grant crossings
+/// advance the parent's operation sequence, so the loaned fork sees a moved
+/// parent whose copy outgrew the census (`ForkError::Outgrown` ->
+/// `MmError::RebaseOutgrewLoan`), reruns on a fresh census and loan, and
+/// returns a child pid, never ENOMEM.
 #[test]
 fn production_fork_reruns_when_a_live_sibling_faults_between_its_census_and_copy() {
     use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;

@@ -2043,6 +2043,37 @@ impl Cpl0Carrier {
             .ok_or_else(|| fail("unknown shootdown CPU"))?;
         Ok(served.load(Ordering::Acquire))
     }
+    /// Stage a foreign-owner overwrite into `sender`'s shootdown request row
+    /// while CPUs are stopped, advancing `next_generation` as a sender on a
+    /// multi-CPU carrier does when publishing a newer shootdown for another MM
+    /// before a stopped member reenters (#3623).
+    #[cfg(feature = "test-fixtures")]
+    pub fn fixture_overwrite_shootdown_request(
+        &self,
+        sender: usize,
+        root: u64,
+        mm_key: u64,
+        owner_generation: u64,
+    ) -> Result<u64, TrapError> {
+        let table: &ShootdownTable = self.metadata(SHOOTDOWN_OFFSET);
+        let request = table
+            .requests
+            .get(sender)
+            .ok_or_else(|| fail("unknown shootdown sender"))?;
+        let generation = table
+            .next_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .checked_add(1)
+            .filter(|generation| *generation != 0)
+            .ok_or_else(|| fail("shootdown generation overflow"))?;
+        request.root.store(root, Ordering::Relaxed);
+        request.mm_key.store(mm_key, Ordering::Relaxed);
+        request
+            .owner_generation
+            .store(owner_generation, Ordering::Relaxed);
+        request.generation.store(generation, Ordering::Release);
+        Ok(generation)
+    }
     /// The installed KVM CPUID capability for the stopped fixture vCPU.
     pub fn has_tsc_deadline(&self, index: usize) -> Result<bool, TrapError> {
         let cpu = self

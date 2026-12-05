@@ -1812,6 +1812,7 @@ surfaces = [
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_legacy_syscalls.S", contract = "kernel.native.namespace-mutation" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_legacy_syscalls.S", contract = "kernel.wait.process-group" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_loader_reopen.S", contract = "kernel.native.host-file-venue" },
+  { path = "crates/carrick-vmm-kvm/tests/fixtures/native_overwritten_reuse.S", contract = "x86.mm.first-touch-drain" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_owed_return_gib.S", contract = "kernel.el1.anonymous-reservations" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_owed_return_retired_holders.S", contract = "kernel.el1.anonymous-reservations" },
   { path = "crates/carrick-vmm-kvm/tests/fixtures/native_owed_return_table_full.S", contract = "kernel.el1.anonymous-reservations" },
