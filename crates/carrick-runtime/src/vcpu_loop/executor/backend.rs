@@ -697,8 +697,22 @@ pub(crate) trait PersistentExecutorFactory: Send + Sync + 'static {
 /// over since its binding record was issued); the successor is the record
 /// the directory just published, at the successor lease's generation.
 pub(crate) struct LoadedExecRetarget<B> {
+    #[cfg_attr(
+        not(all(feature = "platform-linux", target_arch = "x86_64")),
+        allow(
+            dead_code,
+            reason = "only the x86 CPL0 executor keeps a loaded lease generation to check"
+        )
+    )]
     pub(crate) predecessor: ExecutionGeneration,
     pub(crate) successor: Arc<B>,
+    #[cfg_attr(
+        not(all(feature = "platform-linux", target_arch = "x86_64")),
+        allow(
+            dead_code,
+            reason = "only the x86 CPL0 executor keeps a loaded lease generation to follow"
+        )
+    )]
     pub(crate) successor_generation: ExecutionGeneration,
 }
 
