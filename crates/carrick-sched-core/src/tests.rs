@@ -2587,6 +2587,8 @@ fn an_el1_wake_queued_on_the_waker_kicks_an_idle_slot_it_could_not_place_on() {
     // The kicked scan steals it.
     let taken = zone.take_idle_work(OTHER, &OwedPasses::new()).unwrap();
     assert_eq!(taken.record(), woken);
+    let _ = zone.commit_switch_in(OTHER, taken);
+    assert_eq!(zone.counters.el1_steals.load(Ordering::Relaxed), 1);
 }
 
 /// Stealing never takes a home record or a record needing the thief's host
