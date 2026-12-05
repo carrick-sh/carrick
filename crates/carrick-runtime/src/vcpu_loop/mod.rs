@@ -5485,7 +5485,7 @@ pub(crate) mod tests {
             }
         });
         carrick_kernel::el1_zone::with_test_handback_publisher(handback, || {
-            crate::test_host_globals::with_test_zone(zone, || {
+            crate::host_globals_tests::with_test_zone(zone, || {
                 std::thread::scope(|scope| {
                     struct ReleaseOnDrop<'a>(&'a mpsc::SyncSender<()>);
                     impl Drop for ReleaseOnDrop<'_> {

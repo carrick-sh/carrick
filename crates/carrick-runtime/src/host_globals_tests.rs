@@ -89,11 +89,11 @@ fn per_file_counts(needles: &[&str]) -> BTreeMap<String, usize> {
 
 #[test]
 fn test_zone_bindings_and_first_entry_observers_hold_the_host_globals_lease() {
-    let expected = BTreeMap::from([("test_host_globals.rs".to_owned(), 2)]);
+    let expected = BTreeMap::from([("host_globals_tests.rs".to_owned(), 2)]);
     assert_eq!(
         per_file_counts(&[RAW_ZONE_BINDING, RAW_FIRST_ENTRY_SUBSCRIBE]),
         expected,
-        "bind a test zone or a first-entry observer through crate::test_host_globals"
+        "bind a test zone or a first-entry observer through crate::host_globals_tests"
     );
 }
 

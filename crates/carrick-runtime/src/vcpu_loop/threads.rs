@@ -2539,7 +2539,7 @@ mod child_tid_owner_tests {
             carrick_core_abi::EntryMmKey::from_raw(root.shared().mm().id().raw()),
             0x1000,
         );
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             // Before a zone continuation is enrolled, real generic/control
             // wakes still must not offer the native exception to host load.
             scheduler.wake(root.thread().key()).unwrap();
@@ -2651,7 +2651,7 @@ mod child_tid_owner_tests {
             .unwrap();
         drop(queue);
         root.thread().control_slot().bind_zone_record(record);
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             scheduler.settle_runnable(running).unwrap();
             scheduler.wake(root.thread().key()).unwrap();
             scheduler.wake_control(root.thread().key()).unwrap();
@@ -2817,7 +2817,7 @@ mod child_tid_owner_tests {
     #[test]
     fn serial_host_zone_joiner_woken_by_unkeyed_thread_exit() {
         let zone = leaked_zone();
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             let (kernel, root) = clear_kernel(72_610);
             let sibling = clear_sibling(&root);
             let tid = ThreadId::from_kernel_thread_identity(sibling.thread().key().tid.raw());
@@ -2855,7 +2855,7 @@ mod child_tid_owner_tests {
     #[test]
     fn serial_host_zone_joiner_woken_by_unkeyed_terminal_commit() {
         let zone = leaked_zone();
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             let (kernel, root) = clear_kernel(72_620);
             let tid = ThreadId::from_kernel_thread_identity(root.thread().key().tid.raw());
             let registry = Arc::new(ThreadRegistry::new(tid));
@@ -2900,7 +2900,7 @@ mod child_tid_owner_tests {
     #[test]
     fn serial_host_zone_joiner_woken_by_unkeyed_clear_drain() {
         let zone = leaked_zone();
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             let (kernel, root) = clear_kernel(72_630);
             let sibling = clear_sibling(&root);
             sibling.thread().control_slot().set_clear_child_tid(VA);
@@ -2936,7 +2936,7 @@ mod child_tid_owner_tests {
     #[test]
     fn serial_host_zone_cleared_child_tid_is_not_cleared_or_woken_again() {
         let zone = leaked_zone();
-        crate::test_host_globals::with_test_zone(zone, || {
+        crate::host_globals_tests::with_test_zone(zone, || {
             let (kernel, root) = clear_kernel(72_640);
             let sibling = clear_sibling(&root);
             let tid = ThreadId::from_kernel_thread_identity(sibling.thread().key().tid.raw());

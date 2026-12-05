@@ -8982,7 +8982,7 @@ fn serial_host_mixed_queue_progress(compute_in_zone: bool) {
         .unwrap();
     let mut backend = FakeFactory::default().create(&executor).unwrap();
     backend.idle_slot = Some(slot);
-    crate::test_host_globals::with_test_zone(zone, || {
+    crate::host_globals_tests::with_test_zone(zone, || {
         // One owner can be placed in the guest. The other cannot yet:
         // its control authority has not been mapped, so publication retains
         // it in the host fallback queue. Exercise both priority directions.
@@ -9256,7 +9256,7 @@ fn serial_host_captured_service_after_self_affinity_and_futex_wakes_current_idle
         );
         assert!(task.linux.has_pending_host_work());
     }));
-    crate::test_host_globals::with_test_zone(zone, || {
+    crate::host_globals_tests::with_test_zone(zone, || {
         assert!(
             super::next_runnable(&scheduler, &mut backend, &destination, &kick)
                 .unwrap_or_else(|_| panic!("idle entry must succeed"))
@@ -9361,7 +9361,7 @@ fn serial_host_idle_vcpu_root_exit_hands_its_slot_and_terminal_to_the_exact_owne
     };
     let mut backend = factory.create(&idle).unwrap();
     backend.idle_slot = Some(slot);
-    crate::test_host_globals::with_test_zone(zone, || {
+    crate::host_globals_tests::with_test_zone(zone, || {
         let next = super::next_runnable(&scheduler, &mut backend, &idle, &kick);
         assert!(
             matches!(next, Ok(None)),
@@ -10021,7 +10021,7 @@ fn serial_host_zone_service_between_scan_and_idle_enrollment_is_claimed() {
             "host queue cannot find the zone-held row"
         );
     });
-    crate::test_host_globals::with_test_zone(zone, || {
+    crate::host_globals_tests::with_test_zone(zone, || {
         let next = super::next_runnable(&scheduler, &mut backend, &destination, &kick)
             .unwrap_or_else(|_| panic!("next runnable"));
         assert!(
@@ -10161,7 +10161,7 @@ fn serial_host_zone_handback_between_scan_and_idle_enrollment_is_claimed() {
             "host queue cannot find un-adopted zone handback"
         );
     });
-    crate::test_host_globals::with_test_zone(zone, || {
+    crate::host_globals_tests::with_test_zone(zone, || {
         let next = super::next_runnable(&scheduler, &mut backend, &destination, &kick)
             .unwrap_or_else(|_| panic!("next runnable"));
         assert!(
@@ -11150,14 +11150,14 @@ fn first_entry_order(
     let observed = Arc::new(parking_lot::Mutex::new(RetireBeforePublish::default()));
     let subscription = {
         let observed = Arc::clone(&observed);
-        crate::test_host_globals::subscribe_first_entry(Arc::new(move |event| {
+        crate::host_globals_tests::subscribe_first_entry(Arc::new(move |event| {
             observed.lock().observe(event)
         }))
     };
     let registration = scheduler
         .register_executor(Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default()))))
         .unwrap();
-    crate::test_host_globals::with_test_zone(zone, || {
+    crate::host_globals_tests::with_test_zone(zone, || {
         super::probe_zone_runnable(&scheduler, zone, slot, &registration)
             .unwrap_or_else(|_| panic!("{arm:?}: first-entry probe failed"));
     });
