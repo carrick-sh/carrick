@@ -98,15 +98,18 @@ pub trait CarrierCpuIo:
 {
 }
 
+/// The backend's exclusive custody. It holds no armed state of its own: its
+/// arm cell, arm and disarm are the backend's, so one [`carrick_hal::ArmedKick`]
+/// arms and disarms the backend exactly once (#3669).
 pub struct OwnedCpuIo<
     B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>,
->(B, Option<carrick_hal::ArmedKick<B>>);
+>(B);
 
 impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
     OwnedCpuIo<B>
 {
     fn new(backend: B) -> Self {
-        Self(backend, None)
+        Self(backend)
     }
 }
 
@@ -145,33 +148,32 @@ impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = 
     fn write_image(&mut self, image: &X86VcpuSnapshot) -> Result<(), TrapError> {
         self.0.write_image(image)
     }
-    fn run(&mut self, _armed: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
-        // The outer token proves this entry was armed through `arm_run_kick`,
-        // which armed the backend and retained the backend's own token.
-        let Self(backend, inner) = self;
-        let inner = inner.as_ref().ok_or_else(|| {
-            TrapError::Hypervisor("armed entry has no armed physical kick".into())
-        })?;
-        let entry = carrick_hal::vcpu_run::PhysicalRunEntry::current();
-        if entry.shutdown_requested() {
-            // The native run kick is already armed by the physical lane. Its
-            // backend owns the pending-entry cancellation (KVM immediate_exit).
-            carrick_hal::VcpuKickDyn::kick(inner.kick());
+    fn arm_cell(&self) -> &carrick_hal::ArmCell {
+        self.0.arm_cell()
+    }
+    fn run(
+        &mut self,
+        entry: carrick_hal::ArmedEntry<'_, Self::Kick>,
+    ) -> Result<VcpuExit, TrapError> {
+        if carrick_hal::vcpu_run::PhysicalRunEntry::current().shutdown_requested() {
+            // The entry's kick is armed on this backend. Its backend owns the
+            // pending-entry cancellation (KVM immediate_exit).
+            carrick_hal::VcpuKickDyn::kick(entry.kick());
         }
-        backend.run(inner)
+        self.0.run(entry)
     }
     fn complete_pending_io(&mut self) -> Result<(), TrapError> {
         self.0.complete_pending_io()
     }
-    fn arm_run_kick(&mut self, kick: &Self::Kick) -> Result<(), TrapError> {
-        // Retire the previous entry's token before arming: its drop is the
-        // backend disarm, which must not land after the new arm.
-        drop(self.1.take());
-        self.1 = Some(carrick_hal::ArmedKick::arm(&mut self.0, kick)?);
-        Ok(())
+    fn arm_run_kick(
+        &mut self,
+        kick: &Self::Kick,
+        custody: carrick_hal::KickCustody,
+    ) -> Result<(), TrapError> {
+        self.0.arm_run_kick(kick, custody)
     }
-    fn disarm_run_kick(kick: &Self::Kick) {
-        B::disarm_run_kick(kick)
+    fn disarm_run_kick(kick: &Self::Kick, custody: carrick_hal::KickCustody) {
+        B::disarm_run_kick(kick, custody)
     }
     fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
         self.0.physical_slot()
@@ -454,7 +456,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             ));
         }
         let armed = self.arm_unshared_kick()?;
-        let result = self.io.run(&armed).and_then(CarrierRunExit::from_raw);
+        let result = armed.run(&mut self.io).and_then(CarrierRunExit::from_raw);
         drop(armed);
         match result {
             Ok(CarrierRunExit::Kick) => {
@@ -518,7 +520,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         if let Some(debug) = &self.debug {
             debug.phase.store(1, Ordering::Release);
         }
-        let result = self.io.run(armed).and_then(CarrierRunExit::from_raw);
+        let result = armed.run(&mut self.io).and_then(CarrierRunExit::from_raw);
         if let Some(debug) = &self.debug {
             debug.phase.store(
                 if matches!(&result, Ok(CarrierRunExit::Halt)) {
@@ -780,7 +782,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         if let Some(debug) = &self.debug {
             debug.phase.store(1, Ordering::Release);
         }
-        let raw = match self.io.run(armed) {
+        let raw = match armed.run(&mut self.io) {
             Ok(exit) => exit,
             Err(error) => {
                 if let Some(debug) = &self.debug {
@@ -1116,7 +1118,147 @@ pub(crate) mod tests {
             panic!("unused test watchdog")
         }
     }
+    /// One backend's arm ledger: what its kick saw, per backend instance.
+    #[derive(Clone, Default)]
+    struct ArmLedger {
+        armed: Arc<AtomicU64>,
+        disarmed: Arc<AtomicU64>,
+        live: Arc<std::sync::atomic::AtomicBool>,
+        entered_unarmed: Arc<AtomicU64>,
+        entered: Arc<AtomicU64>,
+    }
+    impl carrick_hal::VcpuKickDyn for ArmLedger {
+        fn kick(&self) {}
+    }
+    /// A backend that records its own arm, disarm and entries, wrapped in the
+    /// production [`OwnedCpuIo`] custody the KVM and soft x86 lanes use.
+    struct LedgerIo {
+        arm: carrick_hal::ArmCell,
+        ledger: ArmLedger,
+    }
+    impl carrick_hal::CarrierCpu for LedgerIo {
+        type Image = X86VcpuSnapshot;
+        type Reg = X86Reg;
+        type SysReg = X86SysReg;
+        type Watchdog = UnusedWatchdog;
+        type Kick = ArmLedger;
+        fn for_current_thread_kick() -> Self::Kick {
+            ArmLedger::default()
+        }
+        fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError> {
+            Err(boundary_error("ledger backend has no image"))
+        }
+        fn write_image(&mut self, _: &X86VcpuSnapshot) -> Result<(), TrapError> {
+            Ok(())
+        }
+        fn arm_cell(&self) -> &carrick_hal::ArmCell {
+            &self.arm
+        }
+        fn run(
+            &mut self,
+            _: carrick_hal::ArmedEntry<'_, Self::Kick>,
+        ) -> Result<VcpuExit, TrapError> {
+            self.ledger.entered.fetch_add(1, Ordering::SeqCst);
+            if !self.ledger.live.load(Ordering::SeqCst) {
+                self.ledger.entered_unarmed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(VcpuExit::Kicked)
+        }
+        fn complete_pending_io(&mut self) -> Result<(), TrapError> {
+            Ok(())
+        }
+        fn arm_run_kick(
+            &mut self,
+            kick: &Self::Kick,
+            _: carrick_hal::KickCustody,
+        ) -> Result<(), TrapError> {
+            kick.armed.fetch_add(1, Ordering::SeqCst);
+            kick.live.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn disarm_run_kick(kick: &Self::Kick, _: carrick_hal::KickCustody) {
+            kick.disarmed.fetch_add(1, Ordering::SeqCst);
+            kick.live.store(false, Ordering::SeqCst);
+        }
+        fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
+            None
+        }
+        fn get_reg(&self, _: X86Reg) -> Result<u64, TrapError> {
+            Ok(0)
+        }
+        fn read_sys_reg(&self, _: X86SysReg) -> Result<u64, TrapError> {
+            Ok(0)
+        }
+        fn write_sys_reg(&mut self, _: X86SysReg, _: u64) -> Result<(), TrapError> {
+            Ok(())
+        }
+    }
+    fn ledger_io() -> (OwnedCpuIo<LedgerIo>, ArmLedger) {
+        let ledger = ArmLedger::default();
+        let io = claim_carrier_cpu_io(LedgerIo {
+            arm: carrick_hal::ArmCell::new(),
+            ledger: ledger.clone(),
+        });
+        (io, ledger)
+    }
+
+    /// #3669 P0 1: one arm through the production custody wrapper arms and
+    /// disarms its backend exactly once, and neither a later arm nor the
+    /// wrapper's own drop disarms it again.
+    #[test]
+    fn owned_cpu_io_disarms_its_backend_exactly_once_per_arm() {
+        let (mut owned, ledger) = ledger_io();
+        let armed = carrick_hal::ArmedKick::arm(&mut owned, &ledger).expect("arm");
+        assert!(matches!(armed.run(&mut owned), Ok(VcpuExit::Kicked)));
+        drop(armed);
+        assert_eq!(ledger.armed.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger.disarmed.load(Ordering::SeqCst), 1);
+        let again = carrick_hal::ArmedKick::arm(&mut owned, &ledger).expect("re-arm");
+        assert_eq!(
+            ledger.disarmed.load(Ordering::SeqCst),
+            1,
+            "re-arming must not disarm the backend a second time"
+        );
+        assert!(matches!(again.run(&mut owned), Ok(VcpuExit::Kicked)));
+        drop(again);
+        drop(owned);
+        assert_eq!(ledger.armed.load(Ordering::SeqCst), 2);
+        assert_eq!(ledger.disarmed.load(Ordering::SeqCst), 2);
+        assert_eq!(ledger.entered.load(Ordering::SeqCst), 2);
+        assert_eq!(ledger.entered_unarmed.load(Ordering::SeqCst), 0);
+    }
+
+    /// #3669 P0 1 and 2, the review's probe: after slot 0's token drops,
+    /// slot 1's live token cannot enter slot 0 (it would run disarmed), and
+    /// dropping slot 0 never disarms again behind slot 1's live arm.
+    #[test]
+    fn owned_cpu_io_refuses_another_slots_token_after_its_own_dropped() {
+        let (mut owned0, ledger0) = ledger_io();
+        let (mut owned1, ledger1) = ledger_io();
+        let armed0 = carrick_hal::ArmedKick::arm(&mut owned0, &ledger0).expect("arm 0");
+        let armed1 = carrick_hal::ArmedKick::arm(&mut owned1, &ledger1).expect("arm 1");
+        drop(armed0);
+        assert!(matches!(
+            armed1.run(&mut owned0),
+            Err(TrapError::ArmedKickRefused(
+                carrick_hal::ArmRefusal::ForeignCpu
+            ))
+        ));
+        assert_eq!(ledger0.entered.load(Ordering::SeqCst), 0);
+        drop(owned0);
+        assert_eq!(ledger0.disarmed.load(Ordering::SeqCst), 1);
+        assert!(
+            ledger1.live.load(Ordering::SeqCst),
+            "dropping slot 0 must leave slot 1's arm live"
+        );
+        assert!(matches!(armed1.run(&mut owned1), Ok(VcpuExit::Kicked)));
+        assert_eq!(ledger1.entered_unarmed.load(Ordering::SeqCst), 0);
+        drop(armed1);
+        assert_eq!(ledger1.disarmed.load(Ordering::SeqCst), 1);
+    }
+
     pub(crate) struct TestIo {
+        pub(crate) arm: carrick_hal::ArmCell,
         pub(crate) image: X86VcpuSnapshot,
     }
     impl sealed::Sealed for TestIo {}
@@ -1137,7 +1279,13 @@ pub(crate) mod tests {
             self.image = image.clone();
             Ok(())
         }
-        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
+        fn arm_cell(&self) -> &carrick_hal::ArmCell {
+            &self.arm
+        }
+        fn run(
+            &mut self,
+            _: carrick_hal::ArmedEntry<'_, Self::Kick>,
+        ) -> Result<VcpuExit, TrapError> {
             self.image.gprs[0] = 0xabc;
             Ok(VcpuExit::IoOut {
                 port: carrick_x86::cpl0_entry::FORWARD_PORT,
@@ -1148,12 +1296,16 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
+        fn arm_run_kick(
+            &mut self,
+            _: &Self::Kick,
+            _: carrick_hal::KickCustody,
+        ) -> Result<(), TrapError> {
             // Every entry is armed; the test double has no kick to publish.
             Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {}
+        fn disarm_run_kick(_: &Self::Kick, _: carrick_hal::KickCustody) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
@@ -1240,6 +1392,7 @@ pub(crate) mod tests {
         let a = context(2);
         let b = context(3);
         let mut cpu = CarrierCpu::new(TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
         })
         .unwrap();
@@ -1265,6 +1418,7 @@ pub(crate) mod tests {
     fn run_returns_typed_trap_with_stopped_complete_task_image() {
         let a = context(2);
         let mut cpu = CarrierCpu::new(TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
         })
         .unwrap();
@@ -1283,6 +1437,7 @@ pub(crate) mod tests {
         cpu.audit_idle().unwrap();
     }
     struct ChildRetireIo {
+        arm: carrick_hal::ArmCell,
         image: X86VcpuSnapshot,
         child_image: X86VcpuSnapshot,
         port: u16,
@@ -1305,7 +1460,13 @@ pub(crate) mod tests {
             self.image = image.clone();
             Ok(())
         }
-        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
+        fn arm_cell(&self) -> &carrick_hal::ArmCell {
+            &self.arm
+        }
+        fn run(
+            &mut self,
+            _: carrick_hal::ArmedEntry<'_, Self::Kick>,
+        ) -> Result<VcpuExit, TrapError> {
             self.image = self.child_image.clone();
             if self.port == 0 {
                 return Ok(VcpuExit::Kicked);
@@ -1324,12 +1485,16 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
+        fn arm_run_kick(
+            &mut self,
+            _: &Self::Kick,
+            _: carrick_hal::KickCustody,
+        ) -> Result<(), TrapError> {
             // Every entry is armed; the test double has no kick to publish.
             Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {}
+        fn disarm_run_kick(_: &Self::Kick, _: carrick_hal::KickCustody) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
@@ -1357,6 +1522,7 @@ pub(crate) mod tests {
         let root = context(1);
         let child = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: child.hardware_image(),
             port: 0,
@@ -1384,6 +1550,7 @@ pub(crate) mod tests {
         let root = context(1);
         let retired = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: retired.hardware_image(),
             port: 0,
@@ -1407,6 +1574,7 @@ pub(crate) mod tests {
         let root = context(1);
         let child = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: child.hardware_image(),
             port: carrick_x86::cpl0_entry::OWNER_GRANT_PORT,
@@ -1429,6 +1597,7 @@ pub(crate) mod tests {
         let root = context(1);
         let maintenance = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: maintenance.hardware_image(),
             port: carrick_x86::cpl0_entry::WORK_PORT,
@@ -1452,6 +1621,7 @@ pub(crate) mod tests {
         let root = context(1);
         let maintenance = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: maintenance.hardware_image(),
             port: carrick_core_abi::NATIVE_RUN_FAILURE_PORT,
@@ -1477,6 +1647,7 @@ pub(crate) mod tests {
         maintenance_image.rip = 0xffff_ffff_8010_8539;
         let maintenance_root = RootGpa::page_aligned(FrameGpa::new(maintenance_image.cr3)).unwrap();
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: maintenance_image,
             port: 0,
@@ -1501,6 +1672,7 @@ pub(crate) mod tests {
         let root = context(1);
         let maintenance = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: maintenance.hardware_image(),
             port: carrick_x86::cpl0_entry::OWNER_GRANT_PORT,
@@ -1521,6 +1693,7 @@ pub(crate) mod tests {
         let root = context(1);
         let child = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: child.hardware_image(),
             port: carrick_x86::cpl0_entry::OWNER_GRANT_PORT,
@@ -1541,6 +1714,7 @@ pub(crate) mod tests {
         let child = context(2);
         let child_root = child.binding().context().root;
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
             child_image: child.hardware_image(),
             port: carrick_el1_abi::NATIVE_CHILD_RETIRE_PORT,
@@ -1567,6 +1741,7 @@ pub(crate) mod tests {
         let root = context(1);
         let unregistered_child = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
             child_image: unregistered_child.hardware_image(),
             port: carrick_el1_abi::NATIVE_CHILD_RETIRE_PORT,
@@ -1586,6 +1761,7 @@ pub(crate) mod tests {
         let root = context(2);
         let root_gpa = root.binding().context().root;
         let mut cpu = CarrierCpu::new(TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
         })
         .unwrap();
@@ -1619,10 +1795,12 @@ pub(crate) mod tests {
         );
         let shared = CarrierRootBinding::issued(predecessor);
         let mut loaded = CarrierCpu::new(TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
         })
         .unwrap();
         let mut peer = CarrierCpu::new(TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
         })
         .unwrap();
@@ -1682,6 +1860,7 @@ pub(crate) mod tests {
         };
         let successor = GuestArchBinding::x86(predecessor.task(), successor_context);
         let mut cpu = CarrierCpu::new(TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
         })
         .unwrap();
@@ -1725,6 +1904,7 @@ pub(crate) mod tests {
         let root = context(1);
         let unregistered_child = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
             child_image: unregistered_child.hardware_image(),
             port: carrick_x86::cpl0_entry::FORWARD_PORT,
@@ -1744,6 +1924,7 @@ pub(crate) mod tests {
         let child1 = context(2);
         let child1_root = child1.binding().context().root;
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
             child_image: child1.hardware_image(),
             port: carrick_el1_abi::NATIVE_CHILD_RETIRE_PORT,
@@ -1768,6 +1949,7 @@ pub(crate) mod tests {
         // Register child2 reusing child1_root with distinct task identity
         let child2 = context_with_root(3, child1_root);
         let mut cpu2 = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
             child_image: child2.hardware_image(),
             port: carrick_el1_abi::NATIVE_CHILD_RETIRE_PORT,
@@ -1787,6 +1969,7 @@ pub(crate) mod tests {
         let issued = carrick_el1_abi::EntryTaskKey::from_raw(21_954);
         let mut owner = CarrierCpu::new_with_children(
             TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context(1).hardware_image(),
             },
             bindings.clone(),
@@ -1794,6 +1977,7 @@ pub(crate) mod tests {
         .unwrap();
         let peer = CarrierCpu::new_with_children(
             TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context(1).hardware_image(),
             },
             bindings,
@@ -1830,6 +2014,7 @@ pub(crate) mod tests {
         let root = context(1);
         let child = context(2);
         let mut cpu = CarrierCpu::new(TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
         })
         .unwrap();
@@ -1858,6 +2043,7 @@ pub(crate) mod tests {
         let bindings = CarrierChildBindings::default();
         let mut peer = CarrierCpu::new_with_children(
             TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: root.hardware_image(),
             },
             bindings.clone(),
@@ -1865,6 +2051,7 @@ pub(crate) mod tests {
         .unwrap();
         let mut cpu = CarrierCpu::new_with_children(
             ChildRetireIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: root.hardware_image(),
                 child_image: child.hardware_image(),
                 port: carrick_x86::cpl0_entry::OWNER_GRANT_PORT,
@@ -1887,6 +2074,7 @@ pub(crate) mod tests {
         let root = context(1);
         let child = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: child.hardware_image(),
             port: carrick_x86::FAULT_DOORBELL_PORT,
@@ -1904,6 +2092,7 @@ pub(crate) mod tests {
         let root = context(1);
         let child = context(2);
         let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
             image: root.hardware_image(),
             child_image: child.hardware_image(),
             port: carrick_x86::FAULT_DOORBELL_PORT,
@@ -1916,6 +2105,7 @@ pub(crate) mod tests {
     }
 
     struct PendingIo {
+        arm: carrick_hal::ArmCell,
         image: X86VcpuSnapshot,
         pending: bool,
         completions: Arc<AtomicUsize>,
@@ -1941,7 +2131,13 @@ pub(crate) mod tests {
             self.image = image.clone();
             Ok(())
         }
-        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
+        fn arm_cell(&self) -> &carrick_hal::ArmCell {
+            &self.arm
+        }
+        fn run(
+            &mut self,
+            _: carrick_hal::ArmedEntry<'_, Self::Kick>,
+        ) -> Result<VcpuExit, TrapError> {
             self.pending = true;
             Ok(VcpuExit::IoOut {
                 port: carrick_x86::cpl0_entry::FORWARD_PORT,
@@ -1958,12 +2154,16 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
+        fn arm_run_kick(
+            &mut self,
+            _: &Self::Kick,
+            _: carrick_hal::KickCustody,
+        ) -> Result<(), TrapError> {
             // Every entry is armed; the test double has no kick to publish.
             Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {}
+        fn disarm_run_kick(_: &Self::Kick, _: carrick_hal::KickCustody) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
@@ -1992,6 +2192,7 @@ pub(crate) mod tests {
         let b = context(3);
         let completions = Arc::new(AtomicUsize::new(0));
         let mut cpu = CarrierCpu::new(PendingIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
             pending: false,
             completions: Arc::clone(&completions),
@@ -2025,6 +2226,7 @@ pub(crate) mod tests {
         let a = context(2);
         let b = context(3);
         let mut cpu = CarrierCpu::new(TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
         })
         .unwrap();
@@ -2044,6 +2246,7 @@ pub(crate) mod tests {
     fn save_captures_live_register_and_vector_changes() {
         let a = context(2);
         let mut cpu = CarrierCpu::new(TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context(1).hardware_image(),
         })
         .unwrap();
@@ -2066,6 +2269,7 @@ pub(crate) mod tests {
         ] {
             let a = context(2);
             let mut cpu = CarrierCpu::new(TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context(1).hardware_image(),
             })
             .unwrap();
@@ -2097,6 +2301,7 @@ pub(crate) mod tests {
         }
     }
     struct ReadFaultIo {
+        arm: carrick_hal::ArmCell,
         image: X86VcpuSnapshot,
         calls: Arc<IoCalls>,
         fail_read: usize,
@@ -2104,6 +2309,7 @@ pub(crate) mod tests {
     impl ReadFaultIo {
         fn new(fail_read: usize) -> Self {
             Self {
+                arm: carrick_hal::ArmCell::new(),
                 image: context(1).hardware_image(),
                 calls: Arc::default(),
                 fail_read,
@@ -2133,19 +2339,29 @@ pub(crate) mod tests {
             self.image = image.clone();
             Ok(())
         }
-        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
+        fn arm_cell(&self) -> &carrick_hal::ArmCell {
+            &self.arm
+        }
+        fn run(
+            &mut self,
+            _: carrick_hal::ArmedEntry<'_, Self::Kick>,
+        ) -> Result<VcpuExit, TrapError> {
             Err(boundary_error("read-fault test driver cannot run"))
         }
         fn complete_pending_io(&mut self) -> Result<(), TrapError> {
             Err(boundary_error("read-fault test driver cannot complete IO"))
         }
 
-        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
+        fn arm_run_kick(
+            &mut self,
+            _: &Self::Kick,
+            _: carrick_hal::KickCustody,
+        ) -> Result<(), TrapError> {
             // Every entry is armed; the test double has no kick to publish.
             Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {}
+        fn disarm_run_kick(_: &Self::Kick, _: carrick_hal::KickCustody) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
@@ -2289,6 +2505,7 @@ pub(crate) mod tests {
     }
 
     struct FaultIo {
+        arm: carrick_hal::ArmCell,
         image: X86VcpuSnapshot,
         writes: usize,
         corrupt_on: usize,
@@ -2322,7 +2539,13 @@ pub(crate) mod tests {
             }
             Ok(())
         }
-        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
+        fn arm_cell(&self) -> &carrick_hal::ArmCell {
+            &self.arm
+        }
+        fn run(
+            &mut self,
+            _: carrick_hal::ArmedEntry<'_, Self::Kick>,
+        ) -> Result<VcpuExit, TrapError> {
             Err(boundary_error("restore-fault test driver cannot run"))
         }
         fn complete_pending_io(&mut self) -> Result<(), TrapError> {
@@ -2331,12 +2554,16 @@ pub(crate) mod tests {
             ))
         }
 
-        fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
+        fn arm_run_kick(
+            &mut self,
+            _: &Self::Kick,
+            _: carrick_hal::KickCustody,
+        ) -> Result<(), TrapError> {
             // Every entry is armed; the test double has no kick to publish.
             Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {}
+        fn disarm_run_kick(_: &Self::Kick, _: carrick_hal::KickCustody) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
@@ -2365,6 +2592,7 @@ pub(crate) mod tests {
             for field in 0..5 {
                 let a = context(2);
                 let mut cpu = CarrierCpu::new(FaultIo {
+                    arm: carrick_hal::ArmCell::new(),
                     image: context(1).hardware_image(),
                     writes: 0,
                     corrupt_on,

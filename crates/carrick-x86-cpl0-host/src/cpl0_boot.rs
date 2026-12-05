@@ -1752,6 +1752,7 @@ mod forward_execution_tests {
                 .unwrap();
             let root_binding = root_state.binding();
             let cpu = CarrierCpu::new(TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: root_state.hardware_image(),
             })
             .unwrap();
@@ -1898,6 +1899,7 @@ mod forward_execution_tests {
             cr3_root: RootGpa,
         ) -> Result<ForwardExecution, TrapError> {
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, cr3_root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -1956,7 +1958,10 @@ mod forward_execution_tests {
         }
         let mut image = context_with_root(1, maintenance_root).hardware_image();
         image.gprs[carrick_x86::X86Reg::Rax as usize] = stack_va;
-        let mut lease_io = TestIo { image };
+        let mut lease_io = TestIo {
+            arm: carrick_hal::ArmCell::new(),
+            image,
+        };
         let lease = StoppedCpuLease {
             cpu: cpu_id,
             io: &mut lease_io,
@@ -1971,7 +1976,10 @@ mod forward_execution_tests {
         let unregistered_root = RootGpa::page_aligned(FrameGpa::new(0xc000)).unwrap();
         let mut bad_image = context_with_root(1, unregistered_root).hardware_image();
         bad_image.gprs[carrick_x86::X86Reg::Rax as usize] = stack_va;
-        let mut bad_io = TestIo { image: bad_image };
+        let mut bad_io = TestIo {
+            arm: carrick_hal::ArmCell::new(),
+            image: bad_image,
+        };
         let bad_lease = StoppedCpuLease {
             cpu: cpu_id,
             io: &mut bad_io,
@@ -2121,7 +2129,10 @@ mod forward_execution_tests {
         image.gprs[carrick_x86::X86Reg::Rax as usize] = 0;
         image.gprs[carrick_x86::X86Reg::Rdi as usize] = fault_va;
         image.cr3 = 0x2000;
-        let mut lease_io = TestIo { image };
+        let mut lease_io = TestIo {
+            arm: carrick_hal::ArmCell::new(),
+            image,
+        };
         let lease = StoppedCpuLease {
             cpu: cpu_id,
             io: &mut lease_io,
@@ -2846,6 +2857,7 @@ mod forward_execution_tests {
         fx.custody.0._vm.write(pod_gpa, &bytes).unwrap();
         {
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -2888,6 +2900,7 @@ mod forward_execution_tests {
         fx.custody.0._vm.write(pod_gpa, &bytes).unwrap();
         {
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -2919,6 +2932,7 @@ mod forward_execution_tests {
         fx.custody.0._vm.write(pod_gpa, &bytes).unwrap();
         {
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -2962,6 +2976,7 @@ mod forward_execution_tests {
         fx.custody.0._vm.vm().fail_region_call(1);
         {
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -3114,6 +3129,7 @@ mod forward_execution_tests {
                 fx.custody.0._vm.write(pod_gpa, &bytes).unwrap();
                 {
                     let mut io = TestIo {
+                        arm: carrick_hal::ArmCell::new(),
                         image: context_with_root(1, root).hardware_image(),
                     };
                     let lease = StoppedCpuLease {
@@ -3145,6 +3161,7 @@ mod forward_execution_tests {
                 fx.custody.0._vm.write(pod_gpa, &bytes).unwrap();
                 {
                     let mut io = TestIo {
+                        arm: carrick_hal::ArmCell::new(),
                         image: context_with_root(1, root).hardware_image(),
                     };
                     let lease = StoppedCpuLease {
@@ -3178,6 +3195,7 @@ mod forward_execution_tests {
             .unwrap();
             fx.custody.0._vm.write(pod_gpa, &bytes).unwrap();
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -3395,6 +3413,7 @@ mod forward_execution_tests {
         fx.custody.0._vm.write(pod_gpa, &bytes).unwrap();
         {
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -3569,6 +3588,7 @@ mod forward_execution_tests {
         // claim takes the selection from the reply and hands back its file
         // to read outside carrier custody, then finishes from that selection.
         let mut io = TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context_with_root(1, root).hardware_image(),
         };
         let lease = StoppedCpuLease {
@@ -3767,6 +3787,7 @@ mod forward_execution_tests {
         fx.custody.0._vm.write(pod_gpa, &emfile_bytes).unwrap();
         {
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -3800,6 +3821,7 @@ mod forward_execution_tests {
         fx.custody.0._vm.write(pod_gpa, &ok_bytes).unwrap();
         {
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -3934,6 +3956,7 @@ mod forward_execution_tests {
                 .publish(ServiceSelector::from(_req.identity))
                 .unwrap();
             let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
                 image: context_with_root(1, root).hardware_image(),
             };
             let lease = StoppedCpuLease {
@@ -4115,6 +4138,7 @@ mod forward_execution_tests {
             .publish(ServiceSelector::from(declined_req.identity))
             .unwrap();
         let mut io = TestIo {
+            arm: carrick_hal::ArmCell::new(),
             image: context_with_root(1, root).hardware_image(),
         };
         let lease = StoppedCpuLease {

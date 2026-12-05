@@ -544,6 +544,10 @@ pub enum TrapError {
     },
     #[error("hypervisor operation failed: {0}")]
     Hypervisor(String),
+    /// An [`crate::ArmedKick`] refused to arm or enter its CPU: the entry
+    /// would have run with its kick unarmed (#3669).
+    #[error("armed kick refused: {0:?}")]
+    ArmedKickRefused(crate::carrier::ArmRefusal),
     /// The signal frame could not be written to the guest's user stack. Linux
     /// `force_sigsegv()`s: the whole guest thread-group dies by SIGSEGV (exit
     /// 139). Signal-delivery callers map this to a term_signal=SIGSEGV

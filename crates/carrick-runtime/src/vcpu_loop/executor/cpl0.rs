@@ -1754,6 +1754,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
                     .fetch_add(1, Ordering::AcqRel)
                     .checked_add(1)
                     .ok_or_else(|| TrapError::Hypervisor("KVM total exit count overflow".into()))?;
+                // The record's later words are separate entries, each armed
+                // on its own: retire the idle arm first, because the CPU holds
+                // one live arm at a time.
+                self.idle_armed = None;
                 let record = self.physical.capture_idle_peer_fault_record(first)?;
                 self.publish_exit(InitialProcessExit::Fault {
                     record,

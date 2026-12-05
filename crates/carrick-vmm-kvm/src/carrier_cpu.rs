@@ -22,6 +22,8 @@ pub struct KvmCpuBackend {
     layout: BringupLayout,
     production_run: Option<crate::cpl0_boot::ProductionRunContext>,
     production_static: Option<ProductionCpuStatic>,
+    /// Binds each `ArmedKick` to this vCPU (#3669).
+    arm: carrick_hal::ArmCell,
 }
 
 impl carrick_hal::CarrierCpu for KvmCpuBackend {
@@ -75,7 +77,11 @@ impl carrick_hal::CarrierCpu for KvmCpuBackend {
         Ok(())
     }
 
-    fn run(&mut self, _armed: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
+    fn arm_cell(&self) -> &carrick_hal::ArmCell {
+        &self.arm
+    }
+
+    fn run(&mut self, _: carrick_hal::ArmedEntry<'_, Self::Kick>) -> Result<VcpuExit, TrapError> {
         if let Some(context) = &self.production_run {
             context.run(&mut self.vcpu)
         } else {
@@ -89,12 +95,16 @@ impl carrick_hal::CarrierCpu for KvmCpuBackend {
             .map_err(|error| TrapError::Hypervisor(format!("KVM pending IO: {error}")))
     }
 
-    fn arm_run_kick(&mut self, kick: &Self::Kick) -> Result<(), TrapError> {
+    fn arm_run_kick(
+        &mut self,
+        kick: &Self::Kick,
+        _: carrick_hal::KickCustody,
+    ) -> Result<(), TrapError> {
         self.vcpu.run_map().arm_kick(kick);
         Ok(())
     }
 
-    fn disarm_run_kick(kick: &Self::Kick) {
+    fn disarm_run_kick(kick: &Self::Kick, _: carrick_hal::KickCustody) {
         kick.disarm_run();
     }
 
@@ -181,6 +191,7 @@ impl KvmCarrierCpu {
             layout,
             production_run: None,
             production_static: None,
+            arm: carrick_hal::ArmCell::new(),
         }))
     }
 
@@ -216,6 +227,7 @@ impl KvmCarrierCpu {
                 layout,
                 production_run: Some(production_run),
                 production_static: Some(static_state),
+                arm: carrick_hal::ArmCell::new(),
             }),
             child_bindings,
             Some(maintenance_root),
