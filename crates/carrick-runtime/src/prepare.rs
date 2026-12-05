@@ -837,7 +837,7 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
     max_traps: usize,
     lane_exit_budgets: Option<(usize, usize)>,
     #[cfg(feature = "kvm-pool-test-control")] test_control: Cpl0PoolTestControl<
-        <C::CpuIo as carrick_x86_cpl0_host::carrier_cpu::CarrierCpuBackend>::KickHandle,
+        <C::CpuIo as carrick_hal::CarrierCpu>::Kick,
     >,
 ) -> Result<Cpl0RootPool<C::CpuIo, C::Memory>, RuntimeError> {
     use crate::vcpu_loop::executor;
@@ -1154,7 +1154,7 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
     debug_server: Option<PreparedKvmDebugServer>,
     kernel_stats: Option<carrick_vmm_kvm::kvm::CarrierKernelStats>,
     #[cfg(feature = "kvm-pool-test-control")] test_control: Cpl0PoolTestControl<
-        <C::CpuIo as carrick_x86_cpl0_host::carrier_cpu::CarrierCpuBackend>::KickHandle,
+        <C::CpuIo as carrick_hal::CarrierCpu>::Kick,
     >,
     lane_exit_budgets: Option<(usize, usize)>,
 ) -> PreparedCpl0PoolResult<C> {
