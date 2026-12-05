@@ -2617,7 +2617,7 @@ fn root_exec_after_preemptions(test: &str, shape: RootExecPreemptionShape) {
                 // Every other loaded entry is a real preemption: the lane
                 // settles the running lease as its runnable successor
                 // generation and claims it again.
-                if preempted.fetch_add(1, Ordering::AcqRel) % 2 == 0 {
+                if preempted.fetch_add(1, Ordering::AcqRel).is_multiple_of(2) {
                     need_resched.store(true, Ordering::Release);
                 }
             },
