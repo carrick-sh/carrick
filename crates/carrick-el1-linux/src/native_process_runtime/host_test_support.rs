@@ -3920,8 +3920,8 @@ fn add_signal_sibling_with_generation<C: ProcessContext + 'static>(
 }
 
 #[cfg(test)]
-fn park_anonymous_sibling(
-    fixture: &NativeSignalFixture,
+fn park_anonymous_sibling<C: ProcessContext + 'static>(
+    fixture: &NativeSignalFixture<C>,
     sibling: &ExecSibling,
 ) -> carrick_sched_core::object_wait::ObjectWaitKey {
     park_anonymous_sibling_on(
@@ -3932,8 +3932,8 @@ fn park_anonymous_sibling(
 }
 
 #[cfg(test)]
-fn park_anonymous_sibling_on(
-    fixture: &NativeSignalFixture,
+fn park_anonymous_sibling_on<C: ProcessContext + 'static>(
+    fixture: &NativeSignalFixture<C>,
     sibling: &ExecSibling,
     cause: carrick_sched_core::spaces::notification::SpaceWaitCause,
 ) -> carrick_sched_core::object_wait::ObjectWaitKey {
@@ -3980,7 +3980,8 @@ fn park_anonymous_sibling_on(
                         .or_else(|| fixture.zone.slot(sibling.slot).host_record())
                         .ok_or(ObjectWaitError::Stale)?;
                     // SAFETY: this fixture owns the selected sibling record until park publishes.
-                    *unsafe { fixture.zone.record(record).ctx_mut() } = words(fixture.address);
+                    *unsafe { fixture.zone.record(record).ctx_mut() } =
+                        (fixture.make_words)(fixture.address);
                     Ok((record, false))
                 },
             );
@@ -4708,6 +4709,390 @@ mod anonymous_wait_cancellation_tests {
             saved.syscall_return()
         );
         assert!(!retained.has_adapter_operation());
+    }
+
+    /// #3653: a sibling woken from an anonymous-edit park holds its replay
+    /// token until its call replays. When a sibling's `exit_group` closes the
+    /// process first, the woken member's next selection retires it through
+    /// `resume_checkpoint` -> `retire_closing_member` instead of replaying,
+    /// so the closing lane owns that token. Before, nothing took it: the
+    /// terminal release requeued the record as a pending operation and the
+    /// run quarantined ("native process quarantined").
+    #[test]
+    fn exit_group_retires_a_woken_anonymous_edit_member_without_quarantine() {
+        woken_anonymous_edit_member_retires_on_close::<
+            ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(words);
+    }
+
+    /// The same close on the ARM lane's context and MMU.
+    #[test]
+    fn arm_exit_group_retires_a_woken_anonymous_edit_member_without_quarantine() {
+        woken_anonymous_edit_member_retires_on_close::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words);
+    }
+
+    fn woken_anonymous_edit_member_retires_on_close<
+        C: ProcessContext + 'static,
+        B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+    >(
+        make_words: fn(AddressContext<RootGpa>) -> C,
+    ) {
+        let fixture = native_exec_fixture_for::<C, B>(make_words);
+        let sibling = add_signal_sibling(&fixture, None, false);
+        let key = park_anonymous_sibling(&fixture, &sibling);
+        fixture
+            .zone
+            .object_wait_with_completion(key, &carrick_sched_core::ShortLockSpin, &|effects| {
+                crate::sched::object_wait::deliver_completion(fixture.zone, sibling.slot, effects)
+            })
+            .unwrap()
+            .notify_object(sibling.slot, &mut Default::default())
+            .unwrap();
+        let woken = fixture.zone.record(sibling.record.id);
+        assert_eq!(
+            woken.object_operation_kind(),
+            Some(carrick_sched_core::object_wait::OperationKind::AnonymousEdit),
+            "the woken member keeps its replay token until it replays"
+        );
+        {
+            let source = BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            };
+            let mut service = fixture.service();
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    fixture.task,
+                    fixture.address,
+                    &make_words(fixture.address),
+                    &mut service,
+                )
+                .unwrap();
+            let _ = entry.exit_group(23);
+            assert!(entry.take_run_failure().is_none());
+        }
+        if fixture.zone.live(sibling.record).is_none() {
+            panic!("the woken member must still be selectable after the close");
+        }
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in(sibling.slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap(),
+            sibling.record.id
+        );
+        // SAFETY: the production scheduler selected this exact sibling record.
+        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+            .unwrap()
+            .words;
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: sibling.slot,
+        };
+        let mut service = fixture.service();
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                sibling.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
+        // Before: `release_current_with` requeued the record as a pending
+        // operation, `retire_zone_current` refused, and the lane left through
+        // `run_failed(NativeQuarantined)`.
+        assert!(
+            resumed.is_ok(),
+            "the closing member must retire, not quarantine: {:?}",
+            resumed.err()
+        );
+        assert!(entry.take_run_failure().is_none());
+        assert!(
+            fixture.zone.live(sibling.record).is_none(),
+            "the retired member's record is not requeued"
+        );
+    }
+
+    /// How a thread holding an unlinked anonymous-edit replay token leaves
+    /// (#3655 round 2). Each reaches the terminal release by a different
+    /// production entry, none through `settle_closing_slot`.
+    #[derive(Clone, Copy, Debug)]
+    enum ReplayTokenExit {
+        /// A losing close member: the leader's `exit_group` won, and the
+        /// woken member then takes a fatal signal (`exit_with_signal`
+        /// -> `park_pending_exit`'s `!is_owner` branch).
+        LosingFatalSignal,
+        /// The same losing member calling `exit_group` itself.
+        LosingExitGroup,
+        /// The sole thread, interrupted by a fatal signal (`cancel_service`
+        /// with `Handback::Signal`), resumes and is killed by it
+        /// (`exit_with_signal` -> `exit_with_status` ->
+        /// `retire_caller_zone_current`).
+        SoleFatalSignal,
+        /// The sole thread's caught-signal handler borrows the parked call
+        /// and calls `_exit` (`exit_group`) instead of returning.
+        SoleCaughtHandlerExit,
+    }
+
+    #[test]
+    fn losing_member_fatal_signal_retires_its_replay_token() {
+        replay_token_exit::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+            words,
+            ReplayTokenExit::LosingFatalSignal,
+        );
+    }
+
+    #[test]
+    fn arm_losing_member_fatal_signal_retires_its_replay_token() {
+        replay_token_exit::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words, ReplayTokenExit::LosingFatalSignal);
+    }
+
+    #[test]
+    fn losing_member_exit_group_retires_its_replay_token() {
+        replay_token_exit::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+            words,
+            ReplayTokenExit::LosingExitGroup,
+        );
+    }
+
+    #[test]
+    fn arm_losing_member_exit_group_retires_its_replay_token() {
+        replay_token_exit::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words, ReplayTokenExit::LosingExitGroup);
+    }
+
+    #[test]
+    fn sole_thread_fatal_signal_retires_its_replay_token() {
+        replay_token_exit::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+            words,
+            ReplayTokenExit::SoleFatalSignal,
+        );
+    }
+
+    #[test]
+    fn arm_sole_thread_fatal_signal_retires_its_replay_token() {
+        replay_token_exit::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words, ReplayTokenExit::SoleFatalSignal);
+    }
+
+    #[test]
+    fn caught_handler_exit_retires_its_replay_token() {
+        replay_token_exit::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+            words,
+            ReplayTokenExit::SoleCaughtHandlerExit,
+        );
+    }
+
+    #[test]
+    fn arm_caught_handler_exit_retires_its_replay_token() {
+        replay_token_exit::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words, ReplayTokenExit::SoleCaughtHandlerExit);
+    }
+
+    fn replay_token_exit<
+        C: ProcessContext + 'static,
+        B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+    >(
+        make_words: fn(AddressContext<RootGpa>) -> C,
+        how: ReplayTokenExit,
+    ) {
+        use carrick_signal_core::policy::Signal;
+        let fixture = native_exec_fixture_for::<C, B>(make_words);
+        macro_rules! enter {
+            ($slot:expr, $task:expr, $saved:expr, $service:expr $(,)?) => {
+                fixture
+                    .runtime
+                    .enter_registered(
+                        fixture.registry,
+                        BornInZoneSource {
+                            zone: fixture.zone,
+                            slot: $slot,
+                        },
+                        $task,
+                        fixture.address,
+                        $saved,
+                        $service,
+                    )
+                    .unwrap()
+            };
+        }
+        let sole = matches!(
+            how,
+            ReplayTokenExit::SoleFatalSignal | ReplayTokenExit::SoleCaughtHandlerExit
+        );
+        let signal = match how {
+            ReplayTokenExit::SoleCaughtHandlerExit => {
+                use carrick_personality_linux::signal::ProcessSignals;
+                let mut service = fixture.service();
+                let mut entry = enter!(
+                    fixture.slot,
+                    fixture.task,
+                    &make_words(fixture.address),
+                    &mut service,
+                );
+                entry
+                    .rt_sigaction(
+                        Signal::from_number(2).unwrap(),
+                        Some(carrick_signal_core::policy::Action {
+                            disposition: carrick_signal_core::policy::Disposition::Handler(
+                                carrick_signal_core::policy::HandlerAddress(0x7000),
+                            ),
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                Some(Signal::from_number(2).unwrap())
+            }
+            ReplayTokenExit::SoleFatalSignal => Some(Signal::from_number(15).unwrap()),
+            ReplayTokenExit::LosingFatalSignal | ReplayTokenExit::LosingExitGroup => None,
+        };
+        // The thread that holds the token: the leader itself when it is the
+        // process's only thread, else a sibling.
+        let member = if sole {
+            ExecSibling {
+                task: fixture.task,
+                control: fixture.control,
+                slot: fixture.slot,
+                record: fixture.record,
+                service_ticket: None,
+            }
+        } else {
+            add_signal_sibling(&fixture, None, false)
+        };
+        let key = park_anonymous_sibling(&fixture, &member);
+        if let Some(signal) = signal {
+            // The production signal entry unlinks the parked edit with
+            // `Handback::Signal` and keeps its replay token.
+            let binding = crate::common_entry::execution_binding(member.task);
+            let event = carrick_el1_abi::ExternalSignalRecord::new(
+                carrick_core_abi::EntryEventIdentity::from_binding(binding),
+                binding,
+                member.record,
+                carrick_el1_abi::SignalEventGeneration::new(NonZeroU64::MIN),
+                signal,
+                carrick_el1_abi::ExternalSignalSource::InZoneIpc,
+            );
+            let mut service = fixture.service();
+            assert!(
+                fixture
+                    .registry
+                    .admit_external_event(fixture.zone, event, fixture.slot, &mut service)
+                    .unwrap()
+            );
+            assert_eq!(
+                fixture.zone.record(member.record.id).handback(),
+                Some(carrick_sched_core::Handback::Signal)
+            );
+        } else {
+            fixture
+                .zone
+                .object_wait_with_completion(key, &carrick_sched_core::ShortLockSpin, &|effects| {
+                    crate::sched::object_wait::deliver_completion(
+                        fixture.zone,
+                        member.slot,
+                        effects,
+                    )
+                })
+                .unwrap()
+                .notify_object(member.slot, &mut Default::default())
+                .unwrap();
+            // The leader's `exit_group` wins the close first.
+            let mut service = fixture.service();
+            let mut leader = enter!(
+                fixture.slot,
+                fixture.task,
+                &make_words(fixture.address),
+                &mut service,
+            );
+            let _ = leader.exit_group(23);
+            assert!(leader.take_run_failure().is_none());
+        }
+        let parked = fixture.zone.record(member.record.id);
+        assert_eq!(
+            parked.object_operation_kind(),
+            Some(carrick_sched_core::object_wait::OperationKind::AnonymousEdit),
+            "the member holds its unlinked replay token until it replays"
+        );
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in(member.slot, &carrick_sched_core::OwedPasses::new())
+                .unwrap(),
+            member.record.id
+        );
+        // SAFETY: the production scheduler selected this exact record.
+        let saved = unsafe { fixture.runtime.record_binding(member.record) }
+            .unwrap()
+            .words;
+        let mut service = fixture.service();
+        let mut entry = enter!(member.slot, member.task, &saved, &mut service);
+        let exited = match how {
+            ReplayTokenExit::LosingFatalSignal => entry
+                .exit_with_signal(Signal::from_number(15).unwrap())
+                .map(|_| ()),
+            ReplayTokenExit::LosingExitGroup => {
+                let _ = entry.exit_group(0);
+                Ok(())
+            }
+            ReplayTokenExit::SoleFatalSignal | ReplayTokenExit::SoleCaughtHandlerExit => {
+                // No close is pending: the interrupted call is retried (the
+                // token stays for that replay) and the signal is delivered on
+                // the way back to user mode.
+                assert!(matches!(
+                    entry.resume_checkpoint(|_| Ok(None)),
+                    Ok(NativeResume::RetrySavedSyscall | NativeResume::RetrySyscall)
+                ));
+                assert_eq!(
+                    fixture
+                        .zone
+                        .record(member.record.id)
+                        .object_operation_kind(),
+                    Some(carrick_sched_core::object_wait::OperationKind::AnonymousEdit),
+                    "a non-closing return keeps the replay token"
+                );
+                if matches!(how, ReplayTokenExit::SoleFatalSignal) {
+                    entry
+                        .exit_with_signal(Signal::from_number(15).unwrap())
+                        .map(|_| ())
+                } else {
+                    // The handler runs, then calls `_exit`.
+                    let _ = entry.exit_group(0);
+                    Ok(())
+                }
+            }
+        };
+        // Before: the terminal release found the token, requeued the record
+        // as a pending operation, and the exit quarantined.
+        assert_eq!(exited, Ok(()), "{how:?}: the exit must not quarantine");
+        assert_eq!(
+            entry.take_run_failure(),
+            None,
+            "{how:?}: the exit must not fail the run"
+        );
+        assert!(
+            fixture.zone.live(member.record).is_none(),
+            "{how:?}: the exiting thread's record is retired, not requeued"
+        );
     }
 
     #[test]

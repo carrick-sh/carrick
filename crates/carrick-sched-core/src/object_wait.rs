@@ -2378,6 +2378,39 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         );
     }
 
+    /// A terminal release takes an unlinked anonymous-edit replay token
+    /// (#3653). The token is scheduler-owned (no adapter arena entry, no
+    /// endpoint pin) and its ordinary terminal owner is the call's replay. A
+    /// thread its owner retires instead of returning to user mode never
+    /// replays, so the terminal release is the token's last owner: left on
+    /// the record it would read as a pending operation and requeue a thread
+    /// that has already chosen to exit. A linked wait still belongs to its
+    /// queue's waker or canceller, a service park's slot to the service's
+    /// resume, and an adapter or prepared-edit token to its own settle.
+    /// Returns the taken index so a refused commit can put it back.
+    pub(crate) fn take_terminal_anonymous_operation(&self) -> Option<u64> {
+        if self.service_parked() || self.object.queue.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let index = self.object.operation.load(Ordering::Acquire);
+        if index == 0 || !matches!(operation_kind(index), OperationKind::AnonymousEdit) {
+            return None;
+        }
+        self.object
+            .operation
+            .compare_exchange(index, 0, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+    }
+
+    /// Undo [`Self::take_terminal_anonymous_operation`] when the terminal
+    /// owner's commit refused: the record and its token stay as they were.
+    pub(crate) fn restore_terminal_anonymous_operation(&self, index: u64) {
+        let _ =
+            self.object
+                .operation
+                .compare_exchange(0, index, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Retire an anonymous-edit replay token after its queue link is removed.
     /// The retained operation index and generation preserve the typed identity
     /// until the transfer owner settles cancellation. Unlike adapter operations
@@ -3939,6 +3972,108 @@ mod host_tests {
             })
             .is_err()
         );
+    }
+
+    /// A woken anonymous edit switched back in at its SVC, then released.
+    fn switched_in_anonymous_replay(zone: &ZoneTables, tid: u64) -> RecordId {
+        let key = ObjectWaitKey::address_space(0, 17).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let record = allocate(zone, tid);
+        let queue = zone
+            .object_wait(key, &SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        queue
+            .park(
+                queue.snapshot(),
+                record,
+                OperationToken::anonymous_edit(key).unwrap(),
+            )
+            .unwrap();
+        queue
+            .notify_object(SLOT, &mut WakeEffects::default())
+            .unwrap();
+        drop(queue);
+        assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(record));
+        assert_eq!(
+            zone.record(record).object_operation_kind(),
+            Some(OperationKind::AnonymousEdit)
+        );
+        record
+    }
+
+    /// #3655: the terminal release is the last owner of an unlinked
+    /// anonymous-edit replay token. It retires the token with its commit and
+    /// frees the record instead of requeueing a thread that will never
+    /// replay its call. (The host boundary keeps it: see
+    /// `anonymous_cancel_after_wake_has_no_ipc_handback`.)
+    #[test]
+    fn terminal_release_retires_an_unlinked_anonymous_replay_token() {
+        let zone = fixture(true);
+        let record = switched_in_anonymous_replay(&zone, 131);
+        assert_eq!(
+            zone.release_current_with(SLOT, record, &SpinForever, || true, &OwedPasses::new()),
+            Some(CurrentRelease::Released)
+        );
+        assert_eq!(zone.slot(SLOT).current(), None);
+        assert_eq!(zone.slot(SLOT).queued(), 0, "nothing is requeued");
+    }
+
+    /// A refused terminal commit retains the record exactly as it was, its
+    /// replay token included: the host boundary then still requeues it.
+    #[test]
+    fn refused_terminal_commit_keeps_the_anonymous_replay_token() {
+        let zone = fixture(true);
+        let record = switched_in_anonymous_replay(&zone, 132);
+        assert_eq!(
+            zone.release_current_with(SLOT, record, &SpinForever, || false, &OwedPasses::new()),
+            None
+        );
+        assert_eq!(
+            zone.record(record).object_operation_kind(),
+            Some(OperationKind::AnonymousEdit),
+            "a refused commit must not consume the token"
+        );
+        assert_eq!(
+            zone.release_current(SLOT, record, &SpinForever, &OwedPasses::new()),
+            CurrentRelease::Requeued
+        );
+    }
+
+    /// The host-home terminal release retires an unlinked replay token too.
+    #[test]
+    fn terminal_host_home_release_retires_an_unlinked_anonymous_replay_token() {
+        let zone = fixture(true);
+        let record = zone
+            .current_or_new(
+                SLOT,
+                ThreadIdentity {
+                    tid: 133,
+                    serial: 133,
+                    mm: MM,
+                    file_table: 99,
+                    generation: 1,
+                    affinity_source: crate::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                },
+            )
+            .unwrap();
+        let key = ObjectWaitKey::address_space(0, 17).unwrap();
+        // SAFETY: this test owns the unqueued host-home record exclusively.
+        unsafe {
+            zone.record(record)
+                .restore_object_operation(OperationToken::anonymous_edit(key).unwrap())
+        }
+        .unwrap();
+        assert!(zone.record(record).holds_custody());
+        assert!(zone.release_host_home_with(SLOT, record, || true));
+        assert_eq!(zone.slot(SLOT).host_record(), None);
     }
 
     #[test]
