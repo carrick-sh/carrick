@@ -5253,6 +5253,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             effects.misplaced = true;
             self.counters.el1_misplaced.fetch_add(1, Ordering::Relaxed);
         }
+        // The queueing half of the idle scan's pair (#3653): a slot that may
+        // run it went idle after the placement looked, or its scan held its
+        // lock, and that scan may have read the run queues before this push.
+        // The waker may not reschedule soon (a held settlement doorbell, a
+        // long crossing), so kick it to scan again and steal the thread.
+        self.kick_idle_thieves(waker, rec, effects);
         self.counters.el1_wakes.fetch_add(1, Ordering::Relaxed);
         true
     }
