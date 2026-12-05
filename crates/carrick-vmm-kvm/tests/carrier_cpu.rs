@@ -78,7 +78,9 @@ fn running_boundary_rejects_wrong_task_before_entering_kvm() {
     let a = context(cpu.neutral_image().clone(), 2);
     let b = context(cpu.neutral_image().clone(), 3);
     cpu.load(a.clone()).unwrap();
-    assert!(cpu.run_loaded(b.binding().task()).is_err());
+    let armed = cpu.arm_unshared_kick().unwrap();
+    assert!(cpu.run_loaded(b.binding().task(), &armed).is_err());
+    drop(armed);
     let saved = cpu.save_and_detach(a.binding().task()).unwrap();
     assert_eq!(saved.state(), a.state());
     cpu.audit_idle().unwrap();

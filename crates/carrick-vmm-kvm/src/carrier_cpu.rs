@@ -75,7 +75,7 @@ impl carrick_hal::CarrierCpu for KvmCpuBackend {
         Ok(())
     }
 
-    fn run(&mut self) -> Result<VcpuExit, TrapError> {
+    fn run(&mut self, _armed: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
         if let Some(context) = &self.production_run {
             context.run(&mut self.vcpu)
         } else {

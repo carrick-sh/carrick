@@ -290,7 +290,7 @@ impl carrick_hal::CarrierCpu for SoftCpuBackend {
         Ok(())
     }
 
-    fn run(&mut self) -> Result<VcpuExit, TrapError> {
+    fn run(&mut self, _armed: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
         // A parked M1 peer has a custody record for the shared two-slot
         // factory, but its extent table cannot participate in execution.
         let ram = Arc::clone(&self.run.ram);

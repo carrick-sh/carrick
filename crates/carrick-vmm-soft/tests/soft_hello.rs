@@ -451,9 +451,9 @@ fn production_soft_worker_enters_and_kicks_peer() {
         .into_factory(carrick_kernel::dispatch::serve_native_entropy);
     let mut peer = factory.claim(1).expect("peer lease");
     let kick = carrick_vmm_soft::SoftKick::default();
-    peer.arm_idle_kick(&kick).expect("arm peer kick");
+    let armed = peer.arm_idle_kick(&kick).expect("arm peer kick");
     carrick_hal::VcpuKick::kick(&kick);
-    let entry = peer.run_idle_peer();
+    let entry = peer.run_idle_peer(&armed);
     assert!(
         matches!(entry, Ok(CarrierRunExit::Kick)),
         "expected kicked peer exit, got {entry:?}"

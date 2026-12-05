@@ -5155,7 +5155,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         task: carrick_guest_arch::TaskIdentity,
     ) -> Result<crate::carrier_cpu::StoppedTaskExit, TrapError> {
         let watchdog = M::Watchdog::start();
-        let result = watchdog.during_guest(|| self.cpu.run_loaded(task));
+        let result = watchdog.during_guest(|| {
+            let armed = self.cpu.arm_unshared_kick()?;
+            self.cpu.run_loaded(task, &armed)
+        });
         if watchdog.expired() {
             return Err(fail("native fixture guest interval deadline"));
         }
@@ -5165,7 +5168,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     /// Run the real idle peer.
     pub fn fixture_run_idle_peer(&mut self) -> Result<CarrierRunExit, TrapError> {
         let watchdog = M::Watchdog::start();
-        let result = watchdog.during_guest(|| self.run_idle_peer());
+        let result = watchdog.during_guest(|| {
+            let armed = self.cpu.arm_unshared_kick()?;
+            self.run_idle_peer(&armed)
+        });
         if watchdog.expired() {
             return Err(fail("native peer fixture guest interval deadline"));
         }
@@ -5315,14 +5321,17 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         })
     }
 
-    pub fn arm_idle_kick(&mut self, kick: &M::Kick) -> Result<(), TrapError> {
+    pub fn arm_idle_kick(
+        &mut self,
+        kick: &M::Kick,
+    ) -> Result<carrick_hal::ArmedKick<M>, TrapError> {
         self.cpu.arm_idle_kick(kick)
     }
     pub fn arm_loaded_kick(
         &mut self,
         task: carrick_guest_arch::TaskIdentity,
         kick: &M::Kick,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::ArmedKick<M>, TrapError> {
         self.cpu.arm_loaded_kick(task, kick)
     }
 
@@ -5336,7 +5345,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .ok_or_else(|| fail("fault exit has no physical slot"))?;
         let mut words = vec![first];
         while words.len() < carrick_x86::X86_FAULT_RECORD_U32_WORDS {
-            let stopped = self.cpu.run_loaded(task)?;
+            // The record's next word is the same boundary, not a new
+            // schedule decision: no caller kick belongs to this re-entry.
+            let armed = self.cpu.arm_unshared_kick()?;
+            let stopped = self.cpu.run_loaded(task, &armed)?;
+            drop(armed);
             let crate::carrier_cpu::CarrierRunExit::FaultDoorbellWord(word) = stopped.exit else {
                 return Err(fail("fault record interrupted"));
             };
@@ -5352,9 +5365,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         self.cpu.audit_unloaded_peer()?;
         let mut words = vec![first];
         while words.len() < carrick_x86::X86_FAULT_RECORD_U32_WORDS {
-            let crate::carrier_cpu::CarrierRunExit::FaultDoorbellWord(word) =
-                self.cpu.run_idle_peer()?
-            else {
+            let armed = self.cpu.arm_unshared_kick()?;
+            let exit = self.cpu.run_idle_peer(&armed)?;
+            drop(armed);
+            let crate::carrier_cpu::CarrierRunExit::FaultDoorbellWord(word) = exit else {
                 return Err(fail("fault record interrupted"));
             };
             words.push(word);
@@ -5384,8 +5398,17 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         Ok(record)
     }
 
-    pub fn run_idle_peer(&mut self) -> Result<CarrierRunExit, TrapError> {
-        self.cpu.run_idle_peer()
+    /// Arm an entry no other thread holds a kick for (see
+    /// [`CarrierCpu::arm_unshared_kick`](crate::carrier_cpu::CarrierCpu)).
+    pub fn arm_unshared_kick(&mut self) -> Result<carrick_hal::ArmedKick<M>, TrapError> {
+        self.cpu.arm_unshared_kick()
+    }
+
+    pub fn run_idle_peer(
+        &mut self,
+        armed: &carrick_hal::ArmedKick<M>,
+    ) -> Result<CarrierRunExit, TrapError> {
+        self.cpu.run_idle_peer(armed)
     }
 
     pub fn audit_unloaded_peer(&self) -> Result<(), TrapError> {

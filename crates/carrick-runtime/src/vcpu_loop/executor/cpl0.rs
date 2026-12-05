@@ -474,6 +474,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> PersistentExecutorFactory
             bound_host_fds: Arc::clone(&self.bound_host_fds),
             external_signals: HostSignalIngressProducer::new(),
             idle_kick: M::for_current_thread_kick(),
+            idle_armed: None,
             #[cfg(feature = "kvm-pool-test-control")]
             loaded_pre_entry_hook: self.loaded_pre_entry_hook.clone(),
             #[cfg(feature = "kvm-pool-test-control")]
@@ -490,6 +491,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> PersistentExecutorFactory
 pub(crate) struct Cpl0PersistentExecutor<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     physical: ProductionCpuLease<M, Mem>,
     idle_kick: M::Kick,
+    /// The idle peer's armed guest wait, from `arm_guest_idle` until
+    /// `disarm_guest_idle` drops it.
+    idle_armed: Option<carrick_hal::ArmedKick<M>>,
     dispatcher: Arc<Mutex<SyscallDispatcher>>,
     reporter: Arc<CompatReporter>,
     completed: mpsc::Sender<Result<InitialProcessExit, String>>,
@@ -1501,17 +1505,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
             .checked_add(1)
             .ok_or_else(|| TrapError::Hypervisor("KVM total exit count overflow".into()))?;
         self.physical.publish_retained_slots()?;
-        self.physical.arm_loaded_kick(task, &self.idle_kick)?;
+        // The token disarms on drop: every way out that does not enter the
+        // guest, the error included, disarms exactly once (the vCPU still
+        // revokes its publication before reuse).
+        let armed = self.physical.arm_loaded_kick(task, &self.idle_kick)?;
         #[cfg(feature = "kvm-pool-test-control")]
         if let Some(hook) = self.loaded_pre_entry_hook.clone() {
-            hook(need_resched, &self.idle_kick);
+            hook(need_resched, armed.kick());
         }
-        // Disarm on every way out that does not enter the guest, the error
-        // included (the vCPU still revokes its publication before reuse).
         match self.reschedule(task, need_resched) {
             Ok(Reschedule::Continue) => {}
             decision => {
-                M::disarm_run_kick(&self.idle_kick);
+                drop(armed);
                 decision?;
                 return Ok(ExecutorExit::Preempted);
             }
@@ -1527,19 +1532,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
                 carrick_abi::SigBlockMask::NONE,
             )
         {
-            M::disarm_run_kick(&self.idle_kick);
             return Ok(ExecutorExit::ResumeEl1);
         }
         #[cfg(feature = "kvm-pool-test-control")]
-        let armed_off_root = match self.arm_pending_off_root_kick_on_entry() {
-            Ok(armed) => armed,
-            Err(error) => {
-                M::disarm_run_kick(&self.idle_kick);
-                return Err(error);
-            }
-        };
-        let stopped = self.physical.cpu_mut().run_loaded(task);
-        M::disarm_run_kick(&self.idle_kick);
+        let armed_off_root = self.arm_pending_off_root_kick_on_entry()?;
+        let stopped = self.physical.cpu_mut().run_loaded(task, &armed);
+        drop(armed);
         let stopped = stopped
             .map_err(|error| TrapError::Hypervisor(format!("KVM stopped run boundary: {error}")))?;
         // The guest may have changed its mask or dispositions during this run.
@@ -1671,7 +1669,21 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0PersistentExecutor<M, Mem> {
             return Ok(GuestIdleExit::Unsupported);
         }
         self.physical.publish_retained_slots()?;
-        match self.physical.run_idle_peer()? {
+        // The pool armed this wait (`arm_guest_idle`); a zone wait that
+        // was not armed by the pool takes a kick no other thread holds,
+        // which is what an unarmed entry admitted before the token.
+        let unshared = match self.idle_armed {
+            Some(_) => None,
+            None => Some(self.physical.arm_unshared_kick()?),
+        };
+        let armed = self
+            .idle_armed
+            .as_ref()
+            .or(unshared.as_ref())
+            .ok_or_else(|| TrapError::Hypervisor("idle entry has no armed kick".into()))?;
+        let exit = self.physical.run_idle_peer(armed);
+        drop(unshared);
+        match exit? {
             exit @ CarrierRunExit::PhysicalDoorbell { port, .. } => {
                 let kernel = self.scheduler.kernel();
                 let root = self.root_binding.current()?;
@@ -1990,14 +2002,17 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> PersistentExecutor for Cpl0Persisten
                 "injected executor death at the idle peer's first guest idle".into(),
             ));
         }
+        // Retire an earlier token first: its drop must not land after the
+        // new arm.
+        self.idle_armed = None;
         if self.physical.is_idle_peer_slot() {
-            self.physical.arm_idle_kick(&self.idle_kick)?;
+            self.idle_armed = Some(self.physical.arm_idle_kick(&self.idle_kick)?);
         }
         Ok(())
     }
 
     fn disarm_guest_idle(&mut self) {
-        M::disarm_run_kick(&self.idle_kick);
+        self.idle_armed = None;
     }
 
     fn wait_in_guest(&mut self) -> Result<GuestIdleExit, TrapError> {
