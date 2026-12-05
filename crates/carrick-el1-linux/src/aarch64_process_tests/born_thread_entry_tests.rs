@@ -6047,7 +6047,7 @@ impl TwoVcpuForkFixture {
 
     fn editor_queue_epoch(&self) -> u64 {
         let fixture = self.harness.fixture;
-        let view = crate::mm_portal::test_support::nodes(&fixture.region);
+        let view = crate::mm_portal::test_support::nodes(fixture.region);
         let portal = crate::mm_portal::MmPortal::new(
             NonZeroU64::MIN,
             fixture.region.table(),
@@ -6305,13 +6305,12 @@ impl TwoVcpuForkFixture {
                 Some(self.harness.parent_record)
             );
         }
-        let excluded = fixture
+        let _excluded = fixture
             .zone
             .spaces
             .raise_and_wait_for_editor(self.parent_index, || {
                 panic!("host gate raise must never spin on fork intent")
             });
-        drop(excluded);
 
         self.rerun_sibling(on_second, &mut resumed);
         assert!(matches!(
@@ -6508,7 +6507,7 @@ fn arm_fork_intent_kept_across_gate_and_parent_changed_carrier_work() {
             // SAFETY: the harness leaks `fixture` for the life of the test and
             // invokes `on_loan` synchronously on the test thread.
             let fixture: &'static Fixture = unsafe { &*(fixture_address as *const Fixture) };
-            let view = crate::mm_portal::test_support::nodes(&fixture.region);
+            let view = crate::mm_portal::test_support::nodes(fixture.region);
             let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
             let venue = carrick_el1::memory::reservations::RootReleaseVenue::new(
                 fixture.region.table(),
@@ -6584,7 +6583,7 @@ fn arm_fork_intent_given_up_before_pending_edit_wait() {
     // 2. Open a pending host reservation edit on the parent root so the fork's
     //    rerun hits `MmError::PendingEdit` (`GiveUp` policy).
     let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
-    let view = crate::mm_portal::test_support::nodes(&fixture.region);
+    let view = crate::mm_portal::test_support::nodes(fixture.region);
     let pending = {
         let venue = carrick_el1::memory::reservations::RootReleaseVenue::new(
             fixture.region.table(),
@@ -6690,6 +6689,7 @@ fn arm_fork_intent_given_up_before_pending_edit_wait() {
 /// 2. Sibling `exit_group`
 /// 3. `ENOMEM` from stock loan failure on rerun
 /// 4. Non-fatal caught signal (`SIGUSR1`) delivered on wake whose handler never returns
+///
 /// (Sibling `execve` is covered for both ARM and x86 in
 /// `native_process_runtime::host_test_support::sibling_execve_clears_parked_fork_intent_*`.)
 #[test]

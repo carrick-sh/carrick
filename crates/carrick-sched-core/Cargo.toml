@@ -14,15 +14,15 @@ workspace = true
 [dependencies]
 carrick-guest-arch = { path = "../carrick-guest-arch" }
 zerocopy.workspace = true
-
-[target.'cfg(not(target_os = "none"))'.dependencies]
-carrick-fatal = { path = "../carrick-fatal" }
+carrick-fatal = { path = "../carrick-fatal", optional = true }
 
 [features]
+host-fatal = ["dep:carrick-fatal"]
 host-test = []
 loom = []
 test-support = []
 
 [dev-dependencies]
+carrick-fatal = { path = "../carrick-fatal" }
 carrick-model = { path = "../carrick-model", features = ["std"] }
 loom = { version = "=0.7.2", features = ["checkpoint"] }
