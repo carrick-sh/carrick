@@ -5859,7 +5859,7 @@ mod foreign_lane_gate {
         let bin = temp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         carrick_test_support::executable::write_executable(
-            &bin.join("gh"),
+            bin.join("gh"),
             r#"#!/usr/bin/env python3
 import json, os, pathlib, shutil, sys
 args = sys.argv[1:]
