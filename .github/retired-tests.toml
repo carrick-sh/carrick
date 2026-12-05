@@ -25,18 +25,6 @@ replaced_by = "carrick_el1_linux::sched::tests::switched_in_timed_wait_uses_its_
 pr = 1894
 
 [[retired]]
-test = "cpl0_initial_mm::in_zone_child_host_read_is_refused_not_served_under_root_context"
-reason = "#2157 B0: an x86 fork child's unstaged crossing is now answered in ring with a counted ENOSYS, like ARM, instead of being refused for its host task context, so the witness was renamed for what it proves (d79573dd4)."
-replaced_by = "cpl0_initial_mm::in_zone_child_host_read_is_counted_enosys_not_served_under_root_context"
-pr = 2167
-
-[[retired]]
-test = "cpl0_initial_mm::in_zone_child_pipe_write_without_ipc_execution_is_counted_enosys_in_ring"
-reason = "#1671: an in-zone child's pipe write on x86 CPL0 is now served through the shared IPC owner instead of returning a counted ENOSYS, so the refusal witness became a witness that the write is served (9968c4138)."
-replaced_by = "cpl0_initial_mm::in_zone_child_pipe_write_uses_shared_ipc_execution"
-pr = 2153
-
-[[retired]]
 test = "x86_production_forward::x86_child_exec_is_staged_then_counted_enosys"
 reason = "#2273: x86 fork-child exec now serves the staged payload through the native owner, so the counted-ENOSYS witness became a payload-staging and fault witness."
 replaced_by = "x86_production_forward::x86_child_exec_stages_its_payload_or_faults"
@@ -93,68 +81,9 @@ reason = "#1236: the HAL register round-trip witness for StagedCpu moved unchang
 pr = 2564
 
 [[retired]]
-test = "carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::custody_tests::owner_grants_reserve_disjoint_table_stock_before_receipt"
-reason = "#2581: x86 root Prepare now reserves, tracks, and settles descriptor tables through shared ForkStock instead of the removed PrepareTableStock and reserve_table_stock helpers; root table reservation is covered by carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::custody_tests::x86_prepare_candidates_continue_after_twelve_root_table_loans and carrick_hal::fork_stock::tests::registered_root_draws_shared_tables_and_retires_once."
-pr = 2595
-
-[[retired]]
-test = "carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::custody_tests::owner_table_credits_refuse_without_partial_loans"
-reason = "#2581: x86 root Prepare now reserves descriptor tables through shared ForkStock instead of the removed reserve_table_stock helper; atomic reservation refusal and grant-cap bounds live in ForkStock::reserve_native_descriptor_tables and carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::custody_tests::x86_prepare_candidates_continue_after_twelve_root_table_loans."
-pr = 2595
-
-[[retired]]
-test = "carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::custody_tests::owner_table_loans_use_shared_exact_root_plan_before_either_receipt"
-reason = "#2581: x86 root Prepare no longer draws pre-receipt loans from the removed local reserve_table_stock vector; root table planning and reservation now run through shared ForkStock and are covered by carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::custody_tests::x86_prepare_candidates_continue_after_twelve_root_table_loans and carrick_hal::fork_stock::tests::registered_root_draws_shared_tables_and_retires_once."
-pr = 2595
-
-[[retired]]
-test = "carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::custody_tests::prepare_working_stock_is_independent_owned_zero_suffix"
-reason = "#2581: PrepareTableStock was removed when x86 root Prepare moved onto shared ForkStock; root table capacity beyond the former 12-page suffix is now covered by carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::custody_tests::x86_prepare_candidates_continue_after_twelve_root_table_loans and x86_kvm_run::mounted_static_x86_root_maps_sixteen_table_regions."
-pr = 2595
-
-[[retired]]
-test = "carrick_x86_cpl0_host::cpl0_boot::cpl0_layout_tests::low_image_reservations_stop_before_stack_and_retain_launch_limits"
-reason = "#2722: the x86 initial stack moved to LINUX_STACK_TOP, so a low image's arena no longer stops before the stack; the witness was renamed unchanged in intent to carrick_x86_cpl0_host::cpl0_boot::cpl0_layout_tests::low_image_reservations_keep_the_whole_arena_below_the_stack_and_retain_launch_limits, which now pins arena.len() == LINUX_MMAP_SIZE."
-pr = 2732
-
-[[retired]]
-test = "carrick_x86_cpl0_host::cpl0_boot::cpl0_layout_tests::static_pie_reservations_follow_image_break_above_old_arena_and_stack"
-reason = "#2722: with the stack at LINUX_STACK_TOP a static PIE's break sits below the stack, not above it; the witness was renamed to carrick_x86_cpl0_host::cpl0_boot::cpl0_layout_tests::static_pie_reservations_follow_image_break_below_the_stack."
-pr = 2732
-
-[[retired]]
-test = "cpl0_initial_mm::production_static_pie_loads_above_low_stack_and_exits_seven"
-reason = "#2722: the x86 stack is no longer low, so the production static-PIE witness was renamed to cpl0_initial_mm::production_static_pie_loads_at_its_high_base_and_exits_seven (same fixture, same exit 7)."
-pr = 2732
-
-[[retired]]
 test = "carrick_personality_linux::sleep::tests::absolute_monotonic_epoch_is_defined_only_on_arm"
 reason = "#2028: clock reads and absolute monotonic waits now share an epoch on both ISAs. The existing ARM future-deadline witness and the new CPL0 future-deadline witness exercise the production paths."
 pr = 2618
-
-[[retired]]
-test = "cpl0_initial_mm::serial_host_native_child_absolute_clock_nanosleep_is_refused"
-reason = "#2028: a CPL0 child's expired monotonic deadline now succeeds. The replacement checks immediate success, and a separate future-deadline witness checks that the wait reaches its deadline."
-replaced_by = "cpl0_initial_mm::serial_host_native_child_expired_absolute_clock_nanosleep_returns_zero"
-pr = 2618
-
-[[retired]]
-test = "carrick_x86_cpl0_host::cpl0_boot::forward_execution_tests::forward_venue_refuses_mismatched_child_entry_key"
-reason = "#2780: a stopped task whose key is not the child root's issued leader key is now admitted to the forward venue as a typed thread-group member (ForwardSubject::Member) instead of refused with TaskIdMismatch, so the refusal witness became a witness of the subject."
-replaced_by = "carrick_x86_cpl0_host::cpl0_boot::forward_execution_tests::forward_venue_names_another_child_entry_key_a_member"
-pr = 2785
-
-[[retired]]
-test = "carrick_x86_cpl0_host::cpl0_boot::forward_execution_tests::forward_venue_refuses_clone_vm_sibling_on_child_root"
-reason = "#2780: a CLONE_VM sibling on a child root is now a typed member of that root (never its leader, with or without a birth record on its own control slot) instead of a venue refusal."
-replaced_by = "carrick_x86_cpl0_host::cpl0_boot::forward_execution_tests::forward_venue_names_clone_vm_sibling_a_member_of_the_child_root"
-pr = 2785
-
-[[retired]]
-test = "x86_kvm_run::mounted_static_x86_sched_unported_refusal_returns_enosys"
-reason = "#1092: x86 CPL0 now serves sched_setaffinity and sched_getaffinity in ring through the shared route, so the counted-ENOSYS witness of the unported call (and its fixture x86_sched_refusal.S) no longer describes the kernel."
-replaced_by = "x86_kvm_run::mounted_static_x86_affinity_matches_native"
-pr = 2855
 
 [[retired]]
 test = "carrick_personality_linux::dispatch::ring_first_tests::affinity_routes_are_arm_only_even_after_x86_canonicalization"
@@ -449,18 +378,6 @@ replaced_by = "carrick_el1_linux::native_process_runtime::host_test_support::nat
 pr = 3045
 
 [[retired]]
-test = "carrick_x86_cpl0_host::carrier_memory::tests::refused_retire_child_mutates_nothing_and_its_retry_completes"
-reason = "#3127 (#3132 director ruling): a released slot whose frame is still mapped has no holder left, so retire_child now quarantines the carrier (fatal) instead of refusing for a retry that could only loop; the witness keeps its mutates-nothing assertions and is renamed for what it proves."
-replaced_by = "carrick_x86_cpl0_host::carrier_memory::tests::a_released_slot_its_retiring_mm_still_maps_quarantines_the_carrier"
-pr = 3132
-
-[[retired]]
-test = "carrick_vmm_kvm::carrier_memory::tests::refused_retire_child_mutates_nothing_and_its_retry_completes"
-reason = "#3127 (#3132 director ruling): a released slot whose frame is still mapped has no holder left, so retire_child now quarantines the carrier (fatal) instead of refusing for a retry that could only loop; the witness keeps its mutates-nothing assertions and is renamed for what it proves."
-replaced_by = "carrick_vmm_kvm::carrier_memory::tests::a_released_slot_its_retiring_mm_still_maps_quarantines_the_carrier"
-pr = 3132
-
-[[retired]]
 test = "soft_zone::soft_root_rt_sigaction_refuses_a_handler_it_cannot_deliver"
 reason = "#2814: the admitted soft root now delivers a caught handler (soft_root_delivers_a_caught_sigusr1_and_returns_through_rt_sigreturn), so the refusal witness became the served shape and was renamed for what it proves."
 replaced_by = "soft_zone::soft_root_rt_sigaction_serves_a_handler_an_ignore_and_a_query_in_ring"
@@ -525,3 +442,23 @@ test = "carrick_el1_linux::aarch64_process_tests::fork_rerun_after_parent_change
 reason = "#3079 (B): a parent edit that still fits the loan now rebases in place rather than rerunning, so the child-space reuse witness now grows the parent past its loan to trigger RebaseOutgrewLoan and was renamed accordingly."
 replaced_by = "carrick_el1_linux::aarch64_process_tests::fork_rerun_after_the_parent_outgrew_its_loan_reuses_the_child_space"
 pr = 3629
+
+[[retired]]
+test = "carrick_x86_cpl0_host::cpl0_boot::carrier_record_admission_tests::x86_stamp_is_admitted_once_with_its_implementation"
+reason = "#3592 (S1, PR #3598, commit 1b07f49c5): backend-specific `publish_x86_cpl0_carrier_capabilities` and `X86CapabilityStampError` were removed when all carriers routed capability stamping through the shared HAL mint `carrick_hal::carrier::stamp_carrier_capabilities`; once-only CPL0 stamping is now covered by `carrick_hal::carrier::tests::cpl0_slot_stamps_once_and_retains_high_counter_bits` (host lane) and `cpl0_entry::production_kvm_boot_publishes_ring_scheduled_capability` (KVM lane)."
+pr = 3598
+
+[[retired]]
+test = "carrick_x86_cpl0_host::cpl0_boot::carrier_record_admission_tests::x86_stamp_conflicting_with_cpl0_is_refused_unstamped"
+reason = "#3592 (S1, PR #3598, commit 1b07f49c5): `publish_x86_cpl0_carrier_capabilities` was removed when all carriers routed capability stamping through `carrick_hal::carrier::stamp_carrier_capabilities`, which no longer accepts a caller-built record (enforced by compile-fail doctests on `stamp_carrier_capabilities` and `CarrierCapabilities`); policy conflict admission and unstamped restamp refusal are covered by `carrick_guest_arch::carrier_capabilities::layout_manifest::admission_refuses_each_row_advertised_beyond_its_implementation`, `cow_supply_admits_only_its_exact_venue`, and `carrick_hal::carrier::tests::cpl0_restamp_refuses_a_decoded_foreign_record` (host lane)."
+pr = 3598
+
+[[retired]]
+test = "carrick_x86_cpl0_host::cpl0_boot::carrier_record_admission_tests::x86_stamp_refusing_a_served_row_is_refused_unstamped"
+reason = "#3592 (S1, PR #3598, commit 1b07f49c5): `publish_x86_cpl0_carrier_capabilities` was removed when all carriers routed capability stamping through `carrick_hal::carrier::stamp_carrier_capabilities`, which mints directly from `B::PROFILE.policies`; rejecting weakened CPL0 policies without stamping is covered by `carrick_hal::carrier::tests::cpl0_restamp_refuses_a_decoded_foreign_record` (host lane)."
+pr = 3598
+
+[[retired]]
+test = "carrick_vmm_kvm::cpl0_boot::root_exit_validation_tests::invalid_signal_root_exits_are_typed_run_failures"
+reason = "#1486 (PR #3604, commit ef673f172): `InitialProcessExit`, `initial_process_exit`, and this unit test moved verbatim from `carrick-vmm-kvm` into `carrick-runtime` so KVM and SoftX86 share the production CPL0 carrier surface while keeping `carrick-x86-cpl0-host` personality-neutral; the unchanged witness runs on the Linux host unit lane at `carrick_runtime::vcpu_loop::executor::cpl0::root_exit_validation_tests::invalid_signal_root_exits_are_typed_run_failures`."
+pr = 3604
