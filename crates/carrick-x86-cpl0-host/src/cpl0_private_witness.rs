@@ -2,7 +2,6 @@
 //! Work is bounded by the edited grant; no process census or inventory scan is retained.
 use carrick_guest_arch::CpuId;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) struct SettledPrivateGrant<'a, M: crate::carrier_memory::CarrierMemoryIo> {
     pub cpu: CpuId,
@@ -18,14 +17,21 @@ pub(crate) struct SettledPrivateGrant<'a, M: crate::carrier_memory::CarrierMemor
     pub custody: crate::carrier_memory::SettlementCustody,
     pub peer: PeerActivity,
 }
+/// Whether the peer CPU executed guest code while one grant was in flight.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PeerActivity(bool);
-impl PeerActivity {
-    pub(crate) fn observe(actual_run: &AtomicU32) -> Self {
-        Self(actual_run.load(Ordering::Acquire) != 0)
+/// The peer CPU's guest-run lane, read when a grant is prepared. The grant
+/// overlaps the peer when the peer was in the guest at that reading, at any
+/// point until the grant settles, or at its settlement (#3638): two instant
+/// samples at the ends miss a peer that ran only between them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerRunWindow(crate::guest_run_lane::GuestRunReading);
+impl PeerRunWindow {
+    pub(crate) fn open(peer: &crate::guest_run_lane::GuestRunLane) -> Self {
+        Self(peer.read())
     }
-    pub(crate) fn combine(self, other: Self) -> Self {
-        Self(self.0 || other.0)
+    pub(crate) fn close(self, peer: &crate::guest_run_lane::GuestRunLane) -> PeerActivity {
+        PeerActivity(peer.ran_since(self.0))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

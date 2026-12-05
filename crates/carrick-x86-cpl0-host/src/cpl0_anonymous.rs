@@ -275,7 +275,7 @@ impl crate::carrier_memory::InventoryTransaction for RetainedInventory {
 }
 
 pub(super) struct PendingPrepare {
-    peer: crate::cpl0_private_witness::PeerActivity,
+    peer: crate::cpl0_private_witness::PeerRunWindow,
     window: PortalGrantWindow,
     txn: WireTxn,
     backing: GrantBacking,
@@ -3326,11 +3326,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     txn: &pending.txn,
                     publication,
                     custody,
-                    peer: pending
-                        .peer
-                        .combine(crate::cpl0_private_witness::PeerActivity::observe(
-                            &self.actual_run[1 - index],
-                        )),
+                    peer: pending.peer.close(&self.actual_run[1 - index]),
                 },
             )?;
         }
@@ -4055,7 +4051,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // custody through carrier teardown rather than rolling inventory back.
         backing.submitted();
         Ok(Ok(BackingPreparation::Prepared(Box::new(PendingPrepare {
-            peer: crate::cpl0_private_witness::PeerActivity::observe(&self.actual_run[1 - index]),
+            peer: crate::cpl0_private_witness::PeerRunWindow::open(&self.actual_run[1 - index]),
             window,
             txn,
             backing,

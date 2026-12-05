@@ -6387,7 +6387,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
                     }
                     capture.vcpus[index as usize].push_str(&format!(
                         " actual_guest_run={} pending_host_work={} served_with_work={}",
-                        custody.actual_run[index as usize].load(Ordering::Acquire) != 0,
+                        custody.actual_run[index as usize].is_running(),
                         task.linux.has_pending_host_work(),
                         task.linux.served_word(),
                     ));
@@ -7453,7 +7453,7 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     files: RetainedFileRegion,
     frame_inventory: Arc<dyn PhysicalFrameInventory>,
     pub(crate) private_anonymous_witness: crate::cpl0_private_witness::PrivateAnonymousWitness,
-    actual_run: Arc<[AtomicU32; 2]>,
+    actual_run: Arc<[crate::guest_run_lane::GuestRunLane; 2]>,
     kernel_pod_storage: Vec<anonymous_owner::KernelPodStorage>,
     initial_inventory: Option<InitialInventory>,
     initial_rollback_fault: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
@@ -8980,7 +8980,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             files: files.0,
             frame_inventory,
             private_anonymous_witness: Default::default(),
-            actual_run: Arc::new(std::array::from_fn(|_| AtomicU32::new(0))),
+            actual_run: Arc::default(),
             kernel_pod_storage,
             initial_inventory: None,
             initial_rollback_fault: Arc::default(),
@@ -9121,7 +9121,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
     pub fn admit_peer(&mut self) {
         self.0.peer_admission = InitialPeerAdmission::Ready;
     }
-    pub fn actual_run(&self) -> &Arc<[AtomicU32; 2]> {
+    pub fn actual_run(&self) -> &Arc<[crate::guest_run_lane::GuestRunLane; 2]> {
         &self.0.actual_run
     }
     pub fn file_execution(&self) -> &Arc<RwLock<()>> {
@@ -11350,7 +11350,7 @@ pub fn run_production_member<C: ProductionMemberCpu>(
     cpu: &mut C,
     table: &ShootdownTable,
     slot: usize,
-    actual_run: Option<&AtomicU32>,
+    actual_run: Option<&crate::guest_run_lane::GuestRunLane>,
     execution: &RwLock<()>,
 ) -> Result<VcpuExit, TrapError> {
     let _running = execution.try_read().map_err(|error| match error {
@@ -11400,10 +11400,7 @@ pub fn run_production_member<C: ProductionMemberCpu>(
         }
         cpu.queue_reentry_kick()?;
     }
-    let actual_guard = actual_run.map(|flag| {
-        flag.store(1, Ordering::Release);
-        RunningAdmission(flag)
-    });
+    let actual_guard = actual_run.map(crate::guest_run_lane::GuestRunLane::enter);
     let result = cpu.run_guest()?;
     drop(actual_guard);
     drop(running_admission);
@@ -11432,7 +11429,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             || self
                 .actual_run()
                 .iter()
-                .any(|flag| flag.load(Ordering::Acquire) != 0)
+                .any(crate::guest_run_lane::GuestRunLane::is_running)
             || identity.thread.tid != identity.task.id.raw() as u64
             || identity.thread.serial == 0
             || identity.thread.file_table == 0
