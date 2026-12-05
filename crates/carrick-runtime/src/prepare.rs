@@ -392,13 +392,13 @@ pub struct KvmExecRetargetWitness {
     pub predecessor_resolves: bool,
     /// Retargeting the loaded successor again, as if it were a predecessor.
     pub repeat_refusal: Option<String>,
-    /// Retargeting the loaded successor under the predecessor's older lease
-    /// generation, which the successor's lease has rolled past.
+    /// Retargeting the preempted root under its older lease generation,
+    /// which its preemption rolled past.
     pub stale_generation_refusal: Option<String>,
     /// The loaded binding and every executor's root binding still name the
-    /// successor after the stale-generation refusal.
+    /// predecessor after the stale-generation refusal.
     pub stale_keeps_custody: bool,
-    /// The (predecessor, successor) lease generations, raw.
+    /// The root's (pre-preemption, loaded) lease generations, raw.
     pub lease_generations: (u64, u64),
     /// The successor's issued (MM, ASID generation).
     pub successor_identity: (u64, u64),
@@ -449,6 +449,9 @@ pub fn witness_kvm_exec_retarget(
         None,
         KvmPoolTestControl::default(),
     )?;
+    // The executor pool installs the directory as the scheduler's generation
+    // observer at start, so a rollover re-keys the binding record.
+    directory.install_scheduler(&scheduler)?;
     let kick = Arc::new(executor::WorkerKick::new(Arc::new(
         executor::ReceiptLog::default(),
     )));
@@ -474,6 +477,43 @@ pub fn witness_kvm_exec_retarget(
     dormant.activate(&scheduler, Arc::clone(root_context.thread()), proof)?;
     let mut running = scheduler.take(&registration).map_err(configuration)?;
     let thread = running.thread_key();
+    let authority = directory.take_submission_authority(thread, generation);
+    let lease = running.take_lease();
+    backend.load(&executor::RunnableTask {
+        thread,
+        generation,
+        lease: &lease,
+        binding: Arc::clone(&binding),
+    })?;
+    // Preempt the loaded root once through the production settlement: the
+    // real vCPU save, the runnable-successor settlement that rolls its lease
+    // generation (and re-keys its binding record), and a fresh claim and
+    // load. The root then execs under its rolled-over lease, as #3654's
+    // preempted root did.
+    let saved = backend
+        .save(lease)
+        .map_err(|error| configuration(format!("preemption save: {error:?}")))?
+        .into_lease();
+    scheduler
+        .restore_saved_lease(&mut running, saved)
+        .map_err(|(error, _)| configuration(error))?;
+    if let Some(authority) = authority {
+        directory
+            .restore_submission_authority(authority)
+            .map_err(|_| configuration("preempted root authority restore refused"))?;
+    }
+    let preempted_generation = generation;
+    scheduler
+        .settle_runnable_successor(running)
+        .map_err(configuration)?;
+    let mut running = scheduler.take(&registration).map_err(configuration)?;
+    let generation = running.generation();
+    if running.thread_key() != thread || generation == preempted_generation {
+        return Err(configuration(
+            "preempted root did not return under a rolled lease",
+        ));
+    }
+    let binding = directory.resolve(thread, generation)?;
     let authority = directory.take_submission_authority(thread, generation);
     let lease = running.take_lease();
     backend.load(&executor::RunnableTask {
@@ -568,6 +608,20 @@ pub fn witness_kvm_exec_retarget(
         .loaded_binding()
         .is_some_and(|loaded| Arc::ptr_eq(loaded, &binding))
         && Arc::ptr_eq(&backend.root_binding()?, &binding);
+    // The rolled-over root's older lease generation, the one #3654's stale
+    // record still carried, is refused the same way.
+    let stale_generation_refusal = backend
+        .retarget_loaded_task(executor::LoadedExecRetarget {
+            predecessor: preempted_generation,
+            successor: Arc::clone(&binding),
+            successor_generation,
+        })
+        .err()
+        .map(|error| error.to_string());
+    let stale_keeps_custody = backend
+        .loaded_binding()
+        .is_some_and(|loaded| Arc::ptr_eq(loaded, &binding))
+        && Arc::ptr_eq(&backend.root_binding()?, &binding);
     let untransferred_refusal = backend
         .retarget_loaded_task(executor::LoadedExecRetarget {
             predecessor: generation,
@@ -609,18 +663,6 @@ pub fn witness_kvm_exec_retarget(
         })
         .err()
         .map(|error| error.to_string());
-    let stale_generation_refusal = backend
-        .retarget_loaded_task(executor::LoadedExecRetarget {
-            predecessor: generation,
-            successor: Arc::clone(&successor),
-            successor_generation,
-        })
-        .err()
-        .map(|error| error.to_string());
-    let stale_keeps_custody = backend
-        .loaded_binding()
-        .is_some_and(|loaded| Arc::ptr_eq(loaded, &successor))
-        && Arc::ptr_eq(&backend.root_binding()?, &successor);
     let lease = running.take_lease();
     let saved = backend
         .save(lease)
@@ -659,7 +701,7 @@ pub fn witness_kvm_exec_retarget(
         mismatch_keeps_custody,
         stale_generation_refusal,
         stale_keeps_custody,
-        lease_generations: (generation.raw(), successor_generation.raw()),
+        lease_generations: (preempted_generation.raw(), generation.raw()),
         successor_identity: (successor_mm.raw(), successor_asid),
         saved_identity,
     })
