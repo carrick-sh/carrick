@@ -18,8 +18,8 @@ impl From<crate::mm::fork::ForkError> for MmError {
             ForkError::Invalid => Self::Invalid,
             // A caller that held the editor from census to copy has no
             // parent change to blame: its census was too small, a broken
-            // bound answered as before. `prepare_fork`, which released it,
-            // answers `ParentChanged` itself.
+            // bound answered as before. The owner fork prepare, which
+            // released it, answers contention itself (#3623).
             ForkError::NoMemory | ForkError::Outgrown => Self::NoMemory,
             ForkError::Busy => Self::Busy,
             ForkError::Stale => Self::Stale,
