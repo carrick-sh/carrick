@@ -362,3 +362,217 @@ fn cli_check_range_invalid_range_fails() {
     );
     assert!(res.is_err(), "check-range must fail on non-existent refs");
 }
+
+fn init_temp_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "commit.gpgSign", "false"]);
+    std::fs::write(dir.path().join("README.md"), "base\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&[
+        "commit",
+        "-q",
+        "-m",
+        "chore(repo): base commit\n\nCo-Authored-By: Gemini <noreply@google.com>",
+    ]);
+    dir
+}
+
+fn commit_subject(repo: &std::path::Path, file: &str, subject: &str) {
+    std::fs::write(repo.join(file), format!("{subject}\n")).unwrap();
+    for args in [
+        vec!["add", file],
+        vec![
+            "commit",
+            "-q",
+            "-m",
+            subject,
+            "-m",
+            "Co-Authored-By: Gemini <noreply@google.com>",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn cli_check_range_rejects_wip_and_revert_commits() {
+    for (index, subject) in [
+        "wip(salvage): uncommitted work from worker",
+        "WIP(salvage): uppercase wip",
+        "wip: scratch commit",
+        "Revert \"feat(core): something\"",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let repo = init_temp_repo();
+        commit_subject(repo.path(), &format!("f{index}.txt"), subject);
+        let mut out = Vec::new();
+        let res = cli::run_with_writer(
+            [
+                "carrick-xtask",
+                "--root",
+                repo.path().to_str().unwrap(),
+                "commit-trailers",
+                "check-range",
+                "HEAD~1..HEAD",
+            ],
+            &mut out,
+        );
+        assert!(
+            res.is_err(),
+            "check-range must reject commit subject '{subject}', got Ok"
+        );
+    }
+}
+
+#[test]
+fn cli_check_range_rejects_wip_and_revert_pr_title_and_accepts_clean() {
+    let repo = init_temp_repo();
+    commit_subject(
+        repo.path(),
+        "clean.txt",
+        "fix(ci): reject wip( and Revert \" subjects",
+    );
+
+    for bad_title in [
+        "wip(salvage): uncommitted work from worker",
+        "WIP: scratch PR",
+        "Revert \"feat(core): something\"",
+    ] {
+        let mut out = Vec::new();
+        let res = cli::run_with_writer(
+            [
+                "carrick-xtask",
+                "--root",
+                repo.path().to_str().unwrap(),
+                "commit-trailers",
+                "check-range",
+                "HEAD~1..HEAD",
+                &format!("--pr-title={bad_title}"),
+            ],
+            &mut out,
+        );
+        assert!(
+            res.is_err(),
+            "check-range must reject PR title '{bad_title}', got Ok"
+        );
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("PR title"),
+            "error should identify PR title violation: {err}"
+        );
+    }
+
+    let mut out = Vec::new();
+    let ok = cli::run_with_writer(
+        [
+            "carrick-xtask",
+            "--root",
+            repo.path().to_str().unwrap(),
+            "commit-trailers",
+            "check-range",
+            "HEAD~1..HEAD",
+            "--pr-title=chore(ci): reject wip( and Revert \" subjects",
+        ],
+        &mut out,
+    );
+    assert!(
+        ok.is_ok(),
+        "clean commit and PR title must pass, got {ok:?}"
+    );
+}
+
+#[test]
+fn cli_check_range_reads_pr_title_from_github_event_path() {
+    let repo = init_temp_repo();
+    commit_subject(repo.path(), "clean.txt", "chore(ci): clean commit");
+    let bin = env!("CARGO_BIN_EXE_carrick-xtask");
+
+    for bad_title in [
+        "wip(salvage): uncommitted work from worker",
+        "Revert \"feat(core): something\"",
+    ] {
+        let mut event = NamedTempFile::new().unwrap();
+        serde_json::to_writer(
+            &mut event,
+            &serde_json::json!({ "pull_request": { "title": bad_title } }),
+        )
+        .unwrap();
+        let output = std::process::Command::new(bin)
+            .args([
+                "--root",
+                repo.path().to_str().unwrap(),
+                "commit-trailers",
+                "check-range",
+                "HEAD~1..HEAD",
+            ])
+            .env("GITHUB_EVENT_PATH", event.path())
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "check-range must reject GITHUB_EVENT_PATH PR title '{bad_title}'"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("PR title"),
+            "stderr should identify PR title violation: {stderr}"
+        );
+    }
+
+    let mut clean_event = NamedTempFile::new().unwrap();
+    serde_json::to_writer(
+        &mut clean_event,
+        &serde_json::json!({ "pull_request": { "title": "chore(ci): mechanical hygiene" } }),
+    )
+    .unwrap();
+    let ok = std::process::Command::new(bin)
+        .args([
+            "--root",
+            repo.path().to_str().unwrap(),
+            "commit-trailers",
+            "check-range",
+            "HEAD~1..HEAD",
+        ])
+        .env("GITHUB_EVENT_PATH", clean_event.path())
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "clean GITHUB_EVENT_PATH PR title must pass: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+}

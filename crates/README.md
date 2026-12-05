@@ -1,6 +1,6 @@
 # Carrick Crate Map
 
-Carrick is a 55-crate Cargo workspace. The product path is:
+Carrick is a 66-crate Cargo workspace. The product path is:
 
 ```text
 carrick-cli   -> carrick-engine -> { carrick-image, carrick-runtime -> carrick-kernel -> carrick-vfs } -> carrick-spec

@@ -30,6 +30,8 @@ pub enum CommitTrailersAction {
     CheckRange {
         #[arg(help = "Git revision range (e.g. base..head)")]
         range: String,
+        #[arg(long = "pr-title", help = "Pull request title used for squash merges")]
+        pr_title: Option<String>,
     },
 }
 
@@ -159,6 +161,54 @@ pub fn is_well_formed_email(email: &str) -> bool {
         }
     }
     true
+}
+
+pub fn validate_commit_subject(commit_id: &str, subject: &str) -> Option<TrailerViolation> {
+    let trimmed = subject.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("wip(") || lower.starts_with("wip:") {
+        return Some(TrailerViolation {
+            commit_id: commit_id.to_string(),
+            offending_line: trimmed.to_string(),
+            expected: "non-WIP subject (salvage/wip commits belong only on salvage/* branches, AGENTS.md rule 3)"
+                .to_string(),
+        });
+    }
+    if lower.starts_with("revert \"") {
+        return Some(TrailerViolation {
+            commit_id: commit_id.to_string(),
+            offending_line: trimmed.to_string(),
+            expected: "fix-forward commit subject (AGENTS.md rule 7 forbids Revert commits)"
+                .to_string(),
+        });
+    }
+    None
+}
+
+fn pr_title_from_github_event() -> Result<Option<String>, CommitTrailersError> {
+    let Some(event_path) = std::env::var_os("GITHUB_EVENT_PATH") else {
+        return Ok(None);
+    };
+    if event_path.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(event_path);
+    let content =
+        std::fs::read_to_string(&path).map_err(|source| CommitTrailersError::ReadFile {
+            path: path.clone(),
+            source,
+        })?;
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return Ok(None);
+    };
+    Ok(json
+        .get("pull_request")
+        .and_then(|pr| pr.get("title"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned))
 }
 
 pub fn validate_commit_message(commit_id: &str, message: &str) -> Vec<TrailerViolation> {
@@ -327,7 +377,7 @@ pub fn run<W: Write>(
                 ))
             }
         }
-        CommitTrailersAction::CheckRange { range } => {
+        CommitTrailersAction::CheckRange { range, pr_title } => {
             let output = command::run_checked(
                 "git",
                 ["log", "--no-merges", "--format=format:%H%x00%B%x00", &range],
@@ -344,12 +394,25 @@ pub fn run<W: Write>(
                 }
                 let body = parts.next().unwrap_or("");
                 count += 1;
+                let subject = body.lines().next().unwrap_or("");
+                if let Some(violation) = validate_commit_subject(sha, subject) {
+                    violations.push(violation);
+                }
                 violations.extend(validate_commit_message(sha, body));
+            }
+            let effective_pr_title = match pr_title {
+                Some(title) => Some(title),
+                None => pr_title_from_github_event()?,
+            };
+            if let Some(title) = effective_pr_title
+                && let Some(violation) = validate_commit_subject("PR title", &title)
+            {
+                violations.push(violation);
             }
             if violations.is_empty() {
                 writeln!(
                     writer,
-                    "commit-trailers: checked {count} non-merge commit(s) in range {range}, all trailers valid."
+                    "commit-trailers: checked {count} non-merge commit(s) in range {range}, all trailers and subjects valid."
                 )
                 .ok();
                 Ok(())
