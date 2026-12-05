@@ -125,6 +125,8 @@ pub struct SoftCpuBackend {
     cpuid: GuestCpuidView,
     run: SoftRunContext,
     kick: Option<SoftKick>,
+    /// Binds each `ArmedKick` to this seat (#3669).
+    arm: carrick_hal::ArmCell,
 }
 
 impl SoftCpuBackend {
@@ -134,6 +136,7 @@ impl SoftCpuBackend {
             cpuid,
             run,
             kick: None,
+            arm: carrick_hal::ArmCell::new(),
         }
     }
 
@@ -290,7 +293,11 @@ impl carrick_hal::CarrierCpu for SoftCpuBackend {
         Ok(())
     }
 
-    fn run(&mut self, _armed: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
+    fn arm_cell(&self) -> &carrick_hal::ArmCell {
+        &self.arm
+    }
+
+    fn run(&mut self, _: carrick_hal::ArmedEntry<'_, Self::Kick>) -> Result<VcpuExit, TrapError> {
         // A parked M1 peer has a custody record for the shared two-slot
         // factory, but its extent table cannot participate in execution.
         let ram = Arc::clone(&self.run.ram);
@@ -312,7 +319,11 @@ impl carrick_hal::CarrierCpu for SoftCpuBackend {
         Ok(())
     }
 
-    fn arm_run_kick(&mut self, kick: &Self::Kick) -> Result<(), TrapError> {
+    fn arm_run_kick(
+        &mut self,
+        kick: &Self::Kick,
+        _: carrick_hal::KickCustody,
+    ) -> Result<(), TrapError> {
         let apic_node = self.runner.machine().apic_node();
         *kick
             .0
@@ -327,7 +338,7 @@ impl carrick_hal::CarrierCpu for SoftCpuBackend {
         Ok(())
     }
 
-    fn disarm_run_kick(kick: &Self::Kick) {
+    fn disarm_run_kick(kick: &Self::Kick, _: carrick_hal::KickCustody) {
         if let Ok(mut node) = kick.0.node.lock() {
             *node = Weak::new();
         }
