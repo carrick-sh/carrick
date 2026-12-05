@@ -340,7 +340,9 @@ fn publish_handoff_park_with<C: EntryContext>(
             || record_binding(start.binding, start.source, record) != Some(start.record)
             || !zone
                 .running_record(start.source.slot, record)
-                .is_some_and(|running| running.unswitch(passes))
+                .is_some_and(|running| {
+                    running.unswitch(carrick_sched_core::Handback::Resumed, passes)
+                })
         {
             return None;
         }
@@ -431,12 +433,18 @@ pub fn yield_current_to_host<C: EntryContext>(
     // The successful transition proves publication even if the host claims
     // the row immediately after the queue lock is released. Do not reread
     // its now independently owned custody to decide whether we handed off.
+    // `unswitch(Handback::Resumed, ..)` stamps `Handback::Resumed` before
+    // publishing onto the run queue so `take_host_wanted`/`resume_zone` keep
+    // the saved `x0` intact (either a syscall return or a rewound syscall's
+    // original arg0, #3589).
     start
         .published_yield(
             source
                 .zone
                 .running_record(source.slot, record)
-                .is_some_and(|running| running.unswitch(passes)),
+                .is_some_and(|running| {
+                    running.unswitch(carrick_sched_core::Handback::Resumed, passes)
+                }),
         )
         .ok_or(HostYieldRefusal::Unpublished)
 }
@@ -616,9 +624,9 @@ mod tests {
             ),
             HostClaim::El1Held { .. }
         ));
-        let published = zone
-            .running_record(slot, record)
-            .is_some_and(|running| running.unswitch(&carrick_sched_core::OwedPasses::new()));
+        let published = zone.running_record(slot, record).is_some_and(|running| {
+            running.unswitch(Handback::Resumed, &carrick_sched_core::OwedPasses::new())
+        });
         // Deterministically interleave the host claimant before receipt completion.
         assert!(matches!(
             zone.claim_for_host(

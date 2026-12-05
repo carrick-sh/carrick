@@ -5325,9 +5325,12 @@ mod serial_host {
             scheduler.try_take(&executor).unwrap().is_none(),
             "native frame was offered before its host handback"
         );
-        let _ = zone
-            .running_record(slot, id)
-            .is_some_and(|running| running.unswitch(&carrick_sched_core::OwedPasses::new()));
+        let _ = zone.running_record(slot, id).is_some_and(|running| {
+            running.unswitch(
+                carrick_el1_abi::Handback::Resumed,
+                &carrick_sched_core::OwedPasses::new(),
+            )
+        });
         assert_eq!(
             zone.claim_for_host(
                 record,

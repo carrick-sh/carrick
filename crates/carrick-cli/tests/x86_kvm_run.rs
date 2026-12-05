@@ -2435,6 +2435,86 @@ fn mounted_static_x86_root_vfork_exec_matches_native() {
     threads_vfork_exec_matches_native(&["-DWORKERS=0", "-DFROM_MAIN"], "root-vfork-exec");
 }
 
+/// #3589: dash runs a simple command with `vfork()` and a subshell or a
+/// pipeline with `fork()`. The root vforks (a clone on its own stack, as
+/// glibc's arm64 `vfork` does; the same clone with stack 0; and x86's `vfork`
+/// 58), execs this image, reaps it, then forks with glibc's fork flags; four
+/// rounds of the three shapes. On HVF a fork after any
+/// vfork answered an errno (dash: `Cannot fork`); the ARM shape is
+/// `el1_fork_exec::dash_forks_after_a_vforked_simple_command`.
+#[test]
+fn mounted_static_x86_fork_after_vfork_exec_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("vfork-then-fork");
+    compile_assembly_with_flags(
+        "x86_vfork_then_fork.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native vfork-then-fork oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"ok=12\n", "native oracle");
+
+    let guest = run_mounted_binary(&elf, "vfork-then-fork", false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "94 a failed vfork, 95 a vfork child that did not exit 0, 96 a fork after \
+         a vfork that answered an errno (dash's `Cannot fork`), 97 a fork child that \
+         did not exit 3, 98 a wait that did not answer its child. \
+         Stdout: {} Stderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
+/// #3589: a forked pipeline element forks its substitution writer, drains
+/// that pipe to EOF, then sends its bytes to the outer pipeline reader.
+#[test]
+fn mounted_static_x86_nested_fork_pipe_reaches_eof() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("nested-fork-pipe");
+    compile_assembly_with_flags(
+        "x86_nested_fork_pipe.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native nested-fork pipe oracle");
+    assert_eq!(
+        (native.status.code(), native.stdout.as_slice()),
+        (Some(7), b"r1\n".as_slice())
+    );
+
+    let guest = run_mounted_binary(&elf, "nested-fork-pipe", false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "nested fork/pipe: stdout {} stderr {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// A second thread vforks while the root's thread sleeps. On main the
 /// clone answers -EFAULT (status `0x000e`) in round 0 or 1: Go's
 /// `fork/exec ...: bad address`.

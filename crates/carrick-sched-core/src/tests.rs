@@ -4003,7 +4003,7 @@ fn requested_running_records_survive_preemption_and_unswitch() {
         } else {
             let _ = zone
                 .running_record(SLOT, record)
-                .is_some_and(|running| running.unswitch(&OwedPasses::new()));
+                .is_some_and(|running| running.unswitch(Handback::Resumed, &OwedPasses::new()));
         }
         assert_eq!(zone.slot(SLOT).current(), None);
         assert_eq!(zone.slot(SLOT).queued(), 1);
@@ -5101,7 +5101,7 @@ fn switched_affinity_change_prompts_only_the_exact_excluded_owner() {
     assert_eq!(effects, WakeEffects::default());
     let _ = zone
         .running_record(SLOT, record)
-        .is_some_and(|running| running.unswitch(&OwedPasses::new()));
+        .is_some_and(|running| running.unswitch(Handback::Resumed, &OwedPasses::new()));
     zone.record(record).set_affinity(1);
     zone.affinity_change_effects(reference, &mut effects);
     assert_eq!(effects, WakeEffects::default());
@@ -7654,7 +7654,11 @@ fn pending_switch_in_cannot_unswitch_until_the_wake_is_settled() {
 
     let switched = zone.switch_in_full(SLOT, &passes).unwrap();
     assert_eq!(zone.commit_switch_in(SLOT, switched), Some(result));
-    assert!(zone.running_record(SLOT, record).unwrap().unswitch(&passes));
+    assert!(
+        zone.running_record(SLOT, record)
+            .unwrap()
+            .unswitch(Handback::Resumed, &passes)
+    );
     let resumed = zone.switch_in_full(SLOT, &passes).unwrap();
     assert_eq!(zone.commit_switch_in(SLOT, resumed), None);
 }
@@ -7699,7 +7703,11 @@ fn retained_park_rerun_returns_the_selection_after_a_release() {
     assert_eq!(error, ObjectWaitError::Changed);
     assert!(zone.running_record(SLOT, record).is_none());
     assert_eq!(zone.commit_switch_in(SLOT, switched), Some(result));
-    assert!(zone.running_record(SLOT, record).unwrap().unswitch(&passes));
+    assert!(
+        zone.running_record(SLOT, record)
+            .unwrap()
+            .unswitch(Handback::Resumed, &passes)
+    );
     let resumed = zone.switch_in_full(SLOT, &passes).unwrap();
     assert_eq!(zone.commit_switch_in(SLOT, resumed), None);
 }

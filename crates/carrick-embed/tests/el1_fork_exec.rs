@@ -142,3 +142,115 @@ fn native_exec_successor_blocks_on_pipe_until_parent_writes_round() {
     assert!(result.success(), "stderr={}", result.stderr_utf8());
     assert_eq!(result.stdout_utf8(), "got:URI-REQUEST\n");
 }
+
+const DASH_VFORK_FORK_ROWS: &[(&str, &str, &str)] = &[
+    (
+        "pipe_subshell",
+        "/bin/true; echo pipe: $(echo a | cat | wc -c)",
+        "pipe: 2\n",
+    ),
+    (
+        "four_trues_subshell",
+        "/bin/true; /bin/true; /bin/true; /bin/true; echo sub: $(echo hi)",
+        "sub: hi\n",
+    ),
+    (
+        "four_trues_pipe",
+        "/bin/true; /bin/true; /bin/true; /bin/true; echo a | cat",
+        "a\n",
+    ),
+    // A subshell that is not the last command forks with no pipe:
+    // names whether the pipe matters.
+    (
+        "pipeless_subshell",
+        "/bin/true; (echo paren); echo done",
+        "paren\ndone\n",
+    ),
+    (
+        "loop_three_rounds",
+        "for i in 1 2 3; do /bin/true; echo $(echo r$i) | cat; done",
+        "r1\nr2\nr3\n",
+    ),
+];
+
+fn run_dash_vfork_fork_row(name: &str, script: &str, expected: &str) -> Result<(), String> {
+    eprintln!("dash-vfork-fork start row={name} script={script:?}");
+    let _guard = common::guest_lock();
+    let _watchdog = common::Watchdog::start(Duration::from_secs(90));
+    let result = common::run_or_fail(
+        ContainerBuilder::from_image(common::SMOKE_IMAGE)
+            .pull_policy(PullPolicy::Missing)
+            .command(["/bin/sh", "-c", script])
+            .run_blocking(),
+    );
+    let row = format!(
+        "row={name} script={script:?}: exit {} signal {:?} stdout {:?} stderr {:?}",
+        result.exit_code,
+        result.signal,
+        result.stdout_utf8(),
+        result.stderr_utf8()
+    );
+    eprintln!("dash-vfork-fork done {row}");
+    if result.success() && result.stdout_utf8() == expected {
+        Ok(())
+    } else {
+        Err(row)
+    }
+}
+
+/// #3589: dash (`/bin/sh` on Debian and Ubuntu) runs a simple command with
+/// glibc's `vfork()`, which on arm64 is `clone(CLONE_VM | CLONE_VFORK |
+/// SIGCHLD)` with the caller's own stack pointer as the child stack, and a
+/// subshell or a pipeline with `fork()`. On main every fork after the first
+/// vfork answered an errno and dash printed `Cannot fork`. Each individual test
+/// runs one row of the issue's table in its own process; the combined test
+/// below runs all five back-to-back in one process. The x86 shape is
+/// `x86_kvm_run::mounted_static_x86_fork_after_vfork_exec_matches_native`.
+#[test]
+fn dash_vfork_then_fork_pipe_subshell() {
+    let (name, script, expected) = DASH_VFORK_FORK_ROWS[0];
+    run_dash_vfork_fork_row(name, script, expected).unwrap_or_else(|row| panic!("{row}"));
+}
+
+#[test]
+fn dash_vfork_then_fork_four_trues_subshell() {
+    let (name, script, expected) = DASH_VFORK_FORK_ROWS[1];
+    run_dash_vfork_fork_row(name, script, expected).unwrap_or_else(|row| panic!("{row}"));
+}
+
+#[test]
+fn dash_vfork_then_fork_four_trues_pipe() {
+    let (name, script, expected) = DASH_VFORK_FORK_ROWS[2];
+    run_dash_vfork_fork_row(name, script, expected).unwrap_or_else(|row| panic!("{row}"));
+}
+
+#[test]
+fn dash_vfork_then_fork_pipeless_subshell() {
+    let (name, script, expected) = DASH_VFORK_FORK_ROWS[3];
+    run_dash_vfork_fork_row(name, script, expected).unwrap_or_else(|row| panic!("{row}"));
+}
+
+#[test]
+fn dash_vfork_then_fork_loop_three_rounds() {
+    let (name, script, expected) = DASH_VFORK_FORK_ROWS[4];
+    run_dash_vfork_fork_row(name, script, expected).unwrap_or_else(|row| panic!("{row}"));
+}
+
+/// A pipeline element forks its command-substitution writer and then reads
+/// that writer's pipe to EOF. Signed HVF hangs here before printing `r1`.
+#[test]
+fn dash_nested_fork_substitution_pipe_reaches_eof() {
+    run_dash_vfork_fork_row("nested_substitution_pipe", "echo $(echo r1) | cat", "r1\n")
+        .unwrap_or_else(|row| panic!("{row}"));
+}
+
+#[test]
+fn dash_forks_after_a_vforked_simple_command() {
+    let mut failures = Vec::new();
+    for &(name, script, expected) in DASH_VFORK_FORK_ROWS {
+        if let Err(row) = run_dash_vfork_fork_row(name, script, expected) {
+            failures.push(row);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

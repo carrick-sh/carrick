@@ -2713,7 +2713,138 @@ fn gated_switch_in_retries_a_real_install_and_delivers_the_wake_once() {
     });
     assert!(matches!(admitted, GatedSwitchIn::Ready(Some(word)) if word == result));
     assert_eq!(installs, 2);
-    assert!(zone.running_record(slot, record).unwrap().unswitch(&passes));
+    assert!(
+        zone.running_record(slot, record)
+            .unwrap()
+            .unswitch(carrick_sched_core::Handback::Resumed, &passes)
+    );
     let resumed = zone.switch_in_full(slot, &passes).unwrap();
     assert_eq!(zone.commit_switch_in(slot, resumed), None);
+}
+
+/// #3589: `yield_current_to_host` hands a consumed native continuation (whose
+/// saved context already holds its exact `x0`, either a syscall return or a
+/// rewound syscall's original arg0) to the host executor. After `park_service`,
+/// wake, `switch_in_full`, and `commit_switch_in` (which clears `handback` to
+/// `None`), `take_host_wanted` and a racing `claim_for_host` must observe
+/// `Handback::Resumed` so `resume_zone` preserves `x0` verbatim instead of
+/// overwriting it with `0` from `Handback::Woken` / `Handback::Control`.
+#[test]
+fn yield_current_to_host_preserves_resumed_handback_across_host_transfers() {
+    use carrick_core::entry::yield_current_to_host;
+    use carrick_core::wait::{
+        OwnerProbeUnderQueueLock, ServiceParkRequest, park_service_link_record,
+    };
+    use carrick_core_abi::BornInZoneSource;
+    use carrick_sched_core::object_wait::{ObjectWaitKey, OwnerEntry};
+    use carrick_sched_core::{Handback, HostClaim, OwedPasses, ShortLockSpin, WakeEffects};
+
+    let complete = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, _>| {
+        let _ = owned.into_parts();
+    };
+
+    let park_wake_switch_in = |generation: u64| {
+        let zone = compact_zone();
+        let (slot, initial_record, binding) = running_compact(&zone, generation);
+        let identity = zone.record(initial_record).identity();
+        let passes = OwedPasses::new();
+        assert!(
+            zone.running_record(slot, initial_record)
+                .unwrap()
+                .unswitch(Handback::Resumed, &passes)
+        );
+        let _ = zone.switch_in_full(slot, &passes).unwrap();
+        // Start from a freshly allocated host-loaded record (`Claim::Free`,
+        // `handback() == None`) just like `init_process_record` on HVF.
+        zone.clear_current(slot);
+        let record = zone.current_or_new(slot, identity).unwrap();
+        let rref = zone.record_ref(record);
+        let key = ObjectWaitKey::native_service(rref).unwrap();
+        zone.bind_object_wait(key, &ShortLockSpin, &complete)
+            .unwrap();
+        let mut link = None;
+        let _parked = park_service_link_record(
+            &zone,
+            slot,
+            ServiceParkRequest::owner(key, unsafe {
+                OwnerProbeUnderQueueLock::for_save_context_probe()
+            }),
+            core::num::NonZeroU64::MIN,
+            OwnerEntry::Syscall,
+            &complete,
+            || Ok((record, false)),
+            || true,
+            |l| link = Some(l),
+        )
+        .unwrap();
+        let mut effects = WakeEffects::default();
+        zone.object_wait(key, &ShortLockSpin, &complete)
+            .unwrap()
+            .notify_object(slot, &mut effects)
+            .unwrap();
+        let switched = zone.switch_in_full(slot, &passes).unwrap();
+        assert_eq!(switched.record(), record);
+        let _ = zone.commit_switch_in(slot, switched);
+        zone.record(record)
+            .consume_service_park(link.unwrap())
+            .unwrap()
+            .discharge(|_, _| true)
+            .unwrap();
+        unsafe {
+            zone.record(record).consume_owner_continuation();
+        }
+        assert_eq!(
+            zone.record(record).handback(),
+            None,
+            "commit_switch_in clears handback before yield_current_to_host"
+        );
+        (zone, slot, record, binding)
+    };
+
+    // Case 1: `take_host_wanted` transfers the yielded record with `Handback::Resumed`.
+    {
+        let (zone, slot, record, binding) = park_wake_switch_in(11);
+        let source = BornInZoneSource { zone: &zone, slot };
+        let passes = OwedPasses::new();
+        let receipt = yield_current_to_host(binding, source, record, &complete, &passes)
+            .expect("yield_current_to_host on OnCpu record");
+        assert_eq!(receipt.binding(), binding);
+
+        let mut taken = Vec::new();
+        assert_eq!(
+            zone.take_host_wanted(slot, &mut |r| taken.push(r), &passes),
+            1
+        );
+        assert_eq!(taken, vec![zone.record_ref(record)]);
+        assert_eq!(
+            zone.record(record).handback(),
+            Some(Handback::Resumed),
+            "take_host_wanted must preserve Handback::Resumed so resume_zone keeps x0 intact"
+        );
+    }
+
+    // Case 2: a concurrent `claim_for_host(..., Handback::Control, ...)` on the
+    // queued yielded record also preserves `Handback::Resumed`.
+    {
+        let (zone, slot, record, binding) = park_wake_switch_in(13);
+        let source = BornInZoneSource { zone: &zone, slot };
+        let passes = OwedPasses::new();
+        yield_current_to_host(binding, source, record, &complete, &passes)
+            .expect("yield_current_to_host on OnCpu record");
+
+        let claim = zone.claim_for_host(
+            zone.record_ref(record),
+            None,
+            Handback::Control,
+            &ShortLockSpin,
+            &complete,
+            &passes,
+        );
+        assert_eq!(claim, HostClaim::Claimed);
+        assert_eq!(
+            zone.record(record).handback(),
+            Some(Handback::Resumed),
+            "claim_for_host(Control) must preserve Handback::Resumed"
+        );
+    }
 }
