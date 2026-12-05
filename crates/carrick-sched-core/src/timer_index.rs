@@ -363,6 +363,27 @@ impl Index {
         let ticket = self.key(slot, lease.node.load(Ordering::Relaxed));
         (ticket.record == record).then_some(ticket)
     }
+    /// A census read of `record`'s timer lease, without the tree lock:
+    /// its serving owner, whether it is in that owner's heap (`false`: an
+    /// unpublished admission), and the ticket its node holds. Values may be
+    /// torn, as every census value may.
+    pub(super) fn lease_census(&self, record: RecordId) -> Option<(Serving, bool, Ticket)> {
+        let lease = &self.leases[record.raw() as usize];
+        let slot = Serving::from_plus_one(lease.slot.load(Ordering::Acquire))?;
+        let node = lease.node.load(Ordering::Relaxed);
+        if node == 0 {
+            return None;
+        }
+        Some((
+            slot,
+            lease.active.load(Ordering::Relaxed) != 0,
+            self.key(slot, node),
+        ))
+    }
+    /// The number of tickets in `slot`'s heap, for the census.
+    pub(super) fn heap_len(&self, slot: Serving) -> u32 {
+        self.tree(slot).len.load(Ordering::Relaxed)
+    }
     pub(super) fn minimum(&self, slot: Serving, live: impl Fn(Ticket) -> bool) -> Option<Ticket> {
         let guard = self.lock(slot);
         loop {
