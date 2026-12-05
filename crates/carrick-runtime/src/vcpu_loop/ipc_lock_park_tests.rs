@@ -119,7 +119,7 @@ pub(super) fn contended_pipe2()
     let zone = Box::leak(Box::new(Region::new())).zone();
     let dispatcher = SyscallDispatcher::new();
     let context = dispatcher.capture_one_task_context().unwrap();
-    carrick_kernel::el1_zone::with_test_zone(zone, || {
+    crate::test_host_globals::with_test_zone(zone, || {
         let old = recycled_slot(&context.kernel().ipc().unwrap());
         std::thread::scope(|scope| {
             let mut holder = LaneHolder::hold(scope, zone, old, WaitFor::Writable);
@@ -205,14 +205,8 @@ pub(super) fn exercise_ipc_lock_park(case: IpcLockCase) {
             .portal_slots()
             .bind_carrier(NonZeroU64::new(716).unwrap())
     );
-    carrick_el1_abi::record_el1_region_host_ptr(region.ptr.as_ptr() as usize);
-    struct ClearRegion;
-    impl Drop for ClearRegion {
-        fn drop(&mut self) {
-            carrick_el1_abi::record_el1_region_host_ptr(0);
-        }
-    }
-    let _clear_region = ClearRegion;
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
     // A second live thread of the same process: its MM editor refuses the
     // resumed create's output in `OutputRefusedOnResume`.
     let sibling = root
@@ -398,7 +392,7 @@ pub(super) fn exercise_ipc_lock_park(case: IpcLockCase) {
         }
     });
     carrick_kernel::el1_zone::with_test_handback_publisher(handback, || {
-        carrick_kernel::el1_zone::with_test_zone(zone, || {
+        crate::test_host_globals::with_test_zone(zone, || {
             let owner = root.kernel().ipc().unwrap();
             let old = recycled_slot(&owner);
             std::thread::scope(|scope| {
@@ -1002,7 +996,7 @@ fn pipe2_lane_contention_does_not_exhaust_the_default_executor_pool() {
     let owner = context.kernel().ipc().unwrap();
     // Free `waiters` pipes: the creates pop their slots (LIFO) as new
     // incarnations whose lanes the holder holds for the old ones.
-    let slots: Vec<_> = carrick_kernel::el1_zone::with_test_zone(zone, || {
+    let slots: Vec<_> = crate::test_host_globals::with_test_zone(zone, || {
         let objects: Vec<_> = (0..waiters)
             .map(|_| owner.create_pipe(PIPE_CAPACITY).unwrap())
             .collect();
@@ -1100,7 +1094,7 @@ fn pipe2_lane_contention_does_not_exhaust_the_default_executor_pool() {
                     &release_all,
                 );
                 pool.spawn(move || {
-                    carrick_kernel::el1_zone::with_test_zone(zone, || {
+                    crate::test_host_globals::with_test_zone(zone, || {
                         loop {
                             let job = {
                                 let mut queue = jobs.lock().unwrap();

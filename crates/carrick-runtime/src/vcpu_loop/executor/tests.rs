@@ -8946,16 +8946,10 @@ fn serial_host_zone_service_is_not_starved_by_host_compute_rows() {
 fn serial_host_mixed_queue_progress(compute_in_zone: bool) {
     use carrick_el1_abi::SlotId;
 
-    struct RestoreRegion(usize);
-    impl Drop for RestoreRegion {
-        fn drop(&mut self) {
-            carrick_el1_abi::record_el1_region_host_ptr(self.0);
-        }
-    }
     let region =
         carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
-    let _restore = RestoreRegion(carrick_el1_abi::get_el1_region_host_ptr());
-    carrick_el1_abi::record_el1_region_host_ptr(region.as_mut_ptr() as usize);
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.as_mut_ptr());
     let zone = carrick_el1_abi::zone_tables().unwrap();
     zone.publish_carrier_cpu_count(1);
     let slot = SlotId::new(0);
@@ -8988,7 +8982,7 @@ fn serial_host_mixed_queue_progress(compute_in_zone: bool) {
         .unwrap();
     let mut backend = FakeFactory::default().create(&executor).unwrap();
     backend.idle_slot = Some(slot);
-    carrick_kernel::el1_zone::with_test_zone(zone, || {
+    crate::test_host_globals::with_test_zone(zone, || {
         // One owner can be placed in the guest. The other cannot yet:
         // its control authority has not been mapped, so publication retains
         // it in the host fallback queue. Exercise both priority directions.
@@ -9050,11 +9044,10 @@ fn serial_host_captured_service_after_self_affinity_and_futex_wakes_current_idle
             carrick_el1_abi::mark_pending_host_work(self.0);
         }
     }
-    struct RestoreRegion(usize);
-    impl Drop for RestoreRegion {
+    struct ResetHandbackPublisher;
+    impl Drop for ResetHandbackPublisher {
         fn drop(&mut self) {
             carrick_kernel::el1_zone::register_handback_publisher(Arc::new(|_| {}));
-            carrick_el1_abi::record_el1_region_host_ptr(self.0);
         }
     }
 
@@ -9171,8 +9164,9 @@ fn serial_host_captured_service_after_self_affinity_and_futex_wakes_current_idle
 
     let region =
         carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
-    let _restore = RestoreRegion(carrick_el1_abi::get_el1_region_host_ptr());
-    carrick_el1_abi::record_el1_region_host_ptr(region.as_mut_ptr() as usize);
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.as_mut_ptr());
+    let _reset_handback = ResetHandbackPublisher;
     let zone = carrick_el1_abi::zone_tables().unwrap();
     zone.publish_carrier_cpu_count(2);
     let (donor, idle) = (SlotId::new(0), SlotId::new(12));
@@ -9262,7 +9256,7 @@ fn serial_host_captured_service_after_self_affinity_and_futex_wakes_current_idle
         );
         assert!(task.linux.has_pending_host_work());
     }));
-    carrick_kernel::el1_zone::with_test_zone(zone, || {
+    crate::test_host_globals::with_test_zone(zone, || {
         assert!(
             super::next_runnable(&scheduler, &mut backend, &destination, &kick)
                 .unwrap_or_else(|_| panic!("idle entry must succeed"))
@@ -9318,15 +9312,9 @@ fn serial_host_captured_service_after_self_affinity_and_futex_wakes_current_idle
 #[test]
 fn serial_host_idle_vcpu_root_exit_hands_its_slot_and_terminal_to_the_exact_owner() {
     struct Region(carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>);
-    impl Drop for Region {
-        fn drop(&mut self) {
-            assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(
-                self.0.as_ptr() as usize
-            ));
-        }
-    }
     let region = Region(carrick_test_support::TestEl1Region::zeroed());
-    carrick_el1_abi::record_el1_region_host_ptr(region.0.as_ptr() as usize);
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.0.as_ptr());
     let zone = carrick_el1_abi::zone_tables().unwrap();
     let (kernel, root) = bootstrap(19_795);
     root.thread().set_affinity(CpuAffinity::all(1));
@@ -9373,7 +9361,7 @@ fn serial_host_idle_vcpu_root_exit_hands_its_slot_and_terminal_to_the_exact_owne
     };
     let mut backend = factory.create(&idle).unwrap();
     backend.idle_slot = Some(slot);
-    carrick_kernel::el1_zone::with_test_zone(zone, || {
+    crate::test_host_globals::with_test_zone(zone, || {
         let next = super::next_runnable(&scheduler, &mut backend, &idle, &kick);
         assert!(
             matches!(next, Ok(None)),
@@ -9452,15 +9440,9 @@ fn serial_host_root_exit_member_loads_without_its_retired_zone_residency() {
         BlockedContinuation, CarrierWaitService, ContinuationCapture, RestartClass, ZoneWait,
     };
     struct Region(carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>);
-    impl Drop for Region {
-        fn drop(&mut self) {
-            assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(
-                self.0.as_ptr() as usize
-            ));
-        }
-    }
     let region = Region(carrick_test_support::TestEl1Region::zeroed());
-    carrick_el1_abi::record_el1_region_host_ptr(region.0.as_ptr() as usize);
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.0.as_ptr());
     let zone = carrick_el1_abi::zone_tables().unwrap();
     let (kernel, root) = bootstrap(19_796);
     root.thread().set_affinity(CpuAffinity::all(1));
@@ -9756,15 +9738,9 @@ fn native_service_notice_contention_does_not_exhaust_the_default_executor_pool()
 #[test]
 fn serial_host_shutdown_kick_publishes_host_work_to_a_guest_idle_worker() {
     struct Region(carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>);
-    impl Drop for Region {
-        fn drop(&mut self) {
-            assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(
-                self.0.as_ptr() as usize
-            ));
-        }
-    }
     let region = Region(carrick_test_support::TestEl1Region::zeroed());
-    carrick_el1_abi::record_el1_region_host_ptr(region.0.as_ptr() as usize);
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.0.as_ptr());
     let slot = carrick_el1_abi::SlotId::from_index(2).unwrap();
     let idle_kick = WorkerKick::new(Arc::new(ReceiptLog::default()));
     let busy_kick = WorkerKick::new(Arc::new(ReceiptLog::default()));
@@ -9989,15 +9965,9 @@ fn serial_host_zone_park_wake_loads_on_second_executor_without_poke() {
 #[test]
 fn serial_host_zone_service_between_scan_and_idle_enrollment_is_claimed() {
     struct Region(carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>);
-    impl Drop for Region {
-        fn drop(&mut self) {
-            assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(
-                self.0.as_ptr() as usize
-            ));
-        }
-    }
     let region = Region(carrick_test_support::TestEl1Region::zeroed());
-    carrick_el1_abi::record_el1_region_host_ptr(region.0.as_ptr() as usize);
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.0.as_ptr());
     let zone = carrick_el1_abi::zone_tables().unwrap();
     let (kernel, a) = bootstrap(19_790);
     a.thread().set_affinity(CpuAffinity::all(1));
@@ -10051,7 +10021,7 @@ fn serial_host_zone_service_between_scan_and_idle_enrollment_is_claimed() {
             "host queue cannot find the zone-held row"
         );
     });
-    carrick_kernel::el1_zone::with_test_zone(zone, || {
+    crate::test_host_globals::with_test_zone(zone, || {
         let next = super::next_runnable(&scheduler, &mut backend, &destination, &kick)
             .unwrap_or_else(|_| panic!("next runnable"));
         assert!(
@@ -10083,15 +10053,9 @@ fn serial_host_zone_handback_between_scan_and_idle_enrollment_is_claimed() {
         BlockedContinuation, CarrierWaitService, ContinuationCapture, RestartClass, ZoneWait,
     };
     struct Region(carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>);
-    impl Drop for Region {
-        fn drop(&mut self) {
-            assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(
-                self.0.as_ptr() as usize
-            ));
-        }
-    }
     let region = Region(carrick_test_support::TestEl1Region::zeroed());
-    carrick_el1_abi::record_el1_region_host_ptr(region.0.as_ptr() as usize);
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.0.as_ptr());
     let zone = carrick_el1_abi::zone_tables().unwrap();
     let (kernel, a) = bootstrap(19_792);
     a.thread().set_affinity(CpuAffinity::all(1));
@@ -10197,7 +10161,7 @@ fn serial_host_zone_handback_between_scan_and_idle_enrollment_is_claimed() {
             "host queue cannot find un-adopted zone handback"
         );
     });
-    carrick_kernel::el1_zone::with_test_zone(zone, || {
+    crate::test_host_globals::with_test_zone(zone, || {
         let next = super::next_runnable(&scheduler, &mut backend, &destination, &kick)
             .unwrap_or_else(|_| panic!("next runnable"));
         assert!(
@@ -10227,15 +10191,9 @@ fn zone_park_wake_loads_on_second_executor(wake_before_save: bool) {
         BlockedContinuation, CarrierWaitService, ContinuationCapture, RestartClass, ZoneWait,
     };
     struct Region(carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>);
-    impl Drop for Region {
-        fn drop(&mut self) {
-            assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(
-                self.0.as_ptr() as usize
-            ));
-        }
-    }
     let region = Region(carrick_test_support::TestEl1Region::zeroed());
-    carrick_el1_abi::record_el1_region_host_ptr(region.0.as_ptr() as usize);
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.0.as_ptr());
     let zone = carrick_el1_abi::zone_tables().unwrap();
     let (kernel, a) = bootstrap(19_780);
     a.thread().set_affinity(CpuAffinity::all(1));
@@ -10452,15 +10410,9 @@ fn terminal_zone_wait_before_queued_claim(
         BlockedContinuation, CarrierWaitService, ContinuationCapture, RestartClass, ZoneWait,
     };
     struct Region(carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>);
-    impl Drop for Region {
-        fn drop(&mut self) {
-            assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(
-                self.0.as_ptr() as usize
-            ));
-        }
-    }
     let region = Region(carrick_test_support::TestEl1Region::zeroed());
-    carrick_el1_abi::record_el1_region_host_ptr(region.0.as_ptr() as usize);
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.0.as_ptr());
     let zone = carrick_el1_abi::zone_tables().unwrap();
     let (kernel, root) = bootstrap(19_760);
     root.thread().set_affinity(CpuAffinity::all(1));
@@ -11126,9 +11078,7 @@ fn first_entry_order(
     Result<usize, carrick_kernel::el1_zone::first_entry_test_control::OrderError>,
     bool,
 ) {
-    use carrick_kernel::el1_zone::first_entry_test_control::{
-        self as control, RetireBeforePublish,
-    };
+    use carrick_kernel::el1_zone::first_entry_test_control::RetireBeforePublish;
     let (kernel, root) = bootstrap(id);
     root.thread().set_affinity(CpuAffinity::all(1));
     let published = Arc::new(AtomicBool::new(false));
@@ -11200,12 +11150,14 @@ fn first_entry_order(
     let observed = Arc::new(parking_lot::Mutex::new(RetireBeforePublish::default()));
     let subscription = {
         let observed = Arc::clone(&observed);
-        control::subscribe(Arc::new(move |event| observed.lock().observe(event)))
+        crate::test_host_globals::subscribe_first_entry(Arc::new(move |event| {
+            observed.lock().observe(event)
+        }))
     };
     let registration = scheduler
         .register_executor(Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default()))))
         .unwrap();
-    carrick_kernel::el1_zone::with_test_zone(zone, || {
+    crate::test_host_globals::with_test_zone(zone, || {
         super::probe_zone_runnable(&scheduler, zone, slot, &registration)
             .unwrap_or_else(|_| panic!("{arm:?}: first-entry probe failed"));
     });

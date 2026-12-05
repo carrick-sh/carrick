@@ -39,20 +39,32 @@ pub(crate) fn cpl0_host_ingress_target(
     target
 }
 
+/// Custody of the host signal bridge's process globals for one test.
+///
+/// `carrick_signal_linux`'s pending sets are process-wide, so the guard holds
+/// the binary's [`carrick_test_support::HostGlobalsLease`]: a test that
+/// drains another test's pending signal cannot run beside it (#3674).
 #[cfg(test)]
 pub(crate) struct HostSignalBridgeGuard {
     test_name: &'static str,
+    lease: carrick_test_support::HostGlobalsLease,
 }
 
 #[cfg(test)]
 impl HostSignalBridgeGuard {
     pub(crate) fn acquire(test_name: &'static str) -> Self {
+        let lease = carrick_test_support::HostGlobalsLease::acquire();
         assert_eq!(
             carrick_signal_linux::take_pending_event_for(0),
             None,
             "{test_name}: preceding test leaked a pending process signal in carrick_signal_linux::PROC_PENDING"
         );
-        Self { test_name }
+        Self { test_name, lease }
+    }
+
+    /// The held lease, for publishing an EL1 region beside the bridge.
+    pub(crate) fn lease(&self) -> &carrick_test_support::HostGlobalsLease {
+        &self.lease
     }
 }
 
