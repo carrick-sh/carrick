@@ -2508,6 +2508,137 @@ fn root_exec_with_a_running_sibling(affinity: u64) {
     assert_root_execs_settled_on_custody_lane(&outcome, 1, affinity);
 }
 
+/// #3654: a root whose Kernel execution generation rolled over before its
+/// exec. A preemption settles the running lease as a runnable successor
+/// generation and re-keys the root's binding record to it, so the lease the
+/// executor reloads is no longer the generation the record was issued at.
+/// The loaded hook preempts every other loaded entry, so every quantum of
+/// the predecessor (and of the first successor, for the second exec) starts
+/// on a rolled-over generation, as a loaded host does at random. The exec
+/// transfer must follow the running lease, and the successor runs: never
+/// the `executor_exec_transfer` carrier fatal.
+#[test]
+fn production_root_exec_after_a_preemption_runs_the_successor() {
+    root_exec_after_preemptions(
+        "production_root_exec_after_a_preemption_runs_the_successor",
+        RootExecPreemptionShape::Single,
+    );
+}
+
+/// #3654, two live threads: the shape the loaded failure hit. The sibling is
+/// running when the preempted root execs.
+#[test]
+fn production_root_exec_after_a_preemption_with_a_running_sibling_runs_the_successor() {
+    root_exec_after_preemptions(
+        "production_root_exec_after_a_preemption_with_a_running_sibling_runs_the_successor",
+        RootExecPreemptionShape::RunningSibling,
+    );
+}
+
+/// #3654: the first successor is itself preempted before it execs again, so
+/// the second transfer starts from a successor whose generation also rolled.
+#[test]
+fn production_root_exec_twice_after_preemptions_runs_the_second_successor() {
+    root_exec_after_preemptions(
+        "production_root_exec_twice_after_preemptions_runs_the_second_successor",
+        RootExecPreemptionShape::Twice,
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RootExecPreemptionShape {
+    Single,
+    RunningSibling,
+    Twice,
+}
+
+fn root_exec_after_preemptions(test: &str, shape: RootExecPreemptionShape) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A lost transfer is a carrier fatal (SIGABRT): bound it in a child so
+    // the failure is this witness's, with its fatal line, not the binary's.
+    if !in_bounded_child(test, Duration::from_secs(30)) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("exec fixture directory");
+    let successor = dir.path().join("successor");
+    carrick_test_support::executable::write_executable_mode(
+        &successor,
+        native_exit_fixture("native_root_exec_successor.S"),
+        0o700,
+    );
+    let define = format!("-DEXEC_PATH=\"{}\"", successor.display());
+    let (elf, execs) = match shape {
+        RootExecPreemptionShape::Single => (
+            native_exit_fixture_with_flags("native_root_exec.S", &[&define]),
+            1,
+        ),
+        RootExecPreemptionShape::RunningSibling => (
+            native_exit_fixture_with_flags("native_root_exec_sibling.S", &[&define]),
+            1,
+        ),
+        RootExecPreemptionShape::Twice => {
+            let relay = dir.path().join("relay");
+            carrick_test_support::executable::write_executable_mode(
+                &relay,
+                native_exit_fixture_with_flags("native_root_exec.S", &[&define]),
+                0o700,
+            );
+            let define = format!("-DEXEC_PATH=\"{}\"", relay.display());
+            (
+                native_exit_fixture_with_flags("native_root_exec.S", &[&define]),
+                2,
+            )
+        }
+    };
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("exec caller ELF");
+    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::default();
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(std::path::Path::new("/"))
+            .expect("host filesystem"),
+    ));
+    let (carrier, root) = kvm_pool_fixture::boot_program_carrier(
+        &program,
+        ROOT_AFFINITY_LOADED,
+        |_| {},
+        &dispatcher,
+        None,
+    );
+    let entries = std::sync::Arc::new(AtomicUsize::new(0));
+    let preempted = std::sync::Arc::clone(&entries);
+    let outcome = carrick_runtime::prepare::try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
+        carrier,
+        root,
+        dispatcher,
+        2048,
+        2048,
+        std::sync::Arc::new(
+            move |need_resched: &std::sync::atomic::AtomicBool,
+                  _: &carrick_vmm_kvm::KvmKickHandle| {
+                // Every other loaded entry is a real preemption: the lane
+                // settles the running lease as its runnable successor
+                // generation and claims it again.
+                if preempted.fetch_add(1, Ordering::AcqRel) % 2 == 0 {
+                    need_resched.store(true, Ordering::Release);
+                }
+            },
+        ),
+    )
+    .map_err(|failure| failure.error)
+    .expect("production CPL0 root exec after a preemption");
+    assert!(
+        entries.load(Ordering::Acquire) >= 2,
+        "the hook must have preempted at least one loaded entry"
+    );
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.stdout.as_slice()),
+        (0, b"root-exec-ok\n".as_slice()),
+        "the preempted root's exec runs its successor ({shape:?}); census={:?}",
+        outcome.physical.exec_owner_census(),
+    );
+    assert!(outcome.run.stderr.is_empty());
+    assert_root_execs_settled_on_custody_lane(&outcome, execs, ROOT_AFFINITY_LOADED);
+}
+
 /// #2142 review P0: a non-leader thread of the run root's group execs. It
 /// inherits the root's affinity but is never its lane's home record, so it
 /// holds no root custody, and on the idle peer it runs on a lane that cannot
