@@ -10727,3 +10727,131 @@ fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served()
         "a served sibling permits subsequent same-size reuse: {while_stopped} -> {after_drain}"
     );
 }
+
+/// #3623: a live sibling's first touch links a page table into the parent
+/// after the fork's census released the editor, while the leader's fork is
+/// stopped at its real stock crossing. Two live vCPUs run the real clone,
+/// mmap, first-touch fault (two owner-grant crossings) and fork
+/// instructions; nothing edits a table by hand. The fork must answer "not
+/// now" and rerun on a fresh census and loan, and the guest's fork must
+/// return a child pid, never ENOMEM.
+///
+/// Today the request's snapshot check (`prepare_fork`'s generation and
+/// operation sequence) refuses the first copy, because the sibling's grant
+/// crossings advance the sequence, so this test passes on main too. The
+/// copy's typed `Outgrown` answer is the second line behind that check:
+/// with the snapshot check removed, this interleaving outgrows the census,
+/// the head still reruns, and without `Outgrown -> ParentChanged` the guest
+/// sees -12 (ENOMEM). See the PR's mutant table.
+#[test]
+fn production_fork_reruns_when_a_live_sibling_faults_between_its_census_and_copy() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_fork_sibling_grows.S");
+    let (parts, root_tid, dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let sibling_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let mut leader = factory.claim(0).expect("leader executor");
+    let mut sibling = factory.claim(1).expect("sibling executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+    run_to_marker(&mut leader, task, 1, &factory);
+    factory
+        .fixture_pin_native_thread(sibling_tid, carrick_guest_arch::CpuId::new(1))
+        .expect("pin sibling to peer vCPU");
+    let loans_before = factory
+        .fork_stock_counters()
+        .expect("fork stock counters")
+        .loans;
+
+    // 1. The leader censuses its tables, releases its editor and stops at
+    //    the fork's stock crossing, which the host holds.
+    let mut held = None;
+    for _ in 0..128 {
+        let exit = leader.fixture_run_loaded(task).expect("leader forks").exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT =>
+            {
+                leader
+                    .service_root_fork_seed(Some(task), |record| {
+                        let root = dispatcher.capture_one_task_context().expect("root context");
+                        (
+                            carrick_kernel::dispatch::resources::HostRootResources::capture(&root)
+                                .seed_fork(record),
+                            dispatcher.root_executable_seed(),
+                        )
+                    })
+                    .expect("root fork seed");
+            }
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_el1_abi::FORK_STOCK_PORT =>
+            {
+                held = Some(exit);
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    leader
+                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .expect("leader doorbell")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit before its stock crossing: {other:?}"),
+        }
+    }
+    let held = held.expect("the fork reached its stock crossing");
+
+    // 2. The sibling's first touch 4 MiB into the map links a new table in
+    //    the parent; it then stops at its native service.
+    let mut touched = false;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling first touch");
+        match exit {
+            CarrierRunExit::PhysicalDoorbell {
+                port: carrick_x86::cpl0_entry::NATIVE_SERVICE_PORT,
+                ..
+            } => {
+                touched = true;
+                break;
+            }
+            exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling fault service")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit before its service: {other:?}"),
+        }
+    }
+    assert!(
+        touched,
+        "the sibling touched and reached its native service"
+    );
+
+    // 3. The held crossing is served. The copy outgrows the census: the
+    //    fork reruns (a second loan) and returns a child pid at marker 2.
+    assert!(
+        leader
+            .service_physical_doorbell(task, &held, |_, _| {})
+            .expect("held stock crossing")
+            .is_none()
+    );
+    run_to_marker(&mut leader, task, 2, &factory);
+    let loans = factory
+        .fork_stock_counters()
+        .expect("fork stock counters")
+        .loans;
+    assert!(
+        loans >= loans_before + 2,
+        "the grown parent's first copy was answered \"not now\" and the fork \
+         reran on a fresh loan: {loans_before} -> {loans}"
+    );
+}
