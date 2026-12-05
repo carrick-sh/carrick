@@ -10617,13 +10617,16 @@ fn kvm_x86_armed_kick_before_entry_retires_nothing() {
         let loaded = root.hardware_image();
         lease.cpu_mut().load(root).expect("load root");
         let kick = carrick_vmm_kvm::KvmKickHandle::for_current_thread();
-        lease.arm_loaded_kick(task, &kick).expect("arm loaded kick");
+        let armed = lease.arm_loaded_kick(task, &kick).expect("arm loaded kick");
         let remote = kick.clone();
         std::thread::spawn(move || remote.kick())
             .join()
             .expect("kicker thread");
-        let exit = lease.cpu_mut().run_loaded(task).map(|stopped| stopped.exit);
-        <carrick_vmm_kvm::carrier_cpu::KvmCpuIo as carrick_hal::CarrierCpu>::disarm_run_kick(&kick);
+        let exit = lease
+            .cpu_mut()
+            .run_loaded(task, &armed)
+            .map(|stopped| stopped.exit);
+        drop(armed);
         let saved = lease
             .cpu_mut()
             .save_and_detach(task)

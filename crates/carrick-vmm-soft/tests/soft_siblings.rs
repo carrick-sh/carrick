@@ -243,20 +243,21 @@ fn per_seat_apic_id_and_per_seat_kick() {
     let mut slot1 = factory.claim(1).expect("slot 1 lease");
     let kick0 = SoftKick::default();
     let kick1 = SoftKick::default();
-    slot0
+    let armed0 = slot0
         .arm_loaded_kick(task, &kick0)
         .expect("arm slot 0 kick");
-    slot1.arm_idle_kick(&kick1).expect("arm slot 1 kick");
+    let armed1 = slot1.arm_idle_kick(&kick1).expect("arm slot 1 kick");
 
     let slot0_exited = Arc::new(AtomicBool::new(false));
     let slot0_exited_bg = Arc::clone(&slot0_exited);
     let h0 = std::thread::spawn(move || {
-        let res = slot0.fixture_run_loaded(task);
+        let res = slot0.cpu_mut().run_loaded(task, &armed0);
+        drop(armed0);
         slot0_exited_bg.store(true, Ordering::Release);
         res
     });
     let h1 = std::thread::spawn(move || {
-        let r = slot1.run_idle_peer();
+        let r = slot1.run_idle_peer(&armed1);
         if let Ok(CarrierRunExit::FaultDoorbellWord(w)) = r {
             let rec = slot1.capture_idle_peer_fault_record(w);
             panic!("slot1 fault: {rec:?}");
@@ -366,7 +367,7 @@ fn run_production_c_fixture(rel_source: &str) -> (Option<i32>, Vec<u8>) {
 
     let mut peer = factory.claim(1).expect("peer CPU claim");
     let peer_kick = SoftKick::default();
-    peer.arm_idle_kick(&peer_kick).expect("arm peer kick");
+    let peer_armed = peer.arm_idle_kick(&peer_kick).expect("arm peer kick");
     let done = Arc::new(AtomicBool::new(false));
     let done_peer = Arc::clone(&done);
     let factory_peer = Arc::clone(&factory);
@@ -376,7 +377,7 @@ fn run_production_c_fixture(rel_source: &str) -> (Option<i32>, Vec<u8>) {
         let peer_handle = scope.spawn(move || -> Result<(), String> {
             while !done_peer.load(Ordering::Acquire) {
                 match peer
-                    .run_idle_peer()
+                    .run_idle_peer(&peer_armed)
                     .map_err(|error| format!("peer run: {error}"))?
                 {
                     CarrierRunExit::Kick => continue,
@@ -584,13 +585,17 @@ fn soft_x86_armed_kick_before_entry_retires_nothing() {
     let loaded = root_state.hardware_image();
     lease.cpu_mut().load(root_state).expect("load root");
     let kick = SoftKick::default();
-    lease.arm_loaded_kick(task, &kick).expect("arm loaded kick");
+    let armed = lease.arm_loaded_kick(task, &kick).expect("arm loaded kick");
     let remote = kick.clone();
     std::thread::spawn(move || remote.kick())
         .join()
         .expect("kicker thread");
-    let exit = lease.cpu_mut().run_loaded(task).expect("run_loaded").exit;
-    <carrick_vmm_soft::SoftCpuBackend as carrick_hal::CarrierCpu>::disarm_run_kick(&kick);
+    let exit = lease
+        .cpu_mut()
+        .run_loaded(task, &armed)
+        .expect("run_loaded")
+        .exit;
+    drop(armed);
     let saved = lease
         .cpu_mut()
         .save_and_detach(task)

@@ -7,7 +7,7 @@
 //! errno translation, and shared types (`OsError`, `MemPerms`, `Reg`, `SysReg`).
 //! Modules are added by the following tasks.
 pub mod carrier;
-pub use carrier::{CarrierCpu, CarrierWatchdog};
+pub use carrier::{ArmedKick, CarrierCpu, CarrierWatchdog};
 pub mod container;
 pub use container::ContainerId;
 pub mod aarch64;

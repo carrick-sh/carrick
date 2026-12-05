@@ -255,6 +255,61 @@ pub trait CarrierWatchdog {
     fn expired(&self) -> bool;
 }
 
+/// One armed guest entry: the only way to call [`CarrierCpu::run`].
+///
+/// [`arm`](Self::arm) is `C::arm_run_kick` followed by a `SeqCst` fence, so a
+/// kicker that publishes its reason, fences, and then kicks either is seen by
+/// the caller's final check after the arm, or its kick stops the entry
+/// (s3b-plan section 2.1). Dropping the token is the disarm, so every way out
+/// of the entry path, the error paths included, disarms exactly once.
+///
+/// The token is sealed: its fields are private, it is not `Clone`, and `arm`
+/// is its only constructor.
+///
+/// ```compile_fail,E0451
+/// # use carrick_hal::carrier::ArmedKick;
+/// fn forge<C: carrick_hal::CarrierCpu>(kick: C::Kick) -> ArmedKick<C> {
+///     ArmedKick { kick, _cpu: core::marker::PhantomData }
+/// }
+/// ```
+///
+/// ```compile_fail,E0061
+/// # use carrick_hal::CarrierCpu;
+/// fn enter_unarmed<C: CarrierCpu>(cpu: &mut C) {
+///     let _ = cpu.run();
+/// }
+/// ```
+#[must_use = "dropping the token disarms the kick before the entry"]
+pub struct ArmedKick<C: CarrierCpu> {
+    kick: C::Kick,
+    _cpu: core::marker::PhantomData<fn(&mut C)>,
+}
+
+impl<C: CarrierCpu> ArmedKick<C> {
+    /// Arm `kick` for `cpu`'s next guest entry, idle or loaded.
+    pub fn arm(cpu: &mut C, kick: &C::Kick) -> Result<Self, crate::TrapError> {
+        cpu.arm_run_kick(kick)?;
+        // Pairs with the kicker's fence between its publication and its kick:
+        // the store (arm) to load (final check) order needs `SeqCst`.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        Ok(Self {
+            kick: kick.clone(),
+            _cpu: core::marker::PhantomData,
+        })
+    }
+
+    /// The kick handle this entry is armed with.
+    pub fn kick(&self) -> &C::Kick {
+        &self.kick
+    }
+}
+
+impl<C: CarrierCpu> Drop for ArmedKick<C> {
+    fn drop(&mut self) {
+        C::disarm_run_kick(&self.kick);
+    }
+}
+
 /// One carrier CPU's hardware operations, supplied by a backend before the
 /// carrier's exclusive CPU custody owns it (S3a of
 /// `docs/design/carrier-lifecycle-trait.md`, section 2.3).
@@ -281,10 +336,16 @@ pub trait CarrierCpu: Send + 'static {
     fn for_current_thread_kick() -> Self::Kick;
     fn read_image(&self) -> Result<Self::Image, crate::TrapError>;
     fn write_image(&mut self, image: &Self::Image) -> Result<(), crate::TrapError>;
-    fn run(&mut self) -> Result<crate::VcpuExit, crate::TrapError>;
+    /// Enter the guest. Entry requires the live [`ArmedKick`] for this entry,
+    /// so no caller can enter with its kick unarmed; the token's drop disarms.
+    fn run(&mut self, armed: &ArmedKick<Self>) -> Result<crate::VcpuExit, crate::TrapError>
+    where
+        Self: Sized;
     fn complete_pending_io(&mut self) -> Result<(), crate::TrapError>;
     /// Arm `kick` for the next guest entry, idle or loaded, so a kick sent
     /// between the caller's final reschedule check and entry is not lost.
+    /// Callers arm through [`ArmedKick::arm`], which adds the ordering fence
+    /// and owns the matching disarm.
     fn arm_run_kick(&mut self, kick: &Self::Kick) -> Result<(), crate::TrapError>;
     /// Infallible and borrows no CPU, so every exit path can call it.
     fn disarm_run_kick(kick: &Self::Kick);
@@ -328,6 +389,123 @@ mod tests {
         const PROFILE: CarrierProfile = PROFILE;
         fn per_vm_vcpu_max(&self) -> NonZeroU32 {
             NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN)
+        }
+    }
+
+    mod armed {
+        use super::super::{ArmedKick, CarrierCpu, CarrierWatchdog};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        /// Per-test arm and disarm counts, so parallel tests never share one.
+        #[derive(Clone, Default)]
+        struct Counts {
+            armed: Arc<AtomicUsize>,
+            disarmed: Arc<AtomicUsize>,
+            refuse_arm: bool,
+            /// The arm count each `run` observed: entry only while armed.
+            runs: Arc<Mutex<Vec<(usize, usize)>>>,
+        }
+        impl crate::VcpuKickDyn for Counts {
+            fn kick(&self) {}
+        }
+        struct Watch;
+        impl CarrierWatchdog for Watch {
+            fn start() -> Self {
+                Self
+            }
+            fn during_guest<T>(&self, run: impl FnOnce() -> T) -> T {
+                run()
+            }
+            fn expired(&self) -> bool {
+                false
+            }
+        }
+        struct Cpu(Counts);
+        impl CarrierCpu for Cpu {
+            type Image = ();
+            type Reg = ();
+            type SysReg = ();
+            type Kick = Counts;
+            type Watchdog = Watch;
+            fn for_current_thread_kick() -> Counts {
+                Counts::default()
+            }
+            fn read_image(&self) -> Result<(), crate::TrapError> {
+                Ok(())
+            }
+            fn write_image(&mut self, _: &()) -> Result<(), crate::TrapError> {
+                Ok(())
+            }
+            fn run(&mut self, armed: &ArmedKick<Self>) -> Result<crate::VcpuExit, crate::TrapError> {
+                let kick = armed.kick();
+                if let Ok(mut runs) = self.0.runs.lock() {
+                    runs.push((
+                        kick.armed.load(Ordering::SeqCst),
+                        kick.disarmed.load(Ordering::SeqCst),
+                    ));
+                }
+                Err(crate::TrapError::Hypervisor("fixture entry".into()))
+            }
+            fn complete_pending_io(&mut self) -> Result<(), crate::TrapError> {
+                Ok(())
+            }
+            fn arm_run_kick(&mut self, kick: &Counts) -> Result<(), crate::TrapError> {
+                if kick.refuse_arm {
+                    return Err(crate::TrapError::Hypervisor("arm refused".into()));
+                }
+                kick.armed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn disarm_run_kick(kick: &Counts) {
+                kick.disarmed.fetch_add(1, Ordering::SeqCst);
+            }
+            fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
+                None
+            }
+            fn get_reg(&self, _: ()) -> Result<u64, crate::TrapError> {
+                Ok(0)
+            }
+            fn read_sys_reg(&self, _: ()) -> Result<u64, crate::TrapError> {
+                Ok(0)
+            }
+            fn write_sys_reg(&mut self, _: (), _: u64) -> Result<(), crate::TrapError> {
+                Ok(())
+            }
+        }
+
+        /// The token is the arm: entry sees exactly one arm and no disarm,
+        /// and the token's drop is the one disarm, error exits included.
+        #[test]
+        fn armed_kick_arms_once_and_its_drop_disarms_once() {
+            let counts = Counts::default();
+            let mut cpu = Cpu(counts.clone());
+            let armed = ArmedKick::arm(&mut cpu, &counts).expect("arm");
+            assert_eq!(counts.armed.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.disarmed.load(Ordering::SeqCst), 0);
+            assert!(cpu.run(&armed).is_err());
+            assert!(cpu.run(&armed).is_err());
+            assert_eq!(counts.disarmed.load(Ordering::SeqCst), 0);
+            drop(armed);
+            assert_eq!(counts.disarmed.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                counts.runs.lock().map(|runs| runs.clone()).unwrap_or_default(),
+                vec![(1, 0), (1, 0)]
+            );
+        }
+
+        /// A refused arm yields no token, so it can neither enter nor disarm
+        /// a publication it never made.
+        #[test]
+        fn refused_arm_mints_no_token_and_disarms_nothing() {
+            let counts = Counts {
+                refuse_arm: true,
+                ..Counts::default()
+            };
+            let mut cpu = Cpu(counts.clone());
+            assert!(ArmedKick::arm(&mut cpu, &counts).is_err());
+            assert_eq!(counts.armed.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.disarmed.load(Ordering::SeqCst), 0);
         }
     }
 

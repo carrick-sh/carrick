@@ -330,7 +330,7 @@ fn run_elf_in_zone_with(
         .cpu_mut()
         .load(root_state)
         .map_err(|error| format!("root load: {error}"))?;
-    lease
+    let armed = lease
         .arm_loaded_kick(task, &kick)
         .map_err(|error| format!("arm kick: {error}"))?;
 
@@ -339,7 +339,7 @@ fn run_elf_in_zone_with(
     for _ in 0..MAX_EXITS {
         let stopped = lease
             .cpu_mut()
-            .run_loaded(task)
+            .run_loaded(task, &armed)
             .map_err(|error| format!("run: {error}"))?;
         match stopped.exit {
             CarrierRunExit::SyscallTrap => {

@@ -100,7 +100,7 @@ pub trait CarrierCpuIo:
 
 pub struct OwnedCpuIo<
     B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>,
->(B, Option<B::Kick>);
+>(B, Option<carrick_hal::ArmedKick<B>>);
 
 impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = X86SysReg>>
     OwnedCpuIo<B>
@@ -145,24 +145,29 @@ impl<B: carrick_hal::CarrierCpu<Image = X86VcpuSnapshot, Reg = X86Reg, SysReg = 
     fn write_image(&mut self, image: &X86VcpuSnapshot) -> Result<(), TrapError> {
         self.0.write_image(image)
     }
-    fn run(&mut self) -> Result<VcpuExit, TrapError> {
+    fn run(&mut self, _armed: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
+        // The outer token proves this entry was armed through `arm_run_kick`,
+        // which armed the backend and retained the backend's own token.
+        let Self(backend, inner) = self;
+        let inner = inner.as_ref().ok_or_else(|| {
+            TrapError::Hypervisor("armed entry has no armed physical kick".into())
+        })?;
         let entry = carrick_hal::vcpu_run::PhysicalRunEntry::current();
         if entry.shutdown_requested() {
             // The native run kick is already armed by the physical lane. Its
             // backend owns the pending-entry cancellation (KVM immediate_exit).
-            let kick = self.1.as_ref().ok_or_else(|| {
-                TrapError::Hypervisor("shutdown entry has no armed physical kick".into())
-            })?;
-            carrick_hal::VcpuKickDyn::kick(kick);
+            carrick_hal::VcpuKickDyn::kick(inner.kick());
         }
-        self.0.run()
+        backend.run(inner)
     }
     fn complete_pending_io(&mut self) -> Result<(), TrapError> {
         self.0.complete_pending_io()
     }
     fn arm_run_kick(&mut self, kick: &Self::Kick) -> Result<(), TrapError> {
-        self.0.arm_run_kick(kick)?;
-        self.1 = Some(kick.clone());
+        // Retire the previous entry's token before arming: its drop is the
+        // backend disarm, which must not land after the new arm.
+        drop(self.1.take());
+        self.1 = Some(carrick_hal::ArmedKick::arm(&mut self.0, kick)?);
         Ok(())
     }
     fn disarm_run_kick(kick: &Self::Kick) {
@@ -448,7 +453,9 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
                 "native fixture requires its loaded executor",
             ));
         }
-        let result = self.io.run().and_then(CarrierRunExit::from_raw);
+        let armed = self.arm_unshared_kick()?;
+        let result = self.io.run(&armed).and_then(CarrierRunExit::from_raw);
+        drop(armed);
         match result {
             Ok(CarrierRunExit::Kick) => {
                 if let Custody::Loaded { pending_io, .. } = &mut self.custody {
@@ -465,28 +472,43 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         }
     }
 
-    pub(crate) fn arm_idle_kick(&mut self, kick: &I::Kick) -> Result<(), TrapError> {
+    pub(crate) fn arm_idle_kick(
+        &mut self,
+        kick: &I::Kick,
+    ) -> Result<carrick_hal::ArmedKick<I>, TrapError> {
         self.audit_unloaded_peer()?;
-        self.io.arm_run_kick(kick)
+        carrick_hal::ArmedKick::arm(&mut self.io, kick)
     }
 
     pub(crate) fn arm_loaded_kick(
         &mut self,
         task: TaskIdentity,
         kick: &I::Kick,
-    ) -> Result<(), TrapError> {
+    ) -> Result<carrick_hal::ArmedKick<I>, TrapError> {
         if !matches!(self.custody, Custody::Loaded { binding, .. } if binding.task() == task) {
             return Err(boundary_error(
                 "loaded kick requires its exact task generation",
             ));
         }
-        self.io.arm_run_kick(kick)
+        carrick_hal::ArmedKick::arm(&mut self.io, kick)
+    }
+
+    /// Arm an entry no other thread holds a kick for: a re-entry inside one
+    /// boundary (a fault record's next word) or a fixture's direct run.
+    /// Nothing can kick it except through the thread's shared run window,
+    /// which a backend admits for every run anyway.
+    pub fn arm_unshared_kick(&mut self) -> Result<carrick_hal::ArmedKick<I>, TrapError> {
+        let kick = I::for_current_thread_kick();
+        carrick_hal::ArmedKick::arm(&mut self.io, &kick)
     }
 
     /// Run the carrier's physical peer while no host task lease is claimed.
     /// This lane has no Linux task identity; only physical doorbells may be
     /// served until the in-guest scheduler hands a task back to the host.
-    pub(crate) fn run_idle_peer(&mut self) -> Result<CarrierRunExit, TrapError> {
+    pub(crate) fn run_idle_peer(
+        &mut self,
+        armed: &carrick_hal::ArmedKick<I>,
+    ) -> Result<CarrierRunExit, TrapError> {
         self.audit_unloaded_peer()?;
         if self.physical_slot() != Some(carrick_guest_arch::CpuId::new(1)) {
             return Err(boundary_error(
@@ -496,7 +518,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         if let Some(debug) = &self.debug {
             debug.phase.store(1, Ordering::Release);
         }
-        let result = self.io.run().and_then(CarrierRunExit::from_raw);
+        let result = self.io.run(armed).and_then(CarrierRunExit::from_raw);
         if let Some(debug) = &self.debug {
             debug.phase.store(
                 if matches!(&result, Ok(CarrierRunExit::Halt)) {
@@ -740,7 +762,11 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
     /// guest run or malformed exit poisons custody; a successful boundary copies
     /// the complete architectural image before handing it to task policy.
     /// The vCPU remains loaded until the caller settles any pending backend I/O.
-    pub fn run_loaded(&mut self, task: TaskIdentity) -> Result<StoppedTaskExit, TrapError> {
+    pub fn run_loaded(
+        &mut self,
+        task: TaskIdentity,
+        armed: &carrick_hal::ArmedKick<I>,
+    ) -> Result<StoppedTaskExit, TrapError> {
         if !matches!(self.custody, Custody::Loaded { binding, .. } if binding.task() == task) {
             return Err(boundary_error(
                 "carrier run requires its exact loaded task generation",
@@ -754,7 +780,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         if let Some(debug) = &self.debug {
             debug.phase.store(1, Ordering::Release);
         }
-        let raw = match self.io.run() {
+        let raw = match self.io.run(armed) {
             Ok(exit) => exit,
             Err(error) => {
                 if let Some(debug) = &self.debug {
@@ -1064,6 +1090,15 @@ fn audit_image(actual: &X86VcpuSnapshot, expected: &X86VcpuSnapshot) -> Result<(
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A fixture entry with a kick no other thread holds.
+    fn run_armed<I: CarrierCpuIo>(
+        cpu: &mut CarrierCpu<I>,
+        task: TaskIdentity,
+    ) -> Result<StoppedTaskExit, TrapError> {
+        let armed = cpu.arm_unshared_kick()?;
+        cpu.run_loaded(task, &armed)
+    }
     use carrick_hal::guest_arch_binding::core_arch::*;
     use carrick_hal::threaded::{X86_TASK_RESUME_MAGIC, X86TaskCpuStateV1};
     use std::num::NonZeroU64;
@@ -1102,7 +1137,7 @@ pub(crate) mod tests {
             self.image = image.clone();
             Ok(())
         }
-        fn run(&mut self) -> Result<VcpuExit, TrapError> {
+        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
             self.image.gprs[0] = 0xabc;
             Ok(VcpuExit::IoOut {
                 port: carrick_x86::cpl0_entry::FORWARD_PORT,
@@ -1235,7 +1270,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         cpu.load(a.clone()).unwrap();
-        let stopped = cpu.run_loaded(a.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, a.binding().task()).unwrap();
         assert_eq!(stopped.exit, CarrierRunExit::SyscallTrap);
         assert_eq!(stopped.state.as_ref().unwrap().binding(), a.binding());
         assert_eq!(stopped.state.as_ref().unwrap().state().gprs()[0], 0xabc);
@@ -1271,7 +1306,7 @@ pub(crate) mod tests {
             self.image = image.clone();
             Ok(())
         }
-        fn run(&mut self) -> Result<VcpuExit, TrapError> {
+        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
             self.image = self.child_image.clone();
             if self.port == 0 {
                 return Ok(VcpuExit::Kicked);
@@ -1331,7 +1366,7 @@ pub(crate) mod tests {
         .unwrap();
         cpu.load(root.clone()).unwrap();
         cpu.register_child_binding(child.binding()).unwrap();
-        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, root.binding().task()).unwrap();
         assert_eq!(stopped.exit, CarrierRunExit::Kick);
         assert!(stopped.state.is_none(), "a kick captures no snapshot");
         let detached = cpu
@@ -1357,8 +1392,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         cpu.load(root.clone()).unwrap();
-        let stopped = cpu
-            .run_loaded(root.binding().task())
+        let stopped = run_armed(&mut cpu, root.binding().task())
             .expect("a kick on an unregistered root is not refused");
         assert_eq!(stopped.exit, CarrierRunExit::Kick);
         assert!(stopped.state.is_none());
@@ -1384,7 +1418,7 @@ pub(crate) mod tests {
         cpu.register_child_binding(child.binding()).unwrap();
         // CPL0 may schedule the child without a host task handoff. This is
         // physical service, not a trap belonging to the executor's root MM.
-        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, root.binding().task()).unwrap();
         assert_eq!(stopped.state.as_ref().unwrap().binding(), child.binding());
         assert_eq!(
             stopped.state.as_ref().unwrap().state().cr3(),
@@ -1404,7 +1438,7 @@ pub(crate) mod tests {
         .unwrap();
         cpu.maintenance_root = Some(maintenance.binding().context().root);
         cpu.load(root.clone()).unwrap();
-        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, root.binding().task()).unwrap();
         assert!(stopped.state.is_none());
         assert_eq!(
             stopped.exit,
@@ -1427,7 +1461,7 @@ pub(crate) mod tests {
         .unwrap();
         cpu.maintenance_root = Some(maintenance.binding().context().root);
         cpu.load(root.clone()).unwrap();
-        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, root.binding().task()).unwrap();
         assert!(stopped.state.is_none());
         assert_eq!(
             stopped.exit,
@@ -1452,7 +1486,7 @@ pub(crate) mod tests {
         .unwrap();
         cpu.maintenance_root = Some(maintenance_root);
         cpu.load(root.clone()).unwrap();
-        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, root.binding().task()).unwrap();
         assert!(stopped.state.is_none());
         assert_eq!(stopped.exit, CarrierRunExit::Kick);
         assert!(
@@ -1477,7 +1511,7 @@ pub(crate) mod tests {
         cpu.maintenance_root = Some(maintenance.binding().context().root);
         cpu.load(root.clone()).unwrap();
         assert!(
-            cpu.run_loaded(root.binding().task())
+            run_armed(&mut cpu, root.binding().task())
                 .unwrap_err()
                 .to_string()
                 .contains("unregistered physical crossing CR3")
@@ -1496,7 +1530,7 @@ pub(crate) mod tests {
         .unwrap();
         cpu.load(root.clone()).unwrap();
         assert!(
-            cpu.run_loaded(root.binding().task())
+            run_armed(&mut cpu, root.binding().task())
                 .unwrap_err()
                 .to_string()
                 .contains("unregistered physical crossing CR3")
@@ -1516,7 +1550,7 @@ pub(crate) mod tests {
         .unwrap();
         cpu.load(root.clone()).unwrap();
         cpu.register_child_binding(child.binding()).unwrap();
-        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, root.binding().task()).unwrap();
         assert_eq!(
             stopped.exit,
             CarrierRunExit::PhysicalDoorbell {
@@ -1542,7 +1576,7 @@ pub(crate) mod tests {
         .unwrap();
         // Do NOT register unregistered_child
         cpu.load(root.clone()).unwrap();
-        let err = cpu.run_loaded(root.binding().task()).unwrap_err();
+        let err = run_armed(&mut cpu, root.binding().task()).unwrap_err();
         assert!(
             err.to_string().contains("unregistered child retire CR3"),
             "unexpected error: {err:?}"
@@ -1670,7 +1704,7 @@ pub(crate) mod tests {
             "one root exec settles at a time"
         );
         assert!(
-            cpu.run_loaded(predecessor.task()).is_err(),
+            run_armed(&mut cpu, predecessor.task()).is_err(),
             "guest entry waits for the settlement's consumer"
         );
         let elsewhere = GuestArchBinding::x86(
@@ -1684,7 +1718,7 @@ pub(crate) mod tests {
             cpu.retarget_loaded_exec(predecessor, elsewhere).is_err(),
             "the retarget must name the settled successor"
         );
-        assert!(cpu.run_loaded(predecessor.task()).is_err());
+        assert!(run_armed(&mut cpu, predecessor.task()).is_err());
         cpu.retarget_loaded_exec(predecessor, successor).unwrap();
         assert!(cpu.root_exec_settling.is_none());
     }
@@ -1699,7 +1733,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         cpu.load(root.clone()).unwrap();
-        let err = cpu.run_loaded(root.binding().task()).unwrap_err();
+        let err = run_armed(&mut cpu, root.binding().task()).unwrap_err();
         assert!(
             err.to_string().contains("unregistered forward CR3"),
             "unexpected error: {err:?}"
@@ -1719,7 +1753,7 @@ pub(crate) mod tests {
         .unwrap();
         cpu.load(root.clone()).unwrap();
         cpu.register_child_binding(child1.binding()).unwrap();
-        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, root.binding().task()).unwrap();
         assert_eq!(stopped.state.as_ref().unwrap().binding(), child1.binding());
 
         // Unregister retired child1
@@ -1727,7 +1761,7 @@ pub(crate) mod tests {
         assert_eq!(unregistered, Some(child1.binding()));
 
         // Subsequent retire with child1's root must be refused as unregistered
-        let err = cpu.run_loaded(root.binding().task()).unwrap_err();
+        let err = run_armed(&mut cpu, root.binding().task()).unwrap_err();
         assert!(
             err.to_string().contains("unregistered child retire CR3"),
             "unexpected error: {err:?}"
@@ -1743,7 +1777,7 @@ pub(crate) mod tests {
         .unwrap();
         cpu2.load(root.clone()).unwrap();
         cpu2.register_child_binding(child2.binding()).unwrap();
-        let stopped = cpu2.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu2, root.binding().task()).unwrap();
         assert_eq!(stopped.state.as_ref().unwrap().binding(), child2.binding());
         assert_ne!(stopped.state.as_ref().unwrap().binding(), child1.binding());
     }
@@ -1847,7 +1881,7 @@ pub(crate) mod tests {
         cpu.save_and_detach(root.binding().task()).unwrap();
         cpu.audit_idle().unwrap();
         cpu.load(root.clone()).unwrap();
-        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, root.binding().task()).unwrap();
         assert_eq!(stopped.state.as_ref().unwrap().binding(), child.binding());
     }
     #[test]
@@ -1862,7 +1896,7 @@ pub(crate) mod tests {
         .unwrap();
         cpu.load(root.clone()).unwrap();
         cpu.register_child_binding(child.binding()).unwrap();
-        let stopped = cpu.run_loaded(root.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, root.binding().task()).unwrap();
         assert!(matches!(stopped.exit, CarrierRunExit::FaultDoorbellWord(0)));
         assert_eq!(stopped.state.as_ref().unwrap().binding(), child.binding());
     }
@@ -1878,7 +1912,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         cpu.load(root.clone()).unwrap();
-        let error = cpu.run_loaded(root.binding().task()).unwrap_err();
+        let error = run_armed(&mut cpu, root.binding().task()).unwrap_err();
         assert!(error.to_string().contains("unregistered"), "{error}");
         assert!(cpu.audit_idle().is_err(), "refusal poisons custody");
     }
@@ -1909,7 +1943,7 @@ pub(crate) mod tests {
             self.image = image.clone();
             Ok(())
         }
-        fn run(&mut self) -> Result<VcpuExit, TrapError> {
+        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
             self.pending = true;
             Ok(VcpuExit::IoOut {
                 port: carrick_x86::cpl0_entry::FORWARD_PORT,
@@ -1967,7 +2001,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         cpu.load(a.clone()).unwrap();
-        let stopped = cpu.run_loaded(a.binding().task()).unwrap();
+        let stopped = run_armed(&mut cpu, a.binding().task()).unwrap();
         assert_eq!(
             stopped.state.as_ref().unwrap().state().rip(),
             a.state().rip()
@@ -2102,7 +2136,7 @@ pub(crate) mod tests {
             self.image = image.clone();
             Ok(())
         }
-        fn run(&mut self) -> Result<VcpuExit, TrapError> {
+        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
             Err(boundary_error("read-fault test driver cannot run"))
         }
         fn complete_pending_io(&mut self) -> Result<(), TrapError> {
@@ -2292,7 +2326,7 @@ pub(crate) mod tests {
             }
             Ok(())
         }
-        fn run(&mut self) -> Result<VcpuExit, TrapError> {
+        fn run(&mut self, _: &carrick_hal::ArmedKick<Self>) -> Result<VcpuExit, TrapError> {
             Err(boundary_error("restore-fault test driver cannot run"))
         }
         fn complete_pending_io(&mut self) -> Result<(), TrapError> {
