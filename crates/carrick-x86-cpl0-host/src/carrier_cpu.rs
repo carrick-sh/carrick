@@ -1149,12 +1149,11 @@ pub(crate) mod tests {
         }
 
         fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
-            Err(boundary_error("unused test idle kick"))
+            // Every entry is armed; the test double has no kick to publish.
+            Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {
-            panic!("unused test idle disarm")
-        }
+        fn disarm_run_kick(_: &Self::Kick) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
@@ -1326,12 +1325,11 @@ pub(crate) mod tests {
         }
 
         fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
-            Err(boundary_error("unused test idle kick"))
+            // Every entry is armed; the test double has no kick to publish.
+            Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {
-            panic!("unused test idle disarm")
-        }
+        fn disarm_run_kick(_: &Self::Kick) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
@@ -1961,12 +1959,11 @@ pub(crate) mod tests {
         }
 
         fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
-            Err(boundary_error("unused test idle kick"))
+            // Every entry is armed; the test double has no kick to publish.
+            Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {
-            panic!("unused test idle disarm")
-        }
+        fn disarm_run_kick(_: &Self::Kick) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
@@ -2144,12 +2141,11 @@ pub(crate) mod tests {
         }
 
         fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
-            Err(boundary_error("unused test idle kick"))
+            // Every entry is armed; the test double has no kick to publish.
+            Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {
-            panic!("unused test idle disarm")
-        }
+        fn disarm_run_kick(_: &Self::Kick) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
@@ -2336,12 +2332,11 @@ pub(crate) mod tests {
         }
 
         fn arm_run_kick(&mut self, _: &Self::Kick) -> Result<(), TrapError> {
-            Err(boundary_error("unused test idle kick"))
+            // Every entry is armed; the test double has no kick to publish.
+            Ok(())
         }
 
-        fn disarm_run_kick(_: &Self::Kick) {
-            panic!("unused test idle disarm")
-        }
+        fn disarm_run_kick(_: &Self::Kick) {}
 
         fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
             None
