@@ -184,7 +184,12 @@ fn retained_signal_copy(input_wait: bool, check_stale: bool) {
     let observed =
         notifications.observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor);
     let editor = access
-        .try_begin_edit_bounded(index, handle.mm().raw(), NonZeroU64::new(91).unwrap(), 0)
+        .try_begin_edit_bounded(
+            index,
+            handle.mm().raw(),
+            carrick_sched_core::EditorHolder::from_worker(90).unwrap(),
+            0,
+        )
         .unwrap();
     let wait = unsafe {
         carrick_core_abi::PortalOwnerWait::from_owner(
@@ -617,7 +622,12 @@ fn run_arm_signal_user_return_wait_witness(mode: SignalFrameWaitMode) {
             let observed = notifications
                 .observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor);
             let editor = access
-                .try_begin_edit_bounded(index, handle.mm().raw(), NonZeroU64::new(91).unwrap(), 0)
+                .try_begin_edit_bounded(
+                    index,
+                    handle.mm().raw(),
+                    carrick_sched_core::EditorHolder::from_worker(90).unwrap(),
+                    0,
+                )
                 .unwrap();
             held_editor = Some(editor);
             Some(unsafe {
@@ -632,7 +642,12 @@ fn run_arm_signal_user_return_wait_witness(mode: SignalFrameWaitMode) {
             let observed = notifications
                 .observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor);
             let editor = access
-                .try_begin_edit_bounded(index, handle.mm().raw(), NonZeroU64::new(92).unwrap(), 0)
+                .try_begin_edit_bounded(
+                    index,
+                    handle.mm().raw(),
+                    carrick_sched_core::EditorHolder::from_worker(91).unwrap(),
+                    0,
+                )
                 .unwrap();
             let wait = unsafe {
                 carrick_core_abi::PortalOwnerWait::from_owner(

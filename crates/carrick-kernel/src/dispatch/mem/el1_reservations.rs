@@ -1143,7 +1143,11 @@ mod tests {
             std::thread::scope(|scope| {
                 let edit = scope.spawn(|| {
                     spaces
-                        .try_begin_edit(index, mm.raw(), core::num::NonZeroU64::new(2).unwrap())
+                        .try_begin_edit(
+                            index,
+                            mm.raw(),
+                            carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+                        )
                         .is_some()
                 });
                 assert!(
@@ -1164,7 +1168,11 @@ mod tests {
         drop(admission);
         assert!(
             spaces
-                .try_begin_edit(index, mm.raw(), core::num::NonZeroU64::new(2).unwrap())
+                .try_begin_edit(
+                    index,
+                    mm.raw(),
+                    carrick_sched_core::EditorHolder::from_worker(1).unwrap()
+                )
                 .is_some()
         );
         drop(publication);

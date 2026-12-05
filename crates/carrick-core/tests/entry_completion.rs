@@ -2207,8 +2207,15 @@ fn retiring_holder_during_enrollment_cannot_touch_a_recycled_entry() {
         };
         let access = SpaceAccess::notified(venue);
         access.open(index);
-        let mut editor = (refusal == HolderRefusal::Editor)
-            .then(|| access.try_begin_edit(index, mm, NonZeroU64::MIN).unwrap());
+        let mut editor = (refusal == HolderRefusal::Editor).then(|| {
+            access
+                .try_begin_edit(
+                    index,
+                    mm,
+                    carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+                )
+                .unwrap()
+        });
         let wait = {
             let source = entry.live_notifications().unwrap();
             HolderWait::new(
@@ -2382,7 +2389,7 @@ fn full_table_waiter_parks_on_the_busy_holders_release_until_it_comes() {
         .try_begin_edit_cause(
             entry.index(),
             holder,
-            std::num::NonZeroU64::new(9).unwrap(),
+            carrick_sched_core::EditorHolder::from_worker(8).unwrap(),
             Some(venue),
         )
         .unwrap();
@@ -2485,7 +2492,7 @@ fn two_processes_at_a_full_table_both_park_on_the_holder_and_both_wake() {
         .try_begin_edit_cause(
             entry.index(),
             holder,
-            std::num::NonZeroU64::new(9).unwrap(),
+            carrick_sched_core::EditorHolder::from_worker(8).unwrap(),
             Some(
                 carrick_sched_core::spaces::notification::SpaceReleaseVenue {
                     zone: &zone,

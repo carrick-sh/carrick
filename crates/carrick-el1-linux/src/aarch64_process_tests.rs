@@ -4486,7 +4486,12 @@ fn test_abort_after_stock_loan_returns_every_page_once() {
     let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
 
     let prepared = service
-        .prepare_mm(&fixture.address, &parked, child_mm)
+        .prepare_mm(
+            &fixture.address,
+            &parked,
+            child_mm,
+            &mut carrick_sched_core::ForkIntentSlot::none(),
+        )
         .expect("prepare_mm should succeed");
 
     assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
@@ -4532,14 +4537,24 @@ fn test_fork_prepared_box_allocation_failure_allows_index_reuse_without_collisio
     {
         let _fault_guard = super::native_process_runtime::InjectTryReserveFailure::activate();
         let err = service
-            .prepare_mm(&fixture.address, &parked, child_mm)
+            .prepare_mm(
+                &fixture.address,
+                &parked,
+                child_mm,
+                &mut carrick_sched_core::ForkIntentSlot::none(),
+            )
             .expect_err("prepare_mm must fail when FallibleBox::try_reserve fails");
         assert_eq!(err, NativeProcessError::Exhausted);
     }
 
     // Second fork reuses the exact same index and must not fail with Collision.
     let prepared = service
-        .prepare_mm(&fixture.address, &parked, child_mm)
+        .prepare_mm(
+            &fixture.address,
+            &parked,
+            child_mm,
+            &mut carrick_sched_core::ForkIntentSlot::none(),
+        )
         .expect("second fork reusing the same index must succeed without Collision");
 
     service.abort_mm(prepared).expect("abort_mm should succeed");
@@ -4606,7 +4621,12 @@ fn a_parent_changed_during_the_stock_crossing_is_rebased_and_keeps_the_loan() {
     let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
 
     let prepared = service
-        .prepare_mm(&fixture.address, &parked, child_mm)
+        .prepare_mm(
+            &fixture.address,
+            &parked,
+            child_mm,
+            &mut carrick_sched_core::ForkIntentSlot::none(),
+        )
         .expect("a parent changed during the crossing rebases, never reruns");
     assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
     assert_eq!(crossing.settlements_reserved.load(Ordering::Acquire), 1);
@@ -4645,7 +4665,12 @@ fn fork_rerun_after_the_parent_outgrew_its_loan_reuses_the_child_space() {
     let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
 
     let error = service
-        .prepare_mm(&fixture.address, &parked, child_mm)
+        .prepare_mm(
+            &fixture.address,
+            &parked,
+            child_mm,
+            &mut carrick_sched_core::ForkIntentSlot::none(),
+        )
         .expect_err("a parent that outgrew the loan refuses this attempt");
     assert_eq!(error.failure(), Err(NativeContention::BUSY));
     let NativeProcessError::ForkRefused(refusal) = error else {
@@ -4663,7 +4688,12 @@ fn fork_rerun_after_the_parent_outgrew_its_loan_reuses_the_child_space() {
     // The rerun takes a fresh census, the same child MM and the same space
     // index.
     let prepared = service
-        .prepare_mm(&fixture.address, &parked, child_mm)
+        .prepare_mm(
+            &fixture.address,
+            &parked,
+            child_mm,
+            &mut carrick_sched_core::ForkIntentSlot::none(),
+        )
         .expect("the rerun publishes the child root again, without Collision");
     assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 2);
     service.abort_mm(prepared).expect("abort_mm should succeed");
@@ -4765,6 +4795,7 @@ fn fork_reserve_refusal_retains_diagnostic_stage_and_retryable_errno() {
             &fixture.address,
             &parked,
             MmGeneration::new(NonZeroU64::new(2).unwrap()),
+            &mut carrick_sched_core::ForkIntentSlot::none(),
         )
         .expect_err("reservation refusal must stop preparation");
     // Pool inventory is "not now", never EAGAIN (#2306).
@@ -4946,12 +4977,19 @@ fn native_fork_busy_diagnostic_names_parent_space_editor() {
     );
     let index = fixture.zone.spaces.find(1).unwrap();
     let access = owner.space_access(0).unwrap();
-    let editor = access.try_begin_edit(index, 1, NonZeroU64::MIN).unwrap();
+    let editor = access
+        .try_begin_edit(
+            index,
+            1,
+            carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+        )
+        .unwrap();
     let error = service
         .prepare_mm(
             &fixture.address,
             &parked,
             MmGeneration::new(NonZeroU64::new(2).unwrap()),
+            &mut carrick_sched_core::ForkIntentSlot::none(),
         )
         .expect_err("an outstanding editor must retain its exclusion");
     drop(editor);
@@ -4993,6 +5031,7 @@ fn native_fork_busy_diagnostic_names_unsettled_parent_fork() {
             &fixture.address,
             &parked,
             MmGeneration::new(NonZeroU64::new(2).unwrap()),
+            &mut carrick_sched_core::ForkIntentSlot::none(),
         )
         .unwrap();
     let error = service
@@ -5000,6 +5039,7 @@ fn native_fork_busy_diagnostic_names_unsettled_parent_fork() {
             &fixture.address,
             &parked,
             MmGeneration::new(NonZeroU64::new(3).unwrap()),
+            &mut carrick_sched_core::ForkIntentSlot::none(),
         )
         .expect_err("a prepared fork must retain parent publication custody");
     service.abort_mm(prepared).unwrap();
@@ -5115,7 +5155,12 @@ fn serial_host_native_fork_parks_on_a_held_editor_and_forks_after_the_carrier_se
 
     // The parent's completion is the carrier's to settle: "not now".
     let error = service
-        .prepare_mm(&fixture.address, &parked, child_mm)
+        .prepare_mm(
+            &fixture.address,
+            &parked,
+            child_mm,
+            &mut carrick_sched_core::ForkIntentSlot::none(),
+        )
         .expect_err("an unsettled parent completion refuses this attempt");
     assert_eq!(error.failure(), Err(NativeContention::BUSY));
     assert!(pool.has_completions_for(1));
@@ -5128,7 +5173,13 @@ fn serial_host_native_fork_parks_on_a_held_editor_and_forks_after_the_carrier_se
     );
     let index = fixture.zone.spaces.find(1).unwrap();
     let access = owner.space_access(0).unwrap();
-    let editor = access.try_begin_edit(index, 1, NonZeroU64::MIN).unwrap();
+    let editor = access
+        .try_begin_edit(
+            index,
+            1,
+            carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+        )
+        .unwrap();
     let carrier = std::thread::spawn(answer);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !carrier.is_finished() && std::time::Instant::now() < deadline {
@@ -5138,7 +5189,12 @@ fn serial_host_native_fork_parks_on_a_held_editor_and_forks_after_the_carrier_se
     // Let a waiting answer finish before asserting, so a failure joins it.
     let rerun_with_editor_held = answered.then(|| {
         service
-            .prepare_mm(&fixture.address, &parked, child_mm)
+            .prepare_mm(
+                &fixture.address,
+                &parked,
+                child_mm,
+                &mut carrick_sched_core::ForkIntentSlot::none(),
+            )
             .expect_err("the sibling's editor still holds the parent")
     });
     drop(editor);
@@ -5174,7 +5230,12 @@ fn serial_host_native_fork_parks_on_a_held_editor_and_forks_after_the_carrier_se
         "the answer settled the parent"
     );
     let prepared = service
-        .prepare_mm(&fixture.address, &parked, child_mm)
+        .prepare_mm(
+            &fixture.address,
+            &parked,
+            child_mm,
+            &mut carrick_sched_core::ForkIntentSlot::none(),
+        )
         .expect("the settled parent forks");
     service.abort_mm(prepared).expect("abort_mm should succeed");
 }
@@ -5216,7 +5277,12 @@ fn assert_commit_fault_keeps_child_closed(fault: CommitFault) {
 
     let child_mm = MmGeneration::new(NonZeroU64::new(2).unwrap());
     let prepared = service
-        .prepare_mm(&fixture.address, &parked, child_mm)
+        .prepare_mm(
+            &fixture.address,
+            &parked,
+            child_mm,
+            &mut carrick_sched_core::ForkIntentSlot::none(),
+        )
         .unwrap();
     let born = service.commit_mm(prepared).unwrap();
     let (error, born) = service

@@ -242,7 +242,11 @@ pub use occupancy::{
     KeptGrant, Occupancy, SlotBusy, SwitchInRoot, switch_in_root,
 };
 pub use spaces::{
-    ADDRESS_SPACES, AddressSpaces, ExcludedEditor, GATE_CLOSED, JournalFull, SpaceEditor,
+    ADDRESS_SPACES, AddressSpaces, EDITOR_HOLDER_BITS, EDITOR_HOLDER_SHIFT,
+    EDITOR_WORD_LAYOUT_HASH, EDITOR_WORD_LAYOUT_VERSION, EditorHolder, EditorRefusalKind,
+    ExcludedEditor, FORK_INTENT_RECORD_BITS, FORK_INTENT_RECORD_SHIFT, FORK_INTENT_SERIAL_BITS,
+    FORK_INTENT_SERIAL_SHIFT, ForkIntent, ForkIntentClaim, ForkIntentSlot, GATE_CLOSED,
+    IntendingEditRefusal, IntentSerial, JournalFull, SPACE_ENTRY_ACTIVE_EDITOR_OFFSET, SpaceEditor,
     SpaceGrant, SpaceIndex, VMA_JOURNAL_ENTRIES, VmaEdit,
 };
 
@@ -3561,6 +3565,17 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     pub fn live(&self, r: RecordRef) -> Option<&ZoneRecord<C>> {
         let record = self.record(r.id);
         (record.incarnation() == r.incarnation && record.claim() != Claim::Free).then_some(record)
+    }
+
+    /// Mint a [`spaces::ForkIntent`] for a live zone record. This is the only
+    /// public constructor for `ForkIntent`: a dead or free record returns
+    /// `None` so no stale intent can be minted.
+    pub fn live_fork_intent(&self, record: RecordRef) -> Option<spaces::ForkIntent> {
+        let _live = self.live(record)?;
+        Some(spaces::ForkIntent::new(
+            record.id,
+            spaces::IntentSerial::from_incarnation(record.incarnation),
+        ))
     }
 
     /// Exact-incarnation host readiness. A retired record has no remaining

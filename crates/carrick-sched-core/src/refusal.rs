@@ -479,7 +479,12 @@ mod queue_witnesses {
         unsafe { ticket.park_and_rerun((), |(), enrollment| assert!(!enrollment.unchanged())) };
         let answer = source.contend(|| {
             zone.spaces
-                .try_begin_edit_cause(index, 77, NonZeroU64::MIN, Some(venue(&zone)))
+                .try_begin_edit_cause(
+                    index,
+                    77,
+                    crate::spaces::EditorHolder::from_worker(0).unwrap(),
+                    Some(venue(&zone)),
+                )
                 .map_err(|refusal| match refusal {
                     crate::spaces::EditAdmissionRefusal::Stale => {
                         Attempt::Settled(Settled::Guest("retired"))

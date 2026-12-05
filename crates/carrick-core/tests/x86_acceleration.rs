@@ -103,7 +103,7 @@ fn transfer_fixture(pages: usize, unrelated: usize) {
                     .try_begin_edit(
                         spaces.find(mm.raw()).unwrap(),
                         mm.raw(),
-                        NonZeroU64::new(2).unwrap(),
+                        carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
                     )
                     .unwrap();
                 let root = portal.root(mm, 1).unwrap();
@@ -1782,7 +1782,11 @@ fn grant_fixture<B: carrick_mmu_core::owner_mmu::OwnerGrantMmu>(
     let receipt = serve_grant(&portal, &wire, &counted, &residency, 0, || {
         assert!(
             spaces
-                .try_begin_edit(spaces.find(mm.raw()).unwrap(), mm.raw(), nz(9))
+                .try_begin_edit(
+                    spaces.find(mm.raw()).unwrap(),
+                    mm.raw(),
+                    carrick_sched_core::EditorHolder::from_worker(8).unwrap(),
+                )
                 .is_none()
         );
         invalidated.set(true);

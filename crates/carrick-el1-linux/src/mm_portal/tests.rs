@@ -317,7 +317,7 @@ fn transfer_fence_bounds_remap_to_one_chunk() {
                         .try_begin_edit(
                             spaces.find(mm.raw()).unwrap(),
                             mm.raw(),
-                            NonZeroU64::new(2).unwrap()
+                            carrick_sched_core::EditorHolder::from_worker(1).unwrap()
                         )
                         .is_none()
                 )
@@ -331,7 +331,7 @@ fn transfer_fence_bounds_remap_to_one_chunk() {
         .try_begin_edit(
             spaces.find(mm.raw()).unwrap(),
             mm.raw(),
-            NonZeroU64::new(2).unwrap(),
+            carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
         )
         .unwrap();
     assert_eq!(transfer.offset(), 4096);
@@ -1347,7 +1347,11 @@ fn service_copies_real_bytes_under_permit_and_refuses_remapped_selection() {
                 .spawn(|| {
                     assert!(
                         spaces
-                            .try_begin_edit(index, mm.raw(), NonZeroU64::new(2).unwrap())
+                            .try_begin_edit(
+                                index,
+                                mm.raw(),
+                                carrick_sched_core::EditorHolder::from_worker(1).unwrap()
+                            )
                             .is_some()
                     );
                 })
@@ -1384,7 +1388,11 @@ fn service_copies_real_bytes_under_permit_and_refuses_remapped_selection() {
         .unwrap();
     {
         let _editor = spaces
-            .try_begin_edit(index, mm.raw(), NonZeroU64::new(2).unwrap())
+            .try_begin_edit(
+                index,
+                mm.raw(),
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+            )
             .unwrap();
         tables.words[1537].store((IPA + 0x20000) | RW, Ordering::Release);
     }
@@ -1455,7 +1463,7 @@ fn service_cancellation_resumes_and_releases_exact_editor() {
             .try_begin_edit(
                 spaces.find(mm.raw()).unwrap(),
                 mm.raw(),
-                NonZeroU64::new(2).unwrap()
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap()
             )
             .is_some()
     );
@@ -2236,7 +2244,7 @@ fn imported_private_empty_cow_pool_returns_owned_exact_target_supply() {
             .try_begin_edit(
                 spaces.find(mm.raw()).unwrap(),
                 mm.raw(),
-                NonZeroU64::new(2).unwrap()
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap()
             )
             .is_some()
     );
@@ -3092,7 +3100,11 @@ fn owner_fork_portal_preserves_held_editor_wait_then_publishes() {
             let index = region.zone().spaces.find(handle.mm().raw()).unwrap();
             let access = portal.space_access(1).unwrap();
             let editor = access
-                .try_begin_edit(index, handle.mm().raw(), NonZeroU64::new(2).unwrap())
+                .try_begin_edit(
+                    index,
+                    handle.mm().raw(),
+                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+                )
                 .unwrap();
             Box::new(move || drop(editor))
         },
@@ -4158,7 +4170,11 @@ impl BlockFork {
         let residency = residency();
         let _editor = self
             .spaces
-            .try_begin_edit(self.spaces.find(77).unwrap(), 77, nz(2))
+            .try_begin_edit(
+                self.spaces.find(77).unwrap(),
+                77,
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+            )
             .unwrap();
         let copies = core::cell::RefCell::new(Vec::new());
         let outcome = carrick_el1::cow::resolve_guest_cow(
@@ -4640,7 +4656,11 @@ fn fork_child_write_preparation_mode(prepare_first: bool, race_drain: bool) {
         );
     } else {
         let _editor = spaces
-            .try_begin_edit(spaces.find(78).unwrap(), 78, nz(2))
+            .try_begin_edit(
+                spaces.find(78).unwrap(),
+                78,
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+            )
             .unwrap();
         let outcome = carrick_el1::cow::resolve_guest_cow(
             &carrick_el1::cow::GuestCowVenue {
@@ -5177,7 +5197,7 @@ fn anonymous_munmap_editor_busy_requests_wait_without_counted_forward() {
         .try_begin_edit(
             spaces.find(mm.raw()).unwrap(),
             mm.raw(),
-            NonZeroU64::new(2).unwrap(),
+            carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
         )
         .unwrap();
     let tables = Tables::new(ROOT, IPA, 0);
@@ -5343,7 +5363,7 @@ fn anonymous_munmap_busy_parks_once_then_completes_or_cancels() {
                 .try_begin_edit(
                     zone.spaces.find(mm.raw()).unwrap(),
                     mm.raw(),
-                    NonZeroU64::new(2).unwrap(),
+                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
                 )
                 .unwrap()
         });
@@ -6342,7 +6362,11 @@ fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_
     // Child write to narrowed RO page 1 declines COW; write to widened RW page 0 COW-copies.
     {
         let _editor = spaces
-            .try_begin_edit(spaces.find(78).unwrap(), 78, nz(2))
+            .try_begin_edit(
+                spaces.find(78).unwrap(),
+                78,
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+            )
             .unwrap();
         let child_venue = carrick_el1::cow::GuestCowVenue {
             words: &words,
@@ -6398,7 +6422,11 @@ fn owner_fork_guest_prot_none_mprotect_serves_parent_and_child_and_cow_isolates_
     // from the untouched original bytes without observing or disturbing the child's private copy.
     {
         let _editor = spaces
-            .try_begin_edit(spaces.find(77).unwrap(), 77, nz(2))
+            .try_begin_edit(
+                spaces.find(77).unwrap(),
+                77,
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+            )
             .unwrap();
         let parent_venue = carrick_el1::cow::GuestCowVenue {
             words: &words,
@@ -6781,7 +6809,11 @@ fn owner_parent_copyout_rollback(mixed_block: bool) {
     .unwrap();
     let residency = residency();
     let _editor = spaces
-        .try_begin_edit(spaces.find(77).unwrap(), 77, nz(2))
+        .try_begin_edit(
+            spaces.find(77).unwrap(),
+            77,
+            carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+        )
         .unwrap();
     let outcome = carrick_el1::cow::resolve_guest_cow(
         &carrick_el1::cow::GuestCowVenue {
@@ -7250,7 +7282,7 @@ fn prepared_copy_releases_editor_for_unrelated_edit() {
             .try_begin_edit(
                 spaces.find(mm.raw()).unwrap(),
                 mm.raw(),
-                NonZeroU64::new(2).unwrap()
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap()
             )
             .is_some(),
         "ready consumption must not hold descriptor editor"
@@ -7831,7 +7863,11 @@ fn prepare_reports_exact_release_cause(cause: carrick_el1_abi::PortalWaitCause) 
     let access = portal.space_access(1).unwrap();
     let editor = (cause == PortalWaitCause::Editor).then(|| {
         access
-            .try_begin_edit(entry.index(), mm.raw(), NonZeroU64::new(2).unwrap())
+            .try_begin_edit(
+                entry.index(),
+                mm.raw(),
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+            )
             .unwrap()
     });
     let root = (cause == PortalWaitCause::Reservations).then(|| portal.root(mm, 1).unwrap());
@@ -7912,7 +7948,11 @@ fn owner_wait_enrollment_follows_only_its_real_release(
     let access = portal.space_access(1).unwrap();
     let mut editor = (cause == PortalWaitCause::Editor).then(|| {
         access
-            .try_begin_edit(entry.index(), mm.raw(), NonZeroU64::new(2).unwrap())
+            .try_begin_edit(
+                entry.index(),
+                mm.raw(),
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+            )
             .unwrap()
     });
     let mut root = (cause == PortalWaitCause::Reservations).then(|| portal.root(mm, 1).unwrap());
@@ -8006,7 +8046,11 @@ fn owner_wait_enrollment_follows_only_its_real_release(
         } else {
             drop(
                 access
-                    .try_begin_edit(entry.index(), mm.raw(), NonZeroU64::new(3).unwrap())
+                    .try_begin_edit(
+                        entry.index(),
+                        mm.raw(),
+                        carrick_sched_core::EditorHolder::from_worker(2).unwrap(),
+                    )
                     .unwrap(),
             );
         }
@@ -8124,13 +8168,21 @@ fn owner_wait_queue_admission_busy_retains_owned_handback_until_unlock() {
     let editor = portal
         .space_access(1)
         .unwrap()
-        .try_begin_edit(entry.index(), mm.raw(), NonZeroU64::new(2).unwrap())
+        .try_begin_edit(
+            entry.index(),
+            mm.raw(),
+            carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+        )
         .unwrap();
     assert!(
         portal
             .space_access(0)
             .unwrap()
-            .try_begin_edit(entry.index(), mm.raw(), NonZeroU64::new(1).unwrap())
+            .try_begin_edit(
+                entry.index(),
+                mm.raw(),
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap()
+            )
             .is_none()
     );
     let receipt = unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Editor, revision) };
@@ -8835,7 +8887,14 @@ mod native_child_tid_cow {
                 assert_eq!(window.range.len(), 4096);
                 // Physical supply cannot run while the selection retains an editor.
                 let index = self.spaces.find(MM).unwrap();
-                let editor = self.spaces.try_begin_edit(index, MM, nz(2)).unwrap();
+                let editor = self
+                    .spaces
+                    .try_begin_edit(
+                        index,
+                        MM,
+                        carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+                    )
+                    .unwrap();
                 drop(editor);
                 if self.refuse {
                     return Err(().into());
@@ -8862,7 +8921,15 @@ mod native_child_tid_cow {
                 assert_eq!(selected.ipa, GRANT);
                 assert_eq!(bytes.len(), 4);
                 let index = self.spaces.find(MM).unwrap();
-                assert!(self.spaces.try_begin_edit(index, MM, nz(2)).is_none());
+                assert!(
+                    self.spaces
+                        .try_begin_edit(
+                            index,
+                            MM,
+                            carrick_sched_core::EditorHolder::from_worker(1).unwrap()
+                        )
+                        .is_none()
+                );
                 self.cow.memory.0.borrow_mut().get_mut(&GRANT).unwrap()[..bytes.len()]
                     .copy_from_slice(bytes);
                 self.copied += 1;

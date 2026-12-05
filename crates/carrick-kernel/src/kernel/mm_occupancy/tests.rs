@@ -641,7 +641,11 @@ fn a_published_fence_waits_for_the_exact_guest_editor() {
     let publication = publish_for_test(spaces, occupancy, mm(42_051), &mm_fence, 0x1800).unwrap();
     let index = spaces.find(42_051).unwrap();
     let editor = spaces
-        .try_begin_edit(index, 42_051, std::num::NonZeroU64::new(7).unwrap())
+        .try_begin_edit(
+            index,
+            42_051,
+            carrick_sched_core::EditorHolder::from_worker(6).unwrap(),
+        )
         .expect("EL1 owns the open space before the host pause");
 
     let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -861,7 +865,11 @@ fn every_host_exclusion_settles_guest_cow_after_the_editor_leaves() {
     let publication = publish_for_test(spaces, occupancy, mm(42_301), &mm_fence, 0x3800).unwrap();
     let index = spaces.find(42_301).unwrap();
     let editor = spaces
-        .try_begin_edit(index, 42_301, std::num::NonZeroU64::new(9).unwrap())
+        .try_begin_edit(
+            index,
+            42_301,
+            carrick_sched_core::EditorHolder::from_worker(8).unwrap(),
+        )
         .expect("EL1 edits the open space");
     let host_fence = Arc::clone(&mm_fence);
     let host = std::thread::spawn(move || host_fence.set_quiescing());
@@ -967,7 +975,11 @@ fn carrier_work_answer_leaves_a_held_editor_to_the_forks_wait() {
 
     let index = spaces.find(KEY).unwrap();
     let editor = spaces
-        .try_begin_edit(index, KEY, nz(9))
+        .try_begin_edit(
+            index,
+            KEY,
+            carrick_sched_core::EditorHolder::from_worker(8).unwrap(),
+        )
         .expect("a sibling's EL1 edit holds the editor");
     let answer =
         std::thread::spawn(move || settle_unsettled_guest_cow_in(tables(), Some(&POOL), mm(KEY)));
@@ -1060,7 +1072,11 @@ fn pre_admission_owner_blocks_publication_and_refuses_without_relocking() {
     let index = spaces.find(key.raw()).unwrap();
     let editing = std::thread::spawn(move || {
         spaces
-            .try_begin_edit(index, key.raw(), std::num::NonZeroU64::new(1).unwrap())
+            .try_begin_edit(
+                index,
+                key.raw(),
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
             .is_some()
     });
     assert!(
@@ -1190,11 +1206,19 @@ fn owner_fork_publication_keeps_child_unswitchable_until_completion() {
     assert!(spaces.grant(index, child.raw()).is_none());
     assert!(
         spaces
-            .try_begin_edit(index, child.raw(), std::num::NonZeroU64::MIN)
+            .try_begin_edit(
+                index,
+                child.raw(),
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
             .is_none()
     );
     let editor = spaces
-        .try_begin_closed_child_edit(index, child.raw(), std::num::NonZeroU64::MIN)
+        .try_begin_closed_child_edit(
+            index,
+            child.raw(),
+            carrick_sched_core::EditorHolder::FIXTURE,
+        )
         .unwrap();
     drop(editor);
     assert_eq!(spaces.gate(index), carrick_sched_core::GATE_CLOSED);

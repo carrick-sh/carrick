@@ -595,6 +595,7 @@ impl Service {
         mapping_count: usize,
         count: ForkCensus,
         child_mm: MmGeneration,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<(UnpublishedEl1Child<X86Mmu>, Mm), NativeProcessError> {
         let abandon = |error| abandon_loan(&loan, None, error);
         let parent_page = self
@@ -662,12 +663,13 @@ impl Service {
         // Sampled before publish locks the roots: a node bank demand names
         // the capacity it found too small (#3085).
         let nodes = owner.roots.node_capacity();
-        let mut child = match owner.prepare_and_publish_loaned_fork(
+        let mut child = match owner.prepare_and_publish_loaned_fork_with_intent(
             loan.request,
             scratch,
             live,
             cow,
             self.worker(),
+            fork_intent,
         ) {
             Ok(child) => {
                 let _ = child_space.keep();
@@ -1177,6 +1179,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         parent: &Mm,
         words: &ParkedContextWords,
         child_mm: MmGeneration,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<Prepared, NativeProcessError> {
         if !words.authenticates(*parent) {
             return Err(NativeProcessError::Stale);
@@ -1217,10 +1220,14 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
                 .admitted_handle(mm, self.worker())
                 .map_err(|e| refused(NativeForkStage::SpaceAccess, e))?;
             // A held editor or root is the holder's release to enrol on
-            // (`MmError::Wait`), never a bare retry (#2306).
+            // (`MmError::Wait`), never a bare retry (#2306). Intending class
+            // marks the fork's intent when refused by a held editor (#3633).
             let _editor = owner
-                .editor_for(handle, self.worker())
-                .map_err(|e| refused(NativeForkStage::ParentSpaceEdit, e))?;
+                .editor_for_fork(handle, self.worker(), fork_intent)
+                .map_err(|refusal| {
+                    carrick_el1_linux::native_fork_refusal::record_fork_editor_refusal(refusal);
+                    refused(NativeForkStage::ParentSpaceEdit, refusal.error)
+                })?;
             let mut root = owner
                 .root_for(handle, self.worker())
                 .map_err(|e| refused(NativeForkStage::ParentRoot, e))?;
@@ -1315,8 +1322,16 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         if loan.lifecycle.page.raw() == self.task.metadata.lifecycle_page.load(Ordering::Acquire) {
             return Err(NativeProcessError::Stale);
         }
-        let (child, address) =
-            self.prepare_loaned(&owner, loan, &live, layout, mappings.len(), count, child_mm)?;
+        let (child, address) = self.prepare_loaned(
+            &owner,
+            loan,
+            &live,
+            layout,
+            mappings.len(),
+            count,
+            child_mm,
+            fork_intent,
+        )?;
         Ok(Prepared {
             loan,
             child,

@@ -598,7 +598,11 @@ mod tests {
         let access = SpaceAccess::notified(venue);
         access.open(space);
         let editor = access
-            .try_begin_edit(space, 11, NonZeroU64::new(2).unwrap())
+            .try_begin_edit(
+                space,
+                11,
+                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+            )
             .unwrap();
         editor.set_mmap_next(0x8000);
         assert_eq!(editor.mmap_next(), 0x8000);

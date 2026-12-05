@@ -1805,7 +1805,7 @@ pub fn probe_parked_anonymous_edit<
         return Some(Some(SpaceWaitCause::Reservations));
     }
     // The editor word names the executing slot, as every admission does.
-    let owner = NonZeroU64::new(u64::from(slot) + 1)?;
+    let owner = carrick_sched_core::EditorHolder::from_worker(slot)?;
     let editor = match spaces
         .table()
         .try_begin_edit_cause(index, mm.raw(), owner, spaces.venue())
@@ -2310,9 +2310,7 @@ fn serve_delegated_anonymous_attempt<
     let Some(slot) = frame.slot() else {
         return forward(Leave::NoGrant);
     };
-    let Some(owner) = NonZeroU64::new(slot.index() as u64 + 1) else {
-        return forward(Leave::NoGrant);
-    };
+    let owner = carrick_sched_core::EditorHolder::from_slot(slot);
     let slot = slot.index() as u32;
     // One lock order (#3225): the exact-MM editor, then its reservation
     // root, as fault supply, transfer and maintenance take them. The editor
@@ -2844,7 +2842,7 @@ pub fn try_serve_munmap<E: AnonymousRetirementEditor>(
     };
     let Some(owner) = frame
         .slot()
-        .and_then(|slot| NonZeroU64::new(slot.index() as u64 + 1))
+        .map(carrick_sched_core::EditorHolder::from_slot)
     else {
         return MunmapDisposition::Forward;
     };
@@ -2918,7 +2916,7 @@ pub fn try_serve_mprotect<E: AnonymousPermissionEditor>(
     };
     let Some(owner) = frame
         .slot()
-        .and_then(|slot| NonZeroU64::new(slot.index() as u64 + 1))
+        .map(carrick_sched_core::EditorHolder::from_slot)
     else {
         return MprotectDisposition::Forward;
     };
@@ -3114,7 +3112,10 @@ mod tests {
                 "resident edit must own an operation generation"
             );
             if let Some((spaces, owner)) = self.owner_probe {
-                assert_eq!(spaces.active_editor(spaces.find(17).unwrap()), Some(owner));
+                assert_eq!(
+                    spaces.active_editor(spaces.find(17).unwrap()),
+                    carrick_sched_core::EditorHolder::from_owner_u64(owner)
+                );
             }
             self.calls.push((ttbr0, edit));
             self.result.map_or(Ok(()), Err)
@@ -3390,7 +3391,10 @@ mod tests {
                 "resident retirement must own an operation generation"
             );
             if let Some((spaces, owner)) = self.owner_probe {
-                assert_eq!(spaces.active_editor(spaces.find(17).unwrap()), Some(owner));
+                assert_eq!(
+                    spaces.active_editor(spaces.find(17).unwrap()),
+                    carrick_sched_core::EditorHolder::from_owner_u64(owner)
+                );
             }
             self.calls.push((ttbr0, address, len));
             self.result.map_or(Ok(()), Err)
@@ -3973,7 +3977,11 @@ mod tests {
                     scope.spawn(move || {
                         let index = spaces.find(key).unwrap();
                         let editor = spaces
-                            .try_begin_edit(index, key, NonZeroU64::new(99).unwrap())
+                            .try_begin_edit(
+                                index,
+                                key,
+                                carrick_sched_core::EditorHolder::from_worker(98).unwrap(),
+                            )
                             .expect("the peer admits its editor");
                         let root = table
                             .lock_with_context::<carrick_sched_core::ThreadCtx>(
@@ -4155,7 +4163,11 @@ mod tests {
                     scope.spawn(move || {
                         let index = spaces.find(key).unwrap();
                         let editor = spaces
-                            .try_begin_edit(index, key, NonZeroU64::new(99).unwrap())
+                            .try_begin_edit(
+                                index,
+                                key,
+                                carrick_sched_core::EditorHolder::from_worker(98).unwrap(),
+                            )
                             .expect("the peer admits its editor");
                         held_tx.send(()).unwrap();
                         go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -4317,7 +4329,11 @@ mod tests {
                         take_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                         let index = peer_spaces.find(key).unwrap();
                         let editor = peer_spaces
-                            .try_begin_edit(index, key, NonZeroU64::new(99).unwrap())
+                            .try_begin_edit(
+                                index,
+                                key,
+                                carrick_sched_core::EditorHolder::from_worker(98).unwrap(),
+                            )
                             .expect("the peer admits the editor inside the window");
                         held_tx.send(()).unwrap();
                         go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -4331,7 +4347,11 @@ mod tests {
                             let index = spaces.find(key).unwrap();
                             drop(
                                 spaces
-                                    .try_begin_edit(index, key, NonZeroU64::new(98).unwrap())
+                                    .try_begin_edit(
+                                        index,
+                                        key,
+                                        carrick_sched_core::EditorHolder::from_worker(97).unwrap(),
+                                    )
                                     .expect("provisioning holds no editor"),
                             );
                             drop(
@@ -4426,7 +4446,11 @@ mod tests {
                         take_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                         let index = peer_spaces.find(key).unwrap();
                         let editor = peer_spaces
-                            .try_begin_edit(index, key, NonZeroU64::new(99).unwrap())
+                            .try_begin_edit(
+                                index,
+                                key,
+                                carrick_sched_core::EditorHolder::from_worker(98).unwrap(),
+                            )
                             .expect("the peer admits the editor inside the window");
                         let root = peer_table
                             .lock_with_context::<carrick_sched_core::ThreadCtx>(
@@ -4449,7 +4473,11 @@ mod tests {
                             let index = spaces.find(key).unwrap();
                             drop(
                                 spaces
-                                    .try_begin_edit(index, key, NonZeroU64::new(98).unwrap())
+                                    .try_begin_edit(
+                                        index,
+                                        key,
+                                        carrick_sched_core::EditorHolder::from_worker(97).unwrap(),
+                                    )
                                     .expect("provisioning holds no editor"),
                             );
                             drop(

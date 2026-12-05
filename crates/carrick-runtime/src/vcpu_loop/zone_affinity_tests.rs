@@ -48,6 +48,7 @@ impl<'a> NativeProcessService<'a, Words> for NoPhysicalCrossings {
         _: &Address,
         _: &Words,
         _: MmGeneration,
+        _: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<Address, NativeProcessError> {
         panic!("affinity must not cross to MM service")
     }

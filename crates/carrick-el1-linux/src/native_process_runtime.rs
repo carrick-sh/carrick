@@ -992,6 +992,7 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
         parent: &Self::Mm,
         words: &C,
         child: MmGeneration,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
     ) -> Result<Self::PreparedMm, NativeProcessError>;
     /// The live cwd and root of the host-served root, read once for a child
     /// the root is forking (the #1393(a) `RootOnly` seed). A venue without
@@ -2111,6 +2112,9 @@ struct MemberWaitState<'a> {
     /// any user-return gate, as an exiting Linux thread never does, so its
     /// resumed retry reruns `exit` rather than a handler (#2974).
     raw_exit: bool,
+    /// Linear ownership of a fork intent currently published on this member's
+    /// parent space entry while the retained clone is parked (#3633).
+    fork_intent: Option<carrick_sched_core::ForkIntentClaim>,
 }
 impl MemberWaitState<'_> {
     fn is_empty(&self) -> bool {
@@ -2120,6 +2124,7 @@ impl MemberWaitState<'_> {
             && self.wait.is_none()
             && self.suspend_mask.is_none()
             && self.thread_stock_reply.is_none()
+            && self.fork_intent.is_none()
     }
 }
 
@@ -2505,6 +2510,28 @@ impl<'a, M: Clone, C: ProcessContext> Graph<'a, M, C> {
             self.pending.remove_member(record);
         }
         mask
+    }
+
+    #[inline(never)]
+    fn store_fork_intent(&mut self, record: RecordRef, claim: carrick_sched_core::ForkIntentClaim) {
+        let replaced = self.member_wait_state(record).fork_intent.replace(claim);
+        assert!(
+            replaced.is_none(),
+            "record already retained a fork intent claim"
+        );
+    }
+
+    #[inline(never)]
+    fn take_fork_intent(
+        &mut self,
+        record: &RecordRef,
+    ) -> Option<carrick_sched_core::ForkIntentClaim> {
+        let state = self.pending.member_mut(record)?;
+        let claim = state.fork_intent.take();
+        if state.is_empty() {
+            self.pending.remove_member(record);
+        }
+        claim
     }
 
     fn service_wait(&self, record: &RecordRef) -> Option<&service::PendingService<'a>> {
@@ -6251,30 +6278,105 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         {
             child_tid.parent = ProcessForkParent::Runs;
         }
+        let mut fork_intent = carrick_sched_core::ForkIntentSlot::from_zone(
+            self.source.zone,
+            self.record,
+            self.runtime.graph.lock().take_fork_intent(&self.record),
+        );
         let pid = loop {
-            let forked = self.fork_owned(child_tid);
+            let forked = self.fork_owned(child_tid, &mut fork_intent);
             // A sibling's birth holds the reservation and this fork enrolled
             // on its release: park on that release, not on carrier work.
+            // SiblingBirth is not one of the three kept waits, so give up any
+            // fork intent before parking (#3633).
             if let Some(observed) = super::native_fork_refusal::sibling_birth(&forked) {
+                let gave_up = if let Some(claim) = fork_intent.take_claim() {
+                    self.give_up_fork_intent(claim);
+                    true
+                } else {
+                    false
+                };
+                super::native_fork_refusal::record_fork_rerun_cause_direct(if gave_up {
+                    carrick_el1_abi::ForkRerunCause::IntentGiveUp
+                } else {
+                    carrick_el1_abi::ForkRerunCause::Other
+                });
                 match self.park_contended_fork(observed) {
                     // The release already published: rerun at once.
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        fork_intent = carrick_sched_core::ForkIntentSlot::from_zone(
+                            self.source.zone,
+                            self.record,
+                            None,
+                        );
+                        continue;
+                    }
                     Ok(Some(outcome)) => return Ok(outcome),
                     Err(failure) => return Err(ForkAnswer::bare(failure)),
                 }
             }
             let error = match forked {
-                Ok(pid) => break pid,
+                Ok(pid) => {
+                    // Published forks normally clear their intent under the
+                    // publish editor hold; abandon any leftover claim from a
+                    // non-portal test service so the word is always zero.
+                    if let Some(claim) = fork_intent.take_claim() {
+                        self.abandon_fork_intent(claim);
+                    }
+                    super::native_fork_refusal::record_fork_completed();
+                    break pid;
+                }
                 Err(error) => super::native_fork_refusal::observe_process_error(error),
             };
             match error.failure() {
-                Ok(failure) => return Err(ForkAnswer::of(error, failure)),
+                Ok(failure) => {
+                    if let Some(claim) = fork_intent.take_claim() {
+                        self.abandon_fork_intent(claim);
+                    }
+                    return Err(ForkAnswer::of(error, failure));
+                }
                 // A refused fork has published no child: contention reruns it.
-                Err(contention) => match self.retain_syscall(contention) {
-                    Ok(None) => continue,
-                    Ok(Some(outcome)) => return Ok(outcome),
-                    Err(failure) => return Err(ForkAnswer::bare(failure)),
-                },
+                Err(contention) => {
+                    let policy = super::native_fork_refusal::fork_intent_policy(&error);
+                    let keep = policy == super::native_fork_refusal::ForkIntentPolicy::Keep;
+                    let gave_up = if !keep && let Some(claim) = fork_intent.take_claim() {
+                        self.give_up_fork_intent(claim);
+                        true
+                    } else {
+                        false
+                    };
+                    super::native_fork_refusal::record_fork_rerun_cause(&error, gave_up);
+                    if keep && let Some(claim) = fork_intent.take_claim() {
+                        // Store before parking so any concurrent cancel or
+                        // group exit sees and abandons the claim.
+                        self.runtime
+                            .graph
+                            .lock()
+                            .store_fork_intent(self.record, claim);
+                    }
+                    match self.retain_syscall(contention) {
+                        Ok(None) => {
+                            let retained = if keep {
+                                self.runtime.graph.lock().take_fork_intent(&self.record)
+                            } else {
+                                None
+                            };
+                            fork_intent = carrick_sched_core::ForkIntentSlot::from_zone(
+                                self.source.zone,
+                                self.record,
+                                retained,
+                            );
+                            continue;
+                        }
+                        Ok(Some(outcome)) => return Ok(outcome),
+                        Err(failure) => {
+                            if keep {
+                                self.abandon_own_fork_intent();
+                            }
+                            return Err(ForkAnswer::bare(failure));
+                        }
+                    }
+                }
             }
         };
         if child_tid.parent == ProcessForkParent::SuspendedUntilExecOrExit {
@@ -6930,14 +7032,33 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .clone();
         self.service.copy_syscall_input(&mm, address, bytes)
     }
+    fn give_up_fork_intent(&mut self, claim: carrick_sched_core::ForkIntentClaim) {
+        crate::sched::object_wait::space_access(self.source.zone, self.source.slot)
+            .give_up_fork_intent(claim);
+        super::native_fork_refusal::record_fork_intent_give_up();
+    }
+
+    fn abandon_fork_intent(&mut self, claim: carrick_sched_core::ForkIntentClaim) {
+        crate::sched::object_wait::space_access(self.source.zone, self.source.slot)
+            .abandon_fork_intent(claim);
+    }
+
+    fn abandon_own_fork_intent(&mut self) {
+        if let Some(claim) = self.runtime.graph.lock().take_fork_intent(&self.record) {
+            self.abandon_fork_intent(claim);
+        }
+    }
+
     /// Everything this member retained for the rerun of its last call (a
-    /// relative futex wait, a thread-stock answer) is void once anything
-    /// other than that rerun runs: a signal frame, an exit, a run failure.
+    /// relative futex wait, a thread-stock answer, a fork intent claim) is
+    /// void once anything other than that rerun runs: a signal frame, an exit,
+    /// a run failure.
     pub(super) fn discard_rerun_answers(&mut self) {
         let _ = ProcessNative::take_relative_futex_wait(self);
         let _ = ProcessNative::take_accepted_epoll_wait(self);
         let _ = self.take_retained_thread_stock_reply();
         self.thread_stock_reply = None;
+        self.abandon_own_fork_intent();
     }
     /// The calling process's MM, as its owner graph retains it.
     fn process_mm(&self) -> Result<M, NativeProcessError> {
@@ -6990,6 +7111,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         &mut self,
         request: carrick_core::user_copy::GuestCopyRequest,
     ) -> Result<SignalCopyDeferral, NativeProcessError> {
+        // Clear any retained fork intent before preparing user stack memory
+        // (Ordinary editor probe, #3633 own-record rule).
+        self.discard_rerun_answers();
         // A selection names one page, so prepare a page at a time: the
         // frame may start on a resident page and end on an untouched one.
         let end = request
@@ -9567,6 +9691,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .collect()
             };
             for record in service_records {
+                // Abandon any retained fork intent for closing members before
+                // cancelling or interrupting them so deferred editors unblock
+                // immediately (#3633).
+                self.runtime
+                    .abandon_record_fork_intent(record, self.source.slot);
                 // The terminal request is already published for each exact
                 // member. Use the same owned interrupt as signal arrival:
                 // cancel retained services, interrupt a plain futex park, or
@@ -10014,8 +10143,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// parent capture and the child's construction and publication each run
     /// in their own frame, before and after it.
     #[inline(never)]
-    fn fork_owned(&mut self, child_tid: ProcessForkChildTid) -> Result<u32, NativeProcessError> {
-        let forked = self.fork_reserved(child_tid);
+    fn fork_owned(
+        &mut self,
+        child_tid: ProcessForkChildTid,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
+    ) -> Result<u32, NativeProcessError> {
+        let forked = self.fork_reserved(child_tid, fork_intent);
         // A fork contended by a sibling's birth reserved nothing, and its
         // enrolment must survive until that sibling's release publishes it.
         if super::native_fork_refusal::sibling_birth(&forked).is_some() {
@@ -10048,23 +10181,28 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// chains charge `fork_owned` across every fork callee, so this frame
     /// must not be emitted on its own.
     #[inline(always)]
-    fn fork_reserved(&mut self, child_tid: ProcessForkChildTid) -> Result<u32, NativeProcessError> {
+    fn fork_reserved(
+        &mut self,
+        child_tid: ProcessForkChildTid,
+        fork_intent: &mut carrick_sched_core::ForkIntentSlot,
+    ) -> Result<u32, NativeProcessError> {
         let reservation = self.fork_reserve()?;
-        let prepared =
-            match self
-                .service
-                .prepare_mm(&reservation.parent_mm, &self.words, reservation.child_mm)
-            {
-                Ok(p) => p,
-                Err(error) => {
-                    self.runtime
-                        .graph
-                        .lock()
-                        .owner
-                        .rollback_birth(&reservation.permit);
-                    return Err(at_busy_site(NativeForkStage::PrepareService, error));
-                }
-            };
+        let prepared = match self.service.prepare_mm(
+            &reservation.parent_mm,
+            &self.words,
+            reservation.child_mm,
+            fork_intent,
+        ) {
+            Ok(p) => p,
+            Err(error) => {
+                self.runtime
+                    .graph
+                    .lock()
+                    .owner
+                    .rollback_birth(&reservation.permit);
+                return Err(at_busy_site(NativeForkStage::PrepareService, error));
+            }
+        };
         self.fork_publish(child_tid, reservation, prepared)
     }
     /// A host-served root's cwd and root, read from its host task by one
@@ -14227,7 +14365,10 @@ mod tests {
                 let mut entry = runtimes[index]
                     .enter(source, &tasks[index], words(addresses[index]), &mut service)
                     .unwrap();
-                let result = entry.fork_owned(ProcessForkChildTid::NONE);
+                let result = entry.fork_owned(
+                    ProcessForkChildTid::NONE,
+                    &mut carrick_sched_core::ForkIntentSlot::none(),
+                );
                 if index == 1 {
                     let error = result.unwrap_err();
                     let settling = peer_gate == GateState::ForkClosing;
@@ -15341,6 +15482,7 @@ mod tests {
                     &reservation.parent_mm,
                     &leader_entry.words,
                     reservation.child_mm,
+                    &mut carrick_sched_core::ForkIntentSlot::none(),
                 )
                 .unwrap();
             assert_eq!(
@@ -18958,7 +19100,10 @@ mod tests {
         // Fork from thread 42: child process inherits thread 42's credentials and comm
         entry.set_calling_tid(42);
         let child_pid = entry
-            .fork_owned(ProcessForkChildTid::NONE)
+            .fork_owned(
+                ProcessForkChildTid::NONE,
+                &mut carrick_sched_core::ForkIntentSlot::none(),
+            )
             .expect("fork from thread 42 succeeds");
         drop(entry);
 
@@ -19449,7 +19594,10 @@ mod tests {
 
         entry.set_calling_tid(41);
         let child_pid = entry
-            .fork_owned(ProcessForkChildTid::NONE)
+            .fork_owned(
+                ProcessForkChildTid::NONE,
+                &mut carrick_sched_core::ForkIntentSlot::none(),
+            )
             .expect("fork child succeeds") as i32;
         drop(entry);
 
@@ -19626,7 +19774,10 @@ mod tests {
 
         // 4. Another process without ptrace capability returns EPERM
         let child_pid = entry
-            .fork_owned(ProcessForkChildTid::NONE)
+            .fork_owned(
+                ProcessForkChildTid::NONE,
+                &mut carrick_sched_core::ForkIntentSlot::none(),
+            )
             .expect("fork child succeeds") as u32;
         // Make caller unprivileged (drop CAP_SYS_PTRACE, uid 1000)
         use carrick_personality_linux::identity::ProcessIdentityVenue;
@@ -20529,6 +20680,7 @@ mod tests {
             _: &Self::Mm,
             _: &ParkedContextWords,
             child: MmGeneration,
+            _: &mut carrick_sched_core::ForkIntentSlot,
         ) -> Result<Self::PreparedMm, NativeProcessError> {
             assert!(
                 !self.loan_in_flight,

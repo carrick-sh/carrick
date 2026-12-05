@@ -5515,7 +5515,7 @@ pub(crate) mod tests {
                             .try_begin_edit(
                                 zone.spaces.find(sibling.shared().mm().id().raw()).unwrap(),
                                 mm.raw(),
-                                NonZeroU64::new(2).unwrap(),
+                                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
                             )
                             .unwrap();
                         entered_tx.send(()).unwrap();
@@ -5526,7 +5526,7 @@ pub(crate) mod tests {
                                 .try_begin_edit(
                                     zone.spaces.find(sibling.shared().mm().id().raw()).unwrap(),
                                     mm.raw(),
-                                    NonZeroU64::new(3).unwrap(),
+                                    carrick_sched_core::EditorHolder::from_worker(2).unwrap(),
                                 )
                                 .unwrap();
                             entered_tx.send(()).unwrap();

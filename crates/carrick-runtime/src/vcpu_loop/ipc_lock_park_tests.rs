@@ -629,7 +629,7 @@ pub(super) fn exercise_ipc_lock_park(case: IpcLockCase) {
                             .try_begin_edit(
                                 zone.spaces.find(sibling_mm).unwrap(),
                                 mm.raw(),
-                                NonZeroU64::new(2).unwrap(),
+                                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
                             )
                             .unwrap();
                         editor_tx.send(()).unwrap();
