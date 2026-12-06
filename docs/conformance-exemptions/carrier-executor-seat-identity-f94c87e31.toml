@@ -1,0 +1,30 @@
+schema = "carrick.conformance-exemption.v1"
+base = "e54fa9b927241271b71c7be10656cbb50eba7730"
+head = "f94c87e31871a2ecf5770ffe8614327cae6165fc"
+paths = [
+  "crates/carrick-runtime/src/prepare.rs",
+  "crates/carrick-runtime/src/vcpu_loop/executor/carrier.rs",
+  "crates/carrick-runtime/src/vcpu_loop/executor/cpl0.rs",
+]
+contracts = [
+  "diagnostics.syscall-refusal",
+  "kernel.el1.files.cross-process-readers",
+  "kernel.el1.guest-run-queue",
+  "kernel.el1.metadata-allocation",
+  "kernel.el1.signal-delivery-owner",
+  "kernel.el1.task-load-entry",
+  "kernel.el1.thread-lifecycle",
+  "kernel.memory.owner-wait",
+  "kernel.mm.address-space-occupancy",
+  "kernel.native.entropy",
+  "kernel.native.host-file-venue",
+  "kernel.native.namespace-mutation",
+  "kernel.scheduler.host-wait-handoff",
+  "kernel.scheduler.runnable-progress",
+  "kernel.signal.temporary-wait-mask",
+  "kernel.vcpu.shutdown-entry",
+  "kernel.vcpu.vm-lifetime",
+  "process.exec.native-exe-link",
+  "runtime.image-entrypoint",
+]
+rationale = "#3631 follow-up to the carrier executor refactor (#3689): an equivalent refactor with no guest-reachable change. executor/carrier.rs names the task identity per seat (CarrierSeat::TaskId, LoadedOwner<T>) instead of the x86 TaskIdentity, gives save_image a receiver and load_image the lease, forwards four defaulted seat hooks (note_bound_cpu, validate_loaded_hardware_identity, refresh_loaded_affinity, invalidate_asid) that the x86 seat leaves at their no-op defaults, renames retarget_root_exec to retarget_loaded_exec, makes the Lane custody fields private behind read-only getters, and renames x86-named error strings to carrier. executor/cpl0.rs keeps the x86 seat, binding and exit service with the same lane order, checks and custody, and takes RootBinding beside its only user. prepare.rs only renames the pool test-control feature. Evidence on the reviewed head (PR #3701 and its independent review): paired just test-kvm 899 of 899 against the layer base, the paired soft x86 lane with no head-only row, and nine mutants of the forwarded hooks and the exec retarget, each red."
