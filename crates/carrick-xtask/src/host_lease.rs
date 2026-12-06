@@ -1191,10 +1191,11 @@ mod tests {
     }
 
     /// A shared holder on its own thread: it signals once it holds, then holds
-    /// until told to release.
+    /// until told to release. `admitted` runs between the grant and the report.
     fn shared_holder(
         lock: &std::sync::Arc<PathBuf>,
         order: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        admitted: Option<Box<dyn FnOnce() + Send>>,
     ) -> (
         std::sync::mpsc::Receiver<usize>,
         std::sync::mpsc::Sender<()>,
@@ -1210,6 +1211,9 @@ mod tests {
                 Duration::from_secs(20),
             )
             .unwrap();
+            if let Some(admitted) = admitted {
+                admitted();
+            }
             held_tx
                 .send(order.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
                 .unwrap();
@@ -1219,41 +1223,88 @@ mod tests {
         (held_rx, release_tx, join)
     }
 
+    /// The writer of the stream test: a gate request through the production
+    /// wait callback, which reports (once) when this request holds the
+    /// turnstile, i.e. is queued. Returns (granted, order) when done.
+    fn gate_writer(
+        lock: &std::sync::Arc<PathBuf>,
+        order: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        start: Option<std::sync::mpsc::Receiver<()>>,
+        mut queued: Vec<std::sync::mpsc::Sender<()>>,
+    ) -> std::thread::JoinHandle<(bool, usize)> {
+        let (lock, order) = (std::sync::Arc::clone(lock), std::sync::Arc::clone(order));
+        std::thread::spawn(move || {
+            if let Some(start) = start {
+                start.recv().unwrap();
+            }
+            let lease = HostLease::acquire_path_with_wait(
+                &lock,
+                HostLeaseMode::Gate,
+                Duration::from_secs(5),
+                None,
+                |duration| {
+                    if !queued.is_empty() && writer_queued(&lock) {
+                        for tx in queued.drain(..) {
+                            let _ = tx.send(());
+                        }
+                    }
+                    std::thread::sleep(duration);
+                    Ok(false)
+                },
+            );
+            let at = order.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (lease.is_ok(), at)
+        })
+    }
+
     /// #2375: under a continuous stream of shared holders, where each next
     /// holder is admitted BEFORE the previous one releases (so the lock is
     /// never free), an exclusive request is granted after the holder already
     /// in releases, ahead of the next shared request. On main the stream never
     /// leaves a gap, and the writer starves until its limit. Overlap and
     /// ordering are established by coordination; time is only a hang guard.
-    #[test]
-    fn exclusive_request_is_granted_ahead_of_a_continuous_shared_stream() {
+    ///
+    /// `report_after_queued` (#2436) forces the interleaving the driver must
+    /// survive: the first next holder is granted the lock before the writer
+    /// starts; the writer then starts and queues on the turnstile, and only
+    /// after the writer reports itself queued does that holder report. It was
+    /// admitted before the writer queued, so it legitimately precedes the
+    /// writer.
+    fn stream_against_writer(report_after_queued: bool) {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
         let dir = tempfile::tempdir().unwrap();
         let lock = Arc::new(dir.path().join("host.lock"));
         let order = Arc::new(AtomicUsize::new(0));
-        let (held, mut release, mut join) = shared_holder(&lock, &order);
+        let (held, mut release, mut join) = shared_holder(&lock, &order, None);
         held.recv().unwrap();
-        let writer = {
-            let (lock, order) = (Arc::clone(&lock), Arc::clone(&order));
-            std::thread::spawn(move || {
-                let lease = HostLease::acquire_path_with_limit(
-                    &lock,
-                    HostLeaseMode::Gate,
-                    Duration::from_secs(5),
-                );
-                let at = order.fetch_add(1, Ordering::SeqCst);
-                (lease.is_ok(), at)
-            })
+        // The driver signals `observed` once it has concluded the writer is
+        // queued; the first next holder reports only after that.
+        let (mut observed, writer, mut first_admitted) = if report_after_queued {
+            let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+            let (observed_tx, observed_rx) = std::sync::mpsc::channel::<()>();
+            let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+                start_tx.send(()).unwrap();
+                observed_rx.recv().unwrap();
+            });
+            let writer = gate_writer(&lock, &order, Some(start_rx), Vec::new());
+            (Some(observed_tx), writer, Some(hook))
+        } else {
+            (None, gate_writer(&lock, &order, None, Vec::new()), None)
         };
         let mut handoffs = 0u32;
         let next_at = loop {
             // Admit the next shared holder while the current one still holds.
-            let (next_held, next_release, next_join) = shared_holder(&lock, &order);
+            let (next_held, next_release, next_join) =
+                shared_holder(&lock, &order, first_admitted.take());
             let mut next_at = None;
             until("the next holder or a queued writer", || {
                 next_at = next_held.try_recv().ok();
-                next_at.is_some() || writer_queued(&lock) || writer.is_finished()
+                let queued = next_at.is_none() && writer_queued(&lock);
+                if queued && let Some(observed) = observed.take() {
+                    observed.send(()).unwrap();
+                }
+                next_at.is_some() || queued || writer.is_finished()
             });
             let _ = release.send(());
             join.join().unwrap();
@@ -1277,6 +1328,18 @@ mod tests {
             writer_at < next_at,
             "a shared holder ({next_at}) got in ahead of the queued exclusive request ({writer_at})"
         );
+    }
+
+    #[test]
+    fn exclusive_request_is_granted_ahead_of_a_continuous_shared_stream() {
+        stream_against_writer(false);
+    }
+
+    /// #2436 red witness: CI's "a shared holder (1) got in ahead of the queued
+    /// exclusive request (2)", forced by barriers instead of by load.
+    #[test]
+    fn a_holder_admitted_before_the_writer_queued_but_reporting_after_is_not_behind_it() {
+        stream_against_writer(true);
     }
 
     /// #2378 review P0: a queued exclusive request that gives up while an
