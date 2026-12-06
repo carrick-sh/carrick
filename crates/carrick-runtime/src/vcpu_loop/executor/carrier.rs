@@ -10,7 +10,7 @@
 //! - [`IsaExitService`]: what a stopped entry means on this ISA.
 //!
 //! The x86 CPL0 implementors (KVM and the soft x86 CPU) are in
-//! [`super::cpl0`]. The ARM load identity an ARM binding composes is in
+//! `executor::cpl0`. The ARM load identity an ARM binding composes is in
 //! [`aarch64`].
 #![cfg_attr(
     not(all(feature = "platform-linux", target_arch = "x86_64")),
