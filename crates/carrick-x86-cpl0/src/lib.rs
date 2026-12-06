@@ -378,7 +378,10 @@ mod test_support {
     pub const INJECT_FORK_CENSUS_ROOT_HELD_ONCE: u64 = 0xffff_ffff_ffff_fe27;
     /// As above, at the next native fork's child commit.
     pub const INJECT_FORK_COMMIT_ROOT_HELD_ONCE: u64 = 0xffff_ffff_ffff_fe28;
-    /// Fork acquisitions refused by an injected root hold.
+    /// Hold the parent root once at child commit AND hold a real parent
+    /// `SpaceEditor` once at the resulting `abort_mm` (#3250).
+    pub const INJECT_FORK_COMMIT_AND_ABORT_EDITOR_HELD_ONCE: u64 = 0xffff_ffff_ffff_fe74;
+    /// Fork acquisitions refused by an injected root/editor hold.
     pub const INJECT_FORK_ROOT_HOLD_CENSUS: u64 = 0xffff_ffff_ffff_fe29;
     /// Wake the peer CPU and hold its next idle scan, before the scan, for
     /// [`SCAN_HOLD_NS`] (#2306): the window a loaded host opens when the
@@ -1314,8 +1317,40 @@ mod test_support {
         Commit = 2,
     }
     static FORK_ROOT_HOLD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    static FORK_ABORT_EDITOR_HOLD: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
     static FORK_ROOT_REFUSALS: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(0);
+
+    /// Hold a real parent `SpaceEditor` across the next `abort_mm` when armed
+    /// by [`INJECT_FORK_COMMIT_AND_ABORT_EDITOR_HELD_ONCE`] (#3250). Dropping
+    /// the returned editor publishes `PortalWaitCause::Editor` like a real peer.
+    pub fn hold_fork_abort_editor<'a>(
+        owner: &'a crate::native_process::Portal,
+        worker: u32,
+        parent: carrick_el1_abi::ReservationMm,
+    ) -> Option<carrick_sched_core::spaces::SpaceEditor<'a, carrick_sched_core::ParkedContextWords>>
+    {
+        if !FORK_ABORT_EDITOR_HOLD.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let index = owner
+            .spaces
+            .find(parent.raw())
+            .unwrap_or_else(|| carrick_x86_carrier::entry::fatal_boot!());
+        let peer_holder = carrick_sched_core::EditorHolder::from_worker(worker ^ 1)
+            .unwrap_or_else(|| carrick_x86_carrier::entry::fatal_boot!());
+        let editor = owner
+            .space_access(worker ^ 1)
+            .ok()
+            .and_then(|access| access.try_begin_edit(index, parent.raw(), peer_holder))
+            .unwrap_or_else(|| carrick_x86_carrier::entry::fatal_boot!());
+        Some(editor)
+    }
+
+    pub fn record_fork_root_refusal() {
+        FORK_ROOT_REFUSALS.fetch_add(1, Ordering::AcqRel);
+    }
 
     /// The holder an injected fork root hold names: no CPU of this zone.
     const FORK_ROOT_HOLDER: carrick_core::mm::reservation::RootHolder =
@@ -2240,16 +2275,25 @@ mod test_support {
                     .unwrap_or_else(|_| carrick_x86_carrier::entry::fatal_boot!());
                 Some(0)
             }
-            INJECT_FORK_CENSUS_ROOT_HELD_ONCE | INJECT_FORK_COMMIT_ROOT_HELD_ONCE => {
+            INJECT_FORK_CENSUS_ROOT_HELD_ONCE
+            | INJECT_FORK_COMMIT_ROOT_HELD_ONCE
+            | INJECT_FORK_COMMIT_AND_ABORT_EDITOR_HELD_ONCE => {
                 let site = if native == INJECT_FORK_CENSUS_ROOT_HELD_ONCE {
                     ForkRootSite::Census
                 } else {
                     ForkRootSite::Commit
                 };
-                FORK_ROOT_HOLD
+                if FORK_ROOT_HOLD
                     .compare_exchange(0, site as u8, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
-                    .then_some(0)
+                {
+                    if native == INJECT_FORK_COMMIT_AND_ABORT_EDITOR_HELD_ONCE {
+                        FORK_ABORT_EDITOR_HOLD.store(true, Ordering::Release);
+                    }
+                    Some(0)
+                } else {
+                    None
+                }
             }
             INJECT_FORK_ROOT_HOLD_CENSUS => Some(FORK_ROOT_REFUSALS.load(Ordering::Acquire)),
             INJECT_HOLD_PEER_SCAN => {

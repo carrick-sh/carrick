@@ -657,10 +657,10 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         _: &C,
         child: MmGeneration,
         _: &mut carrick_sched_core::ForkIntentSlot,
-    ) -> Result<Self::PreparedMm, NativeProcessError> {
+    ) -> Result<Self::PreparedMm, PrepareMmError<Self::PreparedMm>> {
         #[cfg(test)]
         if let Some(error) = PREPARE_MM_ERRORS.with(|errors| errors.borrow_mut().pop_front()) {
-            return Err(error);
+            return Err(PrepareMmError::Refused(error));
         }
         let address = AddressContext {
             root: RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap(),
@@ -18099,5 +18099,95 @@ fn native_arm_pselect6_handback(
     assert_eq!(
         memory.read_bytes(args.arg(), 24).unwrap(),
         expected.1.map(u64::to_ne_bytes).concat()
+    );
+}
+
+/// #3250: when a process owes a fork abort and executes `execve`, the exec
+/// completion must settle the owed abort against the predecessor MM while it
+/// is still live, before adopting the successor MM.
+#[cfg(test)]
+#[test]
+fn native_exec_settles_owed_fork_abort_before_replacing_mm() {
+    let fixture = native_exec_fixture();
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let mut service = fixture.service();
+    let owed_mm = MmGeneration::new(NonZeroU64::new(99).unwrap());
+    let owed_address = AddressContext {
+        root: RootGpa::page_aligned(FrameGpa::new(0x9000)).unwrap(),
+        mm: owed_mm,
+        generation: ContextGeneration::new(NonZeroU64::MIN),
+    };
+    assert!(
+        fixture
+            .zone
+            .spaces
+            .publish_closed(owed_mm.raw().get(), owed_address.root.address().raw(), 0)
+            .is_some()
+    );
+    fixture
+        .runtime
+        .owe_root_fork_abort_for_test(|root| OwedForkAbort::for_test(root, owed_address));
+    assert!(fixture.runtime.root_owes_fork_abort_for_test());
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        let result = entry.begin_exec_service(
+            test_exec_payload(b"/bin/static"),
+            None,
+            crate::native_process_runtime::NativeServiceCall::new(
+                carrick_guest_arch::NativeOrdinal::new(221),
+                &carrick_el1_abi::Counters::new(),
+            ),
+        );
+        assert!(matches!(result, Ok(NativeResume::Left(None))));
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    let successor_mm =
+        publish_test_exec_reply(&fixture, fixture.control, fixture.slot, 47, 0x90_0000);
+    let selected = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected, fixture.record.id);
+    // SAFETY: `switch_in` handed this selected record exclusively to this lane.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    let resumed = entry.resume_checkpoint(|_| Ok(None));
+    assert!(matches!(resumed, Ok(NativeResume::NoPending)));
+    assert_eq!(
+        fixture.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw()
+    );
+    assert!(
+        !fixture.runtime.root_owes_fork_abort_for_test(),
+        "exec must settle the owed fork abort before replacing the predecessor MM"
+    );
+    assert!(
+        fixture.zone.spaces.find(owed_mm.raw().get()).is_none(),
+        "exec's owed fork abort must free the unpublished child's closed space"
     );
 }

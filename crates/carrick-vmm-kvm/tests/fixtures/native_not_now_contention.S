@@ -26,6 +26,7 @@
 #define INJECT_OWNED_COPY_CENSUS -484    /* 0x...fe1c */
 #define INJECT_FORK_CENSUS_ROOT_HELD_ONCE -473 /* 0x...fe27 */
 #define INJECT_FORK_COMMIT_ROOT_HELD_ONCE -472 /* 0x...fe28 */
+#define INJECT_FORK_COMMIT_AND_ABORT_EDITOR_HELD_ONCE -396 /* 0x...fe74 */
 #define INJECT_FORK_ROOT_HOLD_CENSUS -471      /* 0x...fe29 */
 #define INJECT_EDITOR_RELEASED_BEFORE_PARK_ONCE -468   /* 0x...fe2c */
 #define INJECT_EDITOR_RELEASED_BEFORE_PARK_CENSUS -467 /* 0x...fe2d */
@@ -50,11 +51,13 @@ _start:
     js errno_exit
     jz exit_child
     mov %rax, %r12
-#elif defined(FORK_CENSUS_ROOT) || defined(FORK_COMMIT_ROOT)
+#elif defined(FORK_CENSUS_ROOT) || defined(FORK_COMMIT_ROOT) || defined(FORK_COMMIT_AND_ABORT_EDITOR)
 #if defined(FORK_CENSUS_ROOT)
     mov $INJECT_FORK_CENSUS_ROOT_HELD_ONCE, %rax
-#else
+#elif defined(FORK_COMMIT_ROOT)
     mov $INJECT_FORK_COMMIT_ROOT_HELD_ONCE, %rax
+#else
+    mov $INJECT_FORK_COMMIT_AND_ABORT_EDITOR_HELD_ONCE, %rax
 #endif
     syscall
     test %rax, %rax
@@ -170,6 +173,14 @@ _start:
     mov $INJECT_FORK_ROOT_HOLD_CENSUS, %rax
     syscall
     cmp $1, %rax
+    jne fail_census
+#elif defined(FORK_COMMIT_AND_ABORT_EDITOR)
+    /* The child exited 7; commit and its resulting abort were each refused once (#3250). */
+    cmp $7, %edi
+    jne exit
+    mov $INJECT_FORK_ROOT_HOLD_CENSUS, %rax
+    syscall
+    cmp $2, %rax
     jne fail_census
 #elif defined(ENTROPY_SETTLED_BEFORE_PARK)
     /* The child exited 7; its random bytes went to its own copy. */

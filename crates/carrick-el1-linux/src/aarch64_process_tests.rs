@@ -4552,7 +4552,8 @@ fn test_fork_prepared_box_allocation_failure_allows_index_reuse_without_collisio
                 child_mm,
                 &mut carrick_sched_core::ForkIntentSlot::none(),
             )
-            .expect_err("prepare_mm must fail when FallibleBox::try_reserve fails");
+            .expect_err("prepare_mm must fail when FallibleBox::try_reserve fails")
+            .into_refused();
         assert_eq!(err, NativeProcessError::Exhausted);
     }
 
@@ -4680,7 +4681,8 @@ fn fork_rerun_after_the_parent_outgrew_its_loan_reuses_the_child_space() {
             child_mm,
             &mut carrick_sched_core::ForkIntentSlot::none(),
         )
-        .expect_err("a parent that outgrew the loan refuses this attempt");
+        .expect_err("a parent that outgrew the loan refuses this attempt")
+        .into_refused();
     assert_eq!(error.failure(), Err(NativeContention::BUSY));
     let NativeProcessError::ForkRefused(refusal) = error else {
         panic!("the outgrown parent lost its refusal site: {error:?}");
@@ -4806,7 +4808,8 @@ fn fork_reserve_refusal_retains_diagnostic_stage_and_retryable_errno() {
             MmGeneration::new(NonZeroU64::new(2).unwrap()),
             &mut carrick_sched_core::ForkIntentSlot::none(),
         )
-        .expect_err("reservation refusal must stop preparation");
+        .expect_err("reservation refusal must stop preparation")
+        .into_refused();
     // Pool inventory is "not now", never EAGAIN (#2306).
     assert_eq!(error.failure(), Err(NativeContention::BUSY));
     let NativeProcessError::ForkRefused(refusal) = error else {
@@ -4964,14 +4967,15 @@ fn a_bare_fork_errno_is_counted_at_the_boundary() {
     assert_eq!(typed, 0, "no stage row names a bare answer");
 }
 
-/// A fork that owes its abort, parked in its retained carrier work (#3250).
+/// A fork that owes its abort, parked in-ring on the parent editor's release
+/// (`PortalWaitCause::Editor`, #3250).
 #[cfg(test)]
 struct ParkedOwedFork {
     service: Aarch64NativeProcessService<'static, TestStockCrossing>,
     control: &'static ThreadControlSlot,
     record: carrick_sched_core::RecordRef,
-    ticket:
-        carrick_core_abi::service::ServiceTicket<&'static carrick_core_abi::service::ServiceCell>,
+    release_tx: std::sync::mpsc::Sender<()>,
+    vcpu: std::thread::JoinHandle<()>,
     stock_before: usize,
     counters: &'static carrick_el1_abi::Counters,
 }
@@ -5065,15 +5069,15 @@ fn park_a_sibling_fork_owing_its_abort(fixture: &'static Fixture) -> ParkedOwedF
     let fork = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         arm_call(fixture, control, &mut service, &mut frame)
     }));
-    release_tx.send(()).unwrap();
-    vcpu.join().unwrap();
     let Ok(fork) = fork else {
+        let _ = release_tx.send(());
+        let _ = vcpu.join();
         panic!("#3250: the abort met the vCPU's editor and quarantined the prepared MM (fatal)")
     };
     assert_eq!(
         fork.unwrap(),
         carrick_personality_linux::dispatch::CompletionRoute::Suspended,
-        "a contended abort is \"not now\": the fork parks, never answers"
+        "a contended abort is \"not now\": the fork parks on the editor's release, never answers"
     );
     let forks = &counters.capacity.fork_refusals;
     assert_eq!(
@@ -5104,36 +5108,32 @@ fn park_a_sibling_fork_owing_its_abort(fixture: &'static Fixture) -> ParkedOwedF
     for record in records {
         fixture.zone.free_record(record);
     }
-    let notice = fixture.task.service_notice.take().unwrap().unwrap();
-    // SAFETY: the fixture owns the parked member and its service cell.
-    let ticket = unsafe {
-        carrick_core_abi::service::ServiceCell::claim_notice(
-            &control.service,
-            notice,
-            NonZeroU64::MIN,
-            fixture.zone.record(record.id).identity(),
-        )
-    }
-    .unwrap();
-    assert!(matches!(
-        ticket.request().operation,
-        carrick_core_abi::service::ServiceOperation::CarrierWork {
-            entry: carrick_sched_core::object_wait::OwnerEntry::Syscall,
-            ..
-        }
-    ));
+    // Parked in-ring on the editor's release, not bounced to the host.
+    assert!(
+        fixture.task.service_notice.take().unwrap().is_none(),
+        "an editor-contended abort parks in-ring on the editor wait queue, not CarrierWork"
+    );
+    assert!(
+        fixture
+            .zone
+            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .is_none(),
+        "42 stays parked while the vCPU still holds the parent editor"
+    );
     ParkedOwedFork {
         service,
         control,
         record,
-        ticket,
+        release_tx,
+        vcpu,
         stock_before,
         counters,
     }
 }
 
-/// The carrier acknowledges the parked fork's work, and the production
-/// scheduler selects and resumes thread 42 (`resume_selected`).
+/// Release the sibling vCPU's parent editor (`SpaceEditor::drop` publishes
+/// `PortalWaitCause::Editor`, waking thread 42 in-ring), then select and
+/// resume thread 42 through the production scheduler (`resume_selected`).
 #[cfg(test)]
 fn resume_the_parked_sibling(
     fixture: &'static Fixture,
@@ -5148,27 +5148,13 @@ fn resume_the_parked_sibling(
         mut service,
         control,
         record,
-        ticket,
+        release_tx,
+        vcpu,
         stock_before,
         counters,
     } = parked;
-    {
-        let queue = fixture
-            .zone
-            .object_wait(
-                carrick_sched_core::object_wait::ObjectWaitKey::native_service(record).unwrap(),
-                &carrick_sched_core::ShortLockSpin,
-                &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
-            )
-            .unwrap();
-        assert!(ticket.complete(true).is_ok());
-        queue
-            .notify_object(
-                fixture.slot,
-                &mut carrick_sched_core::WakeEffects::default(),
-            )
-            .unwrap();
-    }
+    release_tx.send(()).unwrap();
+    vcpu.join().unwrap();
     let selected = fixture
         .zone
         .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
@@ -5649,7 +5635,8 @@ fn native_fork_busy_diagnostic_names_parent_space_editor() {
             MmGeneration::new(NonZeroU64::new(2).unwrap()),
             &mut carrick_sched_core::ForkIntentSlot::none(),
         )
-        .expect_err("an outstanding editor must retain its exclusion");
+        .expect_err("an outstanding editor must retain its exclusion")
+        .into_refused();
     drop(editor);
     // The fork enrols on the editor's release, never retries a bare Busy.
     assert_eq!(
@@ -5699,7 +5686,8 @@ fn native_fork_busy_diagnostic_names_unsettled_parent_fork() {
             MmGeneration::new(NonZeroU64::new(3).unwrap()),
             &mut carrick_sched_core::ForkIntentSlot::none(),
         )
-        .expect_err("a prepared fork must retain parent publication custody");
+        .expect_err("a prepared fork must retain parent publication custody")
+        .into_refused();
     service.abort_mm(prepared).unwrap();
     assert_eq!(error.failure(), Err(NativeContention::BUSY));
     assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 1);
@@ -5819,7 +5807,8 @@ fn serial_host_native_fork_parks_on_a_held_editor_and_forks_after_the_carrier_se
             child_mm,
             &mut carrick_sched_core::ForkIntentSlot::none(),
         )
-        .expect_err("an unsettled parent completion refuses this attempt");
+        .expect_err("an unsettled parent completion refuses this attempt")
+        .into_refused();
     assert_eq!(error.failure(), Err(NativeContention::BUSY));
     assert!(pool.has_completions_for(1));
 
@@ -5854,6 +5843,7 @@ fn serial_host_native_fork_parks_on_a_held_editor_and_forks_after_the_carrier_se
                 &mut carrick_sched_core::ForkIntentSlot::none(),
             )
             .expect_err("the sibling's editor still holds the parent")
+            .into_refused()
     });
     drop(editor);
     carrier.join().unwrap();
@@ -28108,11 +28098,15 @@ fn arm_two_live_processes_dup_and_close_isolate_tables() {
 /// re-executes the `SVC`. That rerun runs the owed abort first, then forks:
 /// exactly one abort, one commit, two loans.
 #[test]
-fn a_parked_fork_owing_its_abort_reruns_through_the_host_and_forks() {
+fn a_parked_fork_owing_its_abort_enrols_on_editor_release_and_reruns() {
     let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
     let parked = park_a_sibling_fork_owing_its_abort(fixture);
     let record = parked.record;
     let control = parked.control;
+    // Dropping the sibling's SpaceEditor wakes thread 42 in-ring on
+    // PortalWaitCause::Editor (no host CarrierWork notice); because thread 42
+    // is an imported (host-owned) thread, finish_host_resume hands its
+    // RetrySyscall back to the host executor (`Left(None)`, `needs_host`).
     let (mut service, resumed, _, _) = resume_the_parked_sibling(fixture, parked);
     assert!(matches!(
         resumed,
@@ -28123,7 +28117,7 @@ fn a_parked_fork_owing_its_abort_reruns_through_the_host_and_forks() {
         .task
         .linux
         .take_host_work_doorbell()
-        .expect("42 left for its host work")
+        .expect("42 left for its host executor handback")
         .settled();
     assert_eq!(
         fixture
@@ -28172,6 +28166,109 @@ fn a_parked_fork_owing_its_abort_reruns_through_the_host_and_forks() {
         frame.x[0]
     );
     let crossing = &service.crossing;
+    assert_eq!(crossing.settlements_aborted.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.settlements_committed.load(Ordering::Acquire), 1);
+    assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 2);
+}
+
+/// #3250: ARM `prepare_mm`'s post-publish reserve refusal (`AdmittedCustodyToken::reserve`)
+/// must also keep an editor-contended abort owed on the parent instead of
+/// returning `ServiceQuarantined(ForkReserveAbort)`.
+#[test]
+#[allow(clippy::disallowed_methods)] // VM-free sibling holding the parent's editor.
+fn a_prepare_mm_reserve_refusal_with_held_editor_keeps_owed_abort_not_quarantined() {
+    use carrick_el1_abi::{ForkRefusalOutcome as O, NativeForkStage};
+    let fixture = Fixture::new(0x10000, asid(1));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let words = fixture.tables.live(&fixture.maintenance);
+    let runtime = NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+        source,
+        &fixture.task,
+        fixture.page,
+        fixture.control,
+        fixture.address,
+        fixture.address,
+        parked,
+    )
+    .unwrap();
+    let initial_stock = [
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ];
+    let crossing = TestStockCrossing::new(&initial_stock);
+    *crossing.refuse_reserve.lock().unwrap() = Some(ForkStockRefusal::Inventory);
+    let (take_tx, take_rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let region = core::ptr::from_ref(fixture.region) as usize;
+    let zone = core::ptr::from_ref(fixture.zone) as usize;
+    let sibling = std::thread::spawn(move || {
+        take_rx.recv().unwrap();
+        // SAFETY: fixture outlives the joined sibling thread.
+        let region: &'static crate::mm_portal::test_support::Region =
+            unsafe { &*(region as *const crate::mm_portal::test_support::Region) };
+        let zone: &'static ZoneTables<Aarch64ParkedContext> =
+            unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
+        let owner = super::aarch64_process::Portal::for_zone(NonZeroU64::MIN, region.table(), zone);
+        let index = zone.spaces.find(1).unwrap();
+        let access = owner.space_access(0).unwrap();
+        let editor = access
+            .try_begin_edit(
+                index,
+                1,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
+            .expect("the parent's editor is free during reserve");
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(editor);
+    });
+    *crossing.on_reserve.lock().unwrap() = Some(Box::new(move || {
+        take_tx.send(()).unwrap();
+        held_rx.recv().unwrap();
+    }));
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &crossing,
+    )
+    .with_words(&words);
+    let counters: &'static carrick_el1_abi::Counters =
+        Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    super::native_diagnostic::count_into(counters);
+    let mut entry = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap();
+
+    let first = entry.fork(ProcessForkChildTid::NONE);
+    release_tx.send(()).unwrap();
+    sibling.join().unwrap();
+    assert_eq!(
+        super::native_process_runtime::host_test_support::outcome_kind(&first),
+        "Transferred",
+        "contended reserve-refusal abort must stay \"not now\", never quarantine"
+    );
+    assert!(runtime.root_owes_fork_abort_for_test());
+    let forks = &counters.capacity.fork_refusals;
+    assert_eq!(
+        O::ALL.map(|outcome| forks.count(NativeForkStage::Abort, outcome)),
+        [1, 0, 0, 0]
+    );
+    assert_eq!(crossing.settlements_aborted.load(Ordering::Acquire), 0);
+
+    let second = entry.fork(ProcessForkChildTid::NONE);
+    assert!(
+        matches!(second, LifecycleOutcome::Returned { result, .. } if result.raw() > 0),
+        "the rerun aborts the unreserved owed child and then forks"
+    );
+    assert!(!runtime.root_owes_fork_abort_for_test());
     assert_eq!(crossing.settlements_aborted.load(Ordering::Acquire), 1);
     assert_eq!(crossing.settlements_committed.load(Ordering::Acquire), 1);
     assert_eq!(crossing.loans_requested.load(Ordering::Acquire), 2);

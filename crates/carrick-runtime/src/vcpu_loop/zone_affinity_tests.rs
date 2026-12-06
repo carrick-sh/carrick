@@ -49,7 +49,7 @@ impl<'a> NativeProcessService<'a, Words> for NoPhysicalCrossings {
         _: &Words,
         _: MmGeneration,
         _: &mut carrick_sched_core::ForkIntentSlot,
-    ) -> Result<Address, NativeProcessError> {
+    ) -> Result<Address, carrick_el1_linux::native_process_runtime::PrepareMmError<Address>> {
         panic!("affinity must not cross to MM service")
     }
     fn prepared_mm(&self, _: &Address) -> Address {
