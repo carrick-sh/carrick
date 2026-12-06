@@ -1459,7 +1459,25 @@ fn instrumented_sleep_witness(test: &str, flags: &[&str]) {
 /// completes rather than reporting EINTR.
 #[test]
 fn production_anonymous_caught_signal_returns_and_reexecutes() {
-    run_anonymous_caught_signal_probe(false);
+    run_anonymous_caught_signal_probe(false, false);
+}
+
+/// #3694: the same caught signal, and its handler takes a user page fault
+/// that has to wait: it first-touches a fresh anonymous page with the MM
+/// editor held, as a sibling thread's edit holds it in Go (`go build` at 4
+/// CPUs: `runtime.setg` under `sigtrampgo` and `runtime.doSigPreempt`
+/// faulting with an interrupted edit's replay token on the record). The
+/// interrupted munmap's operation is still on the record while the handler
+/// borrows execution, so the fault cannot install a second one. It is "not
+/// now": the fault parks on the editor's release by the record's link alone
+/// (the second counted park), the release resumes the handler at the
+/// faulting write, the handler returns, and munmap re-executes with its
+/// operation. Before the fix the park's admission found the operation slot
+/// occupied and the `#PF` entry ended the carrier with
+/// `kernel fault policy refused: reason 0x9`.
+#[test]
+fn production_fault_in_a_signal_handler_parks_behind_the_interrupted_edit() {
+    run_anonymous_caught_signal_probe(false, true);
 }
 
 /// #3043: the same caught signal, but its handler-frame copy finds the MM
@@ -1473,10 +1491,14 @@ fn production_anonymous_caught_signal_returns_and_reexecutes() {
 /// and the scheduler raised `fatal_boot` at its signal-return checkpoint.
 #[test]
 fn production_anonymous_caught_signal_frame_copy_parks_behind_retained_edit() {
-    run_anonymous_caught_signal_probe(true);
+    run_anonymous_caught_signal_probe(true, false);
 }
 
-fn run_anonymous_caught_signal_probe(frame_held: bool) {
+fn run_anonymous_caught_signal_probe(frame_held: bool, handler_faults: bool) {
+    const INJECT_EDITOR_BUSY_ONCE: u64 = 0xffff_ffff_ffff_fe11;
+    /// What the handler's faulting write stores: distinct from the 0x5a the
+    /// stack pre-touch writes and from a fresh page's zero.
+    const HANDLER_WRITE: u8 = 0x6b;
     const INJECT_CAUGHT_SIGNAL_ON_PARK: u64 = 0xffff_ffff_ffff_fe17;
     const INJECT_CAUGHT_SIGNAL_ON_PARK_FRAME_HELD: u64 = 0xffff_ffff_ffff_fe55;
     const INJECT_WAIT_PARK_CENSUS: u64 = 0xffff_ffff_ffff_fe13;
@@ -1500,6 +1522,19 @@ fn run_anonymous_caught_signal_probe(frame_held: bool) {
     failures.push(code.len());
     code.extend_from_slice(&0_i32.to_le_bytes());
     code.extend_from_slice(&[0x49, 0x89, 0xc4]); // mov r12,rax
+    // A second anonymous page, never touched before the handler writes it.
+    // The mmap arguments are still in their registers.
+    let mut fault_page_pointers = Vec::new();
+    if handler_faults {
+        append_mov(&mut code, &[0x48, 0xb8], 9);
+        code.extend_from_slice(&[0x0f, 0x05, 0x48, 0x85, 0xc0, 0x0f, 0x88]);
+        failures.push(code.len());
+        code.extend_from_slice(&0_i32.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xba]); // movabs rdx,fault page word
+        fault_page_pointers.push(code.len());
+        code.extend_from_slice(&0_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x02]); // mov [rdx],rax
+    }
 
     // This probe carries a private writable ELF stack because the KVM pool
     // fixture intentionally has no host-backed anonymous-fault service.
@@ -1589,10 +1624,26 @@ fn run_anonymous_caught_signal_probe(frame_held: bool) {
     code.extend_from_slice(&[0x48, 0x8b, 0x00]); // mov rax,[rax]
     let mut operation_failures = Vec::new();
     append_result_check(&mut code, &mut operation_failures, 1);
-    // The munmap's park, and with the frame held the frame copy's own park.
+    // The handler's faulting write landed in the fresh page; a miss exits
+    // 12, apart from every other check.
+    let mut write_failures = Vec::new();
+    if handler_faults {
+        code.extend_from_slice(&[0x48, 0xb8]); // movabs rax,fault page word
+        fault_page_pointers.push(code.len());
+        code.extend_from_slice(&0_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8b, 0x00]); // mov rax,[rax]
+        code.extend_from_slice(&[0x0f, 0xb6, 0x00]); // movzx eax,byte ptr [rax]
+        append_result_check(&mut code, &mut write_failures, HANDLER_WRITE as i8);
+    }
+    // The munmap's park, and with the frame held the frame copy's own park
+    // or, with a faulting handler, the fault's own park.
     append_mov(&mut code, &[0x48, 0xb8], INJECT_WAIT_PARK_CENSUS);
     code.extend_from_slice(&[0x0f, 0x05]);
-    append_result_check(&mut code, &mut failures, if frame_held { 2 } else { 1 });
+    append_result_check(
+        &mut code,
+        &mut failures,
+        if frame_held || handler_faults { 2 } else { 1 },
+    );
     append_mov(&mut code, &[0x48, 0xbf], 7);
     append_mov(&mut code, &[0x48, 0xb8], 231);
     code.extend_from_slice(&[0x0f, 0x05, 0x0f, 0x0b]);
@@ -1612,6 +1663,14 @@ fn run_anonymous_caught_signal_probe(frame_held: bool) {
         let delta = i32::try_from(operation_failure - (branch + 4)).unwrap();
         code[branch..branch + 4].copy_from_slice(&delta.to_le_bytes());
     }
+    let write_failure = code.len();
+    append_mov(&mut code, &[0x48, 0xbf], 12);
+    append_mov(&mut code, &[0x48, 0xb8], 231);
+    code.extend_from_slice(&[0x0f, 0x05, 0x0f, 0x0b]);
+    for branch in write_failures {
+        let delta = i32::try_from(write_failure - (branch + 4)).unwrap();
+        code[branch..branch + 4].copy_from_slice(&delta.to_le_bytes());
+    }
 
     let handler = IMAGE_BASE + code.len() as u64;
     // The handler first records whether the interrupted munmap's operation
@@ -1624,6 +1683,18 @@ fn run_anonymous_caught_signal_probe(frame_held: bool) {
     let handler_operation_pointer = code.len();
     code.extend_from_slice(&0_u64.to_le_bytes());
     code.extend_from_slice(&[0x48, 0x89, 0x02]); // mov [rdx],rax
+    if handler_faults {
+        // Hold the MM editor for the next acquisition, then first-touch the
+        // fresh page: the fault has to wait while munmap's operation is on
+        // this record.
+        append_mov(&mut code, &[0x48, 0xb8], INJECT_EDITOR_BUSY_ONCE);
+        code.extend_from_slice(&[0x0f, 0x05]);
+        code.extend_from_slice(&[0x48, 0xb8]); // movabs rax,fault page word
+        fault_page_pointers.push(code.len());
+        code.extend_from_slice(&0_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8b, 0x00]); // mov rax,[rax]
+        code.extend_from_slice(&[0xc6, 0x00, HANDLER_WRITE]); // mov byte ptr [rax],imm8
+    }
     code.extend_from_slice(&[0x48, 0xb8]); // movabs rax,handler count
     let handler_count_pointer = code.len();
     code.extend_from_slice(&0_u64.to_le_bytes());
@@ -1638,6 +1709,11 @@ fn run_anonymous_caught_signal_probe(frame_held: bool) {
     code.extend_from_slice(&0_u64.to_le_bytes());
     let handler_operation = IMAGE_BASE + code.len() as u64;
     code.extend_from_slice(&u64::MAX.to_le_bytes());
+    let fault_page_word = IMAGE_BASE + code.len() as u64;
+    code.extend_from_slice(&0_u64.to_le_bytes());
+    for pointer in fault_page_pointers {
+        code[pointer..pointer + 8].copy_from_slice(&fault_page_word.to_le_bytes());
+    }
     code[check_count_pointer..check_count_pointer + 8]
         .copy_from_slice(&handler_count.to_le_bytes());
     code[handler_count_pointer..handler_count_pointer + 8]
@@ -1677,7 +1753,7 @@ fn run_anonymous_caught_signal_probe(frame_held: bool) {
     assert_eq!(
         outcome.run.exit_code,
         7,
-        "frame_held={frame_held}: caught signal must deliver once, with munmap's operation on its record (exit 11 if not), and replay munmap without EINTR: {}",
+        "frame_held={frame_held} handler_faults={handler_faults}: caught signal must deliver once, with munmap's operation on its record (exit 11 if not), a faulting handler's write must land (exit 12 if not), and munmap must replay without EINTR: {}",
         String::from_utf8_lossy(&outcome.run.stderr)
     );
     assert_eq!(outcome.run.terminating_signal, None);
