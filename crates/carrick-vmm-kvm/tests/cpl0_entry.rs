@@ -5131,6 +5131,22 @@ fn production_fork_commit_root_busy_once_then_forks() {
     );
 }
 
+/// #3250 on x86 CPL0: the parent's reservation root is held once at child
+/// commit, forcing `fork_publish` into `abort_mm`, and a real peer `SpaceEditor`
+/// is held on the parent across that `abort_mm`. Contention at abort must keep
+/// the prepared child owed on the parent and rerun through `run_owed_fork_abort`
+/// once the editor releases, then fork to exit 7 — never `quarantine_prepared`
+/// (`fatal_boot`).
+#[test]
+fn production_fork_commit_and_abort_editor_busy_once_then_forks() {
+    bounded_contention_witness(
+        "production_fork_commit_and_abort_editor_busy_once_then_forks",
+        "native_not_now_contention.S",
+        &["-DFORK_COMMIT_AND_ABORT_EDITOR=1"],
+        "fork commit root + abort editor contention",
+    );
+}
+
 /// #2306 on x86 CPL0: waitid(WNOHANG) with a live production fork child.
 /// Its empty siginfo copy is Busy once; nothing was consumed, so the call
 /// reruns and answers 0 with the zeroed siginfo, never EAGAIN (111).

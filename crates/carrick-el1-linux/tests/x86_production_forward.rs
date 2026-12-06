@@ -401,7 +401,10 @@ fn child_exit_releases_control_custody_before_retire_mm_reclaims_stock() {
             _: &ParkedContextWords,
             child: MmGeneration,
             _: &mut carrick_sched_core::ForkIntentSlot,
-        ) -> Result<Self::PreparedMm, NativeProcessError> {
+        ) -> Result<
+            Self::PreparedMm,
+            carrick_el1_linux::native_process_runtime::PrepareMmError<Self::PreparedMm>,
+        > {
             assert_ne!(
                 child, parent.mm,
                 "fork child MM must differ from its live parent"
@@ -1431,7 +1434,10 @@ fn x86_clone_child_serves_stdout_stat_write_and_own_redirect() {
             _: &ParkedContextWords,
             child: MmGeneration,
             _: &mut carrick_sched_core::ForkIntentSlot,
-        ) -> Result<Self::PreparedMm, NativeProcessError> {
+        ) -> Result<
+            Self::PreparedMm,
+            carrick_el1_linux::native_process_runtime::PrepareMmError<Self::PreparedMm>,
+        > {
             assert_ne!(child, parent.mm);
             let gpa = self.next_root_page;
             self.next_root_page += 0x1000;
