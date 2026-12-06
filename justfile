@@ -640,10 +640,8 @@ _test-unit-x86-carrier *ARGS:
     {{_admit}} {{_cargo}} test --locked -p carrick-x86-carrier --lib {{ARGS}}
 
 # Run carrick-xtask unit and CI gate tests on Linux so ci-xtask changes are verified even when macos=false.
-# Unset CI-exported RUSTC_WRAPPER so xtask's own fixture-policy unit tests run
-# clean while `_cargo` still passes `--config build.rustc-wrapper=...` (#3716).
 test-xtask *ARGS:
-    env -u RUSTC_WRAPPER {{_admit}} {{_xtask}} test-batch {{_xtask_test_artifacts}} _test-xtask -- {{ARGS}}
+    {{_admit}} {{_xtask}} test-batch {{_xtask_test_artifacts}} _test-xtask -- {{ARGS}}
 
 [private]
 _test-xtask *ARGS:

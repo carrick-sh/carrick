@@ -2073,11 +2073,13 @@ fn every_ci_job_starting_sccache_exports_rustc_wrapper_to_bare_cargo() {
 }
 
 /// #3716: exporting `RUSTC_WRAPPER=sccache` from `compiler-cache-start*.sh`
-/// puts `RUSTC_WRAPPER` into every step of `lint-domains` and `lint-gates`.
-/// Those two recipes unset `RUSTC_WRAPPER` around `fixtures leaf-closure` and
-/// `test-xtask` so fixture policy stays untouched (no signed-fixture input
-/// changes and `fixtures-publish`/`fixtures-restore` still reject ambient
-/// wrappers).
+/// puts `RUSTC_WRAPPER` into every step of `lint-domains`, `lint-gates`,
+/// `linux-unit-*`, and `macos-unit-*`. `_lint-domains-source` unsets
+/// `RUSTC_WRAPPER` around `fixtures leaf-closure`, and `test-batch` clears
+/// `RUSTC_WRAPPER` only when executing `carrick-xtask` test binaries (keeping
+/// it active during compilation) so fixture policy and signed-fixture input
+/// `fixtures/environment.rs` stay untouched and `fixtures-publish`/`restore`
+/// still reject ambient wrappers.
 #[test]
 fn ci_gate_recipes_isolate_fixture_policy_from_exported_rustc_wrapper() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -2100,17 +2102,38 @@ fn ci_gate_recipes_isolate_fixture_policy_from_exported_rustc_wrapper() {
         "_lint-domains-source must unset RUSTC_WRAPPER for fixtures leaf-closure:\n{lint_domains_body}"
     );
 
-    let test_xtask_body = recipe_body("test-xtask *ARGS:");
-    assert!(
-        test_xtask_body
-            .lines()
-            .any(|l| l.trim().starts_with("env -u RUSTC_WRAPPER ")),
-        "test-xtask must unset RUSTC_WRAPPER so fixture-policy unit tests stay isolated:\n{test_xtask_body}"
-    );
+    // Every unit shard and xtask recipe that executes carrick-xtask lib/bin
+    // tests must go through `test-batch`, which strips ambient RUSTC_WRAPPER
+    // only for xtask test binaries while keeping it active during compilation.
+    for (header, expected_batch) in [
+        ("test *ARGS: _test-stdio", "test-batch _test-unit-workspace"),
+        (
+            "test-shard-a *ARGS: _test-stdio",
+            "test-batch _test-unit-lanes",
+        ),
+        (
+            "test-shard-b *ARGS: _test-stdio",
+            "test-batch _test-unit-workspace",
+        ),
+        (
+            "test-xtask *ARGS:",
+            "test-batch {{_xtask_test_artifacts}} _test-xtask",
+        ),
+    ] {
+        let body = recipe_body(header);
+        assert!(
+            body.contains(expected_batch),
+            "{header} must execute through `{expected_batch}` so xtask tests stay isolated:\n{body}"
+        );
+    }
 
-    // Negative witness: fixture publish/restore entrypoints must never strip
-    // ambient RUSTC_WRAPPER.
-    for header in ["fixtures-publish SHA:", "fixtures-restore BUNDLE:"] {
+    // Negative witness: fixture publish/restore/verify entrypoints must never
+    // strip ambient RUSTC_WRAPPER.
+    for header in [
+        "fixtures-publish SHA:",
+        "fixtures-restore BUNDLE:",
+        "fixtures-verify BUNDLE:",
+    ] {
         let body = recipe_body(header);
         assert!(
             !body.contains("RUSTC_WRAPPER"),
