@@ -1298,7 +1298,10 @@ impl Cpl0Carrier {
     }
 
     /// References are private and used only while both vCPUs are stopped.
-    fn metadata<T>(&self, offset: u64) -> &T {
+    fn metadata<T>(&self, offset: u64) -> &T
+    where
+        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_core_abi::AdmitsLayout<T>,
+    {
         // SAFETY: the stopped bootstrap owns initialized metadata at these offsets.
         unsafe { self.custody.metadata(offset) }
     }
@@ -3267,7 +3270,7 @@ mod cpl0_layout_tests {
             })
             .expect("embedded boot fingerprint");
         let at = (segment.file_offset + hash_va - segment.virtual_address) as usize;
-        let expected = carrick_el1_abi::EL1_ABI_LAYOUT_HASH;
+        let expected = carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH;
         let found = expected ^ 1;
         bytes[at..at + 8].copy_from_slice(&found.to_le_bytes());
         let inventory = Arc::new(FrameInventoryAuthority::new())
@@ -3287,6 +3290,60 @@ mod cpl0_layout_tests {
         assert!(matches!(result, Err(TrapError::ImageAbiMismatch {
             expected: e, found: f,
         }) if e == expected && f == found));
+    }
+
+    /// #3680: every CPL0 image built before the shared x86 records joined
+    /// its layout identity embeds the bare EL1 ABI hash, including an image
+    /// whose shootdown table was sized for two CPUs. Its offsets for
+    /// `ShootdownTable::requests` and `members` differ from this host's, so
+    /// the production boot refuses it before any guest instruction, and the
+    /// refusal names this host's identity, not the EL1 hash.
+    #[test]
+    fn production_boot_refuses_an_image_without_the_cpl0_shared_layout() {
+        let mut bytes = include_bytes!(concat!(env!("OUT_DIR"), "/carrick-x86-cpl0")).to_vec();
+        let plan = carrick_mem::elf::plan_elf_load_bytes_for(&bytes, 62).expect("production ELF");
+        let hash_va = IMAGE_VA + X86_INITIAL_BOOT_HEADER_GPA - IMAGE_GPA
+            + core::mem::offset_of!(X86InitialBootHeader, layout_hash) as u64;
+        let segment = plan
+            .segments
+            .iter()
+            .find(|segment| {
+                segment.virtual_address <= hash_va
+                    && hash_va + 8 <= segment.virtual_address + segment.file_size
+            })
+            .expect("embedded boot fingerprint");
+        let at = (segment.file_offset + hash_va - segment.virtual_address) as usize;
+        let mut embedded = [0_u8; 8];
+        embedded.copy_from_slice(&bytes[at..at + 8]);
+        let admitted = carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH;
+        assert_eq!(
+            u64::from_le_bytes(embedded),
+            admitted,
+            "the production image embeds the CPL0 shared layout identity"
+        );
+        let stale = carrick_el1_abi::EL1_ABI_LAYOUT_HASH;
+        assert_ne!(stale, admitted);
+        bytes[at..at + 8].copy_from_slice(&stale.to_le_bytes());
+        let inventory = Arc::new(FrameInventoryAuthority::new())
+            .physical_projection(Arc::new(ObjectIdRegistry::new()));
+        let result = Cpl0Carrier::boot_bytes_inner(
+            inventory,
+            &bytes,
+            [&[], &[]],
+            false,
+            BootInputs {
+                initial_extent_bytes: Some(0x20_000),
+                fixture_image: false,
+                ipc: None,
+                topology: None,
+            },
+        );
+        assert!(
+            matches!(result, Err(TrapError::ImageAbiMismatch {
+                expected: e, found: f,
+            }) if e == admitted && f == stale),
+            "a pre-#3680 image is refused before entry"
+        );
     }
 
     fn admission_fixture() -> Cpl0Carrier {

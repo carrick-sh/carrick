@@ -45,6 +45,8 @@ pub use seqlock::*;
 pub mod successor_image;
 
 pub mod carrier_capabilities;
+mod shared_layout;
+pub use shared_layout::*;
 /// Per-CPU metadata sections compiled into the current CPL0 image: the
 /// binding, current-task and control records (one 4 KiB page each at a
 /// 512-byte stride), the shootdown cells and the per-CPU kernel stacks.
