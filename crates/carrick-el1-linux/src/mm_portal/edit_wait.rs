@@ -106,7 +106,11 @@ pub fn park_prepared_edit<C: ThreadCpu, U: UserWord>(
                 sched.defer_after_object_park(parked)
             }
         }
-        EditWaitOutcome::NoConflict | EditWaitOutcome::Refused => None,
+        // This wait parks without a recheck, which never names a host
+        // request (`classify_refused_recheck_park`).
+        EditWaitOutcome::NoConflict | EditWaitOutcome::Refused | EditWaitOutcome::HostRequested => {
+            None
+        }
     }
 }
 
@@ -236,7 +240,12 @@ pub(super) fn park_anonymous_edit_with_allocator<C: ThreadCpu, U: UserWord>(
                 sched.defer_after_object_park(parked)
             }
         }
-        EditWaitOutcome::NoConflict | EditWaitOutcome::StaleToken => {
+        // A host request on this running thread closed the park (#3694):
+        // rerun the unchanged call. Its return to EL0 is the exit that
+        // honours the request.
+        EditWaitOutcome::NoConflict
+        | EditWaitOutcome::StaleToken
+        | EditWaitOutcome::HostRequested => {
             carrick_guest_arch::SyscallReturnFrame::replace_return_pc(
                 frame,
                 resume.raw(),

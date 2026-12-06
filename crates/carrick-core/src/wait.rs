@@ -169,13 +169,16 @@ where
         None if recheck => guard.park_rechecked(snapshot, record, request.operation, still_blocked),
         None => guard.park_until(snapshot, record, request.operation, deadline_ticks),
     };
-    if let Err(error) = parked {
+    if let Err((error, operation)) = parked {
         zone.cancel_timer_admission(zone.record_ref(record));
         drop(guard);
         if fresh {
             zone.discard_unpublished(slot, record);
         }
-        return Err(error);
+        return Err((
+            classify_refused_recheck_park(zone, slot, record, recheck, error),
+            operation,
+        ));
     }
     drop(guard);
     zone.clear_current(slot);
@@ -185,6 +188,34 @@ where
         slot,
         start.map(crate::entry::HandoffStart::published),
     ))
+}
+
+/// Name the one refused rechecked park that is contention (#3694).
+///
+/// A host requester moves a running record `OnCpu -> OnCpuRequested` without
+/// the queue lock (a sibling's `exit_group` cancelling its members, a control
+/// wake, a settlement). That claim closes park admission, so the enrollment
+/// reports `Occupied`, exactly as a record that already holds an operation
+/// does. Only the running owner leaves `OnCpuRequested`, so reading the
+/// claim after the refusal is exact: when it names this record on this slot
+/// the refusal is [`ObjectWaitError::HostRequested`], "not now". Every other
+/// `Occupied` stays a broken invariant. An edit or fault wait is the only
+/// rechecked park, and none of its callers decides on `Occupied`.
+fn classify_refused_recheck_park<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    slot: SlotId,
+    record: RecordId,
+    recheck: bool,
+    error: ObjectWaitError,
+) -> ObjectWaitError {
+    if recheck
+        && error == ObjectWaitError::Occupied
+        && matches!(zone.record(record).claim(),
+            carrick_sched_core::Claim::OnCpuRequested { slot: owner, .. } if owner == slot)
+    {
+        return ObjectWaitError::HostRequested;
+    }
+    error
 }
 
 /// Park a native service by its link alone (#3368 P1) on `request`'s queue:
@@ -696,6 +727,7 @@ where
         match park(key, snapshot, token) {
             Ok(parked) => return EditWaitOutcome::Parked(parked),
             Err((ObjectWaitError::Changed, _)) => continue,
+            Err((ObjectWaitError::HostRequested, _)) => return EditWaitOutcome::HostRequested,
             Err(_) => return EditWaitOutcome::Refused,
         }
     }
@@ -767,6 +799,7 @@ where
         match park(key, snapshot, token) {
             Ok(parked) => return EditWaitOutcome::Parked(parked),
             Err((ObjectWaitError::Changed, _)) => continue,
+            Err((ObjectWaitError::HostRequested, _)) => return EditWaitOutcome::HostRequested,
             Err(_) => return EditWaitOutcome::Refused,
         }
     }
@@ -846,6 +879,7 @@ where
     match park(key, snapshot, token, &still_blocked) {
         Ok(parked) => EditWaitOutcome::Parked(parked),
         Err((ObjectWaitError::Changed, _)) => EditWaitOutcome::NoConflict,
+        Err((ObjectWaitError::HostRequested, _)) => EditWaitOutcome::HostRequested,
         Err(_) => EditWaitOutcome::Refused,
     }
 }

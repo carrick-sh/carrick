@@ -273,6 +273,11 @@ pub enum EditWaitOutcome<T> {
     Parked(T),
     /// Root admission or lock failed, or park was refused.
     Refused,
+    /// A host request on the exact running record closed park admission
+    /// (#1467, #3694). Contention is "not now": nothing was enrolled and the
+    /// operation is unchanged, so the caller reruns it. The rerun leaves
+    /// through the owner's exit, where the host's request is honoured.
+    HostRequested,
 }
 
 /// Authority for a native owner whose save_context closure probes readiness
