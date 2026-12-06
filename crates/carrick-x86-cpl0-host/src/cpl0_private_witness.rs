@@ -35,7 +35,7 @@ impl PeerRunWindow {
         own: usize,
     ) -> Self {
         Self(core::array::from_fn(|lane| {
-            (lane != own).then(|| lanes[lane].read())
+            (lane == 1 - own.min(1)).then(|| lanes[lane].read())
         }))
     }
     pub(crate) fn close(
