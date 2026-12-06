@@ -74,7 +74,8 @@ pub enum Commands {
     )]
     Scoreboard(crate::scoreboard::ScoreboardArgs),
     #[command(
-        about = "Plan shards, bind rootfs maps, and render #3535 row tables for soft AArch64 language suites"
+        alias = "language-suites",
+        about = "Plan shards, bind rootfs maps, and render #3535 row tables for language suites (kvm-x86, soft-x86, soft-a64)"
     )]
     SoftA64Suites(crate::soft_a64_suites::SoftA64SuitesArgs),
     #[cfg(feature = "smoke-signed")]
