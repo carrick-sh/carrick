@@ -3,7 +3,7 @@
 //! A record both sides read in place implements [`SharedLayout`]; its hash
 //! covers its size, alignment and every named field offset, so an array
 //! sized by an image capacity (a per-CPU table) changes it. An image's
-//! admitted identity is a type built with [`admitted_layout!`]: it folds the
+//! admitted identity is a type built with [`admitted_layout!`](crate::admitted_layout): it folds the
 //! hash of every record it admits, and implements the identity's own sealed
 //! admission trait for each one. A host accessor that maps a shared record
 //! bounds it on that trait, so a record missing from the admitted identity
