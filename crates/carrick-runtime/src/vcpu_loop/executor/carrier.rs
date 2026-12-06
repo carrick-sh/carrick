@@ -1015,7 +1015,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
     }
 
     fn has_physical_idle_lane(&self) -> bool {
-        self.lane.seat.is_idle_peer_slot()
+        self.lane.seat.is_idle_peer_slot() && self.lane.seat.zone_slot().is_none()
     }
 
     fn arm_guest_idle(&mut self) -> Result<(), TrapError> {
