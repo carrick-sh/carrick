@@ -48,13 +48,26 @@ impl AdmittedPage {
         }
     }
 
-    /// The mapped address of the aligned word at `pa`, when it is in this page.
+    /// The mapped address of the aligned word at `pa`, when it is in this
+    /// page. It runs for every table word a fork touches, so it is one
+    /// compare and no checked arithmetic: [`Self::new`] already proved the
+    /// alias of the whole page.
     #[inline]
     fn word(self, pa: u64) -> Option<u64> {
-        if self.0 & Self::VALID == 0 || pa & 7 != 0 || (pa ^ self.0) & !4095 != 0 {
+        const FLAGS: u64 = AdmittedPage::VALID | AdmittedPage::EXTENT;
+        // Outside the word index (bits 3..12), `pa` must equal the page, so
+        // the difference is exactly this page's flags: any other page, or a
+        // set low bit of `pa`, changes it. Without `VALID` bit 0 is forced
+        // to differ, so no word of page zero matches an empty slot.
+        let differs = ((pa ^ self.0) & !0xff8) | (!self.0 & Self::VALID);
+        if differs != self.0 & FLAGS {
             return None;
         }
-        Some(self.base()? + (pa & 4095))
+        let direct = carrick_el1_abi::X86_CPL0_DIRECT_VA;
+        let extent = carrick_core_abi::X86_CPL0_INITIAL_EXTENT_VA
+            .wrapping_sub(carrick_core_abi::X86_CPL0_INITIAL_EXTENT_GPA);
+        let through_extent = 0u64.wrapping_sub((self.0 >> 1) & 1);
+        Some(pa.wrapping_add(direct ^ ((direct ^ extent) & through_extent)))
     }
 }
 
