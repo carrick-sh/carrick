@@ -518,6 +518,91 @@ const _: () = {
     assert!(core::mem::offset_of!(CpuBinding, fault_reason) == 160);
 };
 
+carrick_core_abi::shared_layout!(ShootdownRequest {
+    root,
+    mm_key,
+    owner_generation,
+    generation,
+    ack,
+    served
+});
+carrick_core_abi::shared_layout!(ShootdownMember {
+    revision,
+    root,
+    mm_key,
+    owner_generation,
+    running
+});
+carrick_core_abi::shared_layout!(ShootdownTable {
+    next_generation,
+    kick_checks,
+    fixture_arrived,
+    fixture_hold_ipi,
+    requests,
+    members
+});
+carrick_core_abi::shared_layout!(PublishedApicIds { entries });
+carrick_core_abi::shared_layout!(CpuBinding {
+    kernel_stack,
+    user_stack,
+    self_address,
+    task_address,
+    counters_address,
+    entry_kick,
+    return_kick,
+    entries,
+    publications,
+    completions,
+    captured_stack,
+    scheduler_witness,
+    cpu_slot,
+    tsc_hz,
+    wake_routes_address,
+    apic_timer_hz,
+    pending_irqs,
+    shootdown_table_address,
+    fault_active,
+    fault_frame,
+    fault_address,
+    fault_reason,
+    mm_owner_generation,
+    last_seen_generation,
+    file_region,
+    cr4_snapshot,
+    owed_resched,
+    icr_failing_since,
+});
+
+carrick_core_abi::admitted_layout! {
+    /// THE layout identity a CPL0 image embeds and the host admits (#3680):
+    /// the EL1 ABI records' hash, this image's per-CPU capacity, and every
+    /// record the host and the image share in the CPL0 metadata window. A
+    /// host accessor maps a shared record only when this type admits it, so
+    /// a record outside the identity does not compile; an image built with
+    /// another `CPL0_MAX_CPUS` carries another shootdown table, hence
+    /// another identity, and is refused before entry.
+    pub struct X86Cpl0SharedLayout = carrick_core_abi::fold_layout(
+        carrick_el1_abi::EL1_ABI_LAYOUT_HASH,
+        &[CPL0_MAX_CPUS as u64],
+    );
+    [
+        ShootdownTable,
+        ShootdownRequest,
+        ShootdownMember,
+        PublishedApicIds,
+        CpuBinding,
+        carrick_el1_abi::CurrentTask,
+        carrick_el1_abi::Counters,
+        carrick_el1_abi::ThreadControlSlot,
+        carrick_el1_abi::ThreadLifecyclePage,
+        carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>,
+    ]
+}
+
+/// The admitted layout identity of a CPL0 image built from this source.
+pub const X86_CPL0_LAYOUT_HASH: u64 =
+    <X86Cpl0SharedLayout as carrick_core_abi::SharedLayout>::LAYOUT_HASH;
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

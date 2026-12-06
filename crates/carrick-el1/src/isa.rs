@@ -190,6 +190,21 @@ pub mod x86_user_tables;
 #[path = "isa/x86/initial_mm.rs"]
 pub mod x86_initial_mm;
 
+// The CPL0 image's admitted layout identity (#3680), one source for the
+// image and the host's exec-build check: hosts outside the guest kernel's
+// own build compile the shared record definitions for it.
+#[cfg(all(target_arch = "x86_64", not(any(test, target_os = "none"))))]
+#[allow(dead_code)] // Only the layout identity is read on the host.
+#[path = "../../carrick-x86/src/cpl0_entry.rs"]
+mod x86_cpl0_host_entry;
+#[cfg(any(target_arch = "x86_64", test))]
+pub mod x86_cpl0_layout {
+    #[cfg(any(test, target_os = "none"))]
+    pub use super::native::{X86_CPL0_LAYOUT_HASH, X86Cpl0SharedLayout};
+    #[cfg(not(any(test, target_os = "none")))]
+    pub use super::x86_cpl0_host_entry::{X86_CPL0_LAYOUT_HASH, X86Cpl0SharedLayout};
+}
+
 // The x86 exec successor's staged build: one wire layout for the host's
 // encoder, the CPL0 adopter's build and the host's result check.
 #[cfg(any(target_arch = "x86_64", test))]
