@@ -2998,7 +2998,8 @@ fn rechecked_park_refuses_a_service_parked_or_host_requested_record_unchanged() 
     assert!(service.service_parked, "the service's park is untouched");
     assert_eq!(service.released.1, 0);
 
-    let requested = rechecked_park_under_a_held_editor(HeldEditorRecord::OwnsOperationHostRequested);
+    let requested =
+        rechecked_park_under_a_held_editor(HeldEditorRecord::OwnsOperationHostRequested);
     assert_eq!(requested.result, Err(ObjectWaitError::Occupied));
     let (claim, waiters, operation) = requested.parked;
     assert!(

@@ -4503,6 +4503,34 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         false
     }
 
+    /// [`Self::publish_retained_park`] for a record that is running, not one
+    /// a switch-in is still admitting (#3694,
+    /// [`object_wait::ObjectWaitGuard::park_running_retained_rechecked`]).
+    /// It leaves its CPU as a preempted thread does, so its handback gets
+    /// what [`Self::requeue_preempted`] stores: `Resumed`, unless a live
+    /// `Signal` or `Timeout` still belongs to the operation it holds. There
+    /// is no consumed wake to return: its switch-in committed long ago.
+    pub(crate) fn publish_running_retained_park(
+        &self,
+        record: RecordId,
+        seq: u32,
+        from: Claim,
+    ) -> bool {
+        if !matches!(from, Claim::OnCpu { .. }) {
+            return false;
+        }
+        let rec = self.record(record);
+        let keep_owner_handback = rec.has_object_operation()
+            && matches!(
+                Handback::from_raw(rec.raw_handback()),
+                Some(Handback::Signal | Handback::Timeout)
+            );
+        if !keep_owner_handback {
+            let _ = rec.store_owner_wake(Handback::Resumed, None);
+        }
+        self.publish_link_park(record, seq, from, None)
+    }
+
     /// [`Self::publish_object_park`] for a native service's link-only park
     /// ([`object_wait::ObjectWaitGuard::park_service_rechecked`]): the
     /// record keeps its owner's handback and deadline; a timed service arms
