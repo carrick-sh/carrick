@@ -5,7 +5,7 @@
 //! the binding and the exit service are doubles, so this runs on every host.
 
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 
 use carrick_abi::LinuxGuestAbi;
 use carrick_hal::carrier::{ArmCell, ArmedEntry, CarrierWatchdog, KickCustody};
@@ -77,11 +77,32 @@ fn taken(log: &Log) -> Vec<Event> {
     std::mem::take(&mut *log.lock().expect("probe log"))
 }
 
+#[derive(Default)]
+struct KickLatchState {
+    armed: bool,
+    kicked: bool,
+    arm_count: usize,
+    disarm_count: usize,
+}
+
 #[derive(Clone, Default)]
-struct ProbeKick;
+struct ProbeKick(Arc<(Mutex<KickLatchState>, Condvar)>);
+
+impl ProbeKick {
+    fn snapshot(&self) -> (bool, usize, usize) {
+        let state = self.0.0.lock().expect("probe kick latch");
+        (state.armed, state.arm_count, state.disarm_count)
+    }
+}
 
 impl carrick_hal::VcpuKickDyn for ProbeKick {
-    fn kick(&self) {}
+    fn kick(&self) {
+        let mut state = self.0.0.lock().expect("probe kick latch");
+        if state.armed {
+            state.kicked = true;
+            self.0.1.notify_all();
+        }
+    }
 }
 
 struct ProbeWatchdog;
@@ -98,8 +119,21 @@ impl CarrierWatchdog for ProbeWatchdog {
     }
 }
 
-/// A CPU that is never entered: these witnesses stop at load and save.
-struct ProbeCpu(ArmCell);
+/// A CPU with a real armed-kick latch: `run` blocks until a kick arrives
+/// while armed, so a kick sent before `arm_run_kick` is lost.
+struct ProbeCpu {
+    arm_cell: ArmCell,
+    fail_arm: bool,
+}
+
+impl ProbeCpu {
+    fn new() -> Self {
+        Self {
+            arm_cell: ArmCell::new(),
+            fail_arm: false,
+        }
+    }
+}
 
 impl CarrierCpu for ProbeCpu {
     type Image = ();
@@ -110,7 +144,7 @@ impl CarrierCpu for ProbeCpu {
     type Exit = ();
 
     fn for_current_thread_kick() -> ProbeKick {
-        ProbeKick
+        ProbeKick::default()
     }
     fn read_image(&self) -> Result<(), TrapError> {
         Ok(())
@@ -119,18 +153,45 @@ impl CarrierCpu for ProbeCpu {
         Ok(())
     }
     fn arm_cell(&self) -> &ArmCell {
-        &self.0
+        &self.arm_cell
     }
-    fn run(&mut self, _: ArmedEntry<'_, ProbeKick>) -> Result<(), TrapError> {
-        Err(TrapError::Hypervisor("the probe CPU has no guest".into()))
+    fn run(&mut self, entry: ArmedEntry<'_, ProbeKick>) -> Result<(), TrapError> {
+        let (lock, cvar) = &*entry.kick().0;
+        let mut state = lock.lock().expect("probe kick latch");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !state.kicked {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(TrapError::Hypervisor("lost wakeup in idle wait".into()));
+            }
+            let (guard, timeout) = cvar
+                .wait_timeout(state, remaining)
+                .expect("probe kick condvar");
+            state = guard;
+            if timeout.timed_out() && !state.kicked {
+                return Err(TrapError::Hypervisor("lost wakeup in idle wait".into()));
+            }
+        }
+        Ok(())
     }
     fn complete_pending_io(&mut self) -> Result<(), TrapError> {
         Ok(())
     }
-    fn arm_run_kick(&mut self, _: &ProbeKick, _: KickCustody) -> Result<(), TrapError> {
+    fn arm_run_kick(&mut self, kick: &ProbeKick, _: KickCustody) -> Result<(), TrapError> {
+        if self.fail_arm {
+            return Err(TrapError::Hypervisor("probe arm refused".into()));
+        }
+        let mut state = kick.0.0.lock().expect("probe kick latch");
+        state.armed = true;
+        state.kicked = false;
+        state.arm_count += 1;
         Ok(())
     }
-    fn disarm_run_kick(_: &ProbeKick, _: KickCustody) {}
+    fn disarm_run_kick(kick: &ProbeKick, _: KickCustody) {
+        let mut state = kick.0.0.lock().expect("probe kick latch");
+        state.armed = false;
+        state.disarm_count += 1;
+    }
     fn physical_slot(&self) -> Option<CpuId> {
         None
     }
@@ -154,6 +215,8 @@ struct ProbeSeat {
     hardware_drifted: bool,
     /// The EL1 zone slot this seat leases.
     zone: Option<carrick_el1_abi::SlotId>,
+    /// Whether this seat is a non-zone physical idle peer slot.
+    physical_idle: bool,
     /// What the next idle entry stops on; an unscripted entry is an error.
     idle: Option<ProbeIdle>,
 }
@@ -161,11 +224,15 @@ struct ProbeSeat {
 /// What an idle entry of the probe seat stopped on.
 enum ProbeIdle {
     Idle,
+    /// Enter `armed.run(&mut self.cpu)` and wait for a latched kick.
+    WaitForKick,
     Service,
     RootExit(
         carrick_sched_core::process::TerminationStatus,
         carrick_core_abi::ExecutionBinding,
     ),
+    /// Fail the idle entry so `wait_in_guest` returns `Err`.
+    Error,
 }
 
 /// A parked native service: it records the kernel the pool finished it with.
@@ -231,14 +298,22 @@ impl CarrierSeat for ProbeSeat {
         Ok(())
     }
     fn is_idle_peer_slot(&self) -> bool {
-        self.zone.is_some()
+        self.zone.is_some() || self.physical_idle
     }
     fn arm_idle_kick(&mut self, kick: &ProbeKick) -> Result<ArmedKick<ProbeCpu>, TrapError> {
         ArmedKick::arm(&mut self.cpu, kick)
     }
-    fn run_idle_peer(&mut self, _: &ArmedKick<ProbeCpu>) -> Result<ProbeIdle, TrapError> {
+    fn run_idle_peer(&mut self, armed: &ArmedKick<ProbeCpu>) -> Result<ProbeIdle, TrapError> {
         record(&self.log, Event::IdleEntered);
-        self.idle.take().map_or_else(no_guest, Ok)
+        match self.idle.take() {
+            Some(ProbeIdle::WaitForKick) => {
+                armed.run(&mut self.cpu)?;
+                Ok(ProbeIdle::Idle)
+            }
+            Some(ProbeIdle::Error) => Err(TrapError::Hypervisor("probe idle wait failed".into())),
+            Some(other) => Ok(other),
+            None => no_guest(),
+        }
     }
     fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
         self.zone
@@ -400,7 +475,8 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
         stopped: ProbeIdle,
     ) -> Result<IdleStop, TrapError> {
         match stopped {
-            ProbeIdle::Idle => Ok(IdleStop::Idle),
+            ProbeIdle::Idle | ProbeIdle::WaitForKick => Ok(IdleStop::Idle),
+            ProbeIdle::Error => no_guest(),
             ProbeIdle::Service => Ok(IdleStop::Service(Box::new(ProbeNative(Arc::clone(
                 &lane.seat().log,
             ))))),
@@ -488,14 +564,15 @@ fn executor_on(
     let executor = CarrierExecutor {
         lane: Lane {
             seat: ProbeSeat {
-                cpu: ProbeCpu(ArmCell::new()),
+                cpu: ProbeCpu::new(),
                 log: Arc::clone(log),
                 refused_asid: None,
                 hardware_drifted: false,
                 zone,
+                physical_idle: false,
                 idle,
             },
-            idle_kick: ProbeKick,
+            idle_kick: ProbeKick::default(),
             idle_armed: None,
             completed,
             loaded_exits: Arc::new(AtomicUsize::new(0)),
@@ -700,12 +777,15 @@ fn loaded_owner_refuses_a_task_identity_that_differs_only_in_its_top_bit() {
 }
 
 /// Publish one EL1 zone for this test and drive its slot 0, as the pool
-/// finds it: binds `$zone` and `$slot`.
+/// finds it: binds `$zone` and `$slot` (and optionally `$host_globals`).
 macro_rules! test_zone {
     ($zone:ident, $slot:ident) => {
+        test_zone!($zone, $slot, _host_globals);
+    };
+    ($zone:ident, $slot:ident, $host_globals:ident) => {
         let region = carrick_test_support::TestEl1Region::zeroed();
-        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
-        let _published = host_globals.publish_el1_region(region.as_ptr());
+        let $host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = $host_globals.publish_el1_region(region.as_ptr());
         let $zone = carrick_el1_abi::zone_tables().expect("the published zone");
         let $slot = carrick_el1_abi::SlotId::new(0);
         $zone.drive($slot, 1, &carrick_sched_core::OwedPasses::new());
@@ -775,6 +855,11 @@ fn zone_seat_claims_zone_work_published_between_the_scan_and_the_idle_enrollment
             executor.lane.idle_armed.is_none(),
             "a probe that takes work drops the idle arm"
         );
+        assert_eq!(
+            executor.lane.idle_kick.snapshot(),
+            (false, 1, 1),
+            "the consumed probe armed once and disarmed once"
+        );
         scheduler.settle_exited(running).unwrap();
     });
     executor.destroy().unwrap();
@@ -819,6 +904,11 @@ fn zone_seat_idle_entry_is_armed_and_settles_idle() {
     assert!(
         executor.lane.idle_armed.is_none(),
         "the idle arm does not outlive the guest wait"
+    );
+    assert_eq!(
+        executor.lane.idle_kick.snapshot(),
+        (false, 1, 1),
+        "the settled idle wait armed once and disarmed once"
     );
     executor.destroy().unwrap();
     scheduler.unregister_executor(&registration).unwrap();
@@ -944,4 +1034,430 @@ fn zone_seat_idle_root_exit_hands_the_terminal_to_the_exact_exiting_thread() {
         "the process crosses its terminal once"
     );
     executor.destroy().unwrap();
+}
+
+/// With the EL1 zone disabled (`el1_zone::zone() == None`), a zone seat does
+/// not have a physical idle lane: it must not enter `GuestIdleTarget::Physical`
+/// or `run_idle_peer`, and must park on and take from the host run queue
+/// instead. A non-zone physical idle peer seat still reports
+/// `has_physical_idle_lane() == true`.
+#[test]
+fn zone_seat_with_zone_disabled_parks_on_host_queue_instead_of_physical_idle() {
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    assert!(
+        carrick_kernel::el1_zone::zone().is_none(),
+        "this witness requires the EL1 zone to be disabled"
+    );
+    let (kernel, a) = bootstrap(23_598);
+    a.thread().set_affinity(CpuAffinity::all(1));
+    let partner = sibling(&kernel, &a, 23_599);
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let registration = scheduler.register_executor(kick.clone()).unwrap();
+    let origin = scheduler.register_executor(worker_kick()).unwrap();
+    let partner_authority = enqueue_root(&scheduler, &partner, publish(&partner, 0x7205));
+    scheduler
+        .settle_blocked(
+            scheduler.take(&origin).unwrap(),
+            carrick_kernel::kernel::objects::BlockedReason::HostWait,
+        )
+        .unwrap();
+    let generation = publish(&a, 0x7206);
+    let key = a.thread().key();
+
+    let log = Log::default();
+    let (mut executor, _completed) = executor_on(
+        Arc::clone(&scheduler),
+        &log,
+        Some(carrick_el1_abi::SlotId::new(0)),
+        Some(ProbeIdle::Idle),
+    );
+    let (mut physical_executor, _physical_completed) =
+        executor_on(Arc::clone(&scheduler), &Log::default(), None, None);
+    physical_executor.lane.seat.physical_idle = true;
+    assert!(
+        physical_executor.has_physical_idle_lane(),
+        "a physical idle peer without a zone slot keeps its physical idle lane"
+    );
+
+    let arrived = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    scheduler.install_pre_park_gate(Arc::clone(&arrived), Arc::clone(&resume));
+
+    let next = std::thread::scope(|scope| {
+        let poster_scheduler = Arc::clone(&scheduler);
+        let poster_arrived = Arc::clone(&arrived);
+        let poster_resume = Arc::clone(&resume);
+        let poster = scope.spawn(move || {
+            poster_arrived.wait();
+            poster_scheduler.make_runnable(key).unwrap();
+            poster_resume.wait();
+        });
+        let next = next_runnable(&scheduler, &mut executor, &registration, &kick);
+        poster.join().expect("poster thread finished");
+        next
+    });
+
+    assert!(
+        !taken(&log).contains(&Event::IdleEntered),
+        "a zone seat with the zone disabled must not enter run_idle_peer"
+    );
+    assert_eq!(
+        executor.lane.idle_kick.snapshot(),
+        (false, 0, 0),
+        "a zone seat with the zone disabled must not arm physical idle"
+    );
+    assert!(
+        !executor.has_physical_idle_lane(),
+        "a zone seat must not advertise a physical idle lane"
+    );
+    let running = next
+        .unwrap_or_else(|_| panic!("next_runnable failed on host queue"))
+        .expect("zone seat with zone disabled must take from the host run queue");
+    assert_eq!(running.thread_key(), key);
+    assert_eq!(running.generation(), generation);
+    scheduler.settle_exited(running).unwrap();
+    physical_executor.destroy().unwrap();
+    executor.destroy().unwrap();
+    scheduler.unregister_executor(&registration).unwrap();
+    scheduler.unregister_executor(&origin).unwrap();
+    drop(partner_authority);
+}
+
+/// Two live threads witness the arm-before-probe lost-wakeup ordering:
+/// thread 1 arms its idle entry before the final probe; thread 2 posts work
+/// through the scheduler inside the final probe's pre-park window (between
+/// arm and idle wait) using deterministic barriers. Because the entry was
+/// armed before the probe, the slot kicker latches on the armed CPU and
+/// `wait_in_guest` wakes immediately; a late arm after the probe loses the
+/// kick and times out.
+#[test]
+fn zone_seat_wakes_when_work_is_posted_between_arm_and_probe() {
+    test_zone!(zone, slot, host_globals);
+    let custody = host_globals.share();
+    let (kernel, target) = bootstrap(23_600);
+    target.thread().set_affinity(CpuAffinity::all(1));
+    let partner = sibling(&kernel, &target, 23_601);
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let destination = scheduler.register_executor(kick.clone()).unwrap();
+    let origin = scheduler.register_executor(worker_kick()).unwrap();
+    let partner_authority = enqueue_root(&scheduler, &partner, publish(&partner, 0x7207));
+    scheduler
+        .settle_blocked(
+            scheduler.take(&origin).unwrap(),
+            carrick_kernel::kernel::objects::BlockedReason::HostWait,
+        )
+        .unwrap();
+    let generation = publish(&target, 0x7208);
+    let target_key = target.thread().key();
+
+    let log = Log::default();
+    let (mut executor, _completed) = executor_on(
+        Arc::clone(&scheduler),
+        &log,
+        Some(slot),
+        Some(ProbeIdle::WaitForKick),
+    );
+    let idle_kick = executor.lane.idle_kick.clone();
+    let _slot_kicker = carrick_kernel::el1_zone::register_slot_kicker(Box::new(move |kicked| {
+        if kicked == slot {
+            carrick_hal::VcpuKickDyn::kick(&idle_kick);
+        }
+    }));
+
+    let arrived = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    {
+        let gate_scheduler = Arc::clone(&scheduler);
+        let gate_arrived = Arc::clone(&arrived);
+        let gate_resume = Arc::clone(&resume);
+        kick.install_before_guest_idle(move || {
+            gate_scheduler.install_pre_park_gate(gate_arrived, gate_resume);
+        });
+    }
+
+    std::thread::scope(|scope| {
+        let poster_scheduler = Arc::clone(&scheduler);
+        let poster_arrived = Arc::clone(&arrived);
+        let poster_resume = Arc::clone(&resume);
+        let poster = scope.spawn(move || {
+            crate::host_globals_tests::with_shared_test_zone(custody, zone, || {
+                poster_arrived.wait();
+                poster_scheduler.make_runnable(target_key).unwrap();
+                poster_resume.wait();
+            });
+        });
+
+        crate::host_globals_tests::with_shared_test_zone(custody, zone, || {
+            let first = next_runnable(&scheduler, &mut executor, &destination, &kick);
+            assert!(
+                matches!(first, Ok(None)),
+                "armed idle entry must wake on a kick posted before wait_in_guest: {:?}",
+                first.as_ref().err().map(|_| "lost wakeup or error")
+            );
+            assert!(
+                executor.lane.idle_armed.is_none(),
+                "the idle arm is dropped after waking"
+            );
+            assert_eq!(
+                executor.lane.idle_kick.snapshot(),
+                (false, 1, 1),
+                "idle wait armed once and disarmed once"
+            );
+            let events = taken(&log);
+            assert!(
+                events.contains(&Event::IdleEntered),
+                "the idler entered wait_in_guest and woke from its latched kick"
+            );
+
+            let second = next_runnable(&scheduler, &mut executor, &destination, &kick)
+                .unwrap_or_else(|_| panic!("second next_runnable after wake"));
+            let running = second.expect("the woken idler claims the posted thread");
+            assert_eq!(running.thread_key(), target_key);
+            assert_eq!(running.generation(), generation);
+            scheduler.settle_exited(running).unwrap();
+        });
+
+        poster.join().expect("poster thread finished");
+    });
+
+    executor.destroy().unwrap();
+    scheduler.unregister_executor(&destination).unwrap();
+    scheduler.unregister_executor(&origin).unwrap();
+    drop(partner_authority);
+}
+
+/// Every exit path after `arm_guest_idle` in `next_runnable`'s zone branch
+/// leaves the idle kick disarmed and its `ArmCell` reusable:
+/// 1. `arm_guest_idle` returns `Err` (no arm left live, `ArmCell` released).
+/// 2. `probe_zone_runnable` returns `Err` (disarms before returning error).
+/// 3. `kick.is_shutdown_interrupted()` is true (disarms before falling back to
+///    `scheduler.take`).
+/// 4. `wait_in_guest` returns `Err` (both a direct idle error and an unsettled
+///    zone slot refused by `SettledIdleSlot::admit`).
+#[test]
+fn zone_seat_disarms_idle_kick_on_every_exit_path() {
+    // 1. `arm_guest_idle` returns `Err`.
+    {
+        test_zone!(zone, slot);
+        let (kernel, _root) = bootstrap(23_602);
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let kick = worker_kick();
+        let registration = scheduler.register_executor(kick.clone()).unwrap();
+        let log = Log::default();
+        let (mut executor, _completed) = executor_on(
+            Arc::clone(&scheduler),
+            &log,
+            Some(slot),
+            Some(ProbeIdle::Idle),
+        );
+        executor.lane.seat.cpu.fail_arm = true;
+        crate::host_globals_tests::with_test_zone(zone, || {
+            let next = next_runnable(&scheduler, &mut executor, &registration, &kick);
+            assert!(
+                matches!(next, Err(super::super::NextError::Fatal(_))),
+                "a refused arm must fail next_runnable"
+            );
+        });
+        assert!(executor.lane.idle_armed.is_none());
+        assert_eq!(executor.lane.idle_kick.snapshot(), (false, 0, 0));
+        assert!(taken(&log).is_empty());
+        // `ArmCell` was released on the arm error, so a later arm succeeds.
+        executor.lane.seat.cpu.fail_arm = false;
+        executor
+            .arm_guest_idle()
+            .expect("ArmCell must be released after arm failure");
+        executor.disarm_guest_idle();
+        assert_eq!(executor.lane.idle_kick.snapshot(), (false, 1, 1));
+        executor.destroy().unwrap();
+        scheduler.unregister_executor(&registration).unwrap();
+    }
+
+    // 2. `probe_zone_runnable` returns `Err` (scheduler shut down before second probe).
+    {
+        test_zone!(zone, slot);
+        let (kernel, _root) = bootstrap(23_603);
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let kick = worker_kick();
+        let registration = scheduler.register_executor(kick.clone()).unwrap();
+        let log = Log::default();
+        let (mut executor, _completed) = executor_on(
+            Arc::clone(&scheduler),
+            &log,
+            Some(slot),
+            Some(ProbeIdle::Idle),
+        );
+        let shutdown_scheduler = Arc::clone(&scheduler);
+        kick.install_before_guest_idle(move || {
+            shutdown_scheduler.close();
+        });
+        crate::host_globals_tests::with_test_zone(zone, || {
+            let next = next_runnable(&scheduler, &mut executor, &registration, &kick);
+            assert!(
+                matches!(
+                    next,
+                    Err(super::super::NextError::Queue(
+                        carrick_kernel::kernel::RunQueueError::Closed
+                    ))
+                ),
+                "a close during the second probe must return Queue(Closed)"
+            );
+        });
+        assert!(
+            executor.lane.idle_armed.is_none(),
+            "probe_zone_runnable Err must disarm the idle kick"
+        );
+        assert_eq!(executor.lane.idle_kick.snapshot(), (false, 1, 1));
+        assert!(!taken(&log).contains(&Event::IdleEntered));
+        executor.destroy().unwrap();
+        scheduler.unregister_executor(&registration).unwrap();
+    }
+
+    // 3. `kick.is_shutdown_interrupted()` returns `true` after second probe.
+    {
+        test_zone!(zone, slot, host_globals);
+        let custody = host_globals.share();
+        let (kernel, target) = bootstrap(23_604);
+        target.thread().set_affinity(CpuAffinity::all(1));
+        let partner = sibling(&kernel, &target, 23_605);
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let kick = worker_kick();
+        let registration = scheduler.register_executor(kick.clone()).unwrap();
+        let origin = scheduler.register_executor(worker_kick()).unwrap();
+        let partner_authority = enqueue_root(&scheduler, &partner, publish(&partner, 0x7209));
+        scheduler
+            .settle_blocked(
+                scheduler.take(&origin).unwrap(),
+                carrick_kernel::kernel::objects::BlockedReason::HostWait,
+            )
+            .unwrap();
+        let generation = publish(&target, 0x720a);
+        let target_key = target.thread().key();
+
+        let log = Log::default();
+        let (mut executor, _completed) = executor_on(
+            Arc::clone(&scheduler),
+            &log,
+            Some(slot),
+            Some(ProbeIdle::Idle),
+        );
+        let arrived = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        {
+            let gate_scheduler = Arc::clone(&scheduler);
+            let gate_arrived = Arc::clone(&arrived);
+            let gate_resume = Arc::clone(&resume);
+            kick.install_before_guest_idle(move || {
+                gate_scheduler.install_pre_park_gate(gate_arrived, gate_resume);
+            });
+        }
+        std::thread::scope(|scope| {
+            let interrupter_scheduler = Arc::clone(&scheduler);
+            let interrupter_kick = Arc::clone(&kick);
+            let interrupter_arrived = Arc::clone(&arrived);
+            let interrupter_resume = Arc::clone(&resume);
+            let interrupter = scope.spawn(move || {
+                crate::host_globals_tests::with_shared_test_zone(custody, zone, || {
+                    interrupter_arrived.wait();
+                    interrupter_kick.interrupt_for_shutdown();
+                    interrupter_scheduler.make_runnable(target_key).unwrap();
+                    interrupter_resume.wait();
+                });
+            });
+            crate::host_globals_tests::with_shared_test_zone(custody, zone, || {
+                let next = next_runnable(&scheduler, &mut executor, &registration, &kick)
+                    .unwrap_or_else(|_| panic!("shutdown-interrupted take failed"));
+                let running = next.expect("shutdown-interrupted fallback takes from host queue");
+                assert_eq!(running.thread_key(), target_key);
+                assert_eq!(running.generation(), generation);
+                scheduler.settle_exited(running).unwrap();
+            });
+            interrupter.join().expect("interrupter thread finished");
+        });
+        assert!(
+            executor.lane.idle_armed.is_none(),
+            "shutdown-interrupted branch must disarm the idle kick"
+        );
+        assert_eq!(executor.lane.idle_kick.snapshot(), (false, 1, 1));
+        assert!(!taken(&log).contains(&Event::IdleEntered));
+        executor.destroy().unwrap();
+        scheduler.unregister_executor(&registration).unwrap();
+        scheduler.unregister_executor(&origin).unwrap();
+        drop(partner_authority);
+    }
+
+    // 4a. `wait_in_guest` returns `Err` (direct idle entry error).
+    {
+        test_zone!(zone, slot);
+        let (kernel, _root) = bootstrap(23_606);
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let kick = worker_kick();
+        let registration = scheduler.register_executor(kick.clone()).unwrap();
+        let log = Log::default();
+        let (mut executor, _completed) = executor_on(
+            Arc::clone(&scheduler),
+            &log,
+            Some(slot),
+            Some(ProbeIdle::Error),
+        );
+        crate::host_globals_tests::with_test_zone(zone, || {
+            let next = next_runnable(&scheduler, &mut executor, &registration, &kick);
+            assert!(
+                matches!(next, Err(super::super::NextError::Fatal(_))),
+                "wait_in_guest error must surface as Fatal"
+            );
+        });
+        assert!(
+            executor.lane.idle_armed.is_none(),
+            "wait_in_guest Err must disarm the idle kick"
+        );
+        assert_eq!(executor.lane.idle_kick.snapshot(), (false, 1, 1));
+        assert!(taken(&log).contains(&Event::IdleEntered));
+        executor.destroy().unwrap();
+        scheduler.unregister_executor(&registration).unwrap();
+    }
+
+    // 4b. `wait_in_guest` returns `Err` because `SettledIdleSlot::admit`
+    // refuses a zone slot that still names an installed address space.
+    {
+        test_zone!(zone, slot);
+        let (kernel, root) = bootstrap(23_607);
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let kick = worker_kick();
+        let registration = scheduler.register_executor(kick.clone()).unwrap();
+        zone.occupancy
+            .install(
+                carrick_sched_core::ExecutionSlot::zone(slot),
+                root.shared().mm().id().address_space(),
+            )
+            .unwrap();
+        let log = Log::default();
+        let (mut executor, _completed) = executor_on(
+            Arc::clone(&scheduler),
+            &log,
+            Some(slot),
+            Some(ProbeIdle::Idle),
+        );
+        crate::host_globals_tests::with_test_zone(zone, || {
+            let next = next_runnable(&scheduler, &mut executor, &registration, &kick);
+            match next {
+                Err(super::super::NextError::Fatal(message)) => assert!(
+                    message.contains("still names address space"),
+                    "unexpected refusal message: {message}"
+                ),
+                other => panic!(
+                    "an unsettled zone slot must be refused: {:?}",
+                    other.is_ok()
+                ),
+            }
+        });
+        assert!(
+            executor.lane.idle_armed.is_none(),
+            "unsettled idle refusal must disarm the idle kick"
+        );
+        assert_eq!(executor.lane.idle_kick.snapshot(), (false, 1, 1));
+        executor.destroy().unwrap();
+        scheduler.unregister_executor(&registration).unwrap();
+    }
 }
