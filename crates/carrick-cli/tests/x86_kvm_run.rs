@@ -2744,6 +2744,96 @@ fn mounted_static_x86_thread_vfork_exec_matches_native() {
     threads_vfork_exec_matches_native(&["-DWORKERS=0"], "thread-vfork-exec");
 }
 
+/// #3680: the vfork/exec fixture on carriers of `cpus` CPUs, set through the
+/// one neutral topology source (`CARRICK_EXPOSED_CPUS`), so the witness does
+/// not depend on the host's CPU count. Every non-boot CPU is an idle peer.
+fn threads_vfork_exec_matches_native_on_cpus(flags: &[&str], run_id: &str, cpus: &[u32]) {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join(run_id);
+    let mut all = vec![
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-O1",
+    ];
+    all.extend_from_slice(flags);
+    compile_assembly_with_flags("x86_threads_vfork_exec.c", &elf, &all);
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native threads-vfork-exec oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"ok=16\n", "native oracle");
+    for &count in cpus {
+        let run_dir = dir.path().join(format!("run-{count}"));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let label = format!("{run_id}-{count}cpu");
+        let (mut command, _scope) = mounted_run_command(
+            &elf,
+            &label,
+            false,
+            &empty_image_archive(),
+            None,
+            &[],
+            &run_dir,
+        );
+        command.env("CARRICK_EXPOSED_CPUS", count.to_string());
+        let mut child = command.spawn().expect("spawn x86_threads_vfork_exec");
+        assert!(
+            child
+                .wait_timeout(Duration::from_secs(30))
+                .expect("wait for x86_threads_vfork_exec")
+                .is_some(),
+            "cpus={count}: x86_threads_vfork_exec timed out after 30s"
+        );
+        let guest = child
+            .wait_with_output()
+            .expect("collect x86_threads_vfork_exec output");
+        assert_eq!(
+            (guest.status.code(), guest.stdout.as_slice()),
+            (native.status.code(), native.stdout.as_slice()),
+            "cpus={count}: stdout={} stderr={}",
+            String::from_utf8_lossy(&guest.stdout),
+            String::from_utf8_lossy(&guest.stderr),
+        );
+    }
+}
+
+/// #3680: the root's vfork and exec on carriers of three, four and eight
+/// CPUs.
+#[test]
+fn mounted_static_x86_root_vfork_exec_matches_native_on_three_or_more_cpus() {
+    threads_vfork_exec_matches_native_on_cpus(
+        &["-DWORKERS=0", "-DFROM_MAIN"],
+        "root-vfork-exec",
+        &[3, 4, 8],
+    );
+}
+
+/// #3680: a second thread's vfork and exec on carriers of three, four and
+/// eight CPUs. A file-backed fault an idle peer above CPU 1 stops on was
+/// served as CPU 1's: the host paired CPU 1's `CurrentTask` and binding with
+/// the stopped CPU's live root, and the carrier died with `stopped forward
+/// execution mismatch` (executor worker index 2 on a 4-CPU carrier).
+#[test]
+fn mounted_static_x86_thread_vfork_exec_matches_native_on_three_or_more_cpus() {
+    threads_vfork_exec_matches_native_on_cpus(&["-DWORKERS=0"], "thread-vfork-exec", &[3, 4, 8]);
+}
+
+/// #3680: four siblings `pread` a host file into fresh maps beside a
+/// vforking thread on carriers of three, four and eight CPUs; the reads'
+/// file-backed faults land on idle peers above CPU 1.
+#[test]
+fn mounted_static_x86_host_file_reads_beside_a_vfork_on_three_or_more_cpus() {
+    threads_vfork_exec_matches_native_on_cpus(
+        &["-DREADERS"],
+        "threads-vfork-exec-readers",
+        &[3, 4, 8],
+    );
+}
+
 /// A fifth thread vforks while four siblings map, touch and unmap memory.
 /// On main a sibling's memory edit answers wrongly (99), or the carrier
 /// dies (an unregistered forward CR3).
