@@ -501,6 +501,7 @@ fn draft_pr_runs_cheap_linux_checks_and_its_ci_ok_cannot_land() {
       "portable": { "result": "success" },
       "loom": { "result": "success" },
       "x86-host-tests": { "result": "success" },
+      "x86-soft-tests": { "result": "success" },
       "linux-doc": { "result": "success" },
       "macos-authority": { "result": "skipped" },
       "macos-clippy": { "result": "skipped" },
@@ -557,6 +558,7 @@ fn draft_pr_runs_cheap_linux_checks_and_its_ci_ok_cannot_land() {
         "portable",
         "loom",
         "x86-host-tests",
+        "x86-soft-tests",
         "linux-doc",
         "kernel-linux-native",
         "cross-check-freebsd",
@@ -594,6 +596,7 @@ const DRAFT_JOBS: &[&str] = &[
     "portable",
     "loom",
     "x86-host-tests",
+    "x86-soft-tests",
     "linux-doc",
     "kernel-linux-native",
     "cross-check-freebsd",
@@ -1655,6 +1658,7 @@ fn ci_results_rejects_a_needed_linux_unit_lane_job_that_is_not_green() {
       "portable": { "result": "success" },
       "loom": { "result": "success" },
       "x86-host-tests": { "result": "success" },
+      "x86-soft-tests": { "result": "success" },
       "linux-doc": { "result": "success" },
       "linux-unit-arm": { "result": "success" },
       "linux-unit-x86": { "result": "success" },
@@ -1687,6 +1691,7 @@ fn ci_results_rejects_a_needed_linux_unit_lane_job_that_is_not_green() {
                 "portable"
                     | "loom"
                     | "x86-host-tests"
+                    | "x86-soft-tests"
                     | "linux-doc"
                     | "linux-unit-arm"
                     | "linux-unit-x86"
