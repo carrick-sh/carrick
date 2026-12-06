@@ -35,10 +35,12 @@ fn only_trusted_warmer_publishes_bounded_shared_compiler_caches() {
                 } else {
                     assert_eq!(step["with"]["save-if"].as_bool(), Some(false), "{job:?}");
                 }
-                assert!(step["with"]["shared-key"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("-v2"));
+                assert!(
+                    step["with"]["shared-key"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("-v2")
+                );
                 assert!(step["with"]["cache-directories"].is_badvalue());
                 assert_eq!(
                     step["with"]["cache-targets"].as_bool(),
@@ -49,10 +51,12 @@ fn only_trusted_warmer_publishes_bounded_shared_compiler_caches() {
                 .as_str()
                 .is_some_and(|k| k.starts_with("sccache-"))
             {
-                assert!(step["with"]["key"]
-                    .as_str()
-                    .unwrap()
-                    .contains("hashFiles('Cargo.lock', 'rust-toolchain.toml')"));
+                assert!(
+                    step["with"]["key"]
+                        .as_str()
+                        .unwrap()
+                        .contains("hashFiles('Cargo.lock', 'rust-toolchain.toml')")
+                );
                 let key = step["with"]["key"].as_str().unwrap();
                 assert!(key.ends_with("-${{ github.run_id }}"));
                 if action.starts_with("actions/cache/save@") {
@@ -84,9 +88,11 @@ fn only_trusted_warmer_publishes_bounded_shared_compiler_caches() {
     assert!(condition.contains("refs/heads/main"));
     let families = warmer["strategy"]["matrix"]["include"].as_vec().unwrap();
     assert_eq!(families.len(), 3);
-    assert!(families
-        .iter()
-        .all(|f| !f["runner"].as_str().unwrap().contains("self-hosted")));
+    assert!(
+        families
+            .iter()
+            .all(|f| !f["runner"].as_str().unwrap().contains("self-hosted"))
+    );
 }
 
 #[test]
@@ -142,9 +148,11 @@ fn cross_toolchain_installs_restore_their_package_cache_first() {
                 "{choose}"
             );
             let save = &steps[index + 2];
-            assert!(save["uses"]
-                .as_str()
-                .is_some_and(|uses| uses.starts_with("actions/cache/save@")));
+            assert!(
+                save["uses"]
+                    .as_str()
+                    .is_some_and(|uses| uses.starts_with("actions/cache/save@"))
+            );
             // Trusted main runs retain partial installs; PR/queue readers never publish.
             let condition = save["if"].as_str().unwrap();
             assert!(condition.contains("!cancelled()"));
@@ -247,22 +255,28 @@ fn linux_test_consumers_share_one_artifact_and_clippy_union() {
     let docs = yaml_rust2::YamlLoader::load_from_str(&text).unwrap();
     assert_eq!(docs[0]["env"]["CARGO_INCREMENTAL"].as_str(), Some("0"));
     let jobs = &docs[0]["jobs"];
-    assert!(jobs["xtask-tests-build"]["steps"]
-        .as_vec()
-        .unwrap()
-        .iter()
-        .any(|s| s["run"].as_str() == Some("just ci-build-xtask-tests")));
+    assert!(
+        jobs["xtask-tests-build"]["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .any(|s| s["run"].as_str() == Some("just ci-build-xtask-tests"))
+    );
     for job in ["lint-gates", "lint-domains", "portable"] {
-        assert!(jobs[job]["needs"]
-            .as_vec()
-            .unwrap()
-            .iter()
-            .any(|n| n.as_str() == Some("xtask-tests-build")));
-        assert!(jobs[job]["steps"]
-            .as_vec()
-            .unwrap()
-            .iter()
-            .any(|s| s["with"]["name"].as_str() == Some("xtask-tests-linux-x64")));
+        assert!(
+            jobs[job]["needs"]
+                .as_vec()
+                .unwrap()
+                .iter()
+                .any(|n| n.as_str() == Some("xtask-tests-build"))
+        );
+        assert!(
+            jobs[job]["steps"]
+                .as_vec()
+                .unwrap()
+                .iter()
+                .any(|s| s["with"]["name"].as_str() == Some("xtask-tests-linux-x64"))
+        );
     }
     let changes = &jobs["changes"];
     assert!(
@@ -274,18 +288,24 @@ fn linux_test_consumers_share_one_artifact_and_clippy_union() {
             .as_str()
             .is_some_and(|action| action.starts_with("actions/download-artifact@"))
     }));
-    assert!(!changes["steps"]
-        .as_vec()
-        .unwrap()
-        .iter()
-        .any(|s| s["run"].as_str() == Some("just ci-prebuild-xtask")));
+    assert!(
+        !changes["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .any(|s| s["run"].as_str() == Some("just ci-prebuild-xtask"))
+    );
     let steps = jobs["lint-clippy"]["steps"].as_vec().unwrap();
-    assert!(steps
-        .iter()
-        .any(|s| s["run"].as_str() == Some("just clippy")));
-    assert!(!steps
-        .iter()
-        .any(|s| s["run"].as_str() == Some("just clippy-linux")));
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["run"].as_str() == Some("just clippy"))
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s["run"].as_str() == Some("just clippy-linux"))
+    );
 }
 
 #[test]
@@ -778,10 +798,12 @@ fn r2_reader_credentials_reach_only_hosted_compiling_jobs() {
         assert!(workflow["jobs"][job]["env"]["AWS_ACCESS_KEY_ID"].is_badvalue());
     }
     // The self-hosted runner choice still lives in one place.
-    assert!(workflow["jobs"]["changes"]["outputs"]["macos_runner"]
-        .as_str()
-        .unwrap()
-        .ends_with("|| '\"macos-15\"' }}"));
+    assert!(
+        workflow["jobs"]["changes"]["outputs"]["macos_runner"]
+            .as_str()
+            .unwrap()
+            .ends_with("|| '\"macos-15\"' }}")
+    );
 }
 
 /// Every R2 reader starts its server once sccache is installed and the
@@ -1161,13 +1183,15 @@ fn main() {
 "#,
     )
     .unwrap();
-    assert!(std::process::Command::new("rustc")
-        .arg(&source)
-        .arg("-o")
-        .arg(&fake)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        std::process::Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&fake)
+            .status()
+            .unwrap()
+            .success()
+    );
     let socket = dir.path().join("job.sock");
     let spawn = || {
         std::process::Command::new(root.join("scripts/ci/compiler-cache-start-local.sh"))
@@ -1226,11 +1250,11 @@ fn cargo_registry_cache_is_keyed_on_all_lockfiles_and_published_by_cache_warm() 
     );
     assert!(
         action_steps.iter().all(|step| {
-            !step["uses"].as_str().is_some_and(|uses| {
-                uses.starts_with("actions/cache/save@") || uses.starts_with("actions/cache@")
-            })
+            !step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/cache@"))
         }),
-        "prepare-cargo is a reader and must never save caches"
+        "prepare-cargo must use explicit restore/save actions, never actions/cache@"
     );
 
     let restore = &action_steps[restore_index];
@@ -1266,58 +1290,54 @@ fn cargo_registry_cache_is_keyed_on_all_lockfiles_and_published_by_cache_warm() 
         "prepare-cargo must not disable Cargo network retries"
     );
 
-    let ci_text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let ci = &yaml_rust2::YamlLoader::load_from_str(&ci_text).unwrap()[0];
-    let warm_steps = ci["jobs"]["cache-warm"]["steps"].as_vec().unwrap();
-    let warm_prepare_index = warm_steps
-        .iter()
-        .position(|step| step["uses"].as_str() == Some("./.github/actions/prepare-cargo"))
-        .expect("cache-warm must run prepare-cargo to prefetch every lockfile");
-    let warm_save_index = warm_steps
+    let save_index = action_steps
         .iter()
         .position(|step| {
             step["uses"]
                 .as_str()
                 .is_some_and(|uses| uses.starts_with("actions/cache/save@"))
-                && step["with"]["key"]
-                    .as_str()
-                    .is_some_and(|key| key.starts_with("cargo-registry-v1-"))
         })
-        .expect("cache-warm must publish the shared Cargo registry cache");
+        .expect(
+            "prepare-cargo must publish the shared Cargo registry cache from trusted cache-warm",
+        );
     assert!(
-        warm_prepare_index < warm_save_index,
-        "cache-warm must prefetch all lockfiles before saving the registry cache"
+        fetch_index < save_index,
+        "prepare-cargo must prefetch all lockfiles before saving the registry cache"
     );
-    let warm_save = &warm_steps[warm_save_index];
+    let save = &action_steps[save_index];
     assert_eq!(
-        warm_save["with"]["key"].as_str(),
+        save["with"]["key"].as_str(),
         Some(restore_key),
-        "cache-warm save key must match prepare-cargo restore key"
+        "save key must match restore key"
     );
-    let warm_save_path = warm_save["with"]["path"].as_str().unwrap();
-    assert!(
-        warm_save_path.contains("/registry/cache"),
-        "{warm_save_path}"
+    assert_eq!(
+        save["with"]["path"].as_str(),
+        Some(restore_path),
+        "save path must match restore path"
     );
-    assert!(
-        warm_save_path.contains("/registry/index"),
-        "{warm_save_path}"
-    );
-    let warm_save_if = warm_save["if"].as_str().unwrap();
-    assert!(warm_save_if.contains("linux-x64"), "{warm_save_if}");
-    assert!(
-        warm_save_if.contains("registry-cache-hit != 'true'"),
-        "{warm_save_if}"
-    );
+    let save_if = save["if"].as_str().unwrap();
+    for required_guard in [
+        "refs/heads/main",
+        "'schedule'",
+        "'workflow_dispatch'",
+        "github.job == 'cache-warm'",
+        "runner.os == 'Linux'",
+        "runner.arch == 'X64'",
+        "steps.registry-cache.outputs.cache-hit != 'true'",
+    ] {
+        assert!(
+            save_if.contains(required_guard),
+            "save step must be gated on {required_guard}: {save_if}"
+        );
+    }
 
-    let kr_text =
-        std::fs::read_to_string(root.join(".github/workflows/kernel-runtime.yml")).unwrap();
+    let ci_text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    let ci = &yaml_rust2::YamlLoader::load_from_str(&ci_text).unwrap()[0];
+    let warm_steps = ci["jobs"]["cache-warm"]["steps"].as_vec().unwrap();
     assert!(
-        !ci_text.contains("CARGO_NET_RETRY=0"),
-        "ci.yml must not disable Cargo network retries during cache preparation"
-    );
-    assert!(
-        !kr_text.contains("CARGO_NET_RETRY=0"),
-        "kernel-runtime.yml must not disable Cargo network retries during cache preparation"
+        warm_steps
+            .iter()
+            .any(|step| step["uses"].as_str() == Some("./.github/actions/prepare-cargo")),
+        "cache-warm must run prepare-cargo to prefetch and publish the registry cache"
     );
 }

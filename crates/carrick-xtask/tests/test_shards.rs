@@ -114,9 +114,11 @@ fn every_shard_is_required_in_hosted_ci_and_union_check_runs_on_linux() {
             .collect();
         assert!(!job_shards.is_empty(), "{job} must run unit shards");
         macos_shards.extend(job_shards);
-        assert!(steps
-            .iter()
-            .any(|s| s["with"]["shared-key"].as_str() == Some("${{ github.job }}-debug-v2")));
+        assert!(
+            steps
+                .iter()
+                .any(|s| s["with"]["shared-key"].as_str() == Some("${{ github.job }}-debug-v2"))
+        );
     }
     macos_shards.sort();
     assert_eq!(
@@ -218,18 +220,22 @@ fn every_shard_is_required_in_hosted_ci_and_union_check_runs_on_linux() {
             .any(|s| s["run"].as_str() == Some("just check-test-shards")),
         "{job} must check both hosts' shard unions"
     );
-    assert!(!jobs["macos-clippy"]["steps"]
-        .as_vec()
-        .unwrap()
-        .iter()
-        .any(|s| s["run"]
-            .as_str()
-            .is_some_and(|r| r.contains("check-test-shards"))));
-    assert!(!jobs["lint-domains"]["steps"]
-        .as_vec()
-        .unwrap()
-        .iter()
-        .any(|s| s["run"].as_str() == Some("just check-test-shards")));
+    assert!(
+        !jobs["macos-clippy"]["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .any(|s| s["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("check-test-shards")))
+    );
+    assert!(
+        !jobs["lint-domains"]["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .any(|s| s["run"].as_str() == Some("just check-test-shards"))
+    );
     assert!(
         needs.iter().any(|v| v.as_str() == Some("lint-gates")),
         "ci-ok must require lint-gates"
@@ -496,12 +502,14 @@ fn cache_preparation_failure_is_infrastructure_and_offline_gate_never_fetches() 
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CALL_LOG\"\necho 'missing registry cache' >&2\nexit 101\n",
     );
     // The fixture-only fake repository needs a real index for --prepare's scan.
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .arg(&root)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts/check-fixture-lockfiles.sh");
     let path = std::env::join_paths(
@@ -525,15 +533,19 @@ fn cache_preparation_failure_is_infrastructure_and_offline_gate_never_fetches() 
     };
     let preparation = run(true);
     assert_eq!(preparation.status.code(), Some(75));
-    assert!(String::from_utf8_lossy(&preparation.stderr).contains("::error title=Infrastructure::"));
+    assert!(
+        String::from_utf8_lossy(&preparation.stderr).contains("::error title=Infrastructure::")
+    );
     let calls = std::fs::read_to_string(&log).unwrap();
     // 1 offline attempt + 3 bounded online attempts (default max attempts).
     assert_eq!(calls.lines().count(), 4);
-    assert!(calls
-        .lines()
-        .next()
-        .unwrap()
-        .starts_with("fetch --locked --offline"));
+    assert!(
+        calls
+            .lines()
+            .next()
+            .unwrap()
+            .starts_with("fetch --locked --offline")
+    );
     for attempt in calls.lines().skip(1) {
         assert!(attempt.starts_with("fetch --locked --manifest-path"));
     }
@@ -565,12 +577,14 @@ fn cache_preparation_repairs_missing_fixture_crate_and_tolerates_transient_timeo
         &["add", "."][..],
         &["commit", "-q", "-m", "init"][..],
     ] {
-        assert!(Command::new("git")
-            .current_dir(&root)
-            .args(args)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     let bin = dir.path().join("bin");
@@ -690,8 +704,10 @@ fn fixture_lockfile_gate_rejects_missing_nested_lock_before_cargo() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("missing lockfile:"));
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("crates/backend/fixtures/probe/Cargo.toml"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("crates/backend/fixtures/probe/Cargo.toml")
+    );
 }
 
 /// Every `rust-toolchain.toml` target installs on every host, the Mac gate
