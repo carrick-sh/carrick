@@ -462,8 +462,3 @@ pr = 3598
 test = "carrick_vmm_kvm::cpl0_boot::root_exit_validation_tests::invalid_signal_root_exits_are_typed_run_failures"
 reason = "#1486 (PR #3604, commit ef673f172): `InitialProcessExit`, `initial_process_exit`, and this unit test moved verbatim from `carrick-vmm-kvm` into `carrick-runtime` so KVM and SoftX86 share the production CPL0 carrier surface while keeping `carrick-x86-cpl0-host` personality-neutral; the unchanged witness runs on the Linux host unit lane at `carrick_runtime::vcpu_loop::executor::cpl0::root_exit_validation_tests::invalid_signal_root_exits_are_typed_run_failures`."
 pr = 3604
-
-[[retired]]
-test = "carrick_vmm_kvm::trap_engine::execve_tests::kvm_el1_boot_publishes_a_three_cpu_stamped_topology"
-reason = "fixture R1"
-pr = 9999
