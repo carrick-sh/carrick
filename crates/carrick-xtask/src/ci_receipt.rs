@@ -1518,7 +1518,7 @@ fn lib_bin_name(manifest: &toml::Value) -> Option<String> {
 }
 
 /// Whether `lane` is graded by any per-SHA receipt gate (`kvm`, `signed-hvf`,
-/// `signed-cli`, `host`, `integration`). `manual`, `soft-x86`, and unknown
+/// `signed-cli`, `host`, `integration`). `manual`, `soft-x86`, `soft-a64` and unknown
 /// candidate-defined lanes are not receipt-graded.
 pub fn is_receipt_graded_lane(lane: &str) -> bool {
     matches!(
@@ -1567,6 +1567,10 @@ fn binary_runs_in_receipt_lane(
             // `soft-x86` runs under `just test-soft-x86` and is not a
             // per-SHA receipt lane (#1486, #3664).
             "soft-x86" => false,
+            // `soft-a64` runs under `just test-soft-a64-runtime` on a hosted
+            // Linux arm64 runner (`soft-a64-dispatch.yml`, #3711); no per-SHA
+            // receipt profile runs it.
+            "soft-a64" => false,
             // A lane the candidate registers and this (baseline) build does
             // not (#3664): no receipt this build grades runs it, as with
             // `manual`. A lane registered here but missing from this match
@@ -3803,7 +3807,7 @@ mod receipt_lane_tests {
                 lane.name
             );
             let graded = is_receipt_graded_lane(lane.name);
-            let expected_graded = !matches!(lane.name, "manual" | "soft-x86");
+            let expected_graded = !matches!(lane.name, "manual" | "soft-x86" | "soft-a64");
             assert_eq!(
                 graded, expected_graded,
                 "is_receipt_graded_lane disagrees with binary_runs_in_receipt_lane for `{}`",
