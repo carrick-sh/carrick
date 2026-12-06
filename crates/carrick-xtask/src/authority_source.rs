@@ -3102,13 +3102,13 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 else {
                     continue;
                 };
-                let mut candidates: Vec<String> = self
+                let mut candidates: Vec<(String, BTreeSet<String>)> = self
                     .glob_imports
                     .iter()
                     .filter(|(import_scope, _)| {
                         scope == *import_scope || scope.starts_with(&format!("{import_scope}::"))
                     })
-                    .map(|(_, module)| module.clone())
+                    .map(|(_, module)| (module.clone(), BTreeSet::new()))
                     .collect();
                 if path.segments.len() > 1 {
                     let module = path
@@ -3119,12 +3119,12 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                         .collect::<Vec<_>>()
                         .join("::");
                     let (module, _) = resolve_module_path(&module, &scope, &self.krate);
-                    candidates.push(module);
+                    candidates.push((module, BTreeSet::new()));
                 }
                 let mut seen = BTreeSet::new();
                 let mut index = 0;
                 while index < candidates.len() {
-                    let module = candidates[index].clone();
+                    let (module, used_aliases) = candidates[index].clone();
                     index += 1;
                     if !seen.insert(module.clone()) {
                         continue;
@@ -3154,7 +3154,10 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                     // A qualified impl may name a module re-export rather than
                     // the trait alias directly (`use crate::bridge as renamed;
                     // impl renamed::Backend for ...`). Follow that prefix through
-                    // the same source alias table before traversing its globs.
+                    // the same source alias table before traversing its globs,
+                    // tracking used alias keys per derivation so self-named
+                    // re-exports (`mod foo; pub use foo::foo;`) and cyclic
+                    // module aliases terminate instead of growing unboundedly.
                     let mut split_points = module
                         .match_indices("::")
                         .map(|(at, _)| at)
@@ -3182,9 +3185,14 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                                 .map(|(_, target)| format!("{target}::{prefix_name}")),
                         );
                         for key in alias_keys {
+                            if used_aliases.contains(&key) {
+                                continue;
+                            }
                             let Some(targets) = self.census.aliases.get(&key) else {
                                 continue;
                             };
+                            let mut next_used = used_aliases.clone();
+                            next_used.insert(key.clone());
                             let alias_scope = key
                                 .rsplit_once("::")
                                 .map_or(scope.as_str(), |(scope, _)| scope);
@@ -3201,12 +3209,17 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                                         .join("::");
                                     let (resolved, relative) =
                                         resolve_module_path(&path, alias_scope, &self.krate);
-                                    candidates.push(format!("{resolved}{suffix}"));
+                                    let next_module = format!("{resolved}{suffix}");
+                                    if !seen.contains(&next_module) {
+                                        candidates.push((next_module, next_used.clone()));
+                                    }
                                     if relative {
                                         let mut parent = alias_scope;
                                         loop {
-                                            candidates
-                                                .push(format!("{parent}::{resolved}{suffix}"));
+                                            let qualified = format!("{parent}::{resolved}{suffix}");
+                                            if !seen.contains(&qualified) {
+                                                candidates.push((qualified, next_used.clone()));
+                                            }
                                             let Some((outer, _)) = parent.rsplit_once("::") else {
                                                 break;
                                             };
@@ -3221,7 +3234,8 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                         self.glob_imports
                             .iter()
                             .filter(|(import_scope, _)| *import_scope == module)
-                            .map(|(_, next)| next.clone()),
+                            .filter(|(_, next)| !seen.contains(next))
+                            .map(|(_, next)| (next.clone(), used_aliases.clone())),
                     );
                 }
             }
