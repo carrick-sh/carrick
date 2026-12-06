@@ -384,9 +384,11 @@ _lint-domains-source:
     # Every checkout crate a signed fixture reaches is a bundle input; only
     # dependency-free leaf crates may be reached, so kernel-only commits keep
     # the published fixture bundle valid (#891). The closure resolves offline,
-    # so check every fixture lock against the already prepared cache.
+    # so check every fixture lock against the already prepared cache. Unset any
+    # CI-exported RUSTC_WRAPPER so metadata resolution stays isolated without
+    # weakening fixture build policy (#3716).
     {{_xtask}} fixtures fetch
-    {{_xtask}} fixtures leaf-closure
+    env -u RUSTC_WRAPPER {{_xtask}} fixtures leaf-closure
     {{_cargo}} run -p carrick-conformance-contract --bin check-personality-boundary -- --root . --metadata-file target/cargo-metadata.json
     python3 -m unittest scripts/tests/test_check_contract_change.py
     # Generic scalar rules here; symbol-bound task rules and mandatory owner
@@ -638,8 +640,10 @@ _test-unit-x86-carrier *ARGS:
     {{_admit}} {{_cargo}} test --locked -p carrick-x86-carrier --lib {{ARGS}}
 
 # Run carrick-xtask unit and CI gate tests on Linux so ci-xtask changes are verified even when macos=false.
+# Unset CI-exported RUSTC_WRAPPER so xtask's own fixture-policy unit tests run
+# clean while `_cargo` still passes `--config build.rustc-wrapper=...` (#3716).
 test-xtask *ARGS:
-    {{_admit}} {{_xtask}} test-batch {{_xtask_test_artifacts}} _test-xtask -- {{ARGS}}
+    env -u RUSTC_WRAPPER {{_admit}} {{_xtask}} test-batch {{_xtask_test_artifacts}} _test-xtask -- {{ARGS}}
 
 [private]
 _test-xtask *ARGS:
