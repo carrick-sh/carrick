@@ -182,11 +182,11 @@ fn clear_host_pending() {
 impl Drop for HostSignalBridgeGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            clear_host_pending();
+            self.clear_pending();
             return;
         }
         let leaked_proc = take_leaked_process_signal(&self.lease);
-        clear_host_pending();
+        self.clear_pending();
         assert_eq!(
             leaked_proc, None,
             "{}: test completed without draining carrick_signal_linux::PROC_PENDING",
