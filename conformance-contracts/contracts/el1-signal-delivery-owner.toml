@@ -118,6 +118,7 @@ vm_free = [
   "carrick-kernel::dispatch::signal::tests::{m5_two_process_exact_thread_routing_isolated_at_four_populations,m5_peer_tgkill_targets_root_group,m5_peer_tkill_targets_root_group,m5_peer_rt_tgsigqueueinfo_targets_root_group,serial_host::m5_peer_kill_targets_root_group,serial_host::m5_peer_rt_sigqueueinfo_targets_root_group,serial_host::m5_peer_rt_tgsigqueueinfo_rejects_forged_code_targets_root_group,serial_host::m5_peer_rt_tgsigqueueinfo_rejects_forged_code_targets_root_group}",
   "carrick-kernel::kernel::objects::signal::tests::{red_until_step3_m5_shared_pending_clear_does_not_consume_host_queue,pending_queue_coalesces_standard_and_preserves_realtime_fifo_payloads,thread_signal_lifecycle_transforms_preserve_linux_owners,sighand_retains_full_actions_and_exec_preserves_only_ignore,signal_authority_preserves_thread_first_same_signum_provenance}",
   "carrick-personality-linux::abi::thread::tests::in_zone_standard_signals_merge_and_reset_with_exact_thread_control",
+  "carrick-personality-linux::abi::thread::tests::rebinding_same_zone_record_does_not_open_an_odd_seqlock_window",
   "carrick-personality-linux::signal::arm::tests::*",
   "carrick-personality-linux::signal::signal_stack_tests::{minimum_is_typed_by_guest_isa,delivery_stack_uses_open_base_closed_top}",
   "carrick-runtime::runtime::tests::split_view_preserves_native_fault_entry_result",
@@ -125,6 +126,7 @@ vm_free = [
   "carrick-runtime::vcpu_loop::signal::tests::{native_signal_owner_root_maperr_and_bus_checkpoint_then_default_terminates,native_signal_owner_without_fault_venue_terminates_and_clears_payload}",
   "carrick-kernel::signal_ingress_producer::tests::full_ingress_merges_two_exact_thread_sigpipes_without_aborting",
   "carrick-kernel::signal_ingress_producer::tests::serial_retained_cpl0_pending_kill_wakes_production_owner_wait (authenticated retained CPL0 pending projection wakes production CarrierWaitService enrollment while the host slot and bridge are empty)",
+  "carrick-kernel::signal_ingress_producer::tests::entry_action_marks_pending_host_work_when_signal_waits_without_ring_owner (#3380: neutral entry_action requests MarkPendingHostWorkAndEnter when a host signal waits without an authenticated ring owner)",
   "carrick-runtime::vcpu_loop::zone::ipc_tests::native_ipc_epipe_admits_sigpipe_before_returning_errno_32",
   "carrick-sched-core::tests::{interrupt_parked_futex_wakes_single_entry_user_return_with_eintr,interrupt_parked_futex_preserves_a_resumed_waiters_new_timer}; carrick-el1-image compiled frame gate and carrick-xtask::el1_image_sysroot::image_build::frame_budget::tests (parser, combined chain rejection, oversized personality frame)",
   "carrick-signal-linux::fork_reset::tests::*",
@@ -142,6 +144,7 @@ vm_free = [
 embed = [
   "carrick-vmm-kvm::cpl0_initial_mm::production_host_object_write_crossing_restarts_after_eintr (real host SIGTERM interrupts a real blocked host-socket HostObjectWriteCrossing through production KVM pool and CarrierWaitService; SA_RESTART restarts the write and delivers payload while non-SA_RESTART surfaces -EINTR, matching native Linux)",
   "carrick-vmm-kvm::cpl0_initial_mm::production_retained_signal_owner_authenticates_live_then_retired_root (production KVM lease samples the retained native owner while live, then refuses the retired scheduler record after a real exit_group boundary)",
+  "carrick-vmm-kvm::cpl0_initial_mm::serial_host_loaded_lane_host_signal_pending_before_ring_owner_admission_reaches_the_ring (#3380: production KVM pool marks pending_host_work when host SIGTERM is pending while ingress.target is None so the guest returns at ring admission instead of losing the signal)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_nonrestart_read_nested_fault_keeps_handler_registers (native and production KVM: a nested synchronous SIGSEGV before another syscall must preserve the first handler's RAX after a non-restarting read; stale forwarded restart custody must be consumed)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native (production KVM carrier: caught host SIGTERM reaches SPIN and BLOCK_PAUSE in KVM_RUN, and held-stdin BLOCK_READ only after a live debug capture observes its enrolled HostWait continuation; six-way loaded population checks prompt completion)",
   "carrick-cli::x86_kvm_run::mounted_static_x86_masked_host_signal_keeps_enrolled_read_pending (production KVM carrier and native Linux: block SIGTERM, capture the enrolled read, send the host signal, verify read remains blocked, then complete read and unblock to deliver the pending handler)",

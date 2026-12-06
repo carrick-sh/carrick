@@ -6,7 +6,7 @@ pub(crate) use carrick_kernel::signal_ingress_producer::HostIngressStep;
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) use carrick_kernel::signal_ingress_producer::RingOwnerControl;
 pub(crate) use carrick_kernel::signal_ingress_producer::{
-    HostIngressTarget, HostSignalIngressProducer,
+    HostIngressTarget, HostSignalEntryAction, HostSignalIngressProducer,
 };
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]

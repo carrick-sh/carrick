@@ -6603,9 +6603,11 @@ fn serial_host_loaded_lane_host_signal_pending_before_ring_owner_admission_reach
         calls.load(Ordering::Acquire) >= 2,
         "the guest must return at a work boundary to publish the pending signal"
     );
+    // SIGTERM was published before `rt_sigaction` installed a handler, so
+    // delivering it at the first ring-admission boundary takes SIG_DFL (128+15).
     assert_eq!(
         (outcome.run.exit_code, outcome.run.stdout.as_slice()),
-        (0, &b"T\n"[..])
+        (128 + libc::SIGTERM, &[][..])
     );
 }
 
