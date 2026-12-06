@@ -5,9 +5,14 @@
 //! x86_64 and Linux arm64 hosts; every other host, macOS arm64 included, is
 //! refused with [`PublishError::UnsupportedHost`] (see `publish.rs`).
 
+mod arena;
 mod publish;
 mod sys;
 
+pub use arena::{
+    ArenaCensus, ArenaCode, ArenaError, CodeArena, MAX_BLOCK_BYTES, REGION_BYTES, REGION_GRAIN,
+    SLOT_QUANTUM,
+};
 pub use publish::PublishError;
 use publish::publish_instructions;
 use std::ptr::NonNull;
