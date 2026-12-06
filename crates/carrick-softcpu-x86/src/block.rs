@@ -90,6 +90,33 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
     pages: &mut Vec<CodePage>,
 ) -> Result<(), BlockFetchFault> {
     let page_off = (fetch_va & SOFT_TLB_OFFSET_MASK) as usize;
+    // A page this plan already fetched from needs no second walk (#3644).
+    // Its first fetch translated it for execute, marked its frame as code and
+    // flushed this CPU's write plane; this CPU has run nothing since, and the
+    // mapping cannot change while the plan holds `&mut M`. Only a peer's
+    // write can have moved the bytes, and that moves the frame's generation,
+    // which is compared after the copy exactly as the first fetch does. A
+    // moved generation falls through to the full fetch.
+    if let Some(known) = pages.iter().find(|p| p.va.raw() == page_va) {
+        let (frame, generation, known_host) = (known.frame, known.generation, known.host_page);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let copied = mem.with_placement(|placement| {
+            let host_page = placement.host(frame).ok()?;
+            if host_page.page_base() != known_host.raw() {
+                return None;
+            }
+            let ptr = (host_page.page_base() + page_off) as *const u8;
+            // SAFETY: as in the full fetch below: the placement read guard is
+            // held across the copy and `placement.host(frame)` says the
+            // extent is still live.
+            unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len()) };
+            Some(())
+        });
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if copied.is_some() && mem.code_generation(frame) == generation {
+            return Ok(());
+        }
+    }
     let (generation, frame, host_page) = loop {
         let (_, initial_frame) = translate_with_frame(ctx, mem, fetch_va, SoftAccessKind::Execute)
             .map_err(|fault| BlockFetchFault::PageFault {

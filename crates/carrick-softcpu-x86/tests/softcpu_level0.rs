@@ -5462,8 +5462,19 @@ fn unchanged_loop_translates_once_at_three_scales() {
         SemanticAssertion, WorkMetric, WorkSnapshot, evaluate,
     };
     let mut observations = Vec::new();
-    for blocks in [64, 512, 4096] {
-        let (mut cpu, mut mem, va) = setup_snippet(&[0xeb, 0xfe]);
+    // `jmp $`, then a sixteen-instruction block on one page (#3644): the
+    // block's later instructions are fetched from the page its first
+    // instruction admitted, so the code-page walk budget is per page, not
+    // per instruction.
+    let long_block: Vec<u8> = std::iter::repeat_n([0x48, 0xff, 0xc0], 15)
+        .flatten()
+        .chain([0xeb, 0xd1])
+        .collect();
+    for (snippet, blocks) in [&[0xeb, 0xfe][..], &long_block]
+        .into_iter()
+        .flat_map(|snippet| [64, 512, 4096].map(|blocks| (snippet, blocks)))
+    {
+        let (mut cpu, mut mem, va) = setup_snippet(snippet);
         for _ in 0..blocks {
             assert_eq!(
                 cpu.step_block(&mut mem).unwrap(),
@@ -5493,8 +5504,14 @@ fn unchanged_loop_translates_once_at_three_scales() {
         });
         assert_eq!(cpu.translation_count(), 1, "{blocks} executed blocks");
         assert_eq!(cpu.emission_count(), 1);
-        assert_eq!(cpu.code_walk_count(), 1);
+        assert_eq!(cpu.code_walk_count(), 1, "{} code bytes", snippet.len());
         assert_eq!(cpu.context().tlb_stats().write_evictions, 3); // mode, local activation, domain debt
+        if snippet.len() > 2 {
+            assert_eq!(cpu.context().gpr[reg::RAX], 15 * blocks as u64);
+        }
+        // Every entry after the one that recorded the block as its own
+        // successor reaches it through that link, at every scale.
+        assert_eq!(cpu.linked_entry_count(), blocks as u64 - 2);
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -5507,6 +5524,62 @@ fn unchanged_loop_translates_once_at_three_scales() {
         &observations,
     )
     .unwrap();
+}
+
+/// A test memory whose `n`th `code_generation` answer is one too high, as if
+/// a peer had written the frame between two fetches of one plan.
+struct MovedGeneration {
+    inner: TestSoftMmuMemory,
+    calls: std::cell::Cell<u32>,
+    moved_at: u32,
+}
+
+// SAFETY: every access is delegated to `TestSoftMmuMemory`, which upholds
+// the trait's placement and extent contract.
+unsafe impl SoftMmuMemory for MovedGeneration {
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        self.inner.with_placement(f)
+    }
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        self.inner.with_extents(f)
+    }
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        self.inner.with_extents_mut(f)
+    }
+    fn code_generation(&self, frame_gpa: carrick_softcpu_x86::AuthenticatedGpa) -> u64 {
+        self.calls.set(self.calls.get() + 1);
+        let generation = self.inner.code_generation(frame_gpa);
+        generation + u64::from(self.calls.get() == self.moved_at)
+    }
+}
+
+/// Negative witness for the same-page fetch (#3644): it trusts the page's
+/// first admission only while the frame's code generation has not moved. A
+/// generation that moved between two fetches of one plan sends that fetch
+/// back through the full path (a second walk), and the block still runs.
+#[test]
+fn a_same_page_fetch_refuses_a_moved_code_generation() {
+    let code = [
+        0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0xeb, 0xf5,
+    ];
+    for (moved_at, walks) in [(0, 1), (2, 2), (4, 2)] {
+        let (mut cpu, inner, va) = setup_snippet(&code);
+        let mut mem = MovedGeneration {
+            inner,
+            calls: std::cell::Cell::new(0),
+            moved_at,
+        };
+        assert_eq!(
+            cpu.step_block(&mut mem).unwrap(),
+            SoftCpuExit::Continue { next_rip: va }
+        );
+        assert_eq!(cpu.context().gpr[reg::RAX], 3);
+        assert_eq!(
+            cpu.code_walk_count(),
+            walks,
+            "generation moved at answer {moved_at}"
+        );
+    }
 }
 
 #[test]

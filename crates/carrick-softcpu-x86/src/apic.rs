@@ -161,6 +161,14 @@ pub trait TscClock: Send + Sync + fmt::Debug {
     /// Account for a guest block that ran, including a block that ended in a guest fault.
     fn account_block(&self) {}
 
+    /// Account for `blocks` guest blocks at once, as that many
+    /// [`Self::account_block`] calls would.
+    fn account_blocks(&self, blocks: u64) {
+        for _ in 0..blocks {
+            self.account_block();
+        }
+    }
+
     /// Waits until `ready` reports a deliverable interrupt, the deadline, or `max_wait`.
     ///
     /// Notifications enroll under the node lock; stale kicks and masked IRR do not bypass parking.
@@ -229,9 +237,13 @@ impl TscClock for MonotonicTscClock {
     }
 
     fn account_block(&self) {
-        if self.ticks_per_block != 0 {
+        self.account_blocks(1);
+    }
+
+    fn account_blocks(&self, blocks: u64) {
+        if self.ticks_per_block != 0 && blocks != 0 {
             self.block_ticks
-                .fetch_add(self.ticks_per_block, Ordering::Relaxed);
+                .fetch_add(self.ticks_per_block.wrapping_mul(blocks), Ordering::Relaxed);
         }
     }
 
