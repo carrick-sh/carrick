@@ -266,9 +266,45 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
         &mut self,
         host_kicked: &dyn Fn() -> bool,
     ) -> Result<Option<SoftMachineExit>, EmitError> {
+        self.run_chain(1, host_kicked, |_, _| {})
+            .map(|launch| launch.exit)
+    }
+
+    /// One launch: poll the timer and recognise a pending interrupt, then run
+    /// up to `budget` blocks, following each block's plain control flow to
+    /// its successor without returning here (#3644).
+    ///
+    /// The chain ends, and the next launch polls again, as soon as any of
+    /// these holds after a block:
+    ///
+    /// - `budget` blocks ran (the caller bounds it by
+    ///   [`carrick_softmmu::block_cache::CHAIN_QUANTUM`], so an armed timer
+    ///   is polled at least that often);
+    /// - `host_kicked` reports a kick, or the local APIC has a request in
+    ///   `IRR` (an IPI or an injected interrupt): both are read before every
+    ///   successor, so neither waits for the budget;
+    /// - the block did not end in plain control flow: a syscall, a sensitive
+    ///   instruction (`MOV CR3`, `WRMSR`, `STI`, `IRETQ`, `HLT`, ...), a
+    ///   restart, a fault, or any exit other than `Continue`. Plain control
+    ///   flow is a near jump, call or return, which cannot change the
+    ///   privilege level, the address-space root or the interrupt flag.
+    ///
+    /// Every block entry inside the chain is still the invalidation safe
+    /// point and still validates the block it enters, so a retirement, a TLB
+    /// flush or a write to code is honoured by the very next block.
+    ///
+    /// `retired(start, next)` is called for each block the chain follows past
+    /// (not for the last one, whose start is [`ChainedLaunch::last_rip`]).
+    pub fn run_chain(
+        &mut self,
+        budget: u64,
+        host_kicked: &dyn Fn() -> bool,
+        mut retired: impl FnMut(u64, u64),
+    ) -> Result<ChainedLaunch, EmitError> {
         let _ = self.machine.cpu.poll_apic_timer();
 
         let ctx = self.machine.cpu.context();
+        let head_rip = ctx.rip;
         // IRR still latches at the deadline. Apply the grace only at CPU recognition
         // in CPL3. CPL0 and HLT must handle a ready timer at the usual boundary.
         let bypass_timer_grace = ctx.cpl != 3 || ctx.halted;
@@ -287,47 +323,104 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
                 &mut self.machine.mem,
                 vector,
             ) {
-                return Ok(Some(exit));
+                return Ok(ChainedLaunch::unchained(head_rip, Some(exit)));
             }
         }
 
         if self.machine.cpu.context().halted {
             let next_rip = self.machine.cpu.context().rip;
             let rip = self.machine.cpu.context().halted_rip;
-            return Ok(handle_cpu_exit(
-                &mut self.machine.cpu,
-                &mut self.machine.mem,
-                SoftCpuExit::Hlt { rip, next_rip },
-                self.machine.hlt_wait_timeout,
-                self.machine.wait_for_armed_timer,
-                host_kicked,
+            return Ok(ChainedLaunch::unchained(
+                head_rip,
+                handle_cpu_exit(
+                    &mut self.machine.cpu,
+                    &mut self.machine.mem,
+                    SoftCpuExit::Hlt { rip, next_rip },
+                    self.machine.hlt_wait_timeout,
+                    self.machine.wait_for_armed_timer,
+                    host_kicked,
+                ),
             ));
         }
 
-        let cpl_before = self.machine.cpu.context().cpl;
-        // SAFETY: `RunningMachine::drop` parks the seat on every exit or unwind,
-        // and `handle_cpu_exit` parks before blocking in `HLT`.
-        let exit = unsafe {
-            self.machine
-                .cpu
-                .step_block_in_run_polled(&mut self.machine.mem)
-        }?;
-        if cpl_before == 3 {
-            // A block ending in a syscall, software interrupt or fault also
-            // consumes the budget. Kernel execution and user returns cannot reload it.
-            self.machine.cpu.context_mut().lapic.account_user_block();
-        }
+        let mut blocks = 0u64;
+        let (last_rip, exit) = loop {
+            let ctx = self.machine.cpu.context();
+            let (rip, cpl_before) = (ctx.rip, ctx.cpl);
+            // SAFETY: `RunningMachine::drop` parks the seat on every exit or unwind,
+            // and `handle_cpu_exit` parks before blocking in `HLT`.
+            let exit = unsafe {
+                self.machine
+                    .cpu
+                    .step_block_in_run_polled(&mut self.machine.mem)
+            };
+            blocks += 1;
+            if cpl_before == 3 {
+                // A block ending in a syscall, software interrupt or fault also
+                // consumes the budget. Kernel execution and user returns cannot reload it.
+                self.machine.cpu.context_mut().lapic.account_user_block();
+            }
+            let exit = match exit {
+                Ok(exit) => exit,
+                Err(error) => {
+                    self.account_blocks(blocks);
+                    return Err(error);
+                }
+            };
+            let ctx = self.machine.cpu.context();
+            let follow = blocks < budget
+                && matches!(exit, SoftCpuExit::Continue { .. })
+                && self.machine.cpu.last_exit_plain()
+                && !ctx.lapic().has_pending_interrupt(ctx.apic_hw_enabled())
+                && !host_kicked();
+            if !follow {
+                break (rip, exit);
+            }
+            retired(rip, ctx.rip);
+        };
+        self.account_blocks(blocks);
+        Ok(ChainedLaunch {
+            blocks,
+            last_rip,
+            exit: handle_cpu_exit(
+                &mut self.machine.cpu,
+                &mut self.machine.mem,
+                exit,
+                self.machine.hlt_wait_timeout,
+                self.machine.wait_for_armed_timer,
+                host_kicked,
+            ),
+        })
+    }
+
+    /// Publish this launch's blocks to the clock's progress floor: once per
+    /// launch, so sibling CPUs do not share a written line every block.
+    fn account_blocks(&self, blocks: u64) {
         if let Some(clock) = self.machine.cpu.context().msrs().clock() {
-            clock.account_block();
+            clock.account_blocks(blocks);
         }
-        Ok(handle_cpu_exit(
-            &mut self.machine.cpu,
-            &mut self.machine.mem,
+    }
+}
+
+/// What one [`RunningMachine::run_chain`] launch did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainedLaunch {
+    /// Budget steps the launch spent: the blocks it ran, or one for a launch
+    /// that only delivered an interrupt or stayed halted.
+    pub blocks: u64,
+    /// Start RIP of the launch's last block (or the launch's RIP when it ran none).
+    pub last_rip: u64,
+    /// The host-visible exit, as [`RunningMachine::step_with_kick`] returns it.
+    pub exit: Option<SoftMachineExit>,
+}
+
+impl ChainedLaunch {
+    const fn unchained(rip: u64, exit: Option<SoftMachineExit>) -> Self {
+        Self {
+            blocks: 1,
+            last_rip: rip,
             exit,
-            self.machine.hlt_wait_timeout,
-            self.machine.wait_for_armed_timer,
-            host_kicked,
-        ))
+        }
     }
 }
 
