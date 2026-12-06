@@ -1933,7 +1933,11 @@ fn hvpatch_quantum_borrows_a_fresh_injected_engine_at_every_boundary() {
     assert!(completion.is_finished());
 }
 
-pub(super) fn sibling(kernel: &Arc<Kernel>, parent: &KernelContext, host_tid: i32) -> KernelContext {
+pub(super) fn sibling(
+    kernel: &Arc<Kernel>,
+    parent: &KernelContext,
+    host_tid: i32,
+) -> KernelContext {
     let plan = ClonePlan::from_flags(
         LinuxCloneFlags::THREAD | LinuxCloneFlags::SIGHAND | LinuxCloneFlags::VM,
     )
@@ -1975,7 +1979,11 @@ fn process_child(
 }
 
 /// A `CLONE_VM | CLONE_VFORK` child: another process sharing `parent`'s MM.
-pub(super) fn vfork_child(kernel: &Arc<Kernel>, parent: &KernelContext, host_tid: i32) -> KernelContext {
+pub(super) fn vfork_child(
+    kernel: &Arc<Kernel>,
+    parent: &KernelContext,
+    host_tid: i32,
+) -> KernelContext {
     kernel
         .reserve_fork(
             parent,

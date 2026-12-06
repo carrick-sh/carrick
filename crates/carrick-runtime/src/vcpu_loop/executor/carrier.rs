@@ -40,7 +40,8 @@ use carrick_kernel::kernel::{KernelContext, Scheduler};
 use super::{
     ExactHardwareKick, ExecutorCpuReceipt, ExecutorExit, ExecutorSaveError,
     ExecutorSubmissionContext, GuestIdleExit, IdleRootExit, LoadedExecRetarget,
-    PendingNativeService, PersistentExecutor, PersistentExecutorFactory, PersistentTaskBinding, RunnableTask, SavedRunnable, SettledIdleSlot,
+    PendingNativeService, PersistentExecutor, PersistentExecutorFactory, PersistentTaskBinding,
+    RunnableTask, SavedRunnable, SettledIdleSlot,
 };
 
 pub(crate) mod aarch64;
