@@ -890,6 +890,9 @@ impl ThreadControlSlot {
     /// birth. This is a reference, not record custody: reuse is authenticated
     /// against the zone's live incarnation and exact thread identity.
     pub fn bind_zone_record(&self, record: carrick_sched_core::RecordRef) {
+        if self.zone_record() == Some(record) {
+            return;
+        }
         self.zone_seq.fetch_add(1, Ordering::SeqCst);
         self.zone_incarnation
             .store(record.incarnation, Ordering::SeqCst);

@@ -1289,6 +1289,17 @@ where
             .as_ref()
             .and_then(signal_ingress_producer::HostIngressTarget::from_context);
         if target.is_none() && self.external_signals.pending_event().is_none() {
+            if let Some(context) = self.service_kernel_context.as_ref()
+                && self.external_signals.entry_action(
+                    None,
+                    context.thread().registry_id(),
+                    kernel.dispatcher.host_signal.as_ref(),
+                ) == signal_ingress_producer::HostSignalEntryAction::MarkPendingHostWorkAndEnter
+            {
+                carrick_el1_abi::mark_pending_host_work_for_task(
+                    carrick_el1_abi::El1TaskId::from_linux_tid(context.thread().key().tid.raw()),
+                );
+            }
             return Ok(());
         }
         let queue = carrick_el1_abi::signal_ingress_host().ok_or_else(|| {
