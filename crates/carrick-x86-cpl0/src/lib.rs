@@ -1859,6 +1859,71 @@ mod test_support {
         ANONYMOUS_WAIT_HANDBACKS.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The calling member's next fault park stays between its queue
+    /// enrollment and its publication until a host request claims its
+    /// running record (#3694): the window in which a sibling CPU's request
+    /// closes the park. Returns 0 when armed.
+    pub const INJECT_HOLD_FAULT_PARK_FOR_HOST_REQUEST: u64 = 0xffff_ffff_ffff_fe75;
+    /// Low 32 bits: 0 idle, 1 armed, 2 held inside the window, 3 the host
+    /// request arrived, 4 none arrived within the bound. High 32 bits: fault
+    /// parks a host request closed and the requeue honoured.
+    pub const INJECT_FAULT_PARK_HOLD_STATE: u64 = 0xffff_ffff_ffff_fe76;
+    const FAULT_PARK_ARMED: u32 = 1;
+    const FAULT_PARK_HELD: u32 = 2;
+    const FAULT_PARK_REQUESTED: u32 = 3;
+    const FAULT_PARK_UNREQUESTED: u32 = 4;
+    static FAULT_PARK_HOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    /// The armed member's slot, plus one.
+    static FAULT_PARK_HOLD_SLOT: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    static HOST_REQUESTED_FAULT_REQUEUES: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+
+    /// Called by a fault park's recheck, under its queue guard and after its
+    /// enrollment: hold the armed member there until a real host request
+    /// moves its running record to `OnCpuRequested`. The spin holds this
+    /// vCPU, so the requester needs another.
+    pub fn hold_fault_park_for_host_request(
+        zone: &carrick_el1::memory::reservations::X86Cpl0Zone,
+        slot: carrick_sched_core::SlotId,
+    ) {
+        if FAULT_PARK_HOLD_SLOT.load(Ordering::Acquire) != u32::from(slot.raw()) + 1
+            || FAULT_PARK_HOLD
+                .compare_exchange(
+                    FAULT_PARK_ARMED,
+                    FAULT_PARK_HELD,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let Some(record) = zone
+            .slot(slot)
+            .current()
+            .or_else(|| zone.slot(slot).host_record())
+        else {
+            carrick_x86_carrier::entry::fatal_boot!();
+        };
+        let mut end = FAULT_PARK_UNREQUESTED;
+        for _ in 0..(1u64 << 30) {
+            if matches!(
+                zone.record(record).claim(),
+                carrick_sched_core::Claim::OnCpuRequested { .. }
+            ) {
+                end = FAULT_PARK_REQUESTED;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        FAULT_PARK_HOLD.store(end, Ordering::Release);
+    }
+
+    pub fn record_host_requested_fault_requeue() {
+        HOST_REQUESTED_FAULT_REQUEUES.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn arm_metadata_for_reprobe() {
         if METADATA_ON_REPROBE.swap(false, Ordering::AcqRel)
             && !carrick_core::mm::reservation::inject_metadata_required_once()
@@ -2106,6 +2171,17 @@ mod test_support {
                 Some(u64::from(record.has_object_operation()))
             }
             INJECT_WAIT_HANDBACK_CENSUS => Some(ANONYMOUS_WAIT_HANDBACKS.load(Ordering::Acquire)),
+            INJECT_HOLD_FAULT_PARK_FOR_HOST_REQUEST => {
+                FAULT_PARK_HOLD_SLOT.store(binding.cpu_slot + 1, Ordering::Release);
+                FAULT_PARK_HOLD
+                    .compare_exchange(0, FAULT_PARK_ARMED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                    .then_some(0)
+            }
+            INJECT_FAULT_PARK_HOLD_STATE => Some(
+                u64::from(HOST_REQUESTED_FAULT_REQUEUES.load(Ordering::Acquire)) << 32
+                    | u64::from(FAULT_PARK_HOLD.load(Ordering::Acquire)),
+            ),
             INJECT_METADATA_ON_REPROBE_ONCE => METADATA_ON_REPROBE
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()

@@ -106,7 +106,11 @@ pub fn park_prepared_edit<C: ThreadCpu, U: UserWord>(
                 sched.defer_after_object_park(parked)
             }
         }
-        EditWaitOutcome::NoConflict | EditWaitOutcome::Refused => None,
+        // This wait parks without a recheck, which never names a host
+        // request (`classify_refused_recheck_park`).
+        EditWaitOutcome::NoConflict | EditWaitOutcome::Refused | EditWaitOutcome::HostRequested => {
+            None
+        }
     }
 }
 
@@ -244,6 +248,10 @@ pub(super) fn park_anonymous_edit_with_allocator<C: ThreadCpu, U: UserWord>(
             );
             Some(Served::Returned { switched: false })
         }
-        EditWaitOutcome::Refused => None,
+        // A host request closed the park (#3694): nothing was enrolled and
+        // the call is unchanged, so it leaves for the host as a refused park
+        // does. That exit is the one that honours the request, and the host
+        // reruns the call.
+        EditWaitOutcome::Refused | EditWaitOutcome::HostRequested => None,
     }
 }

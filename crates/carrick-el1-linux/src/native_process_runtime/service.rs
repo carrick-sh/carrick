@@ -5128,7 +5128,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 self.clear_exec_abort_wait(key);
                 Ok(false)
             }
-            Err((ObjectWaitError::Occupied, _)) if self.host_requested_current() => {
+            // The rechecked park names a host request on this running
+            // record itself (#3694).
+            Err((ObjectWaitError::HostRequested, _)) => {
                 self.clear_exec_abort_wait(key);
                 let _ = self.yield_owner_checkpoint(OwnerEntry::Syscall)?;
                 Ok(true)

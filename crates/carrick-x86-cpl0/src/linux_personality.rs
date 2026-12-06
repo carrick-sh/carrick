@@ -940,7 +940,7 @@ fn park_owner_waiting_user_fault(
         return 9;
     }
     match anonymous::park_owner_fault_wait(prep.task, prep.slot, wait, &saved) {
-        anonymous::ContendedFault::Parked => {
+        anonymous::ContendedFault::Parked | anonymous::ContendedFault::Requeued => {
             drop(saved);
             native_execution::schedule(prep.slot)
         }
@@ -994,7 +994,7 @@ fn park_contended_user_fault(
         return 9;
     }
     match anonymous::park_contended_fault(prep.task, prep.slot, cause, &saved) {
-        anonymous::ContendedFault::Parked => {
+        anonymous::ContendedFault::Parked | anonymous::ContendedFault::Requeued => {
             drop(saved);
             native_execution::schedule(prep.slot)
         }
@@ -1055,55 +1055,58 @@ fn native_exec_call(
         &carrick_el1_linux::file::HardwareValidator,
         request,
     );
-    let payload = match staged {
-        Some(NativeExecStage::Payload(payload)) => payload,
-        Some(NativeExecStage::Failed(errno)) => {
-            frame.rax = errno.guest_retval() as u64;
-            return CompletionRoute::Served;
-        }
-        Some(NativeExecStage::Fault(fault)) => {
-            return match supply_syscall_fault(
-                binding,
-                task,
-                counters,
-                slot,
-                fault.address.raw(),
-                fault.access,
-            ) {
-                UserFaultSupply::Served => {
-                    restart_native_syscall(frame, ordinal);
-                    CompletionRoute::Served
-                }
-                UserFaultSupply::MmRelease(cause) => {
-                    let restart = boxed_restarted_syscall_context(saved, ordinal);
-                    match anonymous::park_contended_fault(task, slot, cause, &restart) {
-                        anonymous::ContendedFault::Parked => CompletionRoute::Suspended,
-                        anonymous::ContendedFault::Rerun => {
-                            restart_native_syscall(frame, ordinal);
-                            CompletionRoute::Served
-                        }
-                        anonymous::ContendedFault::Refused => fatal_boot!(),
+    let payload =
+        match staged {
+            Some(NativeExecStage::Payload(payload)) => payload,
+            Some(NativeExecStage::Failed(errno)) => {
+                frame.rax = errno.guest_retval() as u64;
+                return CompletionRoute::Served;
+            }
+            Some(NativeExecStage::Fault(fault)) => {
+                return match supply_syscall_fault(
+                    binding,
+                    task,
+                    counters,
+                    slot,
+                    fault.address.raw(),
+                    fault.access,
+                ) {
+                    UserFaultSupply::Served => {
+                        restart_native_syscall(frame, ordinal);
+                        CompletionRoute::Served
                     }
-                }
-                UserFaultSupply::TypedRelease(wait) => {
-                    let restart = boxed_restarted_syscall_context(saved, ordinal);
-                    match anonymous::park_owner_fault_wait(task, slot, wait, &restart) {
-                        anonymous::ContendedFault::Parked => CompletionRoute::Suspended,
-                        anonymous::ContendedFault::Rerun => {
-                            restart_native_syscall(frame, ordinal);
-                            CompletionRoute::Served
+                    UserFaultSupply::MmRelease(cause) => {
+                        let restart = boxed_restarted_syscall_context(saved, ordinal);
+                        match anonymous::park_contended_fault(task, slot, cause, &restart) {
+                            anonymous::ContendedFault::Parked
+                            | anonymous::ContendedFault::Requeued => CompletionRoute::Suspended,
+                            anonymous::ContendedFault::Rerun => {
+                                restart_native_syscall(frame, ordinal);
+                                CompletionRoute::Served
+                            }
+                            anonymous::ContendedFault::Refused => fatal_boot!(),
                         }
-                        anonymous::ContendedFault::Refused => fatal_boot!(),
                     }
-                }
-                UserFaultSupply::Signal { .. } | UserFaultSupply::Unresolved(_) => {
-                    frame.rax = carrick_syscall_abi::LINUX_EFAULT.guest_retval() as u64;
-                    CompletionRoute::Served
-                }
-            };
-        }
-        None => fatal_boot!(),
-    };
+                    UserFaultSupply::TypedRelease(wait) => {
+                        let restart = boxed_restarted_syscall_context(saved, ordinal);
+                        match anonymous::park_owner_fault_wait(task, slot, wait, &restart) {
+                            anonymous::ContendedFault::Parked
+                            | anonymous::ContendedFault::Requeued => CompletionRoute::Suspended,
+                            anonymous::ContendedFault::Rerun => {
+                                restart_native_syscall(frame, ordinal);
+                                CompletionRoute::Served
+                            }
+                            anonymous::ContendedFault::Refused => fatal_boot!(),
+                        }
+                    }
+                    UserFaultSupply::Signal { .. } | UserFaultSupply::Unresolved(_) => {
+                        frame.rax = carrick_syscall_abi::LINUX_EFAULT.guest_retval() as u64;
+                        CompletionRoute::Served
+                    }
+                };
+            }
+            None => fatal_boot!(),
+        };
     let table = carrick_el1_linux::ipc::guest_venue(u32::from(slot.raw()))
         .and_then(|venue| carrick_el1_linux::ipc::native_exec_table(venue.tables, task));
     match inline_service(process.begin_exec_call(
@@ -2071,7 +2074,8 @@ impl Personality for LinuxPersonality {
                                     carrick_guest_arch::NativeOrdinal::new(call.native.raw()),
                                 );
                                 match anonymous::park_contended_fault(task, slot, cause, &restart) {
-                                    anonymous::ContendedFault::Parked => parked = true,
+                                    anonymous::ContendedFault::Parked
+                                    | anonymous::ContendedFault::Requeued => parked = true,
                                     anonymous::ContendedFault::Rerun => retry = true,
                                     anonymous::ContendedFault::Refused => fatal_boot!(),
                                 }
@@ -2083,7 +2087,8 @@ impl Personality for LinuxPersonality {
                                     carrick_guest_arch::NativeOrdinal::new(call.native.raw()),
                                 );
                                 match anonymous::park_owner_fault_wait(task, slot, wait, &restart) {
-                                    anonymous::ContendedFault::Parked => parked = true,
+                                    anonymous::ContendedFault::Parked
+                                    | anonymous::ContendedFault::Requeued => parked = true,
                                     anonymous::ContendedFault::Rerun => retry = true,
                                     anonymous::ContendedFault::Refused => fatal_boot!(),
                                 }

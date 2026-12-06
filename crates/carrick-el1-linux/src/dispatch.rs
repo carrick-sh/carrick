@@ -3744,14 +3744,22 @@ fn native_service_fatal_reason(
                 ParkError::Busy => Fatal::NativeServiceQuarantinedServiceParkBusy,
                 ParkError::Stale => Fatal::NativeServiceQuarantinedServiceParkStale,
                 ParkError::Changed => Fatal::NativeServiceQuarantinedServiceParkChanged,
-                ParkError::Occupied => Fatal::NativeServiceQuarantinedServiceParkOccupied,
+                // Only a rechecked edit or fault park names a host request
+                // (#3694); this park reports it as the occupied refusal.
+                ParkError::Occupied | ParkError::HostRequested => {
+                    Fatal::NativeServiceQuarantinedServiceParkOccupied
+                }
                 ParkError::Exhausted => Fatal::NativeServiceQuarantinedServiceParkExhausted,
             },
             Quarantine::NoticeParkRefused(error) => match error {
                 ParkError::Busy => Fatal::NativeServiceQuarantinedNoticeParkBusy,
                 ParkError::Stale => Fatal::NativeServiceQuarantinedNoticeParkStale,
                 ParkError::Changed => Fatal::NativeServiceQuarantinedNoticeParkChanged,
-                ParkError::Occupied => Fatal::NativeServiceQuarantinedNoticeParkOccupied,
+                // Only a rechecked edit or fault park names a host request
+                // (#3694); this park reports it as the occupied refusal.
+                ParkError::Occupied | ParkError::HostRequested => {
+                    Fatal::NativeServiceQuarantinedNoticeParkOccupied
+                }
                 ParkError::Exhausted => Fatal::NativeServiceQuarantinedNoticeParkExhausted,
             },
             Quarantine::ParkResultMissing => Fatal::NativeServiceQuarantinedParkResultMissing,

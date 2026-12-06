@@ -2724,3 +2724,210 @@ fn gated_switch_in_retries_a_real_install_and_delivers_the_wake_once() {
     let resumed = zone.switch_in_full(slot, &passes).unwrap();
     assert_eq!(zone.commit_switch_in(slot, resumed), None);
 }
+
+/// One running record on `slot`, its MM's notification source admitted and
+/// its editor held by a foreign worker: a rechecked park on the editor's
+/// release is the shape of an edit or fault wait.
+fn rechecked_park_under_a_held_editor(
+    host_request: bool,
+    occupy_first: bool,
+    recheck: bool,
+) -> (
+    Result<(), carrick_sched_core::object_wait::ObjectWaitError>,
+    carrick_sched_core::Claim,
+    u32,
+    bool,
+    bool,
+) {
+    use carrick_sched_core::{Handback, HostClaim, ShortLockSpin};
+    let zone = zone();
+    let slot = SlotId::new(0);
+    // Asymmetric, high-bit-distinct keys: a truncated or swapped identity
+    // would name another record or MM.
+    let mm = 0x8000_0000_0000_4d01u64;
+    zone.drive(slot, 1, &carrick_sched_core::OwedPasses::new());
+    zone.publish_slot(slot, mm, None, 0, &carrick_sched_core::OwedPasses::new());
+    zone.enter_guest(slot);
+    let complete = |effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_>| {
+        let _ = effects.deliver_handbacks(&mut |_| {});
+    };
+    let space = zone.spaces.publish_closed(mm, 0x7000, 0x7000).unwrap();
+    zone.spaces.open(space);
+    let entry = zone
+        .space_entry(std::num::NonZeroU64::new(mm).unwrap())
+        .unwrap();
+    entry
+        .admit_notifications(
+            std::num::NonZeroU64::MIN,
+            &carrick_sched_core::BoundedSpin(0),
+            &complete,
+        )
+        .unwrap();
+    let source = entry.live_notifications().unwrap();
+    let identity = ThreadIdentity {
+        tid: 0x4000_0029,
+        serial: 0x8000_0065,
+        mm,
+        file_table: 5,
+        generation: 1,
+        affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+        affinity: 0,
+        lifecycle_page: 0,
+        control_slot: 0,
+    };
+    let record = zone.alloc_record(identity).unwrap();
+    assert!(zone.mark_native_owned(record));
+    assert!(
+        zone.requeue_preempted(slot, record, &carrick_sched_core::OwedPasses::new())
+            .is_queued()
+    );
+    assert_eq!(
+        zone.switch_in(slot, &carrick_sched_core::OwedPasses::new()),
+        Some(record)
+    );
+    assert!(zone.install_space(slot, mm).is_some());
+    let reference = zone.record_ref(record);
+    let venue = carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+        zone: &zone,
+        waker: carrick_sched_core::Waker::Host,
+        deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Function(
+            deliver_holder_release,
+        ),
+    };
+    let _editor = zone
+        .spaces
+        .try_begin_edit_cause(
+            entry.index(),
+            mm,
+            carrick_sched_core::EditorHolder::from_worker(8).unwrap(),
+            Some(venue),
+        )
+        .unwrap();
+    let key = source.key(SpaceWaitCause::Editor);
+    let observed = source.observe(SpaceWaitCause::Editor);
+    if occupy_first {
+        // A record that already owns an operation: a broken invariant for a
+        // new park, whoever requests the record.
+        carrick_core::wait::restore_object_operation(
+            &zone,
+            slot,
+            identity,
+            OperationToken::new(0x51, 1).unwrap(),
+        )
+        .unwrap();
+    }
+    let token = OperationToken::metadata_request(observed.revision().max(1)).unwrap();
+    // SAFETY: the revision was sampled from this exact queue before the
+    // editor's held state was probed, as an edit wait's observation is.
+    let snapshot = unsafe {
+        carrick_sched_core::object_wait::ObjectStateSnapshot::taken_under_owner_state_lock(
+            key,
+            observed.revision(),
+        )
+    };
+    let token_index = token.index();
+    let request = ObjectParkRequest::from_locked_snapshot(key, snapshot, token, None);
+    let request_host = || {
+        if host_request {
+            // The production requester: a sibling's cancellation claims the
+            // running record without the queue lock.
+            assert!(matches!(
+                zone.claim_for_host(
+                    reference,
+                    None,
+                    Handback::Cancelled,
+                    &ShortLockSpin,
+                    &|owned| {
+                        let _ = owned.into_parts();
+                    },
+                    &carrick_sched_core::OwedPasses::new()
+                ),
+                HostClaim::El1Held { slot: held } if held == slot
+            ));
+        }
+    };
+    let parked = if recheck {
+        park_object_record_rechecked(
+            &zone,
+            slot,
+            request,
+            &complete,
+            || Ok((record, false)),
+            // Under the queue guard, after the enrollment: the window.
+            || {
+                request_host();
+                true
+            },
+        )
+    } else {
+        request_host();
+        park_object_record(&zone, slot, request, &complete, || Ok((record, false)))
+    };
+    let result = parked.map(|_| ()).map_err(|(error, _)| error);
+    let waiters = zone.object_queue_census(key.index()).unwrap().waiters;
+    let enrolled = zone
+        .record(record)
+        .object_wait_census()
+        .is_some_and(|census| census.operation == token_index);
+    let requeues = zone
+        .requeue_preempted(slot, record, &carrick_sched_core::OwedPasses::new())
+        .is_queued();
+    (result, zone.record(record).claim(), waiters, enrolled, {
+        let _ = reference;
+        requeues
+    })
+}
+
+/// #3694: a host request that claims the running record inside a rechecked
+/// park's window (after its enrollment, before its publication) is named
+/// `HostRequested`, contention, never `Occupied`. Nothing stays enrolled,
+/// the claim is still the requester's, and the record can leave for its run
+/// queue, which is how its owner honours the request.
+#[test]
+fn rechecked_park_closed_by_a_host_request_is_named_contention() {
+    use carrick_sched_core::object_wait::ObjectWaitError;
+    let slot = SlotId::new(0);
+    let (result, claim, waiters, enrolled, requeues) =
+        rechecked_park_under_a_held_editor(true, false, true);
+    assert_eq!(result, Err(ObjectWaitError::HostRequested));
+    assert_eq!(waiters, 0, "the closed park left its queue enrollment");
+    assert!(
+        !enrolled,
+        "the closed park left its operation on the record"
+    );
+    assert!(
+        requeues,
+        "the requested record must be able to leave its CPU"
+    );
+    assert!(
+        matches!(claim, carrick_sched_core::Claim::Queued { slot: queued, .. } if queued == slot),
+        "{claim:?}"
+    );
+}
+
+/// The refusal side of #3694: only a host request on the running record is
+/// contention. A record that already owns an operation is `Occupied`, a
+/// broken invariant, with or without a host request beside it only when no
+/// requester holds it; and a park that is not rechecked keeps its `Occupied`
+/// for its own callers.
+#[test]
+fn rechecked_park_refused_for_another_reason_stays_occupied() {
+    use carrick_sched_core::object_wait::ObjectWaitError;
+    // No host request, the record already owns an operation.
+    let (result, claim, waiters, _, _) = rechecked_park_under_a_held_editor(false, true, true);
+    assert_eq!(result, Err(ObjectWaitError::Occupied));
+    assert_eq!(waiters, 0);
+    assert!(
+        !matches!(claim, carrick_sched_core::Claim::Parked { .. }),
+        "{claim:?}"
+    );
+    // The control: without either, the same park publishes.
+    let (result, _, waiters, enrolled, _) = rechecked_park_under_a_held_editor(false, false, true);
+    assert_eq!(result, Ok(()));
+    assert_eq!(waiters, 1);
+    assert!(enrolled);
+    // A park without a recheck is not an edit or fault wait: unchanged.
+    let (result, _, waiters, _, _) = rechecked_park_under_a_held_editor(true, false, false);
+    assert_eq!(result, Err(ObjectWaitError::Occupied));
+    assert_eq!(waiters, 0);
+}

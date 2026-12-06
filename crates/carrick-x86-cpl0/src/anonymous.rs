@@ -638,7 +638,10 @@ impl X86AnonymousVenue<'_> {
                 self.retry = true;
                 Some(FamilyCompletion::AccountedComplete(0))
             }
-            EditWaitOutcome::Refused => {
+            // A host request closed the park (#3694): the unchanged call
+            // leaves for the host as a refused park does, and that exit
+            // honours the request.
+            EditWaitOutcome::Refused | EditWaitOutcome::HostRequested => {
                 #[cfg(feature = "test-support")]
                 crate::test_support::record_anonymous_wait_handback();
                 None
@@ -925,8 +928,51 @@ impl carrick_el1::memory::AnonymousRetirementEditor for X86AnonymousEditor {
 /// #2263's x86 owner-fault park).
 pub(super) enum ContendedFault {
     Parked,
+    /// A host request on this running record closed the park (#3694), so
+    /// the record left the CPU for its run queue with the fault's context.
+    /// Its next run retries the unchanged access.
+    Requeued,
     Rerun,
     Refused,
+}
+
+/// Honour a host request that closed a fault's park (#3694).
+///
+/// A requester on another CPU moves this running record `OnCpu ->
+/// OnCpuRequested` without the queue lock, and that claim refuses every new
+/// park until the record leaves the CPU. That is contention, not a broken
+/// invariant: nothing was enrolled and the access is unchanged. The record
+/// takes the fault's context to its run queue, exactly as a preempted thread
+/// does, which is the exit the requester waits for. Its next run faults
+/// again and parks or completes.
+fn requeue_host_requested_fault(
+    zone: &X86Cpl0Zone,
+    slot: carrick_sched_core::SlotId,
+    context: &ParkedContextWords,
+) -> ContendedFault {
+    let Some(record) = zone
+        .slot(slot)
+        .current()
+        .or_else(|| zone.slot(slot).host_record())
+    else {
+        return ContendedFault::Refused;
+    };
+    // SAFETY: the faulting slot owns its running record until the requeue
+    // publishes it.
+    let saved = unsafe { zone.record(record).ctx_mut() };
+    let previous = *saved;
+    *saved = *context;
+    let passes = carrick_sched_core::OwedPasses::new();
+    let queued = zone.requeue_preempted(slot, record, &passes).is_queued();
+    carrick_el1::substrate::sched::object_wait::deliver_owed_passes(zone, slot, passes);
+    if !queued {
+        // SAFETY: a refused requeue leaves this slot owning the record.
+        *unsafe { zone.record(record).ctx_mut() } = previous;
+        return ContendedFault::Refused;
+    }
+    #[cfg(feature = "test-support")]
+    crate::test_support::record_host_requested_fault_requeue();
+    ContendedFault::Requeued
 }
 
 /// Park an unchanged user #PF on its MM holder's release. The waiter enrolls
@@ -1026,7 +1072,11 @@ pub(super) fn park_contended_fault(
                     *saved = *context;
                     Ok((record, false))
                 },
-                || lease.still_at(key, snapshot.observed()),
+                || {
+                    #[cfg(feature = "test-support")]
+                    crate::test_support::hold_fault_park_for_host_request(zone, slot);
+                    lease.still_at(key, snapshot.observed())
+                },
             );
             if result.is_err()
                 && let Some((record, previous)) = replaced
@@ -1056,6 +1106,7 @@ pub(super) fn park_contended_fault(
             ContendedFault::Parked
         }
         EditWaitOutcome::NoConflict | EditWaitOutcome::StaleToken => ContendedFault::Rerun,
+        EditWaitOutcome::HostRequested => requeue_host_requested_fault(zone, slot, context),
         EditWaitOutcome::Refused => ContendedFault::Refused,
     }
 }
@@ -1143,7 +1194,11 @@ pub(super) fn park_owner_fault_wait(
             *saved = *context;
             Ok((current, false))
         },
-        || task.mm.key.load(Ordering::Acquire) == mm.raw(),
+        || {
+            #[cfg(feature = "test-support")]
+            crate::test_support::hold_fault_park_for_host_request(zone, slot);
+            task.mm.key.load(Ordering::Acquire) == mm.raw()
+        },
     );
     match result {
         Ok(_) => {
@@ -1157,6 +1212,13 @@ pub(super) fn park_owner_fault_wait(
                 *unsafe { zone.record(record).ctx_mut() } = previous;
             }
             ContendedFault::Rerun
+        }
+        Err((ObjectWaitError::HostRequested, _)) => {
+            if let Some((record, previous)) = replaced {
+                // SAFETY: failed publication leaves this slot owning record.
+                *unsafe { zone.record(record).ctx_mut() } = previous;
+            }
+            requeue_host_requested_fault(zone, slot, context)
         }
         Err(_) => {
             if let Some((record, previous)) = replaced {

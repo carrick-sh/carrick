@@ -332,3 +332,46 @@ fn serial_host_exit_group_retires_a_sibling_at_its_syscall_return() {
         "IncompleteMeasurement: the run took no syscall-return process entry at all"
     );
 }
+
+/// #3694: a host request that closes a user fault's park is contention.
+///
+/// The worker's write faults on a fresh page with the MM editor held, so the
+/// #PF entry enrolls it on the editor's release. While it stands between
+/// that enrollment and the park's publication, the leader, on the carrier's
+/// second vCPU, calls `exit_group(42)`: its cancellation claims the worker's
+/// running record (`OnCpu -> OnCpuRequested`), which closes the park. The
+/// worker then leaves for its run queue with the fault's context, the
+/// request is honoured there, and the group exits 42. Before the fix the
+/// closed park was reported as an unresolved fault and the carrier died with
+/// `kernel fault policy refused: reason 0x9`.
+#[test]
+fn serial_host_request_closing_a_fault_park_requeues_the_faulting_thread() {
+    const TEST: &str = "serial_host_request_closing_a_fault_park_requeues_the_faulting_thread";
+    if !kvm_pool_fixture::bounded_child::in_bounded_child(TEST, std::time::Duration::from_secs(60))
+    {
+        return;
+    }
+    let elf = kvm_pool_fixture::assemble_fixture("native_fault_park_host_request.S", &[]);
+    let outcome = match kvm_pool_fixture::try_run_instrumented_pool_fixture(&elf, 256) {
+        Ok(outcome) => outcome,
+        Err(error) => panic!(
+            "a host request that closed a fault park ended the carrier instead of requeueing \
+             the faulting thread: {error}"
+        ),
+    };
+    assert_ne!(
+        outcome.run.exit_code, 65,
+        "FixtureFailed: the worker's fault was never held inside its park"
+    );
+    assert_ne!(
+        outcome.run.exit_code, 66,
+        "FixtureFailed: no host request reached the held worker within the bound"
+    );
+    assert_eq!(
+        outcome.run.exit_code, 0,
+        "the closed fault park must requeue the worker exactly once and the group must exit 42 \
+         (64 = no requeue was recorded, 68 = the child's status was not 42, 91 = a syscall \
+         failed)"
+    );
+    assert_eq!(outcome.run.terminating_signal, None);
+}

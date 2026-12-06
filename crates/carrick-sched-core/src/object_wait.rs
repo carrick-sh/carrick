@@ -612,6 +612,12 @@ pub enum ObjectWaitError {
     Changed,
     Occupied,
     Exhausted,
+    /// A host requester holds the exact running record
+    /// ([`Claim::OnCpuRequested`] on its own slot), which closes every new
+    /// park (#1467). This is contention, never a broken invariant: nothing
+    /// was enrolled, the operation is unchanged, and the running owner
+    /// reruns it after its exit honours the request (#3694).
+    HostRequested,
 }
 
 /// Exact work receipt: each visit is to a member of this object's queue;
