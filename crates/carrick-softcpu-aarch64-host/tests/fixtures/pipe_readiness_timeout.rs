@@ -37,6 +37,7 @@ unsafe extern "C" {
 const RD: i32 = 20;
 const WR: i32 = 21;
 const CLOSED: i32 = 23;
+const HIGH_CLOSED: i32 = 40;
 const POLLIN: i16 = 1;
 
 /// A raw call's result as the kernel returned it: `-errno` on failure.
@@ -142,6 +143,22 @@ fn main() {
     // writes, and descriptors this program opened.
     unsafe {
         println!("pipe {}", call(syscall(nr::PIPE2, fds.as_mut_ptr(), 0)));
+        syscall(nr::CLOSE, HIGH_CLOSED);
+    }
+    // Fresh pipe at fds 3 and 4 (compact table capacity 8) beside closed fd 40
+    // with nfds = 41: pselect6 must return EBADF, both with zero timeout and
+    // with a 10 ms timeout (never drop bits between backing_capacity and 64).
+    pselect("freshbad", HIGH_CLOSED + 1, &[fds[0], HIGH_CLOSED], &[], 0);
+    pselect(
+        "freshbadtmo",
+        HIGH_CLOSED + 1,
+        &[fds[0], HIGH_CLOSED],
+        &[],
+        10,
+    );
+    // SAFETY: each call passes descriptors this program opened or closes an
+    // unused slot before testing it.
+    unsafe {
         println!("dup.rd {}", call(syscall(nr::DUP3, fds[0], RD, 0)));
         println!("dup.wr {}", call(syscall(nr::DUP3, fds[1], WR, 0)));
         syscall(nr::CLOSE, fds[0]);
@@ -174,6 +191,9 @@ fn main() {
     ppoll("bad", &[CLOSED], 10);
     pselect("badbeside", CLOSED + 1, &[RD, CLOSED], &[], 10);
     ppoll("badbeside", &[RD, CLOSED], 10);
+    // Closed fd 40 above the 32-slot post-dup table capacity, beside RD.
+    pselect("badhigh", HIGH_CLOSED + 1, &[RD, HIGH_CLOSED], &[], 10);
+    ppoll("badhigh", &[RD, HIGH_CLOSED], 10);
     // The pipe is still usable after the refused calls.
     both("after", 0);
 
