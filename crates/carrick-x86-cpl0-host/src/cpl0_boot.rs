@@ -2388,7 +2388,10 @@ mod forward_execution_tests {
         image.gprs[carrick_x86::X86Reg::Rax as usize] = 0;
         image.gprs[carrick_x86::X86Reg::Rdi as usize] = fault_va;
         image.cr3 = 0x2000;
-        let mut lease_io = TestIo { image };
+        let mut lease_io = TestIo {
+            arm: carrick_hal::ArmCell::new(),
+            image,
+        };
         let lease = StoppedCpuLease {
             cpu: cpu_id,
             io: &mut lease_io,
