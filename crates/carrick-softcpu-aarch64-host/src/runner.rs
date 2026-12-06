@@ -986,6 +986,46 @@ where
     X::Error: core::fmt::Debug,
     F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
 {
+    run_single_process_inner(config, executor, setup, |_, publish| publish())
+}
+
+/// Witness entry wrapping each pre-entry `publish_soft_host_signals` boundary
+/// so a test can deterministically force the mid-`bind_zone_record` odd-seqlock
+/// window without bypassing any production code path (#3380).
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_single_process_with_executor_setup_and_signal_publish_hook<X, F, H>(
+    config: &SoftSingleProcessConfig<'_>,
+    executor: X,
+    setup: F,
+    signal_publish_hook: H,
+) -> Result<SoftProcessRun<X>, String>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+    F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
+    H: FnMut(
+        &carrick_kernel::kernel::KernelContext,
+        &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String>,
+{
+    run_single_process_inner(config, executor, setup, signal_publish_hook)
+}
+
+fn run_single_process_inner<X, F, H>(
+    config: &SoftSingleProcessConfig<'_>,
+    executor: X,
+    setup: F,
+    signal_publish_hook: H,
+) -> Result<SoftProcessRun<X>, String>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+    F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
+    H: FnMut(
+        &carrick_kernel::kernel::KernelContext,
+        &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String>,
+{
     let carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
     let topology = carrick_hal::carrier::carrier_topology(&crate::facade::SoftArmCarrier);
     // Publish the soft carrier's CPU count before creating the root thread so
@@ -1277,6 +1317,7 @@ where
                 &wake_slot,
                 aperture_scope.zone.as_mut(),
                 config.max_syscalls,
+                signal_publish_hook,
             )
         });
         // The root's executor leaves its slot, and its space retires, before
@@ -1363,8 +1404,14 @@ where
         pid: root_ctx.task().pid_ns_region().map(|r| r.ns_id()),
     };
     drop(root_ctx);
-    let summary =
-        drive_single_process_syscalls(&mut engine, dispatcher, &wake_slot, None, max_syscalls)?;
+    let summary = drive_single_process_syscalls(
+        &mut engine,
+        dispatcher,
+        &wake_slot,
+        None,
+        max_syscalls,
+        |_, publish| publish(),
+    )?;
     Ok(SoftProcessRun {
         exit_code: summary.exit_code,
         stdout: summary.stdout,
@@ -1392,16 +1439,21 @@ struct SingleProcessSummary {
     frame_inventory: FrameInventorySnapshot,
 }
 
-fn drive_single_process_syscalls<X>(
+fn drive_single_process_syscalls<X, H>(
     engine: &mut SoftAarch64Engine<X>,
     dispatcher: &mut SyscallDispatcher,
     wake_slot: &SingleCarrierHandbackWait,
     mut zone: Option<&mut SoftZone>,
     max_syscalls: usize,
+    mut signal_publish_hook: H,
 ) -> Result<SingleProcessSummary, String>
 where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
+    H: FnMut(
+        &carrick_kernel::kernel::KernelContext,
+        &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String>,
 {
     let reporter = CompatReporter::default();
     let mut refused_by_runner = std::collections::BTreeMap::<u64, u64>::new();
@@ -1508,7 +1560,9 @@ where
             pre_ctx.resources().files().id().raw(),
         );
 
-        publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)?;
+        signal_publish_hook(&pre_ctx, &mut || {
+            publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)
+        })?;
         if pre_ctx.thread().control_slot().native_signal_owner()
             && carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty())
         {
@@ -1551,7 +1605,14 @@ where
                         ));
                     }
                     syscall_turns += 1;
-                    publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)?;
+                    signal_publish_hook(&pre_ctx, &mut || {
+                        publish_soft_host_signals(
+                            engine,
+                            dispatcher,
+                            &pre_ctx,
+                            &mut external_signals,
+                        )
+                    })?;
                     zone.serve_idle_exit(engine, dispatcher)?;
                     continue;
                 }
@@ -1953,7 +2014,7 @@ where
         host_signal.as_ref(),
     ) == carrick_kernel::signal_ingress_producer::HostSignalEntryAction::MarkPendingHostWorkAndEnter
     {
-        carrick_el1_abi::mark_pending_host_work(0);
+        carrick_el1_abi::mark_pending_host_work(SOFT_ZONE_SLOT.index());
     }
     Ok(())
 }

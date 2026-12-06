@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use carrick_hal::GuestVmBackend as _;
 use carrick_softcpu_aarch64_host::{
     HostBlockRunner, SoftProcessRun, SoftSingleProcessConfig,
-    run_single_process_with_executor_and_setup, sample_el1_served,
+    run_single_process_with_executor_and_setup,
+    run_single_process_with_executor_setup_and_signal_publish_hook, sample_el1_served,
 };
 
 const CODE_VA: u64 = 0x0040_0000;
@@ -1562,4 +1563,207 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
         run.exit_code, 0,
         "PID 1 SIG_DFL HUP/INT/QUIT/TERM must stay parked until futex wake returns 0"
     );
+}
+
+/// #3380 soft AArch64 production-entry witness: a host `SIGTERM` sent via
+/// `kill(getpid(), SIGTERM)` kicks a ring-bound root spinning in ring-served
+/// `FUTEX_WAKE_PRIVATE` (`ReturnVenue::InZone`, zero host exits unless
+/// `pending_host_work` is set or kicked). When the one-shot pump kick lands
+/// while `ThreadControlSlot::bind_zone_record`'s seqlock is odd (`zone_record()`
+/// returns `None`), `publish_soft_host_signals` must mark `pending_host_work`
+/// on `SOFT_ZONE_SLOT` so the very next ring syscall exits via
+/// `ServedBoundary::Completed`, publishes the pending `SIGTERM`, runs the
+/// guest's handler (writing `T`), and exits 0.
+///
+/// Red when the `MarkPendingHostWorkAndEnter` block in
+/// `crates/carrick-softcpu-aarch64-host/src/runner.rs::publish_soft_host_signals`
+/// is removed: the one-shot kick is already spent, `FUTEX_WAKE_PRIVATE` keeps
+/// returning `Action::Served` in ring without exiting to the host, and the
+/// guest exhausts its block budget instead of delivering `SIGTERM`.
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let _carrier_lock = lock_soft_carrier_test();
+    const SIGTERM: u16 = 15;
+    const NR_WRITE: u16 = 64;
+    const FUTEX_WAKE_PRIVATE: u16 = 129;
+    const T_BYTE_OFFSET: u64 = 0x110;
+    const HANDLER_WORD: usize = 0x800 / 4;
+    const RESTORER_WORD: usize = 0xc00 / 4;
+
+    let mut action = [0u8; 32];
+    action[..8].copy_from_slice(&(CODE_VA + 0x800).to_le_bytes());
+    action[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
+    action[16..24].copy_from_slice(&(CODE_VA + 0xc00).to_le_bytes());
+
+    let mut code = Vec::new();
+    // rt_sigaction(SIGTERM, &action, NULL, 8)
+    code.push(movz(0, SIGTERM, 0));
+    code.extend(mov32(1, DATA_VA + SIGACTION_OFFSET));
+    code.push(movz(2, 0, 0));
+    code.push(movz(3, 8, 0));
+    code.push(movz(8, NR_RT_SIGACTION, 0));
+    code.push(A64_SVC_0);
+    // Spin in ring-served FUTEX_WAKE_PRIVATE until the SIGTERM handler writes
+    // CAUGHT_OFFSET. FUTEX_WAKE_PRIVATE has ReturnVenue::InZone so it never
+    // exits to the host unless pending_host_work is marked or a kick lands.
+    let loop_idx = code.len();
+    code.extend(mov32(0, DATA_VA + WORD_OFFSET));
+    code.push(movz(1, FUTEX_WAKE_PRIVATE, 0));
+    code.push(movz(2, 1, 0));
+    code.push(movz(3, 0, 0));
+    code.push(movz(4, 0, 0));
+    code.push(movz(5, 0, 0));
+    code.push(movz(8, NR_FUTEX, 0));
+    code.push(A64_SVC_0);
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(ldr(21, 9, 0));
+    code.push(0xf100_02bf); // cmp x21, #0
+    let branch_idx = code.len();
+    let rel = (loop_idx as isize - branch_idx as isize) as i32;
+    let imm19 = ((rel as u32) & 0x7_ffff) << 5;
+    code.push(0x5400_0000 | imm19); // b.eq loop_idx
+    code.push(sub_imm(0, 21, u32::from(SIGTERM)));
+    exit_with_x0(&mut code);
+    assert!(code.len() <= HANDLER_WORD);
+    code.resize(HANDLER_WORD, A64_NOP);
+    // Handler: write(1, "T", 1), store x0 into CAUGHT_OFFSET, return to restorer.
+    code.push(mov(19, 0));
+    code.push(mov(20, 30)); // save LR across SVC
+    code.push(movz(0, 1, 0));
+    code.extend(mov32(1, DATA_VA + T_BYTE_OFFSET));
+    code.push(movz(2, 1, 0));
+    code.push(movz(8, NR_WRITE, 0));
+    code.push(A64_SVC_0);
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(str_imm(19, 9, 0));
+    code.push(mov(30, 20));
+    code.push(A64_RET);
+    code.resize(RESTORER_WORD, A64_NOP);
+    code.push(movz(8, NR_RT_SIGRETURN, 0));
+    code.push(A64_SVC_0);
+
+    struct JoinGuard {
+        abort: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for JoinGuard {
+        fn drop(&mut self) {
+            self.abort.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take()
+                && let Err(payload) = handle.join()
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    let elf = build_elf(&code, &[(SIGACTION_OFFSET, &action), (T_BYTE_OFFSET, b"T")]);
+    let el1 = production_el1();
+    let mut config = SoftSingleProcessConfig::new(&elf, "/host-sigterm-odd-seqlock");
+    config.el1_elf_override = Some(&el1);
+
+    let abort = Arc::new(AtomicBool::new(false));
+    let abort_in_setup = Arc::clone(&abort);
+    let mut guard = JoinGuard {
+        abort,
+        handle: None,
+    };
+    let host_thread = Arc::new(Mutex::new(None));
+    let host_thread_in_setup = Arc::clone(&host_thread);
+    let arm_odd_window = Arc::new(AtomicBool::new(false));
+    let arm_in_setup = Arc::clone(&arm_odd_window);
+    let arm_in_hook = Arc::clone(&arm_odd_window);
+    let odd_window_hits = Arc::new(AtomicUsize::new(0));
+    let hits_in_hook = Arc::clone(&odd_window_hits);
+
+    let run_res = run_single_process_with_executor_setup_and_signal_publish_hook(
+        &config,
+        HostBlockRunner::new().expect("native arm64 block runner"),
+        move |engine| {
+            // Generous headroom for the passing path (boot + rt_sigaction +
+            // futex loop + handler + exit), while turning an unrecovered
+            // ring-only spin into a prompt deterministic failure on mutants.
+            engine.vcpu_mut().set_block_bound(100_000, 50);
+            let retained = engine
+                .vm()
+                .retained_metadata()
+                .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+            *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
+                let deadline = Instant::now() + PARK_DEADLINE;
+                while retained.el1_counters().served[usize::from(NR_FUTEX)].load(Ordering::Acquire)
+                    == 0
+                {
+                    if abort_in_setup.load(Ordering::Acquire) {
+                        return;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "guest never entered the ring-served FUTEX_WAKE_PRIVATE loop"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                arm_in_setup.store(true, Ordering::Release);
+                // SAFETY: sending SIGTERM to self while SoftSignalGlue pump is bound.
+                unsafe {
+                    assert_eq!(libc::kill(libc::getpid(), libc::SIGTERM), 0);
+                }
+            }));
+            Ok(())
+        },
+        move |ctx, publish| {
+            let control = ctx.thread().control_slot();
+            if control.native_signal_owner()
+                && carrick_signal_linux::has_process_pending()
+                && arm_in_hook.swap(false, Ordering::AcqRel)
+            {
+                assert!(
+                    control.zone_record().is_some(),
+                    "ring-bound root must have a bound zone_record before the forced odd window"
+                );
+                let result = control.with_zone_record_seqlock_odd_for_test(|| {
+                    assert!(
+                        control.zone_record().is_none(),
+                        "odd seqlock must hide zone_record during publish_soft_host_signals"
+                    );
+                    hits_in_hook.fetch_add(1, Ordering::AcqRel);
+                    publish()
+                });
+                assert!(
+                    control.zone_record().is_some(),
+                    "zone_record must be visible again after the odd seqlock finishes"
+                );
+                return result;
+            }
+            publish()
+        },
+    );
+    guard.handle = host_thread.lock().unwrap().take();
+    drop(guard);
+    carrick_signal_linux::clear_proc_pending();
+    carrick_signal_linux::clear_thread_pending();
+    assert_eq!(
+        odd_window_hits.load(Ordering::Acquire),
+        1,
+        "forced odd-seqlock window must have fired exactly once on the SIGTERM kick"
+    );
+    let run = run_res.expect(
+        "ring-bound root must receive host SIGTERM after an odd zone_record seqlock window",
+    );
+    println!(
+        "soft odd-seqlock SIGTERM: exit={} stdout={:?} census={:?} counted_enosys={:?}",
+        run.exit_code, run.stdout, run.reply_census, run.counted_enosys
+    );
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(run.counted_enosys, Vec::new());
+    assert!(
+        run.reply_census.ring_completed >= 2,
+        "rt_sigaction plus the pending_host_work FUTEX_WAKE_PRIVATE return must cross the completed boundary: {:?}",
+        run.reply_census
+    );
+    assert_eq!(run.stdout, b"T", "SIGTERM handler must write T");
+    assert_eq!(run.exit_code, 0, "SIGTERM handler must run and exit 0");
 }
