@@ -56,6 +56,7 @@ fn a_remembered_page_admits_nothing_outside_itself() {
         0x11f_f000,
         0x120_1004,
         0x120_1001,
+        0x120_1002,
         0xffff_ffff_ffff_f000,
         0x8000_0000_0120_1000,
         0x0000_0001_0120_1000,
@@ -67,6 +68,23 @@ fn a_remembered_page_admits_nothing_outside_itself() {
         );
         assert_eq!(remembered(&words), before, "{refused:#x}");
     }
+}
+
+/// With no page remembered, nothing is admitted without the spans: page
+/// zero's words (the empty slot's own bits) are refused, and counted.
+#[test]
+fn an_empty_slot_admits_no_word_of_page_zero() {
+    let words = words();
+    for refused in [0u64, 8, 0xff8, 1, 2, 3] {
+        assert_eq!(
+            words.word_address(refused),
+            Err(DescriptorRefusal::TableOutsidePrimary),
+            "{refused:#x}"
+        );
+        assert_eq!(AdmittedPage::NONE.word(refused), None, "{refused:#x}");
+    }
+    assert_eq!(remembered(&words), AdmittedPage::NONE.0);
+    assert_eq!(admissions(&words), 6);
 }
 
 /// A page the window only partly covers is never remembered: each of its
