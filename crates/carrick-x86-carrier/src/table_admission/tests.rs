@@ -110,6 +110,59 @@ fn a_partly_admitted_page_is_decided_word_by_word() {
     assert_eq!(admissions(&words), 4);
 }
 
+/// Even a single excluded boundary word (first or last word of a page)
+/// prevents remembering that page, leaves an already-remembered whole page
+/// untouched, and refuses the excluded word — for both grant and extent spans.
+#[test]
+fn a_page_missing_one_boundary_word_is_never_remembered() {
+    let gpa = carrick_core_abi::X86_CPL0_INITIAL_EXTENT_GPA;
+    let va = carrick_core_abi::X86_CPL0_INITIAL_EXTENT_VA;
+    let words = TableWordAdmission::new(
+        0x120_0008..0x120_2ff8,
+        Some([gpa + 0x1008..gpa + 0x2000, gpa + 0x3000..gpa + 0x3ff8]),
+    );
+    // Arm the whole middle grant page first.
+    assert_eq!(words.word_address(0x120_1000), Ok(DIRECT + 0x120_1000));
+    let before = remembered(&words);
+    assert_eq!(before, 0x120_1000 | AdmittedPage::VALID);
+
+    // Grant page missing only its first word (0x120_0000).
+    assert_eq!(words.word_address(0x120_0008), Ok(DIRECT + 0x120_0008));
+    assert_eq!(remembered(&words), before);
+    assert_eq!(
+        words.word_address(0x120_0000),
+        Err(DescriptorRefusal::TableOutsidePrimary)
+    );
+    assert_eq!(remembered(&words), before);
+
+    // Grant page missing only its last word (0x120_2ff8).
+    assert_eq!(words.word_address(0x120_2ff0), Ok(DIRECT + 0x120_2ff0));
+    assert_eq!(remembered(&words), before);
+    assert_eq!(
+        words.word_address(0x120_2ff8),
+        Err(DescriptorRefusal::TableOutsidePrimary)
+    );
+    assert_eq!(remembered(&words), before);
+
+    // Extent page missing only its first word (gpa + 0x1000).
+    assert_eq!(words.word_address(gpa + 0x1008), Ok(va + 0x1008));
+    assert_eq!(remembered(&words), before);
+    assert_eq!(
+        words.word_address(gpa + 0x1000),
+        Err(DescriptorRefusal::TableOutsidePrimary)
+    );
+    assert_eq!(remembered(&words), before);
+
+    // Extent page missing only its last word (gpa + 0x3ff8).
+    assert_eq!(words.word_address(gpa + 0x3ff0), Ok(va + 0x3ff0));
+    assert_eq!(remembered(&words), before);
+    assert_eq!(
+        words.word_address(gpa + 0x3ff8),
+        Err(DescriptorRefusal::TableOutsidePrimary)
+    );
+    assert_eq!(remembered(&words), before);
+}
+
 /// A licensed extent page is reached through the extent alias, the same
 /// when remembered as when decided from the spans, and an extent page
 /// outside the license is refused beside a remembered one.
