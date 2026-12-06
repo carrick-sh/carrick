@@ -829,6 +829,10 @@ impl HvpatchRuntimeDirectory {
             .stamped_vcpu_budget()
             .map_err(RuntimeError::Trap)?;
         let ptr = carrick_vmm_hvf::read_el1_region_host_ptr();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the HVF carrier publishes its own mapped region"
+        )]
         carrick_kernel::el1_delegation::record_el1_region_host_ptr(ptr);
         // Before any executor starts: an executor that finds no guest
         // scheduler parks on the host run queue, and would stay there once
@@ -960,6 +964,10 @@ impl HvpatchRuntimeDirectory {
         // this ordering belongs to teardown. Write-back errors stay sticky on
         // the affected descriptions.
         carrick_kernel::el1_delegation::recall_all_delegated();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the HVF carrier withdraws its own region at teardown"
+        )]
         carrick_kernel::el1_delegation::clear_el1_region_host_ptr();
         result.and(deadlines)
     }

@@ -454,14 +454,14 @@ fn host_slot_signal_is_reserved_and_cancelled_into_exact_kernel_ownership() {
     )
     .expect("continuation");
     let tid = context.thread().key().tid.raw();
-    carrick_signal_linux::publish_pending_for(tid, 10);
+    _signal_guard.publish_pending_for(tid, 10);
     let event = SignalReadinessProbe::from_continuation(&continuation)
         .event()
         .expect("host-slot readiness reservation");
     assert_eq!(event.reserved_signal().expect("reservation").signum(), 10);
     drop(event);
     assert_eq!(
-        carrick_signal_linux::take_pending_for(tid),
+        _signal_guard.take_pending_for(tid),
         0,
         "imported host ownership is not duplicated back into the lossy host bitmask"
     );
@@ -560,8 +560,8 @@ fn serial_host_periodic_process_timer_keeps_other_threads_sleep_deadline() {
     .unwrap();
     let deadline = continuation.deadline().unwrap();
     for tick in 0..3 {
-        carrick_signal_linux::publish_process_timer_signal(14, None);
-        assert!(carrick_signal_linux::claim_unblocked_pending_for(
+        _signal_guard.publish_process_timer_signal(14, None);
+        assert!(_signal_guard.claim_unblocked_pending_for(
             leader.thread().key().tid.raw(),
             carrick_abi::SigBlockMask::NONE,
         ));
@@ -580,7 +580,7 @@ fn serial_host_periodic_process_timer_keeps_other_threads_sleep_deadline() {
                         super::super::signal_ingress_producer::HostIngressTarget::from_context(
                             &leader
                         ),
-                        carrick_signal_linux::take_pending_event_for,
+                        |tid| _signal_guard.take_pending_event_for(tid),
                     )
                     .unwrap(),
                 super::super::signal_ingress_producer::HostIngressStep::Published
@@ -596,7 +596,8 @@ fn serial_host_periodic_process_timer_keeps_other_threads_sleep_deadline() {
             assert_eq!(take_signal_copies().len(), 1);
         } else {
             assert_eq!(
-                carrick_signal_linux::take_pending_event_for(leader.thread().key().tid.raw())
+                _signal_guard
+                    .take_pending_event_for(leader.thread().key().tid.raw())
                     .unwrap()
                     .signum,
                 14
@@ -642,8 +643,8 @@ fn serial_host_native_forwarded_read_publishes_distinct_ingress_domains() {
     )
     .expect("forwarded read continuation");
     let tid = context.thread().key().tid.raw();
-    let _ = carrick_signal_linux::take_pending_event_for(tid);
-    carrick_signal_linux::publish_pending_for(tid, 2);
+    let _ = _signal_guard.take_pending_event_for(tid);
+    _signal_guard.publish_pending_for(tid, 2);
     let event = SignalReadinessProbe::from_continuation(&continuation)
         .event()
         .expect("signal wakes forwarded read");
@@ -653,7 +654,8 @@ fn serial_host_native_forwarded_read_publishes_distinct_ingress_domains() {
     let target = super::super::signal_ingress_producer::HostIngressTarget::from_context(&context);
     assert_eq!(
         producer
-            .publish(&queue, target, carrick_signal_linux::take_pending_event_for)
+            .publish(&queue, target, |tid| _signal_guard
+                .take_pending_event_for(tid))
             .unwrap(),
         super::super::signal_ingress_producer::HostIngressStep::Published
     );
@@ -663,9 +665,9 @@ fn serial_host_native_forwarded_read_publishes_distinct_ingress_domains() {
     assert_eq!(event.binding().generation.raw(), 1);
     assert_eq!(event.process_birth(), None);
     assert_eq!(event.process_target(), None);
-    assert_eq!(carrick_signal_linux::take_pending_for(tid), 0);
+    assert_eq!(_signal_guard.take_pending_for(tid), 0);
 
-    carrick_signal_linux::publish_process_signal(2);
+    _signal_guard.publish_process_signal(2);
     let proc_wake = SignalReadinessProbe::from_continuation(&continuation)
         .event()
         .expect("process signal wakes forwarded read");
@@ -673,7 +675,8 @@ fn serial_host_native_forwarded_read_publishes_distinct_ingress_domains() {
     let target = super::super::signal_ingress_producer::HostIngressTarget::from_context(&context);
     assert_eq!(
         producer
-            .publish(&queue, target, carrick_signal_linux::take_pending_event_for)
+            .publish(&queue, target, |tid| _signal_guard
+                .take_pending_event_for(tid))
             .unwrap(),
         super::super::signal_ingress_producer::HostIngressStep::Published
     );
@@ -694,7 +697,7 @@ fn serial_host_native_forwarded_read_publishes_distinct_ingress_domains() {
             expected_birth,
         )
     );
-    assert_eq!(carrick_signal_linux::take_pending_for(tid), 0);
+    assert_eq!(_signal_guard.take_pending_for(tid), 0);
 }
 
 #[test]
@@ -757,7 +760,7 @@ fn serial_host_native_forwarded_read_keeps_bridge_signal_for_ingress() {
         .expect("forwarded read continuation");
         assert_eq!(continuation.native_restart_eligible(), eligible);
         let tid = context.thread().key().tid.raw();
-        carrick_signal_linux::publish_process_signal(2);
+        _signal_guard.publish_process_signal(2);
         let event = SignalReadinessProbe::from_continuation(&continuation)
             .event()
             .expect("signal wakes forwarded read");
@@ -775,7 +778,8 @@ fn serial_host_native_forwarded_read_keeps_bridge_signal_for_ingress() {
             super::super::signal_ingress_producer::HostIngressTarget::from_context(&context);
         assert_eq!(
             producer
-                .publish(&queue, target, carrick_signal_linux::take_pending_event_for)
+                .publish(&queue, target, |tid| _signal_guard
+                    .take_pending_event_for(tid))
                 .unwrap(),
             super::super::signal_ingress_producer::HostIngressStep::Published
         );
@@ -811,7 +815,7 @@ fn serial_host_native_forwarded_read_keeps_bridge_signal_for_ingress() {
                 carrick_syscall_abi::LINUX_EINTR.guest_retval() as u64
             }
         );
-        assert_eq!(carrick_signal_linux::take_pending_for(tid), 0);
+        assert_eq!(_signal_guard.take_pending_for(tid), 0);
         if eligible {
             // An interrupted restart-class checkpoint with no handler to run
             // must transparently rewind its SVC instead of returning EINTR.
@@ -914,7 +918,7 @@ fn serial_host_native_owned_write_park_ignores_caught_sigalrm_until_sigkill() {
         wait,
     );
     let tid = context.thread().key().tid.raw();
-    carrick_signal_linux::publish_process_timer_signal(14, None);
+    _signal_guard.publish_process_timer_signal(14, None);
     let probe = SignalReadinessProbe::from_continuation(&write);
     assert_eq!(
         probe.event(),
@@ -922,19 +926,20 @@ fn serial_host_native_owned_write_park_ignores_caught_sigalrm_until_sigkill() {
         "SIGALRM with a handler must not wake a parked owned write"
     );
     assert!(
-        carrick_signal_linux::claim_unblocked_pending_for(tid + 1, carrick_abi::SigBlockMask::NONE,),
+        _signal_guard.claim_unblocked_pending_for(tid + 1, carrick_abi::SigBlockMask::NONE,),
         "owned write park must not consume PROC_WAKE_OWNER for SIGALRM"
     );
     assert_eq!(
-        carrick_signal_linux::take_pending_event_for(tid + 1)
+        _signal_guard
+            .take_pending_event_for(tid + 1)
             .unwrap()
             .signum,
         14
     );
-    carrick_signal_linux::publish_process_signal(carrick_abi::LINUX_SIGKILL);
+    _signal_guard.publish_process_signal(carrick_abi::LINUX_SIGKILL);
     let event = probe.event();
     // Clean the bridge even on a red witness, before asserting.
-    let pending = carrick_signal_linux::take_pending_event_for(tid);
+    let pending = _signal_guard.take_pending_event_for(tid);
     assert_eq!(
         event,
         Some(ContinuationEvent::OwnerCancelled(
@@ -992,13 +997,13 @@ fn serial_host_ignored_sigint_does_not_interrupt_forwarded_read() {
     )
     .expect("forwarded read continuation");
     let tid = context.thread().key().tid.raw();
-    carrick_signal_linux::publish_process_signal(2);
+    _signal_guard.publish_process_signal(2);
     assert_eq!(
         SignalReadinessProbe::from_continuation(&continuation).event(),
         None,
         "a background job with SIGINT ignored must not wake with EINTR on Ctrl-C"
     );
-    assert_eq!(carrick_signal_linux::take_pending_for(tid), 2);
+    assert_eq!(_signal_guard.take_pending_for(tid), 2);
 }
 
 #[test]
@@ -1049,7 +1054,7 @@ fn serial_host_sibling_stealing_process_sigint_restarts_blocked_read() {
         .unwrap(),
     )
     .expect("forwarded read continuation");
-    carrick_signal_linux::publish_process_signal(2);
+    _signal_guard.publish_process_signal(2);
     let event = SignalReadinessProbe::from_continuation(&continuation)
         .event()
         .expect("caught SIGINT wakes forwarded read");
@@ -1063,7 +1068,8 @@ fn serial_host_sibling_stealing_process_sigint_restarts_blocked_read() {
     let target = super::super::signal_ingress_producer::HostIngressTarget::from_context(&context);
     assert_eq!(
         producer
-            .publish(&queue, target, carrick_signal_linux::take_pending_event_for)
+            .publish(&queue, target, |tid| _signal_guard
+                .take_pending_event_for(tid))
             .unwrap(),
         super::super::signal_ingress_producer::HostIngressStep::Published
     );
@@ -1164,7 +1170,7 @@ fn serial_host_pselect_stolen_signal_restores_mask_before_guest_sigprocmask() {
     )
     .unwrap();
     let masks = continuation.signal_masks();
-    carrick_signal_linux::publish_process_signal(2);
+    _signal_guard.publish_process_signal(2);
     let event = SignalReadinessProbe::from_continuation(&continuation)
         .event()
         .expect("temporary pselect/ppoll mask admits SIGINT");
@@ -1173,7 +1179,7 @@ fn serial_host_pselect_stolen_signal_restores_mask_before_guest_sigprocmask() {
         completed.completion,
         ContinuationCompletion::Errno(carrick_syscall_abi::LINUX_EINTR)
     ));
-    let _ = carrick_signal_linux::take_pending_event_for(context.thread().key().tid.raw());
+    let _ = _signal_guard.take_pending_event_for(context.thread().key().tid.raw());
     super::super::arm_native_forwarded_wait_mask(fixture.control_slot(), masks);
     assert!(fixture.control_slot().forwarded_wait_mask_armed());
     // The signal was stolen by a sibling before the checkpoint ran. The
@@ -1277,7 +1283,7 @@ fn serial_host_ppoll_temporary_mask_delivers_then_restores_blocked_sigint() {
     // The host-side continuation uses the temporary mask. The native owner
     // must still save the persistent mask into the signal frame.
     let masks = continuation.signal_masks();
-    carrick_signal_linux::publish_process_signal(2);
+    _signal_guard.publish_process_signal(2);
     let event = SignalReadinessProbe::from_continuation(&continuation)
         .event()
         .expect("temporary ppoll mask admits SIGINT");
@@ -1295,7 +1301,7 @@ fn serial_host_ppoll_temporary_mask_delivers_then_restores_blocked_sigint() {
             .publish(
                 &queue,
                 super::super::signal_ingress_producer::HostIngressTarget::from_context(&context),
-                carrick_signal_linux::take_pending_event_for,
+                |tid| _signal_guard.take_pending_event_for(tid),
             )
             .unwrap(),
         super::super::signal_ingress_producer::HostIngressStep::Published
@@ -1408,7 +1414,7 @@ fn serial_host_two_live_reads_share_one_process_signal_wake() {
     }
     fixtures[0].install_sigint_handler(true);
     fixtures[1].install_sigint_handler(true);
-    carrick_signal_linux::publish_process_signal(2);
+    _signal_guard.publish_process_signal(2);
     let selected = continuations.remove(0);
     let other = continuations.remove(0);
     let event = SignalReadinessProbe::from_continuation(&selected)
@@ -1431,7 +1437,7 @@ fn serial_host_two_live_reads_share_one_process_signal_wake() {
             .publish(
                 &queue,
                 super::super::signal_ingress_producer::HostIngressTarget::from_context(&leader),
-                carrick_signal_linux::take_pending_event_for,
+                |tid| _signal_guard.take_pending_event_for(tid),
             )
             .unwrap(),
         super::super::signal_ingress_producer::HostIngressStep::Published
@@ -1441,7 +1447,7 @@ fn serial_host_two_live_reads_share_one_process_signal_wake() {
             .publish(
                 &queue,
                 super::super::signal_ingress_producer::HostIngressTarget::from_context(&worker),
-                carrick_signal_linux::take_pending_event_for,
+                |tid| _signal_guard.take_pending_event_for(tid),
             )
             .unwrap(),
         super::super::signal_ingress_producer::HostIngressStep::Idle
@@ -1509,8 +1515,8 @@ fn serial_host_timed_recv_waiter_keeps_deadline_when_peer_claims_signal() {
     .unwrap();
     assert!(!continuation.native_restart_eligible());
     let deadline = continuation.deadline();
-    carrick_signal_linux::publish_process_signal(2);
-    assert!(carrick_signal_linux::claim_unblocked_pending_for(
+    _signal_guard.publish_process_signal(2);
+    assert!(_signal_guard.claim_unblocked_pending_for(
         leader.thread().key().tid.raw(),
         carrick_abi::SigBlockMask::NONE,
     ));
@@ -1520,7 +1526,8 @@ fn serial_host_timed_recv_waiter_keeps_deadline_when_peer_claims_signal() {
     );
     assert_eq!(continuation.deadline(), deadline);
     assert_eq!(
-        carrick_signal_linux::take_pending_event_for(leader.thread().key().tid.raw())
+        _signal_guard
+            .take_pending_event_for(leader.thread().key().tid.raw())
             .unwrap()
             .signum,
         2
@@ -1559,9 +1566,9 @@ fn realtime_host_slot_import_preserves_fifo_multiplicity_and_exact_cancellation_
         state.record_pending_action(rt_b, action_b);
     });
     let tid = context.thread().key().tid.raw();
-    carrick_signal_linux::publish_pending_for(tid, 32);
-    carrick_signal_linux::publish_pending_for(tid, 32);
-    carrick_signal_linux::publish_pending_for(tid, 33);
+    _signal_guard.publish_pending_for(tid, 32);
+    _signal_guard.publish_pending_for(tid, 32);
+    _signal_guard.publish_pending_for(tid, 33);
 
     let continuation = BlockedContinuation::from_dispatch_outcome(
         DispatchOutcome::WaitOnFds {
@@ -1673,7 +1680,7 @@ fn kernel_native_guest_signal_continuation_cancels_and_delivers_without_host_sid
         carrick_kernel::kernel::ExactThreadSignalPost::Posted(Some(context.thread().key()))
     );
     assert_eq!(
-        carrick_signal_linux::take_pending_for(context.thread().key().tid.raw()),
+        _signal_guard.take_pending_for(context.thread().key().tid.raw()),
         0
     );
     let event = await_event(&service, wake_token).expect("Kernel-native guest signal readiness");

@@ -6039,7 +6039,8 @@ pub(crate) mod tests {
                             doorbell,
                         );
                     } else if native && signum == Some(carrick_abi::LINUX_SIGSTOP) {
-                        carrick_signal_linux::publish_pending_for(
+                        crate::vcpu_loop::signal_ingress_producer::publish_pending_for_under_lease(
+                            &host_globals,
                             root.thread().registry_id().raw(),
                             carrick_abi::LINUX_SIGSTOP,
                         );
@@ -6050,7 +6051,8 @@ pub(crate) mod tests {
                             "SIGSTOP must leave fstat parked while its editor is held"
                         );
                         assert!(engine.completed_syscalls.is_empty());
-                        carrick_signal_linux::publish_pending_for(
+                        crate::vcpu_loop::signal_ingress_producer::publish_pending_for_under_lease(
+                            &host_globals,
                             root.thread().registry_id().raw(),
                             carrick_abi::LINUX_SIGCONT,
                         );

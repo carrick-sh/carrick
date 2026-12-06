@@ -2571,6 +2571,15 @@ mod tests {
 
     #[test]
     fn kvm_block_forward_pselect6_installs_temporary_signal_mask_and_binds_futex() {
+        let _signal_guard =
+            crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(
+                "kvm_block_forward_pselect6_installs_temporary_signal_mask_and_binds_futex",
+            );
+        kvm_block_forward_pselect6_installs_temporary_signal_mask_and_binds_futex_case();
+    }
+
+    /// The witness body; the caller holds the host signal bridge.
+    fn kvm_block_forward_pselect6_installs_temporary_signal_mask_and_binds_futex_case() {
         let (kernel, context) = bootstrap(14_001);
         let state = make_x86_state(&context);
         let binding = make_x86_binding(&context, &state);
@@ -2663,6 +2672,17 @@ mod tests {
 
     #[test]
     fn kvm_block_forward_ppoll_host_readiness_installs_temporary_signal_mask_and_binds_futex() {
+        let _signal_guard =
+            crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(
+                "kvm_block_forward_ppoll_host_readiness_installs_temporary_signal_mask_and_binds_futex",
+            );
+        kvm_block_forward_ppoll_host_readiness_installs_temporary_signal_mask_and_binds_futex_case(
+        );
+    }
+
+    /// The witness body; the caller holds the host signal bridge.
+    fn kvm_block_forward_ppoll_host_readiness_installs_temporary_signal_mask_and_binds_futex_case()
+    {
         let (kernel, context) = bootstrap(14_002);
         let state = make_x86_state(&context);
         let binding = make_x86_binding(&context, &state);
@@ -2760,21 +2780,25 @@ mod tests {
                 crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(
                     "simulated_unwound_signal_test",
                 );
-            carrick_signal_linux::publish_process_signal(2);
-            carrick_signal_linux::publish_pending_for(14_001, 2);
+            _signal_guard.publish_process_signal(2);
+            _signal_guard.publish_pending_for(14_001, 2);
             panic!("simulated signal-publication test failure before draining bridge");
         });
         assert!(unwound.is_err());
 
-        let _post_unwind_guard =
+        // One guard from here to the end: the signal this test leaks on
+        // purpose stays inside its custody, so no parallel test consumes it
+        // or trips over it (#3674).
+        let signal_guard =
             crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(
                 "verify_clean_after_unwind",
             );
-        drop(_post_unwind_guard);
-
-        carrick_signal_linux::publish_process_signal(2);
-        kvm_block_forward_ppoll_host_readiness_installs_temporary_signal_mask_and_binds_futex();
-        kvm_block_forward_pselect6_installs_temporary_signal_mask_and_binds_futex();
+        signal_guard.publish_process_signal(2);
+        kvm_block_forward_ppoll_host_readiness_installs_temporary_signal_mask_and_binds_futex_case(
+        );
+        kvm_block_forward_pselect6_installs_temporary_signal_mask_and_binds_futex_case();
+        // A nested guard on this thread re-enters the lease and must still
+        // see the signal the wait probes left pending.
         let detected = std::panic::catch_unwind(|| {
             let _signal_guard =
                 crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(
@@ -2785,8 +2809,7 @@ mod tests {
             detected.is_err(),
             "HostSignalBridgeGuard::acquire must fail loudly when a prior test leaked PROC_PENDING"
         );
-        carrick_signal_linux::clear_proc_pending();
-        carrick_signal_linux::clear_thread_pending();
+        signal_guard.clear_pending();
     }
 }
 

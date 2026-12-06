@@ -994,9 +994,14 @@ fn pipe2_lane_contention_does_not_exhaust_the_default_executor_pool() {
     let dispatcher = SyscallDispatcher::new();
     let context = dispatcher.capture_one_task_context().unwrap();
     let owner = context.kernel().ipc().unwrap();
+    // One lease for the whole test, held by this thread: the workers run
+    // inside it at once (a lease per worker would queue them on the lock
+    // and serialize the pool this witnesses).
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let custody = host_globals.share();
     // Free `waiters` pipes: the creates pop their slots (LIFO) as new
     // incarnations whose lanes the holder holds for the old ones.
-    let slots: Vec<_> = crate::host_globals_tests::with_test_zone(zone, || {
+    let slots: Vec<_> = crate::host_globals_tests::with_shared_test_zone(custody, zone, || {
         let objects: Vec<_> = (0..waiters)
             .map(|_| owner.create_pipe(PIPE_CAPACITY).unwrap())
             .collect();
@@ -1065,6 +1070,7 @@ fn pipe2_lane_contention_does_not_exhaust_the_default_executor_pool() {
         ready.notify_one();
     };
     let (events_tx, events) = mpsc::channel();
+    let (bound_tx, bound) = mpsc::channel();
     let enrolled = std::sync::atomic::AtomicUsize::new(0);
     let memories: Vec<_> = (0..waiters)
         .map(|_| std::sync::Mutex::new(LinearMemory::new(0x71_0000, vec![0xa5; 0x2000])))
@@ -1083,6 +1089,7 @@ fn pipe2_lane_contention_does_not_exhaust_the_default_executor_pool() {
         };
         let verdict = std::thread::scope(|pool| {
             for _ in 0..workers {
+                let bound_tx = bound_tx.clone();
                 let (jobs, ready, events_tx, memories, enrolled, dispatch, resume, release_all) = (
                     &jobs,
                     &ready,
@@ -1094,7 +1101,8 @@ fn pipe2_lane_contention_does_not_exhaust_the_default_executor_pool() {
                     &release_all,
                 );
                 pool.spawn(move || {
-                    crate::host_globals_tests::with_test_zone(zone, || {
+                    crate::host_globals_tests::with_shared_test_zone(custody, zone, || {
+                        bound_tx.send(()).unwrap();
                         loop {
                             let job = {
                                 let mut queue = jobs.lock().unwrap();
@@ -1153,6 +1161,17 @@ fn pipe2_lane_contention_does_not_exhaust_the_default_executor_pool() {
                         }
                     })
                 });
+            }
+            // Every worker is bound and serving before the first job: the
+            // pool under test is `workers` wide, not one worker at a time.
+            for worker in 0..workers {
+                if bound.recv_timeout(PINNED).is_err() {
+                    for _ in 0..workers {
+                        jobs.lock().unwrap().push_back(None);
+                    }
+                    ready.notify_all();
+                    panic!("only {worker} of {workers} pool workers bound their zone at once");
+                }
             }
             for i in 0..waiters {
                 push(PoolJob::Pipe2(i));

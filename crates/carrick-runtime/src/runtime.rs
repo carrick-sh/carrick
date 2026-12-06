@@ -727,6 +727,10 @@ fn run_address_space_with_hvf_and_dispatcher(
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let ptr = carrick_vmm_hvf::read_el1_region_host_ptr();
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "the HVF carrier publishes its own mapped region"
+            )]
             carrick_kernel::el1_delegation::record_el1_region_host_ptr(ptr);
             // The engine calibrated the carrier's realtime word at load; the
             // container's clock owns it from here on, so every offset change
