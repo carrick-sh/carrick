@@ -114,6 +114,10 @@ pub struct SoftRunTrace {
     /// Start RIPs of the most recent blocks, oldest first (at most
     /// [`RECENT_BLOCKS`]).
     pub recent: std::collections::VecDeque<u64>,
+    /// Launches across every run: each polled the timer and the kick once
+    /// and then ran one or more chained blocks (#3644). `blocks / launches`
+    /// is the mean chain length.
+    pub launches: u64,
 }
 
 impl SoftRunTrace {
@@ -150,6 +154,8 @@ pub type SoftStepIrqInjector = Box<dyn FnMut(u8, u8, Option<u8>) -> Option<u8> +
 pub struct SoftRunner {
     machine: SoftMachine<SoftCarrierMemory>,
     max_blocks: u64,
+    /// The most blocks one launch chains before it polls again.
+    chain_quantum: u64,
     trace: SoftRunTrace,
     step_observer: Option<SoftStepObserver>,
     step_irq_injector: Option<SoftStepIrqInjector>,
@@ -159,9 +165,12 @@ impl SoftRunner {
     pub fn new(mut machine: SoftMachine<SoftCarrierMemory>, max_blocks: u64) -> Self {
         let clock = machine.mem().tsc_clock();
         machine.set_shared_block_tsc_clock(clock);
+        let chain_quantum = carrick_softmmu::block_cache::chain_quantum_for_owner();
+        machine.cpu_mut().set_chain_links(chain_quantum > 1);
         Self {
             machine,
             max_blocks,
+            chain_quantum,
             trace: SoftRunTrace::default(),
             step_observer: None,
             step_irq_injector: None,
@@ -224,16 +233,48 @@ impl SoftRunner {
                 });
                 return None;
             }
-            let before = session.context().rip;
+            let head = session.context().rip;
             let before_cpl = session.context().cpl;
             let cr3 = session.context().cr3;
-            if self.trace.recent.len() == RECENT_BLOCKS {
-                self.trace.recent.pop_front();
-            }
-            self.trace.recent.push_back(before);
-            let step =
-                session.step_with_kick(&|| kicked.is_some_and(|kick| kick.load(Ordering::Acquire)));
-            self.trace.blocks += 1;
+            let (recent, deliveries) = (&mut self.trace.recent, &mut self.trace.deliveries);
+            let mut started = |rip: u64| {
+                if recent.len() == RECENT_BLOCKS {
+                    recent.pop_front();
+                }
+                recent.push_back(rip);
+            };
+            started(head);
+            // A per-block observer or injector sees every boundary, so its
+            // run does not chain. Otherwise a launch runs to the quantum or
+            // the block budget, whichever is nearer.
+            let budget = if self.step_observer.is_some() || self.step_irq_injector.is_some() {
+                1
+            } else {
+                self.chain_quantum
+                    .min(self.max_blocks - self.trace.blocks)
+                    .max(1)
+            };
+            let step = session.run_chain(
+                budget,
+                &|| kicked.is_some_and(|kick| kick.load(Ordering::Acquire)),
+                |from, to| {
+                    if stubs.contains(&to) && !stubs.contains(&from) {
+                        deliveries.push((from, to));
+                    }
+                    started(to);
+                },
+            );
+            self.trace.launches += 1;
+            let (before, step) = match step {
+                Ok(launch) => {
+                    self.trace.blocks += launch.blocks;
+                    (launch.last_rip, Ok(launch.exit))
+                }
+                Err(error) => {
+                    self.trace.blocks += 1;
+                    (head, Err(error))
+                }
+            };
             let exit = match step {
                 Err(error) => {
                     self.trace.stop = Some(SoftStop::Emit {

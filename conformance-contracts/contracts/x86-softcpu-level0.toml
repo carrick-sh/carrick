@@ -39,6 +39,12 @@ rationale = "Level 0 same-ISA copy-through binary translation in carrick-softcpu
 # Legal descriptor/segment/IRET instructions exit Sensitive for machine-owner
 # service, exactly like LAR/LSL; they never execute against host system state.
 # Translation caching validates frame generations and live executable TLB mappings.
+# Direct block chaining (#3644): a block records the blocks that followed it
+# (carrick-softmmu BlockLink); a link replaces only the keyed lookup, so a
+# linked entry is validated like any other. A chained launch
+# (RunningMachine::run_chain) follows plain control flow for at most
+# CHAIN_QUANTUM blocks and reads the host kick and the local APIC IRR before
+# every successor; softcpu_apic_timer.rs binds each bound with a negative witness.
 # #626 items 4 (cross-page LOCK
 # atomicity) and 5 (in-block self-modification) remain outside this contract.
 
@@ -63,7 +69,7 @@ kind = "upper-bound"
 metric = "softcpu_code_page_walks"
 maximum = 1
 layers = ["vm-free"]
-rationale = "One cold code-page walk; warm dependency validation probes the executable TLB and frame generation without a page-table walk."
+rationale = "One cold code-page walk per code page of a block, not per instruction (#3644): later instructions of a plan are fetched from the page its first instruction admitted, and a frame generation that moved in between sends the fetch back through the full path (a_same_page_fetch_refuses_a_moved_code_generation). unchanged_loop_translates_once_at_three_scales measures a one-instruction and a sixteen-instruction block. Warm dependency validation probes the executable TLB and frame generation without a page-table walk, whether the block was reached by key or through a predecessor's successor link."
 
 [[structural_budgets]]
 kind = "upper-bound"

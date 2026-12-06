@@ -1,7 +1,7 @@
 //! Level 0 `SoftCpu` execution engine and executable code-buffer management.
 
 use carrick_softmmu::block_cache::{
-    BlockCache, CodeBytes, ResidencyBudget, ResidencyCensus, ResidentBlocks,
+    BlockCache, BlockLink, CodeBytes, ResidencyBudget, ResidencyCensus, ResidentBlocks,
 };
 use carrick_softmmu::{ExtentTable, InventoryTerminal, SoftRequester, SoftSeatError};
 use iced_x86::{Instruction, Mnemonic};
@@ -67,11 +67,35 @@ pub const X86_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
 );
 
 struct CachedBlock {
-    plan: std::sync::Arc<PlannedBlock>,
-    prepared: std::sync::Arc<crate::context::PreparedBlock>,
+    plan: PlannedBlock,
+    prepared: crate::context::PreparedBlock,
     _code: JitCodeBuffer,
     entry: crate::mmu::HostVa,
     validated_epoch: core::cell::Cell<u64>,
+    /// The blocks that last followed this one (#3644): a conditional branch's
+    /// two arms, or the two most recent targets of an indirect one. Hints
+    /// only: [`BlockCache::get_linked`] re-checks the key, and the successor
+    /// is validated on entry like any cached block.
+    successors: [core::cell::Cell<(BlockKey, BlockLink)>; 2],
+    next_successor: core::cell::Cell<bool>,
+}
+
+impl CachedBlock {
+    #[inline(always)]
+    fn successor(&self, key: &BlockKey) -> Option<BlockLink> {
+        self.successors
+            .iter()
+            .map(core::cell::Cell::get)
+            .find_map(|(to, link)| (to == *key && link != BlockLink::NONE).then_some(link))
+    }
+
+    fn record_successor(&self, key: BlockKey, link: BlockLink) {
+        let at = match self.successors.iter().position(|s| s.get().0 == key) {
+            Some(at) => at,
+            None => usize::from(self.next_successor.replace(!self.next_successor.get())),
+        };
+        self.successors[at].set((key, link));
+    }
 }
 
 /// Level 0 x86_64 soft vCPU.
@@ -95,6 +119,14 @@ pub struct SoftCpu {
     emissions: u64,
     preparations: u64,
     blocks: BlockCache<BlockKey, CachedBlock>,
+    /// The block that just ran, when it ended in plain control flow, and the
+    /// RIP it flowed to: the next entry looks its successor up through it.
+    chain_pred: BlockLink,
+    chain_next_rip: u64,
+    chain_links: bool,
+    linked_entries: u64,
+    last_exit_plain: bool,
+    gateway_ready: bool,
     pub max_block_insns: usize,
     pub max_block_span: usize,
 }
@@ -306,6 +338,12 @@ impl SoftCpu {
             emissions: 0,
             preparations: 0,
             blocks: BlockCache::new(ResidencyBudget::for_owner(X86_RESIDENCY)),
+            chain_pred: BlockLink::NONE,
+            chain_next_rip: 0,
+            chain_links: true,
+            linked_entries: 0,
+            last_exit_plain: false,
+            gateway_ready: false,
             max_block_insns: 64,
             max_block_span: 4096,
         })
@@ -413,6 +451,27 @@ impl SoftCpu {
         self.preparations
     }
 
+    /// Block entries that reached their block through a predecessor's
+    /// successor link instead of a keyed lookup (#3644).
+    pub fn linked_entry_count(&self) -> u64 {
+        self.linked_entries
+    }
+
+    /// Follow successor links on block entry (the default), or look every
+    /// block up by key. Either way each entry validates the block it found.
+    pub fn set_chain_links(&mut self, enabled: bool) {
+        self.chain_links = enabled;
+        self.chain_pred = BlockLink::NONE;
+    }
+
+    /// Whether the last block ended in plain control flow (a fallthrough or
+    /// a resolved branch) rather than a sensitive instruction, a syscall, a
+    /// restart or a fault. Only such a block may be followed without the
+    /// machine polling for asynchronous work first.
+    pub(crate) fn last_exit_plain(&self) -> bool {
+        self.last_exit_plain
+    }
+
     /// Number of times this CPU's invalidation seat transitioned from parked to running.
     pub fn seat_enter_count(&self) -> u64 {
         self.ctx.seat.enter_count()
@@ -423,13 +482,16 @@ impl SoftCpu {
         self.blocks.census()
     }
 
-    fn raise(&mut self, exc: X86Exception) -> Result<SoftCpuExit, EmitError> {
-        if let Some(cr2) = exc.cr2 {
-            self.ctx.cr2 = cr2;
+    fn engine(&mut self) -> Engine<'_> {
+        Engine {
+            ctx: &mut self.ctx,
+            cpuid: &*self.cpuid,
+            last_exit_plain: &mut self.last_exit_plain,
         }
-        self.ctx.rip = exc.rip;
-        self.ctx.pending_exception = Some(exc);
-        Ok(SoftCpuExit::Exception(exc))
+    }
+
+    fn raise(&mut self, exc: X86Exception) -> Result<SoftCpuExit, EmitError> {
+        self.engine().raise(exc)
     }
 
     /// Plan, emit, and execute one basic block starting at `self.ctx.rip`
@@ -474,6 +536,8 @@ impl SoftCpu {
         mem: &mut M,
         poll_timer: bool,
     ) -> Result<SoftCpuExit, EmitError> {
+        self.last_exit_plain = false;
+        let pred = core::mem::replace(&mut self.chain_pred, BlockLink::NONE);
         self.ctx.pending_exception = None;
         self.ctx.icebp_trap = false;
         self.ctx.debug_register_fault = false;
@@ -481,7 +545,11 @@ impl SoftCpu {
         if poll_timer {
             let _ = self.ctx.poll_apic_timer();
         }
-        crate::context::prepare_gateway(self.ctx.rip)?;
+        if !self.gateway_ready {
+            // The gateway is built once per process and never goes away.
+            crate::context::prepare_gateway(self.ctx.rip)?;
+            self.gateway_ready = true;
+        }
         if !mem.is_seat_member(&self.ctx.seat) {
             return Err(EmitError::ForeignInventory { va: self.ctx.rip });
         }
@@ -527,127 +595,170 @@ impl SoftCpu {
         let domain_code_epoch = self.ctx.seat.code_epoch();
         let key = (rip, limits);
         let key_hash = ((rip.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
-        let cached = self
+        // A predecessor that flowed here by plain control flow names its
+        // successor's slot. Anything else moved RIP (an interrupt delivery,
+        // the embedder): then the predecessor says nothing about this entry.
+        let pred = if self.chain_links && self.chain_next_rip == rip {
+            pred
+        } else {
+            BlockLink::NONE
+        };
+        let linked = self
             .blocks
-            .get_hashed(&key, key_hash)
-            .filter(|b| {
-                let epoch_fresh =
-                    domain_code_epoch != 0 && b.validated_epoch.get() == domain_code_epoch;
-                let extents_ok = epoch_fresh
-                    || mem.with_extents(|extents| {
-                        b.plan
-                            .code_pages
-                            .iter()
-                            .all(|page| extents.code_page_matches(page.frame, page.generation))
-                    });
-                if !extents_ok {
-                    return false;
-                }
-                let tlb_ok = b.plan.code_pages.iter().all(|page| {
+            .peek_linked(pred)
+            .and_then(|from| from.successor(&key))
+            .and_then(|link| self.blocks.get_linked(link, &key).map(|b| (link, b)));
+        let was_linked = linked.is_some();
+        let found = match linked {
+            Some(found) => Some(found),
+            None => self.blocks.get_hashed_link(&key, key_hash),
+        };
+        let mut this_link = found.map_or(BlockLink::NONE, |(link, _)| link);
+        // A linked block is validated exactly as a keyed hit is: the link
+        // only replaced the lookup.
+        let cached = found.map(|(_, b)| b).filter(|b| {
+            let epoch_fresh =
+                domain_code_epoch != 0 && b.validated_epoch.get() == domain_code_epoch;
+            let extents_ok = epoch_fresh
+                || mem.with_extents(|extents| {
+                    b.plan
+                        .code_pages
+                        .iter()
+                        .all(|page| extents.code_page_matches(page.frame, page.generation))
+                });
+            if !extents_ok {
+                return false;
+            }
+            let tlb_ok =
+                b.plan.code_pages.iter().all(|page| {
                     crate::mmu::code_page_tlb_matches_running(&mut self.ctx, mem, page)
                 });
-                if tlb_ok && !epoch_fresh && domain_code_epoch != 0 {
-                    b.validated_epoch.set(domain_code_epoch);
-                }
-                tlb_ok
-            })
-            .map(|b| (b.plan.clone(), b.prepared.clone(), b.entry));
-        let (b, cached_hit) = match cached {
-            Some((plan, prepared, entry)) => (Ok(plan), Some((prepared, entry))),
+            if tlb_ok && !epoch_fresh && domain_code_epoch != 0 {
+                b.validated_epoch.set(domain_code_epoch);
+            }
+            tlb_ok
+        });
+        // The block runs borrowed from its cache slot: nothing between here
+        // and its exit can reach the cache, so the entry needs no reference
+        // count of its own (two atomic pairs a block, #3644).
+        let (block, translated) = match cached {
+            Some(block) => {
+                self.linked_entries += u64::from(was_linked);
+                (block, false)
+            }
             None => {
                 self.translations += 1;
-                (
-                    plan_block_from_memory(rip, max_i, max_s, &mut self.ctx, mem)
-                        .map(std::sync::Arc::new),
-                    None,
-                )
+                let plan = match plan_block_from_memory(rip, max_i, max_s, &mut self.ctx, mem) {
+                    Ok(plan) => plan,
+                    Err(BlockFetchFault::GeneralProtection { rip, error_code }) => {
+                        return self.raise(X86Exception::general_protection(rip, error_code));
+                    }
+                    Err(BlockFetchFault::PageFault { rip, fault }) => {
+                        return self.raise(X86Exception::page_fault(
+                            rip,
+                            fault.error_code,
+                            fault.cr2,
+                        ));
+                    }
+                };
+                let emitted = emit_block(&plan)?;
+                self.emissions += 1;
+                if emitted.code.len() > DEFAULT_JIT_CAPACITY {
+                    return Err(EmitError::EncodeFailed {
+                        va: rip,
+                        detail: "translated block exceeds JIT buffer capacity".to_string(),
+                    });
+                }
+                self.preparations += 1;
+                let prepared = self.ctx.prepare_block(&plan)?;
+                let mut code = JitCodeBuffer::new(emitted.code.len()).ok_or_else(|| {
+                    EmitError::EncodeFailed {
+                        va: rip,
+                        detail: "translation cache allocation failed".to_string(),
+                    }
+                })?;
+                let entry = code
+                    .publish(&emitted.code)
+                    .ok_or_else(|| EmitError::EncodeFailed {
+                        va: rip,
+                        detail: "translation cache publication failed".to_string(),
+                    })?;
+                let entry = crate::mmu::HostVa::new(entry as usize);
+                let bytes = CodeBytes::new(code.mapped_bytes());
+                this_link = self.blocks.insert_link(
+                    key,
+                    CachedBlock {
+                        plan,
+                        prepared,
+                        _code: code,
+                        entry,
+                        // The epoch read before planning: a peer write that
+                        // landed while this block was planned moved the epoch
+                        // past it, so the next entry re-checks the generation.
+                        validated_epoch: core::cell::Cell::new(domain_code_epoch),
+                        successors: Default::default(),
+                        next_successor: core::cell::Cell::new(false),
+                    },
+                    bytes,
+                );
+                // An insert never evicts the value it inserted. Read it back
+                // without marking it used: a block is hot once it is entered
+                // again, not when it is first translated.
+                let Some(block) = self.blocks.peek_linked(this_link) else {
+                    return Err(EmitError::EncodeFailed {
+                        va: rip,
+                        detail: "translated block is not resident".to_string(),
+                    });
+                };
+                (block, true)
             }
         };
-        match b {
-            Ok(b) => {
-                let single_step = self.ctx.rflags & (1 << 8) != 0;
-                let had_sti_shadow = self.ctx.interrupt_shadow;
-                let block_exit = &b.exit;
-                let is_iret = matches!(
-                    block_exit,
-                    BlockExit::Sensitive {
-                        op: SensitiveOp::Iretq,
-                        ..
-                    }
-                );
-                let (prepared, entry) = if let Some((cached_prepared, entry)) = cached_hit {
-                    if cached_prepared.has_deferred_avx {
-                        self.preparations += 1;
-                        let fresh = std::sync::Arc::new(self.ctx.prepare_block(&b)?);
-                        (fresh, entry)
-                    } else {
-                        (cached_prepared, entry)
-                    }
-                } else {
-                    let emitted = emit_block(&b)?;
-                    self.emissions += 1;
-                    if emitted.code.len() > DEFAULT_JIT_CAPACITY {
-                        return Err(EmitError::EncodeFailed {
-                            va: rip,
-                            detail: "translated block exceeds JIT buffer capacity".to_string(),
-                        });
-                    }
-                    self.preparations += 1;
-                    let prepared = std::sync::Arc::new(self.ctx.prepare_block(&b)?);
-                    let mut code = JitCodeBuffer::new(emitted.code.len()).ok_or_else(|| {
-                        EmitError::EncodeFailed {
-                            va: rip,
-                            detail: "translation cache allocation failed".to_string(),
-                        }
-                    })?;
-                    let entry =
-                        code.publish(&emitted.code)
-                            .ok_or_else(|| EmitError::EncodeFailed {
-                                va: rip,
-                                detail: "translation cache publication failed".to_string(),
-                            })?;
-                    let entry = crate::mmu::HostVa::new(entry as usize);
-                    let bytes = CodeBytes::new(code.mapped_bytes());
-                    self.blocks.insert(
-                        key,
-                        CachedBlock {
-                            plan: b.clone(),
-                            prepared: prepared.clone(),
-                            _code: code,
-                            entry,
-                            // The epoch read before planning: a peer write that
-                            // landed while this block was planned moved the epoch
-                            // past it, so the next entry re-checks the generation.
-                            validated_epoch: core::cell::Cell::new(domain_code_epoch),
-                        },
-                        bytes,
-                    );
-                    (prepared, entry)
-                };
-                let result = self.execute_block_at(&b, &prepared, mem, entry)?;
-                if had_sti_shadow {
-                    self.ctx.interrupt_shadow = false;
-                }
-                if !is_iret && !matches!(result, SoftCpuExit::Exception(_)) {
-                    // SDM Vol. 3A §2.3 / §17.3.1.1: RF is cleared after any non-IRET instruction
-                    // completes without faulting; IRET loads RF from stacked RFLAGS so RF=1 can
-                    // suppress an instruction breakpoint on the returned-to instruction.
-                    self.ctx.rflags &= !(1 << 16);
-                }
-                if single_step && matches!(result, SoftCpuExit::Continue { .. }) {
-                    self.ctx.dr[6] = (self.ctx.dr[6] & !0xf) | (1 << 14) | 0xffff_0ff0;
-                    self.ctx.dr[7] &= !(1 << 13);
-                    return self.raise(X86Exception::debug(self.ctx.rip));
-                }
-                Ok(result)
-            }
-            Err(BlockFetchFault::GeneralProtection { rip, error_code }) => {
-                self.raise(X86Exception::general_protection(rip, error_code))
-            }
-            Err(BlockFetchFault::PageFault { rip, fault }) => {
-                self.raise(X86Exception::page_fault(rip, fault.error_code, fault.cr2))
-            }
+        if !was_linked && let Some(from) = self.blocks.peek_linked(pred) {
+            from.record_successor(key, this_link);
         }
+        let single_step = self.ctx.rflags & (1 << 8) != 0;
+        let had_sti_shadow = self.ctx.interrupt_shadow;
+        let block_exit = &block.plan.exit;
+        let is_iret = matches!(
+            block_exit,
+            BlockExit::Sensitive {
+                op: SensitiveOp::Iretq,
+                ..
+            }
+        );
+        let deferred;
+        let prepared = if block.prepared.has_deferred_avx && !translated {
+            self.preparations += 1;
+            deferred = self.ctx.prepare_block(&block.plan)?;
+            &deferred
+        } else {
+            &block.prepared
+        };
+        let result = Engine {
+            ctx: &mut self.ctx,
+            cpuid: &*self.cpuid,
+            last_exit_plain: &mut self.last_exit_plain,
+        }
+        .execute_block_at(&block.plan, prepared, mem, block.entry)?;
+        if had_sti_shadow {
+            self.ctx.interrupt_shadow = false;
+        }
+        if !is_iret && !matches!(result, SoftCpuExit::Exception(_)) {
+            // SDM Vol. 3A §2.3 / §17.3.1.1: RF is cleared after any non-IRET instruction
+            // completes without faulting; IRET loads RF from stacked RFLAGS so RF=1 can
+            // suppress an instruction breakpoint on the returned-to instruction.
+            self.ctx.rflags &= !(1 << 16);
+        }
+        if single_step && matches!(result, SoftCpuExit::Continue { .. }) {
+            self.ctx.dr[6] = (self.ctx.dr[6] & !0xf) | (1 << 14) | 0xffff_0ff0;
+            self.ctx.dr[7] &= !(1 << 13);
+            return self.raise(X86Exception::debug(self.ctx.rip));
+        }
+        if self.last_exit_plain {
+            self.chain_pred = this_link;
+            self.chain_next_rip = self.ctx.rip;
+        }
+        Ok(result)
     }
 
     /// Execute only plans produced by this crate: raw bytes must agree with decoded metadata.
@@ -668,12 +779,31 @@ impl SoftCpu {
         crate::context::prepare_gateway(planned.start)?;
         self.preparations += 1;
         let prepared = self.ctx.prepare_block(planned)?;
-        self.execute_block_at(
+        self.engine().execute_block_at(
             planned,
             &prepared,
             mem,
             crate::mmu::HostVa::new(entry as usize),
         )
+    }
+}
+
+/// One block's execution over the CPU's architectural state, apart from its
+/// block cache: the running block stays borrowed from the cache meanwhile.
+struct Engine<'a> {
+    ctx: &'a mut SoftCpuContext,
+    cpuid: &'a dyn CpuidAuthority,
+    last_exit_plain: &'a mut bool,
+}
+
+impl Engine<'_> {
+    fn raise(&mut self, exc: X86Exception) -> Result<SoftCpuExit, EmitError> {
+        if let Some(cr2) = exc.cr2 {
+            self.ctx.cr2 = cr2;
+        }
+        self.ctx.rip = exc.rip;
+        self.ctx.pending_exception = Some(exc);
+        Ok(SoftCpuExit::Exception(exc))
     }
 
     fn execute_block_at<M: SoftMmuMemory>(
@@ -715,6 +845,7 @@ impl SoftCpu {
                 if let BlockExit::Continue { target } = planned.exit {
                     self.ctx.rip = target;
                 }
+                *self.last_exit_plain = true;
                 Ok(SoftCpuExit::Continue {
                     next_rip: self.ctx.rip,
                 })
@@ -735,8 +866,11 @@ impl SoftCpu {
             }
             EXIT_REASON_CFLOW => match &planned.exit {
                 BlockExit::ControlFlow { va, kind, raw, .. } => {
-                    match resolve_cflow(raw, *va, *kind, &mut self.ctx, mem) {
-                        Ok(target) => Ok(SoftCpuExit::Continue { next_rip: target }),
+                    match resolve_cflow(raw, *va, *kind, self.ctx, mem) {
+                        Ok(target) => {
+                            *self.last_exit_plain = true;
+                            Ok(SoftCpuExit::Continue { next_rip: target })
+                        }
                         Err(exc) => self.raise(exc),
                     }
                 }
@@ -769,7 +903,7 @@ impl SoftCpu {
         mem: &mut M,
     ) -> Result<SoftCpuExit, EmitError> {
         self.ctx.exit_insn_va = va;
-        match emulate_sensitive_op(&mut self.ctx, &*self.cpuid, va, resume, op, raw, mem) {
+        match emulate_sensitive_op(self.ctx, self.cpuid, va, resume, op, raw, mem) {
             PrivilegedOutcome::Continue { next_rip } => Ok(SoftCpuExit::Continue { next_rip }),
             PrivilegedOutcome::Hlt { rip, next_rip } => Ok(SoftCpuExit::Hlt { rip, next_rip }),
             PrivilegedOutcome::Exception(exc) => self.raise(exc),
@@ -821,12 +955,12 @@ impl SoftCpu {
                         if (self.ctx.cr0 & (1 << 3)) != 0 {
                             return self.raise(X86Exception::device_not_available(va));
                         }
-                        let ea = compute_effective_va(raw, &self.ctx);
+                        let ea = compute_effective_va(raw, self.ctx);
                         if !is_canonical_va(ea) || !is_canonical_va(ea.wrapping_add(3)) {
                             return self.raise(X86Exception::general_protection(va, 0));
                         }
                         if let Err(exc) = crate::mmu::check_guest_alignment(
-                            &mut self.ctx,
+                            self.ctx,
                             mem,
                             ea,
                             4,
@@ -843,15 +977,9 @@ impl SoftCpu {
                         let mut bytes = [0; 4];
                         let result = if op == SensitiveOp::Stmxcsr {
                             bytes.copy_from_slice(&self.ctx.fxsave.0[24..28]);
-                            write_guest_bytes(&mut self.ctx, mem, ea, &bytes)
+                            write_guest_bytes(self.ctx, mem, ea, &bytes)
                         } else {
-                            read_guest_bytes(
-                                &mut self.ctx,
-                                mem,
-                                ea,
-                                &mut bytes,
-                                SoftAccessKind::Read,
-                            )
+                            read_guest_bytes(self.ctx, mem, ea, &mut bytes, SoftAccessKind::Read)
                         };
                         if let Err(pf) = result {
                             return self.raise(pf.exception(va));
@@ -878,7 +1006,7 @@ impl SoftCpu {
                     | SensitiveOp::Fldenv
                     | SensitiveOp::Frstor
                     | SensitiveOp::Fwait => {
-                        if let Err(exc) = emulate_legacy_x87(&mut self.ctx, mem, raw, op, va) {
+                        if let Err(exc) = emulate_legacy_x87(self.ctx, mem, raw, op, va) {
                             return self.raise(exc);
                         }
                         self.ctx.rip = resume;
@@ -899,7 +1027,7 @@ impl SoftCpu {
                         if !advertised {
                             return self.raise(X86Exception::invalid_opcode(va));
                         }
-                        if let Err(exc) = emulate_xstate(&mut self.ctx, mem, raw, op, va) {
+                        if let Err(exc) = emulate_xstate(self.ctx, mem, raw, op, va) {
                             return self.raise(exc);
                         }
                         self.ctx.rip = resume;
