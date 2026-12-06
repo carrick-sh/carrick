@@ -4828,12 +4828,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if !sole_member {
             return Ok(self.cancel_refused_exec(receipt, pending.claim));
         }
-        // #3250: every sibling has retired, so an owed fork abort from a
-        // drained sibling must settle against the predecessor MM while it is
-        // still live, before exec replaces it.
-        if self.run_owed_fork_abort().is_err() {
-            return Ok(self.cancel_refused_exec(receipt, pending.claim));
-        }
         let prepared_fds = {
             let graph = self.runtime.graph.lock();
             let resources = match graph.owner.task(self.key) {
@@ -5052,10 +5046,139 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         Ok(true)
     }
 
+    fn clear_exec_abort_wait(&self, key: ObjectWaitKey) {
+        let mut graph = self.runtime.graph.lock();
+        if let Some(exec) = graph.pending.exec_mut(&self.key)
+            && exec.abort_wait == Some(key)
+        {
+            exec.abort_wait = None;
+        }
+    }
+
+    /// Enrol the sole-member exec caller on the owed fork abort's observed
+    /// MM owner wait (#3250), keeping `PendingExecAdoption` and its claim
+    /// intact. Returns `Ok(true)` if the caller parked or yielded and must
+    /// leave; `Ok(false)` if the holder already released before enrolment so
+    /// the caller probes once and reruns in place.
+    #[inline(never)]
+    fn park_exec_owed_abort_wait(
+        &mut self,
+        wait: carrick_core_abi::PortalOwnerWait,
+    ) -> Result<bool, NativeProcessError> {
+        use carrick_sched_core::object_wait::ObjectWaitError;
+        let expected_mm = self
+            .runtime
+            .graph
+            .lock()
+            .pending
+            .exec(&self.key)
+            .ok_or(NativeProcessError::Stale)?
+            .request
+            .identity
+            .birth
+            .mm;
+        let zone = self.source.zone;
+        let enrollment =
+            carrick_core_abi::wait::PortalWaitEnrollment::for_owner(zone, expected_mm, wait)
+                .map_err(|_| NativeProcessError::Stale)?;
+        let key = enrollment.key();
+        let token = OperationToken::new(u64::from(key.index()), key.generation())
+            .ok_or(NativeProcessError::Stale)?;
+        let request = carrick_core::wait::ObjectParkRequest::owner_from_locked_snapshot(
+            key,
+            enrollment.observed_snapshot(),
+            token,
+            OwnerEntry::Syscall,
+        );
+        let record = self.record;
+        let parked = carrick_core::wait::park_object_record_rechecked(
+            zone,
+            self.source.slot,
+            request,
+            &|owned| {
+                crate::sched::object_wait::deliver_completion(zone, self.source.slot, owned);
+            },
+            || {
+                if !enrollment.is_live() {
+                    return Err(ObjectWaitError::Changed);
+                }
+                let mut graph = self.runtime.graph.lock();
+                let exec = graph
+                    .pending
+                    .exec_mut(&self.key)
+                    .ok_or(ObjectWaitError::Stale)?;
+                if exec.abort_wait.is_some() {
+                    return Err(ObjectWaitError::Occupied);
+                }
+                exec.abort_wait = Some(key);
+                // SAFETY: this slot owns the admitted native record and saved context.
+                unsafe {
+                    *zone.record(record.id).ctx_mut() = *self.words;
+                }
+                Ok((record.id, false))
+            },
+            || enrollment.is_live(),
+        );
+        match parked {
+            Ok(mut parked) => {
+                self.handoff = parked.take_receipt();
+                Ok(true)
+            }
+            Err((ObjectWaitError::Changed, _)) => {
+                self.clear_exec_abort_wait(key);
+                Ok(false)
+            }
+            Err((ObjectWaitError::Occupied, _)) if self.host_requested_current() => {
+                self.clear_exec_abort_wait(key);
+                let _ = self.yield_owner_checkpoint(OwnerEntry::Syscall)?;
+                Ok(true)
+            }
+            Err(_) => {
+                self.clear_exec_abort_wait(key);
+                Err(NativeProcessError::ServiceQuarantined(
+                    NativeServiceQuarantine::OwnerWaitParkRefused,
+                ))
+            }
+        }
+    }
+
+    /// Settle any owed fork abort against the predecessor MM before exec
+    /// settles process closing and replaces the MM (#3250). Contention is
+    /// "not now": keep the pending exec adoption and its claim, enrol on the
+    /// abort's observed owner wait (or yield through the owner checkpoint on
+    /// bare Busy), probe once, and rerun. Returns `Ok(true)` if the caller
+    /// left the CPU waiting to rerun, `Ok(false)` once no abort is owed.
+    #[inline(never)]
+    fn settle_exec_owed_fork_abort(&mut self) -> Result<bool, NativeProcessError> {
+        loop {
+            let Err(error) = self.run_owed_fork_abort() else {
+                return Ok(false);
+            };
+            match error.failure() {
+                Ok(failure) => return Err(failure.into()),
+                Err(contention) => match contention.owner_wait() {
+                    Some(wait) => {
+                        if self.park_exec_owed_abort_wait(wait)? {
+                            return Ok(true);
+                        }
+                    }
+                    None => {
+                        let _ = self.yield_owner_checkpoint(OwnerEntry::Syscall)?;
+                        return Ok(true);
+                    }
+                },
+            }
+        }
+    }
+
+    #[inline(never)]
     fn finish_exec_closing_ready(
         &mut self,
         page: &ThreadLifecyclePage,
     ) -> Result<NativeResume, NativeProcessError> {
+        if self.settle_exec_owed_fork_abort()? {
+            return Ok(NativeResume::Left(None));
+        }
         let (pending, settled) = self
             .runtime
             .graph
@@ -5080,21 +5203,36 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         result
     }
 
+    #[inline(never)]
     pub(super) fn resume_exec_closing(
         &mut self,
     ) -> Option<Result<NativeResume, NativeProcessError>> {
-        let (page, channel) = {
-            let graph = self.runtime.graph.lock();
-            let pending = graph.pending.exit(&self.key)?;
+        let (page, channel, abort_wait) = {
+            let mut graph = self.runtime.graph.lock();
+            let pending = graph.pending.exit_mut(&self.key)?;
             match pending.exec_closing_owner(self.record, self.control)? {
                 ExecClosingOwner::This => {}
                 // The sibling still owes its own service and lifecycle resume.
                 ExecClosingOwner::OtherMember => return None,
                 ExecClosingOwner::Stale => return Some(Err(NativeProcessError::Stale)),
             }
+            let abort_wait = pending.exec_mut().and_then(|exec| exec.abort_wait.take());
+            let channel = pending.channel.clone();
             let page = graph.owner.task(self.key).ok()?.native().resources().page;
-            (page, pending.channel.clone())
+            (page, channel, abort_wait)
         };
+        if let Some(expected) = abort_wait {
+            match carrick_core::wait::take_object_operation(
+                self.source.zone,
+                self.source.slot,
+                self.source.zone.record(self.record.id).identity(),
+            ) {
+                Ok(Some(token))
+                    if token.index() == u64::from(expected.index())
+                        && token.generation() == expected.generation() => {}
+                _ => return Some(Err(NativeProcessError::Stale)),
+            }
+        }
         // SAFETY: this exact record resumed the owned exec continuation.
         unsafe {
             self.source
@@ -5480,6 +5618,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     request: *request,
                     receipt,
                     pending,
+                    abort_wait: None,
                 }))?;
             let started = self
                 .runtime

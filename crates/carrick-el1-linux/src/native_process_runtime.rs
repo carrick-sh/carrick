@@ -2022,6 +2022,7 @@ struct PendingExecAdoption<'a> {
     request: carrick_core_abi::service::ServiceRequest,
     receipt: carrick_core_abi::service::ExecAdoptionReceipt,
     pending: Box<service::PendingService<'a>>,
+    abort_wait: Option<carrick_sched_core::object_wait::ObjectWaitKey>,
 }
 
 enum PendingCloseOperation<'a> {
@@ -2133,6 +2134,13 @@ impl<'a> PendingExit<'a> {
 
     fn exec(&self) -> Option<&PendingExecAdoption<'a>> {
         match &self.operation {
+            PendingCloseOperation::Exec(exec) => Some(exec),
+            PendingCloseOperation::Exit { .. } => None,
+        }
+    }
+
+    fn exec_mut(&mut self) -> Option<&mut PendingExecAdoption<'a>> {
+        match &mut self.operation {
             PendingCloseOperation::Exec(exec) => Some(exec),
             PendingCloseOperation::Exit { .. } => None,
         }
@@ -2433,6 +2441,12 @@ impl<'a> PendingTable<'a> {
             _ => None,
         }
     }
+    fn exec_mut(&mut self, key: &TaskKey) -> Option<&mut PendingExecAdoption<'a>> {
+        match self.rows.get_mut(&PendingKey::Exit(*key))?.as_mut() {
+            PendingState::Exit(pending) => pending.exec_mut(),
+            _ => None,
+        }
+    }
     fn remove_settled_exec(
         &mut self,
         key: &TaskKey,
@@ -2444,6 +2458,9 @@ impl<'a> PendingTable<'a> {
             carrick_core::terminal::Settled,
         >,
     )> {
+        if self.exec(key)?.abort_wait.is_some() {
+            return None;
+        }
         let receipts = self.exit(key)?.completed_receipts(page)?;
         match self.take_row(&PendingKey::Exit(*key))? {
             PendingState::Exit(mut pending) => {
