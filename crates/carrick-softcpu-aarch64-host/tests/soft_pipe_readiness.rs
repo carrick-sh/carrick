@@ -19,6 +19,8 @@ use std::process::Command;
 /// What native Linux prints (arm64 and amd64 agree; `-9` is `EBADF`,
 /// `0x20` `POLLNVAL`, `0x10` `POLLHUP`).
 const ORACLE: &str = "pipe 0\n\
+freshbad.pselect6 -9 r= w=\n\
+freshbadtmo.pselect6 -9 r= w=\n\
 dup.rd 20\n\
 dup.wr 21\n\
 empty.pselect6 0 r= w=\n\
@@ -36,6 +38,8 @@ bad.pselect6 -9 r= w=\n\
 bad.ppoll 1 23:0x20\n\
 badbeside.pselect6 -9 r= w=\n\
 badbeside.ppoll 1 20:0x0 23:0x20\n\
+badhigh.pselect6 -9 r= w=\n\
+badhigh.ppoll 1 20:0x0 40:0x20\n\
 after.pselect6 0 r= w=\n\
 after.ppoll 0 20:0x0\n\
 close.wr 0\n\

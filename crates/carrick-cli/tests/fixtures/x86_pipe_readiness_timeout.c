@@ -28,6 +28,7 @@
 #define RD 20
 #define WR 21
 #define CLOSED 23
+#define HIGH_CLOSED 40
 
 static long call(long ret) { return ret < 0 ? -errno : ret; }
 
@@ -99,6 +100,13 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     int fds[2];
     printf("pipe %ld\n", call(syscall(SYS_pipe2, fds, 0)));
+    close(HIGH_CLOSED);
+    // Fresh pipe at fds 3 and 4 (compact table capacity 8) beside closed fd 40
+    // with nfds = 41: select and pselect6 must return EBADF, both with zero
+    // timeout and with a 10 ms timeout.
+    int fresh_beside[] = {fds[0], HIGH_CLOSED};
+    selects("freshbad", HIGH_CLOSED + 1, fresh_beside, 2, NULL, 0, 0);
+    selects("freshbadtmo", HIGH_CLOSED + 1, fresh_beside, 2, NULL, 0, 10);
     printf("dup.rd %ld\n", call(syscall(SYS_dup3, fds[0], RD, 0)));
     printf("dup.wr %ld\n", call(syscall(SYS_dup3, fds[1], WR, 0)));
     close(fds[0]);
@@ -138,6 +146,10 @@ int main(void) {
     polls("bad", closed, 1, 10);
     selects("badbeside", CLOSED + 1, beside, 2, NULL, 0, 10);
     polls("badbeside", beside, 2, 10);
+    // Closed fd 40 above the 32-slot post-dup table capacity, beside RD.
+    static const int high_beside[] = {RD, HIGH_CLOSED};
+    selects("badhigh", HIGH_CLOSED + 1, high_beside, 2, NULL, 0, 10);
+    polls("badhigh", high_beside, 2, 10);
     // The pipe is still usable after the refused calls.
     all("after", 0);
 

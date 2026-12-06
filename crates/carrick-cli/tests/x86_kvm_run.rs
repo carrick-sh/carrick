@@ -6435,6 +6435,10 @@ fn mounted_static_x86_pipe_readiness_timeout_matches_native() {
     // The oracle's own answers, pinned: a drifted oracle must not carry a
     // drifted run with it.
     for line in [
+        "freshbad.select -9 r= w=\n",
+        "freshbad.pselect6 -9 r= w=\n",
+        "freshbadtmo.select -9 r= w=\n",
+        "freshbadtmo.pselect6 -9 r= w=\n",
         "empty.select 0 r= w=\n",
         "empty.pselect6 0 r= w=\n",
         "empty.poll 0 20:0\n",
@@ -6449,6 +6453,10 @@ fn mounted_static_x86_pipe_readiness_timeout_matches_native() {
         "bad.ppoll 1 23:0x20\n",
         "badbeside.pselect6 -9 r= w=\n",
         "badbeside.ppoll 1 20:0 23:0x20\n",
+        "badhigh.select -9 r= w=\n",
+        "badhigh.pselect6 -9 r= w=\n",
+        "badhigh.poll 1 20:0 40:0x20\n",
+        "badhigh.ppoll 1 20:0 40:0x20\n",
         "closedend.pselect6 -9 r= w=\n",
     ] {
         assert!(native_out.contains(line), "native oracle: {native_out}");

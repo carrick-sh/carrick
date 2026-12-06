@@ -3659,7 +3659,12 @@ mod tests {
         }
         /// The host venue's table for thread `tid` (a new process).
         fn table(&self, tid: u64) -> TableId {
-            let extent = self.descriptor_extent(64);
+            self.table_with_capacity(tid, 64)
+        }
+        /// Like [`Self::table`], with an explicit initial backing capacity
+        /// (a fresh production root starts at 4/8 slots, not 64).
+        fn table_with_capacity(&self, tid: u64, capacity: usize) -> TableId {
+            let extent = self.descriptor_extent(capacity);
             let t = self.host().create_table(1024, &mut { extent }).unwrap();
             self.map
                 .publish(file_table_of(tid, self.a_tid), t.to_raw())
@@ -5070,6 +5075,215 @@ mod tests {
             "a venue-wide mixed set stages its carrier record"
         );
         assert!(w.zone.record(record).has_adapter_operation());
+    }
+
+    /// #3668 review P0-1: a fresh process's compact descriptor table starts
+    /// smaller than 64 slots (`backing_capacity == 8`). Clamping `nfds` to
+    /// `backing_capacity` silently drops closed descriptors in
+    /// `[backing_capacity, 64)` (e.g. fd 40 with `nfds = 41`), returning 0/1
+    /// instead of EBADF on both `ZoneOnly` (ARM root) and `Venue` (x86 root,
+    /// fork children, fresh and accepted-replay entries). Linux clamps to at
+    /// least 64 (one word, growing in multiples of 64), so fd 40 is checked
+    /// while `nfds = 1 << 20` on a one-page mapping still does not EFAULT.
+    #[test]
+    fn select_checks_closed_fds_above_backing_capacity_within_first_word() {
+        let mut w = world();
+        let a = w.table_with_capacity(w.a_tid, 8);
+        let (r1, w1, _) = w.pipe(a, BLOCK);
+        assert_eq!(
+            w.host().backing_capacity(a).unwrap(),
+            8,
+            "compact table must start below 64 slots"
+        );
+        let closed = 40i32;
+        assert!(closed as usize >= w.host().backing_capacity(a).unwrap() && closed < 64);
+
+        let va = 0x20000;
+        w.mem.map(MM, va, PAGE);
+        w.mem.write(MM, va + 0x40, &[0u8; 16]);
+        let mut ten_ms = [0u8; 16];
+        ten_ms[8..].copy_from_slice(&10_000_000i64.to_ne_bytes());
+        w.mem.write(MM, va + 0x50, &ten_ms);
+
+        let mask = MaskState {
+            armed: Default::default(),
+            arms: Default::default(),
+            accept: Cell::new(true),
+        };
+        let mut cpu = core::mem::take(&mut w.cpu);
+        cpu.now = 1_000;
+        cpu.freq = 1_000_000_000;
+        let mut owner = NativeOwner::new(&w, 0x90000, &mask);
+        let venue = IpcVenue {
+            region: *w.region,
+            tables: &w.tables,
+        };
+        w.map.publish(w.a_tid, a.to_raw()).unwrap();
+        w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
+        let entry = TrapFrame {
+            esr: 0x15 << 26,
+            elr: A_SVC + 4,
+            slot: u64::from(SLOT.raw()),
+            ..Default::default()
+        };
+        w.queue(w.a_tid, MM, &entry, A_SVC);
+        let record = w
+            .zone
+            .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        w.task.execution.task.store(w.a_tid, Ordering::Relaxed);
+        w.task.mm.thread_generation.store(1101, Ordering::Relaxed);
+        crate::dispatch::test_ring_record::accept();
+
+        let bit = |fd: i32| 1u64 << fd;
+        let pins = |fd: i32| w.host().refcount(a, Fd(fd)).unwrap();
+        let (r1_pins, w1_pins) = (pins(r1), pins(w1));
+
+        let mut call_select =
+            |members: SelectMembers,
+             nfds: u64,
+             read: u64,
+             write: u64,
+             timeout_va: u64,
+             accepted: Option<carrick_core_abi::wait::AcceptedWait>| {
+                owner.accepted = accepted;
+                w.mem.write(MM, va, &read.to_ne_bytes());
+                w.mem.write(MM, va + 8, &write.to_ne_bytes());
+                let mut frame = entry;
+                frame.x[0] = nfds;
+                frame.x[1] = va;
+                frame.x[2] = va + 8;
+                frame.x[4] = timeout_va;
+                frame.x[8] = 72;
+                let before = frame;
+                let mut out = None;
+                let mut sched = Sched {
+                    handoff: None,
+                    zone: &w.zone,
+                    slot: SLOT,
+                    task: &w.task,
+                    cpu: &mut cpu,
+                    user: &HardwareUserWord,
+                    counters: w.counters,
+                };
+                let served = serve_readiness(
+                    &mut sched, &mut frame, &venue, &mut owner, &mut out, members,
+                );
+                (served, frame, before, out)
+            };
+
+        // ZoneOnly (ARM root): closed fd 40 above capacity=8 must leave
+        // untouched on the host route (EBADF), never be dropped and served as 0.
+        for (what, read, timeout_va) in [
+            ("zone-only {pipe, 40} 0ms", bit(r1) | bit(closed), va + 0x40),
+            (
+                "zone-only {pipe, 40} 10ms",
+                bit(r1) | bit(closed),
+                va + 0x50,
+            ),
+            ("zone-only {40} 0ms", bit(closed), va + 0x40),
+        ] {
+            let (served, frame, before, out) = call_select(
+                SelectMembers::ZoneOnly,
+                closed as u64 + 1,
+                read,
+                0,
+                timeout_va,
+                None,
+            );
+            assert_eq!(served, IpcServed::Forward, "{what}");
+            assert_eq!(frame.x, before.x, "{what}: registers untouched");
+            assert!(out.is_none(), "{what}: nothing copied out");
+            assert!(
+                crate::dispatch::test_ring_record::take().is_none(),
+                "{what}"
+            );
+            assert!(!w.zone.record(record).has_adapter_operation(), "{what}");
+            assert_eq!((pins(r1), pins(w1)), (r1_pins, w1_pins), "{what}");
+            assert_eq!(mask.arms.get(), 0, "{what}");
+        }
+
+        // Open pipe alone with nfds = 41 (and huge nfds = 1 << 20) is still served.
+        let (served, frame, _, _) = call_select(
+            SelectMembers::ZoneOnly,
+            closed as u64 + 1,
+            bit(r1),
+            0,
+            va + 0x40,
+            None,
+        );
+        assert_eq!(served, RETURNED, "zone-only open pipe with nfds=41");
+        assert_eq!(frame.x[0] as i64, 0);
+        let (served, frame, _, _) = call_select(
+            SelectMembers::ZoneOnly,
+            1 << 20,
+            0,
+            bit(w1),
+            va + 0x40,
+            None,
+        );
+        assert_eq!(
+            served, RETURNED,
+            "zone-only huge nfds clamps to 64 without EFAULT"
+        );
+        assert_eq!(frame.x[0] as i64, 1);
+
+        // Venue (x86 root, fork children): fresh entry returns EBADF for fd 40.
+        for (what, read, timeout_va) in [
+            (
+                "venue fresh {pipe, 40} 0ms",
+                bit(r1) | bit(closed),
+                va + 0x40,
+            ),
+            (
+                "venue fresh {pipe, 40} 10ms",
+                bit(r1) | bit(closed),
+                va + 0x50,
+            ),
+            ("venue fresh {40} 0ms", bit(closed), va + 0x40),
+        ] {
+            let (served, frame, _, out) = call_select(
+                SelectMembers::Venue,
+                closed as u64 + 1,
+                read,
+                0,
+                timeout_va,
+                None,
+            );
+            assert_eq!(served, RETURNED, "{what}");
+            assert_eq!(
+                frame.x[0] as i64,
+                carrick_syscall_abi::LINUX_EBADF.guest_retval(),
+                "{what}"
+            );
+            assert!(out.is_none(), "{what}: EBADF copies nothing out");
+            assert_eq!((pins(r1), pins(w1)), (r1_pins, w1_pins), "{what}");
+        }
+
+        // Venue accepted-replay entry (the second decode site): also returns EBADF.
+        for (what, read) in [
+            ("venue replay {pipe, 40}", bit(r1) | bit(closed)),
+            ("venue replay {40}", bit(closed)),
+        ] {
+            let (served, frame, _, out) = call_select(
+                SelectMembers::Venue,
+                closed as u64 + 1,
+                read,
+                0,
+                va + 0x40,
+                Some(carrick_core_abi::wait::AcceptedWait {
+                    deadline: Some(carrick_guest_arch::CounterTick::new(1_000)),
+                }),
+            );
+            assert_eq!(served, RETURNED, "{what}");
+            assert_eq!(
+                frame.x[0] as i64,
+                carrick_syscall_abi::LINUX_EBADF.guest_retval(),
+                "{what}"
+            );
+            assert!(out.is_none(), "{what}: EBADF copies nothing out");
+            assert_eq!((pins(r1), pins(w1)), (r1_pins, w1_pins), "{what}");
+        }
     }
 
     /// The shared setup of an owed set: `pselect6` over an in-zone pipe and
@@ -9589,22 +9803,50 @@ mod tests {
     #[test]
     fn arm_root_pselect6_over_a_zone_pipe_is_served_in_ring() {
         let mut w = world();
-        let table = w.table(w.a_tid);
+        let table = w.table_with_capacity(w.a_tid, 8);
         let (read, write, _) = w.pipe(table, BLOCK);
-        let closed = read.max(write) + 9;
+        let token = carrick_el1_abi::ipc::HostResourceToken::new(77).unwrap();
+        let host = w
+            .host()
+            .open(
+                table,
+                Fd(0),
+                Description::new(
+                    IpcBacking::Host(token).encode(),
+                    AccessMode::ReadWrite,
+                    BLOCK,
+                ),
+                false,
+            )
+            .unwrap()
+            .0;
+        assert_eq!(
+            w.host().backing_capacity(table).unwrap(),
+            8,
+            "compact root table must start below 64 slots"
+        );
+        let closed_in_cap = read.max(write).max(host) + 2;
+        assert!((closed_in_cap as usize) < 8);
+        let closed_above_cap = 40i32;
         w.map.publish(w.a_tid, table.to_raw()).unwrap();
         w.task.linux.file_table.store(w.a_tid, Ordering::Relaxed);
         let zero = carrick_test_support::GuestUserBuffer::zeroed(16);
-        // `pselect6(nfds, &set, NULL, NULL, &{0, 0}, NULL)`, or with the
+        let mut ten_ms_bytes = [0u8; 16];
+        ten_ms_bytes[8..].copy_from_slice(&10_000_000i64.to_ne_bytes());
+        let ten_ms = carrick_test_support::GuestUserBuffer::from_bytes(&ten_ms_bytes);
+        // `pselect6(nfds, &set, NULL, NULL, timeout, NULL)`, or with the
         // set as the write set.
-        let call = |set: &carrick_test_support::GuestUserBuffer, fd: i32, writing: bool| {
+        let call = |set: &carrick_test_support::GuestUserBuffer,
+                    fd: i32,
+                    writing: bool,
+                    timeout: &carrick_test_support::GuestUserBuffer| {
             let mut frame = syscall(72, 0, 0, 0, A_SVC);
             frame.x[0] = fd as u64 + 1;
             frame.x[if writing { 2 } else { 1 }] = set.arg();
-            frame.x[4] = zero.arg();
+            frame.x[4] = timeout.arg();
             frame
         };
-        w.queue(w.a_tid, MM, &call(&zero, read, false), A_SVC);
+        w.queue(w.a_tid, MM, &call(&zero, read, false, &zero), A_SVC);
         w.zone
             .switch_in(SLOT, &carrick_sched_core::OwedPasses::new())
             .unwrap();
@@ -9623,7 +9865,7 @@ mod tests {
 
         // The empty pipe's read end: 0, and the read set is cleared.
         let set = carrick_test_support::GuestUserBuffer::from_value(1u64 << read);
-        let mut frame = call(&set, read, false);
+        let mut frame = call(&set, read, false, &zero);
         // Served, or served with the slot's owed host work to settle: both
         // carry the ring's answer, never a host replay of the call.
         let served = |route| matches!(route, CompletionRoute::Served | CompletionRoute::WithWork);
@@ -9636,7 +9878,7 @@ mod tests {
 
         // Its write end: writable, the bit kept.
         let set = carrick_test_support::GuestUserBuffer::from_value(1u64 << write);
-        let mut frame = call(&set, write, true);
+        let mut frame = call(&set, write, true, &zero);
         assert!(served(dispatch_zone_poll_as(
             &mut w,
             &mut frame,
@@ -9645,9 +9887,9 @@ mod tests {
         assert_eq!(frame.x[0] as i64, 1);
         assert_eq!(set.get::<u64>(0), 1u64 << write);
 
-        // A number that is not open keeps the host route, untouched.
-        let set = carrick_test_support::GuestUserBuffer::from_value(1u64 << closed);
-        let mut frame = call(&set, closed, false);
+        // A number that is not open (within backing_capacity) keeps the host route, untouched.
+        let set = carrick_test_support::GuestUserBuffer::from_value(1u64 << closed_in_cap);
+        let mut frame = call(&set, closed_in_cap, false, &zero);
         let entry = frame.x;
         assert_eq!(
             dispatch_zone_poll_as(&mut w, &mut frame, Some(&mut root)),
@@ -9655,11 +9897,47 @@ mod tests {
             "a bad descriptor is the host's to answer (EBADF)"
         );
         assert_eq!(frame.x, entry);
-        assert_eq!(set.get::<u64>(0), 1u64 << closed);
+        assert_eq!(set.get::<u64>(0), 1u64 << closed_in_cap);
+
+        // #3668 review P0-1: a closed descriptor above backing_capacity (fd 40
+        // with capacity 8, nfds 41) beside the open pipe keeps the host route
+        // untouched, both with zero timeout and with a 10 ms timeout.
+        for (what, timeout) in [("0ms", &zero), ("10ms", &ten_ms)] {
+            let bits = (1u64 << read) | (1u64 << closed_above_cap);
+            let set = carrick_test_support::GuestUserBuffer::from_value(bits);
+            let mut frame = call(&set, closed_above_cap, false, timeout);
+            let entry = frame.x;
+            assert_eq!(
+                dispatch_zone_poll_as(&mut w, &mut frame, Some(&mut root)),
+                CompletionRoute::Forward,
+                "closed fd above backing_capacity ({what}) must keep the host route"
+            );
+            assert_eq!(frame.x, entry);
+            assert_eq!(set.get::<u64>(0), bits);
+        }
+
+        // #3668 review P1: a mixed set {pipe, host_fd} at the dispatch entry
+        // keeps the host route untouched and stages zero carrier record.
+        crate::dispatch::test_ring_record::accept();
+        let mixed_bits = (1u64 << read) | (1u64 << host);
+        let set = carrick_test_support::GuestUserBuffer::from_value(mixed_bits);
+        let mut frame = call(&set, read.max(host), false, &zero);
+        let entry = frame.x;
+        assert_eq!(
+            dispatch_zone_poll_as(&mut w, &mut frame, Some(&mut root)),
+            CompletionRoute::Forward,
+            "a mixed set on the ARM root must keep the host route"
+        );
+        assert_eq!(frame.x, entry);
+        assert_eq!(set.get::<u64>(0), mixed_bits);
+        assert!(
+            crate::dispatch::test_ring_record::take().is_none(),
+            "a mixed set on the ARM root must stage zero carrier record"
+        );
 
         // So does a caller the ring holds no process owner for.
         let set = carrick_test_support::GuestUserBuffer::from_value(1u64 << read);
-        let mut frame = call(&set, read, false);
+        let mut frame = call(&set, read, false, &zero);
         let entry = frame.x;
         assert_eq!(
             dispatch_zone_poll_as(&mut w, &mut frame, None::<&mut ArmRootProcess<'_>>),
