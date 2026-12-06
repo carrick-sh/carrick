@@ -424,9 +424,9 @@ fn probe(pid: i32) -> Probe {
             task: None,
             loaded_generation: None,
             completion_sent: false,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             loaded_pre_entry_hook: None,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             injected_death: None,
         },
         service: ProbeService,

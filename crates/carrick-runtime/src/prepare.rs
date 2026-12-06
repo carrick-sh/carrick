@@ -329,7 +329,7 @@ pub fn try_run_prepared_kvm_pool(
         dispatcher,
         max_traps,
         debug_server,
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         KvmPoolTestControl::default(),
         None,
     )
@@ -340,7 +340,7 @@ pub fn try_run_prepared_kvm_pool(
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 pub fn try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
@@ -371,7 +371,7 @@ pub fn try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 #[derive(Debug)]
@@ -414,7 +414,7 @@ pub struct KvmExecRetargetWitness {
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 pub fn witness_kvm_exec_retarget(
@@ -710,7 +710,7 @@ pub fn witness_kvm_exec_retarget(
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 pub type KvmLoadedPreEntryHook =
@@ -720,7 +720,7 @@ pub type KvmLoadedPreEntryHook =
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 pub use crate::vcpu_loop::executor::carrier::InjectedExecutorDeath as KvmInjectedExecutorDeath;
@@ -729,7 +729,7 @@ pub use crate::vcpu_loop::executor::carrier::InjectedExecutorDeath as KvmInjecte
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -744,7 +744,7 @@ pub enum KvmOffRootKickTarget {
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -764,7 +764,7 @@ pub struct KvmOffRootKickObservation {
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 #[derive(Clone, Debug)]
@@ -776,7 +776,7 @@ pub struct KvmOffRootKickProbe {
 
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 impl KvmOffRootKickProbe {
@@ -807,7 +807,7 @@ impl KvmOffRootKickProbe {
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 pub struct Cpl0PoolTestControl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> {
@@ -818,7 +818,7 @@ pub struct Cpl0PoolTestControl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync
 
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Clone for Cpl0PoolTestControl<K> {
@@ -833,7 +833,7 @@ impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Clone for Cpl0
 
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Default
@@ -853,7 +853,7 @@ impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Default
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 pub type KvmPoolTestControl = Cpl0PoolTestControl<carrick_vmm_kvm::KvmKickHandle>;
@@ -862,7 +862,7 @@ pub type KvmPoolTestControl = Cpl0PoolTestControl<carrick_vmm_kvm::KvmKickHandle
 #[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
-    feature = "kvm-pool-test-control",
+    feature = "carrier-pool-test-control",
     target_arch = "x86_64"
 ))]
 pub fn try_run_prepared_kvm_pool_with_test_control(
@@ -925,7 +925,7 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
     dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
     max_traps: usize,
     lane_exit_budgets: Option<(usize, usize)>,
-    #[cfg(feature = "kvm-pool-test-control")] test_control: Cpl0PoolTestControl<
+    #[cfg(feature = "carrier-pool-test-control")] test_control: Cpl0PoolTestControl<
         <C::CpuIo as carrick_hal::CarrierCpu>::Kick,
     >,
 ) -> Result<Cpl0RootPool<C::CpuIo, C::Memory>, RuntimeError> {
@@ -985,7 +985,7 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
         Arc::clone(&stats),
         Arc::clone(&binding),
     )?;
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     let service = service.with_off_root_kick_probe(test_control.off_root_kick_probe);
     let factory = Arc::new(executor::carrier::CarrierExecutorFactory::new(
         executor::carrier::CarrierExecutorConfig {
@@ -995,9 +995,9 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
             max_idle_exits,
             scheduler: Arc::clone(&scheduler),
             service,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             loaded_pre_entry_hook: test_control.loaded_pre_entry_hook,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             injected_death: test_control.injected_death,
         },
     ));
@@ -1190,7 +1190,7 @@ fn run_prepared_x86_cpl0_carrier<C: carrick_x86_cpl0_host::cpl0_boot::Production
         dispatcher,
         max_traps,
         debug_server,
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         Cpl0PoolTestControl::default(),
         None,
     )
@@ -1205,7 +1205,7 @@ fn run_prepared_kvm_pool_with_debug(
     dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
     max_traps: usize,
     debug_server: Option<PreparedKvmDebugServer>,
-    #[cfg(feature = "kvm-pool-test-control")] test_control: KvmPoolTestControl,
+    #[cfg(feature = "carrier-pool-test-control")] test_control: KvmPoolTestControl,
     lane_exit_budgets: Option<(usize, usize)>,
 ) -> Result<PreparedKvmPoolOutcome, PreparedKvmPoolFailure> {
     run_prepared_cpl0_pool_with_debug(
@@ -1214,7 +1214,7 @@ fn run_prepared_kvm_pool_with_debug(
         dispatcher,
         max_traps,
         debug_server,
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         test_control,
         lane_exit_budgets,
     )
@@ -1240,7 +1240,7 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
     dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
     max_traps: usize,
     debug_server: Option<PreparedKvmDebugServer>,
-    #[cfg(feature = "kvm-pool-test-control")] test_control: Cpl0PoolTestControl<
+    #[cfg(feature = "carrier-pool-test-control")] test_control: Cpl0PoolTestControl<
         <C::CpuIo as carrick_hal::CarrierCpu>::Kick,
     >,
     lane_exit_budgets: Option<(usize, usize)>,
@@ -1292,7 +1292,7 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
         dispatcher,
         max_traps,
         lane_exit_budgets,
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         test_control,
     )?;
     if let Some((_, ref physical_debug)) = debug_server {
