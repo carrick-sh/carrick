@@ -4,8 +4,8 @@ use carrick_el1_abi::{
     GIC_SPURIOUS_INTID, GIC_VTIMER_INTID, RecordId, SlotId, ThreadIdentity, TrapFrame, ZoneTables,
 };
 use carrick_sched_core::{
-    IDLE_SPIN_NS, OwedPasses, PREEMPT_SLICE_NS, SwitchedIn, WakeEffects, WakeMechanics, WakerQueue,
-    YieldTurn,
+    IDLE_SPIN_NS, IdleVenue, OwedPasses, PREEMPT_SLICE_NS, SwitchedIn, WakeEffects, WakeMechanics,
+    WakerQueue, YieldTurn,
 };
 use core::sync::atomic::Ordering;
 
@@ -13,7 +13,7 @@ use core::sync::atomic::Ordering;
 /// not be served (a busy lock, a full run queue) is retried after this.
 const TIMER_RETRY_NS: u64 = 50_000;
 
-/// The ARM mechanics of one neutral idle pass ([`carrick_sched_core::idle_pass()`]).
+/// The ARM mechanics of one neutral idle pass ([`carrick_sched_core::idle_pass`]).
 struct ArmIdle<'s, 'a, C: ThreadCpu, U: UserWord> {
     sched: &'s mut Sched<'a, C, U>,
     /// The counter value until which the idle CPU polls before WFI.
@@ -23,7 +23,7 @@ struct ArmIdle<'s, 'a, C: ThreadCpu, U: UserWord> {
     timeout_result: u64,
 }
 
-impl<C: ThreadCpu, U: UserWord> carrick_sched_core::IdleVenue for ArmIdle<'_, '_, C, U> {
+impl<C: ThreadCpu, U: UserWord> IdleVenue for ArmIdle<'_, '_, C, U> {
     fn drain(&mut self) {
         self.sched.take_irqs();
     }

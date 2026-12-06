@@ -6,7 +6,7 @@ use crate::native_process::leave_space;
 use carrick_core::wait::{GatedSwitchIn, admit_gated_switch_in};
 use carrick_el1::isa::x86::{self, context};
 use carrick_guest_arch::MmuBackend;
-use carrick_sched_core::SlotId;
+use carrick_sched_core::{IdleVenue, SlotId};
 use carrick_x86_carrier::entry::{NativeFrame, notify_work};
 use carrick_x86_carrier::entry::{fatal_boot, user_fault_gate};
 use carrick_x86_carrier::native_execution::{publish_root_exit, task};
@@ -361,20 +361,17 @@ pub fn schedule(slot: SlotId) -> ! {
 }
 
 /// The x86 CPL0 mechanics of one neutral idle pass
-/// ([`carrick_sched_core::idle_pass()`]).
+/// ([`carrick_sched_core::idle_pass`]).
 struct X86Idle {
     source: carrick_el1_abi::BornInZoneSource<'static, carrick_sched_core::ParkedContextWords>,
     slot: SlotId,
     current: &'static carrick_el1_abi::CurrentTask,
     /// The timed-park deadline [`IdleVenue::prepare_sleep`] armed the timer
     /// for; [`IdleVenue::end_pass`] disarms it.
-    ///
-    /// [`IdleVenue::prepare_sleep`]: carrick_sched_core::IdleVenue::prepare_sleep
-    /// [`IdleVenue::end_pass`]: carrick_sched_core::IdleVenue::end_pass
     deadline: Option<u64>,
 }
 
-impl carrick_sched_core::IdleVenue for X86Idle {
+impl IdleVenue for X86Idle {
     fn drain(&mut self) {
         // Drain any APIC timer or reschedule vector latched while IF was
         // masked on the outgoing thread before selecting and preparing the
