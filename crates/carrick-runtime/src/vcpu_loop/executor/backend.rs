@@ -1131,7 +1131,6 @@ pub struct ExactHardwareKick {
 }
 
 impl ExactHardwareKick {
-    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn new(
         handle: Box<dyn carrick_hal::VcpuKickDyn>,
         raw_vcpu_id: u64,
