@@ -48,13 +48,14 @@ use carrick_guest_mem::GuestMemory;
 use carrick_hal::TrapError;
 use carrick_hal::guest_arch_binding::{GuestArchBinding, core_arch::TaskIdentity};
 use carrick_hal::threaded::GuestCpuState;
-use carrick_kernel::kernel::objects::{ExecutionGeneration, MigratableTaskState, ThreadKey};
+use carrick_kernel::kernel::objects::{
+    ExecutionGeneration, MigratableTaskState, ThreadExecutionLease, ThreadKey,
+};
 use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, SubmissionAuthority};
 
 use super::carrier::{
     CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
-    Lane, LoadedStop, RootBinding, block_on_continuation, restart_interrupted,
-    resume_blocked_lease,
+    Lane, LoadedStop, block_on_continuation, restart_interrupted, resume_blocked_lease,
 };
 use crate::vcpu_loop::executor::{
     ExecBindingReplacement, ExecBindingTransition, ExecSuccessorCustody, PersistentTaskBinding,
@@ -62,7 +63,7 @@ use crate::vcpu_loop::executor::{
 };
 use crate::vcpu_loop::executor::{ExecutorExit, ExecutorSubmissionContext};
 
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 use super::carrier::InjectedExecutorDeath;
 use crate::vcpu_loop::signal_ingress_producer::{
     HostIngressTarget, HostSignalIngressProducer, cpl0_host_ingress_target,
@@ -164,7 +165,7 @@ pub(crate) struct Cpl0ServiceShared {
     stats: Arc<Cpl0ForwardStats>,
     root_binding: Arc<RootBinding<Cpl0TaskBinding>>,
     bound_host_fds: Arc<BoundHostFds>,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     off_root_kick_probe: Option<crate::prepare::KvmOffRootKickProbe>,
 }
 
@@ -191,12 +192,12 @@ impl Cpl0ServiceShared {
             stats,
             root_binding: Arc::new(RootBinding::new(root_binding)),
             bound_host_fds,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             off_root_kick_probe: None,
         })
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) fn with_off_root_kick_probe(
         mut self,
         probe: Option<crate::prepare::KvmOffRootKickProbe>,
@@ -213,7 +214,7 @@ pub(crate) struct Cpl0ExitService<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     stats: Arc<Cpl0ForwardStats>,
     root_binding: Arc<RootBinding<Cpl0TaskBinding>>,
     bound_host_fds: Arc<BoundHostFds>,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     off_root_kick: Option<OffRootKickTracker>,
     external_signals: HostSignalIngressProducer,
     seat: PhantomData<fn() -> (M, Mem)>,
@@ -224,7 +225,7 @@ pub(crate) struct Cpl0Ingress {
     context: KernelContext,
     target: Option<HostIngressTarget>,
     host_signal: Arc<dyn carrick_hal::HostSignalBridge>,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     armed_off_root: Option<ArmedOffRootKick>,
 }
 
@@ -233,7 +234,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
 {
     /// The run root binding every executor's idle lane serves, for the KVM
     /// exec retarget witness.
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) fn root_binding(&self) -> Result<Arc<Cpl0TaskBinding>, TrapError> {
         self.service.root_binding.current()
     }
@@ -377,7 +378,7 @@ impl Cpl0ForwardStats {
     }
 }
 
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 struct ArmedOffRootKick {
     target: crate::prepare::KvmOffRootKickTarget,
     expected_root: carrick_hal::guest_arch_binding::core_arch::RootGpa,
@@ -385,7 +386,7 @@ struct ArmedOffRootKick {
     expected_generation: ExecutionGeneration,
 }
 
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 struct OffRootKickTracker {
     probe: crate::prepare::KvmOffRootKickProbe,
     maintenance_armed: bool,
@@ -393,7 +394,7 @@ struct OffRootKickTracker {
     pending: Option<ArmedOffRootKick>,
 }
 
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 impl OffRootKickTracker {
     fn new(probe: crate::prepare::KvmOffRootKickProbe) -> Self {
         Self {
@@ -624,11 +625,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         Ok(blocked)
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     fn maybe_inject_death_after_exec_seal(&self, lane: &Cpl0Lane<M, Mem>) -> Result<(), TrapError> {
-        if lane.injected_death == Some(InjectedExecutorDeath::AfterExecSealed)
+        if lane.injected_death() == Some(InjectedExecutorDeath::AfterExecSealed)
             && lane
-                .seat
+                .seat()
                 .exec_owner_census()
                 .is_ok_and(|census| census.sealed > census.adopted)
         {
@@ -639,7 +640,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         Ok(())
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     fn arm_pending_off_root_kick_on_entry(
         &mut self,
         lane: &Cpl0Lane<M, Mem>,
@@ -650,16 +651,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         let Some(armed) = tracker.pending.take() else {
             return Ok(None);
         };
-        if lane.seat.cpu().live_root()? != armed.expected_root {
+        if lane.seat().cpu().live_root()? != armed.expected_root {
             return Err(TrapError::Hypervisor(
                 "off-root kick test control lost its target root before entry".into(),
             ));
         }
-        carrick_hal::VcpuKickDyn::kick(&lane.idle_kick);
+        carrick_hal::VcpuKickDyn::kick(lane.kick());
         Ok(Some(armed))
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     fn observe_off_root_kick(
         &self,
         lane: &Cpl0Lane<M, Mem>,
@@ -670,14 +671,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         let Some(tracker) = &self.off_root_kick else {
             return Ok(());
         };
-        let cpu = lane.seat.cpu();
+        let cpu = lane.seat().cpu();
         let stopped_root = cpu.live_root()?;
         let retained_loaded_custody = cpu.loaded_binding() == Some(armed.expected_binding)
-            && lane.task == Some(armed.expected_binding.task())
-            && lane.loaded_generation == Some(armed.expected_generation)
+            && lane.loaded_task() == Some(armed.expected_binding.task())
+            && lane.loaded_generation() == Some(armed.expected_generation)
             && lane
-                .binding
-                .as_ref()
+                .loaded_binding()
                 .is_some_and(|loaded| loaded.arch() == armed.expected_binding);
         tracker
             .probe
@@ -694,7 +694,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             .map_err(TrapError::Hypervisor)
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     fn maybe_arm_off_root_kick_after_doorbell(
         &mut self,
         lane: &Cpl0Lane<M, Mem>,
@@ -704,7 +704,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         let Some(tracker) = &mut self.off_root_kick else {
             return Ok(());
         };
-        let cpu = lane.seat.cpu();
+        let cpu = lane.seat().cpu();
         let live_root = cpu.live_root()?;
         let target = if port == carrick_el1_abi::NATIVE_CHILD_RETIRE_PORT
             && tracker.probe.arm_retired_child_root
@@ -728,7 +728,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             None
         };
         if let Some(target) = target {
-            let expected_generation = lane.loaded_generation.ok_or_else(|| {
+            let expected_generation = lane.loaded_generation().ok_or_else(|| {
                 TrapError::Hypervisor("off-root kick has no loaded generation".into())
             })?;
             tracker.pending = Some(ArmedOffRootKick {
@@ -748,7 +748,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         exited: usize,
         submission: Option<&mut ExecutorSubmissionContext<'_>>,
     ) -> Result<ExecutorExit, TrapError> {
-        let binding = match lane.binding.clone() {
+        let binding = match lane.loaded_binding().cloned() {
             Some(binding) => binding,
             None => self.root_binding.current()?,
         };
@@ -763,7 +763,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             .dispatcher
             .lock()
             .map_err(|_| TrapError::Hypervisor("KVM dispatcher poisoned".into()))?;
-        let (decision, token) = lane.seat.capture_forward(task, |venue, frame| {
+        let (decision, token) = lane.seat_mut().capture_forward(task, |venue, frame| {
             // The stopped CPU names who asks: the bound task, a member of its
             // thread group, or an in-zone child.
             let authority = ForwardAuthority::of(task, binding, venue.subject());
@@ -1021,11 +1021,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                         }
                     }
                 };
-                lane.seat.with_retained_forward(task, &token, |venue| {
-                    venue.complete_host_file(address, &mut record, source, |fd| {
-                        dispatcher.admit_window_inode(fd)
-                    })
-                })?;
+                lane.seat_mut()
+                    .with_retained_forward(task, &token, |venue| {
+                        venue.complete_host_file(address, &mut record, source, |fd| {
+                            dispatcher.admit_window_inode(fd)
+                        })
+                    })?;
                 ForwardDecision::Immediate(InitialSyscallDisposition::Return(0))
             }
             decision => decision,
@@ -1042,10 +1043,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 return Self::block_forward(binding, submission, request, *outcome, Some(token));
             }
             ForwardDecision::Immediate(InitialSyscallDisposition::Return(value)) => {
-                lane.seat.complete_forward(task, token, value)?
+                lane.seat_mut().complete_forward(task, token, value)?
             }
             ForwardDecision::Immediate(InitialSyscallDisposition::Refused(errno)) => lane
-                .seat
+                .seat_mut()
                 .complete_forward(task, token, errno.guest_retval())?,
             ForwardDecision::Immediate(InitialSyscallDisposition::Exit(status)) => {
                 lane.publish_exit(InitialProcessExit::Exited {
@@ -1059,7 +1060,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         // interrupt while this CPU stayed in the guest. The stopped
         // forward is the same bounded inspection point used by the
         // carrier's physical coordinator.
-        lane.scheduler.poke_executor_control();
+        lane.scheduler().poke_executor_control();
         if has_submission {
             lane.loaded_syscall_boundary()
         } else {
@@ -1077,6 +1078,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeatFactory for ProductionCpu
 }
 
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeat for ProductionCpuLease<M, Mem> {
+    type TaskId = TaskIdentity;
     type Cpu = M;
     type Factory = ProductionCpuFactory<M, Mem>;
     type Stopped = StoppedTaskExit;
@@ -1165,6 +1167,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> IsaTaskBinding<ProductionCpuLease<M,
     fn load_image(
         &self,
         seat: &mut ProductionCpuLease<M, Mem>,
+        _lease: &ThreadExecutionLease,
         state: &MigratableTaskState,
     ) -> Result<(), TrapError> {
         let carrick_hal::threaded::GuestCpuState::X86_64V1(cpu) = &state.cpu else {
@@ -1189,6 +1192,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> IsaTaskBinding<ProductionCpuLease<M,
     }
 
     fn save_image(
+        &self,
         seat: &mut ProductionCpuLease<M, Mem>,
         task: TaskIdentity,
     ) -> Result<(GuestCpuState, Self::SavedSide), TrapError> {
@@ -1226,7 +1230,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             stats: Arc::clone(&shared.stats),
             root_binding: Arc::clone(&shared.root_binding),
             bound_host_fds: Arc::clone(&shared.bound_host_fds),
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             off_root_kick: shared
                 .off_root_kick_probe
                 .clone()
@@ -1247,7 +1251,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         // The ring owner's control is retained supervisor metadata here, not
         // the host thread's arena slot (#3258).
         let target = lane
-            .seat
+            .seat()
             .loaded_ring_owner_control(task)?
             .and_then(|owner| cpl0_host_ingress_target(&context, owner, loaded_generation));
         if target.is_some()
@@ -1266,21 +1270,21 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                 .host_signal,
         );
         self.external_signals
-            .publish(lane.seat.signal_ingress()?, target, |tid| {
+            .publish(lane.seat().signal_ingress()?, target, |tid| {
                 host_signal.take_pending_event_for(tid)
             })
             .map_err(|error| TrapError::Hypervisor(format!("KVM external ingress: {error:?}")))?;
         // Ingress can drain the host bridge into retained native pending
         // while the vCPU is stopped. Refresh host wait readiness before a
         // previously blocked continuation is sampled.
-        if let Some(owner) = lane.seat.loaded_ring_owner_control(task)? {
+        if let Some(owner) = lane.seat().loaded_ring_owner_control(task)? {
             let _ = cpl0_host_ingress_target(&context, owner, loaded_generation);
         }
         Ok(Cpl0Ingress {
             context,
             target,
             host_signal,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             armed_off_root: None,
         })
     }
@@ -1303,7 +1307,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         let restart = match route_cpl0_resume_effects(result.take_resume_effects()) {
             Cpl0ResumeEffect::Continue(restart) => restart,
             Cpl0ResumeEffect::Refuse(errno) => {
-                lane.seat
+                lane.seat_mut()
                     .complete_forward(task, retained.frame, errno.guest_retval())?;
                 return lane.loaded_syscall_boundary();
             }
@@ -1318,7 +1322,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             .task_state_authority()
             .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
         let outcome = lane
-            .seat
+            .seat_mut()
             .with_retained_forward(task, &retained.frame, |venue| {
                 let folded = fold_continuation_completion(
                     result.completion,
@@ -1356,11 +1360,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         drop(dispatcher);
         match outcome {
             DispatchOutcome::Returned { value } => {
-                lane.seat.complete_forward(task, retained.frame, value)?;
+                lane.seat_mut()
+                    .complete_forward(task, retained.frame, value)?;
                 lane.loaded_syscall_boundary()
             }
             DispatchOutcome::Errno { errno } => {
-                lane.seat
+                lane.seat_mut()
                     .complete_forward(task, retained.frame, errno.guest_retval())?;
                 lane.loaded_syscall_boundary()
             }
@@ -1388,7 +1393,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
     }
 
     #[cfg_attr(
-        not(feature = "kvm-pool-test-control"),
+        not(feature = "carrier-pool-test-control"),
         allow(
             unused_variables,
             reason = "only the off-root kick test control arms here"
@@ -1399,7 +1404,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         lane: &mut Cpl0Lane<M, Mem>,
         ingress: &mut Cpl0Ingress,
     ) -> Result<(), TrapError> {
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         {
             ingress.armed_off_root = self.arm_pending_off_root_kick_on_entry(lane)?;
         }
@@ -1420,10 +1425,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         // The guest may have changed its mask or dispositions during this run.
         // A forwarded wait enrolls after this boundary, so its host readiness
         // mirror must reflect the retained native owner before enrollment.
-        if let Some(owner) = lane.seat.loaded_ring_owner_control(task)? {
+        if let Some(owner) = lane.seat().loaded_ring_owner_control(task)? {
             let _ = cpl0_host_ingress_target(&ingress.context, owner, loaded_generation);
         }
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         if let Some(armed) = ingress.armed_off_root {
             self.observe_off_root_kick(lane, task, armed, &stopped)?;
         }
@@ -1435,12 +1440,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                     let mut host_file =
                         native_host_file_server(&self.dispatcher, &root.host_root_resources);
                     if *port == carrick_core_abi::service::ROOT_FORK_SEED_PORT {
-                        lane.seat.service_root_fork_seed(Some(task), |record| {
-                            root_fork_seed(&self.dispatcher, &root.host_root_resources, record)
-                        })?;
+                        lane.seat_mut()
+                            .service_root_fork_seed(Some(task), |record| {
+                                root_fork_seed(&self.dispatcher, &root.host_root_resources, record)
+                            })?;
                         None
                     } else {
-                        lane.seat.service_physical_doorbell_with_host_file(
+                        lane.seat_mut().service_physical_doorbell_with_host_file(
                             task,
                             &stopped.exit,
                             |served, doorbell| {
@@ -1459,11 +1465,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                         )?
                     }
                 };
-                lane.scheduler.poke_executor_control();
+                lane.scheduler().poke_executor_control();
                 if let Some(status) = status {
                     lane.publish_exit(initial_process_exit(status, exited))?;
                     ExecutorExit::Exited
-                } else if let Some(settled) = lane.seat.take_root_exec_settlement() {
+                } else if let Some(settled) = lane.seat_mut().take_root_exec_settlement() {
                     // The run root's exec settled on this lane (#2142): its
                     // Kernel half commits now, and the worker retargets the
                     // root before this CPU enters the guest again.
@@ -1494,7 +1500,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                         }
                     }
                 } else {
-                    #[cfg(feature = "kvm-pool-test-control")]
+                    #[cfg(feature = "carrier-pool-test-control")]
                     {
                         self.maybe_inject_death_after_exec_seal(lane)?;
                         let expected_binding = binding.arch();
@@ -1512,7 +1518,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             }
             CarrierRunExit::Kick => return Ok(LoadedStop::Kick),
             CarrierRunExit::FaultDoorbellWord(first) => {
-                let record = lane.seat.capture_fault_record(task, *first)?;
+                let record = lane.seat_mut().capture_fault_record(task, *first)?;
                 lane.publish_exit(InitialProcessExit::Fault {
                     record,
                     exits: exited,
@@ -1533,18 +1539,19 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
     ) -> Result<IdleStop, TrapError> {
         match stopped {
             exit @ CarrierRunExit::PhysicalDoorbell { port, .. } => {
-                let kernel = lane.scheduler.kernel();
                 let root = self.root_binding.current()?;
                 let status = {
+                    let (seat, scheduler) = lane.seat_and_scheduler();
+                    let kernel = scheduler.kernel();
                     let mut host_file =
                         native_host_file_server(&self.dispatcher, &root.host_root_resources);
                     if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT {
-                        lane.seat.service_root_fork_seed(None, |record| {
+                        seat.service_root_fork_seed(None, |record| {
                             root_fork_seed(&self.dispatcher, &root.host_root_resources, record)
                         })?;
                         None
                     } else {
-                        lane.seat.service_idle_peer_doorbell_with_host_file(
+                        seat.service_idle_peer_doorbell_with_host_file(
                             &exit,
                             |served, doorbell| {
                                 carrick_kernel::el1_delegation::settle_host_work_boundary(
@@ -1566,14 +1573,14 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                     let exits = lane.total_exits();
                     lane.publish_exit(initial_process_exit(status, exits))?;
                 } else {
-                    #[cfg(feature = "kvm-pool-test-control")]
+                    #[cfg(feature = "carrier-pool-test-control")]
                     self.maybe_inject_death_after_exec_seal(lane)?;
                 }
                 Ok(IdleStop::Idle)
             }
             CarrierRunExit::SyscallTrap => {
                 let exited = lane.charge_idle_stop()?;
-                let task = lane.seat.idle_peer_task()?;
+                let task = lane.seat_mut().idle_peer_task()?;
                 self.service_syscall_trap(lane, task, exited, None)?;
                 Ok(IdleStop::Idle)
             }
@@ -1582,8 +1589,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                 // The record's later words are separate entries, each armed
                 // on its own: retire the idle arm first, because the CPU holds
                 // one live arm at a time.
-                lane.idle_armed = None;
-                let record = lane.seat.capture_idle_peer_fault_record(first)?;
+                lane.disarm_idle();
+                let record = lane.seat_mut().capture_idle_peer_fault_record(first)?;
                 lane.publish_exit(InitialProcessExit::Fault {
                     record,
                     exits: exited,
@@ -1602,7 +1609,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         }
     }
 
-    fn retarget_root_exec(
+    fn retarget_loaded_exec(
         &mut self,
         seat: &mut ProductionCpuLease<M, Mem>,
         predecessor: &Arc<Cpl0TaskBinding>,
@@ -1616,6 +1623,48 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                     successor.thread.serial.raw(),
                 )
             })
+    }
+}
+
+/// The run root's current task binding, shared by every executor of one
+/// carrier. The idle lane serves root forwards and host files with it, so a
+/// root `execve` replaces it for all executors at once.
+struct RootBinding<B>(Mutex<Arc<B>>);
+
+impl<B> RootBinding<B> {
+    fn new(root: Arc<B>) -> Self {
+        Self(Mutex::new(root))
+    }
+
+    fn current(&self) -> Result<Arc<B>, TrapError> {
+        self.0
+            .lock()
+            .map(|root| Arc::clone(&root))
+            .map_err(|_| TrapError::Hypervisor("CPL0 root binding poisoned".into()))
+    }
+
+    /// Replace the exact predecessor root with its exec successor once
+    /// `rebind` has moved the physical root custody. A predecessor that is
+    /// no longer the root is stale: `rebind` does not run and nothing
+    /// changes.
+    fn replace_exec(
+        &self,
+        predecessor: &Arc<B>,
+        successor: Arc<B>,
+        rebind: impl FnOnce() -> Result<(), TrapError>,
+    ) -> Result<(), TrapError> {
+        let mut root = self
+            .0
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("CPL0 root binding poisoned".into()))?;
+        if !Arc::ptr_eq(&root, predecessor) {
+            return Err(TrapError::Hypervisor(
+                "CPL0 exec retarget names a stale root binding".into(),
+            ));
+        }
+        rebind()?;
+        *root = successor;
+        Ok(())
     }
 }
 
