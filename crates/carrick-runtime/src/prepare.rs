@@ -714,7 +714,7 @@ pub fn witness_kvm_exec_retarget(
     target_arch = "x86_64"
 ))]
 pub type KvmLoadedPreEntryHook =
-    crate::vcpu_loop::executor::cpl0::LoadedPreEntryHook<carrick_vmm_kvm::KvmKickHandle>;
+    crate::vcpu_loop::executor::carrier::LoadedPreEntryHook<carrick_vmm_kvm::KvmKickHandle>;
 
 /// A worker death the KVM pool injects for test control (#2420).
 #[doc(hidden)]
@@ -723,21 +723,7 @@ pub type KvmLoadedPreEntryHook =
     feature = "kvm-pool-test-control",
     target_arch = "x86_64"
 ))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KvmInjectedExecutorDeath {
-    /// The idle peer's worker dies at its first guest idle, holding no task
-    /// and outside any lane: only the executor-death verdict ends the run.
-    IdlePeerFirstIdle,
-    /// The worker that sent the guest's exit dies right after sending it.
-    AfterGuestExit,
-    /// The executor dies right after sealing an exec row (before the guest
-    /// resumes to adopt it), leaving the sealed row live at carrier exit.
-    AfterExecSealed,
-    /// The idle peer's guest idle skips its arm, so the pool reaches the idle
-    /// lane unarmed: the lane must refuse that entry, and the refusal is the
-    /// worker's death (#3669).
-    IdlePeerUnarmedEntry,
-}
+pub use crate::vcpu_loop::executor::carrier::InjectedExecutorDeath as KvmInjectedExecutorDeath;
 
 /// Which off-loaded-root CPL0 boundary a test-control probe should kick (#2962).
 #[doc(hidden)]
@@ -825,7 +811,7 @@ impl KvmOffRootKickProbe {
     target_arch = "x86_64"
 ))]
 pub struct Cpl0PoolTestControl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> {
-    pub loaded_pre_entry_hook: Option<crate::vcpu_loop::executor::cpl0::LoadedPreEntryHook<K>>,
+    pub loaded_pre_entry_hook: Option<crate::vcpu_loop::executor::carrier::LoadedPreEntryHook<K>>,
     pub injected_death: Option<KvmInjectedExecutorDeath>,
     pub off_root_kick_probe: Option<KvmOffRootKickProbe>,
 }
@@ -899,8 +885,10 @@ pub fn try_run_prepared_kvm_pool_with_test_control(
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-type Cpl0ExecutorFactory<M, Mem> =
-    crate::vcpu_loop::executor::cpl0::Cpl0PersistentExecutorFactory<M, Mem>;
+type Cpl0ExecutorFactory<M, Mem> = crate::vcpu_loop::executor::carrier::CarrierExecutorFactory<
+    carrick_x86_cpl0_host::cpl0_boot::ProductionCpuLease<M, Mem>,
+    crate::vcpu_loop::executor::cpl0::Cpl0TaskBinding,
+>;
 
 /// The production CPL0 root, published dormant under its scheduler and
 /// binding directory, with the executor factory that will run it.
@@ -987,29 +975,32 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
     let (completed_tx, completed) = std::sync::mpsc::channel();
     // The run's completion also answers the scheduler's executor-death
     // verdict: a dead worker ends this run, never parks it (#2420).
-    scheduler.observe_executor_death(Arc::new(executor::cpl0::Cpl0ExecutorDeathCompletion::new(
+    scheduler.observe_executor_death(Arc::new(executor::carrier::ExecutorDeathCompletion::new(
         completed_tx.clone(),
     )));
     let (max_loaded_exits, max_idle_exits) = lane_exit_budgets.unwrap_or((max_traps, max_traps));
-    let factory = Arc::new(executor::cpl0::Cpl0PersistentExecutorFactory::new(
-        executor::cpl0::Cpl0PersistentExecutorConfig {
-            physical: Arc::clone(&physical),
-            dispatcher: Arc::clone(&dispatcher),
-            reporter: Arc::clone(&reporter),
+    let service = executor::cpl0::Cpl0ServiceShared::new(
+        Arc::clone(&dispatcher),
+        Arc::clone(&reporter),
+        Arc::clone(&stats),
+        Arc::clone(&binding),
+    )?;
+    #[cfg(feature = "kvm-pool-test-control")]
+    let service = service.with_off_root_kick_probe(test_control.off_root_kick_probe);
+    let factory = Arc::new(executor::carrier::CarrierExecutorFactory::new(
+        executor::carrier::CarrierExecutorConfig {
+            seats: Arc::clone(&physical),
             completed: completed_tx,
             max_loaded_exits,
             max_idle_exits,
-            stats: Arc::clone(&stats),
             scheduler: Arc::clone(&scheduler),
-            root_binding: Arc::clone(&binding),
+            service,
             #[cfg(feature = "kvm-pool-test-control")]
             loaded_pre_entry_hook: test_control.loaded_pre_entry_hook,
             #[cfg(feature = "kvm-pool-test-control")]
             injected_death: test_control.injected_death,
-            #[cfg(feature = "kvm-pool-test-control")]
-            off_root_kick_probe: test_control.off_root_kick_probe,
         },
-    )?);
+    ));
     Ok(Cpl0RootPool {
         vcpu_budget,
         physical,
