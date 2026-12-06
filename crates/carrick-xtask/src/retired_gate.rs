@@ -49,30 +49,37 @@ impl UndeclaredRetirement {
     }
 }
 
-/// Why a `[[retired]]` entry in head's `.github/retired-tests.toml` is invalid
-/// against the base and head inventories.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum InvalidDeclarationKind {
-    /// Absent in both base and head source; remove the stale entry.
-    Stale,
-    /// Still present in head source; cannot be retired while it exists.
-    StillPresent,
-}
-
-/// An invalid `[[retired]]` entry in head's `.github/retired-tests.toml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvalidDeclaration {
+/// A `[[retired]]` entry identified by its declared test path and PR number.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DeclaredRetirement {
     pub test: String,
     pub pr: u64,
-    pub kind: InvalidDeclarationKind,
 }
 
 /// Result of comparing base and head test inventories against head's
 /// `.github/retired-tests.toml` declarations.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RetiredGateReport {
+    /// Receipt-graded tests present in base and absent in head without a
+    /// `[[retired]]` declaration (blocking failure).
     pub undeclared: Vec<UndeclaredRetirement>,
-    pub invalid_declarations: Vec<InvalidDeclaration>,
+    /// `[[retired]]` entries whose test still exists in head source (blocking
+    /// failure, matching `ci_receipt::diff_with_retired`).
+    pub still_present: Vec<DeclaredRetirement>,
+    /// `[[retired]]` entries whose test is absent in both base and head source
+    /// (non-blocking warning, matching `ci_receipt::diff_with_retired`; hosted
+    /// CI cannot cheaply determine the newest receipted `main` ancestor per
+    /// lane, so a declaration may still be needed against an older receipted
+    /// baseline).
+    pub stale: Vec<DeclaredRetirement>,
+}
+
+impl RetiredGateReport {
+    /// Whether any blocking violation was found. Stale declarations warn
+    /// without failing `ci-ok`.
+    pub fn has_blocking_failures(&self) -> bool {
+        !self.undeclared.is_empty() || !self.still_present.is_empty()
+    }
 }
 
 /// Pure comparison of base and head inventories against head's declarations.
@@ -118,32 +125,34 @@ pub fn compare(
     undeclared.sort_by(|a, b| (&a.bin, &a.test).cmp(&(&b.bin, &b.test)));
     undeclared.dedup();
 
-    let mut invalid_declarations = Vec::new();
+    let mut still_present = Vec::new();
+    let mut stale = Vec::new();
     for entry in retired {
         let Some((bin, path)) = entry.test.split_once("::") else {
             continue;
         };
         let key = (bin.to_string(), path.to_string());
         if in_head.contains(&key) {
-            invalid_declarations.push(InvalidDeclaration {
+            still_present.push(DeclaredRetirement {
                 test: entry.test.clone(),
                 pr: entry.pr,
-                kind: InvalidDeclarationKind::StillPresent,
             });
         } else if !in_base.contains(&key) {
-            invalid_declarations.push(InvalidDeclaration {
+            stale.push(DeclaredRetirement {
                 test: entry.test.clone(),
                 pr: entry.pr,
-                kind: InvalidDeclarationKind::Stale,
             });
         }
     }
-    invalid_declarations.sort_by(|a, b| (&a.kind, &a.test, a.pr).cmp(&(&b.kind, &b.test, b.pr)));
-    invalid_declarations.dedup();
+    still_present.sort();
+    still_present.dedup();
+    stale.sort();
+    stale.dedup();
 
     RetiredGateReport {
         undeclared,
-        invalid_declarations,
+        still_present,
+        stale,
     }
 }
 
@@ -266,20 +275,16 @@ pub fn run(root: &Path, args: &RetiredTestsArgs) -> Result<(), ReceiptError> {
     let mut report = compare(&base_inventory, &head_inventory, &retired, &mut warnings);
     // If a base crate has macro-generated tests outside the attributed
     // inventory, confirm staleness with `ci_receipt::tree_has_macro_tests` so a
-    // legitimate retirement of a macro-generated test is not flagged stale.
-    if base_inventory.iter().any(|k| k.unresolved.is_some()) {
+    // legitimate retirement of a macro-generated test does not emit a stale warning.
+    if base_inventory.iter().any(|k| k.unresolved.is_some()) && !report.stale.is_empty() {
         let stale_queries: Vec<(&str, &str)> = report
-            .invalid_declarations
+            .stale
             .iter()
-            .filter(|d| d.kind == InvalidDeclarationKind::Stale)
             .filter_map(|d| d.test.split_once("::"))
             .collect();
         if !stale_queries.is_empty() {
             let macro_present = tree_has_macro_tests(base_dir.path(), &stale_queries)?;
-            report.invalid_declarations.retain(|decl| {
-                if decl.kind != InvalidDeclarationKind::Stale {
-                    return true;
-                }
+            report.stale.retain(|decl| {
                 let Some((bin, test_path)) = decl.test.split_once("::") else {
                     return true;
                 };
@@ -287,10 +292,19 @@ pub fn run(root: &Path, args: &RetiredTestsArgs) -> Result<(), ReceiptError> {
             });
         }
     }
+    for decl in &report.stale {
+        warnings.push(format!(
+            "stale retired-test declaration '{}' (PR #{}): test is absent in both base {} and head {}; prune once receipted baselines have rolled past it",
+            decl.test,
+            decl.pr,
+            &base[..12],
+            &head[..12]
+        ));
+    }
     for warning in &warnings {
         println!("WARNING: {warning}");
     }
-    if report.undeclared.is_empty() && report.invalid_declarations.is_empty() {
+    if !report.has_blocking_failures() {
         println!("retired-tests: no gated test dropped or renamed without a declaration");
         return Ok(());
     }
@@ -317,36 +331,13 @@ pub fn run(root: &Path, args: &RetiredTestsArgs) -> Result<(), ReceiptError> {
         }
         sections.push(message);
     }
-    let stale: Vec<&InvalidDeclaration> = report
-        .invalid_declarations
-        .iter()
-        .filter(|d| d.kind == InvalidDeclarationKind::Stale)
-        .collect();
-    if !stale.is_empty() {
-        let mut message = format!(
-            "{} stale [[retired]] declaration(s) in {RETIRED_TESTS_PATH} (absent in both base {} and head {}); remove them (and delete {RETIRED_TESTS_PATH} when empty):\n",
-            stale.len(),
-            &base[..12],
-            &head[..12]
-        );
-        for decl in stale {
-            message.push_str(&format!("\n  {} (PR #{})", decl.test, decl.pr));
-        }
-        message.push('\n');
-        sections.push(message);
-    }
-    let still_present: Vec<&InvalidDeclaration> = report
-        .invalid_declarations
-        .iter()
-        .filter(|d| d.kind == InvalidDeclarationKind::StillPresent)
-        .collect();
-    if !still_present.is_empty() {
+    if !report.still_present.is_empty() {
         let mut message = format!(
             "{} [[retired]] declaration(s) in {RETIRED_TESTS_PATH} still exist in head {} source:\n",
-            still_present.len(),
+            report.still_present.len(),
             &head[..12]
         );
-        for decl in still_present {
+        for decl in &report.still_present {
             message.push_str(&format!("\n  {} (PR #{})", decl.test, decl.pr));
         }
         message.push('\n');
@@ -423,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn compare_flags_stale_and_still_present_declarations() {
+    fn compare_separates_blocking_still_present_from_warning_only_stale() {
         let base = [krate(&[
             ("kvm_bin", "retired_ok", "kvm"),
             ("kvm_bin", "still_here", "kvm"),
@@ -453,19 +444,25 @@ mod tests {
         let report = compare(&base, &head, &retired, &mut warnings);
         assert!(report.undeclared.is_empty());
         assert_eq!(
-            report.invalid_declarations,
-            [
-                InvalidDeclaration {
-                    test: "kvm_bin::ghost".into(),
-                    pr: 2,
-                    kind: InvalidDeclarationKind::Stale,
-                },
-                InvalidDeclaration {
-                    test: "kvm_bin::still_here".into(),
-                    pr: 3,
-                    kind: InvalidDeclarationKind::StillPresent,
-                },
-            ]
+            report.still_present,
+            [DeclaredRetirement {
+                test: "kvm_bin::still_here".into(),
+                pr: 3,
+            }]
         );
+        assert_eq!(
+            report.stale,
+            [DeclaredRetirement {
+                test: "kvm_bin::ghost".into(),
+                pr: 2,
+            }]
+        );
+        assert!(report.has_blocking_failures());
+
+        let stale_only = compare(&base, &head, &retired[..2], &mut warnings);
+        assert!(stale_only.undeclared.is_empty());
+        assert!(stale_only.still_present.is_empty());
+        assert_eq!(stale_only.stale.len(), 1);
+        assert!(!stale_only.has_blocking_failures());
     }
 }
