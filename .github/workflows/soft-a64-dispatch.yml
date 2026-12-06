@@ -12,7 +12,14 @@ name: Soft aarch64 on demand
 # Actions cache access (`cache-mode: none`, below).
 #
 # Dispatch from main: gh workflow run soft-a64-dispatch.yml -f ref=<branch-or-sha>
-#   [-f filter=<test name>] [-f ignored=false] [-f mutants=<script>]. `mutants`
+#   [-f suite=soft|runtime] [-f filter=<test name>] [-f ignored=false]
+#   [-f features=<a,b>] [-f tests=<lib,target>] [-f mutants=<script>].
+#   `suite: soft` (default) tests the soft CPU crates; `suite: runtime` runs
+#   `just test-soft-a64-runtime` (#3711): the production EL1 image, then
+#   carrick-runtime's lib tests and the `soft-a64` lane targets (carrick-cli's
+#   `carrick debug soft-run` witnesses) with `filter`. `features` adds
+#   carrick-runtime features and `tests` picks `lib` and/or lane targets
+#   (runtime suite only; both must match ^[a-z0-9_,-]+$). `mutants`
 #   names a mutant runner under scripts/mutants/ (for example
 #   scripts/mutants/3368-s1/native-mutants.sh) that runs after the tests on the
 #   same host, even when the tests failed; it must refuse a dirty tree and
@@ -28,6 +35,14 @@ on:
         description: Branch name or full commit SHA in this repository
         required: true
         type: string
+      suite:
+        description: soft (the soft CPU crates) or runtime (carrick-runtime and carrick-cli via just test-soft-a64-runtime)
+        required: false
+        default: soft
+        type: choice
+        options:
+          - soft
+          - runtime
       filter:
         description: Test name filter passed to libtest (empty runs every soft test)
         required: false
@@ -40,6 +55,16 @@ on:
         type: boolean
       mutants:
         description: A mutant runner under scripts/mutants/ to run after the tests (empty runs none)
+        required: false
+        default: ""
+        type: string
+      features:
+        description: "runtime suite: extra carrick-runtime features, comma list matching ^[a-z0-9_,-]+$ (empty adds none)"
+        required: false
+        default: ""
+        type: string
+      tests:
+        description: "runtime suite: lib and/or soft-a64 lane test targets, comma list matching ^[a-z0-9_,-]+$ (empty runs all)"
         required: false
         default: ""
         type: string
@@ -93,6 +118,7 @@ jobs:
           scripts/ci/fetch-arm64-python.sh "$root"
           printf 'CARRICK_A64_PYTHON_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
       - name: Soft aarch64 tests
+        if: ${{ inputs.suite == 'soft' }}
         env:
           # Inputs reach the script only through the environment, never by
           # interpolation into the script text.
@@ -124,6 +150,31 @@ jobs:
               > soft-aarch64-logs/probe.log 2>&1 || status=$?
             cat soft-aarch64-logs/probe.log
           fi
+          exit "$status"
+      - name: Soft aarch64 runtime and CLI tests
+        if: ${{ inputs.suite == 'runtime' }}
+        env:
+          # Inputs reach the script only through the environment, never by
+          # interpolation into the script text. The recipe validates them
+          # again, so a lane running it locally gets the same refusals.
+          FILTER: ${{ inputs.filter }}
+          FEATURES: ${{ inputs.features }}
+          TESTS: ${{ inputs.tests }}
+        run: |
+          set -u
+          for value in "$FEATURES" "$TESTS"; do
+            if [ -n "$value" ] && ! [[ "$value" =~ ^[a-z0-9_,-]+$ ]]; then
+              echo "features/tests must match ^[a-z0-9_,-]+$: $value" >&2
+              exit 2
+            fi
+          done
+          filter=()
+          [ -n "$FILTER" ] && filter=("$FILTER")
+          status=0
+          CARRICK_SOFT_A64_FEATURES="$FEATURES" CARRICK_SOFT_A64_TESTS="$TESTS" \
+            CARRICK_SOFT_A64_LOG_DIR="$PWD/soft-aarch64-logs/runtime" \
+            just test-soft-a64-runtime "${filter[@]}" > soft-aarch64-logs/runtime.log 2>&1 || status=$?
+          cat soft-aarch64-logs/runtime.log
           exit "$status"
       - name: Mutant runner
         if: ${{ always() && inputs.mutants != '' }}
