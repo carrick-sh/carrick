@@ -6320,6 +6320,44 @@ fn working_set_of_4096_blocks_stays_resident_across_passes() {
     );
 }
 
+/// The code-arena cost contract (#3710): publishing a translated block edits
+/// no host mapping. Blocks go into large shared regions, so the mapping
+/// calls a run makes are bounded by a constant at 1,024, 4,096 and 40,000
+/// blocks (the last is past the block budget, so 23,616 evictions release
+/// their code too). One mapping per block made 1 `mmap`, 1 `mprotect` and
+/// 1 `munmap` for each.
+#[test]
+fn translating_blocks_makes_no_mapping_call_per_block() {
+    let mut census = Vec::new();
+    for blocks in [1024usize, 4096, 40_000] {
+        let (mut cpu, mut mem, _) = setup_working_set(blocks);
+        // The first block pays for the process's gateway and the first region.
+        cpu.step_block(&mut mem).unwrap();
+        let before = carrick_host_jit::mapping_calls();
+        for _ in 1..blocks {
+            assert!(matches!(
+                cpu.step_block(&mut mem).unwrap(),
+                SoftCpuExit::Continue { .. }
+            ));
+        }
+        assert_eq!(cpu.translation_count(), blocks as u64);
+        let evictions = cpu.code_residency().evictions;
+        assert_eq!(
+            evictions,
+            blocks.saturating_sub(carrick_softcpu_x86::X86_RESIDENCY.blocks.get()) as u64
+        );
+        census.push((blocks, carrick_host_jit::mapping_calls().since(before)));
+    }
+    assert!(
+        census.iter().all(|(_, calls)| calls.total() <= 8),
+        "the x86 soft CPU edits host mappings per translated block: {census:?}"
+    );
+    assert!(
+        census.iter().all(|(_, calls)| calls.mprotect == 0),
+        "publishing a block changed a mapping's protection: {census:?}"
+    );
+}
+
 /// A 16-block hot loop interleaved with cold one-shot blocks well past any
 /// resident budget: the cold scan may evict only cold code.
 #[test]
