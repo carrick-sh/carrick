@@ -1300,7 +1300,7 @@ impl Cpl0Carrier {
     /// References are private and used only while both vCPUs are stopped.
     fn metadata<T>(&self, offset: u64) -> &T
     where
-        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_core_abi::AdmitsLayout<T>,
+        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_x86::cpl0_entry::AdmitsCpl0Record<T>,
     {
         // SAFETY: the stopped bootstrap owns initialized metadata at these offsets.
         unsafe { self.custody.metadata(offset) }
