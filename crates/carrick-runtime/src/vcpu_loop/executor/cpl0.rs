@@ -63,7 +63,7 @@ use crate::vcpu_loop::executor::{
 };
 use crate::vcpu_loop::executor::{ExecutorExit, ExecutorSubmissionContext};
 
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 use super::carrier::InjectedExecutorDeath;
 use crate::vcpu_loop::signal_ingress_producer::{
     HostIngressTarget, HostSignalIngressProducer, cpl0_host_ingress_target,
@@ -165,7 +165,7 @@ pub(crate) struct Cpl0ServiceShared {
     stats: Arc<Cpl0ForwardStats>,
     root_binding: Arc<RootBinding<Cpl0TaskBinding>>,
     bound_host_fds: Arc<BoundHostFds>,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     off_root_kick_probe: Option<crate::prepare::KvmOffRootKickProbe>,
 }
 
@@ -192,12 +192,12 @@ impl Cpl0ServiceShared {
             stats,
             root_binding: Arc::new(RootBinding::new(root_binding)),
             bound_host_fds,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             off_root_kick_probe: None,
         })
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) fn with_off_root_kick_probe(
         mut self,
         probe: Option<crate::prepare::KvmOffRootKickProbe>,
@@ -214,7 +214,7 @@ pub(crate) struct Cpl0ExitService<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     stats: Arc<Cpl0ForwardStats>,
     root_binding: Arc<RootBinding<Cpl0TaskBinding>>,
     bound_host_fds: Arc<BoundHostFds>,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     off_root_kick: Option<OffRootKickTracker>,
     external_signals: HostSignalIngressProducer,
     seat: PhantomData<fn() -> (M, Mem)>,
@@ -225,7 +225,7 @@ pub(crate) struct Cpl0Ingress {
     context: KernelContext,
     target: Option<HostIngressTarget>,
     host_signal: Arc<dyn carrick_hal::HostSignalBridge>,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     armed_off_root: Option<ArmedOffRootKick>,
 }
 
@@ -234,7 +234,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
 {
     /// The run root binding every executor's idle lane serves, for the KVM
     /// exec retarget witness.
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) fn root_binding(&self) -> Result<Arc<Cpl0TaskBinding>, TrapError> {
         self.service.root_binding.current()
     }
@@ -378,7 +378,7 @@ impl Cpl0ForwardStats {
     }
 }
 
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 struct ArmedOffRootKick {
     target: crate::prepare::KvmOffRootKickTarget,
     expected_root: carrick_hal::guest_arch_binding::core_arch::RootGpa,
@@ -386,7 +386,7 @@ struct ArmedOffRootKick {
     expected_generation: ExecutionGeneration,
 }
 
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 struct OffRootKickTracker {
     probe: crate::prepare::KvmOffRootKickProbe,
     maintenance_armed: bool,
@@ -394,7 +394,7 @@ struct OffRootKickTracker {
     pending: Option<ArmedOffRootKick>,
 }
 
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 impl OffRootKickTracker {
     fn new(probe: crate::prepare::KvmOffRootKickProbe) -> Self {
         Self {
@@ -625,7 +625,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         Ok(blocked)
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     fn maybe_inject_death_after_exec_seal(&self, lane: &Cpl0Lane<M, Mem>) -> Result<(), TrapError> {
         if lane.injected_death() == Some(InjectedExecutorDeath::AfterExecSealed)
             && lane
@@ -640,7 +640,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         Ok(())
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     fn arm_pending_off_root_kick_on_entry(
         &mut self,
         lane: &Cpl0Lane<M, Mem>,
@@ -660,7 +660,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         Ok(Some(armed))
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     fn observe_off_root_kick(
         &self,
         lane: &Cpl0Lane<M, Mem>,
@@ -694,7 +694,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             .map_err(TrapError::Hypervisor)
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     fn maybe_arm_off_root_kick_after_doorbell(
         &mut self,
         lane: &Cpl0Lane<M, Mem>,
@@ -1230,7 +1230,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             stats: Arc::clone(&shared.stats),
             root_binding: Arc::clone(&shared.root_binding),
             bound_host_fds: Arc::clone(&shared.bound_host_fds),
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             off_root_kick: shared
                 .off_root_kick_probe
                 .clone()
@@ -1284,7 +1284,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             context,
             target,
             host_signal,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             armed_off_root: None,
         })
     }
@@ -1393,7 +1393,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
     }
 
     #[cfg_attr(
-        not(feature = "kvm-pool-test-control"),
+        not(feature = "carrier-pool-test-control"),
         allow(
             unused_variables,
             reason = "only the off-root kick test control arms here"
@@ -1404,7 +1404,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         lane: &mut Cpl0Lane<M, Mem>,
         ingress: &mut Cpl0Ingress,
     ) -> Result<(), TrapError> {
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         {
             ingress.armed_off_root = self.arm_pending_off_root_kick_on_entry(lane)?;
         }
@@ -1428,7 +1428,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         if let Some(owner) = lane.seat().loaded_ring_owner_control(task)? {
             let _ = cpl0_host_ingress_target(&ingress.context, owner, loaded_generation);
         }
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         if let Some(armed) = ingress.armed_off_root {
             self.observe_off_root_kick(lane, task, armed, &stopped)?;
         }
@@ -1500,7 +1500,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                         }
                     }
                 } else {
-                    #[cfg(feature = "kvm-pool-test-control")]
+                    #[cfg(feature = "carrier-pool-test-control")]
                     {
                         self.maybe_inject_death_after_exec_seal(lane)?;
                         let expected_binding = binding.arch();
@@ -1573,7 +1573,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                     let exits = lane.total_exits();
                     lane.publish_exit(initial_process_exit(status, exits))?;
                 } else {
-                    #[cfg(feature = "kvm-pool-test-control")]
+                    #[cfg(feature = "carrier-pool-test-control")]
                     self.maybe_inject_death_after_exec_seal(lane)?;
                 }
                 Ok(IdleStop::Idle)

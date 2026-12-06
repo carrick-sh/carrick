@@ -6462,7 +6462,7 @@ fn idle_lane_exit_budget_failure_completes_the_run() {
         Err(error) => assert!(
             error
                 .to_string()
-                .contains("idle KVM lane guest exit budget exceeded"),
+                .contains("idle carrier lane guest exit budget exceeded"),
             "expected the exit budget failure, got {error}"
         ),
     }
