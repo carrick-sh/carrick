@@ -19,9 +19,10 @@ guest_surfaces = [
   "syscall:mmap",
 ]
 semantic_authority = [
-  "Native ARM64 Docker (overlay2) on python:3.12-slim: fixtures/vfs-cow-upper/oracle.json (bless pending)",
+  "Native ARM64 Docker (overlay2) on python:3.12-slim: fixtures/vfs-cow-upper/oracle.json (hosted ubuntu-24.04-arm bless pending in phase 2)",
+  "Native x86_64 Docker (overlay2, kernel 6.12.115, redirect_dir=N/index=N/xino_auto=N/metacopy=N) on python:3.12-slim: fixtures/vfs-cow-upper/oracle.json",
   "man 2 rename (EXDEV), man 2 link, man 2 rmdir (ENOTEMPTY), man 2 open (O_TMPFILE), man 2 statfs",
-  "docs/design/vfs-cow-upper.md semantics table (#3573)",
+  "docs/design/vfs-cow-upper.md semantics table and 2026-12-03 director rulings (#3573, #3574)",
 ]
 fixture = "crates/carrick-conformance-next/tests/fixtures/vfs-cow-upper"
 scale_points = [1]
@@ -41,13 +42,12 @@ structural_budgets = []
 vm_free = []
 embed = [
   "carrick-conformance-next::vfs_cow_upper::case_vfs_cow_upper_semantics",
+  "carrick-vmm-kvm::cpl0_initial_mm::serial_host_root_vfs_cow_upper_semantics",
 ]
-docker = [
-  "probe:vfs-cow-upper",
-]
+docker = []
 
 [bindings.unresolved]
-vm_free = "Phase 2 (#3573) adds the VM-free layered-root witnesses for each row through RootFsVfs and the dispatcher, plus a host-backend call budget for copy-up (one copy per first-written file, zero for reads)."
-embed_structural = "The signed embed case is red until the native ARM64 Docker output is blessed; it prints every row that differs from the cached output first."
-docker = "fixtures/vfs-cow-upper/oracle.json holds a native x86_64 Docker (overlay2) diagnostic; the native ARM64 bless is a phase 2 task produced on a hosted ubuntu-24.04-arm runner (not carrick-m4)."
+vm_free = "Phase 2 (#3573, #3606) adds the VM-free layered-root witnesses for each row through RootFsVfs and the dispatcher (including removexattr and st_ino persistence across re-attach), the two-live-process CopyUpTable concurrency witness (CopyUpBusy once, enrol on holder release, probe once, rerun, copy count = 1), and a host-backend copy-count budget (one copy per first-written file, zero for reads)."
+embed_structural = "Both ISA bindings assert the director-ruled rows and every oracle row before the ARM64 bless check. The x86 KVM binding (`carrick-vmm-kvm::cpl0_initial_mm::serial_host_root_vfs_cow_upper_semantics`) is marked #[ignore = red-first] on main and executed via --ignored to witness row-level failures on the layered root today; phase 2 un-ignores it and closes every diverging row on both ARM64 HVF and x86 KVM."
+docker = "fixtures/vfs-cow-upper/oracle.json records the verified native x86_64 Docker (overlay2, kernel 6.12.115) oracle; the native ARM64 Docker bless is a phase 2 task produced on a hosted ubuntu-24.04-arm runner (not carrick-m4). Where runner overlay options differ from a 2026-12-03 director ruling, the ruling wins."
 embed_timing = "Startup host-syscall budget: `strace -f -c` of production `carrick run golang:1.23 go version` must fall by more than 10x from the baseline in docs/design/vfs-cow-upper.md; paired interleaved A/B against Docker within 2x for go version and go-archive_tar."

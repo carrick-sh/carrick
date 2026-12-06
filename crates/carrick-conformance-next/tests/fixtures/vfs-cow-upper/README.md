@@ -32,10 +32,17 @@ After stopping Carrick (on a hosted `ubuntu-24.04-arm` runner, not `carrick-m4`
 docker run --rm --platform linux/arm64 --mount "type=bind,src=$PWD/target/vfs-cow-upper/aarch64-unknown-linux-musl/release/vfs-cow-upper,dst=/opt/vfs-cow-upper,readonly" python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 timeout 10 /opt/vfs-cow-upper
 ```
 
-The committed stdout is a native x86_64 Docker diagnostic (overlay2) and
-stays `pending` until that bless. The x86 KVM lane runs the
-`x86_64-unknown-linux-musl` build of the same source through
-`carrick run --mount`.
+The committed stdout is verified against native x86_64 Docker (`overlay2`,
+kernel 6.12.115, `/sys/module/overlay/parameters/{redirect_dir,index,xino_auto,metacopy}`
+all `N`) and stays `status = "pending"` until the hosted `ubuntu-24.04-arm`
+bless completes in phase 2. On Linux x86_64 with `/dev/kvm`, the committed KVM
+binding builds the `x86_64-unknown-linux-musl` ELF of the same source and runs
+it against the layered `RootFsVfs` (`RootFs::from_immutable_host_dir` +
+`HostFsBackend`) on the production CPL0 pool:
+
+```sh
+bash -c 'exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; CARRICK_RUN_ID=3573-vfs-cow-x86 RUST_TEST_THREADS=1 cargo test --locked -p carrick-vmm-kvm --test cpl0_initial_mm serial_host_root_vfs_cow_upper_semantics -- --exact --ignored --nocapture'
+```
 
 Some rows depend on the oracle kernel's overlay configuration:
 
@@ -47,8 +54,10 @@ Some rows depend on the oracle kernel's overlay configuration:
 | `tmpfile_*` | Linux 6.6 or later |
 
 The bless records the kernel and the overlay module parameters
-(`redirect_dir`, `index`, `xino_auto`, `metacopy`). The design note
-explains which rows Carrick pins as its own choice.
+(`redirect_dir`, `index`, `xino_auto`, `metacopy`). Where a runner's kernel or
+overlay options disagree with a 2026-12-03 director ruling (`EXDEV` on
+lower-directory rename, merged-directory `nlink = 1`, scratch-volume `statfs`),
+the director ruling takes precedence.
 
 `whiteout_recreate_new_ino` pins overlay behaviour, where the lower inode
 stays alive. It is not a general Linux guarantee: plain Linux may reuse a
