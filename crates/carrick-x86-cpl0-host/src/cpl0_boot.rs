@@ -7874,7 +7874,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
 
     fn metadata<T>(&self, offset: u64) -> &T
     where
-        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_core_abi::AdmitsLayout<T>,
+        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_x86::cpl0_entry::AdmitsCpl0Record<T>,
     {
         // SAFETY: the retained owner initialized each aligned record before
         // publication. Callers access atomic metadata or their stopped lane.
@@ -9499,7 +9499,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
     /// ```
     pub unsafe fn metadata<T>(&self, offset: u64) -> &T
     where
-        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_core_abi::AdmitsLayout<T>,
+        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_x86::cpl0_entry::AdmitsCpl0Record<T>,
     {
         self.0.metadata(offset)
     }
@@ -9508,7 +9508,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
     /// at `offset`, and retain exclusive access for the returned borrow.
     pub unsafe fn metadata_mut<T>(&mut self, offset: u64) -> &mut T
     where
-        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_core_abi::AdmitsLayout<T>,
+        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_x86::cpl0_entry::AdmitsCpl0Record<T>,
     {
         // SAFETY: the caller upholds the record initialization, alignment, and
         // exclusive-access contract; the borrow cannot outlive this custody.

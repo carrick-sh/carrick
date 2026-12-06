@@ -200,9 +200,9 @@ mod x86_cpl0_host_entry;
 #[cfg(any(target_arch = "x86_64", test))]
 pub mod x86_cpl0_layout {
     #[cfg(any(test, target_os = "none"))]
-    pub use super::native::{X86_CPL0_LAYOUT_HASH, X86Cpl0SharedLayout};
+    pub use crate::isa::native::{X86_CPL0_LAYOUT_HASH, X86Cpl0SharedLayout};
     #[cfg(not(any(test, target_os = "none")))]
-    pub use super::x86_cpl0_host_entry::{X86_CPL0_LAYOUT_HASH, X86Cpl0SharedLayout};
+    pub use crate::isa::x86_cpl0_host_entry::{X86_CPL0_LAYOUT_HASH, X86Cpl0SharedLayout};
 }
 
 // The x86 exec successor's staged build: one wire layout for the host's
