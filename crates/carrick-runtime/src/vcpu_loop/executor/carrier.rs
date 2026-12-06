@@ -299,12 +299,12 @@ impl<X: Send + 'static> carrick_kernel::kernel::ExecutorDeathObserver
 
 /// Loaded-lane pre-entry hook for test control; it runs before every loaded
 /// entry and receives the backend kick handle armed for that entry.
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 pub(crate) type LoadedPreEntryHook<K> = Arc<dyn Fn(&AtomicBool, &K) + Send + Sync + 'static>;
 
 /// Where a test-control run kills one of its executors.
 #[doc(hidden)]
-#[cfg(feature = "kvm-pool-test-control")]
+#[cfg(feature = "carrier-pool-test-control")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InjectedExecutorDeath {
     /// The idle peer's worker dies at its first guest idle, holding no task
@@ -328,9 +328,9 @@ pub(crate) struct CarrierExecutorConfig<S: CarrierSeat, B: IsaTaskBinding<S>> {
     pub(crate) max_idle_exits: usize,
     pub(crate) scheduler: Arc<Scheduler>,
     pub(crate) service: <ServiceOf<S, B> as IsaExitService<S, B>>::Shared,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) loaded_pre_entry_hook: Option<LoadedPreEntryHook<KickOf<S>>>,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) injected_death: Option<InjectedExecutorDeath>,
 }
 
@@ -344,9 +344,9 @@ pub(crate) struct CarrierExecutorFactory<S: CarrierSeat, B: IsaTaskBinding<S>> {
     max_idle_exits: usize,
     scheduler: Arc<Scheduler>,
     service: <ServiceOf<S, B> as IsaExitService<S, B>>::Shared,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     loaded_pre_entry_hook: Option<LoadedPreEntryHook<KickOf<S>>>,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     injected_death: Option<InjectedExecutorDeath>,
 }
 
@@ -362,9 +362,9 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutorFactory<S, B> {
             max_idle_exits: config.max_idle_exits,
             scheduler: config.scheduler,
             service: config.service,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             loaded_pre_entry_hook: config.loaded_pre_entry_hook,
-            #[cfg(feature = "kvm-pool-test-control")]
+            #[cfg(feature = "carrier-pool-test-control")]
             injected_death: config.injected_death,
         }
     }
@@ -380,12 +380,12 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutorFactory
         registration: &carrick_kernel::kernel::ExecutorRegistration,
     ) -> Result<Self::Executor, TrapError> {
         let guest_cpu = registration.bound_cpu().ok_or_else(|| {
-            TrapError::Hypervisor("CPL0 physical executor has no registered guest CPU".into())
+            TrapError::Hypervisor("carrier executor has no registered guest CPU".into())
         })?;
         let seat = self.seats.claim(guest_cpu.as_usize())?;
         if seat.physical_slot() != Some(CpuId::new(guest_cpu.as_u32())) {
             return Err(TrapError::Hypervisor(
-                "claimed CPL0 physical slot differs from registered guest CPU".into(),
+                "claimed carrier seat slot differs from registered guest CPU".into(),
             ));
         }
         Ok(CarrierExecutor {
@@ -404,9 +404,9 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutorFactory
                 task: None,
                 loaded_generation: None,
                 completion_sent: false,
-                #[cfg(feature = "kvm-pool-test-control")]
+                #[cfg(feature = "carrier-pool-test-control")]
                 loaded_pre_entry_hook: self.loaded_pre_entry_hook.clone(),
-                #[cfg(feature = "kvm-pool-test-control")]
+                #[cfg(feature = "carrier-pool-test-control")]
                 injected_death: self.injected_death,
             },
             service: ServiceOf::<S, B>::create(&self.service),
@@ -450,7 +450,7 @@ impl<T: Copy + Eq> LoadedOwner<T> {
     ) -> Result<(), TrapError> {
         if thread != self.thread || generation != self.generation || loaded != Some(self.task) {
             return Err(TrapError::Hypervisor(
-                "CPL0 forward requires the exact running task lease".into(),
+                "carrier forward requires the exact running task lease".into(),
             ));
         }
         Ok(())
@@ -488,11 +488,11 @@ pub(crate) fn resume_blocked_lease(
     let event = submission
         .execution_lease_mut()?
         .blocked_continuation()
-        .ok_or_else(|| TrapError::Hypervisor("KVM continuation vanished".into()))?
+        .ok_or_else(|| TrapError::Hypervisor("carrier continuation vanished".into()))?
         .ready_event()
-        .map_err(|error| TrapError::Hypervisor(format!("KVM wake event: {error:?}")))?;
+        .map_err(|error| TrapError::Hypervisor(format!("carrier wake event: {error:?}")))?;
     resume_continuation(submission.execution_lease_mut()?, event, context)
-        .map_err(|error| TrapError::Hypervisor(format!("KVM resume: {error:?}")))
+        .map_err(|error| TrapError::Hypervisor(format!("carrier resume: {error:?}")))
 }
 
 /// An interrupted call whose signal restarts it is dispatched again.
@@ -529,9 +529,9 @@ pub(crate) struct Lane<S: CarrierSeat, B: IsaTaskBinding<S>> {
     task: Option<S::TaskId>,
     loaded_generation: Option<ExecutionGeneration>,
     completion_sent: bool,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     loaded_pre_entry_hook: Option<LoadedPreEntryHook<KickOf<S>>>,
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     injected_death: Option<InjectedExecutorDeath>,
 }
 
@@ -576,22 +576,22 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
         self.idle_armed = None;
     }
 
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     pub(super) fn injected_death(&self) -> Option<InjectedExecutorDeath> {
         self.injected_death
     }
 
     fn task(&self) -> Result<S::TaskId, TrapError> {
         self.task
-            .ok_or_else(|| TrapError::Hypervisor("CPL0 executor has no loaded task".into()))
+            .ok_or_else(|| TrapError::Hypervisor("carrier executor has no loaded task".into()))
     }
 
     pub(super) fn publish_exit(&mut self, result: RunExitOf<S, B>) -> Result<(), TrapError> {
         self.completed
             .send(Ok(result))
-            .map_err(|_| TrapError::Hypervisor("CPL0 completion receiver closed".into()))?;
+            .map_err(|_| TrapError::Hypervisor("carrier completion receiver closed".into()))?;
         self.completion_sent = true;
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         if self.injected_death == Some(InjectedExecutorDeath::AfterGuestExit) {
             return Err(TrapError::Hypervisor(
                 "injected executor death after the guest exit".into(),
@@ -644,10 +644,10 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
             .loaded_exits
             .fetch_add(1, Ordering::AcqRel)
             .checked_add(1)
-            .ok_or_else(|| TrapError::Hypervisor("KVM exit count overflow".into()))?;
+            .ok_or_else(|| TrapError::Hypervisor("carrier exit count overflow".into()))?;
         if lane_exited > self.max_loaded_exits {
             return Err(TrapError::Hypervisor(
-                "loaded KVM lane guest exit budget exceeded".into(),
+                "loaded carrier lane guest exit budget exceeded".into(),
             ));
         }
         self.charge_total()
@@ -660,10 +660,10 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
             .idle_exits
             .fetch_add(1, Ordering::AcqRel)
             .checked_add(1)
-            .ok_or_else(|| TrapError::Hypervisor("KVM exit count overflow".into()))?;
+            .ok_or_else(|| TrapError::Hypervisor("carrier exit count overflow".into()))?;
         if lane_exited > self.max_idle_exits {
             return Err(TrapError::Hypervisor(
-                "idle KVM lane guest exit budget exceeded".into(),
+                "idle carrier lane guest exit budget exceeded".into(),
             ));
         }
         self.charge_total()
@@ -673,7 +673,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
         self.total_exits
             .fetch_add(1, Ordering::AcqRel)
             .checked_add(1)
-            .ok_or_else(|| TrapError::Hypervisor("KVM total exit count overflow".into()))
+            .ok_or_else(|| TrapError::Hypervisor("carrier total exit count overflow".into()))
     }
 
     pub(super) fn total_exits(&self) -> usize {
@@ -689,7 +689,7 @@ pub(crate) struct CarrierExecutor<S: CarrierSeat, B: IsaTaskBinding<S>> {
 impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
     /// The task binding this executor has loaded, for the KVM exec
     /// retarget witness.
-    #[cfg(feature = "kvm-pool-test-control")]
+    #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) fn loaded_binding(&self) -> Option<&Arc<B>> {
         self.lane.binding.as_ref()
     }
@@ -720,9 +720,9 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
         let binding = lane
             .binding
             .clone()
-            .ok_or_else(|| TrapError::Hypervisor("KVM forward lost task binding".into()))?;
+            .ok_or_else(|| TrapError::Hypervisor("carrier forward lost task binding".into()))?;
         let loaded_generation = lane.loaded_generation.ok_or_else(|| {
-            TrapError::Hypervisor("KVM forward has no loaded lease generation".into())
+            TrapError::Hypervisor("carrier forward has no loaded lease generation".into())
         })?;
         let lease = submission.execution_lease_mut()?;
         LoadedOwner::new(binding.thread(), loaded_generation, binding.task()).admit(
@@ -744,7 +744,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
         // guest, the error included, disarms exactly once (the vCPU still
         // revokes its publication before reuse).
         let armed = lane.seat.arm_loaded_kick(task, &lane.idle_kick)?;
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         if let Some(hook) = lane.loaded_pre_entry_hook.clone() {
             hook(need_resched, armed.kick());
         }
@@ -814,10 +814,9 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
 impl<S: CarrierSeat, B: IsaTaskBinding<S>> Drop for CarrierExecutor<S, B> {
     fn drop(&mut self) {
         if !self.lane.completion_sent {
-            let _ = self
-                .lane
-                .completed
-                .send(Err("CPL0 worker stopped before terminal guest exit".into()));
+            let _ = self.lane.completed.send(Err(
+                "carrier worker stopped before terminal guest exit".into(),
+            ));
         }
     }
 }
@@ -849,11 +848,10 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
     }
 
     fn hardware_kick(&self) -> Result<ExactHardwareKick, TrapError> {
-        let slot = self
-            .lane
-            .seat
-            .physical_slot()
-            .ok_or_else(|| TrapError::Hypervisor("KVM executor has no physical slot".into()))?;
+        let slot =
+            self.lane.seat.physical_slot().ok_or_else(|| {
+                TrapError::Hypervisor("carrier executor has no physical slot".into())
+            })?;
         ExactHardwareKick::new(
             Box::new(self.lane.idle_kick.clone()),
             u64::from(slot.raw()),
@@ -876,20 +874,20 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
             successor_generation,
         } = retarget;
         let lane = &mut self.lane;
-        let predecessor = lane
-            .binding
-            .clone()
-            .ok_or_else(|| TrapError::Hypervisor("CPL0 exec retarget has no loaded task".into()))?;
+        let predecessor = lane.binding.clone().ok_or_else(|| {
+            TrapError::Hypervisor("carrier exec retarget has no loaded task".into())
+        })?;
         if lane.task != Some(predecessor.task())
             || lane.loaded_generation != Some(predecessor_generation)
         {
             return Err(TrapError::Hypervisor(
-                "CPL0 exec retarget lost its loaded predecessor".into(),
+                "carrier exec retarget lost its loaded predecessor".into(),
             ));
         }
         if !predecessor.is_exec_transferred() || successor.is_exec_transferred() {
             return Err(TrapError::Hypervisor(
-                "CPL0 exec retarget requires a transferred predecessor and a live successor".into(),
+                "carrier exec retarget requires a transferred predecessor and a live successor"
+                    .into(),
             ));
         }
         self.service
@@ -909,7 +907,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
             Some(task) => task,
             None => {
                 return Err(ExecutorSaveError::new(
-                    TrapError::Hypervisor("KVM save without task".into()),
+                    TrapError::Hypervisor("carrier save without task".into()),
                     lease,
                 ));
             }
@@ -918,7 +916,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
         if carrick_hal::vcpu_run::current_shutdown_requested() {
             if let Err(error) = lane.seat.reset_for_shutdown(task) {
                 return Err(ExecutorSaveError::new(
-                    TrapError::Hypervisor(format!("KVM shutdown detach: {error}")),
+                    TrapError::Hypervisor(format!("carrier shutdown detach: {error}")),
                     lease,
                 ));
             }
@@ -927,7 +925,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
         }
         let Some(binding) = lane.binding.clone() else {
             return Err(ExecutorSaveError::new(
-                TrapError::Hypervisor("KVM save lost its loaded task binding".into()),
+                TrapError::Hypervisor("carrier save lost its loaded task binding".into()),
                 lease,
             ));
         };
@@ -997,7 +995,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
 
     fn arm_guest_idle(&mut self) -> Result<(), TrapError> {
         let lane = &mut self.lane;
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         if lane.injected_death == Some(InjectedExecutorDeath::IdlePeerFirstIdle)
             && lane.seat.is_idle_peer_slot()
         {
@@ -1008,7 +1006,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
         // Retire an earlier token first: its drop must not land after the
         // new arm.
         lane.idle_armed = None;
-        #[cfg(feature = "kvm-pool-test-control")]
+        #[cfg(feature = "carrier-pool-test-control")]
         if lane.injected_death == Some(InjectedExecutorDeath::IdlePeerUnarmedEntry) {
             return Ok(());
         }
