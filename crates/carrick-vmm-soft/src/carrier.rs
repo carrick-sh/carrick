@@ -324,15 +324,31 @@ pub struct SoftCarrier {
 
 impl SoftCarrier {
     /// Boot the compiled production CPL0 ring image in the VM-free soft
-    /// carrier, matching `Cpl0Carrier::boot_production`.
-    pub fn boot_production(
+    /// carrier with the topology captured by this carrier's runtime before any
+    /// scheduling policy was installed, matching
+    /// `Cpl0Carrier::boot_production_with_topology` (#3657).
+    ///
+    /// A topology minted for a different backend cannot be passed here:
+    /// ```compile_fail,E0308
+    /// use std::sync::Arc;
+    /// use carrick_hal::carrier::{CarrierBackend, CarrierTopology};
+    /// use carrick_vmm_soft::SoftCarrier;
+    /// fn wrong_backend<B: CarrierBackend>(
+    ///     inv: Arc<dyn carrick_mem::PhysicalFrameInventory>,
+    ///     topology: &CarrierTopology<B>,
+    /// ) {
+    ///     let _ = SoftCarrier::boot_production_with_topology(inv, 0x20_000, None, topology);
+    /// }
+    /// ```
+    pub fn boot_production_with_topology(
         frame_inventory: Arc<dyn PhysicalFrameInventory>,
         initial_extent_bytes: usize,
         ipc: Option<Arc<dyn carrick_el1_abi::IpcWindowBacking>>,
+        topology: &carrick_hal::carrier::CarrierTopology<SoftX86Carrier>,
     ) -> Result<Self, TrapError> {
         const IMAGE: &[u8] = include_bytes!(env!("CARRICK_X86_CPL0_IMAGE"));
         validate_initial_extent_bytes(initial_extent_bytes)?;
-        Self::boot(
+        Self::boot_with_topology_inner(
             frame_inventory,
             SoftBootImage {
                 elf: IMAGE,
@@ -342,6 +358,7 @@ impl SoftCarrier {
                 ipc,
             },
             u64::MAX,
+            *topology,
         )
     }
 
@@ -352,6 +369,16 @@ impl SoftCarrier {
         frame_inventory: Arc<dyn PhysicalFrameInventory>,
         image: SoftBootImage<'_>,
         max_blocks: u64,
+    ) -> Result<Self, TrapError> {
+        let topology = carrick_hal::carrier::carrier_topology(&SoftX86Carrier);
+        Self::boot_with_topology_inner(frame_inventory, image, max_blocks, topology)
+    }
+
+    fn boot_with_topology_inner(
+        frame_inventory: Arc<dyn PhysicalFrameInventory>,
+        image: SoftBootImage<'_>,
+        max_blocks: u64,
+        topology: carrick_hal::carrier::CarrierTopology<SoftX86Carrier>,
     ) -> Result<Self, TrapError> {
         let production = image.initial_extent_bytes.is_some();
         let prepared = prepare_boot(
@@ -406,7 +433,6 @@ impl SoftCarrier {
             production,
         )?;
 
-        let topology = carrick_hal::carrier::carrier_topology(&SoftX86Carrier);
         let cpu_count = usize::from(topology.cpu_count().get().get());
         let peer_machine = if cpu_count == 2 {
             let cpuid1 = soft_cpuid_for(1);
@@ -851,6 +877,13 @@ impl ProductionCpl0Carrier for SoftCarrier {
 
     fn vcpu_budget(&self) -> usize {
         self.topology.vcpu_budget().get().get() as usize
+    }
+
+    fn host_stage2_fault_source(
+        &self,
+    ) -> Option<Arc<dyn carrick_x86_cpl0_host::cpl0_boot::HostStage2FaultSource>> {
+        // A software MMU translates directly without hypervisor stage-2 fills.
+        None
     }
 
     fn into_worker_parts(self, max_exits: usize) -> Result<SoftWorkerParts, TrapError> {

@@ -1108,7 +1108,6 @@ fn settle_cpl0_pool_completion<
 #[allow(clippy::too_many_arguments)]
 fn run_prepared_x86_cpl0_carrier<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>(
     mut machine: C,
-    kernel_stats: Option<carrick_vmm_kvm::kvm::CarrierKernelStats>,
     image: &carrick_mem::x86_initial_image::X86InitialImage<'_>,
     argv: &[String],
     env: &[String],
@@ -1191,7 +1190,6 @@ fn run_prepared_x86_cpl0_carrier<C: carrick_x86_cpl0_host::cpl0_boot::Production
         dispatcher,
         max_traps,
         debug_server,
-        kernel_stats,
         #[cfg(feature = "kvm-pool-test-control")]
         Cpl0PoolTestControl::default(),
         None,
@@ -1210,14 +1208,12 @@ fn run_prepared_kvm_pool_with_debug(
     #[cfg(feature = "kvm-pool-test-control")] test_control: KvmPoolTestControl,
     lane_exit_budgets: Option<(usize, usize)>,
 ) -> Result<PreparedKvmPoolOutcome, PreparedKvmPoolFailure> {
-    let kernel_stats = machine.kernel_stats().ok();
     run_prepared_cpl0_pool_with_debug(
         machine,
         root_context,
         dispatcher,
         max_traps,
         debug_server,
-        kernel_stats,
         #[cfg(feature = "kvm-pool-test-control")]
         test_control,
         lane_exit_budgets,
@@ -1244,13 +1240,13 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
     dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
     max_traps: usize,
     debug_server: Option<PreparedKvmDebugServer>,
-    kernel_stats: Option<carrick_vmm_kvm::kvm::CarrierKernelStats>,
     #[cfg(feature = "kvm-pool-test-control")] test_control: Cpl0PoolTestControl<
         <C::CpuIo as carrick_hal::CarrierCpu>::Kick,
     >,
     lane_exit_budgets: Option<(usize, usize)>,
 ) -> PreparedCpl0PoolResult<C> {
     use crate::vcpu_loop::executor::{self, PersistentTaskBinding};
+    let stage2_faults = machine.host_stage2_fault_source();
     // Host IPC releases (exit drains) wake tasks parked in this carrier's
     // zone, which lives in its guest RAM rather than a process-global table.
     root_context
@@ -1437,10 +1433,9 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
         cross_mm_private_aliases: physical.cross_mm_private_aliases()?,
         peer_active_private_grants: physical.peer_active_private_grants()?,
         shootdown_rendezvous: physical.shootdown_rendezvous()?,
-        host_stage2_faults: kernel_stats
+        host_stage2_faults: stage2_faults
             .as_ref()
-            .and_then(|stats| stats.totals().ok())
-            .and_then(|totals| totals.get("pf_taken")),
+            .and_then(|source| source.host_stage2_faults()),
         large_page_windows: physical.large_page_windows()?,
         reservation_node_banks: physical.reservation_node_banks()?,
         physical_crossing_families,
@@ -2483,10 +2478,8 @@ impl PreparedRun {
                                     ipc,
                                     carrier.kvm_x86_topology(),
                                 )?;
-                            let kernel_stats = machine.kernel_stats().ok();
                             run_prepared_x86_cpl0_carrier(
                                 machine,
-                                kernel_stats,
                                 &image,
                                 &argv,
                                 &env,
@@ -2497,14 +2490,15 @@ impl PreparedRun {
                             )
                         }
                         ExecutionBackend::SoftX86Cpl0 => {
-                            let machine = carrick_vmm_soft::SoftCarrier::boot_production(
-                                frame_inventory,
-                                extent_bytes,
-                                ipc,
-                            )?;
+                            let machine =
+                                carrick_vmm_soft::SoftCarrier::boot_production_with_topology(
+                                    frame_inventory,
+                                    extent_bytes,
+                                    ipc,
+                                    carrier.soft_x86_topology(),
+                                )?;
                             run_prepared_x86_cpl0_carrier(
                                 machine,
-                                None,
                                 &image,
                                 &argv,
                                 &env,

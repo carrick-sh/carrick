@@ -987,13 +987,12 @@ where
     F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
 {
     let carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
-    let capabilities = crate::facade::soft_carrier_capabilities()
-        .map_err(|e| format!("soft carrier capabilities: {e}"))?;
+    let topology = carrick_hal::carrier::carrier_topology(&crate::facade::SoftArmCarrier);
     // Publish the soft carrier's CPU count before creating the root thread so
     // Thread::new, /proc/cpuinfo, /sys/devices/system/cpu, and EL1's
-    // ZoneTables::carrier_cpu_count() all agree on one topology truth (#3627).
+    // ZoneTables::carrier_cpu_count() all agree on one topology truth (#3627, #3657).
     carrick_kernel::kernel::scheduler::publish_guest_cpu_count(usize::from(
-        capabilities.cpu_count().get().get(),
+        topology.cpu_count().get().get(),
     ));
     // The root boots in its own PID namespace, as a `carrick run` root does
     // by default (`PidMode::Private`), so it is PID 1 there (#3339).
@@ -1070,11 +1069,12 @@ where
         .map_err(|e| format!("publish initial image state: {e}"))?;
 
     let ipc = host_window_backing(&dispatcher);
-    let mut engine = SoftAarch64Vmm::bring_up_with_executor(
+    let mut engine = SoftAarch64Vmm::bring_up_with_executor_and_topology(
         &image,
         config.el1_elf_override,
         ipc.clone(),
         executor,
+        &topology,
     )
     .map_err(|e| format!("SoftAarch64Vmm bring-up: {e}"))?;
     engine

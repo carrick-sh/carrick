@@ -10717,6 +10717,15 @@ pub fn prepare_worker_handoff<C: Cpl0BootCarrier>(
     }
 }
 
+/// Carrier-scoped stage-2 page-fault counter that outlives
+/// [`ProductionCpl0Carrier::into_worker_parts`] and feeds
+/// `ExecutionWitness.host_stage2_faults`. Backends without hardware stage-2
+/// fills (such as the software MMU) return `None` from
+/// [`ProductionCpl0Carrier::host_stage2_fault_source`].
+pub trait HostStage2FaultSource: Send + Sync {
+    fn host_stage2_faults(&self) -> Option<u64>;
+}
+
 /// What a stopped production CPL0 carrier backend supplies to the shared
 /// runtime (`carrick-runtime::prepare`): its CPU I/O adapter, its backend
 /// label, its slot-0 TSC reading for native vDSO calibration, and its handoff
@@ -10733,6 +10742,9 @@ pub trait ProductionCpl0Carrier: Cpl0BootCarrier + Sized {
     /// The executor ceiling the carrier's stamped topology admits, which the
     /// shared pool uses as its `vcpu_ceiling` (#3598).
     fn vcpu_budget(&self) -> usize;
+
+    /// Carrier-scoped stage-2 fault source read after worker shutdown.
+    fn host_stage2_fault_source(&self) -> Option<Arc<dyn HostStage2FaultSource>>;
 
     /// Transfer the carrier's physical CPUs to production worker custody.
     fn into_worker_parts(

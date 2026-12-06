@@ -2566,15 +2566,32 @@ fn mounted_static_x86_threads_first_touch_of_large_windows_takes_no_stage2_fault
             _ => None,
         })
         .expect("an affine host_stage2_faults budget");
-    // The hypervisor maps a window with one large entry only when the host
-    // backs it with a huge page. Carrick gives no huge page advice (host
-    // memory follows the host's policy, #3143), so only a host whose policy
-    // is `always` can show the effect. The typed prerequisite writes the
-    // policy to the log on every host, counts a `SKIP thp` elsewhere, and
-    // fails instead under the KVM gate (`CARRICK_REQUIRE_KVM=1`).
-    carrick_test_support::require_huge_pages!();
+    let soft = using_soft_vcpu();
+    let vm_free_binding = if soft {
+        let reason = contract
+            .bindings
+            .unresolved
+            .get("vm_free")
+            .expect("contract x86.mm.first-touch-stage2-fill records its vm_free binding");
+        assert!(
+            !reason.trim().is_empty(),
+            "contract {} bindings.unresolved.vm_free must explain why stage-2 fill is N/A",
+            contract.id
+        );
+        Some(reason.as_str())
+    } else {
+        // The hypervisor maps a window with one large entry only when the host
+        // backs it with a huge page. Carrick gives no huge page advice (host
+        // memory follows the host's policy, #3143), so only a host whose policy
+        // is `always` can show the effect. The typed prerequisite writes the
+        // policy to the log on every host, counts a `SKIP thp` elsewhere, and
+        // fails instead under the KVM gate (`CARRICK_REQUIRE_KVM=1`).
+        carrick_test_support::require_huge_pages!();
+        None
+    };
     let dir = tempfile::tempdir().unwrap();
     let mut observed = Vec::new();
+    let mut observed_soft = Vec::new();
     for pages in [512u64, 1024, 2048] {
         let elf = dir
             .path()
@@ -2615,13 +2632,9 @@ fn mounted_static_x86_threads_first_touch_of_large_windows_takes_no_stage2_fault
         )
         .expect("run JSON receipt");
         let witness = &report["report"]["execution_witness"];
-        let faults = witness["host_stage2_faults"].as_u64().expect(
-            "IncompleteMeasurement: the KVM run reports no host_stage2_faults \
-             (KVM_GET_STATS_FD pf_taken)",
-        );
         let private_pages = witness["anonymous_private_pages"]
             .as_u64()
-            .expect("the KVM run reports its private pages");
+            .expect("the carrier run reports its private pages");
         // The touches happened: every fresh page became a private leaf, so
         // a run that faulted nothing cannot pass for the wrong reason.
         assert!(
@@ -2632,22 +2645,46 @@ fn mounted_static_x86_threads_first_touch_of_large_windows_takes_no_stage2_fault
         // whole 2 MiB windows placed on large host pages.
         let large_windows = witness["large_page_windows"]
             .as_u64()
-            .expect("the KVM run reports its large-page windows");
+            .expect("the carrier run reports its large-page windows");
         assert!(
             large_windows >= 4 * (pages / 512),
             "{pages} pages per thread from 2 MiB boundaries made only \
              {large_windows} large-page windows"
         );
-        observed.push((pages, faults));
+        if soft {
+            assert!(
+                witness["host_stage2_faults"].is_null(),
+                "soft carrier has no hypervisor stage-2 fill and must report \
+                 host_stage2_faults = None, got {}",
+                witness["host_stage2_faults"]
+            );
+            observed_soft.push((pages, private_pages, large_windows));
+        } else {
+            let faults = witness["host_stage2_faults"].as_u64().expect(
+                "IncompleteMeasurement: the KVM run reports no host_stage2_faults \
+                 (KVM_GET_STATS_FD pf_taken)",
+            );
+            observed.push((pages, faults));
+        }
     }
-    println!("first-touch stage-2 faults (pages per thread, count): {observed:?}");
-    assert!(
-        observed
-            .iter()
-            .all(|(pages, faults)| *faults <= base + per_unit * pages),
-        "a first touch of a large-page window took a stage-2 fault per page: \
-         (pages per thread, faults) {observed:?}, budget {base} + {per_unit} per page"
-    );
+    if let Some(reason) = vm_free_binding {
+        println!(
+            "first-touch stage-2 faults: not applicable under soft carrier \
+             (contract {} bindings.unresolved.vm_free: {reason}); \
+             verified (pages per thread, anonymous_private_pages, large_page_windows): \
+             {observed_soft:?}",
+            contract.id
+        );
+    } else {
+        println!("first-touch stage-2 faults (pages per thread, count): {observed:?}");
+        assert!(
+            observed
+                .iter()
+                .all(|(pages, faults)| *faults <= base + per_unit * pages),
+            "a first touch of a large-page window took a stage-2 fault per page: \
+             (pages per thread, faults) {observed:?}, budget {base} + {per_unit} per page"
+        );
+    }
 }
 
 /// #2890: the Go runtime's `fork/exec` once it runs more than one P. A
@@ -5047,7 +5084,11 @@ fn run_mounted_binary_in_archive_with_census(
         json,
         image_archive,
         census_dir,
-        Duration::from_secs(5),
+        if using_soft_vcpu() {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        },
         &[],
     )
 }

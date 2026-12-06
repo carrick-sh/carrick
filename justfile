@@ -899,6 +899,7 @@ test-kvm *ARGS:
         exit 1
     fi
     export CARRICK_REQUIRE_KVM=1
+    export CARRICK_VCPU=hardware
     # live_vcpu_x86's M2 case runs this static musl fixture (needs the
     # x86_64-unknown-linux-musl target; see docs/perf-results/2026-10-04-x86-kvm-lane-health.md).
     RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld -C relocation-model=static -C link-arg=--no-pie' \
@@ -1670,10 +1671,10 @@ ci-results:
          # draft shows the failures ci-ok would raise at ready time. Only a job
          # outside this list waits for ready-for-review: the Linux unit lane
          # (linux-unit-arm, linux-unit-x86) is outside it (#2846).
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select((.key | startswith("macos-") | not) and .key != "actionlint" and .key != "linked-issue" and .key != "commit-trailers" and .key != "trusted-steps" and .key != "lint-clippy" and .key != "lint-gates" and .key != "xtask-tests-build" and .key != "lint-domains" and (.key | IN("portable", "loom", "x86-host-tests", "linux-doc", "cross-check-linux", "kernel-linux-native", "cross-check-freebsd", "cross-check-netbsd", "cross-check-macos"))))
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select((.key | startswith("macos-") | not) and .key != "actionlint" and .key != "linked-issue" and .key != "commit-trailers" and .key != "trusted-steps" and .key != "lint-clippy" and .key != "lint-gates" and .key != "xtask-tests-build" and .key != "lint-domains" and (.key | IN("portable", "loom", "x86-host-tests", "x86-soft-tests", "linux-doc", "cross-check-linux", "kernel-linux-native", "cross-check-freebsd", "cross-check-netbsd", "cross-check-macos"))))
            | if ($root.changes.outputs.heavy // "true") == "true" and ($is_lower | not) then all(.[]; .result == "success")
              else all(.[]; .result == "skipped") end) and
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select((.key | startswith("macos-") | not) and .key != "actionlint" and .key != "linked-issue" and .key != "commit-trailers" and .key != "trusted-steps" and .key != "lint-clippy" and .key != "lint-gates" and .key != "xtask-tests-build" and .key != "lint-domains" and (.key | IN("portable", "loom", "x86-host-tests", "linux-doc", "cross-check-linux", "kernel-linux-native", "cross-check-freebsd", "cross-check-netbsd", "cross-check-macos") | not)))
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select((.key | startswith("macos-") | not) and .key != "actionlint" and .key != "linked-issue" and .key != "commit-trailers" and .key != "trusted-steps" and .key != "lint-clippy" and .key != "lint-gates" and .key != "xtask-tests-build" and .key != "lint-domains" and (.key | IN("portable", "loom", "x86-host-tests", "x86-soft-tests", "linux-doc", "cross-check-linux", "kernel-linux-native", "cross-check-freebsd", "cross-check-netbsd", "cross-check-macos") | not)))
            | if ($root.changes.outputs.heavy // "true") == "true" and $draft != "true" and ($is_lower | not) then all(.[]; .result == "success")
              else all(.[]; .result == "skipped") end) and
          (.["linked-issue"].result == "success") and
