@@ -438,17 +438,17 @@ fn self_named_reexport_still_detects_carrier_backend_impl() {
     std::fs::create_dir_all(&outside_src).unwrap();
     std::fs::write(
         foo_src.join("lib.rs"),
-        "pub mod foo;\npub use foo::{Backend, foo};\n",
+        "pub mod foo;\npub use foo::{Backend, Venue, foo};\n",
     )
     .unwrap();
     std::fs::write(
         foo_src.join("foo.rs"),
-        "pub use carrick_hal::carrier::CarrierBackend as Backend;\npub fn foo() {}\n",
+        "pub trait Venue {}\npub use carrick_hal::carrier::CarrierBackend as Backend;\npub fn foo() {}\n",
     )
     .unwrap();
     std::fs::write(
         outside_src.join("lib.rs"),
-        "struct Planted;\nimpl carrick_foo::Backend for Planted {}\n",
+        "struct Local;\nimpl carrick_foo::foo::Venue for Local {}\nstruct Planted;\nimpl carrick_foo::Backend for Planted {}\nstruct Qualified;\nimpl carrick_foo::foo::Backend for Qualified {}\n",
     )
     .unwrap();
 
@@ -459,9 +459,16 @@ fn self_named_reexport_still_detects_carrier_backend_impl() {
         elapsed < std::time::Duration::from_secs(1),
         "self-named re-export CarrierBackend scan took {elapsed:?} (expected < 1s)"
     );
+    assert_eq!(census.capability_mints.len(), 2);
     assert!(census.capability_mints.iter().any(|site| {
         site.operation == "carrier_capability_mint:impl_CarrierBackend"
             && site.owner.contains("Planted as carrick_foo::Backend")
+    }));
+    assert!(census.capability_mints.iter().any(|site| {
+        site.operation == "carrier_capability_mint:impl_CarrierBackend"
+            && site
+                .owner
+                .contains("Qualified as carrick_foo::foo::Backend")
     }));
 }
 
