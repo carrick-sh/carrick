@@ -1,0 +1,34 @@
+schema = "carrick.conformance-exemption.v1"
+base = "b0607e2b73d5d90d01eae2e640dc921a2aeaa239"
+head = "8f9c6c0a100ba2659726329d399bb56b5197b5e4"
+paths = [
+  "crates/carrick-runtime/src/prepare.rs",
+  "crates/carrick-runtime/src/vcpu_loop/continuation/quantum.rs",
+  "crates/carrick-runtime/src/vcpu_loop/executor.rs",
+  "crates/carrick-runtime/src/vcpu_loop/executor/backend.rs",
+  "crates/carrick-runtime/src/vcpu_loop/executor/carrier.rs",
+  "crates/carrick-runtime/src/vcpu_loop/executor/carrier/aarch64.rs",
+  "crates/carrick-runtime/src/vcpu_loop/executor/cpl0.rs",
+]
+contracts = [
+  "diagnostics.syscall-refusal",
+  "kernel.el1.files.cross-process-readers",
+  "kernel.el1.guest-run-queue",
+  "kernel.el1.metadata-allocation",
+  "kernel.el1.signal-delivery-owner",
+  "kernel.el1.task-load-entry",
+  "kernel.el1.thread-lifecycle",
+  "kernel.memory.owner-wait",
+  "kernel.mm.address-space-occupancy",
+  "kernel.native.entropy",
+  "kernel.native.host-file-venue",
+  "kernel.native.namespace-mutation",
+  "kernel.scheduler.host-wait-handoff",
+  "kernel.scheduler.runnable-progress",
+  "kernel.signal.temporary-wait-mask",
+  "kernel.vcpu.shutdown-entry",
+  "kernel.vcpu.vm-lifetime",
+  "process.exec.native-exe-link",
+  "runtime.image-entrypoint",
+]
+rationale = "#3631 step 1 is an equivalent refactor with no guest-reachable change. The x86 CPL0 executor's lane order (reschedule rule, exact-lease admission, exit budgets, armed entry, kick rule, armed idle wait, load, save, exec retarget) moves from executor/cpl0.rs into the neutral executor/carrier.rs with the same order and the same error strings, and cpl0.rs keeps the x86 seat, binding and exit service behind three traits. prepare.rs only names the new factory type. executor.rs and executor/backend.rs only drop an x86-only cfg from two helpers the neutral module calls. The ARM load identity's checks move from continuation/quantum.rs into executor/carrier/aarch64.rs, and HvpatchTaskBinding calls them. Evidence on the reviewed head: the KVM lane and soft x86 lane populations against main, and the mutants of the moved rules that the existing production witnesses and the identity witness turn red, all recorded on PR #3689."
