@@ -72,6 +72,12 @@ pub const LANES: &[Lane] = &[
         name: "soft-x86",
         gate: Gate::Derived("test-soft-x86"),
     },
+    // Linux arm64 only: run on GitHub's hosted arm64 runner through
+    // `soft-a64-dispatch.yml` (`suite: runtime`, #3711).
+    Lane {
+        name: "soft-a64",
+        gate: Gate::Derived("test-soft-a64-runtime"),
+    },
     Lane {
         name: "integration",
         gate: Gate::Named(&["test-integration"]),
@@ -1720,6 +1726,7 @@ mod tests {
         let justfile = "test:\n    t test-lanes args --lane host\n\
             test-kvm:\n    t test-lanes args --lane kvm\n\
             test-soft-x86:\n    t test-lanes args --lane soft-x86\n\
+            test-soft-a64-runtime:\n    t test-lanes args --lane soft-a64\n\
             test-integration:\n    cargo test -p a \\\n        --test one\n    cargo test -p b --test two\n";
         let errors = coverage_errors(Path::new("."), justfile, &targets);
         assert_eq!(errors.len(), 1, "{errors:?}");
@@ -2385,7 +2392,7 @@ docker = "pending oracle"
         // Complete coverage: add `--bin both-targets` and `--bin alpha` -> check passes.
         std::fs::write(
             root.join("justfile"),
-            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib --bin both-targets\n    cargo test -p multi-bin --bin alpha\n\ntest-kvm:\n    x test-lanes args --lane kvm\n\ntest-soft-x86:\n    x test-lanes args --lane soft-x86\n",
+            "_platform_crates:\n    @true\n\ntest:\n    x test-lanes args --lane host\n    cargo test -p both-targets --lib --bin both-targets\n    cargo test -p multi-bin --bin alpha\n\ntest-kvm:\n    x test-lanes args --lane kvm\n\ntest-soft-x86:\n    x test-lanes args --lane soft-x86\n\ntest-soft-a64-runtime:\n    x test-lanes args --lane soft-a64\n",
         )
         .unwrap();
         check_fixture(root).expect("all lib and named bin units have a lane");
@@ -2476,6 +2483,9 @@ test-kvm:
 
 test-soft-x86:
     x test-lanes args --lane soft-x86
+
+test-soft-a64-runtime:
+    x test-lanes args --lane soft-a64
 
 _test-unit-workspace:
     #!/usr/bin/env bash
