@@ -54,15 +54,19 @@ pub fn soft_cpuid() -> GuestCpuidView {
 /// Production worker parts over soft CPUs and the soft slot table.
 pub type SoftWorkerParts = ProductionWorkerParts<SoftCpuIo, SoftVm>;
 
+/// The soft x86 carrier's cores: the boot `runner` and one `peer`.
+const SOFT_X86_CORES: usize = 2;
+
 /// Soft x86's compiled two-seat carrier inputs.
 pub struct SoftX86Carrier;
 impl carrick_hal::carrier::CarrierBackend for SoftX86Carrier {
     type Image = carrick_hal::carrier::Cpl0Image;
     const PROFILE: carrick_hal::carrier::CarrierProfile =
         carrick_x86_cpl0_host::cpl0_boot::X86_CPL0_PROFILE;
+    /// The soft carrier builds two soft cores (`runner` and `peer`): its VM
+    /// limit, below the image's per-CPU capacity.
     fn per_vm_vcpu_max(&self) -> core::num::NonZeroU32 {
-        core::num::NonZeroU32::new(carrick_x86::cpl0_entry::CPL0_CPU_COUNT as u32)
-            .unwrap_or(core::num::NonZeroU32::MIN)
+        core::num::NonZeroU32::new(SOFT_X86_CORES as u32).unwrap_or(core::num::NonZeroU32::MIN)
     }
 }
 /// The sealed soft carrier CPU I/O the shared custody owns.
@@ -654,11 +658,15 @@ impl SoftCarrier {
         read_guest_bytes(cpu.context_mut(), memory, va, dst, SoftAccessKind::Read)
     }
 
-    /// Program CPU 1's soft registers and memory view for the neutral peer handoff.
+    /// Program the peer core's soft registers and memory view for the neutral
+    /// peer handoff.
     fn program_initial_peer(
         &mut self,
         launch: carrick_x86_cpl0_host::cpl0_boot::InitialPeerLaunch,
     ) -> Result<(), TrapError> {
+        if launch.slot != 1 {
+            return Err(fail("soft x86 has one peer core"));
+        }
         let cpuid1 = soft_cpuid_for(1);
         let peer = self.peer.as_mut().ok_or_else(|| fail("second soft CPU"))?;
         {
@@ -750,7 +758,7 @@ impl SoftCarrier {
             })
             .transpose()?;
         Ok(SoftWorkerParts::new(
-            [Some(first), second],
+            vec![Some(first), second],
             custody,
             root_state,
         ))

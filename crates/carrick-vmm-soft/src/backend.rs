@@ -90,7 +90,10 @@ impl carrick_hal::VcpuKick for SoftKick {
 #[derive(Clone)]
 pub struct SoftRunContext {
     pub ram: Arc<GuestRam>,
-    pub actual_run: Arc<[carrick_x86_cpl0_host::guest_run_lane::GuestRunLane; 2]>,
+    pub actual_run: Arc<
+        [carrick_x86_cpl0_host::guest_run_lane::GuestRunLane;
+            carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
+    >,
     pub file_execution: Arc<RwLock<()>>,
     pub slot: CpuId,
     pub maintenance_root: Option<RootGpa>,
