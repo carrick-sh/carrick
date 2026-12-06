@@ -573,18 +573,51 @@ carrick_core_abi::shared_layout!(CpuBinding {
     icr_failing_since,
 });
 
+mod admission {
+    /// Sealed: only this file's [`super::X86Cpl0SharedLayout`] declaration
+    /// implements it.
+    pub trait Admitted<T: ?Sized> {}
+}
+
+/// `Self` (only [`X86Cpl0SharedLayout`]) admits record `T` into the CPL0
+/// image's layout identity. Sealed: no other crate can admit a record.
+/// ```compile_fail,E0277
+/// use carrick_x86::cpl0_entry::{AdmitsCpl0Record, X86Cpl0SharedLayout};
+/// struct Forged(u64);
+/// fn admitted<L: AdmitsCpl0Record<Forged>>() {}
+/// admitted::<X86Cpl0SharedLayout>();
+/// ```
+/// Nor can another crate implement the seal to admit its own record:
+/// ```compile_fail,E0603
+/// struct Forged(u64);
+/// impl carrick_x86::cpl0_entry::admission::Admitted<Forged>
+///     for carrick_x86::cpl0_entry::X86Cpl0SharedLayout
+/// {
+/// }
+/// ```
+pub trait AdmitsCpl0Record<T: ?Sized>: admission::Admitted<T> {}
+impl<T: ?Sized, L: admission::Admitted<T>> AdmitsCpl0Record<T> for L {}
+/// A contiguous run of admitted records is admitted: its element layout is.
+impl<T, const N: usize> admission::Admitted<[T; N]> for X86Cpl0SharedLayout where
+    X86Cpl0SharedLayout: admission::Admitted<T>
+{
+}
+
+/// THE layout identity a CPL0 image embeds and the host admits (#3680):
+/// the EL1 ABI records' hash, this image's per-CPU capacity, and every
+/// record the host and the image share in the CPL0 metadata window. A
+/// host accessor maps a shared record only when this type admits it, so
+/// a record outside the identity does not compile; an image built with
+/// another `CPL0_MAX_CPUS` carries another shootdown table, hence
+/// another identity, and is refused before entry.
+pub struct X86Cpl0SharedLayout;
+
 carrick_core_abi::admitted_layout! {
-    /// THE layout identity a CPL0 image embeds and the host admits (#3680):
-    /// the EL1 ABI records' hash, this image's per-CPU capacity, and every
-    /// record the host and the image share in the CPL0 metadata window. A
-    /// host accessor maps a shared record only when this type admits it, so
-    /// a record outside the identity does not compile; an image built with
-    /// another `CPL0_MAX_CPUS` carries another shootdown table, hence
-    /// another identity, and is refused before entry.
-    pub struct X86Cpl0SharedLayout = carrick_core_abi::fold_layout(
+    X86Cpl0SharedLayout = carrick_core_abi::fold_layout(
         carrick_el1_abi::EL1_ABI_LAYOUT_HASH,
         &[CPL0_MAX_CPUS as u64],
     );
+    sealed by admission::Admitted;
     [
         ShootdownTable,
         ShootdownRequest,

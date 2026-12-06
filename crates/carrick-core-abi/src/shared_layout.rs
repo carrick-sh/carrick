@@ -4,10 +4,10 @@
 //! covers its size, alignment and every named field offset, so an array
 //! sized by an image capacity (a per-CPU table) changes it. An image's
 //! admitted identity is a type built with [`admitted_layout!`]: it folds the
-//! hash of every record it admits, and implements [`AdmitsLayout`] for each
-//! one. A host accessor that maps a shared record bounds it on
-//! `AdmitsLayout`, so a record missing from the admitted identity does not
-//! compile (#3680).
+//! hash of every record it admits, and implements the identity's own sealed
+//! admission trait for each one. A host accessor that maps a shared record
+//! bounds it on that trait, so a record missing from the admitted identity
+//! does not compile (#3680).
 
 /// FNV-1a offset basis, the seed of every layout fold.
 pub const LAYOUT_SEED: u64 = 0xcbf2_9ce4_8422_2325;
@@ -34,12 +34,6 @@ pub trait SharedLayout {
     const LAYOUT_HASH: u64;
 }
 
-/// `Self` is an admitted layout identity that covers `T`.
-pub trait AdmitsLayout<T: ?Sized> {}
-
-/// A contiguous run of admitted records is admitted: its element layout is.
-impl<L: AdmitsLayout<T>, T, const N: usize> AdmitsLayout<[T; N]> for L {}
-
 /// Implement [`SharedLayout`] for a record from its size, alignment and the
 /// offsets of the named fields.
 #[macro_export]
@@ -58,21 +52,21 @@ macro_rules! shared_layout {
     };
 }
 
-/// Declare an image's admitted layout identity: a unit type whose
-/// [`SharedLayout::LAYOUT_HASH`] folds `seed` and every listed record's hash,
-/// and which [`AdmitsLayout`] exactly those records.
+/// Implement an image's admitted layout identity on the unit type `$name`:
+/// its [`SharedLayout::LAYOUT_HASH`] folds `seed` and every listed record's
+/// hash, and it implements `$seal_mod::$seal<T>` for exactly those records.
+/// `$seal_mod` must be a module private to the declaring crate, so no other
+/// crate can admit a record without changing the identity.
 #[macro_export]
 macro_rules! admitted_layout {
-    ($(#[$meta:meta])* $vis:vis struct $name:ident = $seed:expr; [$($ty:ty),+ $(,)?]) => {
-        $(#[$meta])*
-        $vis struct $name;
+    ($name:ident = $seed:expr; sealed by $seal_mod:ident :: $seal:ident; [$($ty:ty),+ $(,)?]) => {
         impl $crate::SharedLayout for $name {
             const LAYOUT_HASH: u64 = $crate::fold_layout(
                 $seed,
                 &[$(<$ty as $crate::SharedLayout>::LAYOUT_HASH,)+],
             );
         }
-        $(impl $crate::AdmitsLayout<$ty> for $name {})+
+        $(impl $seal_mod::$seal<$ty> for $name {})+
     };
 }
 
