@@ -44,9 +44,16 @@ pub struct PublishedApicIds {
     entries: [AtomicU16; carrick_sched_core::ZONE_SLOTS],
 }
 
-/// The current KVM carrier admits two native CPUs. Each sender owns one
-/// request cell, so mutual invalidations never wait for a global request lock.
-pub const CPL0_CPU_COUNT: usize = carrick_core_abi::CPL0_IMAGE_CPU_CAPACITY;
+/// The CPL0 image's per-CPU capacity: the retained binding, current-task and
+/// control records (one 4 KiB page each at `STRIDE` 512), the shootdown cells
+/// and the kernel stacks are laid out for this many CPUs. The live count is
+/// the carrier's, chosen at boot from the one neutral host topology source
+/// (`carrick_hal::host_guest_cpu_count`, #3585) and published in the carrier
+/// capabilities; this only bounds it. A slot at or above the live count never
+/// runs, so its shootdown member stays not-running and is never awaited.
+/// Each sender owns one request cell, so mutual invalidations never wait for
+/// a global request lock.
+pub const CPL0_MAX_CPUS: usize = carrick_core_abi::CPL0_IMAGE_CPU_CAPACITY;
 
 pub struct ShootdownRequest {
     pub root: AtomicU64,
@@ -54,9 +61,9 @@ pub struct ShootdownRequest {
     pub mm_key: AtomicU64,
     pub owner_generation: AtomicU64,
     pub generation: AtomicU64,
-    pub ack: [AtomicU64; CPL0_CPU_COUNT],
+    pub ack: [AtomicU64; CPL0_MAX_CPUS],
     /// Guest-confirmed drains. Host offline acknowledgement never advances it.
-    pub served: [AtomicU64; CPL0_CPU_COUNT],
+    pub served: [AtomicU64; CPL0_MAX_CPUS],
 }
 
 impl ShootdownRequest {
@@ -66,8 +73,8 @@ impl ShootdownRequest {
             mm_key: AtomicU64::new(0),
             owner_generation: AtomicU64::new(0),
             generation: AtomicU64::new(0),
-            ack: [const { AtomicU64::new(0) }; CPL0_CPU_COUNT],
-            served: [const { AtomicU64::new(0) }; CPL0_CPU_COUNT],
+            ack: [const { AtomicU64::new(0) }; CPL0_MAX_CPUS],
+            served: [const { AtomicU64::new(0) }; CPL0_MAX_CPUS],
         }
     }
 }
@@ -144,24 +151,24 @@ pub struct ShootdownTable {
     pub next_generation: AtomicU64,
     /// KICK-entry generation checks; fixture can prove this happened before
     /// the stopped CPU executes its next user instruction.
-    pub kick_checks: [AtomicU64; CPL0_CPU_COUNT],
+    pub kick_checks: [AtomicU64; CPL0_MAX_CPUS],
     /// Fixture-only two-live-CPU start barrier; production ignores it.
     pub fixture_arrived: AtomicU32,
     /// Fixture hook: hold shootdown dispatch or publication until cleared.
     pub fixture_hold_ipi: AtomicU32,
-    pub requests: [ShootdownRequest; CPL0_CPU_COUNT],
-    pub members: [ShootdownMember; CPL0_CPU_COUNT],
+    pub requests: [ShootdownRequest; CPL0_MAX_CPUS],
+    pub members: [ShootdownMember; CPL0_MAX_CPUS],
 }
 
 impl ShootdownTable {
     pub const fn new() -> Self {
         Self {
             next_generation: AtomicU64::new(0),
-            kick_checks: [const { AtomicU64::new(0) }; CPL0_CPU_COUNT],
+            kick_checks: [const { AtomicU64::new(0) }; CPL0_MAX_CPUS],
             fixture_arrived: AtomicU32::new(0),
             fixture_hold_ipi: AtomicU32::new(FIXTURE_HOLD_NONE),
-            requests: [const { ShootdownRequest::new() }; CPL0_CPU_COUNT],
-            members: [const { ShootdownMember::new() }; CPL0_CPU_COUNT],
+            requests: [const { ShootdownRequest::new() }; CPL0_MAX_CPUS],
+            members: [const { ShootdownMember::new() }; CPL0_MAX_CPUS],
         }
     }
 
@@ -510,6 +517,124 @@ const _: () = {
     assert!(core::mem::offset_of!(CpuBinding, fault_address) == 152);
     assert!(core::mem::offset_of!(CpuBinding, fault_reason) == 160);
 };
+
+carrick_core_abi::shared_layout!(ShootdownRequest {
+    root,
+    mm_key,
+    owner_generation,
+    generation,
+    ack,
+    served
+});
+carrick_core_abi::shared_layout!(ShootdownMember {
+    revision,
+    root,
+    mm_key,
+    owner_generation,
+    running
+});
+carrick_core_abi::shared_layout!(ShootdownTable {
+    next_generation,
+    kick_checks,
+    fixture_arrived,
+    fixture_hold_ipi,
+    requests,
+    members
+});
+carrick_core_abi::shared_layout!(PublishedApicIds { entries });
+carrick_core_abi::shared_layout!(CpuBinding {
+    kernel_stack,
+    user_stack,
+    self_address,
+    task_address,
+    counters_address,
+    entry_kick,
+    return_kick,
+    entries,
+    publications,
+    completions,
+    captured_stack,
+    scheduler_witness,
+    cpu_slot,
+    tsc_hz,
+    wake_routes_address,
+    apic_timer_hz,
+    pending_irqs,
+    shootdown_table_address,
+    fault_active,
+    fault_frame,
+    fault_address,
+    fault_reason,
+    mm_owner_generation,
+    last_seen_generation,
+    file_region,
+    cr4_snapshot,
+    owed_resched,
+    icr_failing_since,
+});
+
+mod admission {
+    /// Sealed: only this file's [`super::X86Cpl0SharedLayout`] declaration
+    /// implements it.
+    pub trait Admitted<T: ?Sized> {}
+}
+
+/// `Self` (only [`X86Cpl0SharedLayout`]) admits record `T` into the CPL0
+/// image's layout identity. Sealed: no other crate can admit a record.
+/// ```compile_fail,E0277
+/// use carrick_x86::cpl0_entry::{AdmitsCpl0Record, X86Cpl0SharedLayout};
+/// struct Forged(u64);
+/// fn admitted<L: AdmitsCpl0Record<Forged>>() {}
+/// admitted::<X86Cpl0SharedLayout>();
+/// ```
+/// Nor can another crate implement the seal to admit its own record:
+/// ```compile_fail,E0603
+/// struct Forged(u64);
+/// impl carrick_x86::cpl0_entry::admission::Admitted<Forged>
+///     for carrick_x86::cpl0_entry::X86Cpl0SharedLayout
+/// {
+/// }
+/// ```
+pub trait AdmitsCpl0Record<T: ?Sized>: admission::Admitted<T> {}
+impl<T: ?Sized, L: admission::Admitted<T>> AdmitsCpl0Record<T> for L {}
+/// A contiguous run of admitted records is admitted: its element layout is.
+impl<T, const N: usize> admission::Admitted<[T; N]> for X86Cpl0SharedLayout where
+    X86Cpl0SharedLayout: admission::Admitted<T>
+{
+}
+
+/// THE layout identity a CPL0 image embeds and the host admits (#3680):
+/// the EL1 ABI records' hash, this image's per-CPU capacity, and every
+/// record the host and the image share in the CPL0 metadata window. A
+/// host accessor maps a shared record only when this type admits it, so
+/// a record outside the identity does not compile; an image built with
+/// another `CPL0_MAX_CPUS` carries another shootdown table, hence
+/// another identity, and is refused before entry.
+pub struct X86Cpl0SharedLayout;
+
+carrick_core_abi::admitted_layout! {
+    X86Cpl0SharedLayout = carrick_core_abi::fold_layout(
+        carrick_el1_abi::EL1_ABI_LAYOUT_HASH,
+        &[CPL0_MAX_CPUS as u64],
+    );
+    sealed by admission::Admitted;
+    [
+        ShootdownTable,
+        ShootdownRequest,
+        ShootdownMember,
+        PublishedApicIds,
+        CpuBinding,
+        carrick_el1_abi::CurrentTask,
+        carrick_el1_abi::Counters,
+        carrick_el1_abi::ThreadControlSlot,
+        carrick_el1_abi::ThreadLifecyclePage,
+        carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>,
+    ]
+}
+
+/// The admitted layout identity of a CPL0 image built from this source.
+pub const X86_CPL0_LAYOUT_HASH: u64 =
+    <X86Cpl0SharedLayout as carrick_core_abi::SharedLayout>::LAYOUT_HASH;
 
 #[cfg(test)]
 mod tests {

@@ -37,7 +37,7 @@ core::arch::global_asm!(
     ".quad carrick_x86_initial_boot",
     ".quad carrick_x86_peer_boot",
     ".quad {layout_hash}",
-    layout_hash = const carrick_el1_abi::EL1_ABI_LAYOUT_HASH,
+    layout_hash = const carrick_el1::isa::x86::context::native::X86_CPL0_LAYOUT_HASH,
     version = const carrick_core_abi::X86_INITIAL_BOOT_VERSION,
 );
 
@@ -674,13 +674,11 @@ impl carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords for InitialWords
             let zone = unsafe {
                 &*(zone_address as *const carrick_el1::memory::reservations::X86Cpl0Zone)
             };
-            let peer_live =
-                (0..carrick_el1::isa::x86::context::native::CPL0_CPU_COUNT).any(|cpu| {
-                    cpu != binding.cpu_slot as usize
-                        && carrick_sched_core::SlotId::from_index(cpu).is_some_and(|slot| {
-                            zone.installed_space(slot) == context.mm.raw().get()
-                        })
-                });
+            let peer_live = (0..carrick_el1::isa::x86::context::native::CPL0_MAX_CPUS).any(|cpu| {
+                cpu != binding.cpu_slot as usize
+                    && carrick_sched_core::SlotId::from_index(cpu)
+                        .is_some_and(|slot| zone.installed_space(slot) == context.mm.raw().get())
+            });
             if peer_live {
                 if carrick_el1::isa::x86::interrupt::rendezvous_root(context.root.address().raw())
                     .is_err()

@@ -1076,6 +1076,41 @@ pub fn check_image_abi(image: &[u8]) -> Result<ImageHeader, ImageAbiError> {
 /// whose copy differs.
 pub const EL1_ABI_LAYOUT_HASH: u64 = image_layout_hash(ipc::IPC_LAYOUT_HASH);
 
+// Shared in place by a CPL0 host and image (#3680): every top-level field
+// offset joins the CPL0 image's admitted layout identity.
+carrick_core_abi::shared_layout!(CurrentTask {
+    execution,
+    linux,
+    mm,
+    metadata,
+    root_generation,
+    service_notice,
+    host_loaded,
+    forwarded_interrupted_ordinal,
+    _reserved,
+});
+carrick_core_abi::shared_layout!(Counters {
+    served,
+    forwarded,
+    irq_taken,
+    fault_taken,
+    exit_reasons,
+    ipc_leaves,
+    lifecycle_declines,
+    anonymous_leaves,
+    refused,
+    refused_child,
+    venue_refused,
+    venue_refused_child,
+    copy_refusals,
+    copy_refusal_slots,
+    syscall_frames,
+    syscall_frame_slots,
+    fault_parks_on_probed_cause,
+    process_entries,
+    capacity,
+});
+
 const fn image_layout_hash(ipc_layout_hash: u64) -> u64 {
     let facts: &[u64] = &[
         // Keep the ARM EL1 layout hash stable across x86-only boot-header bumps (was X86_INITIAL_BOOT_VERSION = 8).
