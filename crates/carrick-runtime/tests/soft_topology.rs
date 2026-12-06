@@ -1,0 +1,128 @@
+//! Soft x86 carrier topology witness (#3657): a real guest boots on the
+//! VM-free soft CPU through `Runtime::execute_on` without `/dev/kvm`, so this
+//! target runs in the `soft-x86` lane (`just test-soft-x86`) and in the
+//! required `x86-host-tests` hosted job.
+#![cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "platform-linux"
+))]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use camino::Utf8PathBuf;
+use carrick_kernel::kernel::container::LaunchContext;
+use carrick_runtime::{CarrierRuntime, Runtime};
+use carrick_spec::{
+    BackendCapabilities, ExecBackendRequest, FsBackendKind, InitialIdentity, NetworkNamespaceSpec,
+    PidMode, RunSpec, StdioMode,
+};
+use wait_timeout::ChildExt;
+
+fn hvpatch_soft_run_spec() -> RunSpec {
+    RunSpec {
+        arm_ring_first: Default::default(),
+        process: carrick_spec::ProcessSpec {
+            executable: "/bin/sh".to_string(),
+            argv: vec!["/bin/sh".to_string()],
+            envp: Vec::new(),
+            cwd: Some(Utf8PathBuf::from("/")),
+            tty: false,
+            stdio: StdioMode::Inherit,
+            uid: carrick_abi::NsUid::ROOT,
+            gid: carrick_abi::NsGid::ROOT,
+            initial_identity: InitialIdentity::Resolved,
+            pid: PidMode::Host,
+        },
+        mounts: carrick_spec::MountSpec {
+            rootfs_layers: Vec::new(),
+            fs_backend: FsBackendKind::Host,
+            mounts: Vec::new(),
+        },
+        network: carrick_spec::NetworkSpec {
+            namespace: NetworkNamespaceSpec::default(),
+            extra_hosts: Vec::new(),
+            hostname: None,
+        },
+        resources: carrick_spec::ResourceSpec {
+            max_traps: 100,
+            debug_state_path: None,
+        },
+        security: carrick_spec::SecuritySpec {
+            seccomp_policy: carrick_spec::SeccompPolicy::ContainerDefault,
+            cap_add: Vec::new(),
+        },
+        platform: BackendCapabilities::current().host_isa,
+        exec_backend: ExecBackendRequest::HvPatch,
+        vcpu: carrick_spec::VcpuBackendRequest::Soft,
+    }
+}
+
+#[test]
+fn soft_guest_keeps_topology_allocated_before_exposure_changes() {
+    const CHILD: &str = "CARRICK_SOFT_TOPOLOGY_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let current = std::thread::current();
+        let name = current.name().expect("named test thread");
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .env("RUST_TEST_THREADS", "1")
+                .env("CARRICK_EXPOSED_CPUS", "1")
+                .env("CARRICK_RUN_ID", "s1-soft-runtime-topology")
+                .spawn()
+                .expect("isolated soft topology witness");
+        let status = child
+            .wait_timeout(std::time::Duration::from_secs(60))
+            .expect("wait for soft topology witness")
+            .unwrap_or_else(|| {
+                let _ = child.kill();
+                panic!("soft topology witness exceeded 60 seconds")
+            });
+        assert!(status.success(), "soft topology witness: {status}");
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let source = dir.path().join("topology.c");
+    let elf = dir.path().join("topology");
+    std::fs::write(
+        &source,
+        "#define _GNU_SOURCE\n#include <sys/syscall.h>\n#include <unistd.h>\nint main(void) { unsigned long mask = 0; if (syscall(SYS_sched_getaffinity, 0, sizeof mask, &mask) < 0) return 80; char out[2] = {mask == 1 ? '1' : '2', '\\n'}; return write(1, out, 2) == 2 ? 0 : 81; }\n",
+    )
+    .expect("write fixture");
+    let compile = std::process::Command::new("cc")
+        .args(["-static", "-O2", "-o"])
+        .arg(&elf)
+        .arg(&source)
+        .output()
+        .expect("compile static fixture");
+    assert!(
+        compile.status.success(),
+        "fixture compiler: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let carrier = CarrierRuntime::new_explicit().expect("allocate carrier");
+    assert_eq!(carrier.guest_cpu_count(), 1);
+    // SAFETY: this exact-test child has one libtest worker; the compiler
+    // child has exited, and CarrierRuntime allocation starts no threads.
+    unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
+    let mut spec = hvpatch_soft_run_spec();
+    spec.mounts.mounts.push(carrick_spec::Mount {
+        source: Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .expect("UTF-8 fixture directory"),
+        target: Utf8PathBuf::from("/fixture"),
+        readonly: true,
+    });
+    spec.process.executable = "/fixture/topology".to_string();
+    spec.process.argv = vec![spec.process.executable.clone()];
+    spec.process.stdio = StdioMode::Captured;
+    spec.process.pid = PidMode::Private;
+    let launch =
+        LaunchContext::from_process_env().expect("a foreground launch context needs no env");
+    let result = Runtime::execute_on(&carrier, &spec, launch)
+        .expect("run guest through production soft carrier");
+    assert_eq!(result.exit_code, 0, "guest stderr: {:?}", result.stderr);
+    assert_eq!(result.stdout, b"1\n");
+}
