@@ -7,9 +7,32 @@ inputs:
   root-only:
     description: Prepare only the root lockfile for historical checkouts
     default: "false"
+outputs:
+  cargo-home:
+    description: Resolved CARGO_HOME directory populated by this action
+    value: ${{ steps.cargo-home.outputs.path }}
+  registry-cache-hit:
+    description: Whether the shared Cargo registry cache matched the exact lockfile hash
+    value: ${{ steps.registry-cache.outputs.cache-hit }}
 runs:
   using: composite
   steps:
+    - name: Resolve Cargo cache path
+      id: cargo-home
+      shell: bash
+      run: |
+        cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+        echo "path=$cargo_home" >> "$GITHUB_OUTPUT"
+    - name: Restore shared Cargo registry cache (read-only)
+      id: registry-cache
+      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: |
+          ${{ steps.cargo-home.outputs.path }}/registry/cache
+          ${{ steps.cargo-home.outputs.path }}/registry/index
+        key: cargo-registry-v1-${{ hashFiles('Cargo.lock', 'conformance-probes/**/Cargo.lock', 'crates/**/Cargo.lock', 'fixtures/**/Cargo.lock', 'fuzz/**/Cargo.lock', 'scripts/**/Cargo.lock') }}
+        restore-keys: |
+          cargo-registry-v1-
     - name: Prepare locked Cargo cache (infrastructure)
       shell: bash
       working-directory: ${{ inputs.root }}
@@ -17,13 +40,32 @@ runs:
         ROOT_ONLY: ${{ inputs.root-only }}
       run: |
         set -euo pipefail
+        fetch_root_online_bounded() {
+          local max_attempts="${CARGO_PREPARE_MAX_ATTEMPTS:-3}"
+          local retry_delay="${CARGO_PREPARE_RETRY_DELAY:-2}"
+          local net_retry="${CARGO_PREPARE_NET_RETRY:-3}"
+          local http_timeout="${CARGO_PREPARE_HTTP_TIMEOUT:-30}"
+          local attempt=1
+          while [ "$attempt" -le "$max_attempts" ]; do
+            if CARGO_NET_OFFLINE=false CARGO_NET_RETRY="$net_retry" CARGO_HTTP_TIMEOUT="$http_timeout" \
+                cargo fetch --locked; then
+              return 0
+            fi
+            if [ "$attempt" -lt "$max_attempts" ] && [ "$retry_delay" -gt 0 ]; then
+              sleep $((retry_delay * attempt))
+            fi
+            attempt=$((attempt + 1))
+          done
+          return 1
+        }
+        export -f fetch_root_online_bounded
         prepare() {
           if [ "$ROOT_ONLY" = true ]; then
             # A cache miss is expected: show the offline attempt only if the
             # online fetch fails too (see scripts/check-fixture-lockfiles.sh).
             offline_log=$(mktemp)
             if ! cargo fetch --locked --offline 2>"$offline_log" &&
-               ! CARGO_NET_OFFLINE=false CARGO_NET_RETRY=0 CARGO_HTTP_TIMEOUT=30 cargo fetch --locked; then
+               ! fetch_root_online_bounded; then
               echo "offline attempt (restored cache):" >&2
               cat "$offline_log" >&2
               rm -f "$offline_log"
@@ -52,3 +94,11 @@ runs:
           exit 75
         fi
         echo 'CARGO_NET_OFFLINE=true' >> "$GITHUB_ENV"
+    - name: Save shared Cargo registry cache
+      if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.job == 'cache-warm' && runner.os == 'Linux' && runner.arch == 'X64' && steps.registry-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: |
+          ${{ steps.cargo-home.outputs.path }}/registry/cache
+          ${{ steps.cargo-home.outputs.path }}/registry/index
+        key: cargo-registry-v1-${{ hashFiles('Cargo.lock', 'conformance-probes/**/Cargo.lock', 'crates/**/Cargo.lock', 'fixtures/**/Cargo.lock', 'fuzz/**/Cargo.lock', 'scripts/**/Cargo.lock') }}
