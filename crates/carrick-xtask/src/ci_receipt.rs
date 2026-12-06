@@ -1060,7 +1060,9 @@ impl SourceChains<'_> {
             crate_dir: self.crate_dir.clone(),
             tree_root: self.tree_root.clone(),
             file_dir: file.parent().map(Path::to_path_buf).unwrap_or_default(),
-            name_mentioned: self.test_name.is_some_and(|name| source.contains(name)),
+            name_mentioned: self
+                .test_name
+                .is_some_and(|name| macro_name_mentioned(&source, name)),
             followed: !self.scanned.contains(file),
             ..Default::default()
         };
@@ -1145,26 +1147,16 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
     Ok(found)
 }
 
-fn contains_ident(haystack: &str, ident: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut start = 0;
-    while let Some(offset) = haystack[start..].find(ident) {
-        let pos = start + offset;
-        let end = pos + ident.len();
-        let before_ok = pos == 0 || !is_ident(bytes[pos - 1]);
-        let after_ok = end == bytes.len() || !is_ident(bytes[end]);
-        if before_ok && after_ok {
-            return true;
-        }
-        start = pos + 1;
-    }
-    false
+/// Fallback literal-mention check shared by `tree_has_test` and
+/// `tree_has_macro_tests` when a crate contains an opaque item macro generator.
+fn macro_name_mentioned(source: &str, fn_name: &str) -> bool {
+    source.contains(fn_name)
 }
 
 /// Batch fallback for macro-generated tests: returns the subset of `(bin, test_path)`
-/// queries whose final function name appears as a whole identifier in a matching
-/// crate that contains an opaque item macro generator. Scans each matching crate at most once.
+/// queries whose final function name is mentioned in a matching crate that
+/// contains an opaque item macro generator, using the same literal-mention
+/// rule as `tree_has_test`. Scans each matching crate at most once.
 pub fn tree_has_macro_tests(
     tree_root: &Path,
     queries: &[(&str, &str)],
@@ -1194,7 +1186,7 @@ pub fn tree_has_macro_tests(
             let source = std::fs::read_to_string(file).map_err(|e| source_io(file, e))?;
             for &(bin, test_path) in &matching {
                 let fn_name = test_path.rsplit("::").next().unwrap_or(test_path);
-                if contains_ident(&source, fn_name) {
+                if macro_name_mentioned(&source, fn_name) {
                     found.insert((bin.to_string(), test_path.to_string()));
                 }
             }

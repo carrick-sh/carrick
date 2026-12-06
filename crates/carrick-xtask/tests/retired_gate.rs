@@ -244,7 +244,72 @@ fn the_printed_entry_for_a_nested_test_is_the_one_the_receipt_gate_consumes() {
 }
 
 #[test]
-fn a_stale_retired_declaration_fails_until_removed() {
+fn an_unrelated_follow_on_pr_after_a_declared_retirement_passes_with_warning() {
+    let dir = repo();
+    let root = dir.path();
+    write(
+        root,
+        "crates/demo/Cargo.toml",
+        &manifest("kvm_witness = \"kvm\"", ""),
+    );
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "#[test]\nfn old_name() {}\n#[test]\nfn kept() {}\n",
+    );
+    let base = commit(root, "base");
+
+    // R1: rename the KVM-lane test and declare the retirement.
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "#[test]\nfn new_name() {}\n#[test]\nfn kept() {}\n",
+    );
+    write(
+        root,
+        ".github/retired-tests.toml",
+        "[[retired]]\ntest = \"kvm_witness::old_name\"\nreason = \"renamed in R1\"\nreplaced_by = \"kvm_witness::new_name\"\npr = 9999\n",
+    );
+    let r1 = commit(root, "R1: rename and declare");
+    let (code, out) = check(root, &base, &r1);
+    assert_eq!(code, 0, "R1 must pass: {out}");
+    assert!(!out.contains("stale retired-test declaration"), "{out}");
+
+    // R2: an unrelated follow-on PR whose base contains R1 must pass
+    // (stale declaration warns without failing ci-ok, matching ci_receipt).
+    write(root, "README.md", "unrelated follow-on change\n");
+    let r2 = commit(root, "R2: unrelated follow-on");
+    let (code, out) = check(root, &r1, &r2);
+    assert_eq!(code, 0, "R2 must pass with stale warning: {out}");
+    assert!(
+        out.contains("WARNING: stale retired-test declaration"),
+        "{out}"
+    );
+    assert!(out.contains("kvm_witness::old_name"), "{out}");
+
+    // Also verify through `lint-source` (the exact `ci-ok` entry point).
+    let lint_out = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .arg("--root")
+        .arg(root)
+        .arg("lint-source")
+        .env("CARRICK_AUTHORITY_BASE", &r1)
+        .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+        .output()
+        .unwrap();
+    let lint_stdout = String::from_utf8_lossy(&lint_out.stdout);
+    assert!(
+        lint_stdout.contains("lint-source: retired-tests: ok"),
+        "expected lint-source retired-tests to pass on R2:\nstdout: {lint_stdout}\nstderr: {}",
+        String::from_utf8_lossy(&lint_out.stderr)
+    );
+    assert!(
+        lint_stdout.contains("WARNING: stale retired-test declaration"),
+        "expected stale warning in lint-source stdout:\n{lint_stdout}"
+    );
+}
+
+#[test]
+fn a_retroactive_declaration_warns_without_failing_and_undeclared_deletion_still_fails() {
     let dir = repo();
     let root = dir.path();
     write(
@@ -259,22 +324,56 @@ fn a_stale_retired_declaration_fails_until_removed() {
     );
     let base = commit(root, "base");
 
+    // Retroactive declaration (like #3685): test is absent in both base and head
+    // (still needed against an older receipted main ancestor). Must warn, not fail.
     write(
         root,
         ".github/retired-tests.toml",
-        "[[retired]]\ntest = \"kvm_witness::already_gone\"\nreason = \"old rename\"\npr = 42\n",
+        "[[retired]]\ntest = \"kvm_witness::already_gone\"\nreason = \"old rename still in receipted baseline\"\npr = 3685\n",
     );
-    let stale = commit(root, "add stale declaration");
+    let declared = commit(root, "add retroactive declaration");
 
-    let (code, err) = check(root, &base, &stale);
-    assert_eq!(code, 1, "stale declaration must fail: {err}");
-    assert!(err.contains("kvm_witness::already_gone"), "{err}");
-    assert!(err.contains("stale"), "{err}");
+    let (code, out) = check(root, &base, &declared);
+    assert_eq!(
+        code, 0,
+        "retroactive/stale declaration must warn, not fail: {out}"
+    );
+    assert!(
+        out.contains("WARNING: stale retired-test declaration"),
+        "{out}"
+    );
+    assert!(out.contains("kvm_witness::already_gone"), "{out}");
 
+    // A later undeclared deletion beside that carried declaration must still fail.
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "// dropped kept without declaring\n",
+    );
+    let dropped = commit(root, "drop kept without declaration");
+    let (code, err) = check(root, &declared, &dropped);
+    assert_eq!(
+        code, 1,
+        "undeclared deletion must fail even beside stale declarations: {err}"
+    );
+    assert!(err.contains("kvm_witness::kept"), "{err}");
+    assert!(err.contains("(lane kvm)"), "{err}");
+    assert!(
+        err.contains("WARNING: stale retired-test declaration"),
+        "{err}"
+    );
+
+    // Pruning the declaration once baselines roll past removes the warning.
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "#[test]\nfn kept() {}\n",
+    );
     remove(root, ".github/retired-tests.toml");
-    let cleaned = commit(root, "remove stale declaration");
+    let cleaned = commit(root, "prune stale declaration");
     let (code, out) = check(root, &base, &cleaned);
     assert_eq!(code, 0, "cleaned tree must pass: {out}");
+    assert!(!out.contains("stale retired-test declaration"), "{out}");
 }
 
 #[test]
