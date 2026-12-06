@@ -432,6 +432,15 @@ fn execute_selected(
                     test.env(key, value);
                 }
             }
+            if pkg["name"] == "carrick-xtask" {
+                // CI exports `RUSTC_WRAPPER` for compiler caching (#3716).
+                // xtask's own fixture-policy unit tests inspect process env
+                // (`fixtures/environment.rs` is a signed-fixture BUILD_INPUTS
+                // file and stays untouched so `inputs_sha256` does not drift),
+                // so clear `RUSTC_WRAPPER` only when executing xtask test
+                // binaries while keeping it active during `compile()` above.
+                test.env_remove("RUSTC_WRAPPER");
+            }
             eprintln!("test-batch: run {test:?}");
             if pkg["name"] == "carrick-el1-linux" {
                 if !crate::test_isolated::run_command(&mut test)? {

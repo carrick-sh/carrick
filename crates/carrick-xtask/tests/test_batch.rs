@@ -703,3 +703,142 @@ fn touched_crate_with_failing_test_in_available_lane_exits_nonzero_and_names_cra
         "{text}"
     );
 }
+
+/// #3716: CI exports `RUSTC_WRAPPER=sccache` into `$GITHUB_ENV` for bare
+/// `cargo` steps, which also reaches every `just test-shard-*` and `just test`
+/// job (`linux-unit-{arm,x86} (b)` and `macos-unit-b`). `test-batch` must keep
+/// `RUSTC_WRAPPER` active during compilation, clear it when executing
+/// `carrick-xtask` test binaries (whose fixture-policy unit tests in
+/// signed-fixture input `fixtures/environment.rs` read ambient process env),
+/// and leave non-xtask test binaries untouched — on both live and `--artifacts`
+/// paths.
+#[test]
+fn test_batch_clears_ambient_rustc_wrapper_only_for_xtask_execution_not_compile() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let write = |path: &str, data: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['xtask','sibling']\nresolver='2'\n",
+    );
+    write(
+        "xtask/Cargo.toml",
+        "[package]\nname='carrick-xtask'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        "xtask/src/lib.rs",
+        "#[test] fn rejects_ambient_wrapper() {\n    assert_eq!(std::env::var_os(\"RUSTC_WRAPPER\"), None, \"carrick-xtask test inherited RUSTC_WRAPPER\");\n}\n",
+    );
+    write(
+        "sibling/Cargo.toml",
+        "[package]\nname='sibling-crate'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        "sibling/src/lib.rs",
+        "#[test] fn preserves_ambient_wrapper() {\n    assert!(std::env::var_os(\"RUSTC_WRAPPER\").is_some(), \"non-xtask test lost RUSTC_WRAPPER\");\n}\n",
+    );
+    write(
+        "justfile",
+        "lanes:\n    cargo --locked --offline test --workspace --lib\n",
+    );
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(lock.status.success());
+
+    let stub = root.join("bin/stub-wrapper");
+    std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
+    let wrapper_log = root.join("wrapper.log");
+    carrick_test_support::executable::write_executable(
+        &stub,
+        "#!/bin/sh\nprintf 'wrapped %s\\n' \"$*\" >> \"$WRAPPER_LOG\"\nexec \"$@\"\n",
+    );
+
+    // Live compile + execute path (`just test-shard-b`, `just test`, `macos-unit-b`).
+    let live = xtask_command()
+        .args(["--root", root.to_str().unwrap(), "test-batch", "lanes"])
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("RUSTC_WRAPPER", &stub)
+        .env("WRAPPER_LOG", &wrapper_log)
+        .output()
+        .unwrap();
+    let live_stdout = String::from_utf8_lossy(&live.stdout);
+    let live_stderr = String::from_utf8_lossy(&live.stderr);
+    assert!(
+        live.status.success(),
+        "live test-batch failed under ambient RUSTC_WRAPPER:\nstdout:\n{live_stdout}\nstderr:\n{live_stderr}"
+    );
+    assert!(
+        live_stdout.contains("rejects_ambient_wrapper ... ok"),
+        "{live_stdout}"
+    );
+    assert!(
+        live_stdout.contains("preserves_ambient_wrapper ... ok"),
+        "{live_stdout}"
+    );
+    let log = std::fs::read_to_string(&wrapper_log).unwrap_or_default();
+    assert!(
+        !log.is_empty(),
+        "test-batch compile must keep RUSTC_WRAPPER active"
+    );
+
+    // Prebuilt `--artifacts` path (`lint-gates` / `just test-xtask`).
+    let export = xtask_command()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "test-batch",
+            "--export",
+            "target/tests.tar.gz",
+            "lanes",
+        ])
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("RUSTC_WRAPPER", &stub)
+        .env("WRAPPER_LOG", &wrapper_log)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    std::fs::rename(root.join("target"), root.join("saved-target")).unwrap();
+    let tar = std::fs::File::open(root.join("saved-target/tests.tar.gz")).unwrap();
+    tar::Archive::new(flate2::read::GzDecoder::new(tar))
+        .unpack(root)
+        .unwrap();
+
+    let imported = xtask_command()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "test-batch",
+            "--artifacts",
+            "target/test-batch.json",
+            "lanes",
+        ])
+        .env("RUSTC_WRAPPER", &stub)
+        .env("WRAPPER_LOG", &wrapper_log)
+        .output()
+        .unwrap();
+    let imp_stdout = String::from_utf8_lossy(&imported.stdout);
+    let imp_stderr = String::from_utf8_lossy(&imported.stderr);
+    assert!(
+        imported.status.success(),
+        "imported --artifacts test-batch failed under ambient RUSTC_WRAPPER:\nstdout:\n{imp_stdout}\nstderr:\n{imp_stderr}"
+    );
+    assert!(
+        imp_stdout.contains("rejects_ambient_wrapper ... ok"),
+        "{imp_stdout}"
+    );
+    assert!(
+        imp_stdout.contains("preserves_ambient_wrapper ... ok"),
+        "{imp_stdout}"
+    );
+}
