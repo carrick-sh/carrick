@@ -900,6 +900,23 @@ impl ThreadControlSlot {
         self.zone_seq.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Hold the `zone_record` seqlock in its odd (in-flight write) state for
+    /// the duration of `f`, then finish the seqlock increment back to even.
+    /// Used by host witnesses that deterministically force the mid-`bind_zone_record`
+    /// odd-seqlock window (#3380).
+    #[cfg(feature = "host-test")]
+    pub fn with_zone_record_seqlock_odd_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct OddGuard<'a>(&'a ThreadControlSlot);
+        impl Drop for OddGuard<'_> {
+            fn drop(&mut self) {
+                self.0.zone_seq.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.zone_seq.fetch_add(1, Ordering::SeqCst);
+        let _guard = OddGuard(self);
+        f()
+    }
+
     /// O(1), with no retry or population scan. A concurrent publication gives
     /// no projection; the kernel must still validate the returned reference.
     pub fn zone_record(&self) -> Option<carrick_sched_core::RecordRef> {
@@ -2899,6 +2916,43 @@ mod tests {
             slot.zone_record(),
             None,
             "in-flight seqlock writer must not project a torn record"
+        );
+    }
+
+    /// Negative witness (#3380 review P1): varying either `incarnation` or `id`
+    /// alone must never be masked as idempotent by `bind_zone_record`.
+    #[test]
+    fn rebinding_a_different_record_is_never_masked_as_idempotent() {
+        let slot = super::ThreadControlSlot::new();
+        let a = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(19).unwrap(),
+            incarnation: 0x8000_0000_0000_0021,
+        };
+        slot.bind_zone_record(a);
+        let seq = slot.zone_seq.load(super::Ordering::SeqCst);
+
+        let same_id_new_incarnation = carrick_sched_core::RecordRef {
+            id: a.id,
+            incarnation: 0x0000_0001_0000_0021,
+        };
+        slot.bind_zone_record(same_id_new_incarnation);
+        assert_eq!(slot.zone_record(), Some(same_id_new_incarnation));
+        assert_eq!(
+            slot.zone_seq.load(super::Ordering::SeqCst),
+            seq + 2,
+            "changing incarnation alone must advance the seqlock"
+        );
+
+        let new_id_same_incarnation = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(23).unwrap(),
+            incarnation: same_id_new_incarnation.incarnation,
+        };
+        slot.bind_zone_record(new_id_same_incarnation);
+        assert_eq!(slot.zone_record(), Some(new_id_same_incarnation));
+        assert_eq!(
+            slot.zone_seq.load(super::Ordering::SeqCst),
+            seq + 4,
+            "changing record id alone must advance the seqlock"
         );
     }
     #[test]
