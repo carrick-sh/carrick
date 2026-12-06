@@ -2,9 +2,10 @@
 //! directly can replace or free another test's region while that test reads
 //! it, which crashed this binary whenever its tests ran in parallel (#3674).
 //! Tests publish through `carrick_test_support::HostGlobalsLease` instead.
-//! This crate's `clippy.toml` disallows the raw mutators, and clippy resolves
-//! each call's path, so an import or an alias cannot hide one: the lease and
-//! the helpers here are the only code that names them.
+//! `just lint-host-globals` (part of `just clippy`) denies the raw mutators
+//! with `lint/host-globals/clippy.toml`; clippy resolves each call's path, so
+//! an import or an alias cannot hide one. The lease and the helpers here are
+//! the only code that names them.
 //!
 //! Production readers of that word also run under a test-bound zone: the
 //! handback and placement routes consult the published region's zone. A
@@ -60,8 +61,8 @@ pub(crate) fn subscribe_first_entry(
     }
 }
 
-/// The host globals this crate's clippy configuration keeps behind the
-/// lease. Dropping one from `clippy.toml` would let raw calls back in
+/// The host globals `just lint-host-globals` keeps behind the lease.
+/// Dropping one from its configuration would let raw calls back in
 /// unnoticed, so the list is pinned here.
 const LEASED_PATHS: [&str; 15] = [
     "carrick_el1_abi::record_el1_region_host_ptr",
@@ -81,37 +82,23 @@ const LEASED_PATHS: [&str; 15] = [
     "carrick_signal_linux::claim_unblocked_pending_for",
 ];
 
-const CRATE_CLIPPY: &str = include_str!("../../clippy.toml");
-const WORKSPACE_CLIPPY: &str = include_str!("../../../../clippy.toml");
+const HOST_GLOBALS_LINT: &str = include_str!("../../lint/host-globals/clippy.toml");
 
-/// Clippy reads the nearest `clippy.toml` and does not merge, so this crate's
-/// file restates the workspace's. It must be the workspace file byte for
-/// byte, with only the lease's entries appended before the closing bracket.
+/// `just lint-host-globals` denies exactly [`LEASED_PATHS`] in this crate's
+/// lib and unit tests. Every entry is a host-globals entry, and none is
+/// dropped or added without this list changing with it.
 #[test]
-fn crate_clippy_config_is_the_workspace_config_plus_the_leased_globals() {
-    let workspace = WORKSPACE_CLIPPY
-        .trim_end()
-        .strip_suffix(']')
-        .expect("workspace clippy.toml ends its disallowed-methods list");
-    let appended = CRATE_CLIPPY
-        .strip_prefix(workspace.trim_end())
-        .expect("carrick-runtime/clippy.toml must start with the workspace clippy.toml verbatim");
-    let entries: Vec<&str> = appended
+fn host_globals_lint_disallows_every_leased_path() {
+    let paths: Vec<&str> = HOST_GLOBALS_LINT
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && *line != "]")
-        .collect();
-    let paths: Vec<&str> = entries
-        .iter()
+        .filter(|line| line.starts_with("{ path = "))
         .map(|entry| {
             assert!(
                 entry.contains("reason = \"HOST-GLOBALS: "),
-                "only host-globals entries may be appended: {entry}"
+                "only host-globals entries belong in this lint: {entry}"
             );
-            entry
-                .split('"')
-                .nth(1)
-                .expect("an appended entry names its path")
+            entry.split('"').nth(1).expect("an entry names its path")
         })
         .collect();
     assert_eq!(paths, LEASED_PATHS);

@@ -1,0 +1,33 @@
+# carrick-runtime's host-globals lint (#3674), run by `just lint-host-globals`
+# with `CLIPPY_CONF_DIR` pointing here. These process-wide host globals are
+# reached by this crate's parallel tests only through
+# `carrick_test_support::HostGlobalsLease` and the helpers that hold it.
+# Clippy resolves each call's path, so an import or an alias cannot hide a raw
+# call. Production carrier sites and the leased helpers carry
+# `#[allow(clippy::disallowed_methods, reason = ...)]`.
+#
+# This file lists only these paths: the workspace `clippy.toml` (the
+# host-authority census) is a separate configuration and stays the census's.
+# The same test allowances as the workspace file, so this pass reports only
+# what the workspace pass would, plus the paths below.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+disallowed-methods = [
+    { path = "carrick_el1_abi::record_el1_region_host_ptr", reason = "HOST-GLOBALS: publish a test EL1 region through HostGlobalsLease::publish_el1_region (#3674)" },
+    { path = "carrick_el1_abi::clear_el1_region_host_ptr_if", reason = "HOST-GLOBALS: a PublishedEl1Region withdraws its own region (#3674)" },
+    { path = "carrick_kernel::el1_delegation::clear_el1_region_host_ptr", reason = "HOST-GLOBALS: a PublishedEl1Region withdraws its own region (#3674)" },
+    { path = "carrick_kernel::el1_zone::with_test_zone", reason = "HOST-GLOBALS: bind a test zone through crate::host_globals_tests (#3674)", allow-invalid = true },
+    { path = "carrick_kernel::el1_zone::first_entry_test_control::subscribe", reason = "HOST-GLOBALS: subscribe through crate::host_globals_tests::subscribe_first_entry (#3674)", allow-invalid = true },
+    { path = "carrick_signal_linux::publish_process_signal", reason = "HOST-GLOBALS: publish through HostSignalBridgeGuard (#3674)" },
+    { path = "carrick_signal_linux::publish_process_timer_signal", reason = "HOST-GLOBALS: publish through HostSignalBridgeGuard (#3674)" },
+    { path = "carrick_signal_linux::publish_pending_for", reason = "HOST-GLOBALS: publish through HostSignalBridgeGuard (#3674)" },
+    { path = "carrick_signal_linux::publish_pending_timer_for", reason = "HOST-GLOBALS: publish through HostSignalBridgeGuard (#3674)" },
+    { path = "carrick_signal_linux::proc_pending_fetch_or", reason = "HOST-GLOBALS: publish through HostSignalBridgeGuard (#3674)" },
+    { path = "carrick_signal_linux::clear_proc_pending", reason = "HOST-GLOBALS: clear through HostSignalBridgeGuard (#3674)" },
+    { path = "carrick_signal_linux::clear_thread_pending", reason = "HOST-GLOBALS: clear through HostSignalBridgeGuard (#3674)" },
+    { path = "carrick_signal_linux::take_pending_event_for", reason = "HOST-GLOBALS: consume through HostSignalBridgeGuard (#3674)" },
+    { path = "carrick_signal_linux::take_pending_for", reason = "HOST-GLOBALS: consume through HostSignalBridgeGuard (#3674)" },
+    { path = "carrick_signal_linux::claim_unblocked_pending_for", reason = "HOST-GLOBALS: consume through HostSignalBridgeGuard (#3674)" },
+]

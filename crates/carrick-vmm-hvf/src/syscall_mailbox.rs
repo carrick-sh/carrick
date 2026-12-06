@@ -1122,8 +1122,10 @@ mod tests {
     #[test]
     fn serial_host_a_mailbox_lease_owns_its_el1_current_task_record() {
         let region = carrick_test_support::TestEl1Region::zeroed();
-        let previous = carrick_el1_abi::get_el1_region_host_ptr();
-        carrick_el1_abi::record_el1_region_host_ptr(region.as_ptr() as usize);
+        // The region word is process-wide and this file also runs in
+        // carrick-runtime's parallel lib tests: publish under the lease (#3674).
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let published = host_globals.publish_el1_region(region.as_ptr());
         let allocator = Arc::new(MailboxSlotAllocator::new());
         let thread_a = carrick_el1_abi::El1TaskId::from_linux_tid(41);
 
@@ -1156,7 +1158,7 @@ mod tests {
             .linux
             .file_table
             .load(Ordering::Acquire);
-        carrick_el1_abi::record_el1_region_host_ptr(previous);
+        drop(published);
         assert_eq!(
             records,
             [(0, 0), (0, 0)],
