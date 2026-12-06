@@ -2,14 +2,22 @@
 
 const CACHE_WARM_PATCH_PATH: &str = "docs/ci/patches/3705-cache-warm.patch";
 
+fn patch_already_applied(root: &std::path::Path, patch: &std::path::Path) -> bool {
+    std::process::Command::new("git")
+        .current_dir(root)
+        .args(["apply", "--reverse", "--check", patch.to_str().unwrap()])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 /// Loads `.github/workflows/ci.yml`, applying the pending director workflow
 /// patch in an isolated temporary git tree while `CACHE_WARM_PATCH_PATH` is
-/// still present in the repository (same handoff pattern as #1648). Once the
-/// director applies and removes the patch file, this reads live `ci.yml`.
+/// still unapplied (same handoff pattern as #1648). Once the director applies
+/// (and optionally removes) the patch file, this reads live `ci.yml`.
 fn load_ci_workflow_for_cache_warm() -> yaml_rust2::Yaml {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let patch = root.join(CACHE_WARM_PATCH_PATH);
-    let text = if patch.exists() {
+    let text = if patch.exists() && !patch_already_applied(&root, &patch) {
         let temp = tempfile::tempdir().unwrap();
         let init = std::process::Command::new("git")
             .current_dir(temp.path())
@@ -405,11 +413,18 @@ fn warm_tail_replays_consumer_xtask_builds_after_eviction_pressure() {
         Some("sccache"),
         "warm step must keep RUSTC_WRAPPER=sccache"
     );
-    let warm_run = warm_step["run"].as_str().unwrap().trim();
     assert_eq!(
-        warm_run,
-        "scripts/ci/cache-warm.sh \"${{ matrix.family }}\" \"${{ matrix.shard }}\""
+        warm_step["env"]["FAMILY"].as_str(),
+        Some("${{ matrix.family }}"),
+        "warm step must pass FAMILY via env"
     );
+    assert_eq!(
+        warm_step["env"]["SHARD"].as_str(),
+        Some("${{ matrix.shard }}"),
+        "warm step must pass SHARD via env"
+    );
+    let warm_run = warm_step["run"].as_str().unwrap().trim();
+    assert_eq!(warm_run, "scripts/ci/cache-warm.sh \"$FAMILY\" \"$SHARD\"");
 
     let script = std::fs::read_to_string(root.join("scripts/ci/cache-warm.sh")).unwrap();
     assert!(
@@ -1733,7 +1748,8 @@ fn cache_warm_matrix_shards_cross_sysroots_and_preserves_trust_boundary() {
 #[test]
 fn live_unpatched_ci_workflow_fails_sharded_cache_warm_contract() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if root.join(CACHE_WARM_PATCH_PATH).exists() {
+    let patch = root.join(CACHE_WARM_PATCH_PATH);
+    if patch.exists() && !patch_already_applied(&root, &patch) {
         let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
         let workflow = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
         let entries = workflow["jobs"]["cache-warm"]["strategy"]["matrix"]["include"]
