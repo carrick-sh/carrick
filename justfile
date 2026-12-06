@@ -1532,8 +1532,8 @@ ci-freebsd-sysroot:
     esac
     ok=
     for url in \
-        "https://archive.freebsd.org/old-releases/amd64/${FBSD_VERSION}/base.txz" \
         "https://github.com/carrick-sh/carrick/releases/download/ci-sysroot-freebsd-${FBSD_VERSION}/base.txz" \
+        "https://archive.freebsd.org/old-releases/amd64/${FBSD_VERSION}/base.txz" \
         "https://download.freebsd.org/releases/amd64/${FBSD_VERSION}/base.txz" \
         "https://mirror.math.princeton.edu/pub/FreeBSD/releases/amd64/${FBSD_VERSION}/base.txz" \
         "https://ftp.jaist.ac.jp/pub/FreeBSD/releases/amd64/${FBSD_VERSION}/base.txz"; do
