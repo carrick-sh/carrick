@@ -10717,18 +10717,20 @@ pub fn prepare_worker_handoff<C: Cpl0BootCarrier>(
     }
 }
 
+/// Carrier-scoped stage-2 page-fault counter that outlives
+/// [`ProductionCpl0Carrier::into_worker_parts`] and feeds
+/// `ExecutionWitness.host_stage2_faults`. Backends without hardware stage-2
+/// fills (such as the software MMU) return `None` from
+/// [`ProductionCpl0Carrier::host_stage2_fault_source`].
+pub trait HostStage2FaultSource: Send + Sync {
+    fn host_stage2_faults(&self) -> Option<u64>;
+}
+
 /// What a stopped production CPL0 carrier backend supplies to the shared
 /// runtime (`carrick-runtime::prepare`): its CPU I/O adapter, its backend
 /// label, its slot-0 TSC reading for native vDSO calibration, and its handoff
 /// into shared [`ProductionWorkerParts`]. Both KVM (`Cpl0Carrier`) and soft
 /// x86 (`SoftCarrier`) implement it (#1486, #3592).
-/// Carrier-scoped stage-2 fault / extent-installation counter that outlives
-/// `ProductionCpl0Carrier::into_worker_parts` and feeds
-/// `ExecutionWitness.host_stage2_faults`.
-pub trait HostStage2FaultSource: Send + Sync {
-    fn host_stage2_faults(&self) -> Option<u64>;
-}
-
 pub trait ProductionCpl0Carrier: Cpl0BootCarrier + Sized {
     const BACKEND_LABEL: &'static str;
     type CpuIo: CarrierCpuIo;

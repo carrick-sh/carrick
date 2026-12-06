@@ -882,7 +882,8 @@ impl ProductionCpl0Carrier for SoftCarrier {
     fn host_stage2_fault_source(
         &self,
     ) -> Option<Arc<dyn carrick_x86_cpl0_host::cpl0_boot::HostStage2FaultSource>> {
-        Some(self.custody.memory().vm().stage2_fault_source())
+        // A software MMU translates directly without hypervisor stage-2 fills.
+        None
     }
 
     fn into_worker_parts(self, max_exits: usize) -> Result<SoftWorkerParts, TrapError> {
