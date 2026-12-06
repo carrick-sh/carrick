@@ -1710,6 +1710,90 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         Ok(())
     }
 
+    /// Park a running record that already owns an operation on this queue's
+    /// release, by its link alone (#3694).
+    ///
+    /// A record owns one operation slot. While a signal handler borrows a
+    /// thread whose wait a caught signal interrupted, that wait's operation
+    /// stays on the record for the call's rerun. A user fault in the handler
+    /// that has to wait for its MM's owner cannot install a second one, and
+    /// taking the first off the record would hide it from cancellation. So
+    /// the fault borrows only the link, as a gate-deferred switch-in does
+    /// ([`Self::park_retained_rechecked`]): the operation, its completion
+    /// flags and deadline stay as they are, a wake only queues the record
+    /// again, and its next switch-in resumes the saved context exactly as a
+    /// preempted thread's does.
+    ///
+    /// The record must be `OnCpu`, own an operation, and have no wait
+    /// registration and no service park (a service's link is its own). A
+    /// false recheck, a moved epoch or a host request that won `OnCpu`
+    /// returns it unchanged to its running owner.
+    pub fn park_running_retained_rechecked(
+        &self,
+        snapshot: ObjectWaitSnapshot,
+        record: RecordId,
+        still_blocked: impl FnOnce() -> bool,
+    ) -> Result<(), ObjectWaitError> {
+        if snapshot.key != self.key {
+            return Err(ObjectWaitError::Stale);
+        }
+        if snapshot.epoch != self.queue().epoch.load(Ordering::Relaxed) {
+            return Err(ObjectWaitError::Changed);
+        }
+        let rec = self.zone.record(record);
+        let observed = rec.claim();
+        let crate::Claim::OnCpu { slot, .. } = observed else {
+            return Err(ObjectWaitError::Occupied);
+        };
+        if !rec.has_object_operation()
+            || rec.service_parked()
+            || rec.object.queue.load(Ordering::Relaxed) != 0
+            || rec.entry_count() != 0
+            || self.zone.slot(slot).current() != Some(record)
+        {
+            return Err(ObjectWaitError::Occupied);
+        }
+        rec.object
+            .generation
+            .store(self.key.generation, Ordering::Relaxed);
+        rec.object
+            .expired
+            .fetch_or(RETAINED_WAIT, Ordering::Relaxed);
+        let tail = self.queue().tail.load(Ordering::Relaxed);
+        rec.object.prev.store(tail, Ordering::Relaxed);
+        rec.object.next.store(NIL, Ordering::Relaxed);
+        rec.object.queue.store(self.key.index, Ordering::Release);
+        if let Some(tail) = RecordId::from_raw(tail) {
+            self.zone
+                .record(tail)
+                .object
+                .next
+                .store(record.raw(), Ordering::Relaxed);
+        } else {
+            self.queue().head.store(record.raw(), Ordering::Relaxed);
+        }
+        self.queue().tail.store(record.raw(), Ordering::Relaxed);
+        let mut rollback = EnrollmentRollback {
+            queue: self,
+            record,
+            armed: true,
+            installed_operation: false,
+            service_link: false,
+            service_continuation: 0,
+        };
+        if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
+            return Err(ObjectWaitError::Changed);
+        }
+        if !self
+            .zone
+            .publish_running_retained_park(record, self.zone.next_seq(record), observed)
+        {
+            return Err(ObjectWaitError::Occupied);
+        }
+        rollback.armed = false;
+        Ok(())
+    }
+
     /// Park a native service by its link alone (#3368 P1; the model
     /// `service_park_slot`'s `Take`). The record joins this queue and sets
     /// `SERVICE_PARK`; its operation slot, `handback`, `result`, `deadline`
