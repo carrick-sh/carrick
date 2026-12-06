@@ -264,7 +264,10 @@ pub(crate) fn run_member(
 pub(crate) struct ProductionRunContext {
     ram: Arc<GuestRam>,
     vm: Arc<VmFd>,
-    actual_run: Arc<[carrick_x86_cpl0_host::guest_run_lane::GuestRunLane; 2]>,
+    actual_run: Arc<
+        [carrick_x86_cpl0_host::guest_run_lane::GuestRunLane;
+            carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
+    >,
     file_execution: Arc<RwLock<()>>,
     slot: usize,
     pub(crate) maintenance_root: Option<RootGpa>,
@@ -807,16 +810,20 @@ impl Cpl0Carrier {
             topology: _,
         } = self;
         let children = crate::carrier_cpu::CarrierChildBindings::default();
-        let mut workers = [None, None];
-        for (index, (cpu, run)) in cpus.into_iter().zip(runs).enumerate() {
-            workers[index] = Some(KvmCarrierCpu::from_production(
-                cpu,
-                crate::KvmVm::from_shared_vm(shared_vm.clone()),
-                LAYOUT,
-                run,
-                children.clone(),
-            )?);
-        }
+        let workers = cpus
+            .into_iter()
+            .zip(runs)
+            .map(|(cpu, run)| {
+                KvmCarrierCpu::from_production(
+                    cpu,
+                    crate::KvmVm::from_shared_vm(shared_vm.clone()),
+                    LAYOUT,
+                    run,
+                    children.clone(),
+                )
+                .map(Some)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(ProductionWorkerParts::new(workers, custody, root_state))
     }
 
@@ -860,12 +867,15 @@ impl Cpl0Carrier {
         self.custody.ring_realtime_word()
     }
 
-    /// Program CPU 1's KVM registers for the neutral peer handoff.
+    /// Program one peer CPU's KVM registers for the neutral peer handoff.
     fn program_initial_peer(
         &mut self,
         launch: carrick_x86_cpl0_host::cpl0_boot::InitialPeerLaunch,
     ) -> Result<(), TrapError> {
-        let cpu = &mut self.cpus[1];
+        let cpu = self
+            .cpus
+            .get_mut(launch.slot)
+            .ok_or_else(|| fail("initial peer slot outside the carrier topology"))?;
         let mut sregs = cpu.fd().get_sregs().map_err(|e| fail(e.to_string()))?;
         sregs.cr3 = launch.cr3;
         sregs.cs = crate::kvm_x86_engine::KvmSegment::from(carrick_x86::SegmentDescriptor::code64(
@@ -1155,7 +1165,7 @@ impl Cpl0Carrier {
                 return Err(fail("private TSS/IDT not installed"));
             }
         }
-        let mut apic_ids = [0_u16; 2];
+        let mut apic_ids = vec![0_u16; count];
         for (index, cpu) in cpus.iter().enumerate() {
             let khz = cpu
                 .fd()
@@ -1201,7 +1211,10 @@ impl Cpl0Carrier {
             }
         }
         if hardware_interrupts {
-            if count == 2 && apic_ids[0] == apic_ids[1] {
+            let mut distinct = apic_ids.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() != apic_ids.len() {
                 return Err(fail("duplicate KVM xAPIC destination"));
             }
             let routes = ram
@@ -1223,22 +1236,25 @@ impl Cpl0Carrier {
             }
         }
         let frequency = {
-            let first = ram
-                .host_ptr(META_GPA + BINDING_OFFSET, size_of::<CpuBinding>())
-                .ok_or_else(|| fail("carrier counter frequency backing"))?
-                .cast::<CpuBinding>();
-            let second = (count == 2)
-                .then(|| ram.host_ptr(META_GPA + BINDING_OFFSET + STRIDE, size_of::<CpuBinding>()))
-                .flatten()
-                .map(|ptr| ptr.cast::<CpuBinding>());
-            // SAFETY: both bindings were initialized in stopped retained RAM.
-            let first = unsafe { (*first).tsc_hz.load(Ordering::Acquire) };
-            let second = second.map_or(first, |ptr| unsafe {
-                (*ptr).tsc_hz.load(Ordering::Acquire)
-            });
-            let hz = NonZeroU64::new(first)
-                .filter(|_| first == second)
-                .ok_or_else(|| fail("carrier counter frequency absent, zero or inconsistent"))?;
+            let mut observed = None;
+            for index in 0..count as u64 {
+                let binding = ram
+                    .host_ptr(
+                        META_GPA + BINDING_OFFSET + index * STRIDE,
+                        size_of::<CpuBinding>(),
+                    )
+                    .ok_or_else(|| fail("carrier counter frequency backing"))?
+                    .cast::<CpuBinding>();
+                // SAFETY: every binding was initialized in stopped retained RAM.
+                let hz = unsafe { (*binding).tsc_hz.load(Ordering::Acquire) };
+                if observed.is_some_and(|first| first != hz) {
+                    return Err(fail("carrier counter frequency inconsistent"));
+                }
+                observed = Some(hz);
+            }
+            let hz = observed
+                .and_then(NonZeroU64::new)
+                .ok_or_else(|| fail("carrier counter frequency absent or zero"))?;
             carrick_guest_arch::CounterFrequency::new(hz)
         };
         let zone = ram

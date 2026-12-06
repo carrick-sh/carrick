@@ -44,9 +44,16 @@ pub struct PublishedApicIds {
     entries: [AtomicU16; carrick_sched_core::ZONE_SLOTS],
 }
 
-/// The current KVM carrier admits two native CPUs. Each sender owns one
-/// request cell, so mutual invalidations never wait for a global request lock.
-pub const CPL0_CPU_COUNT: usize = carrick_core_abi::CPL0_IMAGE_CPU_CAPACITY;
+/// The CPL0 image's per-CPU capacity: the retained binding, current-task and
+/// control records (one 4 KiB page each at `STRIDE` 512), the shootdown cells
+/// and the kernel stacks are laid out for this many CPUs. The live count is
+/// the carrier's, chosen at boot from the one neutral host topology source
+/// (`carrick_hal::host_guest_cpu_count`, #3585) and published in the carrier
+/// capabilities; this only bounds it. A slot at or above the live count never
+/// runs, so its shootdown member stays not-running and is never awaited.
+/// Each sender owns one request cell, so mutual invalidations never wait for
+/// a global request lock.
+pub const CPL0_MAX_CPUS: usize = carrick_core_abi::CPL0_IMAGE_CPU_CAPACITY;
 
 pub struct ShootdownRequest {
     pub root: AtomicU64,
@@ -54,9 +61,9 @@ pub struct ShootdownRequest {
     pub mm_key: AtomicU64,
     pub owner_generation: AtomicU64,
     pub generation: AtomicU64,
-    pub ack: [AtomicU64; CPL0_CPU_COUNT],
+    pub ack: [AtomicU64; CPL0_MAX_CPUS],
     /// Guest-confirmed drains. Host offline acknowledgement never advances it.
-    pub served: [AtomicU64; CPL0_CPU_COUNT],
+    pub served: [AtomicU64; CPL0_MAX_CPUS],
 }
 
 impl ShootdownRequest {
@@ -66,8 +73,8 @@ impl ShootdownRequest {
             mm_key: AtomicU64::new(0),
             owner_generation: AtomicU64::new(0),
             generation: AtomicU64::new(0),
-            ack: [const { AtomicU64::new(0) }; CPL0_CPU_COUNT],
-            served: [const { AtomicU64::new(0) }; CPL0_CPU_COUNT],
+            ack: [const { AtomicU64::new(0) }; CPL0_MAX_CPUS],
+            served: [const { AtomicU64::new(0) }; CPL0_MAX_CPUS],
         }
     }
 }
@@ -144,24 +151,24 @@ pub struct ShootdownTable {
     pub next_generation: AtomicU64,
     /// KICK-entry generation checks; fixture can prove this happened before
     /// the stopped CPU executes its next user instruction.
-    pub kick_checks: [AtomicU64; CPL0_CPU_COUNT],
+    pub kick_checks: [AtomicU64; CPL0_MAX_CPUS],
     /// Fixture-only two-live-CPU start barrier; production ignores it.
     pub fixture_arrived: AtomicU32,
     /// Fixture hook: hold shootdown dispatch or publication until cleared.
     pub fixture_hold_ipi: AtomicU32,
-    pub requests: [ShootdownRequest; CPL0_CPU_COUNT],
-    pub members: [ShootdownMember; CPL0_CPU_COUNT],
+    pub requests: [ShootdownRequest; CPL0_MAX_CPUS],
+    pub members: [ShootdownMember; CPL0_MAX_CPUS],
 }
 
 impl ShootdownTable {
     pub const fn new() -> Self {
         Self {
             next_generation: AtomicU64::new(0),
-            kick_checks: [const { AtomicU64::new(0) }; CPL0_CPU_COUNT],
+            kick_checks: [const { AtomicU64::new(0) }; CPL0_MAX_CPUS],
             fixture_arrived: AtomicU32::new(0),
             fixture_hold_ipi: AtomicU32::new(FIXTURE_HOLD_NONE),
-            requests: [const { ShootdownRequest::new() }; CPL0_CPU_COUNT],
-            members: [const { ShootdownMember::new() }; CPL0_CPU_COUNT],
+            requests: [const { ShootdownRequest::new() }; CPL0_MAX_CPUS],
+            members: [const { ShootdownMember::new() }; CPL0_MAX_CPUS],
         }
     }
 

@@ -39,11 +39,15 @@ impl CarrierImage for El1Image {
 
 pub struct Cpl0Image;
 impl sealed::Sealed for Cpl0Image {}
+const _: () = assert!(
+    carrick_core_abi::CPL0_DEFAULT_EXPOSED_CPUS <= carrick_core_abi::CPL0_IMAGE_CPU_CAPACITY
+);
 impl CarrierImage for Cpl0Image {
     const CPU_CAPACITY: NonZeroU8 =
         NonZeroU8::new(carrick_core_abi::CPL0_IMAGE_CPU_CAPACITY as u8).unwrap();
     const EXACT_POLICIES: bool = true;
-    const DEFAULT_EXPOSURE: Option<NonZeroU8> = Some(Self::CPU_CAPACITY);
+    const DEFAULT_EXPOSURE: Option<NonZeroU8> =
+        Some(NonZeroU8::new(carrick_core_abi::CPL0_DEFAULT_EXPOSED_CPUS as u8).unwrap());
 }
 
 /// Host limits only reduce capacity. A backend cannot choose a guest count.
