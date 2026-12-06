@@ -65,6 +65,14 @@ pub struct LocalSoftA64Config {
     pub timeout_scale: f64,
 }
 
+/// Direct Linux/x86_64 soft x86 CPL0 lane configuration (`carrick run --vcpu soft`).
+/// Runs x86_64 guests through the production CPL0 image and soft x86 CPU on a
+/// Linux x86_64 host (no `/dev/kvm` required).
+#[derive(Clone, Debug)]
+pub struct LocalSoftX86Config {
+    pub timeout_scale: f64,
+}
+
 pub use crate::argv::DockerPlatform;
 
 /// The selected lane. `Hvf` is the single local macOS lane; `Kvm` carries the
@@ -77,6 +85,7 @@ pub enum Lane {
     BhyveLocal(LocalBhyveConfig),
     NvmmLocal(LocalNvmmConfig),
     SoftA64(LocalSoftA64Config),
+    SoftX86(LocalSoftX86Config),
 }
 
 impl Lane {
@@ -86,7 +95,7 @@ impl Lane {
     pub fn emits_syscall_census(&self) -> bool {
         matches!(
             self,
-            Self::Hvf | Self::Kvm(_) | Self::KvmLocal(_) | Self::SoftA64(_)
+            Self::Hvf | Self::Kvm(_) | Self::KvmLocal(_) | Self::SoftA64(_) | Self::SoftX86(_)
         )
     }
 
@@ -102,13 +111,14 @@ impl Lane {
                 | Lane::BhyveLocal(_)
                 | Lane::NvmmLocal(_)
                 | Lane::SoftA64(_)
+                | Lane::SoftX86(_)
         )
     }
 
     pub fn docker_platform(&self) -> DockerPlatform {
         match self {
             Lane::Hvf | Lane::Kvm(_) | Lane::SoftA64(_) => DockerPlatform::LinuxArm64,
-            Lane::KvmLocal(_) | Lane::BhyveLocal(_) | Lane::NvmmLocal(_) => {
+            Lane::KvmLocal(_) | Lane::BhyveLocal(_) | Lane::NvmmLocal(_) | Lane::SoftX86(_) => {
                 DockerPlatform::LinuxAmd64
             }
         }
@@ -126,6 +136,7 @@ impl Lane {
             Lane::BhyveLocal(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
             Lane::NvmmLocal(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
             Lane::SoftA64(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
+            Lane::SoftX86(cfg) => (timeout_s as f64 * cfg.timeout_scale).ceil() as u64,
         }
     }
 }
@@ -180,6 +191,11 @@ pub fn carrick_invocation_argv(
         Lane::SoftA64(_) => crate::argv::soft_a64_dry_run_argv(suite, carrick_bin),
         Lane::KvmLocal(_) | Lane::BhyveLocal(_) | Lane::NvmmLocal(_) => {
             carrick_argv_with_platform(base, &suite.image, DockerPlatform::LinuxAmd64)
+        }
+        Lane::SoftX86(_) => {
+            let with_platform =
+                carrick_argv_with_platform(base, &suite.image, DockerPlatform::LinuxAmd64);
+            carrick_argv_with_vcpu(with_platform, &suite.image, "soft")
         }
         Lane::Kvm(cfg) => {
             // Build the inner command: `env CARRICK_INSECURE_REGISTRIES=<host>
@@ -270,6 +286,24 @@ fn carrick_argv_with_platform(
     argv
 }
 
+fn carrick_argv_with_vcpu(mut argv: Vec<String>, image: &str, vcpu: &str) -> Vec<String> {
+    if let Some(i) = argv.iter().position(|tok| tok == "--vcpu")
+        && let Some(value) = argv.get_mut(i + 1)
+    {
+        *value = vcpu.to_string();
+        return argv;
+    }
+    let image_idx = argv
+        .iter()
+        .position(|tok| tok == image)
+        .unwrap_or(argv.len());
+    argv.splice(
+        image_idx..image_idx,
+        ["--vcpu".to_string(), vcpu.to_string()],
+    );
+    argv
+}
+
 /// POSIX shell single-quote: a bareword of safe chars is returned as-is; anything
 /// else is wrapped in `'…'` with embedded `'` escaped as `'\''`. Used to rebuild
 /// the exact in-guest argv inside `sg kvm -c '<argv>'`.
@@ -323,8 +357,11 @@ pub fn lane_from_args(
         "soft-a64" | "soft-aarch64" => Ok(Lane::SoftA64(LocalSoftA64Config {
             timeout_scale: local_timeout_scale,
         })),
+        "soft-x86" | "soft-x86_64" => Ok(Lane::SoftX86(LocalSoftX86Config {
+            timeout_scale: local_timeout_scale,
+        })),
         _ => Err(format!(
-            "unrecognized lane {lane:?}; expected hvf, kvm, kvm-local, linux-kvm, bhyve-local, freebsd-bhyve, nvmm-local, netbsd-nvmm, soft-a64, or soft-aarch64"
+            "unrecognized lane {lane:?}; expected hvf, kvm, kvm-local, linux-kvm, bhyve-local, freebsd-bhyve, nvmm-local, netbsd-nvmm, soft-a64, soft-aarch64, soft-x86, or soft-x86_64"
         )),
     }
 }
@@ -619,6 +656,42 @@ mod tests {
             let argv = carrick_invocation_argv(&demo_suite(), "/bin/carrick", "sb-1-c00", &lane);
             assert_no_backend_selection(&argv);
             assert_eq!(&argv[0..3], &["/bin/carrick", "debug", "soft-run"]);
+        }
+    }
+
+    #[test]
+    fn soft_x86_lane_parses_uses_amd64_oracle_injects_vcpu_soft_and_emits_census() {
+        for name in ["soft-x86", "soft-x86_64"] {
+            let lane = lane_from_args(name, "carrick", "host.lima.internal", 2.0, 2.0)
+                .expect("soft-x86 lane parses");
+            assert_eq!(lane.docker_platform(), DockerPlatform::LinuxAmd64);
+            assert!(lane.emits_syscall_census());
+            assert!(lane.needs_local_registry_env());
+            assert_eq!(lane.scaled_timeout(10), 20);
+            let suite = demo_suite();
+            let argv = carrick_invocation_argv(&suite, "/bin/carrick", "sb-1-c00", &lane);
+            assert_no_backend_selection(&argv);
+            assert_eq!(&argv[0..2], &["/bin/carrick", "run"]);
+            assert!(
+                argv.windows(2).any(|w| w == ["--platform", "linux/amd64"]),
+                "soft-x86 carrick argv must request linux/amd64: {argv:?}"
+            );
+            assert!(
+                argv.windows(2).any(|w| w == ["--vcpu", "soft"]),
+                "soft-x86 carrick argv must select --vcpu soft: {argv:?}"
+            );
+            let img_pos = argv
+                .iter()
+                .position(|tok| tok == &suite.image)
+                .expect("image token present");
+            let vcpu_pos = argv
+                .iter()
+                .position(|tok| tok == "--vcpu")
+                .expect("--vcpu present");
+            assert!(
+                vcpu_pos < img_pos,
+                "--vcpu soft must precede image token: {argv:?}"
+            );
         }
     }
 

@@ -1324,3 +1324,23 @@ fn soft_a64_cli_refuses_timeout_scale_one_without_explicit_opt_in() {
         "expected soft-a64 timeout scale refusal in stderr: {stderr}"
     );
 }
+
+#[test]
+fn soft_x86_cli_refuses_timeout_scale_one_without_explicit_opt_in() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .env_remove("CARRICK_CONFORMANCE_LOCAL_TIMEOUT_SCALE")
+        .args(["--lane", "soft-x86", "--tier", "full"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "soft-x86 without --local-timeout-scale must fail: {stderr}"
+    );
+    assert!(
+        stderr.contains("refuses") && stderr.contains("soft-x86"),
+        "expected soft-x86 timeout scale refusal in stderr: {stderr}"
+    );
+}

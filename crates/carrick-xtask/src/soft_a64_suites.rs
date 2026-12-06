@@ -1,9 +1,9 @@
-//! Soft AArch64 language-suite CI helper (#3568).
+//! Language-suite CI helper (#3568, #3691).
 //!
 //! Keeps `.github/workflows/soft-a64-suites.yml` thin by owning:
-//! - `plan`: validating `suite` (`go`/`cpython`/`node`), optional `rows`
-//!   filter, and shard count against `scripts/conformance/suites.toml`, and
-//!   emitting GitHub Actions outputs.
+//! - `plan`: validating `backend` (`kvm-x86`/`soft-x86`/`soft-a64`), `suite`
+//!   (`go`/`cpython`/`node`), optional `rows` filter, and shard count against
+//!   `scripts/conformance/suites.toml`, and emitting GitHub Actions outputs.
 //! - `write-rootfs-map`: binding a pre-exported OCI rootfs directory + metadata
 //!   JSON to its digest-pinned image reference for `--lane soft-a64
 //!   --soft-rootfs-map`.
@@ -56,6 +56,16 @@ pub const ROW_SETUP_S: u64 = 228;
 /// once soft-a64 rows complete past startup (#3602).
 pub const SOFT_A64_DURATION_SCALE: u64 = 1;
 
+/// Per-row fixed setup overhead (seconds) for hardware x86 KVM shards.
+pub const KVM_X86_ROW_SETUP_S: u64 = 2;
+
+/// Per-oracle-second slope for hardware x86 KVM shards (2x headroom).
+pub const KVM_X86_DURATION_SCALE: u64 = 2;
+
+/// Pinned `python:3.12.13` `linux/amd64` manifest digest for `docker/cpython-test`.
+pub const CPYTHON_AMD64_BASE_DIGEST: &str =
+    "sha256:cfdcc988c45d6a933e0ec3fd9ce46e6f78174d3f082eea8f2f4d6f1f72f32b89";
+
 /// Upper bound on automatic shard fan-out to stay within hosted runner limits.
 pub const MAX_AUTO_SHARDS: usize = 24;
 
@@ -88,6 +98,87 @@ pub enum SoftA64SuitesError {
     },
     #[error("{0}")]
     Invalid(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+pub enum SuiteBackend {
+    #[value(name = "kvm-x86")]
+    #[serde(rename = "kvm-x86")]
+    KvmX86,
+    #[value(name = "soft-x86")]
+    #[serde(rename = "soft-x86")]
+    SoftX86,
+    #[value(name = "soft-a64")]
+    #[serde(rename = "soft-a64")]
+    SoftA64,
+}
+
+impl SuiteBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KvmX86 => "kvm-x86",
+            Self::SoftX86 => "soft-x86",
+            Self::SoftA64 => "soft-a64",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::KvmX86 => "x86 KVM",
+            Self::SoftX86 => "soft x86",
+            Self::SoftA64 => "soft AArch64",
+        }
+    }
+
+    pub fn conformance_lane(self) -> &'static str {
+        match self {
+            Self::KvmX86 => "kvm-local",
+            Self::SoftX86 => "soft-x86",
+            Self::SoftA64 => "soft-a64",
+        }
+    }
+
+    pub fn docker_platform(self) -> &'static str {
+        match self {
+            Self::KvmX86 | Self::SoftX86 => "linux/amd64",
+            Self::SoftA64 => "linux/arm64",
+        }
+    }
+
+    pub fn default_timeout_scale(self) -> &'static str {
+        match self {
+            Self::KvmX86 => "1.0",
+            Self::SoftX86 | Self::SoftA64 => "2.0",
+        }
+    }
+
+    pub fn row_setup_s(self) -> u64 {
+        match self {
+            Self::KvmX86 => KVM_X86_ROW_SETUP_S,
+            Self::SoftX86 | Self::SoftA64 => ROW_SETUP_S,
+        }
+    }
+
+    pub fn duration_scale(self) -> u64 {
+        match self {
+            Self::KvmX86 => KVM_X86_DURATION_SCALE,
+            Self::SoftX86 | Self::SoftA64 => SOFT_A64_DURATION_SCALE,
+        }
+    }
+
+    pub fn extra_build_args(self, suite: LanguageSuite) -> String {
+        match (self, suite) {
+            (Self::KvmX86 | Self::SoftX86, LanguageSuite::Go) => {
+                "--build-arg GOARCH=amd64".to_string()
+            }
+            (Self::SoftA64, LanguageSuite::Go) => String::new(),
+            (Self::KvmX86 | Self::SoftX86, LanguageSuite::Cpython) => {
+                format!("--build-arg CPYTHON_BASE_DIGEST={CPYTHON_AMD64_BASE_DIGEST}")
+            }
+            (Self::SoftA64, LanguageSuite::Cpython) => String::new(),
+            (_, LanguageSuite::Node) => "--build-arg NODE_PREBUILT=1".to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -173,6 +264,9 @@ pub enum SoftA64SuitesCommand {
 
 #[derive(Args, Debug)]
 pub struct PlanArgs {
+    /// Target execution backend (`kvm-x86`, `soft-x86`, or `soft-a64`).
+    #[arg(long, value_enum, default_value_t = SuiteBackend::SoftA64)]
+    pub backend: SuiteBackend,
     /// Target language suite.
     #[arg(long, value_enum)]
     pub suite: LanguageSuite,
@@ -217,6 +311,9 @@ pub struct RenderTableArgs {
     /// Merged `carrick-conformance` JSONL report.
     #[arg(long)]
     pub jsonl: PathBuf,
+    /// Target execution backend (`kvm-x86`, `soft-x86`, or `soft-a64`).
+    #[arg(long, value_enum, default_value_t = SuiteBackend::SoftA64)]
+    pub backend: SuiteBackend,
     /// Target language suite.
     #[arg(long, value_enum)]
     pub suite: LanguageSuite,
@@ -251,6 +348,10 @@ struct ManifestSuite {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuitePlan {
+    pub backend: String,
+    pub lane: String,
+    pub docker_platform: String,
+    pub default_timeout_scale: String,
     pub suite: String,
     pub total_manifest_rows: usize,
     pub selected_rows: Vec<String>,
@@ -313,11 +414,13 @@ fn load_timings(path: &Path) -> Result<BTreeMap<String, u64>, SoftA64SuitesError
 
 /// Predicted longest-shard duration (seconds) under the longest-first partition
 /// matching `carrick-conformance/src/shard.rs::partition`:
-/// `SHARD_SETUP_S + row_count * ROW_SETUP_S + ceil(oracle_ms * scale / 1000)`.
+/// `SHARD_SETUP_S + row_count * row_setup_s + ceil(oracle_ms * duration_scale / 1000)`.
 fn max_shard_duration_s(
     names: &[String],
     timings: &BTreeMap<String, u64>,
     shard_count: usize,
+    row_setup_s: u64,
+    duration_scale: u64,
 ) -> u64 {
     let cost = |name: &String| {
         timings
@@ -345,11 +448,11 @@ fn max_shard_duration_s(
         .zip(counts)
         .map(|(oracle_ms, row_count)| {
             let scaled_oracle_s = oracle_ms
-                .saturating_mul(SOFT_A64_DURATION_SCALE)
+                .saturating_mul(duration_scale)
                 .saturating_add(999)
                 .saturating_div(1_000);
             SHARD_SETUP_S
-                .saturating_add(row_count.saturating_mul(ROW_SETUP_S))
+                .saturating_add(row_count.saturating_mul(row_setup_s))
                 .saturating_add(scaled_oracle_s)
         })
         .max()
@@ -365,16 +468,19 @@ fn plan_shard_count(
     timings: &BTreeMap<String, u64>,
     min_shards: usize,
     max_shards: usize,
+    row_setup_s: u64,
+    duration_scale: u64,
 ) -> (usize, u64) {
     let start_k = min_shards.max(1);
     let end_k = max_shards.max(start_k);
     let mut best_k = start_k;
-    let mut best_dur = max_shard_duration_s(selected_rows, timings, start_k);
+    let mut best_dur =
+        max_shard_duration_s(selected_rows, timings, start_k, row_setup_s, duration_scale);
     if best_dur <= SHARD_TARGET_DURATION_S {
         return (best_k, best_dur);
     }
     for k in (start_k + 1)..=end_k {
-        let dur = max_shard_duration_s(selected_rows, timings, k);
+        let dur = max_shard_duration_s(selected_rows, timings, k, row_setup_s, duration_scale);
         if dur < best_dur {
             best_k = k;
             best_dur = dur;
@@ -389,6 +495,24 @@ fn plan_shard_count(
 pub fn build_plan(
     manifest_path: &Path,
     timings_path: &Path,
+    suite: LanguageSuite,
+    rows_input: &str,
+    shards_override: Option<usize>,
+) -> Result<SuitePlan, SoftA64SuitesError> {
+    build_plan_for_backend(
+        manifest_path,
+        timings_path,
+        SuiteBackend::SoftA64,
+        suite,
+        rows_input,
+        shards_override,
+    )
+}
+
+pub fn build_plan_for_backend(
+    manifest_path: &Path,
+    timings_path: &Path,
+    backend: SuiteBackend,
     suite: LanguageSuite,
     rows_input: &str,
     shards_override: Option<usize>,
@@ -444,6 +568,8 @@ pub fn build_plan(
         eco_suites.iter().map(|s| s.name.clone()).collect()
     };
 
+    let row_setup_s = backend.row_setup_s();
+    let duration_scale = backend.duration_scale();
     let row_count = selected_rows.len();
     let (shard_count, expected_max_shard_s) = match shards_override {
         Some(0) => {
@@ -453,7 +579,8 @@ pub fn build_plan(
         }
         Some(n) => {
             let count = n.min(row_count).max(1);
-            let dur = max_shard_duration_s(&selected_rows, &timings, count);
+            let dur =
+                max_shard_duration_s(&selected_rows, &timings, count, row_setup_s, duration_scale);
             (count, dur)
         }
         None => {
@@ -461,12 +588,23 @@ pub fn build_plan(
                 .min(row_count)
                 .max(1);
             let max_shards = MAX_AUTO_SHARDS.min(row_count).max(1);
-            plan_shard_count(&selected_rows, &timings, min_shards, max_shards)
+            plan_shard_count(
+                &selected_rows,
+                &timings,
+                min_shards,
+                max_shards,
+                row_setup_s,
+                duration_scale,
+            )
         }
     };
     let shards: Vec<usize> = (1..=shard_count).collect();
 
     Ok(SuitePlan {
+        backend: backend.as_str().to_string(),
+        lane: backend.conformance_lane().to_string(),
+        docker_platform: backend.docker_platform().to_string(),
+        default_timeout_scale: backend.default_timeout_scale().to_string(),
         suite: eco.to_string(),
         total_manifest_rows: eco_suites.len(),
         selected_rows,
@@ -474,13 +612,13 @@ pub fn build_plan(
         shard_count,
         shards,
         shard_setup_s: SHARD_SETUP_S,
-        row_setup_s: ROW_SETUP_S,
-        soft_duration_scale: SOFT_A64_DURATION_SCALE,
+        row_setup_s,
+        soft_duration_scale: duration_scale,
         expected_max_shard_s,
         image_tag: spec.image_tag.to_string(),
         registry_port: spec.registry_port,
         dockerfile_dir: spec.dockerfile_dir.to_string(),
-        extra_build_args: spec.extra_build_args.to_string(),
+        extra_build_args: backend.extra_build_args(suite),
     })
 }
 
@@ -511,9 +649,10 @@ fn run_plan(
     } else {
         root.join(args.timings)
     };
-    let plan = build_plan(
+    let plan = build_plan_for_backend(
         &manifest_path,
         &timings_path,
+        args.backend,
         args.suite,
         &args.rows,
         args.shards,
@@ -551,7 +690,11 @@ fn run_plan(
                 path: gh_out.clone(),
                 source,
             })?;
-        writeln!(file, "suite={}", plan.suite)
+        writeln!(file, "backend={}", plan.backend)
+            .and_then(|()| writeln!(file, "lane={}", plan.lane))
+            .and_then(|()| writeln!(file, "docker_platform={}", plan.docker_platform))
+            .and_then(|()| writeln!(file, "default_timeout_scale={}", plan.default_timeout_scale))
+            .and_then(|()| writeln!(file, "suite={}", plan.suite))
             .and_then(|()| writeln!(file, "total_manifest_rows={}", plan.total_manifest_rows))
             .and_then(|()| writeln!(file, "row_count={}", plan.selected_rows.len()))
             .and_then(|()| writeln!(file, "filtered={}", plan.filtered))
@@ -675,6 +818,7 @@ struct ConformanceRow {
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct RenderedSummary {
+    pub backend: String,
     pub suite: String,
     pub head: String,
     pub carrick_sha256: String,
@@ -707,6 +851,26 @@ pub struct RenderedArtifacts {
 
 pub fn render_from_jsonl(
     jsonl_path: &Path,
+    suite: LanguageSuite,
+    head: &str,
+    carrick_sha256: &str,
+    image_pin: &str,
+    total_manifest_rows: Option<usize>,
+) -> Result<RenderedArtifacts, SoftA64SuitesError> {
+    render_from_jsonl_for_backend(
+        jsonl_path,
+        SuiteBackend::SoftA64,
+        suite,
+        head,
+        carrick_sha256,
+        image_pin,
+        total_manifest_rows,
+    )
+}
+
+pub fn render_from_jsonl_for_backend(
+    jsonl_path: &Path,
+    backend: SuiteBackend,
     suite: LanguageSuite,
     head: &str,
     carrick_sha256: &str,
@@ -905,8 +1069,9 @@ pub fn render_from_jsonl(
     let mut markdown = String::new();
     let _ = writeln!(
         markdown,
-        "### {}, soft AArch64 (`{short_head}`)\n",
-        suite.display_name()
+        "### {}, {} (`{short_head}`)\n",
+        suite.display_name(),
+        backend.display_name()
     );
     let _ = writeln!(
         markdown,
@@ -918,8 +1083,9 @@ pub fn render_from_jsonl(
     );
     let _ = writeln!(
         markdown,
-        "| {}, soft AArch64 | `{short_head}` | {rows_with_verdict}/{total_rows} | {pass} | {fail_abort} | {timeout} | {capped} | {not_run} | {shard_crash} | {skip} |\n",
+        "| {}, {} | `{short_head}` | {rows_with_verdict}/{total_rows} | {pass} | {fail_abort} | {timeout} | {capped} | {not_run} | {shard_crash} | {skip} |\n",
         suite.display_name(),
+        backend.display_name(),
     );
     let _ = writeln!(markdown, "- **HEAD**: `{head}`");
     let _ = writeln!(markdown, "- **Carrick SHA-256**: `{carrick_sha256}`");
@@ -986,6 +1152,7 @@ pub fn render_from_jsonl(
     markdown.push_str(&table_rows);
 
     let summary = RenderedSummary {
+        backend: backend.as_str().to_string(),
         suite: suite.ecosystem().to_string(),
         head: head.to_string(),
         carrick_sha256: carrick_sha256.to_string(),
@@ -1021,8 +1188,9 @@ fn run_render_table(
     args: RenderTableArgs,
     writer: &mut dyn std::io::Write,
 ) -> Result<(), SoftA64SuitesError> {
-    let rendered = render_from_jsonl(
+    let rendered = render_from_jsonl_for_backend(
         &args.jsonl,
+        args.backend,
         args.suite,
         &args.head,
         &args.carrick_sha256,
@@ -1133,9 +1301,67 @@ mod tests {
         let rows: Vec<String> = (0..60).map(|i| format!("row-{i:02}")).collect();
         let synthetic_timings: BTreeMap<String, u64> =
             rows.iter().map(|r| (r.clone(), 10_000)).collect();
-        let (shards, expected_s) = plan_shard_count(&rows, &synthetic_timings, 1, MAX_AUTO_SHARDS);
+        let (shards, expected_s) = plan_shard_count(
+            &rows,
+            &synthetic_timings,
+            1,
+            MAX_AUTO_SHARDS,
+            ROW_SETUP_S,
+            SOFT_A64_DURATION_SCALE,
+        );
         assert_eq!(shards, 2);
         assert_eq!(expected_s, SHARD_SETUP_S + 30 * (ROW_SETUP_S + 10));
+    }
+
+    #[test]
+    fn plan_for_x86_backends_emits_amd64_platform_build_args_and_lanes() {
+        let manifest = repo_manifest();
+        let timings = repo_timings();
+
+        let kvm_go = build_plan_for_backend(
+            &manifest,
+            &timings,
+            SuiteBackend::KvmX86,
+            LanguageSuite::Go,
+            "",
+            None,
+        )
+        .expect("kvm-x86 go plan");
+        assert_eq!(kvm_go.backend, "kvm-x86");
+        assert_eq!(kvm_go.lane, "kvm-local");
+        assert_eq!(kvm_go.docker_platform, "linux/amd64");
+        assert_eq!(kvm_go.default_timeout_scale, "1.0");
+        assert_eq!(kvm_go.extra_build_args, "--build-arg GOARCH=amd64");
+        assert_eq!(kvm_go.shard_count, DEFAULT_GO_SHARDS);
+
+        let soft_cpy = build_plan_for_backend(
+            &manifest,
+            &timings,
+            SuiteBackend::SoftX86,
+            LanguageSuite::Cpython,
+            "",
+            None,
+        )
+        .expect("soft-x86 cpython plan");
+        assert_eq!(soft_cpy.backend, "soft-x86");
+        assert_eq!(soft_cpy.lane, "soft-x86");
+        assert_eq!(soft_cpy.docker_platform, "linux/amd64");
+        assert_eq!(soft_cpy.default_timeout_scale, "2.0");
+        assert_eq!(
+            soft_cpy.extra_build_args,
+            format!("--build-arg CPYTHON_BASE_DIGEST={CPYTHON_AMD64_BASE_DIGEST}")
+        );
+
+        let kvm_node = build_plan_for_backend(
+            &manifest,
+            &timings,
+            SuiteBackend::KvmX86,
+            LanguageSuite::Node,
+            "",
+            None,
+        )
+        .expect("kvm-x86 node plan");
+        assert_eq!(kvm_node.extra_build_args, "--build-arg NODE_PREBUILT=1");
     }
 
     #[test]

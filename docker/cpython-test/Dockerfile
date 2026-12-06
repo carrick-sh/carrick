@@ -17,10 +17,11 @@
 #         docker tag  cpython-test:3.12.13 localhost:5050/cpython-test:3.12.13
 #         docker push localhost:5050/cpython-test:3.12.13
 ARG CPYTHON_VERSION=3.12.13
-# The lane's oracle is canonical linux/arm64. Pin the architecture-specific
-# official image manifest as well as the version so a moving convenience tag
-# cannot silently change libc/userspace underneath the declared suites.
-FROM python:${CPYTHON_VERSION}@sha256:1cdca4a722dc7efb5f63c002a0bcf458e99cb1cbbe04d92493438f24642ba700
+# Default to the canonical linux/arm64 official image manifest so existing arm64
+# builds are byte-identical; x86_64 builds pass the pinned linux/amd64 digest
+# via `--build-arg CPYTHON_BASE_DIGEST=sha256:...`.
+ARG CPYTHON_BASE_DIGEST=sha256:1cdca4a722dc7efb5f63c002a0bcf458e99cb1cbbe04d92493438f24642ba700
+FROM python:${CPYTHON_VERSION}@${CPYTHON_BASE_DIGEST}
 
 ARG CPYTHON_VERSION
 
