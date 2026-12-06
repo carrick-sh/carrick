@@ -503,7 +503,7 @@ type IdleRootExit = (
 
 /// The authenticated execution EL1 publishes for `context`'s thread
 /// (`publish_identity`: task key = tid, thread generation = serial).
-fn exit_binding(context: &KernelContext) -> carrick_core_abi::ExecutionBinding {
+pub(super) fn exit_binding(context: &KernelContext) -> carrick_core_abi::ExecutionBinding {
     let key = context.thread().key();
     carrick_core_abi::ExecutionBinding {
         task: carrick_core_abi::EntryTaskKey::from_raw(
@@ -1933,7 +1933,7 @@ fn hvpatch_quantum_borrows_a_fresh_injected_engine_at_every_boundary() {
     assert!(completion.is_finished());
 }
 
-fn sibling(kernel: &Arc<Kernel>, parent: &KernelContext, host_tid: i32) -> KernelContext {
+pub(super) fn sibling(kernel: &Arc<Kernel>, parent: &KernelContext, host_tid: i32) -> KernelContext {
     let plan = ClonePlan::from_flags(
         LinuxCloneFlags::THREAD | LinuxCloneFlags::SIGHAND | LinuxCloneFlags::VM,
     )
@@ -1975,7 +1975,7 @@ fn process_child(
 }
 
 /// A `CLONE_VM | CLONE_VFORK` child: another process sharing `parent`'s MM.
-fn vfork_child(kernel: &Arc<Kernel>, parent: &KernelContext, host_tid: i32) -> KernelContext {
+pub(super) fn vfork_child(kernel: &Arc<Kernel>, parent: &KernelContext, host_tid: i32) -> KernelContext {
     kernel
         .reserve_fork(
             parent,
@@ -3876,7 +3876,7 @@ fn dormant_root_submission_rejects_a_process_child_authority_shape() {
     );
 }
 
-fn enqueue_root(
+pub(super) fn enqueue_root(
     scheduler: &Arc<Scheduler>,
     context: &KernelContext,
     generation: ExecutionGeneration,
@@ -3891,7 +3891,7 @@ fn enqueue_root(
 }
 
 // Pool tests choose their CPU topology independently of the host and env.
-fn single_cpu_scheduler(kernel: Arc<Kernel>) -> Scheduler {
+pub(super) fn single_cpu_scheduler(kernel: Arc<Kernel>) -> Scheduler {
     Scheduler::new_with_policy(kernel, Arc::new(GuestCpuPolicy::new(1)))
 }
 

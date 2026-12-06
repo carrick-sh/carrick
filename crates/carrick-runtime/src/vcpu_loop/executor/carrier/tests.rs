@@ -16,11 +16,18 @@ use carrick_kernel::kernel::continuation::test_support::{bootstrap, publish};
 use carrick_kernel::kernel::objects::{
     ExecutionGeneration, ExecutorId, MigratableTaskState, ThreadExecutionLease, ThreadKey,
 };
+use carrick_kernel::kernel::scheduler::CpuAffinity;
 use carrick_kernel::kernel::{KernelContext, Scheduler};
 
 use super::super::binding::TaskLoadIdentity;
 use super::super::settlement::RunnableTask;
-use super::super::{ExecutorExit, ExecutorSubmissionContext, PersistentExecutor};
+use super::super::tests::{
+    enqueue_root, exit_binding, sibling, single_cpu_scheduler, vfork_child,
+};
+use super::super::{
+    ExecutorExit, ExecutorSubmissionContext, IdleRootExit, PendingNativeService,
+    PersistentExecutor, ReceiptLog, WorkerKick, next_runnable,
+};
 use super::{
     CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
     Lane, LoadedOwner, LoadedStop,
@@ -55,6 +62,11 @@ enum Event {
         task: ProbeTask,
     },
     Commit(u64),
+    /// The idle peer was entered: the lane refuses that entry without the
+    /// armed kick it hands the seat.
+    IdleEntered,
+    /// The pool finished a parked native service with this kernel.
+    NativeFinished(usize),
 }
 
 type Log = Arc<Mutex<Vec<Event>>>;
@@ -142,6 +154,34 @@ struct ProbeSeat {
     refused_asid: Option<AsidGeneration>,
     /// Whether the hardware lost the loaded task's identity.
     hardware_drifted: bool,
+    /// The EL1 zone slot this seat leases.
+    zone: Option<carrick_el1_abi::SlotId>,
+    /// What the next idle entry stops on; an unscripted entry is an error.
+    idle: Option<ProbeIdle>,
+}
+
+/// What an idle entry of the probe seat stopped on.
+enum ProbeIdle {
+    Idle,
+    Service,
+    RootExit(
+        carrick_sched_core::process::TerminationStatus,
+        carrick_core_abi::ExecutionBinding,
+    ),
+}
+
+/// A parked native service: it records the kernel the pool finished it with.
+#[derive(Debug)]
+struct ProbeNative(Log);
+
+impl PendingNativeService for ProbeNative {
+    fn finish(self: Box<Self>, kernel: &carrick_kernel::kernel::Kernel) -> Result<(), TrapError> {
+        record(
+            &self.0,
+            Event::NativeFinished(core::ptr::from_ref(kernel).addr()),
+        );
+        Ok(())
+    }
 }
 
 struct ProbeSeats;
@@ -165,7 +205,7 @@ impl CarrierSeat for ProbeSeat {
     type Cpu = ProbeCpu;
     type Factory = ProbeSeats;
     type Stopped = ();
-    type IdleStopped = ();
+    type IdleStopped = ProbeIdle;
 
     fn physical_slot(&self) -> Option<CpuId> {
         None
@@ -193,13 +233,17 @@ impl CarrierSeat for ProbeSeat {
         Ok(())
     }
     fn is_idle_peer_slot(&self) -> bool {
-        false
+        self.zone.is_some()
     }
     fn arm_idle_kick(&mut self, kick: &ProbeKick) -> Result<ArmedKick<ProbeCpu>, TrapError> {
         ArmedKick::arm(&mut self.cpu, kick)
     }
-    fn run_idle_peer(&mut self, _: &ArmedKick<ProbeCpu>) -> Result<(), TrapError> {
-        no_guest()
+    fn run_idle_peer(&mut self, _: &ArmedKick<ProbeCpu>) -> Result<ProbeIdle, TrapError> {
+        record(&self.log, Event::IdleEntered);
+        self.idle.take().map_or_else(no_guest, Ok)
+    }
+    fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
+        self.zone
     }
 
     fn note_bound_cpu(&mut self, cpu: Option<u32>) {
@@ -354,10 +398,28 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
     }
     fn service_idle_stop(
         &mut self,
-        _: &mut Lane<ProbeSeat, ProbeBinding>,
-        (): (),
+        lane: &mut Lane<ProbeSeat, ProbeBinding>,
+        stopped: ProbeIdle,
     ) -> Result<IdleStop, TrapError> {
-        no_guest()
+        match stopped {
+            ProbeIdle::Idle => Ok(IdleStop::Idle),
+            ProbeIdle::Service => Ok(IdleStop::Service(Box::new(ProbeNative(Arc::clone(
+                &lane.seat().log,
+            ))))),
+            ProbeIdle::RootExit(status, binding) => {
+                let slot = lane.seat().zone_slot().ok_or_else(|| {
+                    TrapError::Hypervisor("a root exit crosses on a zone slot".into())
+                })?;
+                // The production constructor: the crossing's slot gives up
+                // the exiting space EL1 left installed on it.
+                Ok(IdleStop::RootExit(IdleRootExit::settle(
+                    slot,
+                    status,
+                    binding,
+                    || Ok(()),
+                )?))
+            }
+        }
     }
     fn retarget_loaded_exec(
         &mut self,
@@ -402,14 +464,38 @@ fn probe(pid: i32) -> Probe {
         log: Arc::clone(&log),
         loaded: Mutex::new(None),
     });
+    let (executor, receiver) = executor_on(Arc::new(Scheduler::new(kernel)), &log, None, None);
+    Probe {
+        executor,
+        binding,
+        context,
+        lease,
+        log,
+        _completed: receiver,
+    }
+}
+
+/// The production executor over a probe seat that leases `zone` and whose
+/// next idle entry stops on `idle`.
+fn executor_on(
+    scheduler: Arc<Scheduler>,
+    log: &Log,
+    zone: Option<carrick_el1_abi::SlotId>,
+    idle: Option<ProbeIdle>,
+) -> (
+    CarrierExecutor<ProbeSeat, ProbeBinding>,
+    mpsc::Receiver<Result<(), String>>,
+) {
     let (completed, receiver) = mpsc::channel();
     let executor = CarrierExecutor {
         lane: Lane {
             seat: ProbeSeat {
                 cpu: ProbeCpu(ArmCell::new()),
-                log: Arc::clone(&log),
+                log: Arc::clone(log),
                 refused_asid: None,
                 hardware_drifted: false,
+                zone,
+                idle,
             },
             idle_kick: ProbeKick,
             idle_armed: None,
@@ -419,7 +505,7 @@ fn probe(pid: i32) -> Probe {
             total_exits: Arc::new(AtomicUsize::new(0)),
             max_loaded_exits: usize::MAX,
             max_idle_exits: usize::MAX,
-            scheduler: Arc::new(Scheduler::new(kernel)),
+            scheduler,
             binding: None,
             task: None,
             loaded_generation: None,
@@ -431,14 +517,7 @@ fn probe(pid: i32) -> Probe {
         },
         service: ProbeService,
     };
-    Probe {
-        executor,
-        binding,
-        context,
-        lease,
-        log,
-        _completed: receiver,
-    }
+    (executor, receiver)
 }
 
 fn load(probe: &mut Probe) {
@@ -620,4 +699,255 @@ fn loaded_owner_refuses_a_task_identity_that_differs_only_in_its_top_bit() {
             .is_err()
     );
     assert!(owner.admit(thread, generation, None).is_err());
+}
+
+/// Publish one EL1 zone for this test and drive its slot 0, as the pool
+/// finds it: binds `$zone` and `$slot`.
+macro_rules! test_zone {
+    ($zone:ident, $slot:ident) => {
+        let region = carrick_test_support::TestEl1Region::zeroed();
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
+        let $zone = carrick_el1_abi::zone_tables().expect("the published zone");
+        let $slot = carrick_el1_abi::SlotId::new(0);
+        $zone.drive($slot, 1, &carrick_sched_core::OwedPasses::new());
+        $zone.publish_slot($slot, 0, Some(0), 0, &carrick_sched_core::OwedPasses::new());
+    };
+}
+
+fn worker_kick() -> Arc<WorkerKick> {
+    Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default())))
+}
+
+/// A zone seat's executor is its slot's driver in the pool: work the
+/// scheduler publishes to the zone between the pool's scan and its idle
+/// enrollment is claimed by the pool's last probe, the idle peer is not
+/// entered, and the arm taken for that entry is dropped again.
+#[test]
+fn zone_seat_claims_zone_work_published_between_the_scan_and_the_idle_enrollment() {
+    test_zone!(zone, slot);
+    let (kernel, a) = bootstrap(23_590);
+    a.thread()
+        .set_affinity(CpuAffinity::all(1));
+    let partner = sibling(&kernel, &a, 23_591);
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let destination = scheduler.register_executor(kick.clone()).unwrap();
+    let origin = scheduler.register_executor(worker_kick()).unwrap();
+    let partner_authority = enqueue_root(&scheduler, &partner, publish(&partner, 0x7201));
+    scheduler
+        .settle_blocked(
+            scheduler.take(&origin).unwrap(),
+            carrick_kernel::kernel::objects::BlockedReason::HostWait,
+        )
+        .unwrap();
+    let generation = publish(&a, 0x7202);
+    let control = a.thread().control_slot();
+    // SAFETY: this exact live control is mapped directly in the host fixture.
+    unsafe {
+        control.publish_affinity_aliases(carrick_guest_arch::GuestVa::new(
+            core::ptr::from_ref(control).expose_provenance() as u64,
+        ));
+    }
+    let log = Log::default();
+    let (mut executor, _completed) = executor_on(Arc::clone(&scheduler), &log, Some(slot), None);
+    let publisher = Arc::clone(&scheduler);
+    let publish_origin = origin.clone();
+    let key = a.thread().key();
+    kick.install_before_guest_idle(move || {
+        assert_eq!(zone.slot(slot).queued(), 0, "the first scan saw no work");
+        publisher.make_runnable(key).unwrap();
+        assert_eq!(zone.slot(slot).queued(), 1, "the publication is zone-held");
+        assert!(
+            publisher.try_take(&publish_origin).unwrap().is_none(),
+            "the host queue cannot find the zone-held row"
+        );
+    });
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let next = next_runnable(&scheduler, &mut executor, &destination, &kick)
+            .unwrap_or_else(|_| panic!("next runnable"));
+        assert!(
+            !taken(&log).contains(&Event::IdleEntered),
+            "the zone seat slept with zone work published before its enrollment"
+        );
+        let running = next.expect("the last probe claims the zone-held work");
+        assert_eq!(running.thread_key(), a.thread().key());
+        assert_eq!(running.generation(), generation);
+        assert_eq!(zone.slot(slot).queued(), 0);
+        assert!(
+            executor.lane.idle_armed.is_none(),
+            "a probe that takes work drops the idle arm"
+        );
+        scheduler.settle_exited(running).unwrap();
+    });
+    executor.destroy().unwrap();
+    scheduler.unregister_executor(&destination).unwrap();
+    scheduler.unregister_executor(&origin).unwrap();
+    drop(partner_authority);
+}
+
+/// With nothing to run, the pool enters the zone seat's idle peer, armed: the
+/// lane refuses that entry without the arm. A stop that settles idle sends
+/// the pool round its loop, and the arm does not outlive the wait.
+#[test]
+fn zone_seat_idle_entry_is_armed_and_settles_idle() {
+    test_zone!(zone, slot);
+    let (kernel, _root) = bootstrap(23_592);
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let registration = scheduler.register_executor(kick.clone()).unwrap();
+    let log = Log::default();
+    let (mut executor, _completed) = executor_on(
+        Arc::clone(&scheduler),
+        &log,
+        Some(slot),
+        Some(ProbeIdle::Idle),
+    );
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let next = next_runnable(&scheduler, &mut executor, &registration, &kick);
+        assert!(
+            matches!(next, Ok(None)),
+            "an idle stop sends the pool round its loop: {:?}",
+            next.as_ref().err().map(|_| "refused")
+        );
+    });
+    assert_eq!(
+        taken(&log),
+        [
+            Event::BoundCpu(registration.bound_cpu().map(|cpu| cpu.as_u32())),
+            Event::IdleEntered
+        ],
+        "the idle peer was entered once, after the pool noted its CPU"
+    );
+    assert!(
+        executor.lane.idle_armed.is_none(),
+        "the idle arm does not outlive the guest wait"
+    );
+    executor.destroy().unwrap();
+    scheduler.unregister_executor(&registration).unwrap();
+}
+
+/// An idle entry that stops on a parked native service hands it to the pool,
+/// which finishes it once with the scheduler's kernel.
+#[test]
+fn zone_seat_idle_service_is_finished_by_the_pool_with_the_schedulers_kernel() {
+    test_zone!(zone, slot);
+    let (kernel, _root) = bootstrap(23_593);
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let registration = scheduler.register_executor(kick.clone()).unwrap();
+    let log = Log::default();
+    let (mut executor, _completed) = executor_on(
+        Arc::clone(&scheduler),
+        &log,
+        Some(slot),
+        Some(ProbeIdle::Service),
+    );
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let next = next_runnable(&scheduler, &mut executor, &registration, &kick);
+        assert!(matches!(next, Ok(None)), "a finished service is not a task");
+    });
+    let finished: Vec<_> = taken(&log)
+        .into_iter()
+        .filter(|event| matches!(event, Event::NativeFinished(_)))
+        .collect();
+    assert_eq!(
+        finished,
+        [Event::NativeFinished(
+            core::ptr::from_ref(scheduler.kernel().as_ref()).addr()
+        )],
+        "the pool finishes the seat's service once, with its own kernel"
+    );
+    executor.destroy().unwrap();
+    scheduler.unregister_executor(&registration).unwrap();
+}
+
+/// A root exit that crosses on the idle zone seat reaches the pool, which
+/// hands the terminal to the exact exiting thread and keeps serving. A vfork
+/// child that shares the exiting MM is a second live process: it is not
+/// woken and owes no terminal.
+#[test]
+fn zone_seat_idle_root_exit_hands_the_terminal_to_the_exact_exiting_thread() {
+    use carrick_kernel::kernel::objects::{BlockedReason, ThreadExecutionState};
+    test_zone!(zone, slot);
+    let (kernel, root) = bootstrap(23_594);
+    root.thread()
+        .set_affinity(CpuAffinity::all(1));
+    let child = vfork_child(&kernel, &root, 23_597);
+    child
+        .thread()
+        .set_affinity(CpuAffinity::all(1));
+    assert_eq!(child.shared().mm().id(), root.shared().mm().id());
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let idle = scheduler.register_executor(kick.clone()).unwrap();
+    // Both processes park on the host.
+    let _root_authority = enqueue_root(&scheduler, &root, publish(&root, 0x7203));
+    scheduler
+        .settle_blocked(scheduler.take(&idle).unwrap(), BlockedReason::HostWait)
+        .unwrap();
+    let _child_authority = enqueue_root(&scheduler, &child, publish(&child, 0x7204));
+    scheduler
+        .settle_blocked(scheduler.take(&idle).unwrap(), BlockedReason::HostWait)
+        .unwrap();
+    // EL1 installed the exiting space on the idle vCPU, then crossed.
+    zone.occupancy
+        .install(
+            carrick_sched_core::ExecutionSlot::zone(slot),
+            root.shared().mm().id().address_space(),
+        )
+        .unwrap();
+    let status = carrick_sched_core::process::TerminationStatus::signaled(11, true);
+    let log = Log::default();
+    let (mut executor, _completed) = executor_on(
+        Arc::clone(&scheduler),
+        &log,
+        Some(slot),
+        Some(ProbeIdle::RootExit(status, exit_binding(&root))),
+    );
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let next = next_runnable(&scheduler, &mut executor, &idle, &kick);
+        assert!(
+            matches!(next, Ok(None)),
+            "the idle executor survives the crossing and keeps serving: {:?}",
+            next.as_ref().err().map(|_| "fatal")
+        );
+        assert!(
+            matches!(
+                root.thread().execution_state(),
+                ThreadExecutionState::Runnable { .. }
+            ),
+            "the exiting thread is woken to take its terminal"
+        );
+        assert!(
+            matches!(
+                child.thread().execution_state(),
+                ThreadExecutionState::Blocked { .. }
+            ),
+            "the vfork child sharing the MM is not woken"
+        );
+        assert_eq!(
+            zone.installed_space(slot),
+            0,
+            "the crossing's slot no longer names the exiting space"
+        );
+    });
+    let (root_key, child_key) = (root.thread().key(), child.thread().key());
+    assert_eq!(
+        root.task().take_native_root_exit_for(child_key),
+        None,
+        "only the exact exiting thread takes the terminal"
+    );
+    assert_eq!(child.task().take_native_root_exit_for(child_key), None);
+    assert_eq!(
+        root.task().take_native_root_exit_for(root_key),
+        Some(status),
+        "the exiting thread's task carries the crossing's status"
+    );
+    assert_eq!(
+        root.task().take_native_root_exit_for(root_key),
+        None,
+        "the process crosses its terminal once"
+    );
+    executor.destroy().unwrap();
 }

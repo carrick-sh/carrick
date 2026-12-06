@@ -39,8 +39,8 @@ use carrick_kernel::kernel::{KernelContext, Scheduler};
 
 use super::{
     ExactHardwareKick, ExecutorCpuReceipt, ExecutorExit, ExecutorSaveError,
-    ExecutorSubmissionContext, GuestIdleExit, LoadedExecRetarget, PersistentExecutor,
-    PersistentExecutorFactory, PersistentTaskBinding, RunnableTask, SavedRunnable, SettledIdleSlot,
+    ExecutorSubmissionContext, GuestIdleExit, IdleRootExit, LoadedExecRetarget,
+    PendingNativeService, PersistentExecutor, PersistentExecutorFactory, PersistentTaskBinding, RunnableTask, SavedRunnable, SettledIdleSlot,
 };
 
 pub(crate) mod aarch64;
@@ -142,6 +142,15 @@ pub(crate) trait CarrierSeat: Send + Sized + 'static {
     ) -> Result<(), TrapError> {
         Ok(())
     }
+
+    /// The EL1 zone slot this seat's CPU leases, if its guest schedules
+    /// threads itself. The pool then waits for work in that slot's guest
+    /// scheduler ([`Self::run_idle_peer`]) instead of on the host run queue,
+    /// so a seat that names a slot is an idle peer
+    /// ([`Self::is_idle_peer_slot`]). The default seat leases none.
+    fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
+        None
+    }
 }
 
 /// The ISA half of a task binding: its identity and its register image.
@@ -196,6 +205,13 @@ pub(crate) enum IdleStop {
     Idle,
     /// The idle peer leaves the guest wait.
     Unsupported,
+    /// The idle entry stopped on a parked native continuation. The pool
+    /// finishes it with the scheduler's kernel; the seat keeps no task.
+    Service(Box<dyn PendingNativeService>),
+    /// The in-ring owner crossed its root exit on this idle seat. The value
+    /// is the settled crossing ([`IdleRootExit::settle`] is its only
+    /// constructor); the pool hands the terminal to the exiting thread.
+    RootExit(IdleRootExit),
 }
 
 /// What a stopped guest entry means on one ISA, and the host work it needs.
@@ -813,6 +829,8 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
                 self.zone_slot(),
             )?)),
             IdleStop::Unsupported => Ok(GuestIdleExit::Unsupported),
+            IdleStop::Service(service) => Ok(GuestIdleExit::Service(service)),
+            IdleStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),
         }
     }
 }
@@ -1029,6 +1047,10 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
     fn wait_in_guest(&mut self) -> Result<GuestIdleExit, TrapError> {
         let result = self.run_idle_lane();
         self.settle_lane(result)
+    }
+
+    fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
+        self.lane.seat.zone_slot()
     }
 }
 

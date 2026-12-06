@@ -1854,15 +1854,31 @@ fn next_runnable<F: PersistentExecutor>(
     // reaches this wait or published its work before the scan. A worker's
     // creation-time hardware handle may name an already relinquished mailbox.
     let idle_wait = kick.enter_guest_idle(GuestIdleTarget::Zone(slot));
-    if let ZoneProbe::Consumed(taken) = probe_zone_runnable(scheduler, zone, slot, registration)? {
-        return Ok(taken);
+    // Arm the idle entry before the last probe, as the physical idle lane
+    // above does: a kick sent after the probe then finds the entry armed. A
+    // backend whose zone entry takes no armed kick has nothing to arm.
+    if let Err(error) = backend.arm_guest_idle() {
+        return Err(NextError::Fatal(error.to_string()));
+    }
+    match probe_zone_runnable(scheduler, zone, slot, registration) {
+        Ok(ZoneProbe::Empty) => {}
+        Ok(ZoneProbe::Consumed(taken)) => {
+            backend.disarm_guest_idle();
+            return Ok(taken);
+        }
+        Err(error) => {
+            backend.disarm_guest_idle();
+            return Err(error);
+        }
     }
     if kick.is_shutdown_interrupted() {
+        backend.disarm_guest_idle();
         drop(idle_wait);
         return Ok(Some(scheduler.take(registration)?));
     }
     backend.note_bound_cpu(registration.bound_cpu().map(|cpu| cpu.as_u32()));
     let waited = backend.wait_in_guest();
+    backend.disarm_guest_idle();
     drop(idle_wait);
     match waited.map_err(NextError::from_idle_error)? {
         GuestIdleExit::Idle(_settled) => Ok(None),
