@@ -4616,11 +4616,12 @@ impl<I: CarrierCpuIo, M: CarrierMemoryIo> super::ProductionCpuLease<I, M> {
                     custody.file_supply_request(&StoppedCpuLease { cpu, io })
                 })?
             } else {
+                // The idle peer stopped here is this lease's own CPU, any
+                // non-boot CPU of the topology (#3680): its task, binding
+                // and grant lane are read beside its own CR3, never CPU 1's.
+                let cpu = self.idle_peer_cpu()?;
                 self.cpu.with_idle_peer_io(|io| {
-                    custody.file_supply_request(&StoppedCpuLease {
-                        cpu: carrick_guest_arch::CpuId::new(1),
-                        io,
-                    })
+                    custody.file_supply_request(&StoppedCpuLease { cpu, io })
                 })?
             }
         };
