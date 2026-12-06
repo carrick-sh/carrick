@@ -1559,6 +1559,8 @@ pub struct FakeCpu {
     /// WFIs executed; a `WFI` with nothing to end it fails the test
     /// instead of hanging.
     pub wfis: u64,
+    /// Idle polls executed ([`ThreadCpu::spin`]).
+    pub spins: u64,
     /// Coordinate a host publication after the idle slot entered WFI state.
     pub idle_gate: Option<std::sync::Arc<std::sync::Barrier>>,
     pub mpidr: u64,
@@ -1589,6 +1591,7 @@ impl Default for FakeCpu {
             pending: std::collections::VecDeque::new(),
             sgis: std::vec::Vec::new(),
             wfis: 0,
+            spins: 0,
             idle_gate: None,
             mpidr: 0x8000_0003,
             skip_fpsimd: false,
@@ -1725,6 +1728,7 @@ impl ThreadCpu for FakeCpu {
     }
 
     fn spin(&mut self) {
+        self.spins += 1;
         self.now += self.spin_ticks;
     }
 

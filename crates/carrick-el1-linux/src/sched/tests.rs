@@ -563,6 +563,15 @@ fn an_idle_vcpu_parks_in_wfi_after_its_spin() {
     let start = cpu.now;
     assert_eq!(serve(&mut frame, &task, &zone, &mut cpu), SWITCHED);
     assert!(cpu.wfis >= 1, "the idle vCPU parked in WFI");
+    // The pass polls for the whole idle spin before its first WFI: a waker
+    // of a polling slot sends no SGI, so a pass that slept at once would pay
+    // a host wakeup for every imminent handoff.
+    let spin_ticks = cpu.freq * carrick_sched_core::IDLE_SPIN_NS / 1_000_000_000;
+    assert!(
+        cpu.spins >= spin_ticks / cpu.spin_ticks,
+        "the vCPU polled {} times before WFI, fewer than its {spin_ticks}-tick spin",
+        cpu.spins
+    );
     assert!(
         cpu.now - start >= cpu.freq / 1000 * 5,
         "it slept until the 5 ms deadline"
@@ -625,6 +634,106 @@ fn host_service_posted_at_idle_boundary_does_not_sleep_in_wfi() {
     });
     assert_eq!(cpu.wfis, 0, "owed service cannot sleep behind a lost kick");
     assert_eq!(zone.runnable_head(SLOT), Some(service));
+}
+
+/// #3053, #3061 S2a on ARM's production entry (`Sched::idle`): the host
+/// publishes work on this vCPU's task after the slot is IdleWfi, with no
+/// kick that survives to the WFI (the vCPU was stopped in a crossing). Only
+/// the durable pending-work word announces it: the pass's final recheck
+/// reads it after the publication, so the vCPU leaves for its host instead
+/// of sleeping.
+#[test]
+fn host_work_published_at_the_idle_boundary_does_not_sleep_in_wfi() {
+    let zone = zone();
+    let word = AtomicU32::new(0);
+    let uaddr = word.as_ptr() as u64;
+    let task = task_for(101);
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let publisher_gate = gate.clone();
+    let (mut frame, mut cpu) = live(0xA, uaddr, FUTEX_WAIT_PRIVATE, 0);
+    cpu.idle_gate = Some(gate);
+    std::thread::scope(|scope| {
+        let (zone, task) = (&zone, &task);
+        let publisher = scope.spawn(move || {
+            publisher_gate.wait();
+            assert_eq!(
+                zone.slot(SLOT).state(),
+                carrick_sched_core::SlotState::IdleWfi,
+                "the work is published past the IdleWfi publication"
+            );
+            task.linux.mark_pending_host_work();
+            publisher_gate.wait();
+        });
+        let result = serve(&mut frame, task, zone, &mut cpu);
+        publisher.join().unwrap();
+        assert_eq!(result, Some(Served::Idle));
+    });
+    assert_eq!(cpu.wfis, 0, "host work cannot sleep behind a lost kick");
+    assert!(
+        cpu.pending.is_empty() && cpu.sgis.is_empty(),
+        "no vector announced it"
+    );
+}
+
+/// The affinity exit at the idle boundary (ARM's own reason to stay awake):
+/// the loaded authority narrows to exclude this vCPU's CPU after the slot is
+/// IdleWfi. No vector announces it; the pass's final recheck refuses the
+/// sleep, and the next pass leaves for the host executor, which moves the
+/// thread.
+#[test]
+fn an_affinity_that_excludes_the_cpu_at_the_idle_boundary_does_not_sleep_in_wfi() {
+    use carrick_sched_core::affinity::{AffinityAuthority, AffinityNotification, AffinityNotifier};
+    struct NoResidency;
+    impl AffinityNotifier for NoResidency {
+        fn notify(&mut self, _: AffinityNotification) {}
+    }
+    const LOADED: SlotId = SlotId::new(4);
+    let zone = zone();
+    let authority = AffinityAuthority::new();
+    authority.initialize(3);
+    // SAFETY: this fixture pins the authority until the zone is dropped.
+    let source = unsafe { carrick_sched_core::AffinitySource::from_authority(&authority) };
+    let word = AtomicU32::new(0);
+    let address = word.as_ptr() as u64;
+    host_publish(&zone, LOADED, MM, Some(1), 3);
+    zone.publish_slot_with_affinity(
+        LOADED,
+        MM,
+        Some(1),
+        source,
+        &carrick_sched_core::OwedPasses::new(),
+    );
+    zone.enter_guest(LOADED);
+    let loaded = task_for(202);
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let publisher_gate = gate.clone();
+    let (mut frame, mut cpu) = live(0xB, address, FUTEX_WAIT_PRIVATE, 0);
+    frame.slot = u64::from(LOADED.raw());
+    cpu.idle_gate = Some(gate);
+    std::thread::scope(|scope| {
+        let (zone, authority) = (&zone, &authority);
+        let publisher = scope.spawn(move || {
+            publisher_gate.wait();
+            assert_eq!(
+                zone.slot(LOADED).state(),
+                carrick_sched_core::SlotState::IdleWfi,
+                "the affinity narrows past the IdleWfi publication"
+            );
+            assert!(!zone.slot(LOADED).affinity_excludes_cpu());
+            // Narrow the loaded authority while its executor stays on CPU 1.
+            authority.change(1, &mut NoResidency);
+            assert!(zone.slot(LOADED).affinity_excludes_cpu());
+            publisher_gate.wait();
+        });
+        let result = serve_on(LOADED, &mut frame, &loaded, zone, &mut cpu, counters());
+        publisher.join().unwrap();
+        assert_eq!(result, Some(Served::Idle));
+    });
+    assert_eq!(cpu.wfis, 0, "an excluded vCPU cannot sleep on its thread");
+    assert!(
+        !loaded.linux.has_pending_host_work(),
+        "the affinity alone ended the idle"
+    );
 }
 
 fn libc_timespec(secs: u64, nanos: u64) -> [u64; 2] {
