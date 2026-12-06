@@ -646,7 +646,7 @@ esac
     passed(run("good"));
     let calls = fs::read_to_string(&log).unwrap();
     let lines: Vec<_> = calls.lines().collect();
-    assert_eq!(lines.len(), 8, "{calls}");
+    assert_eq!(lines.len(), 9, "{calls}");
     assert_eq!(
         lines[0],
         "clippy -p carrick-cli --no-default-features --features syscall-shim,platform-linux --all-targets --keep-going -- -D warnings"
@@ -682,6 +682,12 @@ esac
     assert_eq!(
         lines[7],
         "clippy -p carrick-embed --no-default-features --features syscall-shim,platform-linux --lib --bins --examples --keep-going -- -D warnings"
+    );
+    // carrick-runtime's host-globals lint (#3674): its own configuration and
+    // an explicit deny, because the workspace allows disallowed_methods.
+    assert_eq!(
+        lines[8],
+        "clippy -p carrick-runtime --no-default-features --features platform-linux --lib --profile test --no-deps -- -D warnings -D clippy::disallowed_methods"
     );
     for mode in ["failed", "empty", "missing"] {
         fs::write(&log, "").unwrap();
