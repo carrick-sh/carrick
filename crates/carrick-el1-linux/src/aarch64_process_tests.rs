@@ -5010,7 +5010,7 @@ fn park_a_sibling_fork_owing_its_abort(fixture: &'static Fixture) -> ParkedOwedF
             .zone
             .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
             .unwrap()
-            .record,
+            .record(),
         record.id
     );
     fixture
@@ -5035,7 +5035,11 @@ fn park_a_sibling_fork_owing_its_abort(fixture: &'static Fixture) -> ParkedOwedF
         let index = zone.spaces.find(1).unwrap();
         let access = owner.space_access(0).unwrap();
         let editor = access
-            .try_begin_edit(index, 1, NonZeroU64::new(9).unwrap())
+            .try_begin_edit(
+                index,
+                1,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
             .expect("the parent's editor is free once the child is published");
         held_tx.send(()).unwrap();
         release_rx.recv().unwrap();
@@ -5169,7 +5173,7 @@ fn resume_the_parked_sibling(
         .zone
         .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
         .unwrap();
-    assert_eq!(selected.record, record.id);
+    assert_eq!(selected.record(), record.id);
     if fixture.zone.installed_space(fixture.slot) != fixture.address.mm.raw().get() {
         fixture
             .zone
@@ -5189,7 +5193,7 @@ fn resume_the_parked_sibling(
         registry(),
         source,
         &fixture.task,
-        selected.record,
+        selected.record(),
         &mut service,
     );
     (service, resumed, stock_before, counters)
@@ -5250,7 +5254,11 @@ fn a_fork_abort_that_meets_the_parents_editor_held_reruns_through_fork_owned() {
         let index = zone.spaces.find(1).unwrap();
         let access = owner.space_access(0).unwrap();
         let editor = access
-            .try_begin_edit(index, 1, NonZeroU64::new(9).unwrap())
+            .try_begin_edit(
+                index,
+                1,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
             .expect("the parent's editor is free once the child is published");
         held_tx.send(()).unwrap();
         release_rx.recv().unwrap();
@@ -5449,7 +5457,11 @@ fn an_owed_fork_abort_naming_another_parent_is_fatal_through_fork_owned() {
         let index = zone.spaces.find(1).unwrap();
         let access = owner.space_access(0).unwrap();
         let editor = access
-            .try_begin_edit(index, 1, NonZeroU64::new(9).unwrap())
+            .try_begin_edit(
+                index,
+                1,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
             .expect("the parent's editor is free once the child is published");
         held_tx.send(()).unwrap();
         release_rx.recv().unwrap();
