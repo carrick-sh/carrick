@@ -305,6 +305,16 @@
       "from": "carrick_vmm_hvf::trap::sparse_materialization::ImportDescriptorUndo::rollback",
       "to": "carrick_aarch64::sparse_materialization::ImportDescriptorUndo<B>::rollback_inner",
       "issue": 3500
+    },
+    {
+      "from": "carrick_runtime::vcpu_loop::continuation::quantum::HvpatchTaskBinding::cow_invalidation_observer",
+      "to": "carrick_runtime::vcpu_loop::executor::carrier::aarch64::Aarch64LoadIdentity::cow_invalidation_observer",
+      "issue": 3631
+    },
+    {
+      "from": "carrick_runtime::vcpu_loop::continuation::quantum::HvpatchTaskBinding::service_pending_cow_invalidation",
+      "to": "carrick_runtime::vcpu_loop::executor::carrier::aarch64::Aarch64LoadIdentity::service_pending_cow_invalidation",
+      "issue": 3631
     }
   ],
   "authority_debt_admissions": [
