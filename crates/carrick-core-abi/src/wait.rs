@@ -371,6 +371,31 @@ impl ObjectParkRequest {
         Self::new(key, snapshot.observed(), operation, deadline)
     }
 
+    /// Explicit owner-entry front door for an already-authenticated locked
+    /// snapshot (such as [`PortalWaitEnrollment::observed_snapshot`]).
+    /// Raw snapshots cannot bypass that authority.
+    /// ```compile_fail,E0308
+    /// use carrick_core_abi::wait::ObjectParkRequest;
+    /// use carrick_sched_core::object_wait::{ObjectWaitKey, ObjectWaitSnapshot, OperationToken, OwnerEntry};
+    /// fn forge(key: ObjectWaitKey, snapshot: ObjectWaitSnapshot, op: OperationToken) {
+    ///     let _ = ObjectParkRequest::owner_from_locked_snapshot(key, snapshot, op, OwnerEntry::Syscall);
+    /// }
+    /// ```
+    pub const fn owner_from_locked_snapshot(
+        key: ObjectWaitKey,
+        snapshot: carrick_sched_core::object_wait::ObjectStateSnapshot,
+        operation: OperationToken,
+        entry: carrick_sched_core::object_wait::OwnerEntry,
+    ) -> Self {
+        Self {
+            key,
+            snapshot: Some(snapshot.observed()),
+            owner_entry: Some(entry),
+            operation,
+            deadline: None,
+        }
+    }
+
     const fn new(
         key: ObjectWaitKey,
         snapshot: ObjectWaitSnapshot,

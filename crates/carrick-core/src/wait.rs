@@ -163,9 +163,14 @@ where
     }
     let deadline_ticks = request.deadline.unwrap_or_default();
     let parked = match owner_entry {
-        Some(entry) => {
-            guard.park_owner_until(snapshot, record, request.operation, deadline_ticks, entry)
-        }
+        Some(entry) => guard.park_owner_rechecked(
+            snapshot,
+            record,
+            request.operation,
+            deadline_ticks,
+            entry,
+            still_blocked,
+        ),
         None if recheck => guard.park_rechecked(snapshot, record, request.operation, still_blocked),
         None => guard.park_until(snapshot, record, request.operation, deadline_ticks),
     };

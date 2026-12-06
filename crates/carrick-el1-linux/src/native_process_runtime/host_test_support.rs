@@ -18346,3 +18346,346 @@ fn native_exec_contended_owed_fork_abort_reruns_and_adopts_successor() {
         "exec's owed fork abort must free the unpublished child's closed space"
     );
 }
+
+/// #3250: `OwnerWait` contention while settling an owed fork abort at `execve`
+/// enrols on the observed MM owner queue (no polling, no exec cancellation),
+/// and if the holder already released before enrolment (`Changed`), probes
+/// once and reruns in place without parking. Also covers the negative check:
+/// a mismatched/missing operation token on resume is refused as `Stale`.
+#[cfg(test)]
+#[test]
+fn native_exec_contended_owed_fork_abort_owner_wait_probes_once_and_enrols() {
+    use carrick_core_abi::{PortalOwnerWait, PortalWaitCause};
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
+
+    for released_before_enrol in [true, false] {
+        let fixture = native_exec_fixture();
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: fixture.slot,
+        };
+        let mut service = fixture.service();
+        let owed_mm = MmGeneration::new(NonZeroU64::new(99).unwrap());
+        let owed_address = AddressContext {
+            root: RootGpa::page_aligned(FrameGpa::new(0x9000)).unwrap(),
+            mm: owed_mm,
+            generation: ContextGeneration::new(NonZeroU64::MIN),
+        };
+        assert!(
+            fixture
+                .zone
+                .spaces
+                .publish_closed(owed_mm.raw().get(), owed_address.root.address().raw(), 0)
+                .is_some()
+        );
+        fixture
+            .runtime
+            .owe_root_fork_abort_for_test(|root| OwedForkAbort::for_test(root, owed_address));
+        {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    fixture.task,
+                    fixture.address,
+                    &words(fixture.address),
+                    &mut service,
+                )
+                .unwrap();
+            let result = entry.begin_exec_service(
+                test_exec_payload(b"/bin/static"),
+                None,
+                crate::native_process_runtime::NativeServiceCall::new(
+                    carrick_guest_arch::NativeOrdinal::new(221),
+                    &carrick_el1_abi::Counters::new(),
+                ),
+            );
+            assert!(matches!(result, Ok(NativeResume::Left(None))));
+            assert!(entry.take_handoff_receipt().is_some());
+        }
+        let successor_mm =
+            publish_test_exec_reply(&fixture, fixture.control, fixture.slot, 48, 0x91_0000);
+        let selected = fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        assert_eq!(selected, fixture.record.id);
+        // SAFETY: `switch_in` handed this selected record exclusively to this lane.
+        let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+            .unwrap()
+            .words;
+
+        let handle = service.service_mm_handle(&fixture.address).unwrap();
+        let space = fixture
+            .zone
+            .space_entry(NonZeroU64::new(handle.mm().raw()).unwrap())
+            .unwrap();
+        space
+            .admit_notifications(
+                handle.incarnation(),
+                &carrick_sched_core::BoundedSpin(0),
+                &|effects| {
+                    let _ = effects.defer_handbacks();
+                },
+            )
+            .unwrap();
+        let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
+        let observed = space
+            .notifications(handle.incarnation())
+            .unwrap()
+            .observe(SpaceWaitCause::Gate);
+        access.raise(space.index());
+        // SAFETY: the receipt names this exact MM and the revision its gate
+        // had when the refusal sampled it.
+        let wait = unsafe {
+            PortalOwnerWait::from_owner(handle, PortalWaitCause::Gate, observed.revision())
+        };
+        if released_before_enrol {
+            // Holder releases before enrolment: revision advances so parking
+            // returns `Changed` and `settle_exec_owed_fork_abort` reruns in place.
+            access.lower(space.index());
+        }
+        let _ = take_exec_cancellations();
+        ABORT_MM_ERRORS.with(|errors| {
+            errors
+                .borrow_mut()
+                .push_back(NativeProcessError::OwnerWait(wait))
+        });
+
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
+        assert!(entry.take_root_exit().is_none());
+        assert!(take_exec_cancellations().is_empty());
+        assert!(ABORT_MM_ERRORS.with(|errors| errors.borrow().is_empty()));
+
+        if released_before_enrol {
+            assert!(
+                matches!(resumed, Ok(NativeResume::NoPending)),
+                "when the owner released before enrolment, exec must probe once and complete in place without parking"
+            );
+        } else {
+            assert!(
+                matches!(resumed, Ok(NativeResume::Left(None))),
+                "when the owner is still held, exec must enrol on the owner queue and park"
+            );
+            drop(entry);
+            assert!(
+                fixture
+                    .zone
+                    .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+                    .is_none(),
+                "exec must stay parked on the gate queue while the gate is held (no polling)"
+            );
+            assert!(fixture.runtime.root_owes_fork_abort_for_test());
+            // Lowering the gate notifies `SpaceWaitCause::Gate`, waking the exec owner.
+            access.lower(space.index());
+            let woken = fixture
+                .zone
+                .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+                .expect("lowering the gate must wake the parked exec owner");
+            assert_eq!(woken, fixture.record.id);
+            // SAFETY: `switch_in` handed this selected record exclusively to this lane.
+            let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+                .unwrap()
+                .words;
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    fixture.task,
+                    fixture.address,
+                    &saved,
+                    &mut service,
+                )
+                .unwrap();
+            let completed = entry.resume_checkpoint(|_| Ok(None));
+            assert!(matches!(completed, Ok(NativeResume::NoPending)));
+            assert!(entry.take_root_exit().is_none());
+            assert!(take_exec_cancellations().is_empty());
+        }
+        assert_eq!(
+            fixture.task.mm.key.load(Ordering::Acquire),
+            successor_mm.raw()
+        );
+        assert!(!fixture.runtime.root_owes_fork_abort_for_test());
+        assert!(fixture.zone.spaces.find(owed_mm.raw().get()).is_none());
+        assert!(
+            !fixture
+                .zone
+                .record(fixture.record.id)
+                .has_object_operation()
+        );
+    }
+}
+
+/// Negative witness (#3250): if the record's operation token was stripped or
+/// does not match the `abort_wait` recorded on `PendingExecAdoption`,
+/// `resume_exec_closing` must refuse with `Stale` rather than settling the
+/// owed abort or adopting the successor MM.
+#[cfg(test)]
+#[test]
+fn native_exec_resume_refuses_mismatched_abort_wait_token() {
+    use carrick_core_abi::{PortalOwnerWait, PortalWaitCause};
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
+
+    let fixture = native_exec_fixture();
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let mut service = fixture.service();
+    let owed_mm = MmGeneration::new(NonZeroU64::new(99).unwrap());
+    let owed_address = AddressContext {
+        root: RootGpa::page_aligned(FrameGpa::new(0x9000)).unwrap(),
+        mm: owed_mm,
+        generation: ContextGeneration::new(NonZeroU64::MIN),
+    };
+    assert!(
+        fixture
+            .zone
+            .spaces
+            .publish_closed(owed_mm.raw().get(), owed_address.root.address().raw(), 0)
+            .is_some()
+    );
+    fixture
+        .runtime
+        .owe_root_fork_abort_for_test(|root| OwedForkAbort::for_test(root, owed_address));
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.begin_exec_service(
+                test_exec_payload(b"/bin/static"),
+                None,
+                crate::native_process_runtime::NativeServiceCall::new(
+                    carrick_guest_arch::NativeOrdinal::new(221),
+                    &carrick_el1_abi::Counters::new(),
+                ),
+            ),
+            Ok(NativeResume::Left(None))
+        ));
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    let successor_mm =
+        publish_test_exec_reply(&fixture, fixture.control, fixture.slot, 49, 0x92_0000);
+    let selected = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected, fixture.record.id);
+    // SAFETY: `switch_in` handed this selected record exclusively to this lane.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+
+    let handle = service.service_mm_handle(&fixture.address).unwrap();
+    let space = fixture
+        .zone
+        .space_entry(NonZeroU64::new(handle.mm().raw()).unwrap())
+        .unwrap();
+    space
+        .admit_notifications(
+            handle.incarnation(),
+            &carrick_sched_core::BoundedSpin(0),
+            &|effects| {
+                let _ = effects.defer_handbacks();
+            },
+        )
+        .unwrap();
+    let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
+    let observed = space
+        .notifications(handle.incarnation())
+        .unwrap()
+        .observe(SpaceWaitCause::Gate);
+    access.raise(space.index());
+    // SAFETY: the receipt names this exact MM and the revision its gate
+    // had when the refusal sampled it.
+    let wait =
+        unsafe { PortalOwnerWait::from_owner(handle, PortalWaitCause::Gate, observed.revision()) };
+    ABORT_MM_ERRORS.with(|errors| {
+        errors
+            .borrow_mut()
+            .push_back(NativeProcessError::OwnerWait(wait))
+    });
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.resume_checkpoint(|_| Ok(None)),
+            Ok(NativeResume::Left(None))
+        ));
+    }
+    access.lower(space.index());
+    let woken = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(woken, fixture.record.id);
+    // Strip the expected operation token before resuming: `resume_exec_closing`
+    // must refuse with `Stale` and leave the predecessor MM intact.
+    let identity = fixture.zone.record(fixture.record.id).identity();
+    assert!(
+        carrick_core::wait::take_object_operation(fixture.zone, fixture.slot, identity)
+            .unwrap()
+            .is_some()
+    );
+    // SAFETY: `switch_in` handed this selected record exclusively to this lane.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    let refused = entry.resume_checkpoint(|_| Ok(None));
+    assert!(
+        refused.is_err(),
+        "resume_exec_closing must refuse a missing/mismatched abort_wait token as Stale"
+    );
+    assert_ne!(
+        fixture.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw(),
+        "refused resume must not adopt the successor MM"
+    );
+    assert!(
+        fixture.runtime.root_owes_fork_abort_for_test(),
+        "refused resume must leave the owed fork abort untouched"
+    );
+}

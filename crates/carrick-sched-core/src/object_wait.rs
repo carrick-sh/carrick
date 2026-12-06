@@ -1563,6 +1563,29 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         )
     }
 
+    /// Preserve native exception/syscall custody together with the operation
+    /// token, rechecking `still_blocked` after linking and before parking.
+    /// A false recheck or advanced revision rolls enrollment back and returns
+    /// the operation to its current execution owner.
+    pub fn park_owner_rechecked(
+        &self,
+        snapshot: ObjectWaitSnapshot,
+        record: RecordId,
+        operation: OperationToken,
+        deadline: u64,
+        entry: OwnerEntry,
+        still_blocked: impl FnOnce() -> bool,
+    ) -> Result<(), (ObjectWaitError, OperationToken)> {
+        self.park_until_rechecked(
+            snapshot,
+            record,
+            operation,
+            deadline,
+            OperationDestination::Owner(entry),
+            still_blocked,
+        )
+    }
+
     /// Recheck a nonblocking resource predicate after linking, before parking.
     /// The producer's revision is also checked after this predicate. A false
     /// result returns the same operation to its current execution owner.
