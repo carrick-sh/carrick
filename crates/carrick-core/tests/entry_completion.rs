@@ -2916,8 +2916,10 @@ fn rechecked_park_under_a_held_editor(shape: HeldEditorRecord) -> HeldEditorPark
             Some(record),
             "the released waiter is runnable on its slot"
         );
+        // A refused take (a service park owns the slot) reads as no token.
         take_object_operation(&zone, slot, identity)
-            .unwrap()
+            .ok()
+            .flatten()
             .map(|token| (token.index(), token.generation()))
     } else {
         None
