@@ -1864,6 +1864,18 @@ where
                 )
                 .map_err(|e| format!("complete_syscall(sched_yield): {e}"))?;
             }
+            DispatchOutcome::ZoneFutexWoken { value, woken } => {
+                carrick_kernel::el1_zone::hand_back(&woken);
+                reply_census.kernel_dispatched += 1;
+                complete_soft_syscall(
+                    engine,
+                    dispatcher,
+                    &kernel_context,
+                    &mut external_signals,
+                    value,
+                )
+                .map_err(|e| format!("complete_syscall(futex wake): {e}"))?;
+            }
             DispatchOutcome::SetMemoryModel { tso } => {
                 engine
                     .set_memory_model(tso)
