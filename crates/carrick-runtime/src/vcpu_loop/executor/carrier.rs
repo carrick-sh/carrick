@@ -557,6 +557,12 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
         &self.scheduler
     }
 
+    /// The seat beside the scheduler, for an exit service that serves one
+    /// stop against both.
+    pub(super) fn seat_and_scheduler(&mut self) -> (&mut S, &Scheduler) {
+        (&mut self.seat, &self.scheduler)
+    }
+
     pub(super) fn loaded_binding(&self) -> Option<&Arc<B>> {
         self.binding.as_ref()
     }

@@ -1538,19 +1538,19 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
     ) -> Result<IdleStop, TrapError> {
         match stopped {
             exit @ CarrierRunExit::PhysicalDoorbell { port, .. } => {
-                let kernel = Arc::clone(lane.scheduler().kernel());
-                let kernel = &kernel;
                 let root = self.root_binding.current()?;
                 let status = {
+                    let (seat, scheduler) = lane.seat_and_scheduler();
+                    let kernel = scheduler.kernel();
                     let mut host_file =
                         native_host_file_server(&self.dispatcher, &root.host_root_resources);
                     if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT {
-                        lane.seat_mut().service_root_fork_seed(None, |record| {
+                        seat.service_root_fork_seed(None, |record| {
                             root_fork_seed(&self.dispatcher, &root.host_root_resources, record)
                         })?;
                         None
                     } else {
-                        lane.seat_mut().service_idle_peer_doorbell_with_host_file(
+                        seat.service_idle_peer_doorbell_with_host_file(
                             &exit,
                             |served, doorbell| {
                                 carrick_kernel::el1_delegation::settle_host_work_boundary(
