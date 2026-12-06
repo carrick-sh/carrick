@@ -151,6 +151,8 @@ jobs:
           overwrite: true
 
   # Trusted default-branch publishers only; PR and queue jobs never save.
+  # Split the linux-x64 and darwin-hosted compilation unions across parallel
+  # shards so every leg finishes well within its 90-minute timeout (#3705).
   cache-warm:
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     strategy:
@@ -158,14 +160,47 @@ jobs:
       matrix:
         include:
           - family: linux-x64
+            shard: cross
             runner: ubuntu-latest
             cache-size: 3G
+            gha-save: false
+            save-registry: false
+          - family: linux-x64
+            shard: native
+            runner: ubuntu-latest
+            cache-size: 3G
+            gha-save: false
+            save-registry: false
+          - family: linux-x64
+            shard: tests
+            runner: ubuntu-latest
+            cache-size: 3G
+            gha-save: true
+            save-registry: true
           - family: darwin-hosted
+            shard: build
             runner: macos-15
             cache-size: 2G
+            gha-save: false
+            save-registry: false
+          - family: darwin-hosted
+            shard: unit
+            runner: macos-15
+            cache-size: 2G
+            gha-save: true
+            save-registry: false
+          - family: darwin-hosted
+            shard: integration
+            runner: macos-15
+            cache-size: 2G
+            gha-save: false
+            save-registry: false
           - family: linux-arm64
+            shard: all
             runner: ubuntu-24.04-arm
             cache-size: 512M
+            gha-save: true
+            save-registry: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     # The R2 writer token is an environment secret, readable only by jobs
@@ -179,6 +214,11 @@ jobs:
       # The only R2 writer; PR and queue jobs keep the read-only token.
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_R2_WRITER_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_R2_WRITER_SECRET_ACCESS_KEY }}
+      FBSD_VERSION: 14.3-RELEASE
+      FBSD_MAJOR: "14"
+      FBSD_SYSROOT: ${{ github.workspace }}/.freebsd-sysroot
+      NBSD_VERSION: "10.1"
+      NBSD_SYSROOT: ${{ github.workspace }}/.netbsd-sysroot
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -210,101 +250,64 @@ jobs:
         run: scripts/ci/compiler-cache-start-local.sh
       - name: Identify runner image for warm cross toolchains
         id: warm-runner-image
-        if: matrix.family == 'linux-x64'
+        if: matrix.family == 'linux-x64' && matrix.shard == 'cross'
         run: echo "id=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
       - name: Restore Linux cross toolchain packages for warming
-        if: matrix.family == 'linux-x64'
+        if: matrix.family == 'linux-x64' && matrix.shard == 'cross'
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/apt-cross
           key: apt-ci-install-linux-cross-${{ steps.warm-runner-image.outputs.id }}-${{ hashFiles('scripts/ci/apt-cached-install.sh') }}
           restore-keys: apt-ci-install-linux-cross-${{ steps.warm-runner-image.outputs.id }}-${{ hashFiles('scripts/ci/apt-cached-install.sh') }}-partial-
       - name: Restore BSD cross toolchain packages for warming
-        if: matrix.family == 'linux-x64'
+        if: matrix.family == 'linux-x64' && matrix.shard == 'cross'
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/apt-bsd
           key: apt-ci-install-freebsd-cross-${{ steps.warm-runner-image.outputs.id }}-${{ hashFiles('scripts/ci/apt-cached-install.sh') }}
           restore-keys: apt-ci-install-freebsd-cross-${{ steps.warm-runner-image.outputs.id }}-${{ hashFiles('scripts/ci/apt-cached-install.sh') }}-partial-
       - name: Install the cross compiler union from existing package caches
-        if: matrix.family == 'linux-x64'
+        if: matrix.family == 'linux-x64' && matrix.shard == 'cross'
         run: |
           scripts/ci/apt-cached-install.sh "$RUNNER_TEMP/apt-cross" gcc-aarch64-linux-gnu
           scripts/ci/apt-cached-install.sh "$RUNNER_TEMP/apt-bsd" clang llvm
+      - name: Restore FreeBSD sysroot for warming
+        id: fbsd-sysroot
+        if: matrix.family == 'linux-x64' && matrix.shard == 'cross'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ env.FBSD_SYSROOT }}
+          key: freebsd-sysroot-${{ env.FBSD_VERSION }}
+      - name: Fetch FreeBSD sysroot on cache miss
+        if: matrix.family == 'linux-x64' && matrix.shard == 'cross' && steps.fbsd-sysroot.outputs.cache-hit != 'true'
+        run: just ci-freebsd-sysroot
+      - name: Restore NetBSD sysroot for warming
+        id: nbsd-sysroot
+        if: matrix.family == 'linux-x64' && matrix.shard == 'cross'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ env.NBSD_SYSROOT }}
+          key: netbsd-authority-sysroot-${{ env.NBSD_VERSION }}
+      - name: Fetch NetBSD sysroot on cache miss
+        if: matrix.family == 'linux-x64' && matrix.shard == 'cross' && steps.nbsd-sysroot.outputs.cache-hit != 'true'
+        run: just ci-netbsd-sysroot
       - name: Prepare locked Cargo cache (infrastructure)
         uses: ./.github/actions/prepare-cargo
-      - name: Warm native build and test compilation union
+        with:
+          save-registry-cache: ${{ matrix.save-registry }}
+      - name: Warm build and test compilation shard
         env:
           FAMILY: ${{ matrix.family }}
+          SHARD: ${{ matrix.shard }}
           RUSTC_WRAPPER: sccache
-          FBSD_VERSION: 14.3-RELEASE
-          FBSD_MAJOR: "14"
-          FBSD_SYSROOT: ${{ github.workspace }}/.freebsd-sysroot
-          NBSD_VERSION: "10.1"
-          NBSD_SYSROOT: ${{ github.workspace }}/.netbsd-sysroot
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-        run: |
-          case "$FAMILY" in
-            darwin-hosted)
-              just build
-              just doc
-              # Debug PR checks/tests run last to survive bounded-cache eviction.
-              just check
-              # Fresh Cargo outputs skip sccache entirely. Replay the critical
-              # graph after clearing only this ephemeral hosted target directory.
-              cargo clean
-              just ci-prebuild-xtask
-              export CARRICK_XTASK_BIN="$PWD/target/debug/carrick-xtask"
-              just xtask test-batch --no-run test
-              just xtask test-batch --no-run test-integration
-              just clippy
-              just test-xtask --no-run
-              ;;
-            linux-x64)
-              just check-kernel-portable
-              just ci-freebsd-sysroot
-              just ci-netbsd-sysroot
-              just check-linux
-              CC_x86_64_unknown_freebsd=clang CXX_x86_64_unknown_freebsd=clang++ AR_x86_64_unknown_freebsd=llvm-ar CFLAGS_x86_64_unknown_freebsd="--target=x86_64-unknown-freebsd14 --sysroot=$FBSD_SYSROOT" CXXFLAGS_x86_64_unknown_freebsd="--target=x86_64-unknown-freebsd14 --sysroot=$FBSD_SYSROOT" just check-freebsd
-              just check-netbsd
-              just cross-check-macos
-              just check-fuzz
-              just doc
-              # Cross/release/doc entries yield to the debug PR-critical set.
-              just check
-              just test-loom --no-run
-              just test-kernel-semantics --no-run
-              cargo test --locked --offline --no-run -p carrick-host-linux
-              cargo test --locked --offline --no-run -p carrick-softcpu-x86 --lib --tests
-              cargo test --locked --offline --no-run -p carrick-x86-cpl0-host
-              just clippy
-              # Refresh compiler-cache LRU even when earlier Cargo outputs are
-              # fresh. Keep the default admission build and the exact all-feature
-              # test artifact consumed by lint-gates/lint-domains last.
-              cargo clean
-              just ci-prebuild-xtask
-              export CARRICK_XTASK_BIN="$PWD/target/debug/carrick-xtask"
-              just xtask test-batch --no-run test
-              just xtask test-batch --no-run test-integration
-              just ci-build-xtask-tests
-              ;;
-            linux-arm64)
-              just ci-prebuild-xtask
-              cargo check --locked --offline -p carrick-kernel-example --tests
-              cargo build --locked --offline -p carrick-kernel-example --tests
-              cargo test --locked --offline --no-run -p carrick-kernel-example --tests
-              cargo test --locked --offline --no-run -p carrick-el1-linux --lib
-              # linux-unit-arm (#2809) compiles the unit test union.
-              export CARRICK_XTASK_BIN="$PWD/target/debug/carrick-xtask"
-              just xtask test-batch --no-run test
-              ;;
-          esac
-      - name: Compiler cache statistics after critical replay
+        run: scripts/ci/cache-warm.sh "$FAMILY" "$SHARD"
+      - name: Compiler cache statistics after warm shard
         if: ${{ always() }}
         run: just ci-cache-finish
       - name: Save shared compiler cache
-        if: steps.compiler-cache.outputs.backend == 'gha'
+        if: steps.compiler-cache.outputs.backend == 'gha' && matrix.gha-save == true
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ env.SCCACHE_DIR }}
