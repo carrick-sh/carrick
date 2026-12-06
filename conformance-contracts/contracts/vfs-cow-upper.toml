@@ -49,5 +49,5 @@ docker = [
 [bindings.unresolved]
 vm_free = "Phase 2 (#3573) adds the VM-free layered-root witnesses for each row through RootFsVfs and the dispatcher, plus a host-backend call budget for copy-up (one copy per first-written file, zero for reads)."
 embed_structural = "The signed embed case is red until the native ARM64 Docker output is blessed; it prints every row that differs from the cached output first."
-docker = "fixtures/vfs-cow-upper/oracle.json holds a native x86_64 Docker (overlay2) diagnostic; native ARM64 bless is director-owned."
+docker = "fixtures/vfs-cow-upper/oracle.json holds a native x86_64 Docker (overlay2) diagnostic; the native ARM64 bless is a phase 2 task produced on a hosted ubuntu-24.04-arm runner (not carrick-m4)."
 embed_timing = "Startup host-syscall budget: `strace -f -c` of production `carrick run golang:1.23 go version` must fall by more than 10x from the baseline in docs/design/vfs-cow-upper.md; paired interleaved A/B against Docker within 2x for go version and go-archive_tar."

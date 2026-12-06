@@ -1,7 +1,7 @@
 # VFS copy-on-write upper over the immutable image cache (#3573)
 
-Status: design for director review (phase 1 of 2). No implementation lands in
-this round. Contract: `kernel.vfs.cow-upper`
+Status: accepted as the phase 2 plan by director review on 2026-12-03 (phase 1
+of 2; no implementation lands in this round). Contract: `kernel.vfs.cow-upper`
 (`conformance-contracts/contracts/vfs-cow-upper.toml`).
 
 ## Summary
@@ -25,9 +25,11 @@ of the 418k host syscalls per `go version` on ext4 measured in #3546.
 full tar extraction instead.
 
 **The existing layered root is also not correct yet.** With it enabled on
-Linux, the contract probe finds lost metadata changes, `EROFS` and `ENOENT`
-answers, and **data loss on a lower-directory rename** (#3577). macOS uses it
-by default and has not been probed (see the Carrick verdicts below).
+Linux at the `f2fbd58a2` baseline, the contract probe found lost metadata
+changes, `EROFS` and `ENOENT` answers, and **data loss on a lower-directory
+rename** (#3577; subsequently fixed on `main` on 2026-12-04 to return `EXDEV`
+and close the error-path leak). macOS uses it by default and has not been
+probed (see the Carrick verdicts below).
 
 Phase 2 is therefore not a new mechanism. It has four parts:
 
@@ -259,9 +261,10 @@ The guest sees a three-layer stack, from top to bottom:
 Oracle source: `crates/carrick-conformance-next/tests/fixtures/vfs-cow-upper`.
 The committed output is a **native x86_64 Docker** diagnostic: overlay2,
 kernel 6.12.115, image index
-`python@sha256:5b5fe805…`. The native ARM64 bless is director-owned and is
-pending. The "Carrick today" column is the x86 KVM run of the same source,
-which uses the per-run copy, recorded in the PR.
+`python@sha256:5b5fe805…`. The native ARM64 bless is a phase 2 task, produced
+on a hosted `ubuntu-24.04-arm` runner (not on `carrick-m4`, where Docker must
+not run beside Carrick). The "Carrick today" column is the x86 KVM run of the
+same source, which uses the per-run copy, recorded in the PR.
 
 | Row | Docker (overlay2) | Our choice |
 |---|---|---|
@@ -273,14 +276,14 @@ which uses the per-run copy, recorded in the PR.
 | rmdir a lower directory, then mkdir | rmdir succeeds after the children are unlinked; the new directory lists empty (opaque) | Same: whiteout, then an opaque marker on the new upper directory. |
 | rmdir a non-empty lower directory | `ENOTEMPTY` (39) | Same. The emptiness check counts merged entries minus whiteouts. |
 | Rename a lower **file** (same directory, across directories, over a lower file) | Succeeds; `st_ino` and size unchanged; the source is `ENOENT` | Same: copy-up into the target, whiteout at the source, and the target name keeps the guest inode. |
-| Rename a lower **directory** | **`EXDEV` (18)**; the source child still resolves (`rename_lower_dir_source_child_stat_errno=0`). This depends on the kernel: overlay `redirect_dir` is off on this host and by default | **Proposed: match Docker (`EXDEV`).** `mv`, Go's `os.Rename` callers, Python `shutil.move` and npm all fall back to copy and delete on `EXDEV`. The alternative is a recursive copy-up and rename, which Docker does not do and which costs O(tree). **Escalated on #3573** as a guest-visible fork. Renaming an upper directory is `0`. |
+| Rename a lower **directory** | **`EXDEV` (18)**; the source child still resolves (`rename_lower_dir_source_child_stat_errno=0`). This depends on the kernel: overlay `redirect_dir` is off on this host and by default | **Director ruling (2026-12-03): match Docker (`EXDEV`).** `mv`, Go's `os.Rename` callers, Python `shutil.move` and npm all fall back to copy and delete on `EXDEV`. No recursive copy-up (O(tree)). Implemented on every host in #3577 (landed 2026-12-04). Renaming an upper directory is `0`. |
 | Hard link to a lower file | Succeeds; `nlink` 2 on both names; same `st_ino`, equal to the original lower inode; writes through the link show through the source | Same: copy-up the source, then a host `linkat` inside the upper, keeping the guest inode. |
 | `st_dev` | One value for `/`, lower files and copied-up files | Already a constant (`stat.rs:208`). Keep it. |
 | `st_ino` across copy-up | Stable (all layers on one fs, so overlay reports the lower inode) | Match; see the next section. |
-| Directory `nlink` | 2 before; **1** once the directory is merged (after a mkdir in it) | Match: report 1 for a directory present in both layers, as overlayfs does. `find` treats 1 as "unknown" and is correct either way. Low risk; a contract row. |
+| Directory `nlink` | 2 before; **1** once the directory is merged (after a mkdir in it) | **Director ruling (2026-12-03): match overlayfs (`1`).** Report 1 for a merged directory present in both layers. `find` treats 1 as "unknown" and is correct either way. It is a contract row. |
 | readdir merge | Union of upper and lower, minus whiteouts, with correct `d_type`; no order is guaranteed | Same (`vfs/rootfs.rs:2312`). The probe sorts. Order is not pinned: Linux overlayfs order is cache-dependent, and nothing in Go, Python or Node depends on it. |
 | `O_TMPFILE` in a lower directory and in `/tmp` | Works in both (overlayfs on kernel 6.6 and later) | Same: anonymous fd in the upper (`open_anon_fd`); `linkat` materializes it in the upper. |
-| `statfs` | `f_type` `0x794c7630` (overlay); free blocks and inodes from the upper filesystem | `f_type` already matches. **Gap:** `FsIdentity::Overlay::statfs` (`vfs/mod.rs:256-270`) returns constants today (1,048,576 blocks, half free). Phase 2 reports the scratch volume's real free blocks and inodes, as Docker reports the upper's. |
+| `statfs` | `f_type` `0x794c7630` (overlay); free blocks and inodes from the upper filesystem | `f_type` already matches. **Director ruling (2026-12-03):** report the scratch volume's real free blocks and inodes in phase 2, as Docker reports the upper's (`FsIdentity::Overlay::statfs` at `vfs/mod.rs:256-270` returns constants today: 1,048,576 blocks, half free). |
 | setxattr namespace | `user.*` allowed | Same. `user.carrick.*` stays reserved and hidden, as today. |
 
 ## Keeping `st_ino` and `st_dev` stable
@@ -518,11 +521,31 @@ The per-run copy already matches Docker for copy-up on write and metadata,
 whiteouts, opaque directories, the readdir merge, file renames, hard links,
 inode and device stability, and `statfs`. Phase 2 must keep all of those.
 
-## Open questions for the director and owner
+## Director rulings and phase 2 sequencing (2026-12-03)
 
-1. **Lower-directory rename:** match Docker's `EXDEV` (proposed), or do a
-   full recursive copy-up and rename? This is guest-visible, so it is
-   escalated on #3573.
-2. **Directory `nlink` of a merged directory:** match overlayfs (1), as
-   proposed, or keep the real count? This is reversible, so it is decided
-   here as "match", and it is a contract row.
+The director accepted this design on 2026-12-03 as the phase 2 plan with three
+rulings:
+
+1. **Lower-directory rename gives `EXDEV`, matching Docker overlay2.** Callers
+   fall back to copy and delete. No recursive copy-up. Implemented on every
+   host in #3577 (landed 2026-12-04).
+2. **`nlink` of a merged directory is `1`, matching overlayfs.** It is a
+   contract row.
+3. **`statfs` reports the scratch volume's real free blocks and inodes**
+   (phase 2).
+
+**Sequencing and phase 2 acceptance** (#3573, #3574):
+
+- Phase 2 starts after #3577 (landed 2026-12-04, fixing the error-path leak and
+  `EXDEV` in `rename_with_flags_and_publish`) and builds on top of it.
+- The native ARM64 Docker oracle bless is a phase 2 task, produced on a hosted
+  `ubuntu-24.04-arm` runner (not on `carrick-m4`, where Docker must not run
+  beside Carrick).
+- Phase 2 acceptance requires:
+  - `kernel.vfs.cow-upper` green on ARM and x86;
+  - `go version` makes fewer than 42k host syscalls on Linux ext4 (baseline
+    419,174);
+  - `go-archive_tar` startup within 2x Docker, by a paired, interleaved A/B;
+  - `replicate_tree` deleted;
+  - `CARRICK_FS_CACHED_LOWER=0` kept as the exact opt-out until it can be
+    deleted.

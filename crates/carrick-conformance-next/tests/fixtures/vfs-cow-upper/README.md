@@ -24,8 +24,9 @@ The signed runner rebuilds the probe with its source fingerprint:
 CARRICK_RUN_ID=3573-vfs-cow env -u RUSTC_WRAPPER CARRICK_SCCACHE=0 just test-conformance-next case_vfs_cow_upper_semantics --nocapture
 ```
 
-After stopping Carrick, run the same static ELF in native ARM64 Docker and
-bless `oracle.json` (`status = "blessed"`, `platform = "linux/arm64"`):
+After stopping Carrick (on a hosted `ubuntu-24.04-arm` runner, not `carrick-m4`
+— phase 2 task), run the same static ELF in native ARM64 Docker and bless
+`oracle.json` (`status = "blessed"`, `platform = "linux/arm64"`):
 
 ```sh
 docker run --rm --platform linux/arm64 --mount "type=bind,src=$PWD/target/vfs-cow-upper/aarch64-unknown-linux-musl/release/vfs-cow-upper,dst=/opt/vfs-cow-upper,readonly" python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 timeout 10 /opt/vfs-cow-upper
