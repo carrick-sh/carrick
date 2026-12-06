@@ -3602,6 +3602,36 @@ where
         ipc: Option<Arc<dyn IpcWindowBacking>>,
         executor: X,
     ) -> Result<SoftAarch64Engine<X>, TrapError> {
+        let topology = carrick_hal::carrier::carrier_topology(&SoftArmCarrier);
+        Self::bring_up_with_executor_and_topology(image, el1_elf_override, ipc, executor, &topology)
+    }
+
+    /// Bring up a [`SoftAarch64Engine`] using a topology already minted for
+    /// [`SoftArmCarrier`] so the runner and EL1 zone stamp share one capture
+    /// (#3657).
+    ///
+    /// A topology minted for a different backend cannot be passed here:
+    /// ```compile_fail,E0308
+    /// use carrick_hal::carrier::{CarrierBackend, CarrierTopology};
+    /// use carrick_mem::AddressSpace;
+    /// use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftAarch64Vmm};
+    /// fn wrong_backend<B: CarrierBackend>(
+    ///     image: &AddressSpace,
+    ///     executor: HostBlockRunner,
+    ///     topology: &CarrierTopology<B>,
+    /// ) {
+    ///     let _ = SoftAarch64Vmm::bring_up_with_executor_and_topology(
+    ///         image, None, None, executor, topology,
+    ///     );
+    /// }
+    /// ```
+    pub fn bring_up_with_executor_and_topology(
+        image: &AddressSpace,
+        el1_elf_override: Option<&[u8]>,
+        ipc: Option<Arc<dyn IpcWindowBacking>>,
+        executor: X,
+        topology: &carrick_hal::carrier::CarrierTopology<SoftArmCarrier>,
+    ) -> Result<SoftAarch64Engine<X>, TrapError> {
         let spawner = Mutex::new(executor.spawner());
         let stage2 = populate_stage2_for_image(image, el1_elf_override, ipc)?;
         let zone = stage2
@@ -3627,12 +3657,11 @@ where
         } else {
             &local_slot
         };
-        let topology = carrick_hal::carrier::carrier_topology(&SoftArmCarrier);
         let branded = unsafe {
             carrick_hal::carrier::CarrierCapabilitiesSlot::<SoftArmCarrier>::from_raw(slot)
         };
         carrick_hal::carrier::stamp_carrier_capabilities::<SoftArmCarrier>(
-            &topology,
+            topology,
             &branded,
             carrick_guest_arch::CounterFrequency::new(
                 core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).unwrap_or(core::num::NonZeroU64::MIN),

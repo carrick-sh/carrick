@@ -5047,7 +5047,11 @@ fn run_mounted_binary_in_archive_with_census(
         json,
         image_archive,
         census_dir,
-        Duration::from_secs(5),
+        if using_soft_vcpu() {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        },
         &[],
     )
 }

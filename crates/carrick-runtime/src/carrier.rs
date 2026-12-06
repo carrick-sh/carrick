@@ -466,6 +466,12 @@ struct CarrierInner {
     topology: carrick_hal::carrier::CarrierTopology<carrick_vmm_kvm::cpl0_boot::KvmX86Carrier>,
     #[cfg(all(
         target_os = "linux",
+        target_arch = "x86_64",
+        feature = "platform-linux"
+    ))]
+    soft_topology: carrick_hal::carrier::CarrierTopology<carrick_vmm_soft::carrier::SoftX86Carrier>,
+    #[cfg(all(
+        target_os = "linux",
         target_arch = "aarch64",
         feature = "platform-linux"
     ))]
@@ -647,6 +653,17 @@ impl CarrierRuntime {
         &self.inner.topology
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "platform-linux"
+    ))]
+    pub(crate) fn soft_x86_topology(
+        &self,
+    ) -> &carrick_hal::carrier::CarrierTopology<carrick_vmm_soft::carrier::SoftX86Carrier> {
+        &self.inner.soft_topology
+    }
+
     /// Host exposure constrained by this platform's compiled carrier image
     /// and measured VM limit. Custom scheduling policies must use this count.
     #[cfg(all(
@@ -745,6 +762,13 @@ impl CarrierRuntime {
             carrick_hal::carrier::carrier_topology(&carrick_vmm_kvm::cpl0_boot::KvmX86Carrier);
         #[cfg(all(
             target_os = "linux",
+            target_arch = "x86_64",
+            feature = "platform-linux"
+        ))]
+        let soft_topology =
+            carrick_hal::carrier::carrier_topology(&carrick_vmm_soft::carrier::SoftX86Carrier);
+        #[cfg(all(
+            target_os = "linux",
             target_arch = "aarch64",
             feature = "platform-linux"
         ))]
@@ -770,6 +794,12 @@ impl CarrierRuntime {
                 )
             ))]
             topology,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "platform-linux"
+            ))]
+            soft_topology,
             shared_futex: carrick_thread::platform_futex::SharedFutexTable::new(),
             bind_cache_cohorts: Arc::default(),
             generation,

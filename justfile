@@ -899,6 +899,7 @@ test-kvm *ARGS:
         exit 1
     fi
     export CARRICK_REQUIRE_KVM=1
+    export CARRICK_VCPU=hardware
     # live_vcpu_x86's M2 case runs this static musl fixture (needs the
     # x86_64-unknown-linux-musl target; see docs/perf-results/2026-10-04-x86-kvm-lane-health.md).
     RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld -C relocation-model=static -C link-arg=--no-pie' \

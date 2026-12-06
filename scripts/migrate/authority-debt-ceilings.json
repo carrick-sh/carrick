@@ -67,7 +67,7 @@
     {
       "family": "carrier_capability_mint",
       "operation": "carrier_capability_mint:slot_from_raw",
-      "owner": "carrick_softcpu_aarch64_host::facade::SoftAarch64Vmm<X>::bring_up_with_executor",
+      "owner": "carrick_softcpu_aarch64_host::facade::SoftAarch64Vmm<X>::bring_up_with_executor_and_topology",
       "lane": "shared",
       "ceiling": 1
     },
@@ -95,7 +95,7 @@
     {
       "family": "carrier_capability_mint",
       "operation": "carrier_capability_mint:slot_from_raw",
-      "owner": "carrick_vmm_soft::carrier::SoftCarrier::boot",
+      "owner": "carrick_vmm_soft::carrier::SoftCarrier::boot_with_topology_inner",
       "lane": "shared",
       "ceiling": 1
     },

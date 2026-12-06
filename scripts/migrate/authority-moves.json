@@ -315,6 +315,16 @@
       "from": "carrick_runtime::vcpu_loop::continuation::quantum::HvpatchTaskBinding::service_pending_cow_invalidation",
       "to": "carrick_runtime::vcpu_loop::executor::carrier::aarch64::Aarch64LoadIdentity::service_pending_cow_invalidation",
       "issue": 3631
+    },
+    {
+      "from": "carrick_softcpu_aarch64_host::facade::SoftAarch64Vmm<X>::bring_up_with_executor",
+      "to": "carrick_softcpu_aarch64_host::facade::SoftAarch64Vmm<X>::bring_up_with_executor_and_topology",
+      "issue": 3657
+    },
+    {
+      "from": "carrick_vmm_soft::carrier::SoftCarrier::boot",
+      "to": "carrick_vmm_soft::carrier::SoftCarrier::boot_with_topology_inner",
+      "issue": 3657
     }
   ],
   "authority_debt_admissions": [
