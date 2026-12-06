@@ -478,6 +478,9 @@ mod tests {
     /// builds got `.tmpO0UOwQ/cargo` and `.tmpKg3rs5/cargo`.
     #[test]
     fn isolated_build_paths_derive_from_the_sha() {
+        if !test_cargo_env::in_clean_cargo_test() {
+            return;
+        }
         // The publisher's root is fixed, never relative to `$TMPDIR`: Cargo
         // hashes the checkout location into `-C metadata` (#1891).
         assert_eq!(

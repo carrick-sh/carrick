@@ -6,7 +6,9 @@
 # Runs right after sccache is installed, in every job where
 # compiler-cache-env.sh chose backend=r2, and before any compile. It reads the
 # SCCACHE_* settings that script exported, so the server it starts is the one
-# every later rustc wrapper call connects to. The server never idles out: it
+# every later rustc wrapper call connects to, and exports RUSTC_WRAPPER into
+# $GITHUB_ENV on startup success so bare `cargo` commands (not only `just`)
+# compile through sccache (#3716). The server never idles out: it
 # must still be up for the first compile after long install steps, and a
 # hosted runner is discarded with the job.
 #
@@ -29,6 +31,7 @@ fi
 
 for attempt in 1 2; do
     if error=$(SCCACHE_IDLE_TIMEOUT=0 "$sccache_bin" --start-server 2>&1); then
+        echo "RUSTC_WRAPPER=$sccache_bin" >> "$GITHUB_ENV"
         echo "compiler cache: R2 server started (attempt $attempt)"
         exit 0
     fi

@@ -13,10 +13,12 @@
 # lives until `just ci-cache-finish` stops it at job end.
 #
 # A socket on this job's path that no server answers is stale and is
-# removed; one that answers is this job's server and is left running.
+# removed; one that answers is this job's server and is left running. Once the
+# server is up, export RUSTC_WRAPPER into $GITHUB_ENV so bare `cargo` commands
+# (not only `just`) compile through sccache (#3716).
 set -euo pipefail
 
-: "${SCCACHE_SERVER_UDS:?compiler-cache-env.sh did not select the local backend}"
+: "${GITHUB_ENV:?}" "${SCCACHE_SERVER_UDS:?compiler-cache-env.sh did not select the local backend}"
 sccache_bin=${CARRICK_SCCACHE_BIN:-sccache}
 if ! command -v "$sccache_bin" > /dev/null; then
     echo "compiler-cache-start-local: '$sccache_bin' is not installed; install it before this step" >&2
@@ -27,4 +29,5 @@ fi
 export CARRICK_SCCACHE=0
 export RUSTC_WRAPPER=
 export RUSTC_WORKSPACE_WRAPPER=
-exec just xtask compiler-cache-start
+just xtask compiler-cache-start
+echo "RUSTC_WRAPPER=$sccache_bin" >> "$GITHUB_ENV"
