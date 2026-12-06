@@ -7,6 +7,9 @@ inputs:
   root-only:
     description: Prepare only the root lockfile for historical checkouts
     default: "false"
+  save-registry-cache:
+    description: Allow trusted cache-warm Linux X64 publisher to save the shared Cargo registry cache
+    default: "true"
 outputs:
   cargo-home:
     description: Resolved CARGO_HOME directory populated by this action
@@ -95,7 +98,7 @@ runs:
         fi
         echo 'CARGO_NET_OFFLINE=true' >> "$GITHUB_ENV"
     - name: Save shared Cargo registry cache
-      if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.job == 'cache-warm' && runner.os == 'Linux' && runner.arch == 'X64' && steps.registry-cache.outputs.cache-hit != 'true'
+      if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.job == 'cache-warm' && runner.os == 'Linux' && runner.arch == 'X64' && inputs.save-registry-cache == 'true' && steps.registry-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
       with:
         path: |
