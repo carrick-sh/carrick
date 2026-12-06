@@ -1300,20 +1300,28 @@ impl HostIpc {
         }
         result.map_err(Into::into)
     }
-    /// Grow an admitted table before publishing any host slot reservation.
-    /// Caller serializes host admission and supplies a nondecreasing capacity.
+    /// Grow an admitted table to hold at least `capacity` descriptors before
+    /// publishing any host slot reservation.
+    ///
+    /// The one table grower the ring venue also uses
+    /// ([`IpcRegion::ensure_table_capacity`]), so a host crossing and the
+    /// ring agree on what a lost growth race means (#3695). Every thread of
+    /// a process shares its table: two of them can observe `NeedsBacking`
+    /// at once, and the first to grow leaves the other holding a smaller
+    /// extent. That loser's demand is already met, so it succeeds and its
+    /// caller reruns the install. Only storage the pool cannot supply is
+    /// `NoMemory` (ENOMEM).
     pub fn ensure_capacity(
         &self,
         table: fd::TableId,
         capacity: usize,
     ) -> Result<(), AdmissionError> {
-        let mut storage = self.provision_descriptors(capacity)?;
-        let result = self
-            .region()
-            .fd(HostLockWait)
-            .grow_table(table, &mut storage);
-        self.reclaim_descriptors(storage)?;
-        result.map_err(Into::into)
+        self.region()
+            .ensure_table_capacity(table, capacity, &HostLockWait)
+            .map_err(|error| match error {
+                IpcError::Fd(fd::Error::NoMemory) => AdmissionError::NoMemory,
+                error => AdmissionError::Shared(error),
+            })
     }
     /// Reclaim only an extent returned by this region's destroy/grow operation.
     pub(crate) fn reclaim_descriptors(&self, mut extent: fd::Extent) -> Result<(), AdmissionError> {
