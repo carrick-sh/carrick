@@ -6560,6 +6560,55 @@ fn serial_host_loaded_lane_host_signal_pending_before_its_armed_entry_reaches_th
     );
 }
 
+/// #3380: a host signal whose one-shot pump kick landed while the loaded lane
+/// had no authenticated ring-owner target (for example, before initial native
+/// admission or while `bind_zone_record`'s seqlock was odd) leaves
+/// `PROC_PENDING` unconsumed when the lane enters the guest. The lane must
+/// mark `pending_host_work` before entering so the guest returns at its next
+/// ring syscall boundary and consumes the signal instead of spinning forever.
+///
+/// `serial_host`: `PROC_PENDING` is process-global.
+#[test]
+fn serial_host_loaded_lane_host_signal_pending_before_ring_owner_admission_reaches_the_ring() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let elf = native_exit_fixture_with_flags(
+        "../../../carrick-cli/tests/fixtures/x86_signal_host_term_ring.S",
+        &["-DNO_READY_WRITE"],
+    );
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let hook_calls = std::sync::Arc::clone(&calls);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = try_run_pool_fixture_with_loaded_pre_entry_hook(
+            &elf,
+            64,
+            64,
+            ROOT_AFFINITY_LOADED,
+            move |_, _| {
+                // Entry 1 precedes the root's first ring-served syscall
+                // (`rt_sigaction`), so `ingress.target` is `None` here.
+                if hook_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    carrick_signal_linux::publish_process_signal(libc::SIGTERM);
+                }
+            },
+        );
+        let _ = tx.send(result);
+    });
+    let outcome = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a host signal pending while ingress.target is None must reach the ring-bound root")
+        .expect("pending host signal before admission run");
+    assert!(
+        calls.load(Ordering::Acquire) >= 2,
+        "the guest must return at a work boundary to publish the pending signal"
+    );
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.stdout.as_slice()),
+        (0, &b"T\n"[..])
+    );
+}
+
 /// #3297: the host signal pump's self-pipe is a shared doorbell. A host
 /// SIGCHLD rings it too (any host child's exit, here the test binary's own
 /// tooling), and so does every pump binding. A pass that finds no host signal

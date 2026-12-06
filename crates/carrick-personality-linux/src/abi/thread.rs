@@ -2851,6 +2851,53 @@ mod tests {
             "reused control slot drops the old reference"
         );
     }
+
+    /// #3380: `enter_registered` re-binds the current thread's zone record on
+    /// every ring-served syscall on both ARM EL1 and x86 CPL0. Rewriting an
+    /// unchanged record opens an odd-seqlock window (`zone_seq & 1 != 0`) that
+    /// hides `zone_record()` from a host signal kick landing mid-write.
+    #[test]
+    fn rebinding_same_zone_record_does_not_open_an_odd_seqlock_window() {
+        let slot = super::ThreadControlSlot::new();
+        let record = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(19).unwrap(),
+            incarnation: 0x8000_0000_0000_0021,
+        };
+        slot.bind_zone_record(record);
+        assert_eq!(slot.zone_record(), Some(record));
+        let seq_after_first = slot.zone_seq.load(super::Ordering::SeqCst);
+        assert_eq!(seq_after_first & 1, 0, "published seqlock must be even");
+
+        // Re-binding the exact same record must not touch `zone_seq`.
+        slot.bind_zone_record(record);
+        assert_eq!(
+            slot.zone_seq.load(super::Ordering::SeqCst),
+            seq_after_first,
+            "unchanged zone record must not open an odd-seqlock window"
+        );
+        assert_eq!(slot.zone_record(), Some(record));
+
+        // Binding a different incarnation or id must still publish through the seqlock.
+        let replacement = carrick_sched_core::RecordRef {
+            id: carrick_sched_core::RecordId::from_raw(20).unwrap(),
+            incarnation: 0x8000_0000_0000_0022,
+        };
+        slot.bind_zone_record(replacement);
+        assert_eq!(
+            slot.zone_seq.load(super::Ordering::SeqCst),
+            seq_after_first + 2,
+            "changed zone record must advance the seqlock"
+        );
+        assert_eq!(slot.zone_record(), Some(replacement));
+
+        // Negative witness: an odd seqlock still refuses projection.
+        slot.zone_seq.fetch_add(1, super::Ordering::SeqCst);
+        assert_eq!(
+            slot.zone_record(),
+            None,
+            "in-flight seqlock writer must not project a torn record"
+        );
+    }
     #[test]
     fn carrier_queue_cleanup_cannot_clear_native_pending_custody() {
         let control = ThreadControlSlot::new();
