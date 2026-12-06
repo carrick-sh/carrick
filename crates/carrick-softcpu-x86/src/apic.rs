@@ -163,6 +163,11 @@ pub trait TscClock: Send + Sync + fmt::Debug {
 
     /// Account for `blocks` guest blocks at once, as that many
     /// [`Self::account_block`] calls would.
+    ///
+    /// Called once per chained launch by [`crate::RunningMachine::run_chain`],
+    /// so the published progress floor lags retired blocks by at most one
+    /// chain budget (`<= CHAIN_QUANTUM` in production) and must remain
+    /// monotonically non-decreasing per CPU and across sibling CPUs.
     fn account_blocks(&self, blocks: u64) {
         for _ in 0..blocks {
             self.account_block();
@@ -187,6 +192,12 @@ pub trait TscClock: Send + Sync + fmt::Debug {
 }
 
 /// Host monotonic TSC source backed by [`Instant`] with an optional block progress floor.
+///
+/// Shared across all sibling soft vCPUs in a VM: [`Self::now_tsc`] returns
+/// `host_tsc.max(block_ticks)` where `block_ticks` advances monotonically on
+/// each launch's [`TscClock::account_blocks`] publication (lagging retired
+/// blocks by at most one chain budget, `<= CHAIN_QUANTUM`), keeping guest-visible
+/// `RDTSC` and `CLOCK_MONOTONIC` monotonic per CPU and across CPUs.
 #[derive(Debug)]
 pub struct MonotonicTscClock {
     base_tsc: u64,

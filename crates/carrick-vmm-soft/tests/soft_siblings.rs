@@ -335,6 +335,21 @@ fn two_threads_execute_in_parallel_on_soft_x86() {
     assert_eq!(stdout, b"ok");
 }
 
+/// Two live threads on two soft vCPUs read `CLOCK_MONOTONIC` in a loop through
+/// chained code (`> CHAIN_QUANTUM` blocks per turn) and cross-check
+/// happens-before order via a shared sequence counter (#3644 P0-2, Director
+/// Ruling 2). Neither per-CPU nor cross-CPU time may regress.
+#[test]
+fn two_threads_observe_monotonic_clock_through_chained_code() {
+    if run_with_two_exposed_cpus("two_threads_observe_monotonic_clock_through_chained_code") {
+        return;
+    }
+    let (exit_code, stdout) =
+        run_production_c_fixture("tests/fixtures/soft_two_threads_monotonic_clock.c");
+    assert_eq!(exit_code, Some(7));
+    assert_eq!(stdout, b"ok");
+}
+
 #[test]
 fn peer_code_write_invalidates_cached_instruction_and_executes_new_bytes() {
     if run_with_two_exposed_cpus(

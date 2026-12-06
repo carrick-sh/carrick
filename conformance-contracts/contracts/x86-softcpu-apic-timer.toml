@@ -49,6 +49,7 @@ vm_free = [
   "carrick-vmm-soft::soft_hello::production_ring_slice_starts_after_cpl0_return_preparation",
   "carrick-vmm-soft::soft_hello::production_ring_rearms_slice_when_irq_return_head_is_busy_once",
   "carrick-vmm-soft::soft_hello::production_ring_slice_preempts_a_syscall_poller",
+  "carrick-softcpu-x86::softcpu_apic_timer::{unmapping_a_linked_target_with_invlpg_faults_at_its_va,switching_cr3_past_a_linked_target_faults_at_its_va,run_chain_publishes_tsc_floor_within_one_chain_budget}",
 ]
 
 [bindings.unresolved]

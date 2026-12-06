@@ -41,10 +41,15 @@ rationale = "Level 0 same-ISA copy-through binary translation in carrick-softcpu
 # Translation caching validates frame generations and live executable TLB mappings.
 # Direct block chaining (#3644): a block records the blocks that followed it
 # (carrick-softmmu BlockLink); a link replaces only the keyed lookup, so a
-# linked entry is validated like any other. A chained launch
+# linked entry is validated like any other (code-page generation and live
+# execute-TLB mapping, including unmap+INVLPG and CR3 switch). A chained launch
 # (RunningMachine::run_chain) follows plain control flow for at most
 # CHAIN_QUANTUM blocks and reads the host kick and the local APIC IRR before
-# every successor; softcpu_apic_timer.rs binds each bound with a negative witness.
+# every successor; per-launch TSC floor publication (account_blocks) lags
+# retired blocks by at most one chain budget (<= CHAIN_QUANTUM) and keeps
+# guest-visible time (RDTSC / CLOCK_MONOTONIC) monotonic per CPU and across
+# CPUs. softcpu_apic_timer.rs and soft_siblings.rs bind each bound with a
+# negative witness.
 # #626 items 4 (cross-page LOCK
 # atomicity) and 5 (in-block self-modification) remain outside this contract.
 
@@ -105,6 +110,8 @@ vm_free = [
   "carrick-softcpu-x86::softcpu_v3::{unadvertised_extensions_raise_ud_with_enabled_avx_state,installed_view_gates_each_extension_before_memory_or_state_mutation}",
   "carrick-softcpu-x86::cpu::cpuid_admission_tests::{cpuid_admission_refuses_missing_host_features_before_mutating_cpu,legacy_crypto_profile_does_not_require_host_vector_storage}",
   "carrick-softmmu::walker::tests::repeated_code_mark_flushes_only_on_state_change",
+  "carrick-softcpu-x86::softcpu_apic_timer::{unmapping_a_linked_target_with_invlpg_faults_at_its_va,switching_cr3_past_a_linked_target_faults_at_its_va,run_chain_publishes_tsc_floor_within_one_chain_budget}",
+  "carrick-vmm-soft::soft_siblings::two_threads_observe_monotonic_clock_through_chained_code",
 ]
 
 [bindings.unresolved]

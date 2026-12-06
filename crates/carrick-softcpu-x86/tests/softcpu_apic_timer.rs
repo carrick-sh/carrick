@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use carrick_softcpu_x86::{
-    ApicCluster, DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
+    ApicCluster, ApicNode, DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
     LAPIC_DEFAULT_PHYS_BASE, LAPIC_DFR_OFFSET, LAPIC_ESR_ILLEGAL_REG_ADDRESS, LAPIC_ESR_OFFSET,
     LAPIC_ESR_RECEIVE_ILLEGAL_VECTOR, LAPIC_ESR_SEND_ILLEGAL_VECTOR, LAPIC_ICR_DELIVERY_FIXED,
     LAPIC_ICR_DEST_MODE_LOGICAL, LAPIC_ICR_HIGH_OFFSET, LAPIC_ICR_LEVEL_ASSERT,
@@ -21,9 +21,9 @@ use carrick_softcpu_x86::{
     LAPIC_MMIO_SIZE, LAPIC_SVR_ENABLE, LAPIC_SVR_OFFSET, LAPIC_TIMER_CCR_OFFSET,
     LAPIC_TIMER_DCR_OFFSET, LAPIC_TIMER_ICR_OFFSET, LAPIC_TPR_OFFSET, LAPIC_VERSION_DEFAULT,
     LinearPlacement, LocalApic, MSR_IA32_APIC_BASE, MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE,
-    ManualTscClock, MmioHoles, OwnerGeneration, PF_ERR_WRITE, RootGpa, SOFT_TLB_PAGE_MASK,
-    SOFT_TLB_PAGE_SIZE, SoftCpuContext, SoftMachine, SoftMachineExit, SoftMmuMemory, SoftSegment,
-    X86Exception, reg,
+    ManualTscClock, MmioHoles, MonotonicTscClock, OwnerGeneration, PF_ERR_INSTR, PF_ERR_WRITE,
+    RootGpa, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SoftCpuContext, SoftMachine, SoftMachineExit,
+    SoftMmuMemory, SoftSegment, TscClock, X86Exception, reg,
 };
 
 const GEN: OwnerGeneration = OwnerGeneration::FIRST;
@@ -1952,5 +1952,378 @@ fn code_rewritten_after_chaining_runs_the_new_code() {
         machine.cpu().linked_entry_count() + 16 >= blocks,
         "{} linked of {blocks}",
         machine.cpu().linked_entry_count()
+    );
+}
+
+/// Negative witness for execute-TLB validation on a linked entry (#3644 P0-1):
+/// block `A` on page 1 chains through `jmp B` to block `B` on page 2 inside
+/// `run_chain`. Neither page's backing bytes change (so code-page generations
+/// stay fresh and `extents_ok` remains true). At iteration `r9` the guest
+/// clears `B`'s PTE and executes `invlpg [B]`, then jumps back `A -> B`.
+/// `code_page_tlb_matches_running` (`tlb_ok`) must reject the stale link and
+/// deliver `#PF` with `CR2 == B`'s VA.
+#[test]
+fn unmapping_a_linked_target_with_invlpg_faults_at_its_va() {
+    const PAGE_A_VA: u64 = 0xffff_8000_0005_0000;
+    const PAGE_B_VA: u64 = PAGE_A_VA + 0x1000;
+    const PT_ALIAS_VA: u64 = 0xffff_8000_0006_0000;
+    #[rustfmt::skip]
+    let page_a = [
+        // A:
+        0x48, 0xff, 0xc1,                   // inc rcx
+        0x4c, 0x39, 0xc9,                   // cmp rcx, r9
+        0x74, 0x05,                         // je U
+        // J:
+        0xe9, 0xf3, 0x0f, 0x00, 0x00,       // jmp B (next page)
+        // U (offset 13):
+        0x49, 0xc7, 0x02, 0x00, 0x00, 0x00, 0x00, // mov qword ptr [r10], 0
+        0x41, 0x0f, 0x01, 0x3b,             // invlpg [r11]
+        0xeb, 0xe6,                         // jmp A
+    ];
+    #[rustfmt::skip]
+    let page_b = [
+        // B:
+        0x48, 0xff, 0xc2,                   // inc rdx
+        0x4c, 0x39, 0xc1,                   // cmp rcx, r8
+        0x0f, 0x85, 0xf4, 0xef, 0xff, 0xff, // jne A (previous page)
+        0xe6, 0x80,                         // out 0x80, al (must not be reached)
+    ];
+    // #PF handler at ISR_VA: pop error code -> r12, faulting RIP -> r13, exit port 0x81.
+    let pf_isr = [0x41, 0x5c, 0x41, 0x5d, 0xe6, 0x81];
+
+    let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &SPIN);
+    machine.mem_mut().write_gpa(isr_frame.raw(), &pf_isr);
+    machine.mem_mut().write_gpa(
+        data_frame.raw() + 0x100 + 14 * 16,
+        &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+    );
+    let frame_a = machine.mem_mut().map_page(PAGE_A_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame_a.raw(), &page_a);
+    let frame_b = machine.mem_mut().map_page(PAGE_B_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame_b.raw(), &page_b);
+    machine
+        .mem_mut()
+        .map_va_to_frame(PT_ALIAS_VA, FrameGpa::new(PT_HIGH_GPA), Perms::KERNEL_RW);
+
+    let b_pte_va = PT_ALIAS_VA + ((PAGE_B_VA >> 12) & 0x1ff) * 8;
+    let ctx = machine.context_mut();
+    ctx.rip = PAGE_A_VA;
+    ctx.gpr[reg::RCX] = 0;
+    ctx.gpr[reg::RDX] = 0;
+    ctx.gpr[reg::R9] = 50;
+    ctx.gpr[reg::R8] = 100;
+    ctx.gpr[reg::R10] = b_pte_va;
+    ctx.gpr[reg::R11] = PAGE_B_VA;
+
+    let mut blocks = 0;
+    let exit_port = loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks < 10_000, "the loop never faulted or exited"),
+            Some(SoftMachineExit::IoOut { port, .. }) => break port,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    };
+    assert_eq!(
+        exit_port, 0x81,
+        "stale linked block kept running after unmap (port {exit_port:#x})"
+    );
+    assert_eq!(machine.context().cr2, PAGE_B_VA, "#PF CR2 must be B's VA");
+    assert_eq!(
+        machine.context().gpr[reg::R12],
+        u64::from(PF_ERR_INSTR),
+        "#PF error code must report a non-present supervisor instruction fetch"
+    );
+    assert_eq!(
+        machine.context().gpr[reg::R13],
+        PAGE_B_VA,
+        "#PF saved RIP must be B's VA"
+    );
+    assert_eq!(
+        machine.context().gpr[reg::RDX],
+        49,
+        "B must run 49 times before unmap and never after"
+    );
+    assert_eq!(machine.context().gpr[reg::RCX], 51);
+    assert!(
+        machine.cpu().linked_entry_count() >= 100,
+        "expected chained loop to follow successor links before unmap, got {} linked entries",
+        machine.cpu().linked_entry_count()
+    );
+}
+
+/// CR3-switch variant of the execute-TLB negative witness (#3644 P0-1):
+/// block `A` chains to block `B` inside `run_chain`. At iteration `r9` the
+/// guest loads a second page-table root (`mov cr3, r10`) where `A` remains
+/// mapped identically (keeping its cached block and successor link to `B`)
+/// while `B` is unmapped, then jumps back `A -> B`. `tlb_ok` must reject the
+/// stale link under the new CR3 and deliver `#PF` with `CR2 == B`'s VA.
+#[test]
+fn switching_cr3_past_a_linked_target_faults_at_its_va() {
+    const PAGE_A_VA: u64 = 0xffff_8000_0005_0000;
+    const PAGE_B_VA: u64 = PAGE_A_VA + 0x1000;
+    #[rustfmt::skip]
+    let page_a = [
+        // A:
+        0x48, 0xff, 0xc1,                   // inc rcx
+        0x4c, 0x39, 0xc9,                   // cmp rcx, r9
+        0x74, 0x05,                         // je U
+        // J:
+        0xe9, 0xf3, 0x0f, 0x00, 0x00,       // jmp B (next page)
+        // U (offset 13):
+        0x41, 0x0f, 0x22, 0xda,             // mov cr3, r10
+        0xeb, 0xed,                         // jmp A
+    ];
+    #[rustfmt::skip]
+    let page_b = [
+        // B:
+        0x48, 0xff, 0xc2,                   // inc rdx
+        0x4c, 0x39, 0xc1,                   // cmp rcx, r8
+        0x0f, 0x85, 0xf4, 0xef, 0xff, 0xff, // jne A (previous page)
+        0xe6, 0x80,                         // out 0x80, al (must not be reached)
+    ];
+    let pf_isr = [0x41, 0x5c, 0x41, 0x5d, 0xe6, 0x81];
+
+    let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &SPIN);
+    machine.mem_mut().write_gpa(isr_frame.raw(), &pf_isr);
+    machine.mem_mut().write_gpa(
+        data_frame.raw() + 0x100 + 14 * 16,
+        &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+    );
+    let frame_a = machine.mem_mut().map_page(PAGE_A_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame_a.raw(), &page_a);
+    let frame_b = machine.mem_mut().map_page(PAGE_B_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame_b.raw(), &page_b);
+
+    // Build a second page-table root identical to PML4_GPA except B's PTE is 0.
+    let pml4_2 = machine.mem_mut().alloc_frame();
+    let pdpt_high_2 = machine.mem_mut().alloc_frame();
+    let pd_high_2 = machine.mem_mut().alloc_frame();
+    let pt_high_2 = machine.mem_mut().alloc_frame();
+    let mut pt_copy = machine.mem().read_bytes(PT_HIGH_GPA, 4096).to_vec();
+    let b_slot = (((PAGE_B_VA >> 12) & 0x1ff) * 8) as usize;
+    pt_copy[b_slot..b_slot + 8].fill(0);
+    machine.mem_mut().write_gpa(pt_high_2.raw(), &pt_copy);
+    let branch = PTE_P | PTE_W | PTE_U;
+    let pml4_low_entry = machine.mem().read_u64(PML4_GPA);
+    machine.mem_mut().write_u64(pml4_2.raw(), pml4_low_entry);
+    machine
+        .mem_mut()
+        .write_u64(pml4_2.raw() + 256 * 8, pdpt_high_2.raw() | branch);
+    machine
+        .mem_mut()
+        .write_u64(pdpt_high_2.raw(), pd_high_2.raw() | branch);
+    machine
+        .mem_mut()
+        .write_u64(pd_high_2.raw(), pt_high_2.raw() | branch);
+    machine
+        .mem_mut()
+        .extents
+        .set_root_generation(RootGpa::page_aligned(pml4_2).unwrap(), GEN);
+
+    let ctx = machine.context_mut();
+    ctx.rip = PAGE_A_VA;
+    ctx.gpr[reg::RCX] = 0;
+    ctx.gpr[reg::RDX] = 0;
+    ctx.gpr[reg::R9] = 50;
+    ctx.gpr[reg::R8] = 100;
+    ctx.gpr[reg::R10] = pml4_2.raw();
+
+    let mut blocks = 0;
+    let exit_port = loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks < 10_000, "the loop never faulted or exited"),
+            Some(SoftMachineExit::IoOut { port, .. }) => break port,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    };
+    assert_eq!(
+        exit_port, 0x81,
+        "stale linked block kept running after CR3 switch (port {exit_port:#x})"
+    );
+    assert_eq!(machine.context().cr3, pml4_2.raw());
+    assert_eq!(machine.context().cr2, PAGE_B_VA, "#PF CR2 must be B's VA");
+    assert_eq!(
+        machine.context().gpr[reg::R12],
+        u64::from(PF_ERR_INSTR),
+        "#PF error code must report a non-present supervisor instruction fetch"
+    );
+    assert_eq!(machine.context().gpr[reg::R13], PAGE_B_VA);
+    assert_eq!(machine.context().gpr[reg::RDX], 49);
+    assert_eq!(machine.context().gpr[reg::RCX], 51);
+    assert!(
+        machine.cpu().linked_entry_count() >= 100,
+        "expected chained loop to follow successor links before CR3 switch, got {} linked entries",
+        machine.cpu().linked_entry_count()
+    );
+}
+
+/// Witness for the per-launch TSC floor publication bound (#3644 P0-2,
+/// Director Ruling 2): `RunningMachine::run_chain` publishes retired blocks to
+/// the shared `MonotonicTscClock` once per launch via `account_blocks`, so the
+/// published floor lags retired blocks by at most one chain budget
+/// (`<= CHAIN_QUANTUM`) during execution, catches up at launch exit, and keeps
+/// `now_tsc` / guest `RDTSC` monotonically non-decreasing.
+#[test]
+fn run_chain_publishes_tsc_floor_within_one_chain_budget() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Debug)]
+    struct FloorTrackingClock {
+        inner: MonotonicTscClock,
+        published_blocks: AtomicU64,
+        publications: AtomicU64,
+    }
+
+    impl TscClock for FloorTrackingClock {
+        fn now_tsc(&self, tsc_hz: u64) -> u64 {
+            self.inner.now_tsc(tsc_hz)
+        }
+
+        fn account_block(&self) {
+            self.account_blocks(1);
+        }
+
+        fn account_blocks(&self, blocks: u64) {
+            self.inner.account_blocks(blocks);
+            self.published_blocks.fetch_add(blocks, Ordering::AcqRel);
+            self.publications.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn wait_until(
+            &self,
+            deadline_tsc: Option<u64>,
+            tsc_hz: u64,
+            kick: &ApicNode,
+            max_wait: Duration,
+            ready: &dyn Fn() -> bool,
+        ) -> bool {
+            self.inner
+                .wait_until(deadline_tsc, tsc_hz, kick, max_wait, ready)
+        }
+    }
+
+    const TSC_HZ: u64 = 1_000_000_000;
+    // 10 ms of virtual TSC per block so the block floor dominates host_tsc
+    // regardless of host speed or scheduling load.
+    const TICKS_PER_BLOCK: u64 = 10_000_000;
+
+    let clock = Arc::new(FloorTrackingClock {
+        inner: MonotonicTscClock::with_block_floor(0, TICKS_PER_BLOCK),
+        published_blocks: AtomicU64::new(0),
+        publications: AtomicU64::new(0),
+    });
+    let mut machine = spinning_machine();
+    machine.set_clock(Arc::clone(&clock) as Arc<dyn TscClock>);
+
+    let mut retired_total = 0u64;
+    let mut max_mid_chain_lag = 0u64;
+    let mut prev_tsc = clock.now_tsc(TSC_HZ);
+    for launch_idx in 1..=3u64 {
+        let mut mid_retired = retired_total;
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {
+                mid_retired += 1;
+                let published = clock.published_blocks.load(Ordering::Acquire);
+                let lag = mid_retired.saturating_sub(published);
+                assert!(
+                    lag < CHAIN_QUANTUM,
+                    "TSC floor lag {lag} must stay strictly below one chain budget ({CHAIN_QUANTUM}) mid-chain"
+                );
+                max_mid_chain_lag = max_mid_chain_lag.max(lag);
+            })
+            .unwrap();
+        assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
+        retired_total += launch.blocks;
+        assert_eq!(
+            clock.published_blocks.load(Ordering::Acquire),
+            retired_total,
+            "launch {launch_idx} must publish all {retired_total} retired blocks at exit"
+        );
+        assert_eq!(
+            clock.publications.load(Ordering::Acquire),
+            launch_idx,
+            "run_chain must publish once per launch, not per block"
+        );
+        let now = clock.now_tsc(TSC_HZ);
+        let expected_floor = retired_total * TICKS_PER_BLOCK;
+        assert!(
+            now >= prev_tsc && now >= expected_floor,
+            "published TSC floor must advance monotonically to at least {expected_floor}: prev={prev_tsc}, now={now}"
+        );
+        if launch_idx >= 2 {
+            assert!(
+                now >= prev_tsc + CHAIN_QUANTUM * TICKS_PER_BLOCK,
+                "launch {launch_idx} must advance TSC by at least one launch floor: prev={prev_tsc}, now={now}"
+            );
+        }
+        prev_tsc = now;
+    }
+    assert_eq!(
+        max_mid_chain_lag,
+        CHAIN_QUANTUM - 1,
+        "mid-chain lag reaches budget-1 before per-launch publication"
+    );
+
+    // Part 2: Guest RDTSC across a chained spin loop longer than one chain
+    // budget (300 > CHAIN_QUANTUM = 256) must be strictly monotonic and
+    // observe the first launch's published floor (>= CHAIN_QUANTUM * TICKS_PER_BLOCK)
+    // before the second RDTSC returns, then publish the tail at launch exit.
+    //   rdtsc; shl rdx, 32; or rax, rdx; mov r8, rax
+    //   mov ecx, 300; 1: dec ecx; jnz 1b
+    //   rdtsc; shl rdx, 32; or rax, rdx; mov r9, rax
+    //   out 0x80, al
+    #[rustfmt::skip]
+    let rdtsc_code = [
+        0x0f, 0x31,                         // rdtsc
+        0x48, 0xc1, 0xe2, 0x20,             // shl rdx, 32
+        0x48, 0x09, 0xd0,                   // or rax, rdx
+        0x49, 0x89, 0xc0,                   // mov r8, rax
+        0xb9, 0x2c, 0x01, 0x00, 0x00,       // mov ecx, 300
+        // spin (offset 17):
+        0xff, 0xc9,                         // dec ecx
+        0x75, 0xfc,                         // jnz spin
+        0x0f, 0x31,                         // rdtsc
+        0x48, 0xc1, 0xe2, 0x20,             // shl rdx, 32
+        0x48, 0x09, 0xd0,                   // or rax, rdx
+        0x49, 0x89, 0xc1,                   // mov r9, rax
+        0xe6, 0x80,                         // out 0x80, al
+    ];
+    let (mut rdtsc_machine, _, _) = setup_apic_machine(0, &rdtsc_code);
+    let clock2 = Arc::new(MonotonicTscClock::with_block_floor(0, TICKS_PER_BLOCK));
+    rdtsc_machine.set_clock(Arc::clone(&clock2) as Arc<dyn TscClock>);
+    let mut total_blocks = 0u64;
+    loop {
+        let launch = rdtsc_machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        total_blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(total_blocks < 2_000, "rdtsc loop did not exit"),
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    let t1 = rdtsc_machine.context().gpr[reg::R8];
+    let t2 = rdtsc_machine.context().gpr[reg::R9];
+    let t_after = clock2.now_tsc(TSC_HZ);
+    assert!(
+        t2 >= t1 && t2 >= CHAIN_QUANTUM * TICKS_PER_BLOCK,
+        "guest RDTSC across a 300-block chained loop must advance monotonically past one chain budget's floor: t1={t1}, t2={t2}"
+    );
+    assert!(
+        t_after >= t2 && t_after >= total_blocks * TICKS_PER_BLOCK,
+        "post-exit TSC floor must include all {total_blocks} retired blocks: t2={t2}, t_after={t_after}"
     );
 }
