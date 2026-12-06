@@ -1708,6 +1708,11 @@ impl LifecycleHatches {
 // 448, not 384: the synchronous-fault fields (`fault_address`, `fault_code`,
 // `fault_signal`) and the member `release_waiter` took the last padding before
 // the 64-aligned `ServiceCell`, which therefore moved from 256 to 320 (#1100).
+// Shared in place by a CPL0 host and image (#3680); their offsets are facts
+// of `EL1_ABI_LAYOUT_HASH`, which seeds every admitted identity.
+carrick_core_abi::shared_layout!(ThreadControlSlot {});
+carrick_core_abi::shared_layout!(ThreadLifecyclePage {});
+
 // Loan sizes and `EL1_ABI_LAYOUT_HASH` derive from this layout.
 const _: () = assert!(core::mem::size_of::<ThreadControlSlot>() == 448);
 const _: () = assert!(core::mem::align_of::<carrick_core_abi::service::ServiceCell>() == 64);

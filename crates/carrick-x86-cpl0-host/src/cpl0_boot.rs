@@ -918,7 +918,7 @@ pub fn backing_identity(ids: &dyn PhysicalFrameInventory) -> Result<BackingIdent
 
 /// Refuse stale shared layouts before entering or publishing a guest image.
 pub fn validate_layout_hash(found: u64) -> Result<(), TrapError> {
-    let expected = carrick_el1_abi::EL1_ABI_LAYOUT_HASH;
+    let expected = carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH;
     if found != expected {
         return Err(TrapError::ImageAbiMismatch { expected, found });
     }
@@ -2844,13 +2844,13 @@ mod forward_execution_tests {
             carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
             [1, 8, 4, 0, 4]
         );
-        validate_layout_hash(carrick_el1_abi::EL1_ABI_LAYOUT_HASH)
+        validate_layout_hash(carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH)
             .expect("current CPL0 layout hash is accepted");
-        let stale = carrick_el1_abi::EL1_ABI_LAYOUT_HASH ^ 1;
+        let stale = carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH ^ 1;
         assert!(matches!(
             validate_layout_hash(stale),
             Err(TrapError::ImageAbiMismatch { expected, found })
-                if expected == carrick_el1_abi::EL1_ABI_LAYOUT_HASH && found == stale
+                if expected == carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH && found == stale
         ));
     }
 
@@ -7872,7 +7872,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         })
     }
 
-    fn metadata<T>(&self, offset: u64) -> &T {
+    fn metadata<T>(&self, offset: u64) -> &T
+    where
+        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_core_abi::AdmitsLayout<T>,
+    {
         // SAFETY: the retained owner initialized each aligned record before
         // publication. Callers access atomic metadata or their stopped lane.
         unsafe { &*self.metadata_base.as_ptr().add(offset as usize).cast::<T>() }
@@ -8705,7 +8708,7 @@ mod initial_reply_tests {
         let request = X86InitialBootRequest {
             magic: X86_INITIAL_BOOT_MAGIC,
             version: X86_INITIAL_BOOT_VERSION,
-            layout_hash: carrick_el1_abi::EL1_ABI_LAYOUT_HASH,
+            layout_hash: carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH,
             table_grant_count: 5,
             data_grant_count: 2,
             publication_capacity: 2,
@@ -9482,13 +9485,31 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
     /// # Safety
     /// The stopped bootstrap owner must select an initialized, aligned record
     /// at `offset`, and retain exclusive access for non-atomic mutations.
-    pub unsafe fn metadata<T>(&self, offset: u64) -> &T {
+    ///
+    /// Only a record the image's admitted layout identity covers can be
+    /// mapped (#3680); a record outside it does not compile:
+    /// ```compile_fail,E0277
+    /// use carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo;
+    /// use carrick_x86_cpl0_host::cpl0_boot::BootstrapCustody;
+    /// #[repr(C)]
+    /// struct Unadmitted(u64);
+    /// fn read<M: CarrierMemoryIo>(custody: &BootstrapCustody<M>) {
+    ///     let _ = unsafe { custody.metadata::<Unadmitted>(0) };
+    /// }
+    /// ```
+    pub unsafe fn metadata<T>(&self, offset: u64) -> &T
+    where
+        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_core_abi::AdmitsLayout<T>,
+    {
         self.0.metadata(offset)
     }
     /// # Safety
     /// The stopped bootstrap owner must select an initialized, aligned record
     /// at `offset`, and retain exclusive access for the returned borrow.
-    pub unsafe fn metadata_mut<T>(&mut self, offset: u64) -> &mut T {
+    pub unsafe fn metadata_mut<T>(&mut self, offset: u64) -> &mut T
+    where
+        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_core_abi::AdmitsLayout<T>,
+    {
         // SAFETY: the caller upholds the record initialization, alignment, and
         // exclusive-access contract; the borrow cannot outlive this custody.
         unsafe { &mut *self.0.metadata_base.0.as_ptr().add(offset as usize).cast() }
@@ -10984,7 +11005,7 @@ pub fn load_guest_mm<C: Cpl0BootCarrier>(
         let request = X86InitialBootRequest {
             magic: X86_INITIAL_BOOT_MAGIC,
             version: X86_INITIAL_BOOT_VERSION,
-            layout_hash: carrick_el1_abi::EL1_ABI_LAYOUT_HASH,
+            layout_hash: carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH,
             region_count: image.regions.len() as u32,
             executable_region_count: image.executable_region_count as u32,
             executable_entry: image.executable_entry,
