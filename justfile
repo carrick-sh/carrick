@@ -257,13 +257,15 @@ clippy *ARGS:
     set -euo pipefail
     if [ "{{os()}}" = "macos" ]; then
         # macOS lints the whole workspace (HVF backend included) with default features.
-        exec {{_admit}} {{_cargo}} clippy --workspace --all-targets --keep-going {{ARGS}} -- -D warnings
+        {{_admit}} {{_cargo}} clippy --workspace --all-targets --keep-going {{ARGS}} -- -D warnings
+        exec just --justfile {{justfile()}} lint-host-globals
     fi
     if [ "{{os()}}" = "linux" ]; then
         # Keep production dependency features separate from dependency test targets.
         {{_admit}} {{_cargo}} clippy -p carrick-cli {{_platform_features}} --all-targets --keep-going {{ARGS}} -- -D warnings
         {{_admit}} {{_cargo}} clippy -p carrick-xtask --lib --bins --keep-going {{ARGS}} -- -D warnings
-        exec just --justfile {{justfile()}} clippy-linux {{ARGS}}
+        just --justfile {{justfile()}} clippy-linux {{ARGS}}
+        exec just --justfile {{justfile()}} lint-host-globals
     fi
     # Off-macOS: lint carrick-cli + its platform dep-closure (carrick-runtime, the
     # shared x86/aarch64 engines, this host's VMM backend) under the backend feature
@@ -273,6 +275,20 @@ clippy *ARGS:
     # carrick-xtask so CI/xtask changes are clippy-gated on Linux.
     {{_admit}} {{_cargo}} clippy -p carrick-cli {{_platform_features}} --all-targets --keep-going {{ARGS}} -- -D warnings
     exec {{_admit}} {{_cargo}} clippy -p carrick-xtask --all-features --all-targets --keep-going {{ARGS}} -- -D warnings
+
+# carrick-runtime's lib unit tests share one process: its EL1 region word,
+# test zone binding, first-entry observer and host signal pending sets are
+# reached only under `carrick_test_support::HostGlobalsLease` (#3674). This
+# pass denies the raw paths listed in `crates/carrick-runtime/lint/host-globals/
+# clippy.toml`; clippy resolves each path, so an import or alias is caught.
+# The workspace allows `disallowed_methods` (its clippy.toml is a census), so
+# this is a separate configuration and a separate pass.
+lint-host-globals:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{os()}}" = "macos" ]; then features=""; else features="--no-default-features --features platform-linux"; fi
+    CLIPPY_CONF_DIR="{{justfile_directory()}}/crates/carrick-runtime/lint/host-globals" \
+        {{_admit}} {{_cargo}} clippy -p carrick-runtime $features --lib --profile test --no-deps -- -D warnings -D clippy::disallowed_methods
 
 # Lint the Linux platform closure, xtask (all features) and x86 CPL0 across all
 # targets (`tests/`, `benches/`, `examples/`, unit tests). `_platform_crates`

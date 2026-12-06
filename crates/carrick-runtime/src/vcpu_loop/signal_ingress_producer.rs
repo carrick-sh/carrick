@@ -69,7 +69,7 @@ impl HostSignalBridgeGuard {
 
     /// Publish a process-directed host signal while this guard holds the
     /// pending sets. The raw `carrick_signal_linux` writers are disallowed
-    /// in this crate (its `clippy.toml`): a test can only publish while it
+    /// in this crate (`just lint-host-globals`): a test can only publish while it
     /// holds a guard, so no other test sees or consumes the signal (#3674).
     #[allow(
         clippy::disallowed_methods,
