@@ -9,7 +9,6 @@ pub mod control;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub mod fork_mm;
 pub mod live_context;
-pub mod table_admission;
 pub use super::x86_initial_mm as initial_mm;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub mod interrupt;
