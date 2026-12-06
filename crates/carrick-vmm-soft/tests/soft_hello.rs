@@ -616,6 +616,43 @@ fn production_ring_forked_child_writes_and_is_reaped() {
     assert_eq!(run.exit, Some(7), "{}", run.summary());
 }
 
+/// Soft blocks slot 0 may retire, after the initial-MM admission, to run
+/// eight rounds of fork, child exit and `wait4` (`fork_rounds.S`).
+///
+/// The contract `kernel.x86.fork-table-cost` (#3644): a fork prepare loads,
+/// verifies and stores every word of the parent's page tables, and the CPL0
+/// descriptor window admits a table page once, never once a word. Measured
+/// on this fixture: 2.83 million blocks with the per-page admission, and
+/// between 5 and 6 million when every word is decided from the grant, boot
+/// root and extent spans (origin/main 9f376ca86).
+const FORK_ROUNDS_BLOCK_BUDGET: u64 = 3_200_000;
+
+/// The cost contract for a fork's page-table work on the soft x86 carrier,
+/// through the production CPL0 image: a run past the budget stops as
+/// `StepBudget` and fails here.
+#[test]
+fn production_ring_fork_rounds_fit_their_block_budget() {
+    let elf = assemble_static_fixture(
+        "fork-rounds",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fork_rounds.S"),
+        &[],
+    );
+    // The production progress floor (100 ns a block), so the budget is the
+    // only thing this run changes.
+    let ticks_per_block =
+        std::num::NonZeroU64::new(carrick_vmm_soft::carrier::SOFT_TSC_HZ / 10_000_000)
+            .expect("100 ns per block");
+    let run = run_with_options(
+        &elf,
+        None,
+        Some((ticks_per_block, FORK_ROUNDS_BLOCK_BUDGET)),
+        None,
+    );
+    assert!(run.failure.is_none(), "{}", run.summary());
+    assert!(run.stdout.is_empty(), "{}", run.summary());
+    assert_eq!(run.exit, Some(7), "{}", run.summary());
+}
+
 #[test]
 fn production_ring_non_last_threads_raw_exit() {
     let elf = assemble_static_fixture(

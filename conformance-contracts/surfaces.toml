@@ -1861,6 +1861,7 @@ surfaces = [
   { path = "crates/carrick-vmm-soft/src/memory.rs", contract = "softmmu.x86.tlb-walker" },
   # Pure soft-x86 boot bring-up probe (#671), not wired to the runtime; no guest-visible behaviour yet.
   { path = "crates/carrick-vmm-soft/src/probe.rs", contracts = [] },
+  { path = "crates/carrick-vmm-soft/tests/soft_hello.rs", contract = "kernel.x86.fork-table-cost" },
   { path = "crates/carrick-vmm-soft/tests/soft_siblings.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-x86-carrier/src/entry.rs", contract = "core.entry.completion" },
   { path = "crates/carrick-x86-carrier/src/entry.rs", contract = "kernel.native.entropy" },
@@ -1872,8 +1873,8 @@ surfaces = [
   { path = "crates/carrick-x86-carrier/src/native_execution.rs", contract = "core.entry.completion" },
   { path = "crates/carrick-x86-carrier/src/native_irq.rs", contract = "kernel.time.native-routing" },
   { path = "crates/carrick-x86-carrier/src/personality.rs", contract = "core.entry.completion" },
-  { path = "crates/carrick-x86-carrier/src/table_admission.rs", contract = "core.entry.completion" },
-  { path = "crates/carrick-x86-carrier/src/table_admission/tests.rs", contract = "core.entry.completion" },
+  { path = "crates/carrick-x86-carrier/src/table_admission.rs", contract = "kernel.x86.fork-table-cost" },
+  { path = "crates/carrick-x86-carrier/src/table_admission/tests.rs", contract = "kernel.x86.fork-table-cost" },
   { path = "crates/carrick-x86-carrier/src/table_span.rs", contract = "core.entry.completion" },
   { path = "crates/carrick-x86-cpl0-host/src/carrier_cpu.rs", contract = "kernel.mm.address-space-occupancy" },
   { path = "crates/carrick-x86-cpl0-host/src/carrier_cpu.rs", contract = "kernel.vcpu.shutdown-entry" },
