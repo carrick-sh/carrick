@@ -2265,6 +2265,214 @@ mod forward_execution_tests {
         assert_eq!(zone.spaces.bound_selections(mm_index), 0);
     }
 
+    /// Serve one fresh anonymous fault on CPU 0 through the production
+    /// crossing: `service_anonymous_grant` prepares it (`prepare_backing_grant`
+    /// opens the peer's run window), the ring applies the submitted Prepare,
+    /// and a second `service_anonymous_grant` settles it
+    /// (`settle_backing_grant` closes that window). `before` runs ahead of
+    /// the prepare, `between` after the prepare and before the settlement;
+    /// neither leaves a lane inside its guest run, so only an interval
+    /// reading of the right lane can see it (#3638).
+    fn settle_fresh_private_grant_on_cpu0(
+        before: impl FnOnce(&[crate::guest_run_lane::GuestRunLane; 2]),
+        between: impl FnOnce(&[crate::guest_run_lane::GuestRunLane; 2]),
+    ) -> (u64, u64) {
+        use carrick_mmu_core::aarch64::descriptor_txn::{DescriptorOp, DescriptorOutcome};
+        use carrick_mmu_core::owner_mmu::OwnerGrantMmu;
+        use carrick_mmu_core::x86::descriptor_txn::{PRESENT, PRIVATE, USER, WRITE};
+        use carrick_mmu_core::x86::owner_mmu::X86Mmu;
+
+        let mut fixture = ForwardVenueFixture::with_pod();
+        fixture.custody.0.bind_grant_portal().unwrap();
+        let lanes = Arc::clone(&fixture.custody.0.actual_run);
+        let cpu_id = carrick_guest_arch::CpuId::new(0);
+        let mm = INITIAL_MM_KEY;
+        let ram = Arc::clone(&fixture.custody.0.ram);
+        let zone = super::anonymous_owner::retained_cow_zone(&ram).unwrap();
+        let mm_index = zone.spaces.publish_closed(mm, 0x2000, 0).unwrap();
+        zone.space_entry(NonZeroU64::new(mm).unwrap())
+            .unwrap()
+            .admit_notifications(
+                NonZeroU64::MIN,
+                &carrick_sched_core::BoundedSpin(0),
+                &|owned| {
+                    let _ = owned.deliver_handbacks(&mut |_| {});
+                },
+            )
+            .unwrap();
+        let access = carrick_sched_core::spaces::notification::SpaceAccess::notified(
+            carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+                zone,
+                waker: carrick_sched_core::Waker::Host,
+                deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                    &|_, _, owned| {
+                        let _ = owned.deliver_handbacks(&mut |_| {});
+                    },
+                ),
+            },
+        );
+        access.open(mm_index);
+        let portal_ptr =
+            fixture.custody.0.grant_portal().unwrap() as *const carrick_el1_abi::MmPortalSlots;
+        let portal = unsafe { &*portal_ptr };
+        let carrier = fixture.custody.0._vm.identity().nonzero();
+        let root = RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap();
+        let owner = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                carrier,
+                carrick_el1_abi::ReservationMm::new(mm).unwrap(),
+                NonZeroU64::MIN,
+            )
+        };
+        fixture
+            .custody
+            .0
+            .fork_stock
+            .install(
+                (6..12)
+                    .map(|page| RootGpa::page_aligned(FrameGpa::new(page * 4096)).unwrap())
+                    .collect(),
+                carrick_hal::fork_stock::TableReserve::EMPTY,
+                Vec::new(),
+            )
+            .unwrap();
+        fixture
+            .custody
+            .0
+            .fork_stock
+            .register_root(owner, root)
+            .unwrap();
+        let write_u64 = |gpa: u64, val: u64| unsafe {
+            ram.host_ptr(gpa, 8)
+                .unwrap()
+                .cast::<u64>()
+                .write_unaligned(val);
+        };
+        // Every table level is present; the fault page's leaf is empty, so
+        // the grant is a fresh private anonymous Prepare.
+        write_u64(0x2000, 0x3000 | PRESENT | WRITE | USER);
+        write_u64(0x3000, 0x4000 | PRESENT | WRITE | USER);
+        write_u64(0x4000, 0x5000 | PRESENT | WRITE | USER);
+        let fault_va = 0x4000_u64;
+
+        let sequence = NonZeroU64::new(13).unwrap();
+        let window = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier,
+                mm: carrick_el1_abi::ReservationMm::new(mm).unwrap(),
+                incarnation: NonZeroU64::MIN,
+                sequence,
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+            range: carrick_el1_abi::ReservationRange::new(fault_va, fault_va + 4096).unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ_WRITE,
+            fault_page: fault_va,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let grant_slot = portal.grant(0).unwrap();
+        let editor = access
+            .try_begin_edit(
+                mm_index,
+                mm,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            editor.publish_selection(|| grant_slot.publish_fault_selection(sequence.get(), window)),
+            "publish a fresh anonymous fault selection"
+        );
+        drop(editor);
+
+        let mut image = context_with_root(1, root).hardware_image();
+        image.gprs[carrick_x86::X86Reg::Rax as usize] = 0;
+        image.gprs[carrick_x86::X86Reg::Rdi as usize] = fault_va;
+        image.cr3 = 0x2000;
+        let mut lease_io = TestIo { image };
+        let lease = StoppedCpuLease {
+            cpu: cpu_id,
+            io: &mut lease_io,
+        };
+
+        before(&lanes);
+        fixture
+            .custody
+            .0
+            .service_anonymous_grant(&lease, None)
+            .expect("host crossing prepares the fresh anonymous grant");
+        assert!(fixture.custody.0.anonymous_pending[0].is_some());
+        let claimed = grant_slot
+            .descriptor()
+            .claim_for_mm(mm)
+            .expect("submitted Prepare txn");
+        let txn = claimed.txn().expect("valid wire txn");
+        assert!(
+            matches!(txn.op, DescriptorOp::Prepare { publication, .. } if publication.va == fault_va),
+            "expected a fresh anonymous Prepare, got {:?}",
+            txn.op
+        );
+        let outcome =
+            X86Mmu::execute_grant(&fixture.custody.0._vm.words(), root.address().raw(), txn);
+        assert!(
+            matches!(outcome, DescriptorOutcome::Applied(_)),
+            "Prepare must apply on an empty leaf: {outcome:?}"
+        );
+        claimed.complete(outcome, || {});
+        between(&lanes);
+        assert!(
+            !lanes[0].is_running() && !lanes[1].is_running(),
+            "no lane is inside its guest run at settlement"
+        );
+        fixture
+            .custody
+            .0
+            .service_anonymous_grant(&lease, None)
+            .expect("second host crossing settles the fresh anonymous grant");
+        assert!(!fixture.custody.0._vm.is_quarantined());
+        assert!(fixture.custody.0.anonymous_pending[0].is_none());
+        let (leaf, _) = carrick_mmu_core::x86::descriptor_txn::read_terminal_descriptor(
+            &fixture.custody.0._vm.words(),
+            root,
+            carrick_guest_arch::UserVa::new(fault_va),
+        )
+        .unwrap();
+        assert_ne!(leaf & PRIVATE, 0, "the settled leaf is PRIVATE");
+        let witness = &fixture.custody.0.private_anonymous_witness;
+        (
+            witness.private_pages(),
+            witness.peer_active_private_grants(),
+        )
+    }
+
+    /// #3638: the peer CPU enters and leaves its guest run strictly between
+    /// the grant's prepare and its settlement, idle at both instants. The
+    /// production crossing must still count the grant as peer-active: the
+    /// window settlement closes is the one prepare opened, on the peer's lane.
+    #[test]
+    fn peer_run_between_production_prepare_and_settle_counts_as_overlap() {
+        let (private_pages, peer_active) =
+            settle_fresh_private_grant_on_cpu0(|_| {}, |lanes| drop(lanes[1].enter()));
+        assert_eq!(private_pages, 1);
+        assert_eq!(
+            peer_active, 1,
+            "a peer run inside the grant lifetime overlaps"
+        );
+    }
+
+    /// #3638 refusal: the preparing CPU's own lane runs inside the grant
+    /// lifetime (as it does to apply its own descriptor), and the peer ran
+    /// only before the prepare. The grant still settles its private page,
+    /// but it must not count as peer-active.
+    #[test]
+    fn own_lane_run_inside_production_grant_is_not_peer_overlap() {
+        let (private_pages, peer_active) = settle_fresh_private_grant_on_cpu0(
+            |lanes| drop(lanes[1].enter()),
+            |lanes| drop(lanes[0].enter()),
+        );
+        assert_eq!(private_pages, 1, "the grant still settles its private page");
+        assert_eq!(peer_active, 0, "the CPU's own run is not a peer overlap");
+    }
+
     #[test]
     fn forward_venue_names_another_child_entry_key_a_member() {
         let mut fx = ForwardVenueFixture::new();
