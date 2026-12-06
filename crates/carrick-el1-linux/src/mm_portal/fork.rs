@@ -165,20 +165,35 @@ impl<B: OwnerForkMmu> UnpublishedEl1Child<B> {
         let child = self.inner.completion.child.mm();
         let owner =
             carrick_sched_core::EditorHolder::from_worker(worker).ok_or(MmError::Invalid)?;
+        let parent_handle = portal.admitted_handle(parent, worker)?;
+        let editor_wait =
+            portal.observe_wait(parent_handle, carrick_core_abi::PortalWaitCause::Editor)?;
+        let gate_wait =
+            portal.observe_wait(parent_handle, carrick_core_abi::PortalWaitCause::Gate)?;
         let parent_index = portal.spaces.find(parent.raw()).ok_or(MmError::Stale)?;
-        // Fork abort is a Passing editor (#3633 section 3.1): a refused abort
-        // quarantines the carrier, so it takes the holder part only and passes
-        // any fork intent held by another forker on the parent MM.
+        // Fork abort is a Passing editor (#3633 section 3.1): it takes the
+        // holder part only and passes any fork intent held by another forker on
+        // the parent MM. Contention returns the observed editor/gate wait so
+        // the forker enrols on the holder's release rather than bouncing (#3250).
         let _parent_editor = portal
             .space_access(worker)?
             .try_begin_passing_edit(parent_index, parent.raw(), owner)
-            .map_err(|_| MmError::Busy)?;
+            .map_err(|cause| match cause {
+                carrick_sched_core::spaces::EditAdmissionRefusal::Editor => {
+                    editor_wait.map_or(MmError::Busy, MmError::Wait)
+                }
+                carrick_sched_core::spaces::EditAdmissionRefusal::Gate => {
+                    gate_wait.map_or(MmError::Busy, MmError::Wait)
+                }
+                carrick_sched_core::spaces::EditAdmissionRefusal::Stale
+                | carrick_sched_core::spaces::EditAdmissionRefusal::Closed => MmError::Stale,
+            })?;
         let child_index = portal.spaces.find(child.raw()).ok_or(MmError::Stale)?;
         let child_editor = portal
             .space_access(worker)?
             .try_begin_closed_child_edit(child_index, child.raw(), owner)
             .ok_or(MmError::Busy)?;
-        let root = portal.root(parent, worker)?;
+        let root = portal.root_for(parent_handle, worker)?;
         let child_root = portal.child_root(child, worker)?;
         drop(child_editor);
         self.inner
