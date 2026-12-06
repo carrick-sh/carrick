@@ -35,8 +35,8 @@ now reads and writes through is the COW copy window
 (`crates/carrick-mmu-core/src/x86/copy_window.rs`), which boot already
 provisions in every root.
 
-Root rebinding for the KVM executor is on main: `Cpl0RootBinding::replace_exec`
-and `retarget_loaded_task` (`crates/carrick-runtime/src/vcpu_loop/executor/cpl0.rs:120,1465`),
+Root rebinding for the KVM executor is on main: `RootBinding::replace_exec`
+and `CarrierExecutor::retarget_loaded_task` (`crates/carrick-runtime/src/vcpu_loop/executor/carrier.rs`),
 `ProductionCpuLease::retarget_root_exec`
 (`crates/carrick-x86-cpl0-host/src/cpl0_boot.rs:1451`), the venue-typed
 `PendingExecReplacement::cpl0` (`crates/carrick-runtime/src/vcpu_loop/executor/binding.rs:400`)
