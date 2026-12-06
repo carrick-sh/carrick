@@ -422,9 +422,9 @@ fn run() -> anyhow::Result<ExitCode> {
                 && args.oracle == lane::OracleBackend::Docker
                 && matches!(
                     args.lane.as_str(),
-                    "hvf" | "kvm-local" | "soft-a64" | "soft-aarch64"
+                    "hvf" | "kvm-local" | "soft-a64" | "soft-aarch64" | "soft-x86" | "soft-x86_64"
                 ),
-            "suiteboard requires a local HVF/KVM/soft-a64 lane and conflicts with gate, retry and artifact maintenance modes"
+            "suiteboard requires a local HVF/KVM/soft-a64/soft-x86 lane and conflicts with gate, retry and artifact maintenance modes"
         );
         anyhow::ensure!(
             args.shard.is_none() || (!args.oracle_fill && args.runs.map_or(1, |r| r.get()) == 1),
@@ -1089,6 +1089,8 @@ fn run() -> anyhow::Result<ExitCode> {
         preflight_nvmm_local(&args.carrick_bin)?;
     } else if matches!(lane, lane::Lane::SoftA64(_)) {
         preflight_soft_a64(&args.carrick_bin, args.el1_elf.as_deref())?;
+    } else if matches!(lane, lane::Lane::SoftX86(_)) {
+        preflight_soft_x86(&args.carrick_bin)?;
     } else {
         preflight(&args.carrick_bin)?;
     }
@@ -3042,16 +3044,20 @@ fn read_reports(path: &Path) -> anyhow::Result<Vec<SuiteReport>> {
 /// Resolve `--local-timeout-scale` for the selected lane.
 ///
 /// Native hardware lanes (`kvm-local`, `bhyve-local`, `nvmm-local`) default to
-/// `1.0`. The soft-CPU interpreter lane (`soft-a64`) refuses to run Carrick at
-/// scale `1.0` unless `--allow-unscaled-soft-timeout` is passed explicitly, so
-/// CI workflows cannot silently run soft-a64 with unscaled native budgets.
+/// `1.0`. Soft-CPU interpreter lanes (`soft-a64`, `soft-x86`) refuse to run
+/// Carrick at scale `1.0` unless `--allow-unscaled-soft-timeout` is passed
+/// explicitly, so CI workflows cannot silently run soft-CPU lanes with unscaled
+/// native budgets.
 fn resolve_local_timeout_scale(
     lane_name: &str,
     scale_arg: Option<f64>,
     allow_unscaled_soft: bool,
     runs_carrick: bool,
 ) -> anyhow::Result<f64> {
-    let is_soft = lane_name == "soft-a64";
+    let is_soft = matches!(
+        lane_name,
+        "soft-a64" | "soft-aarch64" | "soft-x86" | "soft-x86_64"
+    );
     if is_soft && runs_carrick {
         match scale_arg {
             None => {
@@ -3059,7 +3065,7 @@ fn resolve_local_timeout_scale(
                     return Ok(1.0);
                 }
                 anyhow::bail!(
-                    "--lane soft-a64 refuses default timeout scale 1.0: pass --local-timeout-scale <N> (> 1.0) \
+                    "--lane {lane_name} refuses default timeout scale 1.0: pass --local-timeout-scale <N> (> 1.0) \
                      or CARRICK_CONFORMANCE_LOCAL_TIMEOUT_SCALE, or pass --allow-unscaled-soft-timeout to explicitly run at 1.0"
                 );
             }
@@ -3069,7 +3075,7 @@ fn resolve_local_timeout_scale(
                 }
                 if scale <= 1.0 && !allow_unscaled_soft {
                     anyhow::bail!(
-                        "--lane soft-a64 refuses timeout scale 1.0 without --allow-unscaled-soft-timeout \
+                        "--lane {lane_name} refuses timeout scale 1.0 without --allow-unscaled-soft-timeout \
                          (pass --local-timeout-scale > 1.0)"
                     );
                 }
@@ -3271,6 +3277,32 @@ fn preflight_soft_a64(bin: &Path, el1_elf: Option<&Path>) -> anyhow::Result<()> 
     anyhow::ensure!(
         cfg!(all(target_os = "linux", target_arch = "aarch64")),
         "--lane soft-a64 requires a Linux arm64 host (HostBlockRunner)"
+    );
+    Ok(())
+}
+
+/// Local Linux/x86_64 soft x86 preflight: validates the local platform-linux
+/// carrick executable and host architecture without requiring `/dev/kvm`.
+fn preflight_soft_x86(bin: &Path) -> anyhow::Result<()> {
+    let meta = match std::fs::metadata(bin) {
+        Ok(m) => m,
+        Err(_) => anyhow::bail!(
+            "{} is missing — build carrick-cli with `--no-default-features --features platform-linux` first",
+            bin.display()
+        ),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        anyhow::ensure!(
+            meta.permissions().mode() & 0o111 != 0,
+            "{} exists but is not executable",
+            bin.display()
+        );
+    }
+    anyhow::ensure!(
+        cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        "--lane soft-x86 requires a Linux x86_64 host"
     );
     Ok(())
 }
@@ -4587,6 +4619,30 @@ mod tests {
             resolve_local_timeout_scale("kvm-local", None, false, true).unwrap(),
             1.0
         );
+    }
+
+    #[test]
+    fn soft_x86_refuses_timeout_scale_one_unless_explicitly_allowed() {
+        for lane in ["soft-x86", "soft-x86_64"] {
+            let err = resolve_local_timeout_scale(lane, None, false, true)
+                .expect_err("soft-x86 without scale must fail");
+            assert!(err.to_string().contains("refuses"));
+            let err = resolve_local_timeout_scale(lane, Some(1.0), false, true)
+                .expect_err("soft-x86 at scale 1.0 must fail without opt-in");
+            assert!(err.to_string().contains("refuses"));
+            assert_eq!(
+                resolve_local_timeout_scale(lane, None, true, true).unwrap(),
+                1.0
+            );
+            assert_eq!(
+                resolve_local_timeout_scale(lane, Some(2.0), false, true).unwrap(),
+                2.0
+            );
+            assert_eq!(
+                resolve_local_timeout_scale(lane, None, false, false).unwrap(),
+                1.0
+            );
+        }
     }
 
     #[test]
