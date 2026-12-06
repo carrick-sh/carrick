@@ -20,6 +20,8 @@ pub use facade::{
     soft_carrier_capabilities, stamp_soft_boot_carrier_capabilities,
 };
 pub use memory::SoftMemory;
+#[cfg(any(test, feature = "test-support"))]
+pub use runner::run_single_process_with_executor_setup_and_signal_publish_hook;
 pub use runner::{
     El1RouteCensus, Hvc2ReplyCensus, SoftCarrierActiveError, SoftFaultTermination, SoftProcessRun,
     SoftRootPublication, SoftSingleProcessConfig, drive_single_process_engine, run_single_process,

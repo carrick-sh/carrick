@@ -191,7 +191,9 @@ pub enum HostSignalEntryAction {
     /// parked in the producer awaiting queue capacity).
     Enter,
     /// An authenticated ring owner is present and an unconsumed host signal is
-    /// pending: loop back to `publish` before entering the guest.
+    /// pending: `signal_pending_at_entry` loops back to `publish` before
+    /// entering the guest (`entering_loaded` ignores this variant because the
+    /// entry kick is already armed and `signal_pending_at_entry` handles it).
     RepublishBeforeEntry,
     /// No authenticated ring owner is present at this boundary (for example,
     /// before initial native admission or during a seqlock update), yet an
