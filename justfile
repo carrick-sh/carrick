@@ -572,6 +572,7 @@ test *ARGS: _test-stdio
     just --justfile {{justfile()}} _test-unit-mm-owner {{ARGS}}
     {{_admit}} {{_xtask}} test-batch _test-unit-workspace -- {{ARGS}}
     just --justfile {{justfile()}} _test-unit-model {{ARGS}}
+    just --justfile {{justfile()}} _test-unit-x86-carrier {{ARGS}}
     if [ "{{_test_host}}" = "macos" ]; then
         # Integration targets (`tests/*.rs`) are invisible to `--lib --bins`;
         # a test moved out of `src/` used to leave every gate silently. The
@@ -603,6 +604,7 @@ test-shard-a *ARGS: _test-stdio
 test-shard-b *ARGS: _test-stdio
     {{_admit}} {{_xtask}} test-batch _test-unit-workspace -- {{ARGS}}
     just --justfile {{justfile()}} _test-unit-model {{ARGS}}
+    just --justfile {{justfile()}} _test-unit-x86-carrier {{ARGS}}
 
 test-shard-c *ARGS: _test-stdio
     just --justfile {{justfile()}} _test-unit-mm-owner {{ARGS}}
@@ -626,6 +628,14 @@ test-shard-d *ARGS: _test-stdio
 _test-unit-model *ARGS:
     {{_admit}} {{_cargo}} test --locked -p carrick-model --lib {{ARGS}}
     {{_admit}} {{_cargo}} test --locked -p carrick-model --features std --lib {{ARGS}}
+
+# The x86 CPL0 carrier (#3644, `crates/carrick-x86-carrier`): it is built into
+# the bare-metal CPL0 image rather than linked into `carrick-cli`, so
+# `_platform_crates` never selects it off-macOS. Its host-testable arithmetic
+# (`table_admission`) runs here in the host unit lane.
+[private]
+_test-unit-x86-carrier *ARGS:
+    {{_admit}} {{_cargo}} test --locked -p carrick-x86-carrier --lib {{ARGS}}
 
 # Run carrick-xtask unit and CI gate tests on Linux so ci-xtask changes are verified even when macos=false.
 test-xtask *ARGS:
@@ -1533,8 +1543,8 @@ ci-freebsd-sysroot:
     esac
     ok=
     for url in \
-        "https://archive.freebsd.org/old-releases/amd64/${FBSD_VERSION}/base.txz" \
         "https://github.com/carrick-sh/carrick/releases/download/ci-sysroot-freebsd-${FBSD_VERSION}/base.txz" \
+        "https://archive.freebsd.org/old-releases/amd64/${FBSD_VERSION}/base.txz" \
         "https://download.freebsd.org/releases/amd64/${FBSD_VERSION}/base.txz" \
         "https://mirror.math.princeton.edu/pub/FreeBSD/releases/amd64/${FBSD_VERSION}/base.txz" \
         "https://ftp.jaist.ac.jp/pub/FreeBSD/releases/amd64/${FBSD_VERSION}/base.txz"; do

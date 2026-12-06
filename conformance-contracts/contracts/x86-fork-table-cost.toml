@@ -1,0 +1,38 @@
+schema_version = 1
+id = "kernel.x86.fork-table-cost"
+title = "A fork on the x86 CPL0 ring admits each page-table page once, not each word"
+guest_surfaces = ["vmm:soft", "execution:x86-cpl0-ring", "syscall:fork", "syscall:clone"]
+semantic_authority = [
+  "man 2 fork",
+  "man 2 vfork",
+  "AGENTS.md: a pathological ratio is structurally wrong work, so it counts as a correctness bug (#3609)",
+]
+fixture = "carrick-vmm-soft/tests/fixtures/fork_rounds.S"
+scale_points = [8]
+rationale = """
+The soft x86 vfork/exec row ran 13x KVM (#3644). A fork prepare loads every
+word of every page table of the parent, verifies each again at publication,
+and stores every word of the child's and the parent's new tables: about
+41,000 word accesses a fork on that row. The CPL0 descriptor window
+(`InitialWords`) decided each access from the grant, boot-root and extent
+spans, 19 soft blocks a word: 12.4 of the 21.3 million blocks the forking
+soft CPU retired. Whether a word is admitted, and through which supervisor
+alias, is the same for all 512 words of a page the admitting span wholly
+holds, so `TableWordAdmission` consults the spans once for such a page and
+decides its other words with one compare. The soft carrier witness runs
+eight rounds of fork, exit and wait4 on the production CPL0 image under a
+block budget: 2.83 million blocks with the per-page admission, between 5 and
+6 million without it.
+"""
+structural_budgets = []
+
+[bindings]
+vm_free = []
+embed = []
+docker = []
+
+[bindings.unresolved]
+vm_free = "The block count is the soft carrier's own, on the production CPL0 image; the admission's own arithmetic is witnessed on the host in carrick-x86-carrier::table_admission::tests."
+embed_structural = "The budget is enforced by the soft carrier witness carrick-vmm-soft::soft_hello::production_ring_fork_rounds_fit_their_block_budget (host lane: `just test` / `just test-touched`): slot 0 retires at most 3,200,000 soft blocks after the initial-MM admission. WorkMetric has no soft-block unit yet, so the bound lives in the witness, not in structural_budgets."
+signed = "The macOS HVF AArch64 lane reaches its tables through the EL1 descriptor words, which have no per-word span admission; this window is x86 CPL0 mechanics (the direct and initial-extent aliases)."
+docker = "Docker forks natively; the oracle is the soft/KVM cost ratio measured on #3644, not a per-run verdict."
