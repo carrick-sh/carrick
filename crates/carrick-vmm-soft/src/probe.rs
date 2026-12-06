@@ -73,6 +73,9 @@ pub struct BootReport {
     pub admitted: bool,
     /// Basic blocks retired (the soft CPU does not count instructions).
     pub blocks: u64,
+    /// Launches that ran them: each polled the timer and the kick once and
+    /// then chained one or more blocks (#3644).
+    pub launches: u64,
     pub final_rip: u64,
     pub final_cpl: u8,
     pub symbol: Option<String>,
@@ -94,6 +97,7 @@ impl fmt::Display for BootReport {
         writeln!(f, "[{}] {}", self.image, self.summary)?;
         writeln!(f, "  entry       {:#x}", self.entry)?;
         writeln!(f, "  blocks      {}", self.blocks)?;
+        writeln!(f, "  launches    {}", self.launches)?;
         writeln!(
             f,
             "  final       rip={:#x} cpl={} symbol={}",
@@ -150,6 +154,7 @@ pub fn boot_probe(
         entry: 0,
         admitted: false,
         blocks: 0,
+        launches: 0,
         final_rip: 0,
         final_cpl: 0,
         symbol: None,
@@ -253,6 +258,7 @@ pub fn boot_probe(
     };
     let trace = carrier.trace().clone();
     report.blocks = trace.blocks;
+    report.launches = trace.launches;
     report.deliveries = trace.deliveries;
     report.recent = collapse_runs(
         trace

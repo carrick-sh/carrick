@@ -9,11 +9,69 @@
 //! last passed survives, so a hot loop outlives any number of cold blocks
 //! that run once. An evicted value is dropped at once, so executable memory
 //! it owns is released in step with eviction.
+//!
+//! # Successor links (direct block chaining, #3644)
+//!
+//! A [`BlockLink`] names the slot a lookup found, so an engine can record
+//! "block A was followed by block B" on A and reach B next time without a
+//! keyed lookup. A link is a hint and never authority:
+//!
+//! - [`BlockCache::get_linked`] compares the slot's key with the wanted key,
+//!   so a link to an evicted, cleared or reused slot misses and the engine
+//!   falls back to the keyed lookup;
+//! - a block replanned under the same key (self-modifying code) replaces its
+//!   value in place, so every link to it reaches the new value;
+//! - the engine validates the mapping and code identity of a linked block on
+//!   entry exactly as it does for a keyed hit.
+//!
+//! Nothing therefore has to find and break links when a block dies. What a
+//! chain must still bound is how long it runs between checks for asynchronous
+//! work (kicks, interrupts, timers): [`CHAIN_QUANTUM`] is that bound for
+//! every soft CPU.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::num::NonZeroUsize;
+
+/// The most blocks one chained launch runs before the dispatcher polls for
+/// asynchronous work again (timers, and whatever a per-link check does not
+/// see). Shared by the soft x86 and soft AArch64 dispatchers.
+pub const CHAIN_QUANTUM: u64 = 256;
+
+/// The chained launch bound an owner uses: [`CHAIN_QUANTUM`], or one block
+/// (no chaining, and no successor links) under exactly `CARRICK_SOFT_CHAIN=0`.
+#[cfg(feature = "std")]
+pub fn chain_quantum_for_owner() -> u64 {
+    if std::env::var_os("CARRICK_SOFT_CHAIN").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        1
+    } else {
+        CHAIN_QUANTUM
+    }
+}
+
+/// The slot a lookup found: a hint for reaching the same entry again.
+///
+/// It carries no authority. [`BlockCache::get_linked`] re-checks the key, so
+/// a stale link (its slot evicted, cleared, or reused by another key) misses.
+/// Only a cache hands one out; there is no way to name a slot directly:
+///
+/// ```compile_fail,E0423
+/// let link = carrick_softmmu::block_cache::BlockLink(0);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockLink(usize);
+
+impl BlockLink {
+    /// A link that reaches nothing.
+    pub const NONE: Self = Self(usize::MAX);
+}
+
+impl Default for BlockLink {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
 
 /// Host bytes a resident value keeps: for emitted code, the executable
 /// mapping that holds it, page rounding included.
@@ -176,6 +234,12 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
     /// entries can never alias.
     #[inline]
     pub fn get_hashed(&self, key: &K, hash: usize) -> Option<&V> {
+        self.get_hashed_link(key, hash).map(|(_, value)| value)
+    }
+
+    /// [`Self::get_hashed`], also returning the entry's [`BlockLink`].
+    #[inline]
+    pub fn get_hashed_link(&self, key: &K, hash: usize) -> Option<(BlockLink, &V)> {
         let bucket = hash & 255;
         let hint = self.l1[bucket].get();
         if let Some(Some(slot)) = self.slots.get(hint)
@@ -184,7 +248,7 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
             if self.budget.replacement == Replacement::UseAware {
                 slot.referenced.set(true);
             }
-            return Some(&slot.value);
+            return Some((BlockLink(hint), &slot.value));
         }
         let &at = self.index.get(key)?;
         let slot = self.slots[at].as_ref()?;
@@ -192,7 +256,41 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
         if self.budget.replacement == Replacement::UseAware {
             slot.referenced.set(true);
         }
+        Some((BlockLink(at), &slot.value))
+    }
+
+    /// The entry `link` reaches, if it is still `key`'s. A hit marks the
+    /// entry used, as a keyed hit does, so a chained hot loop keeps its
+    /// residency. A link whose slot was evicted, cleared or reused by another
+    /// key misses: the caller falls back to a keyed lookup.
+    #[inline]
+    pub fn get_linked(&self, link: BlockLink, key: &K) -> Option<&V> {
+        let slot = self.slots.get(link.0)?.as_ref()?;
+        if slot.key != *key {
+            return None;
+        }
+        if self.budget.replacement == Replacement::UseAware {
+            slot.referenced.set(true);
+        }
         Some(&slot.value)
+    }
+
+    /// Whatever entry sits in `link`'s slot now, without marking it used.
+    /// The slot may have been reused since the link was made, so the caller
+    /// treats what it reads from the value as hints only (a predecessor's
+    /// recorded successors, each re-checked by [`Self::get_linked`]).
+    #[inline]
+    pub fn peek_linked(&self, link: BlockLink) -> Option<&V> {
+        self.slots.get(link.0)?.as_ref().map(|slot| &slot.value)
+    }
+
+    /// Insert or replace `key`, returning the entry's [`BlockLink`].
+    pub fn insert_link(&mut self, key: K, value: V, bytes: CodeBytes) -> BlockLink {
+        self.insert(key, value, bytes);
+        match self.index.get(&key) {
+            Some(&at) => BlockLink(at),
+            None => BlockLink::NONE,
+        }
     }
 
     /// Insert or replace `key`. A replacement keeps its slot, so repeated
@@ -366,6 +464,64 @@ mod tests {
         cache.insert(8, 8, CodeBytes::ZERO);
         assert_eq!(cache.census().blocks, 8);
         assert_eq!(cache.census().evictions, 1);
+    }
+
+    /// #3644: a link reaches its entry only while the slot still holds the
+    /// same key. Negative cases: the slot evicted and reused by another key,
+    /// the cache cleared, a foreign key, and [`BlockLink::NONE`].
+    #[test]
+    fn a_link_reaches_only_the_key_it_was_made_for() {
+        let mut cache = BlockCache::new(budget(2, usize::MAX));
+        let a = cache.insert_link(0xffff_8000_0000_1000u64, 100u64, CodeBytes::ZERO);
+        let b = cache.insert_link(0xffff_8000_0000_2000u64, 200u64, CodeBytes::ZERO);
+        assert_ne!(a, b);
+        assert_eq!(cache.get_linked(a, &0xffff_8000_0000_1000), Some(&100));
+        assert_eq!(cache.get_linked(b, &0xffff_8000_0000_2000), Some(&200));
+        assert_eq!(
+            cache.get_hashed_link(&0xffff_8000_0000_1000, 7),
+            Some((a, &100))
+        );
+        // A foreign key at a live slot, and the null link, miss.
+        assert_eq!(cache.get_linked(a, &0xffff_8000_0000_2000), None);
+        assert_eq!(
+            cache.get_linked(BlockLink::NONE, &0xffff_8000_0000_1000),
+            None
+        );
+        // A replacement keeps its slot: the old link reaches the new value.
+        assert_eq!(
+            cache.insert_link(0xffff_8000_0000_1000, 101, CodeBytes::ZERO),
+            a
+        );
+        assert_eq!(cache.get_linked(a, &0xffff_8000_0000_1000), Some(&101));
+        // Evict both and reuse their slots for other keys: both links miss,
+        // though each slot is occupied again.
+        cache.insert(0xffff_8000_0000_3000, 300, CodeBytes::ZERO);
+        cache.insert(0xffff_8000_0000_4000, 400, CodeBytes::ZERO);
+        assert!(cache.peek_linked(a).is_some() && cache.peek_linked(b).is_some());
+        assert_eq!(cache.get_linked(a, &0xffff_8000_0000_1000), None);
+        assert_eq!(cache.get_linked(b, &0xffff_8000_0000_2000), None);
+        let c = cache
+            .get_hashed_link(&0xffff_8000_0000_4000, 0)
+            .map(|(link, _)| link)
+            .unwrap();
+        cache.clear();
+        assert_eq!(cache.get_linked(c, &0xffff_8000_0000_4000), None);
+        assert!(cache.peek_linked(c).is_none());
+    }
+
+    /// A linked hit is a use: the hand spares a block reached only by links.
+    #[test]
+    fn a_linked_hit_keeps_a_hot_block_resident() {
+        let mut cache = BlockCache::new(budget(4, usize::MAX));
+        let hot = cache.insert_link(0u32, 0u32, CodeBytes::ZERO);
+        for key in 1..4 {
+            cache.insert(key, key, CodeBytes::ZERO);
+        }
+        for cold in 10..40 {
+            assert_eq!(cache.get_linked(hot, &0), Some(&0));
+            cache.insert(cold, cold, CodeBytes::ZERO);
+        }
+        assert!(resident(&cache).contains(&0));
     }
 
     #[test]

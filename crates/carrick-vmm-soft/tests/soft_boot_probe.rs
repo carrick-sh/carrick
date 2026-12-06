@@ -153,3 +153,53 @@ fn a_user_fault_does_not_pass_for_the_admitted_root_work_exit() {
     );
     assert!(check(&report, Expected::Out(WORK_PORT)).is_err());
 }
+
+/// #3644 on the production entry (`SoftRunner::run` under the production
+/// ring image): the block budget is exact when a chained launch would cross
+/// it. A budget one past a whole number of quanta stops on exactly that
+/// block, and the boot's launches are far fewer than its blocks.
+#[test]
+fn a_chained_boot_stops_on_its_exact_block_budget() {
+    use carrick_softmmu::block_cache::CHAIN_QUANTUM;
+    let whole = probe(ProbeImage {
+        name: "production, stopped boot",
+        elf: PRODUCTION,
+        programs: [&[], &[]],
+        initial_extent_bytes: Some(INITIAL_EXTENT),
+        fixture_image: false,
+        user_elf: None,
+        ipc: None,
+        bind: None,
+    });
+    check(&whole, Expected::UserFetchFault).unwrap();
+    // Cost: the boot polls for asynchronous work at launches, not at every
+    // block. The boot is dense in sensitive instructions, which each end a
+    // chain, and still averages over three blocks a launch.
+    assert!(
+        whole.launches * 3 <= whole.blocks,
+        "{} launches for {} blocks",
+        whole.launches,
+        whole.blocks
+    );
+    // The boot's chains average under four blocks, so these budgets end
+    // inside chains as well as between them.
+    assert!(whole.blocks > 55 && whole.blocks < CHAIN_QUANTUM);
+    for budget in [1, 2, 3, 5, 8, 13, 21, 34, 55] {
+        let cut = boot_probe(
+            inventory(),
+            ProbeImage {
+                name: "production, stopped boot, short budget",
+                elf: PRODUCTION,
+                programs: [&[], &[]],
+                initial_extent_bytes: Some(INITIAL_EXTENT),
+                fixture_image: false,
+                user_elf: None,
+                ipc: None,
+                bind: None,
+            },
+            budget,
+        );
+        assert!(matches!(cut.outcome, BootExit::StepBudget { .. }), "{cut}");
+        assert_eq!(cut.blocks, budget, "{cut}");
+    }
+}
