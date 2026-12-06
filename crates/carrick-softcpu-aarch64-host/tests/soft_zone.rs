@@ -1571,8 +1571,8 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
 /// `pending_host_work` is set or kicked). When the one-shot pump kick lands
 /// while `ThreadControlSlot::bind_zone_record`'s seqlock is odd (`zone_record()`
 /// returns `None`), `publish_soft_host_signals` must mark `pending_host_work`
-/// on `SOFT_ZONE_SLOT` so the very next ring syscall exits via
-/// `ServedBoundary::Completed`, publishes the pending `SIGTERM`, runs the
+/// on `SOFT_ZONE_SLOT` so the very next ring syscall forwards to host dispatch
+/// (`DispatchOutcome::ZoneFutexWoken`), publishes the pending `SIGTERM`, runs the
 /// guest's handler (writing `T`), and exits 0.
 ///
 /// Red when the `MarkPendingHostWorkAndEnter` block in
@@ -1760,8 +1760,8 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     assert_eq!(run.terminating_fault, None);
     assert_eq!(run.counted_enosys, Vec::new());
     assert!(
-        run.reply_census.ring_completed >= 2,
-        "rt_sigaction plus the pending_host_work FUTEX_WAKE_PRIVATE return must cross the completed boundary: {:?}",
+        run.reply_census.kernel_dispatched >= 2,
+        "the pending_host_work FUTEX_WAKE_PRIVATE forward plus the handler's write(1, \"T\", 1) must reach host dispatch: {:?}",
         run.reply_census
     );
     assert_eq!(run.stdout, b"T", "SIGTERM handler must write T");
