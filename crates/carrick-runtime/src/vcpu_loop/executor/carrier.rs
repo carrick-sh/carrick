@@ -10,7 +10,8 @@
 //! - [`IsaExitService`]: what a stopped entry means on this ISA.
 //!
 //! The x86 CPL0 implementors (KVM and the soft x86 CPU) are in
-//! [`super::cpl0`].
+//! [`super::cpl0`]. The ARM load identity an ARM binding composes is in
+//! [`aarch64`].
 #![cfg_attr(
     not(all(feature = "platform-linux", target_arch = "x86_64")),
     allow(
@@ -42,6 +43,7 @@ use super::{
     PersistentExecutorFactory, PersistentTaskBinding, RunnableTask, SavedRunnable, SettledIdleSlot,
 };
 
+pub(crate) mod aarch64;
 
 /// The kick handle of a seat's CPU.
 pub(crate) type KickOf<S> = <<S as CarrierSeat>::Cpu as CarrierCpu>::Kick;

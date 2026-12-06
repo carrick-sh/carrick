@@ -258,13 +258,13 @@ impl Aarch64BindingOps {
 }
 
 pub(crate) struct HvpatchTaskBinding {
-    identity: crate::vcpu_loop::executor::TaskLoadIdentity,
+    /// The ARM load identity: MM/ASID generation and stage-1 root.
+    load: crate::vcpu_loop::executor::carrier::aarch64::Aarch64LoadIdentity,
     backend: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     aarch64_backend: Option<Aarch64BindingOps>,
     /// Nonresident register authority selected by the job at suspension;
     /// consumed by the executor's save before it detaches the live engine.
     cpu_save: Mutex<Option<TaskCpuSave>>,
-    stage1_mm: Option<Arc<crate::hvpatch::Stage1MmLease>>,
     terminal_generation: Mutex<HvpatchBindingTerminalGeneration>,
     // Last by construction: the quantum's drop receipt may become visible
     // only after every other final-binding authority has been released.
@@ -286,12 +286,14 @@ impl HvpatchTaskBinding {
         backend: Box<dyn std::any::Any + Send>,
     ) -> Self {
         Self {
-            identity,
+            load:
+                crate::vcpu_loop::executor::carrier::aarch64::Aarch64LoadIdentity::without_stage1_mm(
+                    identity,
+                ),
             quantum,
             backend: Mutex::new(Some(backend)),
             aarch64_backend: Self::platform_aarch64_backend(),
             cpu_save: Mutex::new(None),
-            stage1_mm: None,
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
         }
     }
@@ -302,18 +304,15 @@ impl HvpatchTaskBinding {
         backend: Box<dyn std::any::Any + Send>,
         stage1_mm: Arc<crate::hvpatch::Stage1MmLease>,
     ) -> Result<Self, crate::trap::TrapError> {
-        if identity.asid_generation != stage1_mm.asid_generation().generation() {
-            return Err(crate::trap::TrapError::Hypervisor(
-                "HVPatch task binding rejected mismatched strong ASID generation".to_owned(),
-            ));
-        }
         Ok(Self {
-            identity,
+            load:
+                crate::vcpu_loop::executor::carrier::aarch64::Aarch64LoadIdentity::with_stage1_mm(
+                    identity, stage1_mm,
+                )?,
             quantum,
             backend: Mutex::new(Some(backend)),
             aarch64_backend: Self::platform_aarch64_backend(),
             cpu_save: Mutex::new(None),
-            stage1_mm: Some(stage1_mm),
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
         })
     }
@@ -378,7 +377,7 @@ impl HvpatchTaskBinding {
     }
 
     pub(crate) const fn identity(&self) -> crate::vcpu_loop::executor::TaskLoadIdentity {
-        self.identity
+        self.load.identity()
     }
 
     /// The thread's job parked it in the in-guest zone: the next save keeps
@@ -391,30 +390,11 @@ impl HvpatchTaskBinding {
         *self.cpu_save.lock() = Some(TaskCpuSave::Terminal);
     }
 
-    /// Terminal execution belongs to the host, so live TTBRs may already
-    /// name the carrier maintenance root. The MM lease is the sole source
-    /// of both the process root and its current ASID; never tag the idle root.
     fn terminal_cpu_state(
         &self,
-        mut cpu: carrick_hal::threaded::GuestCpuState,
+        cpu: carrick_hal::threaded::GuestCpuState,
     ) -> Result<carrick_hal::threaded::GuestCpuState, crate::trap::TrapError> {
-        if cpu.task_identity() != (self.identity.mm.raw(), self.identity.asid_generation) {
-            return Err(crate::trap::TrapError::Hypervisor(
-                "terminal CPU save lost its exact MM/ASID generation".into(),
-            ));
-        }
-        let ttbr = self.stage1_ttbr0().ok_or_else(|| {
-            crate::trap::TrapError::Hypervisor("terminal CPU save has no stage-1 lease".into())
-        })?;
-        let carrick_hal::threaded::GuestCpuState::Aarch64V1(registers) = &mut cpu else {
-            return Err(crate::trap::TrapError::Hypervisor(
-                "HVPatch terminal save requires AArch64 state".into(),
-            ));
-        };
-        let registers = Arc::make_mut(registers);
-        registers.ttbr0 = ttbr;
-        registers.ttbr1 = ttbr;
-        Ok(cpu)
+        self.load.terminal_cpu_state(cpu)
     }
 
     pub(crate) fn take_cpu_save(&self) -> Option<TaskCpuSave> {
@@ -427,12 +407,11 @@ impl HvpatchTaskBinding {
         identity: crate::vcpu_loop::executor::TaskLoadIdentity,
     ) -> Self {
         Self {
-            identity,
+            load: self.load.replacement_for_tests(identity),
             quantum: Arc::clone(&self.quantum),
             backend: Mutex::new(None),
             aarch64_backend: self.aarch64_backend,
             cpu_save: Mutex::new(None),
-            stage1_mm: self.stage1_mm.clone(),
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
         }
     }
@@ -442,52 +421,28 @@ impl HvpatchTaskBinding {
         identity: crate::vcpu_loop::executor::TaskLoadIdentity,
         stage1_mm: Arc<crate::hvpatch::Stage1MmLease>,
     ) -> Result<Self, crate::trap::TrapError> {
-        if identity.asid_generation != stage1_mm.asid_generation().generation() {
-            return Err(crate::trap::TrapError::Hypervisor(
-                "HVPatch exec binding rejected replacement ASID generation".to_owned(),
-            ));
-        }
         Ok(Self {
-            identity,
+            load:
+                crate::vcpu_loop::executor::carrier::aarch64::Aarch64LoadIdentity::exec_replacement(
+                    identity, stage1_mm,
+                )?,
             quantum: Arc::clone(&self.quantum),
             backend: Mutex::new(None),
             aarch64_backend: self.aarch64_backend,
             cpu_save: Mutex::new(None),
-            stage1_mm: Some(stage1_mm),
             terminal_generation: Mutex::new(HvpatchBindingTerminalGeneration::Active),
         })
     }
 
     /// Whether this binding's address space has stopped admitting loads.
-    ///
-    /// Asked AFTER a rejected load to classify it: a rejection here means some
-    /// other thread's `execve` or exit is retiring this address space, which
-    /// on Linux terminates this thread -- an ordinary outcome, not a failure of
-    /// the executor that tried to run it. The generation only moves forward
-    /// (Live -> RetirementPrepared -> Retired), so a `true` answer after the
-    /// rejection is sound: it was already retiring when the load was refused.
     pub(crate) fn address_space_is_retiring(&self) -> bool {
-        self.stage1_mm
-            .as_ref()
-            .is_none_or(|stage1_mm| stage1_mm.is_retiring())
+        self.load.address_space_is_retiring()
     }
 
     pub(crate) fn begin_asid_load(
         &self,
     ) -> Result<crate::hvpatch::AsidLoad, crate::trap::TrapError> {
-        let stage1_mm = self.stage1_mm.as_ref().ok_or_else(|| {
-            crate::trap::TrapError::Hypervisor(
-                "HVPatch task binding has no strong stage-1/ASID lease".to_owned(),
-            )
-        })?;
-        if self.identity.asid_generation != stage1_mm.asid_generation().generation() {
-            return Err(crate::trap::TrapError::Hypervisor(
-                "HVPatch task binding strong ASID generation drifted".to_owned(),
-            ));
-        }
-        stage1_mm.begin_asid_load().map_err(|error| {
-            crate::trap::TrapError::Hypervisor(format!("HVPatch ASID load rejected: {error}"))
-        })
+        self.load.begin_asid_load()
     }
 
     pub(crate) fn service_pending_cow_invalidation<E>(
@@ -495,83 +450,34 @@ impl HvpatchTaskBinding {
         observer: &crate::hvpatch::CowInvalidationObserver,
         invalidate: impl FnOnce(crate::hvpatch::AsidGeneration) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.stage1_mm
-            .as_ref()
-            .unwrap_or_else(|| {
-                carrick_fatal!(
-                    "hvpatch::mm_authority",
-                    "HvpatchTaskBinding missing stage-1 MM lease when servicing pending COW invalidations: mm={:?}",
-                    self.identity.mm
-                );
-            })
+        self.load
             .service_pending_cow_invalidation(observer, invalidate)
     }
 
-    /// Publish the task's address space for guest EL1 to install on a vCPU
-    /// itself (EL1 increment 2), once per address space: `publish` makes the
-    /// publication from the loaded task's roots.
     pub(crate) fn publish_address_space(
         &self,
         publish: impl FnOnce(u64) -> Option<carrick_kernel::kernel::AddressSpacePublication>,
     ) {
-        if let Some(stage1_mm) = self.stage1_mm.as_ref() {
-            stage1_mm.publish_address_space(publish);
-        }
+        self.load.publish_address_space(publish);
     }
 
-    /// The task's `TTBR0_EL1` (its address space's root and ASID), from its
-    /// stage-1 lease.
     pub(crate) fn stage1_ttbr0(&self) -> Option<u64> {
-        self.stage1_mm
-            .as_ref()
-            .map(|stage1_mm| stage1_mm.binding().ttbr0.raw())
+        self.load.stage1_ttbr0()
     }
 
-    /// Guest EL1 may never install the task's address space again.
     pub(crate) fn withdraw_address_space(&self) {
-        if let Some(stage1_mm) = self.stage1_mm.as_ref() {
-            stage1_mm.withdraw_address_space();
-        }
+        self.load.withdraw_address_space();
     }
 
     pub(crate) fn cow_invalidation_observer(&self) -> crate::hvpatch::CowInvalidationObserver {
-        self.stage1_mm
-            .as_ref()
-            .unwrap_or_else(|| {
-                carrick_fatal!(
-                    "hvpatch::mm_authority",
-                    "HvpatchTaskBinding missing stage-1 MM lease when obtaining COW invalidation observer: mm={:?}",
-                    self.identity.mm
-                );
-            })
-            .cow_invalidation_observer()
+        self.load.cow_invalidation_observer()
     }
 
     pub(crate) fn validate_state(
         &self,
         state: &carrick_kernel::kernel::objects::MigratableTaskState,
     ) -> Result<(), crate::trap::TrapError> {
-        if self.identity.mm != state.mm
-            || self.identity.asid_generation != state.asid_generation
-            || self.identity.abi != state.cpu.guest_abi()
-            || self.identity.version != state.cpu.version()
-        {
-            return Err(crate::trap::TrapError::Hypervisor(
-                "HVPatch task binding rejected stale MM/ASID generation".to_owned(),
-            ));
-        }
-        if let (Some(stage1_mm), carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu)) =
-            (&self.stage1_mm, &state.cpu)
-        {
-            let expected = stage1_mm.binding().ttbr0.raw();
-            if cpu.ttbr0 != expected || cpu.ttbr1 != expected {
-                return Err(crate::trap::TrapError::Hypervisor(format!(
-                    "HVPatch task binding rejected CPU TTBR pair 0x{:x}/0x{:x}; expected 0x{expected:x}",
-                    cpu.ttbr0, cpu.ttbr1
-                )));
-            }
-        }
-        Ok(())
+        self.load.validate_state(state)
     }
 
     pub(crate) fn quantum(&self) -> &Arc<HvpatchTaskQuantum> {
@@ -590,7 +496,7 @@ impl HvpatchTaskBinding {
                     *generation = HvpatchBindingTerminalGeneration::Settled;
                     carrick_kernel::event_ring::rec_hvpatch_settle_step(
                         0,
-                        self.identity.mm.raw(),
+                        self.load.identity().mm.raw(),
                         6,
                     );
                     false
@@ -598,7 +504,7 @@ impl HvpatchTaskBinding {
                 HvpatchBindingTerminalGeneration::Settled => {
                     carrick_kernel::event_ring::rec_hvpatch_settle_step(
                         0,
-                        self.identity.mm.raw(),
+                        self.load.identity().mm.raw(),
                         7,
                     );
                     return;
@@ -606,7 +512,11 @@ impl HvpatchTaskBinding {
             }
         };
         if publish_logical_result {
-            carrick_kernel::event_ring::rec_hvpatch_settle_step(0, self.identity.mm.raw(), 5);
+            carrick_kernel::event_ring::rec_hvpatch_settle_step(
+                0,
+                self.load.identity().mm.raw(),
+                5,
+            );
             self.quantum.after_terminal_settlement();
         }
     }
@@ -631,7 +541,11 @@ impl HvpatchTaskBinding {
             }
         };
         if publish_logical_result {
-            carrick_kernel::event_ring::rec_hvpatch_settle_step(0, self.identity.mm.raw(), 5);
+            carrick_kernel::event_ring::rec_hvpatch_settle_step(
+                0,
+                self.load.identity().mm.raw(),
+                5,
+            );
             self.quantum.after_reaped_settlement();
         }
     }
@@ -1418,6 +1332,128 @@ mod tests {
             .validate_state(&state)
             .expect_err("matching generations cannot authorize a stale TTBR");
         assert!(error.to_string().contains("CPU TTBR pair"));
+    }
+
+    /// The ARM load identity refuses each stale word on its own: a TTBR that
+    /// differs only above bit 31, a stale state generation, and a lease whose
+    /// ASID generation differs at construction or at exec replacement. Each
+    /// refusal leaves the binding loading its exact state (#3631).
+    #[test]
+    fn hvpatch_binding_refuses_high_bit_ttbr_drift_and_stale_asid_generations() {
+        struct ExitJob;
+        impl PersistentQuantumJob for ExitJob {
+            fn poll_quantum_with_engine(
+                &mut self,
+                _engine: &mut dyn std::any::Any,
+                _control: &mut crate::vcpu_loop::executor::HvpatchQuantumControl<'_, '_>,
+            ) -> crate::vcpu_loop::executor::ExecutorExit {
+                crate::vcpu_loop::executor::ExecutorExit::Exited
+            }
+        }
+        let quantum = || {
+            Arc::new(HvpatchTaskQuantum::new(
+                Box::new(ExitJob),
+                LogicalJobCompletion::pending(),
+            ))
+        };
+
+        let (_kernel, context) = bootstrap(15_631);
+        let mut state = crate::vcpu_loop::executor::tests::task_state(&context, 631);
+        let (_pool, stage1_mm) = crate::hvpatch::Stage1MmPool::new_root_for_tests(0x8000, 2)
+            .expect("stage-1 test lease");
+        let asid_generation = stage1_mm.asid_generation().generation();
+        let expected_ttbr = stage1_mm.binding().ttbr0.raw();
+        let GuestCpuState::Aarch64V1(cpu) = &state.cpu else {
+            panic!("test state must be AArch64");
+        };
+        let mut exact_cpu = (**cpu).clone();
+        exact_cpu.ttbr0 = expected_ttbr;
+        exact_cpu.ttbr1 = expected_ttbr;
+        exact_cpu.asid_generation = asid_generation;
+        state.cpu = GuestCpuState::from_aarch64_v1(exact_cpu.clone());
+        state.asid_generation = asid_generation;
+        let identity = crate::vcpu_loop::executor::TaskLoadIdentity {
+            abi: state.cpu.guest_abi(),
+            version: state.cpu.version(),
+            mm: state.mm,
+            asid_generation,
+        };
+        let binding = HvpatchTaskBinding::new_with_stage1_mm(
+            identity,
+            quantum(),
+            Box::new(()),
+            Arc::clone(&stage1_mm),
+        )
+        .expect("exact HVPatch binding");
+        binding.validate_state(&state).expect("exact TTBR pair");
+
+        // Each drifted TTBR equals the lease's in its low 32 bits.
+        const HIGH_BITS: [u64; 3] = [1 << 63, 1 << 40, 1 << 32];
+        for high in HIGH_BITS {
+            for drift_ttbr1 in [false, true] {
+                let mut cpu = exact_cpu.clone();
+                if drift_ttbr1 {
+                    cpu.ttbr1 = expected_ttbr ^ high;
+                } else {
+                    cpu.ttbr0 = expected_ttbr ^ high;
+                }
+                let drifted = carrick_kernel::kernel::objects::MigratableTaskState {
+                    cpu: GuestCpuState::from_aarch64_v1(cpu),
+                    mm: state.mm,
+                    asid_generation,
+                };
+                let error = binding
+                    .validate_state(&drifted)
+                    .expect_err("a TTBR that differs only in its high bits is stale");
+                assert!(
+                    error.to_string().contains("CPU TTBR pair"),
+                    "high bit 0x{high:x}, ttbr1={drift_ttbr1}: {error}"
+                );
+            }
+        }
+
+        let stale_state = carrick_kernel::kernel::objects::MigratableTaskState {
+            cpu: state.cpu.clone(),
+            mm: state.mm,
+            asid_generation: asid_generation + 1,
+        };
+        let error = binding
+            .validate_state(&stale_state)
+            .expect_err("a state from another ASID generation is stale");
+        assert!(error.to_string().contains("stale MM/ASID generation"));
+
+        let foreign_identity = crate::vcpu_loop::executor::TaskLoadIdentity {
+            asid_generation: asid_generation + 1,
+            ..identity
+        };
+        let error = HvpatchTaskBinding::new_with_stage1_mm(
+            foreign_identity,
+            quantum(),
+            Box::new(()),
+            Arc::clone(&stage1_mm),
+        )
+        .err()
+        .expect("an identity from another ASID generation cannot bind the lease");
+        assert!(
+            error
+                .to_string()
+                .contains("mismatched strong ASID generation")
+        );
+        let error = binding
+            .replacement_with_stage1_mm(foreign_identity, Arc::clone(&stage1_mm))
+            .err()
+            .expect("an exec successor from another ASID generation cannot bind the lease");
+        assert!(error.to_string().contains("replacement ASID generation"));
+
+        // No refusal moved the binding: it still loads its exact state.
+        assert_eq!(binding.identity().asid_generation, asid_generation);
+        assert_eq!(binding.stage1_ttbr0(), Some(expected_ttbr));
+        binding
+            .validate_state(&state)
+            .expect("the exact state still validates");
+        binding
+            .begin_asid_load()
+            .expect("the exact lease still admits its load");
     }
 
     #[test]
