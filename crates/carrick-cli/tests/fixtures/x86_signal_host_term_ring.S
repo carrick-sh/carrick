@@ -62,6 +62,7 @@ _start:
     jnz fail
 #endif
 
+#if !defined(NO_READY_WRITE)
     # write(1, "R\n", 2): the handler is installed.
     mov $1, %rax
     mov $1, %rdi
@@ -70,6 +71,7 @@ _start:
     syscall
     cmp $2, %rax
     jne fail
+#endif
 
 #if defined(BLOCK_MASK_READ)
     # Change the mask after the ready-marker crossing. The host's entry

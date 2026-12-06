@@ -34,7 +34,7 @@ libc.workspace = true
 [dev-dependencies]
 carrick-kernel = { path = "../carrick-kernel", features = ["test-support"] }
 carrick-softcpu-aarch64-host = { path = ".", features = ["test-support"] }
-carrick-personality-linux = { path = "../carrick-personality-linux" }
+carrick-personality-linux = { path = "../carrick-personality-linux", features = ["host-test"] }
 carrick-test-support = { path = "../carrick-test-support" }
 goblin.workspace = true
 sha2.workspace = true
