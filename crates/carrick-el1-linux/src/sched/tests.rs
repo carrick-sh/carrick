@@ -2129,6 +2129,75 @@ fn a_gate_refused_woken_thread_resumes_with_its_wake_result() {
     );
 }
 
+/// #3061 S2a, the neutral idle pass on ARM's production entry
+/// (`Sched::idle`): a thread queued after the pass's scan and before its
+/// IdleWfi publication is never slept past. Its waker saw a polling slot, so
+/// it sent no SGI: only the publication's own refusal
+/// ([`ZoneTables::enter_idle`]) keeps the vCPU out of WFI, and the next pass
+/// takes the thread. The window is the move to the maintenance root, the
+/// last step before the publication.
+#[test]
+fn a_thread_queued_between_the_idle_scan_and_its_wfi_publication_is_not_slept_past() {
+    let zone = zone();
+    publish_space(&zone, MM, TTBR_MM);
+    publish_space(&zone, OTHER_MM, TTBR_OTHER);
+    host_publish(&zone, SLOT, MM, None, 0);
+    zone.enter_guest(SLOT);
+    assert_eq!(
+        zone.install_space(SLOT, MM).map(|grant| grant.ttbr0),
+        Some(TTBR_MM)
+    );
+    let b_word = AtomicU32::new(0);
+    let b_addr = b_word.as_ptr() as u64;
+    let b_ctx = thread_ctx(0xB, b_addr);
+    let task = task_for(101);
+    let (mut frame, mut cpu) = live(0xA, 0, FUTEX_WAIT_PRIVATE, 0);
+    // One poll ends the spin, so the second pass gets ready to sleep.
+    cpu.spin_ticks = cpu.freq;
+    std::thread_local! {
+        static WINDOW: core::cell::Cell<(*const ZoneTables, u64, Option<RecordId>)> =
+            const { core::cell::Cell::new((core::ptr::null(), 0, None)) };
+    }
+    WINDOW.with(|window| window.set((&*zone, b_addr, None)));
+    cpu.on_set_translation = Some(|ttbr0| {
+        assert_eq!(ttbr0, IDLE_TTBR, "the pass parks on the maintenance root");
+        WINDOW.with(|window| {
+            let (zone_ptr, b_addr, _) = window.get();
+            // SAFETY: the zone outlives the idle call this hook runs inside.
+            let zone = unsafe { &*zone_ptr };
+            assert_eq!(
+                zone.slot(SLOT).state(),
+                carrick_sched_core::SlotState::IdleSpin,
+                "the window is past the scan and before the IdleWfi publication"
+            );
+            let b = queue_foreign(zone, 202, OTHER_MM, b_addr, thread_ctx(0xB, b_addr));
+            window.set((zone_ptr, b_addr, Some(b)));
+        });
+    });
+    let served = Sched {
+        handoff: None,
+        zone: &zone,
+        slot: SLOT,
+        task: &task,
+        cpu: &mut cpu,
+        user: &HardwareUserWord,
+        counters: counters(),
+    }
+    .idle(&mut frame, ETIMEDOUT_RESULT);
+    let b = WINDOW
+        .with(|window| window.get().2)
+        .expect("the pass reached its sleep preparation");
+    assert_eq!(cpu.wfis, 0, "the vCPU never slept past the queued thread");
+    assert_eq!(zone.counters.el1_wfi_entries.load(Ordering::Relaxed), 0);
+    assert!(
+        cpu.sgis.is_empty() && cpu.pending.is_empty(),
+        "no vector ended a sleep"
+    );
+    assert_eq!(served, Served::Returned { switched: true });
+    assert_eq!(zone.slot(SLOT).current(), Some(b));
+    assert_eq!(frame.elr, b_ctx.pc, "B resumes after its futex wait");
+}
+
 /// #1100 W1: an idle exit through the entry's seal (`carrick_el1_syscall`'s
 /// last step) leaves the slot vacant on the maintenance root, whichever
 /// producer chose `Idle`; the other exits keep the thread's space, since the
