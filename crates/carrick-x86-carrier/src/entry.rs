@@ -558,11 +558,26 @@ pub fn cache_lookup(handle: u32) -> *mut u8 {
 }
 
 pub struct InitialWords {
+    edit_root: Option<carrick_guest_arch::RootGpa>,
+    pub context: Option<carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>>,
+    /// Which words this window admits, decided once a page (#3644).
+    admission: crate::table_admission::TableWordAdmission,
+}
+
+fn admission(
     start: u64,
     end: u64,
-    edit_root: Option<carrick_guest_arch::RootGpa>,
     extent: Option<table_span::ExtentTableLicense>,
-    pub context: Option<carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>>,
+) -> crate::table_admission::TableWordAdmission {
+    crate::table_admission::TableWordAdmission::new(
+        start..end,
+        extent.map(|license| {
+            [
+                license.working.start().raw()..license.working.end().raw(),
+                license.reserve.start().raw()..license.reserve.end().raw(),
+            ]
+        }),
+    )
 }
 
 impl InitialWords {
@@ -574,21 +589,18 @@ impl InitialWords {
         context: Option<carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>>,
     ) -> Self {
         Self {
-            start,
-            end,
             edit_root,
-            extent,
             context,
+            admission: admission(start, end, extent),
         }
     }
 
     pub fn production(table_start: u64, table_end: u64) -> Self {
+        let extent = table_span::extent_tables();
         Self {
-            start: table_start,
-            end: table_end,
             edit_root: None,
-            extent: table_span::extent_tables(),
             context: None,
+            admission: admission(table_start, table_end, extent),
         }
     }
 
@@ -599,11 +611,9 @@ impl InitialWords {
         extent: table_span::ExtentTableLicense,
     ) -> Self {
         Self {
-            start: table_start,
-            end: table_end,
             edit_root: None,
-            extent: Some(extent),
             context: Some(context),
+            admission: admission(table_start, table_end, Some(extent)),
         }
     }
 
@@ -614,27 +624,7 @@ impl InitialWords {
         &core::sync::atomic::AtomicU64,
         carrick_mmu_core::descriptor_refusal::DescriptorRefusal,
     > {
-        use carrick_mmu_core::descriptor_refusal::DescriptorRefusal;
-        let in_grants = pa >= self.start && pa.checked_add(8).is_some_and(|end| end <= self.end);
-        let boot_pml4 = carrick_core_abi::X86_CPL0_BOOT_PML4_BASE;
-        let source_root = if self.start == 0xd0_0000 {
-            (boot_pml4..boot_pml4 + 0x1c_0000).contains(&pa)
-        } else {
-            self.start >= 0x40_00000 && (boot_pml4..boot_pml4 + 0x1000).contains(&pa)
-        };
-        let in_extent = self.extent.is_some_and(|license| {
-            let word = carrick_guest_arch::FrameGpa::new(pa);
-            license.working.contains_word(word) || license.reserve.contains_word(word)
-        });
-        if pa & 7 != 0 || !(in_grants || in_extent || source_root) {
-            return Err(DescriptorRefusal::TableOutsidePrimary);
-        }
-        let mapped = carrick_el1::isa::x86::user_tables::table_alias(
-            carrick_guest_arch::FrameGpa::new(pa & !4095),
-        )
-        .ok_or(DescriptorRefusal::TableOutsidePrimary)?
-        .raw()
-            + (pa & 4095);
+        let mapped = self.admission.word_address(pa)?;
         // SAFETY: the exact editor and mapped table window remain held until
         // the native transaction and its drain receipt have retired.
         Ok(unsafe { &*(mapped as *const core::sync::atomic::AtomicU64) })
