@@ -55,7 +55,7 @@ impl HostSignalBridgeGuard {
     pub(crate) fn acquire(test_name: &'static str) -> Self {
         let lease = carrick_test_support::HostGlobalsLease::acquire();
         assert_eq!(
-            carrick_signal_linux::take_pending_event_for(0),
+            take_leaked_process_signal(&lease),
             None,
             "{test_name}: preceding test leaked a pending process signal in carrick_signal_linux::PROC_PENDING"
         );
@@ -66,19 +66,127 @@ impl HostSignalBridgeGuard {
     pub(crate) fn lease(&self) -> &carrick_test_support::HostGlobalsLease {
         &self.lease
     }
+
+    /// Publish a process-directed host signal while this guard holds the
+    /// pending sets. The raw `carrick_signal_linux` writers are disallowed
+    /// in this crate (its `clippy.toml`): a test can only publish while it
+    /// holds a guard, so no other test sees or consumes the signal (#3674).
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the guard is the leased publisher"
+    )]
+    pub(crate) fn publish_process_signal(&self, signum: i32) {
+        carrick_signal_linux::publish_process_signal(signum);
+    }
+
+    /// Publish a thread-directed host signal for `tid` under this guard.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the guard is the leased publisher"
+    )]
+    pub(crate) fn publish_pending_for(&self, tid: i32, signum: i32) {
+        carrick_signal_linux::publish_pending_for(tid, signum);
+    }
+
+    /// Publish a process-directed timer signal under this guard.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the guard is the leased publisher"
+    )]
+    pub(crate) fn publish_process_timer_signal(
+        &self,
+        signum: i32,
+        info: Option<carrick_signal_linux::PendingTimerInfo>,
+    ) {
+        carrick_signal_linux::publish_process_timer_signal(signum, info);
+    }
+
+    /// Consume `tid`'s next pending signal event under this guard.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the guard is the leased consumer"
+    )]
+    pub(crate) fn take_pending_event_for(
+        &self,
+        tid: i32,
+    ) -> Option<carrick_signal_linux::PendingSignalEvent> {
+        carrick_signal_linux::take_pending_event_for(tid)
+    }
+
+    /// Consume `tid`'s next pending signum under this guard.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the guard is the leased consumer"
+    )]
+    pub(crate) fn take_pending_for(&self, tid: i32) -> i32 {
+        carrick_signal_linux::take_pending_for(tid)
+    }
+
+    /// Claim one signal `tid` does not block, under this guard.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the guard is the leased consumer"
+    )]
+    pub(crate) fn claim_unblocked_pending_for(
+        &self,
+        tid: i32,
+        block_mask: carrick_abi::SigBlockMask,
+    ) -> bool {
+        carrick_signal_linux::claim_unblocked_pending_for(tid, block_mask)
+    }
+
+    /// Drop every pending host signal while this guard still holds them.
+    pub(crate) fn clear_pending(&self) {
+        clear_host_pending();
+    }
+}
+
+/// Publish a thread-directed host signal for a test that holds the host
+/// globals lease without a bridge guard (it publishes an EL1 region and
+/// drives the native signal path itself). The lease is the custody.
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the caller's lease covers the pending sets"
+)]
+pub(crate) fn publish_pending_for_under_lease(
+    _lease: &carrick_test_support::HostGlobalsLease,
+    tid: i32,
+    signum: i32,
+) {
+    carrick_signal_linux::publish_pending_for(tid, signum);
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the guard's lease covers the pending sets"
+)]
+fn take_leaked_process_signal(
+    _lease: &carrick_test_support::HostGlobalsLease,
+) -> Option<carrick_signal_linux::PendingSignalEvent> {
+    carrick_signal_linux::take_pending_event_for(0)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "only the leased guard clears the pending sets"
+)]
+fn clear_host_pending() {
+    carrick_signal_linux::clear_proc_pending();
+    carrick_signal_linux::clear_thread_pending();
 }
 
 #[cfg(test)]
 impl Drop for HostSignalBridgeGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            carrick_signal_linux::clear_proc_pending();
-            carrick_signal_linux::clear_thread_pending();
+            clear_host_pending();
             return;
         }
-        let leaked_proc = carrick_signal_linux::take_pending_event_for(0);
-        carrick_signal_linux::clear_proc_pending();
-        carrick_signal_linux::clear_thread_pending();
+        let leaked_proc = take_leaked_process_signal(&self.lease);
+        clear_host_pending();
         assert_eq!(
             leaked_proc, None,
             "{}: test completed without draining carrick_signal_linux::PROC_PENDING",

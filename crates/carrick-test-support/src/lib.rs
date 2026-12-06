@@ -39,7 +39,7 @@ mod el1_region;
 pub mod executable;
 mod host_globals;
 pub use el1_region::TestEl1Region;
-pub use host_globals::{HostGlobalsLease, PublishedEl1Region};
+pub use host_globals::{HostGlobalsLease, PublishedEl1Region, SharedHostGlobals};
 pub mod guest_user;
 pub mod kvm_host;
 pub use carrick_zeroed_pages::{ZeroedBox, ZeroedPages};

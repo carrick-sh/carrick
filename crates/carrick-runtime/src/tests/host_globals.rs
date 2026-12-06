@@ -1,17 +1,16 @@
 //! The published EL1 region is one process-wide word. A test that writes it
 //! directly can replace or free another test's region while that test reads
 //! it, which crashed this binary whenever its tests ran in parallel (#3674).
-//! Tests publish through `carrick_test_support::HostGlobalsLease` instead;
-//! this audit keeps the raw mutators out of the crate's sources, so the lease
-//! stays the only way in.
+//! Tests publish through `carrick_test_support::HostGlobalsLease` instead.
+//! This crate's `clippy.toml` disallows the raw mutators, and clippy resolves
+//! each call's path, so an import or an alias cannot hide one: the lease and
+//! the helpers here are the only code that names them.
 //!
 //! Production readers of that word also run under a test-bound zone: the
 //! handback and placement routes consult the published region's zone. A
 //! test that binds its own zone therefore takes the lease too, through
 //! [`with_test_zone`], so another test's region never stands in for it.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Bind `zone` as this thread's scheduler zone for `run`, holding the host
@@ -20,7 +19,22 @@ pub(crate) fn with_test_zone<T>(
     zone: &'static carrick_el1_abi::ZoneTables,
     run: impl FnOnce() -> T,
 ) -> T {
-    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    with_shared_test_zone(host_globals.share(), zone, run)
+}
+
+/// Bind `zone` on a thread that runs inside another thread's lease: a worker
+/// of a pool the test drives concurrently. The share proves the custody, so
+/// the workers bind at once instead of queueing on the lock.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the share proves this thread runs inside a lease"
+)]
+pub(crate) fn with_shared_test_zone<T>(
+    _custody: carrick_test_support::SharedHostGlobals<'_>,
+    zone: &'static carrick_el1_abi::ZoneTables,
+    run: impl FnOnce() -> T,
+) -> T {
     carrick_kernel::el1_zone::with_test_zone(zone, run)
 }
 
@@ -32,6 +46,10 @@ pub(crate) struct LeasedFirstEntrySubscription {
     _host_globals: carrick_test_support::HostGlobalsLease,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the subscription holds the lease it is made under"
+)]
 pub(crate) fn subscribe_first_entry(
     observer: Arc<dyn Fn(carrick_kernel::el1_zone::first_entry_test_control::Event) + Send + Sync>,
 ) -> LeasedFirstEntrySubscription {
@@ -42,82 +60,67 @@ pub(crate) fn subscribe_first_entry(
     }
 }
 
-/// Raw writers of the published EL1 region word. Built with `concat!` so this
-/// file does not match itself.
-const RAW_MUTATORS: [&str; 3] = [
-    concat!("record_el1_region", "_host_ptr("),
-    concat!("clear_el1_region", "_host_ptr_if("),
-    concat!("clear_el1_region", "_host_ptr("),
+/// The host globals this crate's clippy configuration keeps behind the
+/// lease. Dropping one from `clippy.toml` would let raw calls back in
+/// unnoticed, so the list is pinned here.
+const LEASED_PATHS: [&str; 15] = [
+    "carrick_el1_abi::record_el1_region_host_ptr",
+    "carrick_el1_abi::clear_el1_region_host_ptr_if",
+    "carrick_kernel::el1_delegation::clear_el1_region_host_ptr",
+    "carrick_kernel::el1_zone::with_test_zone",
+    "carrick_kernel::el1_zone::first_entry_test_control::subscribe",
+    "carrick_signal_linux::publish_process_signal",
+    "carrick_signal_linux::publish_process_timer_signal",
+    "carrick_signal_linux::publish_pending_for",
+    "carrick_signal_linux::publish_pending_timer_for",
+    "carrick_signal_linux::proc_pending_fetch_or",
+    "carrick_signal_linux::clear_proc_pending",
+    "carrick_signal_linux::clear_thread_pending",
+    "carrick_signal_linux::take_pending_event_for",
+    "carrick_signal_linux::take_pending_for",
+    "carrick_signal_linux::claim_unblocked_pending_for",
 ];
 
-/// The kernel's unleased zone binding and first-entry observer slot.
-const RAW_ZONE_BINDING: &str = concat!("el1_zone::with", "_test_zone(");
-const RAW_FIRST_ENTRY_SUBSCRIBE: &str = concat!("control::sub", "scribe(");
+const CRATE_CLIPPY: &str = include_str!("../../clippy.toml");
+const WORKSPACE_CLIPPY: &str = include_str!("../../../../clippy.toml");
 
-fn visit_rs_files(root: &Path, current: &Path, files: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(current).expect("read runtime source directory") {
-        let path = entry.expect("runtime source entry").path();
-        if path.is_dir() {
-            visit_rs_files(root, &path, files);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            files.push(
-                path.strip_prefix(root)
-                    .expect("relative source path")
-                    .to_owned(),
+/// Clippy reads the nearest `clippy.toml` and does not merge, so this crate's
+/// file restates the workspace's. It must be the workspace file byte for
+/// byte, with only the lease's entries appended before the closing bracket.
+#[test]
+fn crate_clippy_config_is_the_workspace_config_plus_the_leased_globals() {
+    let workspace = WORKSPACE_CLIPPY
+        .trim_end()
+        .strip_suffix(']')
+        .expect("workspace clippy.toml ends its disallowed-methods list");
+    let appended = CRATE_CLIPPY
+        .strip_prefix(workspace.trim_end())
+        .expect("carrick-runtime/clippy.toml must start with the workspace clippy.toml verbatim");
+    let entries: Vec<&str> = appended
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && *line != "]")
+        .collect();
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|entry| {
+            assert!(
+                entry.contains("reason = \"HOST-GLOBALS: "),
+                "only host-globals entries may be appended: {entry}"
             );
-        }
-    }
-}
-
-fn per_file_counts(needles: &[&str]) -> BTreeMap<String, usize> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    visit_rs_files(&root, &root, &mut files);
-    let mut counts = BTreeMap::new();
-    for file in files {
-        let source = std::fs::read_to_string(root.join(&file)).expect("read runtime source");
-        let calls: usize = needles
-            .iter()
-            .map(|needle| source.matches(needle).count())
-            .sum();
-        if calls != 0 {
-            counts.insert(file.to_string_lossy().replace('\\', "/"), calls);
-        }
-    }
-    counts
-}
-
-#[test]
-fn test_zone_bindings_and_first_entry_observers_hold_the_host_globals_lease() {
-    let expected = BTreeMap::from([("tests/host_globals.rs".to_owned(), 2)]);
-    assert_eq!(
-        per_file_counts(&[RAW_ZONE_BINDING, RAW_FIRST_ENTRY_SUBSCRIBE]),
-        expected,
-        "bind a test zone or a first-entry observer through crate::host_globals_tests"
-    );
-}
-
-#[test]
-fn published_el1_region_is_written_only_by_the_hvf_carrier_lifecycle() {
-    // The macOS HVF carrier publishes its mapped region at launch
-    // (`runtime.rs`) and around the persistent pool (`wait_wake.rs`).
-    // Every other writer in this crate is a test and must take the lease.
-    let expected = BTreeMap::from([
-        ("runtime.rs".to_owned(), 1),
-        ("vcpu_loop/wait_wake.rs".to_owned(), 2),
-    ]);
-    let actual = per_file_counts(&RAW_MUTATORS);
-    assert_eq!(
-        actual, expected,
-        "publish a test EL1 region through carrick_test_support::HostGlobalsLease, \
-         never through the raw process-global writers"
-    );
+            entry
+                .split('"')
+                .nth(1)
+                .expect("an appended entry names its path")
+        })
+        .collect();
+    assert_eq!(paths, LEASED_PATHS);
 }
 
 /// The lease's own refusal: a second region cannot replace a leased one, and
 /// the refused attempt leaves the leased region published.
 #[test]
-fn host_globals_lease_refuses_a_region_published_without_it() {
+fn host_globals_lease_refuses_a_second_publication() {
     let lease = carrick_test_support::HostGlobalsLease::acquire();
     let region = carrick_test_support::TestEl1Region::zeroed();
     let published = lease.publish_el1_region(region.as_ptr());

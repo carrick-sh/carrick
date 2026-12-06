@@ -74,6 +74,29 @@ impl HostGlobalsLease {
             _lease: PhantomData,
         }
     }
+
+    /// Lend this lease's custody to threads scoped inside it.
+    ///
+    /// A test that runs several threads at once (a worker pool, say) holds
+    /// one lease on its own thread and hands each worker a share, so the
+    /// workers run concurrently inside its custody instead of queueing on
+    /// the lock. A share borrows the lease, so it cannot outlive it or reach
+    /// an unscoped thread.
+    pub fn share(&self) -> SharedHostGlobals<'_> {
+        SharedHostGlobals {
+            _lease: PhantomData,
+        }
+    }
+}
+
+/// Proof that some thread holds a [`HostGlobalsLease`] for at least `'lease`.
+///
+/// Only [`HostGlobalsLease::share`] makes one. It is `Copy`, `Send` and
+/// `Sync`, so scoped worker threads can carry it; it never acquires or
+/// releases the lock itself.
+#[derive(Clone, Copy)]
+pub struct SharedHostGlobals<'lease> {
+    _lease: PhantomData<&'lease ()>,
 }
 
 impl Drop for HostGlobalsLease {
