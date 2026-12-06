@@ -2724,3 +2724,288 @@ fn gated_switch_in_retries_a_real_install_and_delivers_the_wake_once() {
     let resumed = zone.switch_in_full(slot, &passes).unwrap();
     assert_eq!(zone.commit_switch_in(slot, resumed), None);
 }
+
+/// What a rechecked park of a running record under a held editor did.
+struct HeldEditorPark {
+    result: Result<(), carrick_sched_core::object_wait::ObjectWaitError>,
+    /// Claim, queue waiters and the record's operation index after the park.
+    parked: (carrick_sched_core::Claim, u32, u64),
+    /// The same after the editor's release.
+    released: (carrick_sched_core::Claim, u32, u64),
+    /// The record's link after the park and after the release (0: none).
+    links: (u32, u32),
+    service_parked: bool,
+    /// The operation the record's owner takes back at its rerun.
+    taken: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HeldEditorRecord {
+    /// No operation: an ordinary fault or edit wait.
+    Plain,
+    /// The operation of a wait a caught signal interrupted (#3694).
+    OwnsOperation,
+    /// As `OwnsOperation`, and a host request claims the running record
+    /// inside the park's window.
+    OwnsOperationHostRequested,
+    /// A native service's link-only park owns the record's link.
+    ServiceParked,
+}
+
+/// The owner's operation: an adapter-shaped index and a generation with
+/// distinct high bits, so a truncated or swapped word cannot pass.
+const OWNED_OPERATION: (u64, u64) = (0x4000_0051, 0x8000_0000_0000_0007);
+
+/// One running record on `slot`, its MM's editor held by a foreign worker:
+/// park it on the editor's release through the neutral rechecked park, the
+/// entry an edit wait and the x86 `#PF` fault waits use, then release.
+fn rechecked_park_under_a_held_editor(shape: HeldEditorRecord) -> HeldEditorPark {
+    use carrick_sched_core::{Handback, HostClaim, ShortLockSpin};
+    let zone = zone();
+    let slot = SlotId::new(0);
+    let mm = 0x4d01u64;
+    zone.drive(slot, 1, &carrick_sched_core::OwedPasses::new());
+    zone.publish_slot(slot, mm, None, 0, &carrick_sched_core::OwedPasses::new());
+    zone.enter_guest(slot);
+    let complete = |effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_>| {
+        let _ = effects.deliver_handbacks(&mut |_| {});
+    };
+    let space = zone.spaces.publish_closed(mm, 0x7000, 0x7000).unwrap();
+    zone.spaces.open(space);
+    let entry = zone
+        .space_entry(std::num::NonZeroU64::new(mm).unwrap())
+        .unwrap();
+    entry
+        .admit_notifications(
+            std::num::NonZeroU64::MIN,
+            &carrick_sched_core::BoundedSpin(0),
+            &complete,
+        )
+        .unwrap();
+    let source = entry.live_notifications().unwrap();
+    let identity = ThreadIdentity {
+        tid: 0x4000_0029,
+        serial: 0x8000_0065,
+        mm,
+        file_table: 5,
+        generation: 1,
+        affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+        affinity: 0,
+        lifecycle_page: 0,
+        control_slot: 0,
+    };
+    let record = zone.alloc_record(identity).unwrap();
+    assert!(zone.mark_native_owned(record));
+    assert!(
+        zone.requeue_preempted(slot, record, &carrick_sched_core::OwedPasses::new())
+            .is_queued()
+    );
+    assert_eq!(
+        zone.switch_in(slot, &carrick_sched_core::OwedPasses::new()),
+        Some(record)
+    );
+    assert!(zone.install_space(slot, mm).is_some());
+    let reference = zone.record_ref(record);
+    let venue = carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+        zone: &zone,
+        waker: carrick_sched_core::Waker::Host,
+        deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Function(
+            deliver_holder_release,
+        ),
+    };
+    let editor = zone
+        .spaces
+        .try_begin_edit_cause(
+            entry.index(),
+            mm,
+            carrick_sched_core::EditorHolder::from_worker(8).unwrap(),
+            Some(venue),
+        )
+        .unwrap();
+    let key = source.key(SpaceWaitCause::Editor);
+    let observed = source.observe(SpaceWaitCause::Editor);
+    match shape {
+        HeldEditorRecord::Plain => {}
+        HeldEditorRecord::OwnsOperation | HeldEditorRecord::OwnsOperationHostRequested => {
+            carrick_core::wait::restore_object_operation(
+                &zone,
+                slot,
+                identity,
+                OperationToken::new(OWNED_OPERATION.0, OWNED_OPERATION.1).unwrap(),
+            )
+            .unwrap();
+        }
+        HeldEditorRecord::ServiceParked => {
+            // The production service park's unlinked hold (`hold_service`).
+            // SAFETY: this lane runs the exact record it parks.
+            unsafe {
+                zone.record(record).hold_service_unlinked(
+                    reference,
+                    std::num::NonZeroU64::new(1).unwrap(),
+                    ObjectWaitKey::native_service(reference).unwrap(),
+                )
+            }
+            .unwrap();
+            // The owner's operation beside the service's link.
+            // SAFETY: as above.
+            unsafe {
+                zone.record(record).restore_object_operation(
+                    OperationToken::new(OWNED_OPERATION.0, OWNED_OPERATION.1).unwrap(),
+                )
+            }
+            .unwrap();
+        }
+    }
+    let token = OperationToken::metadata_request(observed.revision().max(1)).unwrap();
+    // SAFETY: the revision was sampled from this exact queue before the
+    // editor's held state was probed, as a fault wait's observation is.
+    let snapshot = unsafe {
+        carrick_sched_core::object_wait::ObjectStateSnapshot::taken_under_owner_state_lock(
+            key,
+            observed.revision(),
+        )
+    };
+    let request = ObjectParkRequest::from_locked_snapshot(key, snapshot, token, None);
+    let state = |zone: &ZoneTables| {
+        let rec = zone.record(record);
+        let census = rec.object_wait_census();
+        (
+            (
+                rec.claim(),
+                zone.object_queue_census(key.index()).unwrap().waiters,
+                census.map_or(0, |census| census.operation),
+            ),
+            census.map_or(0, |census| census.queue),
+        )
+    };
+    let result = park_object_record_rechecked(
+        &zone,
+        slot,
+        request,
+        &complete,
+        || Ok((record, false)),
+        // Under the queue guard, after the enrollment.
+        || {
+            if shape == HeldEditorRecord::OwnsOperationHostRequested {
+                assert!(matches!(
+                    zone.claim_for_host(
+                        reference,
+                        None,
+                        Handback::Control,
+                        &ShortLockSpin,
+                        &|owned| {
+                            let _ = owned.into_parts();
+                        },
+                        &carrick_sched_core::OwedPasses::new()
+                    ),
+                    HostClaim::El1Held { slot: held } if held == slot
+                ));
+            }
+            true
+        },
+    )
+    .map(|_| ())
+    .map_err(|(error, _)| error);
+    let (parked, parked_link) = state(&zone);
+    drop(editor);
+    let (released, released_link) = state(&zone);
+    let service_parked = zone.record(record).service_parked();
+    let taken = if result.is_ok() {
+        assert_eq!(
+            zone.switch_in(slot, &carrick_sched_core::OwedPasses::new()),
+            Some(record),
+            "the released waiter is runnable on its slot"
+        );
+        take_object_operation(&zone, slot, identity)
+            .unwrap()
+            .map(|token| (token.index(), token.generation()))
+    } else {
+        None
+    };
+    HeldEditorPark {
+        result,
+        parked,
+        released,
+        links: (parked_link, released_link),
+        service_parked,
+        taken,
+    }
+}
+
+/// #3694: a running record that still owns the operation of a wait a caught
+/// signal interrupted (the handler borrows its execution) can wait again. A
+/// fault inside the handler that needs the MM's owner parks by the record's
+/// link alone: the owned operation is never replaced or taken, the editor's
+/// release makes the record runnable, and the interrupted call's rerun finds
+/// its exact token. Before the fix the park's admission refused the record
+/// as `Occupied`, which the x86 `#PF` entry reported as
+/// `kernel fault policy refused: reason 0x9`.
+#[test]
+fn rechecked_park_of_a_record_that_owns_an_operation_borrows_only_its_link() {
+    use carrick_sched_core::Claim;
+    let park = rechecked_park_under_a_held_editor(HeldEditorRecord::OwnsOperation);
+    assert_eq!(park.result, Ok(()));
+    let (claim, waiters, operation) = park.parked;
+    assert!(matches!(claim, Claim::Parked { .. }), "{claim:?}");
+    assert_eq!(waiters, 1, "the record waits on the editor's release");
+    assert_ne!(park.links.0, 0);
+    assert_eq!(
+        operation, OWNED_OPERATION.0,
+        "the wait must not install its own token over the owner's operation"
+    );
+    let (claim, waiters, operation) = park.released;
+    assert!(
+        matches!(claim, Claim::Queued { slot, .. } if slot == SlotId::new(0)),
+        "the release must make the waiter runnable: {claim:?}"
+    );
+    assert_eq!(waiters, 0);
+    assert_eq!(park.links.1, 0, "the release ends the borrowed link");
+    assert_eq!(operation, OWNED_OPERATION.0);
+    assert_eq!(
+        park.taken,
+        Some(OWNED_OPERATION),
+        "the interrupted call's rerun takes back its exact operation"
+    );
+
+    // The control: a record that owns nothing installs the wait's own token
+    // (a metadata request), which its resume consumes.
+    let plain = rechecked_park_under_a_held_editor(HeldEditorRecord::Plain);
+    assert_eq!(plain.result, Ok(()));
+    assert_eq!(plain.parked.1, 1);
+    assert_eq!(plain.parked.2, u64::MAX);
+}
+
+/// The refusals beside #3694's borrowed link, each with its state unchanged.
+/// A service-parked record's link is its service's, so a second link park
+/// is `Occupied`. A host request that claims the running record inside the
+/// park's window closes it: nothing stays enrolled and the owner still has
+/// its operation.
+#[test]
+fn rechecked_park_refuses_a_service_parked_or_host_requested_record_unchanged() {
+    use carrick_sched_core::Claim;
+    use carrick_sched_core::object_wait::ObjectWaitError;
+    let slot = SlotId::new(0);
+
+    let service = rechecked_park_under_a_held_editor(HeldEditorRecord::ServiceParked);
+    assert_eq!(service.result, Err(ObjectWaitError::Occupied));
+    let (claim, waiters, operation) = service.parked;
+    assert!(
+        matches!(claim, Claim::OnCpu { slot: on, .. } if on == slot),
+        "{claim:?}"
+    );
+    assert_eq!(waiters, 0);
+    assert_eq!(operation, OWNED_OPERATION.0);
+    assert!(service.service_parked, "the service's park is untouched");
+    assert_eq!(service.released.1, 0);
+
+    let requested = rechecked_park_under_a_held_editor(HeldEditorRecord::OwnsOperationHostRequested);
+    assert_eq!(requested.result, Err(ObjectWaitError::Occupied));
+    let (claim, waiters, operation) = requested.parked;
+    assert!(
+        matches!(claim, Claim::OnCpuRequested { slot: on, .. } if on == slot),
+        "the requester keeps its claim: {claim:?}"
+    );
+    assert_eq!(waiters, 0, "the closed park left its enrollment");
+    assert_eq!(requested.links.0, 0, "the closed park left its link");
+    assert_eq!(operation, OWNED_OPERATION.0);
+}
