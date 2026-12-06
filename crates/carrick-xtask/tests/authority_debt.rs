@@ -349,6 +349,151 @@ fn glob_trait_alias_through_module_alias_backend_impl_is_counted() {
 }
 
 #[test]
+fn self_named_reexport_with_trait_impl_terminates_and_matches_renamed_control() {
+    let self_named = tempfile::tempdir().unwrap();
+    let foo_src = self_named.path().join("crates/carrick-foo/src");
+    let outside_src = self_named.path().join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&foo_src).unwrap();
+    std::fs::create_dir_all(&outside_src).unwrap();
+    std::fs::write(
+        foo_src.join("lib.rs"),
+        "pub mod foo;\npub use foo::{Venue, foo};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        foo_src.join("foo.rs"),
+        "pub trait Venue {}\npub fn foo() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        outside_src.join("lib.rs"),
+        "struct Local;\nimpl carrick_foo::Venue for Local {}\nstruct Qualified;\nimpl carrick_foo::foo::Venue for Qualified {}\n",
+    )
+    .unwrap();
+
+    let control_dir = tempfile::tempdir().unwrap();
+    let control_foo_src = control_dir.path().join("crates/carrick-foo/src");
+    let control_outside_src = control_dir.path().join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&control_foo_src).unwrap();
+    std::fs::create_dir_all(&control_outside_src).unwrap();
+    std::fs::write(
+        control_foo_src.join("lib.rs"),
+        "pub mod renamed;\npub use renamed::{Venue, foo};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        control_foo_src.join("renamed.rs"),
+        "pub trait Venue {}\npub fn foo() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        control_outside_src.join("lib.rs"),
+        "struct Local;\nimpl carrick_foo::Venue for Local {}\nstruct Qualified;\nimpl carrick_foo::renamed::Venue for Qualified {}\n",
+    )
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let census = load_census(self_named.path()).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "self-named re-export scan took {elapsed:?} (expected < 1s)"
+    );
+
+    let control = load_census(control_dir.path()).unwrap();
+    fn summarize(
+        sites: &[carrick_xtask::authority_source::ApiSite],
+    ) -> Vec<(&str, usize, &str, &str, Lane)> {
+        sites
+            .iter()
+            .map(|s| {
+                (
+                    s.file.as_str(),
+                    s.line,
+                    s.owner.as_str(),
+                    s.operation.as_str(),
+                    s.lane,
+                )
+            })
+            .collect()
+    }
+    assert!(census.capability_mints.is_empty());
+    assert_eq!(
+        summarize(&census.capability_mints),
+        summarize(&control.capability_mints)
+    );
+    assert_eq!(summarize(&census.k1), summarize(&control.k1));
+    assert_eq!(
+        summarize(&census.contention_variants),
+        summarize(&control.contention_variants)
+    );
+}
+
+#[test]
+fn self_named_reexport_still_detects_carrier_backend_impl() {
+    let temp = tempfile::tempdir().unwrap();
+    let foo_src = temp.path().join("crates/carrick-foo/src");
+    let outside_src = temp.path().join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&foo_src).unwrap();
+    std::fs::create_dir_all(&outside_src).unwrap();
+    std::fs::write(
+        foo_src.join("lib.rs"),
+        "pub mod foo;\npub use foo::{Backend, foo};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        foo_src.join("foo.rs"),
+        "pub use carrick_hal::carrier::CarrierBackend as Backend;\npub fn foo() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        outside_src.join("lib.rs"),
+        "struct Planted;\nimpl carrick_foo::Backend for Planted {}\n",
+    )
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let census = load_census(temp.path()).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "self-named re-export CarrierBackend scan took {elapsed:?} (expected < 1s)"
+    );
+    assert!(census.capability_mints.iter().any(|site| {
+        site.operation == "carrier_capability_mint:impl_CarrierBackend"
+            && site.owner.contains("Planted as carrick_foo::Backend")
+    }));
+}
+
+#[test]
+fn mutual_prefix_alias_cycle_terminates_without_false_mint() {
+    let temp = tempfile::tempdir().unwrap();
+    let foo_src = temp.path().join("crates/carrick-foo/src");
+    let outside_src = temp.path().join("crates/carrick-outside/src");
+    std::fs::create_dir_all(&foo_src).unwrap();
+    std::fs::create_dir_all(&outside_src).unwrap();
+    std::fs::write(
+        foo_src.join("lib.rs"),
+        "pub mod a { pub trait Venue {} pub mod x {} }\npub mod b { pub mod y {} }\npub use b::x as a;\npub use a::y as b;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        outside_src.join("lib.rs"),
+        "struct Local;\nimpl carrick_foo::a::Venue for Local {}\n",
+    )
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let census = load_census(temp.path()).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "mutual prefix alias cycle scan took {elapsed:?} (expected < 1s)"
+    );
+    assert!(census.capability_mints.is_empty());
+}
+
+#[test]
 fn named_macro_cannot_hide_a_capability_mint() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
