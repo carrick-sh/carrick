@@ -968,6 +968,133 @@ test-soft-x86 *ARGS:
         exit 1
     fi
 
+# Soft AArch64 runtime/CLI lane (Linux arm64 only, #3711): builds the
+# production EL1 image, then runs carrick-runtime's lib tests (where the shared
+# executor and the wait routing live) and every `soft-a64` lane target
+# (`[package.metadata.carrick.test-lanes]`, e.g. carrick-cli's a64_soft_run)
+# under CARRICK_VCPU=soft. GitHub's hosted arm64 runner runs it through
+# `soft-a64-dispatch.yml` (`suite: runtime`), so lanes and CI use one command.
+#   just test-soft-a64-runtime [FILTER]   FILTER: one libtest name filter
+#   CARRICK_SOFT_A64_FEATURES  extra carrick-runtime features (comma list)
+#   CARRICK_SOFT_A64_TESTS     `lib` and/or soft-a64 lane target names (comma
+#                              list; default: all). Names outside the lane are
+#                              refused; both must match ^[a-z0-9_,-]+$.
+#   CARRICK_SOFT_A64_LOG_DIR   per-step logs (default target/soft-a64-runtime)
+# With a FILTER, a run whose filter matched no test at all is red.
+[positional-arguments]
+test-soft-a64-runtime *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{os()}}" != "linux" ] || [ "{{arch()}}" != "aarch64" ]; then
+        echo "test-soft-a64-runtime: needs Linux arm64 (this host: {{os()}}/{{arch()}}); dispatch soft-a64-dispatch.yml with suite=runtime" >&2
+        exit 1
+    fi
+    if [ "$#" -gt 1 ]; then
+        echo "test-soft-a64-runtime: at most one FILTER argument (got $#)" >&2
+        exit 2
+    fi
+    filter="${1:-}"
+    case "$filter" in
+        -*) echo "test-soft-a64-runtime: FILTER may not start with '-': $filter" >&2; exit 2 ;;
+    esac
+    name_re='^[a-z0-9_,-]+$'
+    features="${CARRICK_SOFT_A64_FEATURES:-}"
+    tests="${CARRICK_SOFT_A64_TESTS:-}"
+    for pair in "CARRICK_SOFT_A64_FEATURES=$features" "CARRICK_SOFT_A64_TESTS=$tests"; do
+        value="${pair#*=}"
+        if [ -n "$value" ] && ! [[ "$value" =~ $name_re ]]; then
+            echo "test-soft-a64-runtime: ${pair%%=*} must match $name_re: $value" >&2
+            exit 2
+        fi
+    done
+    runtime_features="platform-linux,syscall-shim,test-support,kvm-pool-test-control${features:+,$features}"
+    logs="${CARRICK_SOFT_A64_LOG_DIR:-${CARGO_TARGET_DIR:-target}/soft-a64-runtime}"
+    mkdir -p "$logs"
+    # Every soft-a64 lane target, one `-p <pkg> --test <t>... [features]` line
+    # per package; a named target must be one of them.
+    selections="$({{_admit}} {{_xtask}} test-lanes args --lane soft-a64 --platform-features "{{_platform_features}}")"
+    run_lib=1
+    if [ -n "$tests" ]; then
+        run_lib=0
+        wanted=()
+        IFS=',' read -r -a names <<< "$tests"
+        for name in "${names[@]}"; do
+            [ -n "$name" ] || continue
+            if [ "$name" = lib ]; then run_lib=1; continue; fi
+            if ! grep -q -- "--test $name\( \|$\)" <<< "$selections"; then
+                echo "test-soft-a64-runtime: '$name' is not a soft-a64 lane test target" >&2
+                exit 2
+            fi
+            wanted+=("$name")
+        done
+        filtered=""
+        while IFS= read -r selection; do
+            [ -n "$selection" ] || continue
+            read -r -a words <<< "$selection"
+            line="${words[0]} ${words[1]}"
+            keep=0
+            for ((i = 2; i < ${#words[@]}; i++)); do
+                if [ "${words[i]}" = --test ]; then
+                    i=$((i + 1))
+                    for name in "${wanted[@]+"${wanted[@]}"}"; do
+                        [ "${words[i]}" = "$name" ] && { line+=" --test $name"; keep=1; }
+                    done
+                else
+                    line+=" ${words[i]}"
+                fi
+            done
+            [ "$keep" -eq 0 ] || filtered+="$line"$'\n'
+        done <<< "$selections"
+        selections="$filtered"
+    fi
+    filter_args=()
+    [ -z "$filter" ] || filter_args=("$filter")
+    # The production EL1 ELF, built as the soft-a64 ignored pass builds it.
+    {{_admit}} {{_cargo}} build --locked -p carrick-el1-image > "$logs/el1-build.log" 2>&1 || {
+        cat "$logs/el1-build.log"; echo "test-soft-a64-runtime: EL1 image build failed" >&2; exit 1; }
+    elf=$(find "${CARGO_TARGET_DIR:-target}/debug/build" -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -print -quit)
+    [ -n "$elf" ] || { echo "test-soft-a64-runtime: production EL1 ELF not found" >&2; exit 1; }
+    export CARRICK_A64_ELF="$(realpath "$elf")"
+    export CARRICK_VCPU=soft
+    echo "test-soft-a64-runtime: CARRICK_A64_ELF=$CARRICK_A64_ELF"
+    red=()
+    logs_run=()
+    if [ "$run_lib" -eq 1 ]; then
+        log="$logs/runtime-lib.log"
+        logs_run+=("$log")
+        {{_admit}} {{_cargo}} test --locked --no-fail-fast -p carrick-runtime --lib \
+            --no-default-features --features "$runtime_features" \
+            -- "${filter_args[@]+"${filter_args[@]}"}" </dev/null > "$log" 2>&1 || red+=("carrick-runtime --lib")
+        cat "$log"
+    fi
+    n=0
+    while IFS= read -r selection; do
+        [ -n "$selection" ] || continue
+        n=$((n + 1))
+        log="$logs/lane-$n.log"
+        logs_run+=("$log")
+        echo "test-soft-a64-runtime: $selection"
+        {{_admit}} {{_cargo}} test --locked --no-fail-fast $selection \
+            -- "${filter_args[@]+"${filter_args[@]}"}" </dev/null > "$log" 2>&1 || red+=("$selection")
+        cat "$log"
+    done <<< "$selections"
+    if [ "${#red[@]}" -ne 0 ]; then
+        printf 'test-soft-a64-runtime: red: %s\n' "${red[@]}" >&2
+        exit 1
+    fi
+    if [ "${#logs_run[@]}" -eq 0 ]; then
+        echo "test-soft-a64-runtime: nothing selected" >&2
+        exit 1
+    fi
+    if [ -n "$filter" ]; then
+        passed=$(cat "${logs_run[@]}" | sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' | awk '{s += $1} END {print s + 0}')
+        if [ "$passed" -eq 0 ]; then
+            echo "test-soft-a64-runtime: filter '$filter' matched no test" >&2
+            exit 1
+        fi
+        echo "test-soft-a64-runtime: $passed test(s) passed for filter '$filter'"
+    fi
+
 # Rustdoc gate: broken intra-doc links / unclosed-tag lints fail the build (matches CI).
 doc *ARGS:
     #!/usr/bin/env bash
