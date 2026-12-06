@@ -78,7 +78,7 @@ impl RetiredGateReport {
     /// Whether any blocking violation was found. Stale declarations warn
     /// without failing `ci-ok`.
     pub fn has_blocking_failures(&self) -> bool {
-        !self.undeclared.is_empty() || !self.still_present.is_empty()
+        !self.undeclared.is_empty() || !self.still_present.is_empty() || !self.stale.is_empty()
     }
 }
 
