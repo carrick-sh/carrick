@@ -124,7 +124,7 @@ mod execve_tests {
     /// (`soft_topology.rs`): this backend has no kernel runtime on Linux
     /// arm64 to admit the process the ring call needs.
     #[test]
-    fn kvm_el1_boot_publishes_a_three_cpu_stamped_topology() {
+    fn kvm_el1_boot_publishes_a_three_cpu_stamped_topology_renamed() {
         if !kvm_available() {
             eprintln!("SKIP kvm_el1_boot_publishes_a_three_cpu_stamped_topology: no /dev/kvm");
             return;
