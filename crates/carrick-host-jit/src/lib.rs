@@ -6,10 +6,12 @@
 //! refused with [`PublishError::UnsupportedHost`] (see `publish.rs`).
 
 mod publish;
+mod sys;
 
 pub use publish::PublishError;
 use publish::publish_instructions;
 use std::ptr::NonNull;
+pub use sys::{MappingCalls, mapping_calls};
 
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-hooks"))]
@@ -80,12 +82,9 @@ impl JitCodeBuffer {
         let prot = libc::PROT_READ | libc::PROT_WRITE;
         let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
         // SAFETY: anonymous private host allocation for translated block bytes only.
-        let raw = unsafe { libc::mmap(std::ptr::null_mut(), cap, prot, flags, -1, 0) };
-        if raw == libc::MAP_FAILED {
-            return None;
-        }
+        let ptr = unsafe { sys::mmap(cap, prot, flags, -1) }?;
         Some(Self {
-            ptr: NonNull::new(raw.cast::<u8>())?,
+            ptr,
             capacity: cap,
             cursor: 0,
             executable: false,
@@ -120,14 +119,13 @@ impl JitCodeBuffer {
         if self.executable {
             self.work.mprotect_calls += 1;
             // SAFETY: the exclusive owner holds the entire live mmap allocation.
-            if unsafe {
-                libc::mprotect(
-                    self.ptr.as_ptr().cast(),
+            if !unsafe {
+                sys::mprotect(
+                    self.ptr.as_ptr(),
                     self.capacity,
                     libc::PROT_READ | libc::PROT_WRITE,
                 )
-            } != 0
-            {
+            } {
                 return None;
             }
             self.executable = false;
@@ -145,14 +143,13 @@ impl JitCodeBuffer {
         self.cursor += (bytes.len() + 15) & !15;
         self.work.mprotect_calls += 1;
         // SAFETY: publication is complete and no mutable pointer escapes this owner.
-        if unsafe {
-            libc::mprotect(
-                self.ptr.as_ptr().cast(),
+        if !unsafe {
+            sys::mprotect(
+                self.ptr.as_ptr(),
                 self.capacity,
                 libc::PROT_READ | libc::PROT_EXEC,
             )
-        } != 0
-        {
+        } {
             return None;
         }
         self.executable = true;
@@ -163,10 +160,8 @@ impl JitCodeBuffer {
 
 impl Drop for JitCodeBuffer {
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.capacity` came from `libc::mmap` in `Self::new`.
-        unsafe {
-            let _ = libc::munmap(self.ptr.as_ptr().cast(), self.capacity);
-        }
+        // SAFETY: `self.ptr` and `self.capacity` came from `mmap` in `Self::new`.
+        unsafe { sys::munmap(self.ptr.as_ptr(), self.capacity) };
     }
 }
 
