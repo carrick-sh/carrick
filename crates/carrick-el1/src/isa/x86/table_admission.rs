@@ -73,7 +73,11 @@ impl AdmittedPage {
 
 /// The spans of table words one descriptor window admits. They never change
 /// after construction, so a page admitted once stays admitted.
-pub(crate) struct TableWordAdmission {
+///
+/// Like [`super::user_tables::table_alias`], it is arithmetic over the boot
+/// layout and confers no table authority: it answers an address, and only a
+/// holder of the MM editor may dereference one.
+pub struct TableWordAdmission {
     /// The window's own grants.
     grants: Range<u64>,
     /// The licensed extent spans (the Prepare working suffix and the table
@@ -87,7 +91,7 @@ pub(crate) struct TableWordAdmission {
 }
 
 impl TableWordAdmission {
-    pub(crate) fn new(grants: Range<u64>, extent: Option<[Range<u64>; 2]>) -> Self {
+    pub fn new(grants: Range<u64>, extent: Option<[Range<u64>; 2]>) -> Self {
         Self {
             grants,
             extent,
@@ -122,7 +126,7 @@ impl TableWordAdmission {
     /// A word of the page admitted last costs one compare. Any other word is
     /// admitted from the spans, and its page is remembered only when the span
     /// that admits the word holds the whole page.
-    pub(crate) fn word_address(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+    pub fn word_address(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
         if let Some(mapped) = AdmittedPage(self.admitted.load(Ordering::Relaxed)).word(pa) {
             return Ok(mapped);
         }

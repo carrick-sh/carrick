@@ -561,15 +561,15 @@ pub struct InitialWords {
     edit_root: Option<carrick_guest_arch::RootGpa>,
     pub context: Option<carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>>,
     /// Which words this window admits, decided once a page (#3644).
-    admission: crate::table_admission::TableWordAdmission,
+    admission: carrick_el1::isa::x86::table_admission::TableWordAdmission,
 }
 
 fn admission(
     start: u64,
     end: u64,
     extent: Option<table_span::ExtentTableLicense>,
-) -> crate::table_admission::TableWordAdmission {
-    crate::table_admission::TableWordAdmission::new(
+) -> carrick_el1::isa::x86::table_admission::TableWordAdmission {
+    carrick_el1::isa::x86::table_admission::TableWordAdmission::new(
         start..end,
         extent.map(|license| {
             [

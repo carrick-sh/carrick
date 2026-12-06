@@ -17,9 +17,6 @@ pub mod native_irq;
 pub mod personality;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub mod table_span;
-// The admission is plain arithmetic, so its tests run on the host.
-#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
-mod table_admission;
 
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use personality::{
