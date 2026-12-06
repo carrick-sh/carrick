@@ -2071,3 +2071,82 @@ fn every_ci_job_starting_sccache_exports_rustc_wrapper_to_bare_cargo() {
         "local start must refuse missing GITHUB_ENV"
     );
 }
+
+/// #3716: exporting `RUSTC_WRAPPER=sccache` from `compiler-cache-start*.sh`
+/// puts `RUSTC_WRAPPER` into every step of `lint-domains` and `lint-gates`.
+/// Those two recipes unset `RUSTC_WRAPPER` around `fixtures leaf-closure` and
+/// `test-xtask` so fixture policy stays untouched (no signed-fixture input
+/// changes and `fixtures-publish`/`fixtures-restore` still reject ambient
+/// wrappers).
+#[test]
+fn ci_gate_recipes_isolate_fixture_policy_from_exported_rustc_wrapper() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let justfile = std::fs::read_to_string(root.join("justfile")).unwrap();
+    let recipe_body = |header: &str| {
+        justfile
+            .split(header)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing justfile recipe `{header}`"))
+            .split("\n\n")
+            .next()
+            .unwrap()
+    };
+
+    let lint_domains_body = recipe_body("_lint-domains-source:");
+    assert!(
+        lint_domains_body
+            .lines()
+            .any(|l| l.trim() == "env -u RUSTC_WRAPPER {{_xtask}} fixtures leaf-closure"),
+        "_lint-domains-source must unset RUSTC_WRAPPER for fixtures leaf-closure:\n{lint_domains_body}"
+    );
+
+    let test_xtask_body = recipe_body("test-xtask *ARGS:");
+    assert!(
+        test_xtask_body
+            .lines()
+            .any(|l| l.trim().starts_with("env -u RUSTC_WRAPPER ")),
+        "test-xtask must unset RUSTC_WRAPPER so fixture-policy unit tests stay isolated:\n{test_xtask_body}"
+    );
+
+    // Negative witness: fixture publish/restore entrypoints must never strip
+    // ambient RUSTC_WRAPPER.
+    for header in ["fixtures-publish SHA:", "fixtures-restore BUNDLE:"] {
+        let body = recipe_body(header);
+        assert!(
+            !body.contains("RUSTC_WRAPPER"),
+            "{header} must preserve ambient RUSTC_WRAPPER rejection:\n{body}"
+        );
+    }
+
+    // Production-entry witness: with ambient RUSTC_WRAPPER=sccache, bare
+    // `fixtures leaf-closure` refuses (policy intact), while `env -u RUSTC_WRAPPER`
+    // (as `_lint-domains-source` runs it) succeeds.
+    let xtask = env!("CARGO_BIN_EXE_carrick-xtask");
+    let refused = std::process::Command::new(xtask)
+        .current_dir(&root)
+        .args(["fixtures", "leaf-closure"])
+        .env("RUSTC_WRAPPER", "sccache")
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "production fixtures leaf-closure must still refuse ambient RUSTC_WRAPPER"
+    );
+    let refused_stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_stderr.contains("forbids ambient RUSTC_WRAPPER"),
+        "{refused_stderr}"
+    );
+
+    let allowed = std::process::Command::new("env")
+        .current_dir(&root)
+        .args(["-u", "RUSTC_WRAPPER", xtask, "fixtures", "leaf-closure"])
+        .env("RUSTC_WRAPPER", "sccache")
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "env -u RUSTC_WRAPPER fixtures leaf-closure failed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
