@@ -44,6 +44,8 @@ use super::{
 };
 
 pub(crate) mod aarch64;
+#[cfg(test)]
+mod tests;
 
 /// The kick handle of a seat's CPU.
 pub(crate) type KickOf<S> = <<S as CarrierSeat>::Cpu as CarrierCpu>::Kick;
