@@ -2208,6 +2208,107 @@ mod tests {
         assert!(owner.region().pipe_allocations() <= 4);
     }
 
+    /// #3695: the growth race's losing state, exactly as
+    /// `install_host_description` meets it. Two threads of one process saw
+    /// `NeedsBacking` on their shared table; the first grew it to 64 and
+    /// the second still carries its stale demand of 8. That demand is
+    /// already met: the grower succeeds, the table keeps its larger
+    /// extent, and the loser's extent goes back to the pool. Before the fix
+    /// fd-core refused the smaller extent (`InvalidArgument`) and the
+    /// install answered the guest's `open` ENOMEM.
+    #[test]
+    fn serial_host_el1_ipc_lost_growth_race_is_not_enomem() {
+        let owner = HostIpc::new(1 << 20).unwrap();
+        let table = owner.create_table(4096, 1).unwrap();
+        owner.ensure_capacity(table, 64).unwrap();
+        let region = owner.region();
+        let authority = region.fd(HostLockWait);
+        assert_eq!(authority.backing_capacity(table), Ok(64));
+        let allocations = region.descriptor_allocations();
+        assert_eq!(owner.ensure_capacity(table, 8), Ok(()));
+        assert_eq!(authority.backing_capacity(table), Ok(64));
+        assert_eq!(region.descriptor_allocations(), allocations);
+        let extent = authority.destroy_table(table, |_| {}).unwrap();
+        owner.reclaim_descriptors(extent).unwrap();
+        assert_eq!(owner.region().descriptor_allocations(), 0);
+    }
+
+    /// Only storage the pool cannot supply is `NoMemory`: a demand larger
+    /// than the whole pool still refuses, and leaves the table as it was.
+    #[test]
+    fn serial_host_el1_ipc_growth_beyond_the_pool_stays_enomem() {
+        let owner = HostIpc::new(1 << 20).unwrap();
+        let table = owner.create_table(1 << 20, 4).unwrap();
+        let region = owner.region();
+        let authority = region.fd(HostLockWait);
+        let allocations = region.descriptor_allocations();
+        assert_eq!(
+            owner.ensure_capacity(table, 1 << 20),
+            Err(AdmissionError::NoMemory)
+        );
+        assert_eq!(authority.backing_capacity(table), Ok(4));
+        assert_eq!(region.descriptor_allocations(), allocations);
+    }
+
+    /// #3695 through the production install: every thread of a process
+    /// installs host descriptions into the one table it shares, starting
+    /// from a single slot so each thread keeps meeting `NeedsBacking`
+    /// beside the others. Every install gets its own descriptor, and none
+    /// answers ENOMEM, however the growths interleave.
+    #[test]
+    fn serial_host_el1_ipc_concurrent_installs_grow_one_table_without_enomem() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 64;
+        const ROUNDS: usize = 64;
+        let owner = HostIpc::new(8 << 20).unwrap();
+        for _ in 0..ROUNDS {
+            let table = owner.create_table(4096, 1).unwrap();
+            let start = std::sync::Barrier::new(THREADS);
+            let results: Vec<Vec<Result<fd::Fd, InstallHostDescriptionError>>> =
+                std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..THREADS)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                start.wait();
+                                (0..PER_THREAD)
+                                    .map(|_| {
+                                        owner.install_host_description(
+                                            table,
+                                            Box::new(()),
+                                            fd::AccessMode::ReadOnly,
+                                            fd::StatusFlags::default(),
+                                            None,
+                                            false,
+                                        )
+                                    })
+                                    .collect()
+                            })
+                        })
+                        .collect();
+                    workers.into_iter().map(|w| w.join().unwrap()).collect()
+                });
+            let mut numbers: Vec<i32> = results
+                .into_iter()
+                .flatten()
+                .map(|result| result.expect("a concurrent install answered an errno").0)
+                .collect();
+            numbers.sort_unstable();
+            let expected: Vec<i32> = (0..(THREADS * PER_THREAD) as i32).collect();
+            assert_eq!(numbers, expected);
+            let mut backings = Vec::new();
+            let extent = owner
+                .region()
+                .fd(HostLockWait)
+                .destroy_table(table, |description| backings.push(description.backing))
+                .unwrap();
+            for backing in backings {
+                owner.release(backing).unwrap();
+            }
+            owner.reclaim_descriptors(extent).unwrap();
+        }
+        assert_eq!(owner.region().descriptor_allocations(), 0);
+    }
+
     #[test]
     fn serial_host_el1_ipc_descriptor_admission_reclaims_extents() {
         let owner = HostIpc::new(1 << 20).unwrap();
