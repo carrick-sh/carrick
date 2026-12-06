@@ -20,7 +20,6 @@ pub use settlement::*;
 pub mod backend;
 pub use backend::*;
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) fn current_owner_thread_port() -> u32 {
     #[cfg(target_os = "macos")]
     {
@@ -37,6 +36,8 @@ pub use pool::*;
 
 pub mod preemption;
 pub use preemption::*;
+
+pub(crate) mod carrier;
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) mod cpl0;
