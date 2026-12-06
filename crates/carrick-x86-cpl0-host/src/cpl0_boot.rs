@@ -10722,6 +10722,13 @@ pub fn prepare_worker_handoff<C: Cpl0BootCarrier>(
 /// label, its slot-0 TSC reading for native vDSO calibration, and its handoff
 /// into shared [`ProductionWorkerParts`]. Both KVM (`Cpl0Carrier`) and soft
 /// x86 (`SoftCarrier`) implement it (#1486, #3592).
+/// Carrier-scoped stage-2 fault / extent-installation counter that outlives
+/// `ProductionCpl0Carrier::into_worker_parts` and feeds
+/// `ExecutionWitness.host_stage2_faults`.
+pub trait HostStage2FaultSource: Send + Sync {
+    fn host_stage2_faults(&self) -> Option<u64>;
+}
+
 pub trait ProductionCpl0Carrier: Cpl0BootCarrier + Sized {
     const BACKEND_LABEL: &'static str;
     type CpuIo: CarrierCpuIo;
@@ -10733,6 +10740,9 @@ pub trait ProductionCpl0Carrier: Cpl0BootCarrier + Sized {
     /// The executor ceiling the carrier's stamped topology admits, which the
     /// shared pool uses as its `vcpu_ceiling` (#3598).
     fn vcpu_budget(&self) -> usize;
+
+    /// Carrier-scoped stage-2 fault source read after worker shutdown.
+    fn host_stage2_fault_source(&self) -> Option<Arc<dyn HostStage2FaultSource>>;
 
     /// Transfer the carrier's physical CPUs to production worker custody.
     fn into_worker_parts(

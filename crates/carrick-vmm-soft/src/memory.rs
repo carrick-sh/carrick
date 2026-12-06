@@ -12,7 +12,7 @@
 //! one code-page and retirement domain.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use carrick_hal::{OsError, TrapError};
@@ -24,7 +24,7 @@ use carrick_softcpu_x86::{
 use carrick_softmmu::{HostWriteError, MAX_PLACEMENT_SEGMENTS, PAGE_SIZE_4K, PlacementSegment};
 use carrick_x86_cpl0_host::carrier_memory::{BackingExtent, CarrierMemoryIo, CarrierMemoryRegion};
 use carrick_x86_cpl0_host::cpl0_boot::retained_slots::RetainedCarrierSlots;
-use carrick_x86_cpl0_host::cpl0_boot::{ProductionCpuFactory, fail};
+use carrick_x86_cpl0_host::cpl0_boot::{HostStage2FaultSource, ProductionCpuFactory, fail};
 
 use crate::carrier::SoftCpuIo;
 
@@ -45,6 +45,17 @@ pub struct SoftVm {
     sync_lock: Arc<Mutex<()>>,
     split_lock: Arc<AtomicBool>,
     tsc_clock: Arc<MonotonicTscClock>,
+    stage2_extent_installs: Arc<AtomicU64>,
+}
+
+/// Lightweight handle to a `SoftVm`'s stage-2 extent-installation counter that
+/// retains no guest RAM or slot backings past carrier shutdown (#3657).
+struct SoftStage2FaultSource(Arc<AtomicU64>);
+
+impl HostStage2FaultSource for SoftStage2FaultSource {
+    fn host_stage2_faults(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Acquire))
+    }
 }
 
 impl Default for SoftVm {
@@ -94,7 +105,22 @@ impl SoftVm {
                 0,
                 crate::carrier::SOFT_TSC_TICKS_PER_BLOCK.get(),
             )),
+            stage2_extent_installs: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Number of stage-2 extent installations published into this VM's
+    /// `ExtentTable` (the soft carrier's equivalent of KVM's `pf_taken`).
+    pub fn stage2_extent_installs(&self) -> u64 {
+        self.stage2_extent_installs.load(Ordering::Acquire)
+    }
+
+    /// Carrier-scoped handle to `stage2_extent_installs` that retains no
+    /// memory backings past carrier drop.
+    pub(crate) fn stage2_fault_source(&self) -> Arc<dyn HostStage2FaultSource> {
+        Arc::new(SoftStage2FaultSource(Arc::clone(
+            &self.stage2_extent_installs,
+        )))
     }
 
     /// Shared APIC cluster for MSI / IPI delivery across soft vCPUs.
@@ -246,6 +272,7 @@ impl SoftVm {
             let mut extents = self.extents.write().unwrap_or_else(PoisonError::into_inner);
             for region in &to_install {
                 SoftCarrierMemory::install_extent(&mut extents, region)?;
+                self.stage2_extent_installs.fetch_add(1, Ordering::Release);
             }
             *self
                 .placement

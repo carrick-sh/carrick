@@ -2599,6 +2599,12 @@ impl carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier for Cpl0Carrier {
     }
 }
 
+impl carrick_x86_cpl0_host::cpl0_boot::HostStage2FaultSource for crate::kvm::CarrierKernelStats {
+    fn host_stage2_faults(&self) -> Option<u64> {
+        self.totals().ok()?.get("pf_taken")
+    }
+}
+
 impl carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier for Cpl0Carrier {
     const BACKEND_LABEL: &'static str = "kvm-x86-cpl0";
     type CpuIo = KvmCpuIo;
@@ -2609,6 +2615,14 @@ impl carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier for Cpl0Carrier {
 
     fn vcpu_budget(&self) -> usize {
         Cpl0Carrier::vcpu_budget(self)
+    }
+
+    fn host_stage2_fault_source(
+        &self,
+    ) -> Option<Arc<dyn carrick_x86_cpl0_host::cpl0_boot::HostStage2FaultSource>> {
+        self.kernel_stats().ok().map(|stats| {
+            Arc::new(stats) as Arc<dyn carrick_x86_cpl0_host::cpl0_boot::HostStage2FaultSource>
+        })
     }
 
     fn into_worker_parts(self, max_exits: usize) -> Result<ProductionWorkerParts, TrapError> {
