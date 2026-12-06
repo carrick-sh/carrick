@@ -822,6 +822,20 @@ fn one_host_descriptor(
             .is_some_and(|backing| matches!(backing, IpcBacking::Host(_)))
 }
 
+/// Effective `nfds` for `select`/`pselect6`: Linux caps `nfds` at the process
+/// descriptor table's capacity, whose minimum granularity on 64-bit Linux is
+/// one 64-bit word (64 descriptors, growing in multiples of 64). Carrick's
+/// compact fd storage starts smaller (e.g. 4 or 8 slots), so clamping directly
+/// to `backing_capacity` drops closed descriptors in `[backing_capacity, 64)`
+/// instead of returning `EBADF`.
+fn select_nfds(raw_arg0: u64, backing_capacity: usize) -> usize {
+    let table_nfds = backing_capacity
+        .max(64)
+        .checked_next_multiple_of(64)
+        .unwrap_or(backing_capacity);
+    (raw_arg0 as i32 as usize).min(table_nfds)
+}
+
 fn read_select_interest(
     layout: &mut IpcSelectOutput,
     nfds: usize,
@@ -1419,11 +1433,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                 let Ok(capacity) = authority.backing_capacity(table) else {
                     return IpcServed::Forward;
                 };
-                let sets = match read_select_interest(
-                    layout,
-                    (arg0 as i32 as usize).min(capacity),
-                    user,
-                ) {
+                let sets = match read_select_interest(layout, select_nfds(arg0, capacity), user) {
                     Ok(SelectInterest::One(decoded, sets)) => {
                         if one_host_descriptor(region, table, decoded.fd, frame) {
                             Some(sets)
@@ -1470,9 +1480,9 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                 let Ok(capacity) = authority.backing_capacity(table) else {
                     return IpcServed::Forward;
                 };
-                // Bits at or past the table's capacity name nothing, as on
-                // Linux (and as the decode below reads them).
-                let nfds = (arg0 as i32 as usize).min(capacity);
+                // Linux caps `nfds` at its 64-bit-word-granular descriptor
+                // table capacity (at least 64), matching the decode below.
+                let nfds = select_nfds(arg0, capacity);
                 let zone_only = match read_select_interest(layout, nfds, user) {
                     Ok(SelectInterest::One(_, sets) | SelectInterest::Many(sets)) => {
                         select_names_zone_members_only(region, table, layout.words as usize, &sets)
@@ -1553,11 +1563,7 @@ fn serve_zone_readiness<E: IpcExecution, M: UserCopy>(
                 let Ok(capacity) = authority.backing_capacity(table) else {
                     return IpcServed::Forward;
                 };
-                let sets = match read_select_interest(
-                    layout,
-                    (arg0 as i32 as usize).min(capacity),
-                    user,
-                ) {
+                let sets = match read_select_interest(layout, select_nfds(arg0, capacity), user) {
                     Ok(SelectInterest::One(decoded, sets)) => {
                         if one_host_descriptor(region, table, decoded.fd, frame) {
                             Some(sets)

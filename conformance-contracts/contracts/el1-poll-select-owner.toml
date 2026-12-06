@@ -58,8 +58,9 @@ vm_free = [
   "carrick-el1-linux::native_process_runtime::host_test_support::{production_trap_frame_ppoll_retains_completed_output_across_owner_wait,poll_revents_crossing_a_page_retains_partial_copy_and_fault}",
   "carrick-el1-linux::ipc::tests::arm_empty_set_pselect6_and_ppoll_sleep_and_interrupt",
   "carrick-el1-linux::ipc::tests::{production_zone_ppoll_multi_fd_parks_and_dedups_dups,production_zone_ppoll_host_descriptor_stages_readiness_set_ctl}",
-  "carrick-el1-linux::ipc::tests::arm_root_pselect6_over_a_zone_pipe_is_served_in_ring (#3668 ARM production dispatch entry: the root's pselect6 over a ring pipe is served; a closed number and an ownerless caller keep the host route untouched)",
+  "carrick-el1-linux::ipc::tests::arm_root_pselect6_over_a_zone_pipe_is_served_in_ring (#3668 ARM production dispatch entry: the root's pselect6 over a ring pipe is served; closed numbers below and above compact backing_capacity, mixed sets, and an ownerless caller keep the host route untouched)",
   "carrick-el1-linux::ipc::tests::zone_only_select_serves_zone_sets_and_leaves_every_other_set_untouched (#3668: a zone-only caller's host, closed, mixed and empty sets leave before any effect; the set owner never hands the carrier its host member)",
+  "carrick-el1-linux::ipc::tests::select_checks_closed_fds_above_backing_capacity_within_first_word (#3668 review P0-1: compact tables below 64 slots still check closed fds in [backing_capacity, 64) for EBADF on ZoneOnly, Venue fresh, and Venue accepted-replay entries)",
 ]
 
 embed = [
