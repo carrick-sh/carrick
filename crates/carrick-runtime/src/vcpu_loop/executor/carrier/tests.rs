@@ -21,9 +21,7 @@ use carrick_kernel::kernel::{KernelContext, Scheduler};
 
 use super::super::binding::TaskLoadIdentity;
 use super::super::settlement::RunnableTask;
-use super::super::tests::{
-    enqueue_root, exit_binding, sibling, single_cpu_scheduler, vfork_child,
-};
+use super::super::tests::{enqueue_root, exit_binding, sibling, single_cpu_scheduler, vfork_child};
 use super::super::{
     ExecutorExit, ExecutorSubmissionContext, IdleRootExit, PendingNativeService,
     PersistentExecutor, ReceiptLog, WorkerKick, next_runnable,
@@ -727,8 +725,7 @@ fn worker_kick() -> Arc<WorkerKick> {
 fn zone_seat_claims_zone_work_published_between_the_scan_and_the_idle_enrollment() {
     test_zone!(zone, slot);
     let (kernel, a) = bootstrap(23_590);
-    a.thread()
-        .set_affinity(CpuAffinity::all(1));
+    a.thread().set_affinity(CpuAffinity::all(1));
     let partner = sibling(&kernel, &a, 23_591);
     let scheduler = Arc::new(single_cpu_scheduler(kernel));
     let kick = worker_kick();
@@ -871,12 +868,9 @@ fn zone_seat_idle_root_exit_hands_the_terminal_to_the_exact_exiting_thread() {
     use carrick_kernel::kernel::objects::{BlockedReason, ThreadExecutionState};
     test_zone!(zone, slot);
     let (kernel, root) = bootstrap(23_594);
-    root.thread()
-        .set_affinity(CpuAffinity::all(1));
+    root.thread().set_affinity(CpuAffinity::all(1));
     let child = vfork_child(&kernel, &root, 23_597);
-    child
-        .thread()
-        .set_affinity(CpuAffinity::all(1));
+    child.thread().set_affinity(CpuAffinity::all(1));
     assert_eq!(child.shared().mm().id(), root.shared().mm().id());
     let scheduler = Arc::new(single_cpu_scheduler(kernel));
     let kick = worker_kick();
