@@ -5372,6 +5372,20 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             }))
     }
 
+    /// Mark pending host work on this lease's physical slot so the guest
+    /// returns at its next ring syscall or park boundary (#3380).
+    pub fn mark_pending_host_work(&self) -> Result<(), TrapError> {
+        let Some(slot) = self.physical_slot() else {
+            return Ok(());
+        };
+        let custody = self
+            ._custody
+            .lock()
+            .map_err(|_| fail("CPL0 physical custody poisoned"))?;
+        custody.task(slot).linux.mark_pending_host_work();
+        Ok(())
+    }
+
     pub fn fixture_run_until_native_kick(
         &mut self,
         task: carrick_guest_arch::TaskIdentity,

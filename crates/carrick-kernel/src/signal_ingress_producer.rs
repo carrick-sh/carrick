@@ -183,6 +183,25 @@ pub enum HostIngressError {
     RealtimeInZoneSignal,
 }
 
+/// What a carrier lane owes before entering the guest when a host signal may
+/// have arrived after the boundary's ingress publication (#3380).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostSignalEntryAction {
+    /// No unconsumed host signal is pending for this thread (or one is already
+    /// parked in the producer awaiting queue capacity).
+    Enter,
+    /// An authenticated ring owner is present and an unconsumed host signal is
+    /// pending: loop back to `publish` before entering the guest.
+    RepublishBeforeEntry,
+    /// No authenticated ring owner is present at this boundary (for example,
+    /// before initial native admission or during a seqlock update), yet an
+    /// unconsumed host signal is pending: mark `pending_host_work` on this
+    /// slot before entering so the guest returns at its next ring syscall or
+    /// park boundary instead of spinning forever with the one-shot pump kick
+    /// already spent.
+    MarkPendingHostWorkAndEnter,
+}
+
 /// The exact event survives queue fullness in this executor. Each boundary
 /// tries at most one publication, so full admission never spins or consumes
 /// another signal from the bridge while the first remains owned here.
@@ -198,6 +217,28 @@ impl HostSignalIngressProducer {
 
     pub fn pending_event(&self) -> Option<ExternalSignalRecord> {
         self.pending.as_ref().map(SignalIngressAdmission::event)
+    }
+
+    /// Decide what the carrier owes before entering the guest once its entry
+    /// kick is armed.
+    pub fn entry_action(
+        &self,
+        target: Option<HostIngressTarget>,
+        bridge_thread: carrick_hal::ThreadId,
+        host_signal: &dyn carrick_hal::HostSignalBridge,
+    ) -> HostSignalEntryAction {
+        if self.pending.is_some() {
+            return HostSignalEntryAction::Enter;
+        }
+        let tid = target.map_or(bridge_thread, HostIngressTarget::bridge_thread);
+        if !host_signal.has_unblocked_pending_for(tid.raw(), carrick_abi::SigBlockMask::NONE) {
+            return HostSignalEntryAction::Enter;
+        }
+        if target.is_some() {
+            HostSignalEntryAction::RepublishBeforeEntry
+        } else {
+            HostSignalEntryAction::MarkPendingHostWorkAndEnter
+        }
     }
 
     /// Admit an exact-thread standard signal without consuming payload-ring
@@ -889,5 +930,149 @@ mod tests {
         assert_eq!(event.timer_info().id, timer.id);
         assert_eq!(event.timer_info().overrun, timer.overrun);
         assert_eq!(event.timer_info().value, timer.value);
+    }
+
+    /// #3380: a host signal pending when no authenticated ring-owner target is
+    /// visible at entry must request `MarkPendingHostWorkAndEnter`, while a
+    /// visible target requests `RepublishBeforeEntry`, and no pending signal
+    /// (or a parked event / foreign thread signal) enters normally.
+    #[test]
+    fn entry_action_marks_pending_host_work_when_signal_waits_without_ring_owner() {
+        struct FixedBridge {
+            pending_tid: Option<i32>,
+        }
+        impl carrick_hal::HostSignalBridge for FixedBridge {
+            fn has_unblocked_pending_for(
+                &self,
+                tid: i32,
+                _block_mask: carrick_abi::SigBlockMask,
+            ) -> bool {
+                self.pending_tid == Some(tid)
+            }
+            fn claim_pending_in_for(&self, _tid: i32, _eligible: carrick_abi::SigSet) -> bool {
+                false
+            }
+            fn take_pending_for(&self, _tid: i32) -> i32 {
+                carrick_hal::NO_PENDING_SIGNAL
+            }
+            fn take_pending_in_for(&self, _tid: i32, _wait_set: carrick_abi::SigSet) -> i32 {
+                carrick_hal::NO_PENDING_SIGNAL
+            }
+            fn publish_pending_for(&self, _tid: i32, _signum: i32) {}
+            fn publish_process_signal(&self, _signum: i32) {}
+            fn last_sender_for(&self, _signum: i32) -> i32 {
+                0
+            }
+            fn raise_for_self(&self, _signum: i32) {}
+            fn wake_all_waiters(&self) {}
+            fn ensure_host_handler(&self, _linux_signum: i32) {}
+            fn set_host_ignore(&self, _linux_signum: i32) {}
+            fn set_host_default(&self, _linux_signum: i32) {}
+            fn reset_routed_handlers_after_execve(&self, _ignored: carrick_abi::SigSet) {}
+            fn xsig_enqueue(
+                &self,
+                _target_host_pid: i32,
+                _signum: i32,
+                _code: i32,
+                _sender_ns_pid: i32,
+                _sender_uid: u32,
+                _value: i64,
+                _target_ns_tid: i32,
+            ) -> bool {
+                false
+            }
+            fn xsig_nudge(&self, _target_host_pid: i32) {}
+            fn xsig_drain_for_self(&self) -> Vec<(i32, i32, i32, u32, i64, i32)> {
+                Vec::new()
+            }
+            fn host_to_linux_signum(&self, host_signum: i32) -> i32 {
+                host_signum
+            }
+            fn linux_to_host_signum(&self, linux_signum: i32) -> i32 {
+                linux_signum
+            }
+        }
+
+        let thread = carrick_hal::ThreadId::synthetic_for_tests(61);
+        let foreign = carrick_hal::ThreadId::synthetic_for_tests(62);
+        let target = HostIngressTarget {
+            binding: ExecutionBinding {
+                task: EntryTaskKey::from_raw(61),
+                generation: SnapshotGeneration::from_raw(1),
+                mm: EntryMmKey::from_raw(1),
+                thread_generation: EntryThreadGeneration::from_raw(61),
+            },
+            record: RecordRef {
+                id: RecordId::from_raw(4).unwrap(),
+                incarnation: 9,
+            },
+            bridge_thread: thread,
+            process_id: EntryTaskKey::from_raw(61),
+            process_birth: BirthSerial::of_task(TaskSerial::from_raw_u64(5).unwrap()),
+        };
+
+        let mut producer = HostSignalIngressProducer::new();
+        let empty = FixedBridge { pending_tid: None };
+        assert_eq!(
+            producer.entry_action(None, thread, &empty),
+            HostSignalEntryAction::Enter
+        );
+        assert_eq!(
+            producer.entry_action(Some(target), thread, &empty),
+            HostSignalEntryAction::Enter
+        );
+
+        let for_thread = FixedBridge {
+            pending_tid: Some(thread.raw()),
+        };
+        assert_eq!(
+            producer.entry_action(None, thread, &for_thread),
+            HostSignalEntryAction::MarkPendingHostWorkAndEnter
+        );
+        assert_eq!(
+            producer.entry_action(Some(target), thread, &for_thread),
+            HostSignalEntryAction::RepublishBeforeEntry
+        );
+        // Negative witness: a signal pending only for a foreign thread must not
+        // request work or republication on this thread.
+        assert_eq!(
+            producer.entry_action(None, foreign, &for_thread),
+            HostSignalEntryAction::Enter
+        );
+
+        // Negative witness: once an event is already parked in the producer
+        // awaiting queue space, `entry_action` enters normally.
+        let queue: SignalIngressQueue<2> = SignalIngressQueue::new();
+        for _ in 0..2 {
+            let fill = ExternalSignalRecord::new(
+                EntryEventIdentity::from_binding(target.binding),
+                target.binding,
+                target.record,
+                queue.issue_event_generation().unwrap(),
+                Signal::from_number(15).unwrap(),
+                ExternalSignalSource::Terminal,
+            );
+            queue.admit(fill).unwrap();
+        }
+        assert_eq!(
+            producer
+                .publish(&queue, Some(target), |_| {
+                    Some(carrick_hal::PendingSignalEvent {
+                        signum: 15,
+                        scope: carrick_hal::PendingSignalScope::Process,
+                        origin: carrick_hal::PendingSignalOrigin::Host,
+                    })
+                })
+                .unwrap(),
+            HostIngressStep::Parked
+        );
+        assert_eq!(
+            producer.entry_action(Some(target), thread, &for_thread),
+            HostSignalEntryAction::Enter
+        );
+        assert_eq!(
+            producer.entry_action(None, thread, &for_thread),
+            HostSignalEntryAction::Enter
+        );
     }
 }

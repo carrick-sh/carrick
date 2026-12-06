@@ -65,7 +65,7 @@ use crate::vcpu_loop::executor::{ExecutorExit, ExecutorSubmissionContext};
 #[cfg(feature = "kvm-pool-test-control")]
 use super::carrier::InjectedExecutorDeath;
 use crate::vcpu_loop::signal_ingress_producer::{
-    HostIngressTarget, HostSignalIngressProducer, cpl0_host_ingress_target,
+    HostIngressTarget, HostSignalEntryAction, HostSignalIngressProducer, cpl0_host_ingress_target,
 };
 use carrick_hal::x8664_arch::{SyscallNorm, X8664GuestArch};
 use carrick_kernel::compat::CompatReporter;
@@ -1378,27 +1378,26 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
     }
 
     fn signal_pending_at_entry(&self, _lane: &Cpl0Lane<M, Mem>, ingress: &Cpl0Ingress) -> bool {
-        ingress.target.is_some_and(|target| {
-            self.external_signals.pending_event().is_none()
-                && ingress.host_signal.has_unblocked_pending_for(
-                    target.bridge_thread().raw(),
-                    carrick_abi::SigBlockMask::NONE,
-                )
-        })
+        self.external_signals.entry_action(
+            ingress.target,
+            ingress.context.thread().registry_id(),
+            ingress.host_signal.as_ref(),
+        ) == HostSignalEntryAction::RepublishBeforeEntry
     }
 
-    #[cfg_attr(
-        not(feature = "kvm-pool-test-control"),
-        allow(
-            unused_variables,
-            reason = "only the off-root kick test control arms here"
-        )
-    )]
     fn entering_loaded(
         &mut self,
         lane: &mut Cpl0Lane<M, Mem>,
         ingress: &mut Cpl0Ingress,
     ) -> Result<(), TrapError> {
+        if self.external_signals.entry_action(
+            ingress.target,
+            ingress.context.thread().registry_id(),
+            ingress.host_signal.as_ref(),
+        ) == HostSignalEntryAction::MarkPendingHostWorkAndEnter
+        {
+            lane.seat.mark_pending_host_work()?;
+        }
         #[cfg(feature = "kvm-pool-test-control")]
         {
             ingress.armed_off_root = self.arm_pending_off_root_kick_on_entry(lane)?;

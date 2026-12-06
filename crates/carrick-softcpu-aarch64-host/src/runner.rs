@@ -1947,6 +1947,14 @@ where
             break;
         }
     }
+    if external_signals.entry_action(
+        target,
+        context.thread().registry_id(),
+        host_signal.as_ref(),
+    ) == carrick_kernel::signal_ingress_producer::HostSignalEntryAction::MarkPendingHostWorkAndEnter
+    {
+        carrick_el1_abi::mark_pending_host_work(0);
+    }
     Ok(())
 }
 
