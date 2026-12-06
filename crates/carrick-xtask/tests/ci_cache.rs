@@ -1,11 +1,54 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+const CACHE_WARM_PATCH_PATH: &str = "docs/ci/patches/3705-cache-warm.patch";
+
+/// Loads `.github/workflows/ci.yml`, applying the pending director workflow
+/// patch in an isolated temporary git tree while `CACHE_WARM_PATCH_PATH` is
+/// still present in the repository (same handoff pattern as #1648). Once the
+/// director applies and removes the patch file, this reads live `ci.yml`.
+fn load_ci_workflow_for_cache_warm() -> yaml_rust2::Yaml {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let patch = root.join(CACHE_WARM_PATCH_PATH);
+    let text = if patch.exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init failed in tempdir");
+        let workflows_dir = temp.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows_dir).unwrap();
+        std::fs::copy(
+            root.join(".github/workflows/ci.yml"),
+            workflows_dir.join("ci.yml"),
+        )
+        .unwrap();
+        let applied = std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(["apply", patch.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            applied.status.success(),
+            "git apply {} failed: {}",
+            CACHE_WARM_PATCH_PATH,
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        std::fs::read_to_string(workflows_dir.join("ci.yml")).unwrap()
+    } else {
+        std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap()
+    };
+    yaml_rust2::YamlLoader::load_from_str(&text)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+}
+
 #[test]
 fn only_trusted_warmer_publishes_bounded_shared_compiler_caches() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let documents = yaml_rust2::YamlLoader::load_from_str(&text).unwrap();
-    let workflow = &documents[0];
+    let workflow = load_ci_workflow_for_cache_warm();
     assert_eq!(workflow["env"]["SCCACHE_CACHE_SIZE"].as_str(), Some("3G"));
     let jobs = workflow["jobs"].as_hash().unwrap();
     for (job, body) in jobs {
@@ -86,10 +129,22 @@ fn only_trusted_warmer_publishes_bounded_shared_compiler_caches() {
     assert!(condition.contains("'schedule'"));
     assert!(condition.contains("'workflow_dispatch'"));
     assert!(condition.contains("refs/heads/main"));
-    let families = warmer["strategy"]["matrix"]["include"].as_vec().unwrap();
-    assert_eq!(families.len(), 3);
+    let entries = warmer["strategy"]["matrix"]["include"].as_vec().unwrap();
+    assert_eq!(
+        entries.len(),
+        7,
+        "cache-warm splits linux-x64 (3) + darwin-hosted (3) + linux-arm64 (1)"
+    );
+    let families: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .map(|entry| entry["family"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        families,
+        std::collections::BTreeSet::from(["darwin-hosted", "linux-arm64", "linux-x64"])
+    );
     assert!(
-        families
+        entries
             .iter()
             .all(|f| !f["runner"].as_str().unwrap().contains("self-hosted"))
     );
@@ -97,9 +152,7 @@ fn only_trusted_warmer_publishes_bounded_shared_compiler_caches() {
 
 #[test]
 fn cross_toolchain_installs_restore_their_package_cache_first() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let workflow = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+    let workflow = &load_ci_workflow_for_cache_warm();
     let mut installs = 0;
     for (job, body) in workflow["jobs"].as_hash().unwrap() {
         let Some(steps) = body["steps"].as_vec() else {
@@ -311,94 +364,62 @@ fn linux_test_consumers_share_one_artifact_and_clippy_union() {
 #[test]
 fn warm_tail_replays_consumer_xtask_builds_after_eviction_pressure() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let documents = yaml_rust2::YamlLoader::load_from_str(&text).unwrap();
-    let warmer = &documents[0]["jobs"]["cache-warm"];
-    let families = warmer["strategy"]["matrix"]["include"].as_vec().unwrap();
+    let workflow = load_ci_workflow_for_cache_warm();
+    let warmer = &workflow["jobs"]["cache-warm"];
+    let entries = warmer["strategy"]["matrix"]["include"].as_vec().unwrap();
     for (family, cap) in [
         ("linux-x64", "3G"),
         ("darwin-hosted", "2G"),
         ("linux-arm64", "512M"),
     ] {
+        let matching: Vec<_> = entries
+            .iter()
+            .filter(|f| f["family"].as_str() == Some(family))
+            .collect();
+        assert!(!matching.is_empty(), "missing family {family}");
+        for entry in &matching {
+            assert_eq!(entry["cache-size"].as_str(), Some(cap), "{entry:?}");
+        }
+        let gha_savers = matching
+            .iter()
+            .filter(|f| f["gha-save"].as_bool() == Some(true))
+            .count();
         assert_eq!(
-            families
-                .iter()
-                .find(|f| f["family"].as_str() == Some(family))
-                .unwrap()["cache-size"]
-                .as_str(),
-            Some(cap)
+            gha_savers, 1,
+            "{family}: exactly one critical shard publishes the bounded GHA fallback cache"
         );
     }
-    let script = warmer["steps"]
+
+    let warm_step = warmer["steps"]
         .as_vec()
         .unwrap()
         .iter()
-        .filter_map(|s| s["run"].as_str())
-        .find(|run| run.contains("case \"$FAMILY\""))
-        .unwrap();
-    for (family, last) in [
-        ("linux-x64", "just ci-build-xtask-tests"),
-        ("darwin-hosted", "just test-xtask --no-run"),
-    ] {
-        let block = script
-            .split(&format!("{family})"))
-            .nth(1)
-            .unwrap()
-            .split(";;")
-            .next()
-            .unwrap();
-        let commands: Vec<_> = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect();
-        let clean = commands
-            .iter()
-            .position(|l| *l == "cargo clean")
-            .expect("Cargo freshness must not bypass sccache LRU refresh");
-        let lean = commands
-            .iter()
-            .position(|l| *l == "just ci-prebuild-xtask")
-            .unwrap();
-        let finish = commands.iter().position(|l| *l == last).unwrap();
-        assert!(clean < lean && lean < finish);
-        for graph in [
-            "just xtask test-batch --no-run test",
-            "just xtask test-batch --no-run test-integration",
-        ] {
-            let position = commands
-                .iter()
-                .position(|command| *command == graph)
-                .unwrap();
-            assert!(
-                lean < position && position < finish,
-                "{family}: shard graphs must survive overflow"
-            );
-        }
-
-        assert_eq!(
-            commands.last().copied(),
-            Some(last),
-            "nothing may evict the critical tail"
-        );
-        assert!(commands[lean + 1].starts_with("export CARRICK_XTASK_BIN="));
-        assert!(
-            !block.contains("CARGO_TARGET_DIR="),
-            "cache keys must match consumers"
-        );
-    }
-    let arm = script
-        .split("linux-arm64)")
-        .nth(1)
-        .unwrap()
-        .split(";;")
-        .next()
-        .unwrap();
-    assert!(
-        arm.lines()
-            .any(|line| line.trim() == "just ci-prebuild-xtask"),
-        "ARM consumers cannot use the x64 artifact"
+        .find(|s| {
+            s["run"]
+                .as_str()
+                .is_some_and(|run| run.contains("scripts/ci/cache-warm.sh"))
+        })
+        .expect("cache-warm must invoke scripts/ci/cache-warm.sh");
+    assert_eq!(
+        warm_step["env"]["RUSTC_WRAPPER"].as_str(),
+        Some("sccache"),
+        "warm step must keep RUSTC_WRAPPER=sccache"
     );
+    let warm_run = warm_step["run"].as_str().unwrap().trim();
+    assert_eq!(
+        warm_run,
+        "scripts/ci/cache-warm.sh \"${{ matrix.family }}\" \"${{ matrix.shard }}\""
+    );
+
+    let script = std::fs::read_to_string(root.join("scripts/ci/cache-warm.sh")).unwrap();
+    assert!(
+        !script.contains("CARGO_TARGET_DIR="),
+        "cache keys must match consumers"
+    );
+
+    // Every critical tail shard starts with a fresh ephemeral target directory
+    // (no preceding cross/doc/fuzz builds), prebuilds lean xtask, exports
+    // CARRICK_XTASK_BIN, and warms its exact consumer test graphs.
     let justfile = std::fs::read_to_string(root.join("justfile")).unwrap();
     assert!(justfile.contains("test-batch --export target/xtask-tests.tar.gz _test-xtask-ci"));
     for recipe in [
@@ -426,9 +447,7 @@ fn hosted_jobs_read_the_r2_compiler_cache_and_only_the_warmer_writes() {
     // #858: the bounded GitHub cache thrashed (the linux-x64 warmer hit 29% of
     // its own unchanged replay at 3 GiB). Hosted jobs read R2 with a read-only
     // token; only cache-warm writes; forks fall back to the GitHub cache.
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let workflow = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+    let workflow = load_ci_workflow_for_cache_warm();
     let env = &workflow["env"];
     assert_eq!(
         env["CARRICK_SCCACHE_R2_BUCKET"].as_str(),
@@ -454,17 +473,25 @@ fn hosted_jobs_read_the_r2_compiler_cache_and_only_the_warmer_writes() {
                 .split("-${{ hashFiles")
                 .next()
                 .unwrap();
+            let is_save = step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/cache/save@"));
+            if is_save {
+                assert_eq!(job, "cache-warm");
+                assert_eq!(
+                    step["if"].as_str(),
+                    Some(
+                        "steps.compiler-cache.outputs.backend == 'gha' && matrix.gha-save == true"
+                    ),
+                    "{job}: only the designated shard per family saves the bounded GHA fallback cache"
+                );
+                continue;
+            }
             assert_eq!(
                 step["if"].as_str(),
                 Some("steps.compiler-cache.outputs.backend == 'gha'"),
-                "{job}: GitHub cache steps run only on the fallback backend"
+                "{job}: GitHub cache restore runs only on the fallback backend"
             );
-            if step["uses"]
-                .as_str()
-                .is_some_and(|uses| uses.starts_with("actions/cache/save@"))
-            {
-                continue;
-            }
             readers.insert(job.to_owned());
             let configure = &steps[index - 1];
             assert_eq!(configure["id"].as_str(), Some("compiler-cache"), "{job}");
@@ -511,7 +538,7 @@ fn hosted_jobs_read_the_r2_compiler_cache_and_only_the_warmer_writes() {
     }
     assert_eq!(
         readers,
-        cache_consumers(workflow),
+        cache_consumers(&workflow),
         "every compiler cache consumer selects a backend"
     );
 }
@@ -721,9 +748,7 @@ fn r2_secret_references(value: &yaml_rust2::Yaml, found: &mut Vec<String>) {
 fn r2_reader_credentials_reach_only_hosted_compiling_jobs() {
     // #889 follow-up: workflow-level credentials reached every job, including
     // jobs that never compile and jobs on the persistent self-hosted Mac.
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let workflow = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+    let workflow = &load_ci_workflow_for_cache_warm();
     let mut workflow_refs = Vec::new();
     r2_secret_references(&workflow["env"], &mut workflow_refs);
     assert!(
@@ -811,9 +836,7 @@ fn r2_reader_credentials_reach_only_hosted_compiling_jobs() {
 /// server fails the first compile when R2 has a transient fault.
 #[test]
 fn r2_jobs_start_the_compiler_cache_after_install_and_selection() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let workflow = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+    let workflow = &load_ci_workflow_for_cache_warm();
     let mut started = std::collections::BTreeSet::new();
     for (job, body) in workflow["jobs"].as_hash().unwrap() {
         let Some(steps) = body["steps"].as_vec() else {
@@ -952,9 +975,7 @@ fn compiler_cache_start_falls_back_only_on_transient_reader_faults() {
 /// an earlier step failed or the job was cancelled.
 #[test]
 fn every_compiler_cache_job_stops_its_server_at_job_end() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let workflow = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+    let workflow = &load_ci_workflow_for_cache_warm();
     let mut jobs = 0;
     for (job, body) in workflow["jobs"].as_hash().unwrap() {
         let Some(steps) = body["steps"].as_vec() else {
@@ -993,9 +1014,7 @@ fn every_compiler_cache_job_stops_its_server_at_job_end() {
 /// outside any lease, before its first leased step.
 #[test]
 fn local_compiler_cache_server_starts_once_before_any_leased_step() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let workflow = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+    let workflow = &load_ci_workflow_for_cache_warm();
     let mut jobs = 0;
     for (job, body) in workflow["jobs"].as_hash().unwrap() {
         let Some(steps) = body["steps"].as_vec() else {
@@ -1315,6 +1334,11 @@ fn cargo_registry_cache_is_keyed_on_all_lockfiles_and_published_by_cache_warm() 
         Some(restore_path),
         "save path must match restore path"
     );
+    assert_eq!(
+        action["inputs"]["save-registry-cache"]["default"].as_str(),
+        Some("true"),
+        "prepare-cargo must declare save-registry-cache input defaulting to true"
+    );
     let save_if = save["if"].as_str().unwrap();
     for required_guard in [
         "refs/heads/main",
@@ -1323,6 +1347,7 @@ fn cargo_registry_cache_is_keyed_on_all_lockfiles_and_published_by_cache_warm() 
         "github.job == 'cache-warm'",
         "runner.os == 'Linux'",
         "runner.arch == 'X64'",
+        "inputs.save-registry-cache == 'true'",
         "steps.registry-cache.outputs.cache-hit != 'true'",
     ] {
         assert!(
@@ -1331,13 +1356,393 @@ fn cargo_registry_cache_is_keyed_on_all_lockfiles_and_published_by_cache_warm() 
         );
     }
 
-    let ci_text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
-    let ci = &yaml_rust2::YamlLoader::load_from_str(&ci_text).unwrap()[0];
+    let ci = load_ci_workflow_for_cache_warm();
     let warm_steps = ci["jobs"]["cache-warm"]["steps"].as_vec().unwrap();
-    assert!(
-        warm_steps
-            .iter()
-            .any(|step| step["uses"].as_str() == Some("./.github/actions/prepare-cargo")),
-        "cache-warm must run prepare-cargo to prefetch and publish the registry cache"
+    let prepare_step = warm_steps
+        .iter()
+        .find(|step| step["uses"].as_str() == Some("./.github/actions/prepare-cargo"))
+        .expect("cache-warm must run prepare-cargo to prefetch and publish the registry cache");
+    assert_eq!(
+        prepare_step["with"]["save-registry-cache"].as_str(),
+        Some("${{ matrix.save-registry }}"),
+        "cache-warm must pass matrix.save-registry so only one linux-x64 shard saves"
     );
+    let matrix = ci["jobs"]["cache-warm"]["strategy"]["matrix"]["include"]
+        .as_vec()
+        .unwrap();
+    let registry_savers: Vec<_> = matrix
+        .iter()
+        .filter(|entry| entry["save-registry"].as_bool() == Some(true))
+        .collect();
+    assert_eq!(
+        registry_savers.len(),
+        1,
+        "exactly one cache-warm shard publishes the shared Cargo registry cache"
+    );
+    assert_eq!(registry_savers[0]["family"].as_str(), Some("linux-x64"));
+    assert_eq!(registry_savers[0]["shard"].as_str(), Some("tests"));
+}
+
+/// #3705: FreeBSD's archive.freebsd.org throttled to ~70 KB/s in dispatch run
+/// 47642791752 and hit curl's 600s timeout 3 times (30.0m wasted) before
+/// falling back to Carrick's pinned GitHub release mirror (8s). Put our pinned
+/// GitHub release mirror first while keeping sha256 verification and fallbacks.
+#[test]
+fn ci_freebsd_sysroot_tries_github_release_mirror_before_freebsd_archive() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let justfile = std::fs::read_to_string(root.join("justfile")).unwrap();
+    let body = justfile
+        .split("ci-freebsd-sysroot:")
+        .nth(1)
+        .expect("ci-freebsd-sysroot recipe missing")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    let gh_pos = body
+        .find("https://github.com/carrick-sh/carrick/releases/download/ci-sysroot-freebsd-")
+        .expect("pinned GitHub release mirror missing");
+    let archive_pos = body
+        .find("https://archive.freebsd.org/old-releases/amd64/")
+        .expect("upstream archive.freebsd.org fallback missing");
+    assert!(
+        gh_pos < archive_pos,
+        "pinned GitHub release mirror must precede archive.freebsd.org in ci-freebsd-sysroot"
+    );
+    assert!(
+        body.contains("sha256sum -c --quiet -"),
+        "ci-freebsd-sysroot must keep sha256 verification"
+    );
+}
+
+/// #3705: `scripts/ci/cache-warm.sh` partitions the compilation union across
+/// bounded shards (3 linux-x64, 3 darwin-hosted, 1 linux-arm64), preserves the
+/// full compile union, and refuses unknown or mismatched (family, shard) pairs.
+#[test]
+fn cache_warm_script_dispatches_all_shards_and_refuses_unknown_pairs() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = root.join("scripts/ci/cache-warm.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = dir.path().join("calls.log");
+    for tool in ["just", "cargo"] {
+        let stub = bin.join(tool);
+        carrick_test_support::executable::write_executable(
+            &stub,
+            format!(
+                "#!/usr/bin/env bash\n\
+                 printf '{tool} %s | XTASK=%s | CC_FBSD=%s | CFLAGS_FBSD=%s | TARGET_DIR=%s\\n' \
+                 \"$*\" \"${{CARRICK_XTASK_BIN:-}}\" \"${{CC_x86_64_unknown_freebsd:-}}\" \
+                 \"${{CFLAGS_x86_64_unknown_freebsd:-}}\" \"${{CARGO_TARGET_DIR:-}}\" >> '{}'\n",
+                log.display()
+            ),
+        );
+    }
+    let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run_shard = |args: &[&str]| {
+        let _ = std::fs::remove_file(&log);
+        let out = std::process::Command::new(&script)
+            .args(args)
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", &path_env)
+            .env("FBSD_MAJOR", "14")
+            .env("FBSD_SYSROOT", "/tmp/fbsd-sysroot")
+            .output()
+            .unwrap();
+        let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+        (
+            out.status.code(),
+            recorded,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // linux-x64 shards: union covers every cross, native, and test-batch target.
+    let (code, linux_cross, stderr) = run_shard(&["linux-x64", "cross"]);
+    assert_eq!(code, Some(0), "linux-x64/cross failed: {stderr}");
+    for expected in [
+        "just check-kernel-portable",
+        "just check-linux",
+        "just check-freebsd | XTASK= | CC_FBSD=clang | CFLAGS_FBSD=--target=x86_64-unknown-freebsd14 --sysroot=/tmp/fbsd-sysroot",
+        "just check-netbsd",
+        "just cross-check-macos",
+        "just check-fuzz",
+        "just doc",
+    ] {
+        assert!(
+            linux_cross.contains(expected),
+            "missing `{expected}` in:\n{linux_cross}"
+        );
+    }
+    assert!(
+        !linux_cross.contains("ci-freebsd-sysroot") && !linux_cross.contains("ci-netbsd-sysroot"),
+        "sysroots are restored/fetched in dedicated cached workflow steps, not unconditionally inside cache-warm.sh"
+    );
+
+    let (code, linux_native, stderr) = run_shard(&["linux-x64", "native"]);
+    assert_eq!(code, Some(0), "linux-x64/native failed: {stderr}");
+    for expected in [
+        "just ci-prebuild-xtask",
+        "just check",
+        "just test-loom --no-run",
+        "just test-kernel-semantics --no-run",
+        "cargo test --locked --offline --no-run -p carrick-host-linux",
+        "cargo test --locked --offline --no-run -p carrick-softcpu-x86 --lib --tests",
+        "cargo test --locked --offline --no-run -p carrick-x86-cpl0-host",
+        "just clippy",
+    ] {
+        assert!(
+            linux_native.contains(expected),
+            "missing `{expected}` in:\n{linux_native}"
+        );
+    }
+
+    let (code, linux_tests, stderr) = run_shard(&["linux-x64", "tests"]);
+    assert_eq!(code, Some(0), "linux-x64/tests failed: {stderr}");
+    let xtask_bin = format!("{}/target/debug/carrick-xtask", dir.path().display());
+    for expected in [
+        "just ci-prebuild-xtask",
+        &format!("just xtask test-batch --no-run test | XTASK={xtask_bin}"),
+        &format!("just xtask test-batch --no-run test-integration | XTASK={xtask_bin}"),
+        &format!("just ci-build-xtask-tests | XTASK={xtask_bin}"),
+    ] {
+        assert!(
+            linux_tests.contains(expected),
+            "missing `{expected}` in:\n{linux_tests}"
+        );
+    }
+    assert!(
+        linux_tests
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("just ci-build-xtask-tests "),
+        "linux-x64/tests must end with ci-build-xtask-tests"
+    );
+
+    // darwin-hosted shards: build, unit, integration.
+    let (code, darwin_build, stderr) = run_shard(&["darwin-hosted", "build"]);
+    assert_eq!(code, Some(0), "darwin-hosted/build failed: {stderr}");
+    for expected in ["just build", "just doc", "just check"] {
+        assert!(
+            darwin_build.contains(expected),
+            "missing `{expected}` in:\n{darwin_build}"
+        );
+    }
+
+    let (code, darwin_unit, stderr) = run_shard(&["darwin-hosted", "unit"]);
+    assert_eq!(code, Some(0), "darwin-hosted/unit failed: {stderr}");
+    for expected in [
+        "just ci-prebuild-xtask",
+        &format!("just xtask test-batch --no-run test | XTASK={xtask_bin}"),
+    ] {
+        assert!(
+            darwin_unit.contains(expected),
+            "missing `{expected}` in:\n{darwin_unit}"
+        );
+    }
+
+    let (code, darwin_integration, stderr) = run_shard(&["darwin-hosted", "integration"]);
+    assert_eq!(code, Some(0), "darwin-hosted/integration failed: {stderr}");
+    for expected in [
+        "just ci-prebuild-xtask",
+        &format!("just xtask test-batch --no-run test-integration | XTASK={xtask_bin}"),
+        &format!("just clippy | XTASK={xtask_bin}"),
+        &format!("just test-xtask --no-run | XTASK={xtask_bin}"),
+    ] {
+        assert!(
+            darwin_integration.contains(expected),
+            "missing `{expected}` in:\n{darwin_integration}"
+        );
+    }
+
+    // linux-arm64 shard: all.
+    let (code, arm_all, stderr) = run_shard(&["linux-arm64", "all"]);
+    assert_eq!(code, Some(0), "linux-arm64/all failed: {stderr}");
+    for expected in [
+        "just ci-prebuild-xtask",
+        "cargo check --locked --offline -p carrick-kernel-example --tests",
+        "cargo build --locked --offline -p carrick-kernel-example --tests",
+        "cargo test --locked --offline --no-run -p carrick-kernel-example --tests",
+        "cargo test --locked --offline --no-run -p carrick-el1-linux --lib",
+        &format!("just xtask test-batch --no-run test | XTASK={xtask_bin}"),
+    ] {
+        assert!(
+            arm_all.contains(expected),
+            "missing `{expected}` in:\n{arm_all}"
+        );
+    }
+
+    // No shard may override CARGO_TARGET_DIR (cache keys must match consumers).
+    for recorded in [
+        &linux_cross,
+        &linux_native,
+        &linux_tests,
+        &darwin_build,
+        &darwin_unit,
+        &darwin_integration,
+        &arm_all,
+    ] {
+        assert!(
+            recorded.lines().all(|l| l.ends_with("TARGET_DIR=")),
+            "shard set CARGO_TARGET_DIR:\n{recorded}"
+        );
+    }
+
+    // Negative witnesses: refuse missing args, unknown families, unknown shards,
+    // and mismatched (family, shard) pairs without running any build command.
+    for bad in [
+        &[][..],
+        &["linux-x64"][..],
+        &["linux-x64", "bogus"][..],
+        &["darwin-hosted", "cross"][..],
+        &["linux-arm64", "tests"][..],
+        &["freebsd", "all"][..],
+    ] {
+        let (code, recorded, _stderr) = run_shard(bad);
+        assert_eq!(code, Some(2), "expected exit 2 for {bad:?}");
+        assert!(
+            recorded.is_empty(),
+            "refused invocation {bad:?} must not execute just or cargo:\n{recorded}"
+        );
+    }
+}
+
+/// #3705: verifies the sharded cache-warm workflow matrix, cross-only apt and
+/// sysroot cache restores (never duplicating cross-check-*'s sysroot save),
+/// and timeout budget.
+#[test]
+fn cache_warm_matrix_shards_cross_sysroots_and_preserves_trust_boundary() {
+    let workflow = load_ci_workflow_for_cache_warm();
+    let warmer = &workflow["jobs"]["cache-warm"];
+    assert_eq!(warmer["environment"].as_str(), Some("sccache-writer"));
+    assert_eq!(warmer["timeout-minutes"].as_i64(), Some(90));
+
+    let entries = warmer["strategy"]["matrix"]["include"].as_vec().unwrap();
+    let actual_pairs: std::collections::BTreeSet<(&str, &str, &str)> = entries
+        .iter()
+        .map(|e| {
+            (
+                e["family"].as_str().unwrap(),
+                e["shard"].as_str().unwrap(),
+                e["runner"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let expected_pairs = std::collections::BTreeSet::from([
+        ("linux-x64", "cross", "ubuntu-latest"),
+        ("linux-x64", "native", "ubuntu-latest"),
+        ("linux-x64", "tests", "ubuntu-latest"),
+        ("darwin-hosted", "build", "macos-15"),
+        ("darwin-hosted", "unit", "macos-15"),
+        ("darwin-hosted", "integration", "macos-15"),
+        ("linux-arm64", "all", "ubuntu-24.04-arm"),
+    ]);
+    assert_eq!(actual_pairs, expected_pairs);
+
+    let steps = warmer["steps"].as_vec().unwrap();
+    // Cross toolchain apt restore/install and BSD sysroot restore/fetch run ONLY
+    // on linux-x64/cross so native/tests shards skip mirror dependencies.
+    let fbsd_restore = steps
+        .iter()
+        .find(|s| s["id"].as_str() == Some("fbsd-sysroot"))
+        .expect("cache-warm must restore cached FreeBSD sysroot on linux-x64/cross");
+    assert_eq!(
+        fbsd_restore["if"].as_str(),
+        Some("matrix.family == 'linux-x64' && matrix.shard == 'cross'")
+    );
+    assert!(
+        fbsd_restore["uses"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("actions/cache/restore@"))
+    );
+    assert_eq!(
+        fbsd_restore["with"]["key"].as_str(),
+        Some("freebsd-sysroot-${{ env.FBSD_VERSION }}")
+    );
+    let fbsd_fetch = steps
+        .iter()
+        .find(|s| s["run"].as_str() == Some("just ci-freebsd-sysroot"))
+        .expect("cache-warm must fetch FreeBSD sysroot on cache miss");
+    assert_eq!(
+        fbsd_fetch["if"].as_str(),
+        Some(
+            "matrix.family == 'linux-x64' && matrix.shard == 'cross' && steps.fbsd-sysroot.outputs.cache-hit != 'true'"
+        )
+    );
+
+    let nbsd_restore = steps
+        .iter()
+        .find(|s| s["id"].as_str() == Some("nbsd-sysroot"))
+        .expect("cache-warm must restore cached NetBSD sysroot on linux-x64/cross");
+    assert_eq!(
+        nbsd_restore["if"].as_str(),
+        Some("matrix.family == 'linux-x64' && matrix.shard == 'cross'")
+    );
+    assert!(
+        nbsd_restore["uses"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("actions/cache/restore@"))
+    );
+    assert_eq!(
+        nbsd_restore["with"]["key"].as_str(),
+        Some("netbsd-authority-sysroot-${{ env.NBSD_VERSION }}")
+    );
+    let nbsd_fetch = steps
+        .iter()
+        .find(|s| s["run"].as_str() == Some("just ci-netbsd-sysroot"))
+        .expect("cache-warm must fetch NetBSD sysroot on cache miss");
+    assert_eq!(
+        nbsd_fetch["if"].as_str(),
+        Some(
+            "matrix.family == 'linux-x64' && matrix.shard == 'cross' && steps.nbsd-sysroot.outputs.cache-hit != 'true'"
+        )
+    );
+
+    // Cross apt install is also gated to linux-x64/cross only.
+    let apt_install = steps
+        .iter()
+        .find(|s| {
+            s["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("apt-cached-install.sh"))
+        })
+        .expect("cache-warm must install cross compilers on linux-x64/cross");
+    assert_eq!(
+        apt_install["if"].as_str(),
+        Some("matrix.family == 'linux-x64' && matrix.shard == 'cross'")
+    );
+
+    // cache-warm must not save sysroot caches (cross-check-freebsd / cross-check-netbsd
+    // own those cache keys in the same main run).
+    let sysroot_saves = steps
+        .iter()
+        .filter(|s| {
+            s["uses"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("actions/cache/save@"))
+                && s["with"]["key"]
+                    .as_str()
+                    .is_some_and(|k| k.contains("sysroot"))
+        })
+        .count();
+    assert_eq!(sysroot_saves, 0);
+}
+
+#[test]
+fn live_unpatched_ci_workflow_fails_sharded_cache_warm_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if root.join(CACHE_WARM_PATCH_PATH).exists() {
+        let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let workflow = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+        let entries = workflow["jobs"]["cache-warm"]["strategy"]["matrix"]["include"]
+            .as_vec()
+            .unwrap();
+        assert_eq!(
+            entries.len(),
+            3,
+            "live unpatched ci.yml still has monolithic 3-entry cache-warm until director applies the patch"
+        );
+    }
 }
