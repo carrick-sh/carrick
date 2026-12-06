@@ -951,16 +951,26 @@ fn compiler_cache_start_falls_back_only_on_transient_reader_faults() {
 
     let (code, env, calls, _) = run("ok", "READ_ONLY", &stub);
     assert_eq!(code, Some(0));
-    assert!(env.is_empty());
+    assert_eq!(env, format!("RUSTC_WRAPPER={}\n", stub.display()));
     assert_eq!(
         calls, "--start-server idle=0\n",
         "started once, never idles out"
     );
 
+    let (code, env, calls, _) = run("ok", "READ_WRITE", &stub);
+    assert_eq!(code, Some(0));
+    assert_eq!(env, format!("RUSTC_WRAPPER={}\n", stub.display()));
+    assert_eq!(calls, "--start-server idle=0\n");
+
     // A transient R2 fault: one retry, then the reader compiles uncached.
+    // Must not export RUSTC_WRAPPER on fallback.
     let (code, env, calls, stdout) = run("transient", "READ_ONLY", &stub);
     assert_eq!(code, Some(0));
     assert_eq!(env, "CARRICK_SCCACHE=0\n");
+    assert!(
+        !env.contains("RUSTC_WRAPPER"),
+        "fallback must not export RUSTC_WRAPPER: {env}"
+    );
     assert!(
         stdout.contains("::warning title=Compiler cache unavailable::"),
         "{stdout}"
@@ -1084,7 +1094,10 @@ fn local_compiler_cache_start_replaces_only_a_stale_socket() {
     let live = dir.path().join("live");
     let start = |calls: &str| {
         let _ = std::fs::remove_file(&log);
+        let env_file = dir.path().join("github.env");
+        std::fs::write(&env_file, "").unwrap();
         let out = std::process::Command::new(root.join("scripts/ci/compiler-cache-start-local.sh"))
+            .env("GITHUB_ENV", &env_file)
             .env("CARRICK_SCCACHE_BIN", &fake)
             .env("SCCACHE_SERVER_UDS", &socket)
             .env("FAKE_LIVE", &live)
@@ -1097,6 +1110,10 @@ fn local_compiler_cache_start_replaces_only_a_stale_socket() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(std::fs::read_to_string(&log).unwrap(), calls);
+        assert_eq!(
+            std::fs::read_to_string(&env_file).unwrap(),
+            format!("RUSTC_WRAPPER={}\n", fake.display())
+        );
     };
     // A server answers: left running, not restarted.
     std::fs::write(&live, "").unwrap();
@@ -1136,9 +1153,12 @@ fn local_compiler_cache_server_alone_gets_a_log_level() {
         let _ = std::fs::remove_file(&log);
         let socket = dir.path().join("job.sock");
         let _ = std::fs::remove_file(&socket);
+        let env_file = dir.path().join("github.env");
+        std::fs::write(&env_file, "").unwrap();
         let mut command =
             std::process::Command::new(root.join("scripts/ci/compiler-cache-start-local.sh"));
         command
+            .env("GITHUB_ENV", &env_file)
             .env("CARRICK_SCCACHE_BIN", &fake)
             .env("SCCACHE_SERVER_UDS", &socket)
             .env("CARRICK_XTASK_BIN", env!("CARGO_BIN_EXE_carrick-xtask"))
@@ -1152,6 +1172,10 @@ fn local_compiler_cache_server_alone_gets_a_log_level() {
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&env_file).unwrap(),
+            format!("RUSTC_WRAPPER={}\n", fake.display())
         );
         std::fs::read_to_string(&log).unwrap()
     };
@@ -1227,8 +1251,13 @@ fn main() {
             .success()
     );
     let socket = dir.path().join("job.sock");
-    let spawn = || {
+    let env_first = dir.path().join("first.env");
+    let env_second = dir.path().join("second.env");
+    std::fs::write(&env_first, "").unwrap();
+    std::fs::write(&env_second, "").unwrap();
+    let spawn = |env_file: &std::path::Path| {
         std::process::Command::new(root.join("scripts/ci/compiler-cache-start-local.sh"))
+            .env("GITHUB_ENV", env_file)
             .env("CARRICK_XTASK_BIN", env!("CARGO_BIN_EXE_carrick-xtask"))
             .env("CARRICK_SCCACHE_BIN", &fake)
             .env("SCCACHE_SERVER_UDS", &socket)
@@ -1239,10 +1268,18 @@ fn main() {
     // concurrent callers must still succeed and share the one new daemon;
     // its exclusive .starting directory rejects a second daemon invocation.
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    let mut first = spawn();
-    let mut second = spawn();
+    let mut first = spawn(&env_first);
+    let mut second = spawn(&env_second);
     assert!(first.wait().unwrap().success());
     assert!(second.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(&env_first).unwrap(),
+        format!("RUSTC_WRAPPER={}\n", fake.display())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env_second).unwrap(),
+        format!("RUSTC_WRAPPER={}\n", fake.display())
+    );
     assert!(socket.exists());
     assert_eq!(
         std::fs::read_to_string(format!("{}.stats", socket.display())).unwrap(),
@@ -1761,4 +1798,276 @@ fn live_unpatched_ci_workflow_fails_sharded_cache_warm_contract() {
             "live unpatched ci.yml still has monolithic 3-entry cache-warm until director applies the patch"
         );
     }
+}
+
+/// #3716: every CI job that starts sccache must export `RUSTC_WRAPPER=sccache`
+/// into `$GITHUB_ENV` before any bare `cargo` command runs, so jobs like
+/// `x86-host-tests`, `x86-soft-tests`, `soft-aarch64-native`, and
+/// `cross-check-linux` do not bypass sccache. Failed or fallback starts must
+/// never export `RUSTC_WRAPPER`.
+#[test]
+fn every_ci_job_starting_sccache_exports_rustc_wrapper_to_bare_cargo() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workflow = load_ci_workflow_for_cache_warm();
+    let consumers = cache_consumers(&workflow);
+
+    // Part A: workflow ordering witness. Every compiler-cache consumer job in
+    // ci.yml that invokes bare `cargo` must start sccache via both start
+    // scripts before its first bare `cargo` step.
+    let mut bare_cargo_jobs = std::collections::BTreeSet::new();
+    for (job, body) in workflow["jobs"].as_hash().unwrap() {
+        let job = job.as_str().unwrap();
+        if !consumers.contains(job) {
+            continue;
+        }
+        let Some(steps) = body["steps"].as_vec() else {
+            continue;
+        };
+        let bare_cargo_steps: Vec<usize> = steps
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, step)| {
+                let run = step["run"].as_str()?;
+                let has_bare_cargo = run.lines().any(|line| {
+                    let trimmed = line.trim();
+                    !trimmed.is_empty()
+                        && !trimmed.starts_with('#')
+                        && !trimmed.contains("just ")
+                        && (trimmed.starts_with("cargo ") || trimmed.contains(" cargo "))
+                });
+                has_bare_cargo.then_some(idx)
+            })
+            .collect();
+        if bare_cargo_steps.is_empty() {
+            continue;
+        }
+        bare_cargo_jobs.insert(job.to_owned());
+        let r2_start = steps
+            .iter()
+            .position(|s| s["run"].as_str() == Some("scripts/ci/compiler-cache-start.sh"))
+            .unwrap_or_else(|| panic!("{job}: missing compiler-cache-start.sh"));
+        let local_start = steps
+            .iter()
+            .position(|s| s["run"].as_str() == Some("scripts/ci/compiler-cache-start-local.sh"))
+            .unwrap_or_else(|| panic!("{job}: missing compiler-cache-start-local.sh"));
+        let first_cargo = bare_cargo_steps[0];
+        assert!(
+            r2_start < first_cargo && local_start < first_cargo,
+            "{job}: bare `cargo` at step {first_cargo} precedes sccache start (r2={r2_start}, local={local_start})"
+        );
+    }
+    for expected in [
+        "cross-check-linux",
+        "soft-aarch64-native",
+        "x86-host-tests",
+        "x86-soft-tests",
+    ] {
+        assert!(
+            bare_cargo_jobs.contains(expected),
+            "expected bare-cargo job `{expected}` in {bare_cargo_jobs:?}"
+        );
+    }
+
+    // Part B: production-entry end-to-end witness. Execute both start scripts
+    // with CARRICK_SCCACHE_BIN unset (putting a stub `sccache` on PATH, as CI
+    // does), verify `$GITHUB_ENV` receives `RUSTC_WRAPPER=sccache`, and run a
+    // real bare `cargo check --locked --offline` with only `$GITHUB_ENV`
+    // applied to prove Cargo actually invokes the wrapper.
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let stub = bin.join("sccache");
+    let wrapper_log = temp.path().join("wrapper.log");
+    carrick_test_support::executable::write_executable(
+        &stub,
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           --start-server|--show-stats)\n\
+             [ \"${STUB_FAIL:-0}\" = 1 ] && { echo 'sccache: error: Server startup failed: Unexpected (temporary) at read => S3Error { code: \"InternalError\" }' >&2; exit 2; }\n\
+             exit 0 ;;\n\
+           --stop-server) exit 0 ;;\n\
+         esac\n\
+         printf 'wrapped %s\\n' \"$*\" >> \"$WRAPPER_LOG\"\n\
+         exec \"$@\"\n",
+    );
+    let crate_dir = temp.path().join("crate");
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[workspace]\n[package]\nname = \"wrapper-witness\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname = \"wrapper-witness\"\nversion = \"0.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("src/lib.rs"),
+        "pub fn witness() -> u32 { 7 }\n",
+    )
+    .unwrap();
+
+    let path_with_stub = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run_bare_cargo = |env_text: &str, target_name: &str| {
+        let _ = std::fs::remove_file(&wrapper_log);
+        let mut cmd = std::process::Command::new(env!("CARGO"));
+        cmd.current_dir(&crate_dir)
+            .args(["check", "--locked", "--offline"])
+            .env("PATH", &path_with_stub)
+            .env("CARGO_TARGET_DIR", temp.path().join(target_name))
+            .env("WRAPPER_LOG", &wrapper_log)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
+        for line in env_text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                cmd.env(k, v);
+            }
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "bare cargo check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&wrapper_log).unwrap_or_default()
+    };
+
+    // R2 start script: exports `RUSTC_WRAPPER=sccache` and bare cargo uses it.
+    let r2_env_file = temp.path().join("r2.env");
+    std::fs::write(&r2_env_file, "").unwrap();
+    let r2_out = std::process::Command::new(root.join("scripts/ci/compiler-cache-start.sh"))
+        .env_clear()
+        .env("PATH", &path_with_stub)
+        .env("GITHUB_ENV", &r2_env_file)
+        .env("SCCACHE_BUCKET", "carrick-sccache")
+        .env("SCCACHE_S3_RW_MODE", "READ_ONLY")
+        .env("CARRICK_SCCACHE_RETRY_SECONDS", "0")
+        .output()
+        .unwrap();
+    assert!(
+        r2_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r2_out.stderr)
+    );
+    let r2_env = std::fs::read_to_string(&r2_env_file).unwrap();
+    assert_eq!(r2_env, "RUSTC_WRAPPER=sccache\n");
+    let r2_trace = run_bare_cargo(&r2_env, "target-r2");
+    assert!(
+        !r2_trace.is_empty(),
+        "bare cargo did not invoke sccache after compiler-cache-start.sh"
+    );
+
+    // Negative witness (R2 transient fallback): no RUSTC_WRAPPER exported and
+    // bare cargo compiles uncached without calling sccache.
+    let r2_fail_env_file = temp.path().join("r2-fail.env");
+    std::fs::write(&r2_fail_env_file, "").unwrap();
+    let r2_fail_out = std::process::Command::new(root.join("scripts/ci/compiler-cache-start.sh"))
+        .env_clear()
+        .env("PATH", &path_with_stub)
+        .env("GITHUB_ENV", &r2_fail_env_file)
+        .env("SCCACHE_BUCKET", "carrick-sccache")
+        .env("SCCACHE_S3_RW_MODE", "READ_ONLY")
+        .env("CARRICK_SCCACHE_RETRY_SECONDS", "0")
+        .env("STUB_FAIL", "1")
+        .output()
+        .unwrap();
+    assert!(
+        r2_fail_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&r2_fail_out.stderr)
+    );
+    let r2_fail_env = std::fs::read_to_string(&r2_fail_env_file).unwrap();
+    assert_eq!(r2_fail_env, "CARRICK_SCCACHE=0\n");
+    let r2_fail_trace = run_bare_cargo(&r2_fail_env, "target-r2-fallback");
+    assert!(
+        r2_fail_trace.is_empty(),
+        "bare cargo invoked sccache after R2 fallback: {r2_fail_trace}"
+    );
+
+    // Local start script: clears hostile ambient RUSTC_WRAPPER for bootstrap,
+    // starts the server, exports `RUSTC_WRAPPER=sccache`, and bare cargo uses it.
+    let local_env_file = temp.path().join("local.env");
+    std::fs::write(&local_env_file, "").unwrap();
+    let local_socket = temp.path().join("local.sock");
+    let local_out =
+        std::process::Command::new(root.join("scripts/ci/compiler-cache-start-local.sh"))
+            .env("PATH", &path_with_stub)
+            .env("GITHUB_ENV", &local_env_file)
+            .env("SCCACHE_SERVER_UDS", &local_socket)
+            .env("CARRICK_XTASK_BIN", env!("CARGO_BIN_EXE_carrick-xtask"))
+            .env("RUSTC_WRAPPER", "/nonexistent/hostile-bootstrap-wrapper")
+            .env_remove("CARRICK_SCCACHE_BIN")
+            .output()
+            .unwrap();
+    assert!(
+        local_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&local_out.stderr)
+    );
+    let local_env = std::fs::read_to_string(&local_env_file).unwrap();
+    assert_eq!(local_env, "RUSTC_WRAPPER=sccache\n");
+    let local_trace = run_bare_cargo(&local_env, "target-local");
+    assert!(
+        !local_trace.is_empty(),
+        "bare cargo did not invoke sccache after compiler-cache-start-local.sh"
+    );
+
+    // Negative witnesses (local start): startup failure, missing binary, and
+    // missing GITHUB_ENV all exit non-zero without writing RUSTC_WRAPPER.
+    let local_fail_env_file = temp.path().join("local-fail.env");
+    std::fs::write(&local_fail_env_file, "").unwrap();
+    let local_fail_out =
+        std::process::Command::new(root.join("scripts/ci/compiler-cache-start-local.sh"))
+            .env("PATH", &path_with_stub)
+            .env("GITHUB_ENV", &local_fail_env_file)
+            .env("SCCACHE_SERVER_UDS", temp.path().join("local-fail.sock"))
+            .env("CARRICK_XTASK_BIN", env!("CARGO_BIN_EXE_carrick-xtask"))
+            .env("STUB_FAIL", "1")
+            .env_remove("CARRICK_SCCACHE_BIN")
+            .output()
+            .unwrap();
+    assert!(
+        !local_fail_out.status.success(),
+        "local start must fail when sccache --start-server fails"
+    );
+    assert!(
+        std::fs::read_to_string(&local_fail_env_file)
+            .unwrap()
+            .is_empty(),
+        "failed local start must not write to GITHUB_ENV"
+    );
+
+    let local_missing_bin_env = temp.path().join("local-missing-bin.env");
+    std::fs::write(&local_missing_bin_env, "").unwrap();
+    let local_missing_bin =
+        std::process::Command::new(root.join("scripts/ci/compiler-cache-start-local.sh"))
+            .env("GITHUB_ENV", &local_missing_bin_env)
+            .env("SCCACHE_SERVER_UDS", temp.path().join("local-missing.sock"))
+            .env("CARRICK_SCCACHE_BIN", temp.path().join("absent-sccache"))
+            .env("CARRICK_XTASK_BIN", env!("CARGO_BIN_EXE_carrick-xtask"))
+            .output()
+            .unwrap();
+    assert!(!local_missing_bin.status.success());
+    assert!(
+        std::fs::read_to_string(&local_missing_bin_env)
+            .unwrap()
+            .is_empty()
+    );
+
+    let local_missing_env =
+        std::process::Command::new(root.join("scripts/ci/compiler-cache-start-local.sh"))
+            .env("PATH", &path_with_stub)
+            .env("SCCACHE_SERVER_UDS", temp.path().join("local-no-env.sock"))
+            .env("CARRICK_XTASK_BIN", env!("CARGO_BIN_EXE_carrick-xtask"))
+            .env_remove("GITHUB_ENV")
+            .env_remove("CARRICK_SCCACHE_BIN")
+            .output()
+            .unwrap();
+    assert!(
+        !local_missing_env.status.success(),
+        "local start must refuse missing GITHUB_ENV"
+    );
 }
