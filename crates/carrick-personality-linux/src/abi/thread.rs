@@ -1688,6 +1688,53 @@ impl LifecycleHatches {
 // 448, not 384: the synchronous-fault fields (`fault_address`, `fault_code`,
 // `fault_signal`) and the member `release_waiter` took the last padding before
 // the 64-aligned `ServiceCell`, which therefore moved from 256 to 320 (#1100).
+// Shared in place by a CPL0 host and image (#3680): every field offset joins
+// the CPL0 image's admitted layout identity.
+carrick_core_abi::shared_layout!(ThreadControlSlot {
+    visible_tid,
+    fault_address,
+    fault_code,
+    fault_signal,
+    blocked,
+    forwarded_saved_mask,
+    forwarded_mask_armed,
+    alt_seq,
+    alt_sp,
+    alt_size,
+    alt_flags,
+    robust_len,
+    robust_head,
+    clear_child_tid,
+    entry,
+    pending,
+    zone_seq,
+    zone_incarnation,
+    zone_id,
+    host_exit_requested,
+    retired_task,
+    retired_birth,
+    retired_thread,
+    birth_task,
+    birth_serial,
+    birth_thread,
+    non_interrupting,
+    native_pending,
+    native_pending_writer,
+    in_zone_standard_pending,
+    affinity,
+    affinity_host_alias,
+    affinity_guest_alias,
+    release_waiter,
+    service,
+});
+impl carrick_core_abi::SharedLayout for ThreadLifecyclePage {
+    /// The page's existing layout facts, every field offset among them.
+    const LAYOUT_HASH: u64 = carrick_core_abi::fold_layout(
+        carrick_core_abi::LAYOUT_SEED,
+        &THREAD_LIFECYCLE_LAYOUT_FACTS,
+    );
+}
+
 // Loan sizes and `EL1_ABI_LAYOUT_HASH` derive from this layout.
 const _: () = assert!(core::mem::size_of::<ThreadControlSlot>() == 448);
 const _: () = assert!(core::mem::align_of::<carrick_core_abi::service::ServiceCell>() == 64);

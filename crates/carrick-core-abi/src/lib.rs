@@ -45,8 +45,16 @@ pub use seqlock::*;
 pub mod successor_image;
 
 pub mod carrier_capabilities;
-/// Per-CPU metadata sections compiled into the current CPL0 image.
-pub const CPL0_IMAGE_CPU_CAPACITY: usize = 2;
+mod shared_layout;
+pub use shared_layout::*;
+/// Per-CPU metadata sections compiled into the current CPL0 image: the
+/// binding, current-task and control records (one 4 KiB page each at a
+/// 512-byte stride), the shootdown cells and the per-CPU kernel stacks.
+pub const CPL0_IMAGE_CPU_CAPACITY: usize = 8;
+/// The CPL0 carrier's default CPU count when the host does not set an
+/// explicit exposure (`CARRICK_EXPOSED_CPUS`). Sizing the default from the
+/// host's topology is #3585; the image already holds `CPL0_IMAGE_CPU_CAPACITY`.
+pub const CPL0_DEFAULT_EXPOSED_CPUS: usize = 2;
 pub mod clock;
 pub mod host_file;
 pub mod service;

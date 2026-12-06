@@ -67,10 +67,12 @@ fn an_unrepresentable_cpu_cannot_publish_partial_evidence() {
 
 #[test]
 fn actual_peer_samples_and_repeated_settlement_count_one_grant() {
-    let actual = crate::guest_run_lane::GuestRunLane::new();
-    let selected = PeerRunWindow::open(&actual);
+    let lanes: [crate::guest_run_lane::GuestRunLane; carrick_x86::cpl0_entry::CPL0_MAX_CPUS] =
+        core::array::from_fn(|_| crate::guest_run_lane::GuestRunLane::new());
+    let actual = &lanes[1];
+    let selected = PeerRunWindow::open(&lanes, 0);
     let running = actual.enter();
-    let settled = selected.close(&actual);
+    let settled = selected.close(&lanes);
     let mut witness = PrivateAnonymousWitness::default();
     let key = (7, 0x1000, 1, 4);
     let leaves = [(0x8000, 0x20000, 19)];
@@ -350,10 +352,12 @@ fn an_armed_leaf_under_a_held_editor_is_still_a_mismatch() {
 /// grant was lost; the grant's lifetime, not its two ends, is the overlap.
 #[test]
 fn peer_run_inside_the_grant_lifetime_counts_as_overlap() {
-    let actual = crate::guest_run_lane::GuestRunLane::new();
-    let selected = PeerRunWindow::open(&actual);
+    let lanes: [crate::guest_run_lane::GuestRunLane; carrick_x86::cpl0_entry::CPL0_MAX_CPUS] =
+        core::array::from_fn(|_| crate::guest_run_lane::GuestRunLane::new());
+    let actual = &lanes[1];
+    let selected = PeerRunWindow::open(&lanes, 0);
     drop(actual.enter());
-    let settled = selected.close(&actual);
+    let settled = selected.close(&lanes);
     let mut witness = PrivateAnonymousWitness::default();
     witness
         .record(
@@ -372,10 +376,12 @@ fn peer_run_inside_the_grant_lifetime_counts_as_overlap() {
 /// it, and the grant is not counted.
 #[test]
 fn peer_run_outside_the_grant_lifetime_is_not_overlap() {
-    let actual = crate::guest_run_lane::GuestRunLane::new();
+    let lanes: [crate::guest_run_lane::GuestRunLane; carrick_x86::cpl0_entry::CPL0_MAX_CPUS] =
+        core::array::from_fn(|_| crate::guest_run_lane::GuestRunLane::new());
+    let actual = &lanes[1];
     drop(actual.enter());
-    let selected = PeerRunWindow::open(&actual);
-    let settled = selected.close(&actual);
+    let selected = PeerRunWindow::open(&lanes, 0);
+    let settled = selected.close(&lanes);
     let mut witness = PrivateAnonymousWitness::default();
     witness
         .record(
@@ -388,4 +394,22 @@ fn peer_run_outside_the_grant_lifetime_is_not_overlap() {
         .unwrap();
     assert_eq!(witness.peer_active_private_grants(), 0);
     assert_eq!(witness.private_pages(), 1);
+}
+
+/// #3680: on a carrier of three or more CPUs the grant's peers are every
+/// other CPU, not one fixed partner. CPU 2 running inside the lifetime of a
+/// grant prepared on CPU 0 overlaps it; CPU 0's own run does not.
+#[test]
+fn every_other_cpu_is_a_peer_of_the_grant() {
+    let lanes: [crate::guest_run_lane::GuestRunLane; carrick_x86::cpl0_entry::CPL0_MAX_CPUS] =
+        core::array::from_fn(|_| crate::guest_run_lane::GuestRunLane::new());
+    let selected = PeerRunWindow::open(&lanes, 0);
+    drop(lanes[2].enter());
+    let PeerActivity(overlap) = selected.close(&lanes);
+    assert!(overlap, "CPU 2 ran inside the grant's lifetime");
+
+    let selected = PeerRunWindow::open(&lanes, 0);
+    drop(lanes[0].enter());
+    let PeerActivity(overlap) = selected.close(&lanes);
+    assert!(!overlap, "the grant's own CPU is not its peer");
 }

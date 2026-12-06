@@ -264,7 +264,10 @@ pub(crate) fn run_member(
 pub(crate) struct ProductionRunContext {
     ram: Arc<GuestRam>,
     vm: Arc<VmFd>,
-    actual_run: Arc<[carrick_x86_cpl0_host::guest_run_lane::GuestRunLane; 2]>,
+    actual_run: Arc<
+        [carrick_x86_cpl0_host::guest_run_lane::GuestRunLane;
+            carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
+    >,
     file_execution: Arc<RwLock<()>>,
     slot: usize,
     pub(crate) maintenance_root: Option<RootGpa>,
@@ -807,16 +810,20 @@ impl Cpl0Carrier {
             topology: _,
         } = self;
         let children = crate::carrier_cpu::CarrierChildBindings::default();
-        let mut workers = [None, None];
-        for (index, (cpu, run)) in cpus.into_iter().zip(runs).enumerate() {
-            workers[index] = Some(KvmCarrierCpu::from_production(
-                cpu,
-                crate::KvmVm::from_shared_vm(shared_vm.clone()),
-                LAYOUT,
-                run,
-                children.clone(),
-            )?);
-        }
+        let workers = cpus
+            .into_iter()
+            .zip(runs)
+            .map(|(cpu, run)| {
+                KvmCarrierCpu::from_production(
+                    cpu,
+                    crate::KvmVm::from_shared_vm(shared_vm.clone()),
+                    LAYOUT,
+                    run,
+                    children.clone(),
+                )
+                .map(Some)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(ProductionWorkerParts::new(workers, custody, root_state))
     }
 
@@ -860,12 +867,15 @@ impl Cpl0Carrier {
         self.custody.ring_realtime_word()
     }
 
-    /// Program CPU 1's KVM registers for the neutral peer handoff.
+    /// Program one peer CPU's KVM registers for the neutral peer handoff.
     fn program_initial_peer(
         &mut self,
         launch: carrick_x86_cpl0_host::cpl0_boot::InitialPeerLaunch,
     ) -> Result<(), TrapError> {
-        let cpu = &mut self.cpus[1];
+        let cpu = self
+            .cpus
+            .get_mut(launch.slot)
+            .ok_or_else(|| fail("initial peer slot outside the carrier topology"))?;
         let mut sregs = cpu.fd().get_sregs().map_err(|e| fail(e.to_string()))?;
         sregs.cr3 = launch.cr3;
         sregs.cs = crate::kvm_x86_engine::KvmSegment::from(carrick_x86::SegmentDescriptor::code64(
@@ -1155,7 +1165,7 @@ impl Cpl0Carrier {
                 return Err(fail("private TSS/IDT not installed"));
             }
         }
-        let mut apic_ids = [0_u16; 2];
+        let mut apic_ids = vec![0_u16; count];
         for (index, cpu) in cpus.iter().enumerate() {
             let khz = cpu
                 .fd()
@@ -1201,7 +1211,10 @@ impl Cpl0Carrier {
             }
         }
         if hardware_interrupts {
-            if count == 2 && apic_ids[0] == apic_ids[1] {
+            let mut distinct = apic_ids.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() != apic_ids.len() {
                 return Err(fail("duplicate KVM xAPIC destination"));
             }
             let routes = ram
@@ -1223,22 +1236,25 @@ impl Cpl0Carrier {
             }
         }
         let frequency = {
-            let first = ram
-                .host_ptr(META_GPA + BINDING_OFFSET, size_of::<CpuBinding>())
-                .ok_or_else(|| fail("carrier counter frequency backing"))?
-                .cast::<CpuBinding>();
-            let second = (count == 2)
-                .then(|| ram.host_ptr(META_GPA + BINDING_OFFSET + STRIDE, size_of::<CpuBinding>()))
-                .flatten()
-                .map(|ptr| ptr.cast::<CpuBinding>());
-            // SAFETY: both bindings were initialized in stopped retained RAM.
-            let first = unsafe { (*first).tsc_hz.load(Ordering::Acquire) };
-            let second = second.map_or(first, |ptr| unsafe {
-                (*ptr).tsc_hz.load(Ordering::Acquire)
-            });
-            let hz = NonZeroU64::new(first)
-                .filter(|_| first == second)
-                .ok_or_else(|| fail("carrier counter frequency absent, zero or inconsistent"))?;
+            let mut observed = None;
+            for index in 0..count as u64 {
+                let binding = ram
+                    .host_ptr(
+                        META_GPA + BINDING_OFFSET + index * STRIDE,
+                        size_of::<CpuBinding>(),
+                    )
+                    .ok_or_else(|| fail("carrier counter frequency backing"))?
+                    .cast::<CpuBinding>();
+                // SAFETY: every binding was initialized in stopped retained RAM.
+                let hz = unsafe { (*binding).tsc_hz.load(Ordering::Acquire) };
+                if observed.is_some_and(|first| first != hz) {
+                    return Err(fail("carrier counter frequency inconsistent"));
+                }
+                observed = Some(hz);
+            }
+            let hz = observed
+                .and_then(NonZeroU64::new)
+                .ok_or_else(|| fail("carrier counter frequency absent or zero"))?;
             carrick_guest_arch::CounterFrequency::new(hz)
         };
         let zone = ram
@@ -1282,7 +1298,10 @@ impl Cpl0Carrier {
     }
 
     /// References are private and used only while both vCPUs are stopped.
-    fn metadata<T>(&self, offset: u64) -> &T {
+    fn metadata<T>(&self, offset: u64) -> &T
+    where
+        carrick_x86::cpl0_entry::X86Cpl0SharedLayout: carrick_x86::cpl0_entry::AdmitsCpl0Record<T>,
+    {
         // SAFETY: the stopped bootstrap owns initialized metadata at these offsets.
         unsafe { self.custody.metadata(offset) }
     }
@@ -3237,7 +3256,7 @@ mod cpl0_layout_tests {
             })
             .expect("embedded boot fingerprint");
         let at = (segment.file_offset + hash_va - segment.virtual_address) as usize;
-        let expected = carrick_el1_abi::EL1_ABI_LAYOUT_HASH;
+        let expected = carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH;
         let found = expected ^ 1;
         bytes[at..at + 8].copy_from_slice(&found.to_le_bytes());
         let inventory = Arc::new(FrameInventoryAuthority::new())
@@ -3257,6 +3276,60 @@ mod cpl0_layout_tests {
         assert!(matches!(result, Err(TrapError::ImageAbiMismatch {
             expected: e, found: f,
         }) if e == expected && f == found));
+    }
+
+    /// #3680: every CPL0 image built before the shared x86 records joined
+    /// its layout identity embeds the bare EL1 ABI hash, including an image
+    /// whose shootdown table was sized for two CPUs. Its offsets for
+    /// `ShootdownTable::requests` and `members` differ from this host's, so
+    /// the production boot refuses it before any guest instruction, and the
+    /// refusal names this host's identity, not the EL1 hash.
+    #[test]
+    fn production_boot_refuses_an_image_without_the_cpl0_shared_layout() {
+        let mut bytes = include_bytes!(concat!(env!("OUT_DIR"), "/carrick-x86-cpl0")).to_vec();
+        let plan = carrick_mem::elf::plan_elf_load_bytes_for(&bytes, 62).expect("production ELF");
+        let hash_va = IMAGE_VA + X86_INITIAL_BOOT_HEADER_GPA - IMAGE_GPA
+            + core::mem::offset_of!(X86InitialBootHeader, layout_hash) as u64;
+        let segment = plan
+            .segments
+            .iter()
+            .find(|segment| {
+                segment.virtual_address <= hash_va
+                    && hash_va + 8 <= segment.virtual_address + segment.file_size
+            })
+            .expect("embedded boot fingerprint");
+        let at = (segment.file_offset + hash_va - segment.virtual_address) as usize;
+        let mut embedded = [0_u8; 8];
+        embedded.copy_from_slice(&bytes[at..at + 8]);
+        let admitted = carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH;
+        assert_eq!(
+            u64::from_le_bytes(embedded),
+            admitted,
+            "the production image embeds the CPL0 shared layout identity"
+        );
+        let stale = carrick_el1_abi::EL1_ABI_LAYOUT_HASH;
+        assert_ne!(stale, admitted);
+        bytes[at..at + 8].copy_from_slice(&stale.to_le_bytes());
+        let inventory = Arc::new(FrameInventoryAuthority::new())
+            .physical_projection(Arc::new(ObjectIdRegistry::new()));
+        let result = Cpl0Carrier::boot_bytes_inner(
+            inventory,
+            &bytes,
+            [&[], &[]],
+            false,
+            BootInputs {
+                initial_extent_bytes: Some(0x20_000),
+                fixture_image: false,
+                ipc: None,
+                topology: None,
+            },
+        );
+        assert!(
+            matches!(result, Err(TrapError::ImageAbiMismatch {
+                expected: e, found: f,
+            }) if e == admitted && f == stale),
+            "a pre-#3680 image is refused before entry"
+        );
     }
 
     fn admission_fixture() -> Cpl0Carrier {
