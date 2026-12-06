@@ -171,6 +171,12 @@ where
             entry,
             still_blocked,
         ),
+        // The running record already owns an operation (a signal handler
+        // borrows a thread whose interrupted wait reruns after it, #3694):
+        // this wait borrows only the link and its own token is not installed.
+        None if recheck && holds_retained_operation(zone, record) => guard
+            .park_running_retained_rechecked(snapshot, record, still_blocked)
+            .map_err(|error| (error, request.operation)),
         None if recheck => guard.park_rechecked(snapshot, record, request.operation, still_blocked),
         None => guard.park_until(snapshot, record, request.operation, deadline_ticks),
     };
@@ -190,6 +196,18 @@ where
         slot,
         start.map(crate::entry::HandoffStart::published),
     ))
+}
+
+/// Whether `record`, running on its slot, still owns the operation of a wait
+/// that already ended, so a new wait may borrow only its link
+/// ([`carrick_sched_core::object_wait::ObjectWaitGuard::park_running_retained_rechecked`]).
+/// A service-parked record's link is its service's: that stays a refusal.
+fn holds_retained_operation<C: carrick_core_abi::EntryContext>(
+    zone: &ZoneTables<C>,
+    record: RecordId,
+) -> bool {
+    let rec = zone.record(record);
+    rec.has_object_operation() && !rec.service_parked()
 }
 
 /// Park a native service by its link alone (#3368 P1) on `request`'s queue:
