@@ -293,6 +293,18 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
     /// point and still validates the block it enters, so a retirement, a TLB
     /// flush or a write to code is honoured by the very next block.
     ///
+    /// # TSC floor publication bound
+    ///
+    /// Executed blocks are published to the shared [`TscClock`] once at launch
+    /// exit via `account_blocks`, so per-launch TSC floor publication
+    /// lags retired blocks by at most one chain budget (`<= budget`, at most
+    /// [`carrick_softmmu::block_cache::CHAIN_QUANTUM`] blocks in production).
+    /// Guest-visible time (`RDTSC` / `CLOCK_MONOTONIC`) stays monotonic per
+    /// CPU and across CPUs: sibling vCPUs share one [`MonotonicTscClock`]
+    /// whose floor is monotonically non-decreasing (`host_tsc.max(floor)`),
+    /// and `RDTSC` / `RDMSR` are sensitive instructions that end the chain and
+    /// publish the launch's blocks before the next launch begins.
+    ///
     /// `retired(start, next)` is called for each block the chain follows past
     /// (not for the last one, whose start is [`ChainedLaunch::last_rip`]).
     pub fn run_chain(
@@ -393,8 +405,11 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
         })
     }
 
-    /// Publish this launch's blocks to the clock's progress floor: once per
-    /// launch, so sibling CPUs do not share a written line every block.
+    /// Publish this launch's retired blocks (`<= budget`, at most
+    /// [`carrick_softmmu::block_cache::CHAIN_QUANTUM`] in production) to the
+    /// shared clock's monotonic progress floor once per launch, so sibling
+    /// CPUs do not share a written cache line on every block while the floor
+    /// lags by at most one chain budget and never regresses.
     fn account_blocks(&self, blocks: u64) {
         if let Some(clock) = self.machine.cpu.context().msrs().clock() {
             clock.account_blocks(blocks);
