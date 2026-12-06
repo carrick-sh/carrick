@@ -1218,6 +1218,10 @@ jobs:
           # The soft carrier runs the guest in software and shares the native
           # fixture's wall-clock watchdog: test it with the shipped optimizations (#2559).
           cargo test --locked --offline --release -p carrick-vmm-soft
+          # Production soft-x86 witnesses (#3657): typed refusal, hello, and S1 topology
+          # capture without /dev/kvm (`x86_kvm_run` under soft stays advisory in `just test-soft-x86`).
+          cargo test --locked --offline --release -p carrick-cli --no-default-features --features platform-linux --test x86_soft_run
+          cargo test --locked --offline --release -p carrick-runtime --no-default-features --features platform-linux --test soft_topology
       - name: Compiler cache statistics
         if: ${{ always() }}
         run: just ci-cache-finish
