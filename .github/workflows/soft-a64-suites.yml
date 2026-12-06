@@ -1,21 +1,25 @@
-name: Soft AArch64 language suites
+name: Language suites
 
 # Runs one named language suite (go / cpython / node) — or an optional row
-# filter — through the soft AArch64 lane on GitHub's hosted ubuntu-24.04-arm
-# runners and uploads the #3535-format row table as an artifact (#3568).
+# filter — through the selected backend (`kvm-x86`, `soft-x86`, or `soft-a64`)
+# on GitHub's hosted runners and uploads the #3535-format row table as an
+# artifact (#3568, #3691).
 #
 # Oracle and separation rules (AGENTS.md, docs/conformance-testing.md):
-# - Native linux/arm64 Docker oracle filled in `prepare` (Docker-only phase).
-# - Every `shard` job runs Carrick only (`--require-cached-oracle`,
-#   `--soft-rootfs-map`, zero Docker containers), reusing the exact `carrick`
-#   and `carrick-el1` binaries built once in `prepare`.
+# - Native Docker oracle (`linux/amd64` for `kvm-x86`/`soft-x86`, `linux/arm64`
+#   for `soft-a64`) filled in `prepare` (Docker-only phase).
+# - Every `shard` job runs Carrick only (`--require-cached-oracle`, zero Docker
+#   containers, zero registry), reusing the exact `carrick` binary (plus
+#   `carrick-el1` and exported rootfs on `soft-a64`, or pre-pulled
+#   `CARRICK_HOME` store on `kvm-x86`/`soft-x86`) built once in `prepare`.
 # - `merge` performs an identity-bound shard merge (`carrick-conformance
 #   --merge-shards`) and renders the #3535 row table (`carrick-xtask
-#   soft-a64-suites render-table`).
+#   language-suites render-table`).
 #
 # Dispatch (requires write access / actions:write):
 #   gh workflow run soft-a64-suites.yml --ref <branch> \
-#     -f ref=<branch-or-sha> -f suite=<go|cpython|node> [-f rows=<csv>] [-f shards=<N>]
+#     -f ref=<branch-or-sha> -f backend=<kvm-x86|soft-x86|soft-a64> \
+#     -f suite=<go|cpython|node> [-f rows=<csv>] [-f shards=<N>]
 
 on:
   workflow_dispatch:
@@ -24,6 +28,15 @@ on:
         description: Branch name or full commit SHA in this repository
         required: true
         type: string
+      backend:
+        description: Execution backend to run
+        required: true
+        default: soft-a64
+        type: choice
+        options:
+          - kvm-x86
+          - soft-x86
+          - soft-a64
       suite:
         description: Language suite to run
         required: true
@@ -43,9 +56,9 @@ on:
         default: ""
         type: string
       timeout_scale:
-        description: "Carrick timeout multiplier for soft-a64 (--local-timeout-scale; must be > 1.0)"
+        description: "Carrick timeout multiplier override (--local-timeout-scale; empty uses backend default: 1.0 for kvm-x86, 2.0 for soft-x86/soft-a64)"
         required: false
-        default: "2.0"
+        default: ""
         type: string
       debug_panic_after_rows:
         description: "Diagnostic known-answer hook: panic a shard after N streamed rows (empty disables)"
@@ -64,16 +77,20 @@ permissions:
 cache-mode: none
 
 concurrency:
-  group: soft-a64-suites-${{ github.run_id }}
+  group: language-suites-${{ inputs.backend }}-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    name: prepare (${{ inputs.suite }}, linux/arm64)
-    runs-on: ubuntu-24.04-arm
+    name: prepare (${{ inputs.backend }}, ${{ inputs.suite }})
+    runs-on: ${{ inputs.backend == 'soft-a64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     cache-mode: none
     timeout-minutes: 90
     outputs:
+      backend: ${{ steps.plan.outputs.backend }}
+      lane: ${{ steps.plan.outputs.lane }}
+      docker_platform: ${{ steps.plan.outputs.docker_platform }}
+      default_timeout_scale: ${{ steps.plan.outputs.default_timeout_scale }}
       head: ${{ steps.build.outputs.head }}
       carrick_sha256: ${{ steps.build.outputs.carrick_sha256 }}
       suite: ${{ steps.plan.outputs.suite }}
@@ -95,39 +112,47 @@ jobs:
         run: just ci-toolchain
       - name: Prepare locked Cargo cache (infrastructure)
         uses: ./.github/actions/prepare-cargo
-      - name: Build carrick, conformance harness, xtask, and production EL1 ELF
+      - name: Build carrick, conformance harness, xtask, and guest kernel image
         id: build
+        env:
+          BACKEND: ${{ inputs.backend }}
         run: |
           set -euo pipefail
-          mkdir -p soft-a64-prep/bin
+          mkdir -p suites-prep/bin
           cargo build --locked --release \
             -p carrick-cli -p carrick-conformance -p carrick-xtask \
             --no-default-features --features carrick-cli/platform-linux
-          cargo build --locked -p carrick-el1-image
-          elf=$(find target/debug/build -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -print -quit)
-          [ -n "$elf" ] || { echo "production EL1 ELF not found" >&2; exit 1; }
-          cp target/release/carrick target/release/carrick-conformance target/release/carrick-xtask soft-a64-prep/bin/
-          cp "$elf" soft-a64-prep/bin/carrick-el1
+          cp target/release/carrick target/release/carrick-conformance target/release/carrick-xtask suites-prep/bin/
+          if [ "$BACKEND" = "soft-a64" ]; then
+            cargo build --locked -p carrick-el1-image
+            elf=$(find target/debug/build -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -print -quit)
+            [ -n "$elf" ] || { echo "production EL1 ELF not found" >&2; exit 1; }
+            cp "$elf" suites-prep/bin/carrick-el1
+          fi
           head_sha=$(git rev-parse HEAD)
-          carrick_sha=$(sha256sum soft-a64-prep/bin/carrick | awk '{print $1}')
+          carrick_sha=$(sha256sum suites-prep/bin/carrick | awk '{print $1}')
           printf 'head=%s\n' "$head_sha" >> "$GITHUB_OUTPUT"
           printf 'carrick_sha256=%s\n' "$carrick_sha" >> "$GITHUB_OUTPUT"
       - name: Plan suite selection and shard matrix
         id: plan
         env:
+          BACKEND: ${{ inputs.backend }}
           SUITE: ${{ inputs.suite }}
           ROWS: ${{ inputs.rows }}
           SHARDS: ${{ inputs.shards }}
         run: |
           set -euo pipefail
-          args=(soft-a64-suites plan --suite "$SUITE" --rows "$ROWS" --rows-file soft-a64-prep/rows.txt --github-output "$GITHUB_OUTPUT")
+          args=(language-suites plan --backend "$BACKEND" --suite "$SUITE" --rows "$ROWS" --rows-file suites-prep/rows.txt --github-output "$GITHUB_OUTPUT")
           if [ -n "$SHARDS" ]; then
             args+=(--shards "$SHARDS")
           fi
-          soft-a64-prep/bin/carrick-xtask "${args[@]}"
-      - name: Build arm64 fixture, fill Docker oracle cache, and export rootfs (Docker-only phase)
+          suites-prep/bin/carrick-xtask "${args[@]}"
+      - name: Build native fixture, fill Docker oracle cache, and export image/rootfs (Docker-only phase)
         id: oracle
         env:
+          BACKEND: ${{ steps.plan.outputs.backend }}
+          LANE: ${{ steps.plan.outputs.lane }}
+          DOCKER_PLATFORM: ${{ steps.plan.outputs.docker_platform }}
           SUITE: ${{ steps.plan.outputs.suite }}
           IMAGE_TAG: ${{ steps.plan.outputs.image_tag }}
           REGISTRY_PORT: ${{ steps.plan.outputs.registry_port }}
@@ -135,11 +160,11 @@ jobs:
           EXTRA_BUILD_ARGS: ${{ steps.plan.outputs.extra_build_args }}
         run: |
           set -euo pipefail
-          cleanup() { docker rm -f soft-a64-registry >/dev/null 2>&1 || true; }
+          cleanup() { docker rm -f language-suites-registry >/dev/null 2>&1 || true; }
           trap cleanup EXIT
 
-          docker run -d --name soft-a64-registry -p "127.0.0.1:${REGISTRY_PORT}:5000" registry:2
-          build_args=(--platform linux/arm64 -t "$IMAGE_TAG")
+          docker run -d --name language-suites-registry -p "127.0.0.1:${REGISTRY_PORT}:5000" registry:2
+          build_args=(--platform "$DOCKER_PLATFORM" -t "$IMAGE_TAG")
           if [ -n "$EXTRA_BUILD_ARGS" ]; then
             # shellcheck disable=SC2206
             build_args+=($EXTRA_BUILD_ARGS)
@@ -148,41 +173,50 @@ jobs:
           docker push "$IMAGE_TAG"
           image_pin=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE_TAG")
           [ -n "$image_pin" ] || { echo "failed to resolve pushed digest for $IMAGE_TAG" >&2; exit 1; }
-          printf '"%s" = "%s"\n' "$IMAGE_TAG" "$image_pin" > soft-a64-prep/suiteboard-images.toml
+          printf '"%s" = "%s"\n' "$IMAGE_TAG" "$image_pin" > suites-prep/suiteboard-images.toml
           printf 'image_pin=%s\n' "$image_pin" >> "$GITHUB_OUTPUT"
 
-          cp scripts/conformance/oracle-cache.jsonl soft-a64-prep/oracle-cache.jsonl
+          cp scripts/conformance/oracle-cache.jsonl suites-prep/oracle-cache.jsonl
           suite_flags=()
-          if [ -s soft-a64-prep/rows.txt ]; then
+          if [ -s suites-prep/rows.txt ]; then
             while IFS= read -r row; do
               [ -n "$row" ] && suite_flags+=(--suite "$row")
-            done < soft-a64-prep/rows.txt
+            done < suites-prep/rows.txt
           fi
-          soft-a64-prep/bin/carrick-conformance \
-            --lane soft-a64 \
+          suites-prep/bin/carrick-conformance \
+            --lane "$LANE" \
             --tier full \
-            --suiteboard-images soft-a64-prep/suiteboard-images.toml \
-            --oracle-cache soft-a64-prep/oracle-cache.jsonl \
+            --suiteboard-images suites-prep/suiteboard-images.toml \
+            --oracle-cache suites-prep/oracle-cache.jsonl \
             --oracle-fill \
             --oracle-fill-profile suiteboard \
             --ecosystem "$SUITE" \
             "${suite_flags[@]}"
 
-          CARRICK_INSECURE_REGISTRIES="localhost:${REGISTRY_PORT}" \
-            soft-a64-prep/bin/carrick rootfs export "$image_pin" --platform linux/arm64 \
-            > soft-a64-prep/rootfs-meta.json
-          root_dir=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["root"])' soft-a64-prep/rootfs-meta.json)
-          sudo tar -C "$root_dir" -cf - . | gzip -1 > soft-a64-prep/rootfs.tar.gz
+          if [ "$BACKEND" = "soft-a64" ]; then
+            CARRICK_INSECURE_REGISTRIES="localhost:${REGISTRY_PORT}" \
+              suites-prep/bin/carrick rootfs export "$image_pin" --platform "$DOCKER_PLATFORM" \
+              > suites-prep/rootfs-meta.json
+            root_dir=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["root"])' suites-prep/rootfs-meta.json)
+            sudo tar -C "$root_dir" -cf - . | gzip -1 > suites-prep/rootfs.tar.gz
+          else
+            carrick_home="$RUNNER_TEMP/carrick-home"
+            mkdir -p "$carrick_home"
+            CARRICK_HOME="$carrick_home" \
+              CARRICK_INSECURE_REGISTRIES="localhost:${REGISTRY_PORT}" \
+              suites-prep/bin/carrick pull --platform "$DOCKER_PLATFORM" "$image_pin"
+            tar -C "$carrick_home" -cf - . | gzip -1 > suites-prep/carrick-home.tar.gz
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: soft-a64-suites-prep-${{ github.run_id }}
-          path: soft-a64-prep
+          name: language-suites-prep-${{ github.run_id }}
+          path: suites-prep
           retention-days: 1
 
   shard:
-    name: shard ${{ matrix.shard }}/${{ needs.prepare.outputs.shard_count }} (${{ needs.prepare.outputs.suite }})
+    name: shard ${{ matrix.shard }}/${{ needs.prepare.outputs.shard_count }} (${{ needs.prepare.outputs.backend }}, ${{ needs.prepare.outputs.suite }})
     needs: prepare
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ needs.prepare.outputs.backend == 'soft-a64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     cache-mode: none
     timeout-minutes: 180
     strategy:
@@ -196,47 +230,75 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: soft-a64-suites-prep-${{ github.run_id }}
-          path: soft-a64-prep
-      - name: Run soft AArch64 shard (Carrick-only, zero Docker)
+          name: language-suites-prep-${{ github.run_id }}
+          path: suites-prep
+      - name: Enable hosted /dev/kvm access (kvm-x86 only)
+        if: ${{ needs.prepare.outputs.backend == 'kvm-x86' }}
+        run: |
+          set -euo pipefail
+          [[ -c /dev/kvm ]] || { echo "/dev/kvm is missing or not a character device" >&2; exit 75; }
+          printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=15
+          python3 -c "import os; os.close(os.open('/dev/kvm', os.O_RDWR))"
+      - name: Run shard (Carrick-only, zero Docker)
         env:
+          BACKEND: ${{ needs.prepare.outputs.backend }}
+          LANE: ${{ needs.prepare.outputs.lane }}
           SUITE: ${{ needs.prepare.outputs.suite }}
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ needs.prepare.outputs.shard_count }}
           IMAGE_PIN: ${{ needs.prepare.outputs.image_pin }}
           TIMEOUT_SCALE: ${{ inputs.timeout_scale }}
+          DEFAULT_TIMEOUT_SCALE: ${{ needs.prepare.outputs.default_timeout_scale }}
           CARRICK_CONFORMANCE_DEBUG_PANIC_AFTER_ROWS: ${{ inputs.debug_panic_after_rows }}
         run: |
           set -euo pipefail
-          chmod +x soft-a64-prep/bin/*
-          root_dir="$RUNNER_TEMP/soft-rootfs"
-          mkdir -p "$root_dir" shard-out
-          sudo tar -C "$root_dir" -xzf soft-a64-prep/rootfs.tar.gz
-          soft-a64-prep/bin/carrick-xtask soft-a64-suites write-rootfs-map \
-            --image-pin "$IMAGE_PIN" \
-            --meta soft-a64-prep/rootfs-meta.json \
-            --root-dir "$root_dir" \
-            --out soft-a64-prep/rootfs-map.json
+          chmod +x suites-prep/bin/*
+          mkdir -p shard-out
 
-          suite_flags=()
-          if [ -s soft-a64-prep/rows.txt ]; then
-            while IFS= read -r row; do
-              [ -n "$row" ] && suite_flags+=(--suite "$row")
-            done < soft-a64-prep/rows.txt
+          extra_conformance_flags=()
+          if [ "$BACKEND" = "soft-a64" ]; then
+            root_dir="$RUNNER_TEMP/soft-rootfs"
+            mkdir -p "$root_dir"
+            sudo tar -C "$root_dir" -xzf suites-prep/rootfs.tar.gz
+            suites-prep/bin/carrick-xtask language-suites write-rootfs-map \
+              --image-pin "$IMAGE_PIN" \
+              --meta suites-prep/rootfs-meta.json \
+              --root-dir "$root_dir" \
+              --out suites-prep/rootfs-map.json
+            extra_conformance_flags+=(
+              --el1-elf suites-prep/bin/carrick-el1
+              --soft-rootfs-map suites-prep/rootfs-map.json
+            )
+          else
+            carrick_home="$RUNNER_TEMP/carrick-home"
+            mkdir -p "$carrick_home"
+            tar -C "$carrick_home" -xzf suites-prep/carrick-home.tar.gz
+            export CARRICK_HOME="$carrick_home"
           fi
 
+          suite_flags=()
+          if [ -s suites-prep/rows.txt ]; then
+            while IFS= read -r row; do
+              [ -n "$row" ] && suite_flags+=(--suite "$row")
+            done < suites-prep/rows.txt
+          fi
+
+          effective_timeout_scale="${TIMEOUT_SCALE:-$DEFAULT_TIMEOUT_SCALE}"
           out_jsonl="shard-out/shard-${SHARD}.jsonl"
           sentinel="shard-out/shard-${SHARD}.sentinel.json"
           status=0
-          soft-a64-prep/bin/carrick-conformance \
-            --lane soft-a64 \
-            --local-timeout-scale "$TIMEOUT_SCALE" \
-            --carrick-bin soft-a64-prep/bin/carrick \
-            --el1-elf soft-a64-prep/bin/carrick-el1 \
-            --soft-rootfs-map soft-a64-prep/rootfs-map.json \
+          suites-prep/bin/carrick-conformance \
+            --lane "$LANE" \
+            --local-timeout-scale "$effective_timeout_scale" \
+            --carrick-bin suites-prep/bin/carrick \
+            "${extra_conformance_flags[@]}" \
             --tier full \
-            --suiteboard-images soft-a64-prep/suiteboard-images.toml \
-            --oracle-cache soft-a64-prep/oracle-cache.jsonl \
+            --suiteboard-images suites-prep/suiteboard-images.toml \
+            --oracle-cache suites-prep/oracle-cache.jsonl \
             --workers 1 \
             --cpython-workers 1 \
             --no-image-refresh \
@@ -258,29 +320,30 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
-          name: soft-a64-suites-shard-${{ github.run_id }}-${{ matrix.shard }}
+          name: language-suites-shard-${{ github.run_id }}-${{ matrix.shard }}
           path: shard-out
           retention-days: 3
 
   merge:
-    name: merge & render table (${{ needs.prepare.outputs.suite }})
+    name: merge & render table (${{ needs.prepare.outputs.backend }}, ${{ needs.prepare.outputs.suite }})
     needs: [prepare, shard]
     if: ${{ always() && needs.prepare.result == 'success' }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ needs.prepare.outputs.backend == 'soft-a64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     cache-mode: none
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: soft-a64-suites-prep-${{ github.run_id }}
-          path: soft-a64-prep
+          name: language-suites-prep-${{ github.run_id }}
+          path: suites-prep
       - uses: actions/download-artifact@v4
         with:
-          pattern: soft-a64-suites-shard-${{ github.run_id }}-*
+          pattern: language-suites-shard-${{ github.run_id }}-*
           merge-multiple: true
           path: shard-in
       - name: "Merge shards and render #3535 row table"
         env:
+          BACKEND: ${{ needs.prepare.outputs.backend }}
           SUITE: ${{ needs.prepare.outputs.suite }}
           SHARD_COUNT: ${{ needs.prepare.outputs.shard_count }}
           HEAD: ${{ needs.prepare.outputs.head }}
@@ -290,7 +353,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          chmod +x soft-a64-prep/bin/*
+          chmod +x suites-prep/bin/*
           mkdir -p results
           shopt -s nullglob
           shard_files=(shard-in/shard-*.jsonl)
@@ -307,7 +370,7 @@ jobs:
               --jq '.jobs[] | select(.conclusion == "cancelled") | .name | capture("^shard (?<i>[0-9]+)/[0-9]+ ") | .i'
           )
           merge_status=0
-          soft-a64-prep/bin/carrick-conformance \
+          suites-prep/bin/carrick-conformance \
             --allow-partial-shards \
             "${cancelled_flags[@]}" \
             --merge-shards "${shard_files[@]}" \
@@ -319,7 +382,8 @@ jobs:
             echo "shard merge failed to produce results/merged.jsonl (exit $merge_status)" >&2
             exit "${merge_status:-1}"
           fi
-          soft-a64-prep/bin/carrick-xtask soft-a64-suites render-table \
+          suites-prep/bin/carrick-xtask language-suites render-table \
+            --backend "$BACKEND" \
             --jsonl results/merged.jsonl \
             --suite "$SUITE" \
             --head "$HEAD" \
@@ -331,6 +395,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
-          name: soft-a64-suites-${{ needs.prepare.outputs.suite }}-results
+          name: language-suites-${{ needs.prepare.outputs.backend }}-${{ needs.prepare.outputs.suite }}-results
           path: results
           retention-days: 14
