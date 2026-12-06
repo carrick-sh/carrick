@@ -1747,14 +1747,14 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::mm_authority",
-      "owner": "carrick_runtime::vcpu_loop::continuation::quantum::HvpatchTaskBinding::cow_invalidation_observer",
+      "owner": "carrick_runtime::vcpu_loop::executor::carrier::aarch64::Aarch64LoadIdentity::cow_invalidation_observer",
       "lane": "shared",
       "ceiling": 1
     },
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:hvpatch::mm_authority",
-      "owner": "carrick_runtime::vcpu_loop::continuation::quantum::HvpatchTaskBinding::service_pending_cow_invalidation",
+      "owner": "carrick_runtime::vcpu_loop::executor::carrier::aarch64::Aarch64LoadIdentity::service_pending_cow_invalidation",
       "lane": "shared",
       "ceiling": 1
     },
