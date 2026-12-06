@@ -498,7 +498,7 @@ pub(super) struct Prepared {
     address: Mm,
 }
 pub(super) struct Born {
-    prepared: Prepared,
+    prepared: Box<Prepared>,
     child_task: u64,
     child_execution: u64,
     child_entry_task: carrick_core_abi::EntryTaskKey,
@@ -599,8 +599,12 @@ impl Service {
         count: ForkCensus,
         child_mm: MmGeneration,
         fork_intent: &mut carrick_sched_core::ForkIntentSlot,
-    ) -> Result<(UnpublishedEl1Child<X86Mmu>, Mm), NativeProcessError> {
-        let abandon = |error| abandon_loan(&loan, None, error);
+    ) -> Result<
+        Box<Prepared>,
+        carrick_el1_linux::native_process_runtime::PrepareMmError<Box<Prepared>>,
+    > {
+        use carrick_el1_linux::native_process_runtime::{FallibleBox, PrepareMmError};
+        let abandon = |error| PrepareMmError::Refused(abandon_loan(&loan, None, error));
         let parent_page = self
             .task
             .lifecycle_refs()
@@ -629,6 +633,13 @@ impl Service {
                     NativeForkCause::SpacesFull,
                 ))
             })?;
+        let boxed_prepared = match FallibleBox::try_reserve() {
+            Ok(slot) => slot,
+            Err(_) => {
+                owner.spaces.free(index);
+                return Err(abandon(NativeProcessError::Exhausted));
+            }
+        };
         // Every refusal before the child is published releases the root and
         // the index together (#2919 review P0-1).
         let child_space =
@@ -666,7 +677,7 @@ impl Service {
         // Sampled before publish locks the roots: a node bank demand names
         // the capacity it found too small (#3085).
         let nodes = owner.roots.node_capacity();
-        let mut child = match owner.prepare_and_publish_loaned_fork_with_intent(
+        let child = match owner.prepare_and_publish_loaned_fork_with_intent(
             loan.request,
             scratch,
             live,
@@ -681,8 +692,14 @@ impl Service {
             Err(carrick_el1_linux::mm_portal::LoanedForkError::Prepare(
                 carrick_core::mm::transaction::MmError::CowUnsettled,
             )) => {
-                let refusal = free(child_space, NativeProcessError::Busy);
-                return Err(self.settle_parent_cow(owner, cow, loan.request, refusal));
+                ClosedChildSpace::release(child_space);
+                let refusal = abandon_loan(&loan, None, NativeProcessError::Busy);
+                return Err(PrepareMmError::Refused(self.settle_parent_cow(
+                    owner,
+                    cow,
+                    loan.request,
+                    refusal,
+                )));
             }
             Err(carrick_el1_linux::mm_portal::LoanedForkError::Prepare(e)) => {
                 return Err(free(child_space, refused(NativeForkStage::Prepare, e)));
@@ -695,9 +712,9 @@ impl Service {
                 // itself failed: the parent may still link a loaned page, so
                 // the loan stays pending rather than be scrubbed or reused.
                 if matches!(e, carrick_core::mm::transaction::MmError::Core) {
-                    return Err(NativeProcessError::Quarantined);
+                    return Err(PrepareMmError::Refused(NativeProcessError::Quarantined));
                 }
-                return Err(match refused_publish(e, nodes) {
+                return Err(PrepareMmError::Refused(match refused_publish(e, nodes) {
                     PublishRefusal::Refused(error) => abandon_loan(&loan, Some(live), error),
                     // The bank is supplied with the loan returned and no
                     // MM guard held; the fork then reruns against it.
@@ -722,7 +739,7 @@ impl Service {
                         }
                         Err(error) => error,
                     },
-                });
+                }));
             }
         };
         custody.extend(
@@ -732,10 +749,31 @@ impl Service {
                 .copied()
                 .map(PortalForkCustody::words),
         );
-        let abort_published = |child: &mut UnpublishedEl1Child<X86Mmu>, err: NativeProcessError| {
-            abort_child(owner, self.worker(), child, live, &loan)
-                .map_or(NativeProcessError::Quarantined, |()| err)
+        let address = AddressContext {
+            mm: child_mm,
+            root,
+            generation: ContextGeneration::new(child.completion().child.incarnation()),
         };
+        let prepared = boxed_prepared.put(Prepared {
+            loan,
+            child,
+            address,
+        });
+        let abort_published =
+            |mut prepared: Box<Prepared>, err: NativeProcessError| match abort_child(
+                owner,
+                self.worker(),
+                &mut prepared.child,
+                live,
+                &prepared.loan,
+            ) {
+                Ok(()) => PrepareMmError::Refused(err),
+                Err(abort_err) if abort_err.failure().is_err() => PrepareMmError::OwedAbort {
+                    contention: abort_err,
+                    prepared,
+                },
+                Err(_) => PrepareMmError::Refused(NativeProcessError::Quarantined),
+            };
         // The parent root is published fork-pending and write-protected
         // from here until the commit; no graph or registry lock is held. The
         // hold is before the carrier revalidates the inherited frames, the
@@ -745,26 +783,26 @@ impl Service {
         #[cfg(feature = "test-support")]
         crate::test_support::hold_armed_fork_commit();
         let Some(mut reserve) = ForkStockSettlement::reserve(
-            loan,
-            child.completion(),
+            prepared.loan,
+            prepared.child.completion(),
             KernelVa::new(custody.as_ptr() as u64),
             custody.len() as u64,
         ) else {
-            return Err(abort_published(&mut child, NativeProcessError::Stale));
+            return Err(abort_published(prepared, NativeProcessError::Stale));
         };
         // SAFETY: exact completion and original four-word custody records remain
         // owned across the stopped crossing; graph and MM editors were released.
         unsafe {
             core::arch::asm!("out dx, eax", in("dx") FORK_STOCK_PORT, in("rax") &raw mut reserve, options(nostack));
         }
-        match reserve.take(loan) {
+        match reserve.take(prepared.loan) {
             Some(Ok(())) => {}
             Some(Err(carrick_el1_abi::ForkStockRefusal::Residency)) => {
                 // The carrier published nothing for this fork. Abort the
                 // child first: growth must hold no MM editor or loan.
-                let aborted = abort_published(&mut child, NativeProcessError::Busy);
-                if aborted != NativeProcessError::Busy {
-                    return Err(aborted);
+                match abort_published(prepared, NativeProcessError::Busy) {
+                    PrepareMmError::Refused(NativeProcessError::Busy) => {}
+                    other => return Err(other),
                 }
                 // Observed before the growth: the wake for a held segment
                 // window it meets (#3085).
@@ -773,31 +811,30 @@ impl Service {
                     loan.request.operation.incarnation,
                     self.worker(),
                 );
-                return Err(match owner.metadata_waiters(self.worker()) {
-                    Ok(waiters) => grow_fork_residency(metadata, &waiters),
-                    Err(_) => NativeProcessError::Stale,
-                });
+                return Err(PrepareMmError::Refused(
+                    match owner.metadata_waiters(self.worker()) {
+                        Ok(waiters) => grow_fork_residency(metadata, &waiters),
+                        Err(_) => NativeProcessError::Stale,
+                    },
+                ));
             }
             // Every other typed reply answers as its stage names it (#3231):
             // a capacity limit EAGAIN, carrier memory ENOMEM, inventory
             // "not now", stale or invalid custody as such.
             Some(Err(reply)) => {
                 return Err(abort_published(
-                    &mut child,
+                    prepared,
                     refused(
                         NativeForkStage::Reserve,
                         NativeForkCause::StockReservation(reply),
                     ),
                 ));
             }
-            None => return Err(abort_published(&mut child, NativeProcessError::Quarantined)),
+            None => {
+                return Err(abort_published(prepared, NativeProcessError::Quarantined));
+            }
         }
-        let address = AddressContext {
-            mm: child_mm,
-            root,
-            generation: ContextGeneration::new(child.completion().child.incarnation()),
-        };
-        Ok((child, address))
+        Ok(prepared)
     }
 }
 
@@ -946,7 +983,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         Some((venue.region, carrick_el1_abi::ipc_table_map_guest()))
     }
     type Mm = Mm;
-    type PreparedMm = Prepared;
+    type PreparedMm = Box<Prepared>;
     type Born = Box<Born>;
     fn prepare_exec_successor_slot(
         &self,
@@ -1183,9 +1220,13 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         words: &ParkedContextWords,
         child_mm: MmGeneration,
         fork_intent: &mut carrick_sched_core::ForkIntentSlot,
-    ) -> Result<Prepared, NativeProcessError> {
+    ) -> Result<
+        Box<Prepared>,
+        carrick_el1_linux::native_process_runtime::PrepareMmError<Box<Prepared>>,
+    > {
+        use carrick_el1_linux::native_process_runtime::PrepareMmError;
         if !words.authenticates(*parent) {
-            return Err(NativeProcessError::Stale);
+            return Err(PrepareMmError::Refused(NativeProcessError::Stale));
         }
         // The caller's birth reservation is held from here until publication.
         #[cfg(feature = "test-support")]
@@ -1235,7 +1276,9 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
                 .root_for(handle, self.worker())
                 .map_err(|e| refused(NativeForkStage::ParentRoot, e))?;
             if !root.fork_ready() {
-                return Err(busy(NativeForkStage::ParentForkReady));
+                return Err(PrepareMmError::Refused(busy(
+                    NativeForkStage::ParentForkReady,
+                )));
             }
             let mut full = false;
             root.observe_mappings(&mut |mapping| {
@@ -1247,7 +1290,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             })
             .map_err(|e| refused(NativeForkStage::ObserveMappings, e))?;
             if full {
-                return Err(NativeProcessError::Exhausted);
+                return Err(PrepareMmError::Refused(NativeProcessError::Exhausted));
             }
             let operation = PortalOperation {
                 carrier: owner.carrier,
@@ -1327,7 +1370,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         if loan.lifecycle.page.raw() == self.task.metadata.lifecycle_page.load(Ordering::Acquire) {
             fatal();
         }
-        let (child, address) = self.prepare_loaned(
+        self.prepare_loaned(
             &owner,
             loan,
             &live,
@@ -1336,27 +1379,22 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             count,
             child_mm,
             fork_intent,
-        )?;
-        Ok(Prepared {
-            loan,
-            child,
-            address,
-        })
+        )
     }
-    fn prepared_mm(&self, p: &Prepared) -> Mm {
+    fn prepared_mm(&self, p: &Box<Prepared>) -> Mm {
         p.address
     }
-    fn prepared_context(&self, p: &Prepared) -> Mm {
+    fn prepared_context(&self, p: &Box<Prepared>) -> Mm {
         p.address
     }
     fn fork_child_context(
         &self,
         parent: ParkedContextWords,
-        prepared: &Prepared,
+        prepared: &Box<Prepared>,
     ) -> ParkedContextWords {
         parent.fork_child(prepared.address)
     }
-    fn child_lifecycle(&self, p: &Prepared) -> NativeLifecycleResources<'static> {
+    fn child_lifecycle(&self, p: &Box<Prepared>) -> NativeLifecycleResources<'static> {
         // SAFETY: physical loan retains exclusive, fresh supervisor metadata
         // mapped into both roots; runtime alone issues shared birth entries.
         unsafe {
@@ -1369,16 +1407,19 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             }
         }
     }
-    fn commit_mm(&mut self, p: Prepared) -> Result<Box<Born>, (NativeProcessError, Prepared)> {
+    fn commit_mm(
+        &mut self,
+        p: Box<Prepared>,
+    ) -> Result<Box<Born>, (NativeProcessError, Box<Prepared>)> {
         Err((NativeProcessError::Invalid, p))
     }
     fn commit_child(
         &mut self,
-        mut p: Prepared,
+        mut p: Box<Prepared>,
         child_task: core::num::NonZeroU64,
         child_execution: core::num::NonZeroU64,
         child_entry_task: carrick_core_abi::EntryTaskKey,
-    ) -> Result<Box<Born>, (NativeProcessError, Prepared)> {
+    ) -> Result<Box<Born>, (NativeProcessError, Box<Prepared>)> {
         let result = portal()
             .map_err(NativeProcessError::from)
             .and_then(|owner| {
@@ -1416,7 +1457,10 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             Err(e) => Err((e, p)),
         }
     }
-    fn abort_mm(&mut self, mut p: Prepared) -> Result<(), (NativeProcessError, Prepared)> {
+    fn abort_mm(
+        &mut self,
+        mut p: Box<Prepared>,
+    ) -> Result<(), (NativeProcessError, Box<Prepared>)> {
         let result = portal()
             .map_err(NativeProcessError::from)
             .and_then(|owner| {
@@ -1424,7 +1468,18 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
                 // a later call than the fork that prepared the child.
                 let parent = p.child.completion().request.operation.mm;
                 let words = anonymous::live_words(parent).ok_or(NativeProcessError::Stale)?;
-                abort_child(&owner, self.worker(), &mut p.child, &words, &p.loan)
+                #[cfg(feature = "test-support")]
+                let held_editor =
+                    crate::test_support::hold_fork_abort_editor(&owner, self.worker(), parent);
+                let aborted = abort_child(&owner, self.worker(), &mut p.child, &words, &p.loan);
+                #[cfg(feature = "test-support")]
+                if let Some(editor) = held_editor {
+                    drop(editor);
+                    if aborted.as_ref().is_err_and(|e| e.failure().is_err()) {
+                        crate::test_support::record_fork_root_refusal();
+                    }
+                }
+                aborted
             });
         match result {
             Ok(()) => Ok(()),
@@ -1498,7 +1553,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             .counter()
             .map_err(|_| NativeFailure::Unsupported)
     }
-    fn quarantine_prepared(&mut self, p: Prepared) {
+    fn quarantine_prepared(&mut self, p: Box<Prepared>) {
         core::mem::forget(p);
         fatal();
     }
@@ -1511,7 +1566,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
     }
     fn quarantine_fork(
         &mut self,
-        p: NativeForkPreparation<'static, Mm, Prepared, ParkedContextWords>,
+        p: NativeForkPreparation<'static, Mm, Box<Prepared>, ParkedContextWords>,
     ) {
         core::mem::forget(p);
         fatal();

@@ -996,7 +996,7 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
         words: &C,
         child: MmGeneration,
         fork_intent: &mut carrick_sched_core::ForkIntentSlot,
-    ) -> Result<Self::PreparedMm, NativeProcessError>;
+    ) -> Result<Self::PreparedMm, PrepareMmError<Self::PreparedMm>>;
     /// The live cwd and root of the host-served root, read once for a child
     /// the root is forking (the #1393(a) `RootOnly` seed). A venue without
     /// the seed crossing fails closed: the child's cwd is unknown and its
@@ -1677,11 +1677,70 @@ pub struct NativeResources<'a, M, C: ProcessContext> {
     owed_fork_abort: Option<OwedForkAbort>,
 }
 
+/// Refusal from [`NativeProcessService::prepare_mm`].
+///
+/// `OwedAbort` carries an already-published child whose post-publish abort
+/// met contention ("not now", #3250): the neutral runtime stores `prepared`
+/// as the parent's owed fork abort and returns `contention` so the fork
+/// reruns and aborts it first, never quarantining it.
+#[derive(Debug)]
+pub enum PrepareMmError<P> {
+    Refused(NativeProcessError),
+    OwedAbort {
+        contention: NativeProcessError,
+        prepared: P,
+    },
+}
+
+impl<P> From<NativeProcessError> for PrepareMmError<P> {
+    fn from(error: NativeProcessError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl<P> From<NativeFailure> for PrepareMmError<P> {
+    fn from(error: NativeFailure) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
+#[cfg(test)]
+impl<P> PrepareMmError<P> {
+    pub(crate) fn into_refused(self) -> NativeProcessError {
+        match self {
+            Self::Refused(error) => error,
+            Self::OwedAbort { contention, .. } => {
+                panic!("expected PrepareMmError::Refused, got OwedAbort({contention:?})")
+            }
+        }
+    }
+}
+
 /// A prepared fork child whose abort met contention (#3250), owed by its
 /// parent process. The neutral runtime hosts more than one service type, so
 /// the prepared child is held as `Any`; `NativeProcessEntry::run_owed_fork_abort`
 /// downcasts it to the running service's `PreparedMm`, and a foreign type or
 /// another parent is a broken invariant (fatal), never an errno.
+///
+/// Only the neutral runtime builds or opens an [`OwedForkAbort`]; another
+/// crate cannot construct one:
+///
+/// ```compile_fail,E0451
+/// use carrick_el1_linux::native_process_runtime::OwedForkAbort;
+/// let _ = OwedForkAbort {
+///     parent: todo!(),
+///     prepared: Box::new(0u8),
+/// };
+/// ```
+///
+/// nor read its fields:
+///
+/// ```compile_fail,E0616
+/// use carrick_el1_linux::native_process_runtime::OwedForkAbort;
+/// fn inspect(owed: OwedForkAbort) {
+///     let _ = owed.parent;
+/// }
+/// ```
 pub struct OwedForkAbort {
     parent: TaskKey,
     prepared: Box<dyn core::any::Any + Send>,
@@ -10327,13 +10386,25 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             fork_intent,
         ) {
             Ok(p) => p,
-            Err(error) => {
+            Err(PrepareMmError::Refused(error)) => {
                 self.runtime
                     .graph
                     .lock()
                     .owner
                     .rollback_birth(&reservation.permit);
                 return Err(at_busy_site(NativeForkStage::PrepareService, error));
+            }
+            Err(PrepareMmError::OwedAbort {
+                contention,
+                prepared,
+            }) => {
+                self.runtime
+                    .graph
+                    .lock()
+                    .owner
+                    .rollback_birth(&reservation.permit);
+                self.store_owed_fork_abort(prepared);
+                return Err(contention);
             }
         };
         self.fork_publish(child_tid, reservation, prepared)
@@ -10353,20 +10424,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             RootFsSeed::Refused => None,
         })
     }
-    /// Abort `prepared`, a child this fork could not publish (#3250).
-    /// `None`: the abort ran, and the caller answers its own refusal.
-    /// `Some(contention)`: the abort met contention ("not now"), and this
-    /// process now owes it; the caller answers that contention, so the
-    /// syscall parks on its release and reruns, and the rerun's
-    /// [`Self::run_owed_fork_abort`] aborts first. Any other refusal is a
-    /// broken invariant: the service quarantines the child (fatal).
+    /// Record `prepared` as this process's single owed fork abort (#3250).
+    /// A second owed abort, or a missing parent row, is a broken invariant.
     #[inline(never)]
-    fn abort_unpublished(&mut self, prepared: S::PreparedMm) -> Option<NativeProcessError> {
-        let (error, prepared) = self.service.abort_mm(prepared).err()?;
-        if error.failure().is_ok() {
-            self.service.quarantine_prepared(prepared);
-            return None;
-        }
+    fn store_owed_fork_abort(&mut self, prepared: S::PreparedMm) {
         let owed = OwedForkAbort::owe(self.key, prepared);
         let refused = {
             let mut graph = self.runtime.graph.lock();
@@ -10388,13 +10449,29 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if let Some(owed) = refused {
             self.quarantine_owed(owed);
         }
+    }
+    /// Abort `prepared`, a child this fork could not publish (#3250).
+    /// `None`: the abort ran, and the caller answers its own refusal.
+    /// `Some(contention)`: the abort met contention ("not now"), and this
+    /// process now owes it; the caller answers that contention, so the
+    /// syscall parks on its release and reruns, and the rerun's
+    /// [`Self::run_owed_fork_abort`] aborts first. Any other refusal is a
+    /// broken invariant: the service quarantines the child (fatal).
+    #[inline(never)]
+    fn abort_unpublished(&mut self, prepared: S::PreparedMm) -> Option<NativeProcessError> {
+        let (error, prepared) = self.service.abort_mm(prepared).err()?;
+        if error.failure().is_ok() {
+            self.service.quarantine_prepared(prepared);
+            return None;
+        }
+        self.store_owed_fork_abort(prepared);
         Some(error)
     }
     /// Run the abort this process owes, if any (#3250), exactly once, on
     /// whichever CPU this entry runs. Contention puts it back and answers
     /// "not now"; the rerun tries again.
     #[inline(never)]
-    fn run_owed_fork_abort(&mut self) -> Result<(), NativeProcessError> {
+    pub(super) fn run_owed_fork_abort(&mut self) -> Result<(), NativeProcessError> {
         let owed = {
             let mut graph = self.runtime.graph.lock();
             let Ok(row) = graph.owner.task_mut(self.key) else {
@@ -10724,9 +10801,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Ok(fs) => fs,
                 Err(error) => {
                     self.runtime.graph.lock().owner.rollback_birth(&permit);
-                    if let Err((_, p)) = self.service.abort_mm(prepared) {
-                        self.service.quarantine_prepared(p)
-                    };
+                    if let Some(not_now) = self.abort_unpublished(prepared) {
+                        return Err(not_now);
+                    }
                     return Err(error);
                 }
             },
@@ -10874,7 +10951,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .map_err(|_| NativeProcessError::Stale)?;
             let member = retain_member_control(control)?;
             let pending = carrick_el1_abi::NativePendingCustody::try_admit(member.clone())
-                .map_err(|_| NativeProcessError::Busy)?;
+                .map_err(|_| NativeProcessError::Stale)?;
             let expected = carrick_core::terminal::ThreadBirthIdentity::from_parts(
                 carrick_core_abi::EntryTaskKey::from_raw(child_key.id.raw() as u64),
                 carrick_core_abi::entry::BirthSerial::of_task(child_key.serial),
@@ -20896,7 +20973,7 @@ mod tests {
             _: &ParkedContextWords,
             child: MmGeneration,
             _: &mut carrick_sched_core::ForkIntentSlot,
-        ) -> Result<Self::PreparedMm, NativeProcessError> {
+        ) -> Result<Self::PreparedMm, PrepareMmError<Self::PreparedMm>> {
             assert!(
                 !self.loan_in_flight,
                 "refusing loan: previous loan is still pending on this vCPU"

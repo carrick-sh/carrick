@@ -4818,6 +4818,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(self.cancel_refused_exec(receipt, pending.claim));
             }
         };
+        let sole_member = {
+            let graph = self.runtime.graph.lock();
+            graph
+                .owner
+                .task(self.key)
+                .is_ok_and(|row| row.native().resources().members.len() == 1)
+        };
+        if !sole_member {
+            return Ok(self.cancel_refused_exec(receipt, pending.claim));
+        }
+        // #3250: every sibling has retired, so an owed fork abort from a
+        // drained sibling must settle against the predecessor MM while it is
+        // still live, before exec replaces it.
+        if self.run_owed_fork_abort().is_err() {
+            return Ok(self.cancel_refused_exec(receipt, pending.claim));
+        }
         let prepared_fds = {
             let graph = self.runtime.graph.lock();
             let resources = match graph.owner.task(self.key) {

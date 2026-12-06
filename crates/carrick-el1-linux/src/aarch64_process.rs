@@ -1153,7 +1153,12 @@ pub struct Prepared {
     /// The parent's address context: the MM whose tables the abort restores.
     pub parent: Mm,
     pub address: Mm,
-    pub admitted: Box<AdmittedCustodyToken>,
+    /// Closed child space index in the zone's space table; freed on abort
+    /// whether or not the carrier's reserve crossing succeeded (#3250).
+    pub index: carrick_sched_core::SpaceIndex,
+    /// Present once `AdmittedCustodyToken::reserve` succeeded; `None` only
+    /// when reserve refused and its post-publish abort met contention (#3250).
+    pub admitted: Option<Box<AdmittedCustodyToken>>,
 }
 
 impl core::fmt::Debug for Prepared {
@@ -1162,6 +1167,7 @@ impl core::fmt::Debug for Prepared {
             .field("loan", &self.loan)
             .field("parent", &self.parent)
             .field("address", &self.address)
+            .field("index", &self.index)
             .field("admitted", &self.admitted)
             .finish()
     }
@@ -2060,6 +2066,61 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
         ))
     }
 
+    /// Reserve carrier custody for an already-published child, or abort it
+    /// (keeping it owed on contention, #3250). Out-of-line to stay within the
+    /// EL1 individual-frame budget for `prepare_mm`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_prepared(
+        &self,
+        owner: &Portal<'_>,
+        live: &PreparedWords<'a>,
+        mut prepared: Box<Prepared>,
+        custody: &[PortalForkCustody],
+    ) -> Result<Box<Prepared>, super::native_process_runtime::PrepareMmError<Box<Prepared>>> {
+        use super::native_process_runtime::PrepareMmError;
+        let loan = prepared.loan;
+        let index = prepared.index;
+        let completion = prepared.child.completion();
+        match AdmittedCustodyToken::reserve(
+            &self.crossing,
+            self.worker(),
+            loan,
+            completion,
+            custody,
+            index,
+        ) {
+            Ok(admitted) => {
+                prepared.admitted = Some(admitted);
+                Ok(prepared)
+            }
+            Err(e) => {
+                if let Err(abort_err) = prepared.child.abort(owner, &**live, self.worker()) {
+                    let abort_err = refused(NativeForkStage::Abort, abort_err);
+                    if abort_err.failure().is_err() {
+                        return Err(PrepareMmError::OwedAbort {
+                            contention: abort_err,
+                            prepared,
+                        });
+                    }
+                    return Err(PrepareMmError::Refused(
+                        NativeProcessError::ServiceQuarantined(
+                            NativeServiceQuarantine::ForkReserveAbort,
+                        ),
+                    ));
+                }
+                owner.spaces.free(index);
+                Err(PrepareMmError::Refused(abandon_loan(
+                    &self.crossing,
+                    self.worker(),
+                    &loan,
+                    Some(&**live),
+                    e,
+                )))
+            }
+        }
+    }
+
     /// This call's live descriptor words for `parent`'s tables: the words
     /// the service was built with, or the hardware TTBR0's current-MM
     /// window. A fork prepares with them and an owed abort, maybe in a later
@@ -2459,9 +2520,11 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         words: &Aarch64ParkedContext,
         child_mm: MmGeneration,
         fork_intent: &mut carrick_sched_core::ForkIntentSlot,
-    ) -> Result<Self::PreparedMm, NativeProcessError> {
+    ) -> Result<Self::PreparedMm, super::native_process_runtime::PrepareMmError<Self::PreparedMm>>
+    {
+        use super::native_process_runtime::PrepareMmError;
         if !words.authenticates(*parent) {
-            return Err(NativeProcessError::Stale);
+            return Err(PrepareMmError::Refused(NativeProcessError::Stale));
         }
         let owner = self.portal()?;
         // As on x86, a refused drain keeps its entry queued for the next
@@ -2498,9 +2561,9 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 .root_for(handle, self.worker())
                 .map_err(|e| refused(NativeForkStage::ParentRoot, e))?;
             if !root.fork_ready() {
-                return Err(super::native_fork_refusal::busy(
+                return Err(PrepareMmError::Refused(super::native_fork_refusal::busy(
                     NativeForkStage::ParentForkReady,
-                ));
+                )));
             }
             let mut full = false;
             root.observe_mappings(&mut |mapping| {
@@ -2512,7 +2575,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             })
             .map_err(|e| refused(NativeForkStage::ObserveMappings, e))?;
             if full {
-                return Err(NativeProcessError::Exhausted);
+                return Err(PrepareMmError::Refused(NativeProcessError::Exhausted));
             }
             let operation = PortalOperation {
                 carrier: owner.carrier,
@@ -2573,10 +2636,10 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 crossed?;
                 loan
             }
-            Some(Err(_)) => return Err(NativeProcessError::Exhausted),
+            Some(Err(_)) => return Err(PrepareMmError::Refused(NativeProcessError::Exhausted)),
             None => {
                 crossed?;
-                return Err(NativeProcessError::Stale);
+                return Err(PrepareMmError::Refused(NativeProcessError::Stale));
             }
         };
         // The carrier loaned this task's own live lifecycle record: a carrier
@@ -2617,24 +2680,35 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                     .reset_for_host_birth(carrick_el1_abi::BlockedMask(0))
                     .is_err()
                 {
-                    return Err(abandon_loan(
+                    return Err(PrepareMmError::Refused(abandon_loan(
                         &self.crossing,
                         self.worker(),
                         &loan,
                         None,
                         NativeProcessError::Stale,
-                    ));
+                    )));
                 }
             }
         }
         let Some(asid) = loan.asid else {
-            return Err(abandon_loan(
+            return Err(PrepareMmError::Refused(abandon_loan(
                 &self.crossing,
                 self.worker(),
                 &loan,
                 None,
                 NativeProcessError::Stale,
-            ));
+            )));
+        };
+        let Some(root) = RootGpa::page_aligned(FrameGpa::new(
+            loan.request.child_tables.base & AARCH64_ROOT_ADDRESS_MASK,
+        )) else {
+            return Err(PrepareMmError::Refused(abandon_loan(
+                &self.crossing,
+                self.worker(),
+                &loan,
+                None,
+                NativeProcessError::Stale,
+            )));
         };
         let ttbr0 = (u64::from(asid.raw()) << 48)
             | (loan.request.child_tables.base & AARCH64_ROOT_ADDRESS_MASK);
@@ -2642,7 +2716,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             .spaces
             .publish_closed(child_mm.raw().get(), ttbr0, ttbr0)
         else {
-            return Err(abandon_loan(
+            return Err(PrepareMmError::Refused(abandon_loan(
                 &self.crossing,
                 self.worker(),
                 &loan,
@@ -2651,19 +2725,19 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                     NativeForkStage::SpaceIndex,
                     super::native_fork_refusal::NativeForkCause::SpacesFull,
                 ),
-            ));
+            )));
         };
         let boxed_prepared = match FallibleBox::try_reserve() {
             Ok(slot) => slot,
             Err(_) => {
                 owner.spaces.free(index);
-                return Err(abandon_loan(
+                return Err(PrepareMmError::Refused(abandon_loan(
                     &self.crossing,
                     self.worker(),
                     &loan,
                     None,
                     NativeProcessError::Exhausted,
-                ));
+                )));
             }
         };
         // Every refusal before the child is published releases the root and
@@ -2677,13 +2751,13 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         ) {
             Ok(child_space) => child_space,
             Err(e) => {
-                return Err(abandon_loan(
+                return Err(PrepareMmError::Refused(abandon_loan(
                     &self.crossing,
                     self.worker(),
                     &loan,
                     None,
                     refused(NativeForkStage::PublishRoot, e),
-                ));
+                )));
             }
         };
         let scratch = match ForkScratch::bounded(
@@ -2697,13 +2771,13 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             Ok(scratch) => scratch,
             Err(e) => {
                 child_space.release();
-                return Err(abandon_loan(
+                return Err(PrepareMmError::Refused(abandon_loan(
                     &self.crossing,
                     self.worker(),
                     &loan,
                     None,
                     refused(NativeForkStage::Scratch, e),
-                ));
+                )));
             }
         };
         // A parent COW completion the carrier has not settled refuses as
@@ -2712,13 +2786,13 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             Ok(cow) => cow,
             Err(e) => {
                 child_space.release();
-                return Err(abandon_loan(
+                return Err(PrepareMmError::Refused(abandon_loan(
                     &self.crossing,
                     self.worker(),
                     &loan,
                     None,
                     refused(NativeForkStage::Prepare, e),
-                ));
+                )));
             }
         };
         let mut custody = Vec::new();
@@ -2727,7 +2801,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         // never released between prepare and publish (#3079).
         if custody.try_reserve_exact(count.custody).is_err() {
             child_space.release();
-            return Err(abandon_loan(
+            return Err(PrepareMmError::Refused(abandon_loan(
                 &self.crossing,
                 self.worker(),
                 &loan,
@@ -2736,12 +2810,12 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                     NativeForkStage::Custody,
                     super::native_fork_refusal::NativeForkCause::KernelMemory,
                 ),
-            ));
+            )));
         }
         // Sampled before publish locks the roots: a node bank demand names
         // the capacity it found too small (#3085).
         let nodes = owner.roots.node_capacity();
-        let mut child = match owner.prepare_and_publish_loaned_fork_with_intent(
+        let child = match owner.prepare_and_publish_loaned_fork_with_intent(
             loan.request,
             scratch,
             &*live,
@@ -2771,13 +2845,13 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                     Some((editor, true)) => NativeProcessError::OwnerWait(editor),
                     _ => NativeProcessError::Busy,
                 };
-                return Err(abandon_loan(
+                return Err(PrepareMmError::Refused(abandon_loan(
                     &self.crossing,
                     self.worker(),
                     &loan,
                     None,
                     error,
-                ));
+                )));
             }
             Err(super::mm_portal::LoanedForkError::Prepare(e)) => {
                 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
@@ -2810,22 +2884,24 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
                 let alias = None;
                 child_space.release();
-                return Err(abandon_loan(
+                return Err(PrepareMmError::Refused(abandon_loan(
                     &self.crossing,
                     self.worker(),
                     &loan,
                     None,
                     super::native_fork_refusal::refused_prepare(e, &loan.request, alias),
-                ));
+                )));
             }
             Err(super::mm_portal::LoanedForkError::Publish(e)) => {
                 child_space.release();
                 if matches!(e, carrick_core::mm::transaction::MmError::Core) {
-                    return Err(NativeProcessError::ServiceQuarantined(
-                        NativeServiceQuarantine::ForkPublishCore,
+                    return Err(PrepareMmError::Refused(
+                        NativeProcessError::ServiceQuarantined(
+                            NativeServiceQuarantine::ForkPublishCore,
+                        ),
                     ));
                 }
-                return Err(match refused_publish(e, nodes) {
+                return Err(PrepareMmError::Refused(match refused_publish(e, nodes) {
                     PublishRefusal::Refused(error) => {
                         abandon_loan(&self.crossing, self.worker(), &loan, Some(&*live), error)
                     }
@@ -2858,65 +2934,25 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                         }
                         unreturned => unreturned,
                     },
-                });
+                }));
             }
         };
         custody.extend_from_slice(child.custody());
         let completion = child.completion();
-        let Some(root) = RootGpa::page_aligned(FrameGpa::new(
-            loan.request.child_tables.base & AARCH64_ROOT_ADDRESS_MASK,
-        )) else {
-            if child.abort(&owner, &*live, self.worker()).is_err() {
-                return Err(NativeProcessError::ServiceQuarantined(
-                    NativeServiceQuarantine::ForkInvalidRootAbort,
-                ));
-            }
-            owner.spaces.free(index);
-            return Err(abandon_loan(
-                &self.crossing,
-                self.worker(),
-                &loan,
-                Some(&*live),
-                NativeProcessError::Stale,
-            ));
-        };
-        let admitted = match AdmittedCustodyToken::reserve(
-            &self.crossing,
-            self.worker(),
-            loan,
-            completion,
-            &custody,
-            index,
-        ) {
-            Ok(admitted) => admitted,
-            Err(e) => {
-                if child.abort(&owner, &*live, self.worker()).is_err() {
-                    return Err(NativeProcessError::ServiceQuarantined(
-                        NativeServiceQuarantine::ForkReserveAbort,
-                    ));
-                }
-                owner.spaces.free(index);
-                return Err(abandon_loan(
-                    &self.crossing,
-                    self.worker(),
-                    &loan,
-                    Some(&*live),
-                    e,
-                ));
-            }
-        };
         let address = AddressContext {
             mm: child_mm,
             root,
             generation: ContextGeneration::new(completion.child.incarnation()),
         };
-        Ok(boxed_prepared.put(Prepared {
+        let prepared = boxed_prepared.put(Prepared {
             loan,
             child,
             parent: *parent,
             address,
-            admitted,
-        }))
+            index,
+            admitted: None,
+        });
+        self.reserve_prepared(&owner, &live, prepared, &custody)
     }
 
     fn prepared_mm(&self, prepared: &Self::PreparedMm) -> Self::Mm {
@@ -2953,9 +2989,10 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                     .map_err(|e| refused(NativeForkStage::Commit, e))
             });
         match result {
-            Ok(_) => Ok(Born {
-                admitted: prepared.admitted,
-            }),
+            Ok(_) => match prepared.admitted.take() {
+                Some(admitted) => Ok(Born { admitted }),
+                None => Err((NativeProcessError::Stale, prepared)),
+            },
             Err(e) => Err((e, prepared)),
         }
     }
@@ -2991,7 +3028,7 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         if let Err(e) = prepared.child.abort(&owner, &*words, self.worker()) {
             return Err((refused(NativeForkStage::Abort, e), prepared));
         }
-        owner.spaces.free(prepared.admitted.index);
+        owner.spaces.free(prepared.index);
         if !super::fork_loan::scrub_tables(&*words, &prepared.loan) {
             return Err((
                 NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::ForkAbortScrub),
