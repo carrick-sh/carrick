@@ -33,8 +33,9 @@ pub struct BlockMemory<'a> {
     pub ram: InlineRam<'a>,
 }
 
-/// Checkpoint bound even for a path with no pending event or helper exit.
-pub const CHAIN_QUANTUM: u64 = 256;
+/// Checkpoint bound even for a path with no pending event or helper exit:
+/// the one quantum every soft CPU's chained launch shares.
+pub use carrick_softmmu::block_cache::CHAIN_QUANTUM;
 
 /// Asynchronous requests for a single run seat. A timer provider asserts the
 /// IRQ request when its deadline is reached; the dispatcher owns delivery.
