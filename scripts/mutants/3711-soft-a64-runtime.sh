@@ -5,6 +5,8 @@
 # witness covers; the venue must turn red for the stated reason.
 #   M1 carrick-runtime: LoadedOwner::admit stops comparing the thread key.
 #   M2 carrick-cli: `debug soft-run` exits 0 instead of the guest's status.
+#   M3 carrick-cli: `debug soft-run` exits 0 instead of 127/126 when the
+#      rootfs lookup refuses the command.
 set -euo pipefail
 
 if ! (git diff --quiet HEAD && git diff --cached --quiet); then
@@ -20,6 +22,7 @@ RUNTIME_FILE=crates/carrick-runtime/src/vcpu_loop/executor/carrier.rs
 RUNTIME_TEST=loaded_owner_tests::loaded_owner_rejects_wrong_lease_and_idle_peer
 CLI_FILE=crates/carrick-cli/src/debug_soft_run.rs
 CLI_TEST=soft_run_hello_exits_with_the_guest_status_and_stdout
+CLI_REFUSAL=soft_run_refuses_a_missing_command_with_127
 
 venue() {
     local tests="$1" filter="$2" log="$3"
@@ -34,9 +37,9 @@ mutate() {
     ! git diff --quiet -- "$file" || { echo "MUTANT-NO-CHANGE $file" >&2; exit 1; }
 }
 
-for row in "lib|$RUNTIME_TEST" "a64_soft_run|$CLI_TEST"; do
+for row in "lib|$RUNTIME_TEST" "a64_soft_run|$CLI_TEST" "a64_soft_run|$CLI_REFUSAL"; do
     tests="${row%%|*}" test="${row#*|}"
-    log="$LOG_DIR/baseline-$tests.log"
+    log="$LOG_DIR/baseline-${test##*::}.log"
     venue "$tests" "$test" "$log" || { echo "BASELINE-FAILED $test (log: $log)" >&2; exit 1; }
     grep -F -q "test result: ok. 1 passed" "$log" || { echo "BASELINE-RAN-NOTHING $test (log: $log)" >&2; exit 1; }
     echo "PASS baseline $test"
@@ -62,3 +65,6 @@ run_mutant M1 lib "$RUNTIME_TEST" "test vcpu_loop::executor::carrier::$RUNTIME_T
 
 mutate "$CLI_FILE" "run.exit_code & 0xff" "0"
 run_mutant M2 a64_soft_run "$CLI_TEST" "test $CLI_TEST ... FAILED"
+
+mutate "$CLI_FILE" "return Ok(error.exit_status());" "return Ok(0);"
+run_mutant M3 a64_soft_run "$CLI_REFUSAL" "test $CLI_REFUSAL ... FAILED"
