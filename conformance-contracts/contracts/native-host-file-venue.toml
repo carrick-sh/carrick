@@ -178,6 +178,7 @@ vm_free = [
   "carrick-kernel::dispatch::native_files::tests::native_statx_of_a_descriptor_is_its_fstat (#1503: the descriptor form of statx(fd, \"\", AT_EMPTY_PATH) is served from the pinned ring descriptor through the same code as fstat, equal size and inode; a closed fd is EBADF; never resolved against AT_FDCWD)",
   "carrick-kernel::dispatch::native_files::tests::native_fexecve_source_is_the_open_file_not_its_path (#1530: fexecve selects the pinned ring descriptor's own object; replacing the path after the open still yields the opened bytes)",
   "carrick-runtime::runtime::exec::tests::native_child_fexecve_executes_the_open_file_not_its_path (#1530: the native exec service runs the opened image from the sealed ring table, never a re-resolution of its path; EBADF, missing table and fexecve'd scripts are exact)",
+  "carrick-kernel::el1_ipc::tests::{serial_host_el1_ipc_lost_growth_race_is_not_enomem,serial_host_el1_ipc_concurrent_installs_grow_one_table_without_enomem,serial_host_el1_ipc_growth_beyond_the_pool_stays_enomem} (#3695 red-first: a host-file install whose thread loses its process table's growth race reruns through the one shared grower instead of answering ENOMEM; storage the pool cannot supply stays ENOMEM with the table unchanged)",
 ]
 
 embed = [

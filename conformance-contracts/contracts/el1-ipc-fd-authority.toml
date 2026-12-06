@@ -75,6 +75,7 @@ vm_free = [
   "carrick-el1-linux::aarch64_process_tests::arm_two_live_processes_dup_and_close_isolate_tables (#2904: production close_range in two live processes; each closes only its own table)",
   "carrick-el1-linux::aarch64_process_tests::serial_host_native_fork_two_children_descriptor_mutations_and_last_writer_eof (#2949: a fork child's close_range over a descriptor owing host close effects is unrouted, nothing closed)",
   "carrick-el1-linux::aarch64_process_tests::arm_root_close_range_keeps_the_borrowed_tables_route (#2949: the ARM root's borrowed table keeps one close_range route, whatever the first number names)",
+  "carrick-kernel::el1_ipc::tests::{serial_host_el1_ipc_lost_growth_race_is_not_enomem,serial_host_el1_ipc_concurrent_installs_grow_one_table_without_enomem,serial_host_el1_ipc_growth_beyond_the_pool_stays_enomem} (#3695 red-first: a host-file install whose thread loses its process table's growth race reruns through the one shared grower instead of answering ENOMEM; storage the pool cannot supply stays ENOMEM with the table unchanged)",
 ]
 
 embed = [
