@@ -387,6 +387,7 @@ struct TestStockCrossing {
     metadata_in_el1_window: bool,
     metadata_allocations: Arc<std::sync::Mutex<Vec<MetadataLifecycleAllocation>>>,
     exec_adopted: core::sync::atomic::AtomicBool,
+    exec_cancelled: AtomicUsize,
     #[cfg(all(test, target_os = "linux"))]
     require_stack_commit: bool,
     /// The host-served root's live cwd, as the root fork seed crossing
@@ -484,6 +485,7 @@ impl TestStockCrossing {
             metadata_in_el1_window: false,
             metadata_allocations: Arc::new(std::sync::Mutex::new(Vec::new())),
             exec_adopted: core::sync::atomic::AtomicBool::new(false),
+            exec_cancelled: AtomicUsize::new(0),
             #[cfg(all(test, target_os = "linux"))]
             require_stack_commit: false,
             root_cwd: std::sync::Mutex::new(b"/".to_vec()),
@@ -557,7 +559,9 @@ impl ForkStockCrossing for TestStockCrossing {
         request
             .request()
             .and_then(|_| request.accept().then_some(()))
-            .ok_or(NativeProcessError::Stale)
+            .ok_or(NativeProcessError::Stale)?;
+        self.exec_cancelled.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     fn open_table(&self) -> &[carrick_el1_abi::DelegatedOpenFile] {
@@ -5391,6 +5395,353 @@ fn an_exit_with_a_fork_abort_owed_returns_the_loan_to_stock() {
     assert_eq!(crossing.settlements_committed.load(Ordering::Acquire), 0);
     assert_eq!(crossing.root_exits.load(Ordering::Acquire), 1);
     assert_eq!(crossing.root_exit_status.load(Ordering::Acquire), 7);
+}
+
+/// #3250: a process that calls `execve` while it owes a fork abort and a peer
+/// still holds the parent MM's `SpaceEditor` must not cancel the exec or kill
+/// the process with SIGSEGV. Through the production ARM service: sibling 42's
+/// fork parks owing its abort while `vcpu` holds the real `SpaceEditor`, the
+/// leader calls `execve`, sibling 42 drains and retires, the sole-member
+/// leader's owed abort meets the still-held `SpaceEditor` and enrols in-ring
+/// on `SpaceWaitCause::Editor` (no polling, no SIGSEGV), and once `vcpu`
+/// releases the editor, the woken leader runs the owed abort once and adopts
+/// the successor MM.
+#[test]
+fn an_exec_with_a_contended_owed_fork_abort_enrols_on_editor_and_adopts_successor() {
+    use carrick_core_abi::service::{
+        ExecAdoptionReceipt, ExecSuccessorBacking, ExecSuccessorEntry, ExecSuccessorManifest,
+        ServiceCell,
+    };
+    use carrick_sched_core::WakeEffects;
+
+    let fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let ParkedOwedFork {
+        mut service,
+        control: sibling_control,
+        record: sibling_record,
+        release_tx,
+        vcpu,
+        stock_before,
+        counters,
+    } = park_a_sibling_fork_owing_its_abort(fixture);
+
+    // Ensure the editor vCPU is always released even if an assertion panics.
+    struct EditorGuard {
+        release_tx: Option<std::sync::mpsc::Sender<()>>,
+        vcpu: Option<std::thread::JoinHandle<()>>,
+    }
+    impl EditorGuard {
+        fn release(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(vcpu) = self.vcpu.take() {
+                vcpu.join().unwrap();
+            }
+        }
+    }
+    impl Drop for EditorGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(vcpu) = self.vcpu.take() {
+                let _ = vcpu.join();
+            }
+        }
+    }
+    let mut editor_guard = EditorGuard {
+        release_tx: Some(release_tx),
+        vcpu: Some(vcpu),
+    };
+
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let runtime = registry()
+        .for_entry(source, &fixture.task, fixture.address)
+        .unwrap();
+
+    // Leader calls execve while sibling 42 is parked owing its fork abort and
+    // `vcpu` still holds the parent's SpaceEditor.
+    fixture.zone.clear_current(fixture.slot);
+    run_as_leader(fixture);
+    let mut payload = vec![0; carrick_core_abi::service::EXEC_PAYLOAD_HEADER_BYTES];
+    payload.extend_from_slice(b"/bin/static\0");
+    carrick_core_abi::service::encode_exec_payload_header(
+        &mut payload,
+        carrick_core_abi::service::ExecCall::Execve,
+        b"/bin/static\0".len(),
+        0,
+        0,
+    )
+    .unwrap();
+    with_admitted_process(
+        source,
+        &fixture.task,
+        Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
+        fixture_ttbr0(fixture),
+        fixture.page,
+        fixture.control,
+        &mut service,
+        |entry| {
+            entry.give_fixture_root_a_cwd();
+            let begin = entry.begin_exec_service(
+                payload.into_boxed_slice(),
+                None,
+                crate::native_process_runtime::NativeServiceCall::new(
+                    carrick_guest_arch::NativeOrdinal::new(221),
+                    counters,
+                ),
+            );
+            assert!(matches!(
+                begin,
+                Ok(crate::native_process_runtime::NativeResume::Left(None))
+            ));
+            assert!(entry.take_handoff_receipt().is_some());
+        },
+    )
+    .unwrap();
+
+    // Host prepares the successor MM and publishes ExecPrepared.
+    let selector = fixture.task.service_notice.take().unwrap().unwrap();
+    let member = fixture.zone.record(selector.record.id).identity();
+    // SAFETY: the selected live leader retains this exact control slot.
+    let leader_control = unsafe { &*(member.control_slot as *const ThreadControlSlot) };
+    // SAFETY: this test consumes the exact published exec ticket once.
+    let ticket = unsafe {
+        ServiceCell::claim_notice(&leader_control.service, selector, NonZeroU64::MIN, member)
+    }
+    .unwrap();
+    let identity = ticket.request().identity;
+    // SAFETY: service custody retains the manifest through publication.
+    let manifest =
+        unsafe { &mut *(ticket.reply_address().unwrap().raw() as *mut ExecSuccessorManifest) };
+    let (successor_mm, _) = manifest.proposal(identity).unwrap();
+    let receipt = ExecAdoptionReceipt::checked(NonZeroU64::new(0x3250).unwrap()).unwrap();
+    let successor_asid = asid(111);
+    let successor_root = RootGpa::page_aligned(FrameGpa::new(0xa0_0000)).unwrap();
+    *manifest = manifest
+        .seal(
+            identity,
+            receipt,
+            ExecSuccessorBacking {
+                root: successor_root,
+                asid: successor_asid,
+                asid_generation: NonZeroU64::new(113).unwrap(),
+            },
+            ExecSuccessorEntry {
+                entry: UserVa::new(0x40_0000),
+                stack_pointer: UserVa::new(0x7fff_f000),
+            },
+        )
+        .unwrap();
+    let successor_index = fixture.zone.spaces.find(successor_mm.raw()).unwrap();
+    let ttbr = (u64::from(successor_asid.raw()) << 48) | successor_root.address().raw();
+    assert!(
+        fixture
+            .zone
+            .spaces
+            .bind_initial_root(successor_index, successor_mm.raw(), ttbr, ttbr,)
+    );
+    assert!(
+        ticket
+            .publish_exec_prepared(receipt, (), |_, ()| {})
+            .is_ok()
+    );
+    let queue = fixture
+        .zone
+        .object_wait(
+            carrick_sched_core::object_wait::ObjectWaitKey::native_service(selector.record)
+                .unwrap(),
+            &carrick_sched_core::ShortLockSpin,
+            &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
+        )
+        .unwrap();
+    let mut effects = WakeEffects::default();
+    queue.notify_object(fixture.slot, &mut effects).unwrap();
+    drop(queue);
+    NativeProcessService::wake_effects(&mut service, effects);
+
+    // Leader resumes ExecPrepared: closes the gate, cancels sibling 42's wait,
+    // and parks in `park_exec_closing` waiting for sibling 42 to retire.
+    assert!(matches!(
+        resume_closing_root(fixture, &mut service),
+        crate::sched::ResumeAction::Left
+    ));
+    assert_eq!(
+        carrick_el1_abi::Lifecycle::gate(fixture.page),
+        carrick_el1_abi::GateState::Closed
+    );
+
+    // Sibling 42 was woken by exec's cancellation while `vcpu` STILL holds the
+    // parent SpaceEditor. Sibling 42 retires cleanly and wakes the leader.
+    let selected = fixture
+        .zone
+        .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected.record(), sibling_record.id);
+    if fixture.zone.installed_space(fixture.slot) != fixture.address.mm.raw().get() {
+        fixture
+            .zone
+            .install_space(fixture.slot, fixture.address.mm.raw().get())
+            .unwrap();
+    }
+    run_as(fixture, 42, 12, 102, sibling_control);
+    let sibling_resumed = super::aarch64_process::resume_selected(
+        &runtime,
+        registry(),
+        source,
+        &fixture.task,
+        selected.record(),
+        &mut service,
+    );
+    assert!(
+        matches!(
+            sibling_resumed,
+            crate::native_process_runtime::NativeResume::Left(None)
+        ),
+        "sibling 42 retires through its terminal checkpoint instead of rerunning fork"
+    );
+    assert!(fixture.zone.live(sibling_record).is_none());
+    assert_eq!(carrick_el1_abi::Lifecycle::live(fixture.page), 1);
+    assert_eq!(
+        service.crossing.settlements_aborted.load(Ordering::Acquire),
+        0,
+        "sibling retirement does not run the owed abort"
+    );
+
+    // Leader is now sole member and resumes `exec_closing` WHILE `vcpu` STILL
+    // holds the real parent `SpaceEditor`. The owed fork abort meets
+    // `PortalWaitCause::Editor`: contention must enrol in-ring on the editor
+    // wait queue, never cancel the exec or kill the process with SIGSEGV.
+    let leader_selected = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    if fixture.zone.installed_space(fixture.slot) != fixture.address.mm.raw().get() {
+        fixture
+            .zone
+            .install_space(fixture.slot, fixture.address.mm.raw().get())
+            .unwrap();
+    }
+    run_as_leader(fixture);
+    let contended = super::aarch64_process::resume_selected(
+        &runtime,
+        registry(),
+        source,
+        &fixture.task,
+        leader_selected,
+        &mut service,
+    );
+    let contended_exit = match contended {
+        crate::native_process_runtime::NativeResume::Left(status) => status,
+        _ => None,
+    };
+    assert!(
+        matches!(
+            contended,
+            crate::native_process_runtime::NativeResume::Left(None)
+        ),
+        "#3250: a contended owed fork abort at execve must enrol on the editor wait, not kill the process: exit={contended_exit:?} root_exits={} status={}",
+        service.crossing.root_exits.load(Ordering::Acquire),
+        service.crossing.root_exit_status.load(Ordering::Acquire),
+    );
+    assert_eq!(
+        service.crossing.exec_cancelled.load(Ordering::Acquire),
+        0,
+        "#3250: contended exec owed abort must keep the prepared exec successor, not cancel it"
+    );
+    assert_eq!(
+        service.crossing.root_exits.load(Ordering::Acquire),
+        0,
+        "#3250: contended exec owed abort must not terminate the process (SIGSEGV)"
+    );
+    assert!(
+        runtime.root_owes_fork_abort_for_test(),
+        "the owed abort stays stored while waiting on the parent editor"
+    );
+    assert_eq!(
+        service.crossing.settlements_aborted.load(Ordering::Acquire),
+        0
+    );
+    assert!(
+        fixture
+            .zone
+            .switch_in_full(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .is_none(),
+        "leader must stay parked on the editor wait queue while the editor is held (no polling)"
+    );
+
+    // Release the parent SpaceEditor: `SpaceEditor::drop` notifies
+    // `SpaceWaitCause::Editor`, waking the leader in-ring.
+    editor_guard.release();
+    let woken = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .expect("releasing the parent SpaceEditor must wake the parked exec leader in-ring");
+    assert_eq!(woken, leader_selected);
+    if fixture.zone.installed_space(fixture.slot) != fixture.address.mm.raw().get() {
+        fixture
+            .zone
+            .install_space(fixture.slot, fixture.address.mm.raw().get())
+            .unwrap();
+    }
+    run_as_leader(fixture);
+    let completed = super::aarch64_process::resume_selected(
+        &runtime,
+        registry(),
+        source,
+        &fixture.task,
+        woken,
+        &mut service,
+    );
+    assert!(
+        matches!(
+            completed,
+            crate::native_process_runtime::NativeResume::Left(None)
+                | crate::native_process_runtime::NativeResume::NoPending
+        ),
+        "exec must complete once the editor releases"
+    );
+    let crossing = &service.crossing;
+    assert_eq!(
+        crossing.root_exits.load(Ordering::Acquire),
+        0,
+        "exec succeeded; process must not exit"
+    );
+    assert_eq!(
+        crossing.settlements_aborted.load(Ordering::Acquire),
+        1,
+        "exec settled the owed fork abort exactly once"
+    );
+    assert_eq!(
+        crossing.grant_tables.lock().unwrap().len(),
+        stock_before,
+        "every loaned table returned to stock"
+    );
+    assert!(
+        !runtime.root_owes_fork_abort_for_test(),
+        "owed fork abort must be cleared after exec settles it"
+    );
+    assert_eq!(
+        fixture.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw(),
+        "exec must adopt the successor MM"
+    );
+    assert!(
+        fixture.zone.spaces.is_open(successor_mm.raw()),
+        "adopted successor MM must be open"
+    );
+    assert!(
+        !fixture.zone.record(woken).has_object_operation(),
+        "exec resume must consume the editor wait operation token"
+    );
+    assert!(
+        !fixture.zone.record(woken).holds_custody(),
+        "exec completion must leave the record free of wait custody"
+    );
 }
 
 /// #3250: an owed abort whose slot names another parent (here another
