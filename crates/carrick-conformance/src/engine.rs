@@ -659,6 +659,7 @@ pub(crate) enum ExecutionCleanup {
     BhyveLocal,
     NvmmLocal,
     SoftA64,
+    SoftX86,
     NativeInit(PathBuf),
 }
 
@@ -671,6 +672,7 @@ impl ExecutionCleanup {
             crate::lane::Lane::BhyveLocal(_) => ExecutionCleanup::BhyveLocal,
             crate::lane::Lane::NvmmLocal(_) => ExecutionCleanup::NvmmLocal,
             crate::lane::Lane::SoftA64(_) => ExecutionCleanup::SoftA64,
+            crate::lane::Lane::SoftX86(_) => ExecutionCleanup::SoftX86,
         }
     }
 }
@@ -1073,7 +1075,8 @@ fn kill_scoped(
             Some(
                 ExecutionCleanup::KvmLocal
                 | ExecutionCleanup::BhyveLocal
-                | ExecutionCleanup::NvmmLocal,
+                | ExecutionCleanup::NvmmLocal
+                | ExecutionCleanup::SoftX86,
             ),
         ) => {
             // Local Linux/KVM, FreeBSD/bhyve, NetBSD/NVMM: a guest may have

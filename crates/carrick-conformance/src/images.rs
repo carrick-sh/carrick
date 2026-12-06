@@ -74,6 +74,9 @@ fn sidecar_path(lane: &crate::lane::Lane) -> PathBuf {
         crate::lane::Lane::SoftA64(_) => {
             PathBuf::from("target/conformance/image-digests.soft-a64.json")
         }
+        crate::lane::Lane::SoftX86(_) => {
+            PathBuf::from("target/conformance/image-digests.soft-x86.json")
+        }
     }
 }
 
@@ -195,7 +198,8 @@ fn refresh_stale_images_in(
             | crate::lane::Lane::KvmLocal(_)
             | crate::lane::Lane::BhyveLocal(_)
             | crate::lane::Lane::NvmmLocal(_)
-            | crate::lane::Lane::SoftA64(_) => {
+            | crate::lane::Lane::SoftA64(_)
+            | crate::lane::Lane::SoftX86(_) => {
                 let _ = Command::new(carrick_bin)
                     .args(["rmi", image])
                     .stdout(Stdio::null())
