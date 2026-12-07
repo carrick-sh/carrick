@@ -345,6 +345,39 @@ fn a_new_personality_reference_is_refused() {
             &[&format!("personality_ref for carrick-debtor: {expected}")],
         );
     }
+    // A file-local alias of the crate or one of its modules is still the
+    // personality, so growth cannot hide behind one import.
+    refused(
+        "crate alias",
+        |fixture| {
+            fixture.append(
+                debtor,
+                "use carrick_personality_linux as p;\npub type C = (p::A, p::B);\n",
+            );
+        },
+        &["personality_ref for carrick-debtor: 2 -> 5"],
+    );
+    refused(
+        "module alias",
+        |fixture| {
+            fixture.append(
+                debtor,
+                "use carrick_personality_linux::mm as m;\npub type C = m::A;\n",
+            );
+        },
+        &["personality_ref for carrick-debtor: 2 -> 4"],
+    );
+    // A directory's name does not take a file out of the census.
+    refused(
+        "fixtures directory",
+        |fixture| {
+            fixture.write(
+                "crates/carrick-debtor/src/fixtures/more.rs",
+                "use carrick_personality_linux::A;\n",
+            );
+        },
+        &["personality_ref for carrick-debtor: 2 -> 3"],
+    );
     // A local rename of the dependency is still the personality.
     refused(
         "alias",
@@ -421,6 +454,7 @@ fn a_new_backend_arm_in_a_neutral_crate_is_refused() {
         ("module", "mod kvm_wait {}\n", item),
         ("type", "pub struct Aarch64Frame;\n", item),
         ("camel word", "pub enum SoftcpuLane {}\n", item),
+        ("acronym", "pub struct KVMSlot;\n", item),
         ("static", "static mut HVF_SLOT: u8 = 0;\n", item),
     ] {
         refused(
@@ -468,6 +502,23 @@ fn a_new_backend_arm_in_a_neutral_crate_is_refused() {
     ] {
         admitted(case, |fixture| fixture.append(file, text));
     }
+    // Only Cargo's own top-level example and bench targets are test code.
+    refused(
+        "examples module in src",
+        |fixture| {
+            fixture.write(
+                "crates/carrick-neutral/src/examples/arm.rs",
+                "#[cfg(target_arch = \"aarch64\")]\npub fn only() {}\n",
+            );
+        },
+        &[cfg],
+    );
+    admitted("example target", |fixture| {
+        fixture.write(
+            "crates/carrick-neutral/examples/arm.rs",
+            "#[cfg(target_arch = \"aarch64\")]\nfn main() {}\n",
+        );
+    });
     // The item after a test-only item is production again.
     refused(
         "after a test item",
@@ -710,7 +761,10 @@ fn an_admission_that_admits_nothing_is_stale() {
 fn a_corrupt_policy_or_an_empty_tree_fails_closed() {
     refused(
         "no crates",
-        |fixture| std::fs::remove_dir_all(fixture.file("crates")).unwrap(),
+        |fixture| {
+            std::fs::remove_dir_all(fixture.file("crates")).unwrap();
+            std::fs::create_dir(fixture.file("crates")).unwrap();
+        },
         &["the census is vacuous"],
     );
     refused(
@@ -737,10 +791,44 @@ fn a_corrupt_policy_or_an_empty_tree_fails_closed() {
     );
 }
 
-/// The hosted gate: `lint-source` on the real tree, with one personality edge
-/// injected into a crate that has none.
+/// The hosted gate runs the ratchet: `lint-source` reports it red on an
+/// injected edge and green without it. The fixture has none of the other
+/// ratchets' inputs, so only this check's verdict line is read.
 #[test]
-fn lint_source_refuses_an_injected_edge_on_the_real_tree() {
+fn lint_source_runs_the_ratchet() {
+    let fixture = Fixture::new();
+    let lint = |expected: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+            .arg("--root")
+            .arg(fixture.path())
+            .arg("lint-source")
+            .env("CARRICK_AUTHORITY_BASE", &fixture.base)
+            .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            stdout.contains(&format!("lint-source: neutral-debt: {expected}")),
+            "{stdout}"
+        );
+        stdout
+    };
+    fixture.append(NEUTRAL_SOURCE, "pub fn later() {}\n");
+    fixture.commit();
+    lint("ok");
+    add_edge(&fixture);
+    fixture.commit();
+    let stdout = lint("FAIL");
+    assert!(
+        stdout.contains("personality_edge for carrick-neutral: 0 -> 1"),
+        "{stdout}"
+    );
+}
+
+/// The real tree, as the gate sees it: one personality edge injected into a
+/// crate that has none is refused, and the same tree without it passes.
+#[test]
+fn an_injected_edge_on_the_real_tree_is_refused() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixture = tempfile::tempdir().unwrap();
     let files = git(
@@ -761,22 +849,22 @@ fn lint_source_refuses_an_injected_edge_on_the_real_tree() {
     git(fixture.path(), &["add", "."]);
     git(fixture.path(), &["commit", "-q", "-m", "base"]);
     let base = git(fixture.path(), &["rev-parse", "HEAD"]);
-    let lint = |expected: &str| {
+    let check = || {
         let output = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
             .arg("--root")
             .arg(fixture.path())
-            .arg("lint-source")
-            .env("CARRICK_AUTHORITY_BASE", &base)
-            .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+            .args(["neutral-debt", "--base", &base])
+            .env_remove("CARRICK_AUTHORITY_BASE")
             .output()
             .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(
-            stdout.contains(&format!("lint-source: neutral-debt: {expected}")),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        stdout
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
     };
 
     let manifest = fixture.path().join("crates/carrick-sched-core/Cargo.toml");
@@ -789,20 +877,16 @@ fn lint_source_refuses_an_injected_edge_on_the_real_tree() {
     )
     .unwrap();
     git(fixture.path(), &["commit", "-q", "-am", "inject"]);
-    let stdout = lint("FAIL");
+    let (passed, output) = check();
+    assert!(!passed, "{output}");
     assert!(
-        stdout.contains("personality_edge for carrick-sched-core: 0 -> 1"),
-        "{stdout}"
+        output.contains("personality_edge for carrick-sched-core: 0 -> 1"),
+        "{output}"
     );
 
     // The same head without the edge is green, so the edge is the cause.
     std::fs::write(&manifest, clean).unwrap();
     git(fixture.path(), &["commit", "-q", "-am", "retract"]);
-    let output = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
-        .arg("--root")
-        .arg(fixture.path())
-        .args(["neutral-debt", "--base", &base])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let (passed, output) = check();
+    assert!(passed, "{output}");
 }
