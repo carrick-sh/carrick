@@ -441,14 +441,10 @@ pub(super) fn loads(root: &Path, graph: &Graph, features: &[String]) -> Result<L
             if real == dep_info {
                 continue;
             }
-            // The deepest member directory holding the file owns it, so a
-            // crate nested in another is not its parent's own code.
-            let owner = directories
-                .iter()
-                .filter(|(_, directory)| real.starts_with(directory))
-                .max_by_key(|(_, directory)| directory.components().count())
-                .map(|(owner, _)| owner);
-            if owner == Some(&name) && real.starts_with(own) && !real.starts_with(&target) {
+            // A member's own file is one inside its directory and outside
+            // the target directory. (A member nested in another member's
+            // directory is outside `crates/<dir>` and already refused.)
+            if real.starts_with(own) && !real.starts_with(&target) {
                 continue;
             }
             let shown = match out_dirs
