@@ -856,6 +856,7 @@ pub(super) fn broken_release_fatal(broken: BrokenRelease) -> TrapError {
 /// the steps here run, and their outcome settles the core's record.
 pub(super) fn release_retired_child<M: CarrierMemoryIo>(
     memory: &mut CarrierMemory<M>,
+    children: &crate::carrier_cpu::CarrierChildBindings,
     inventory: &dyn carrick_hal::PhysicalFrameInventory,
     absence: &SlotAbsence,
     release: ChildRelease<'_>,
@@ -917,7 +918,7 @@ pub(super) fn release_retired_child<M: CarrierMemoryIo>(
                 returns,
                 &absent,
             )
-            .then(|| retire_child_memory(memory, absence, inventory));
+            .then(|| retire_child_memory(memory, children, absence, inventory));
             return match mms.finish_release(ticket, outcome) {
                 Ok(outcome) => outcome,
                 Err(_) => broken("retired child release ticket"),
@@ -929,20 +930,35 @@ pub(super) fn release_retired_child<M: CarrierMemoryIo>(
             absence.mm(),
         ),
     };
-    released.then(|| retire_child_memory(memory, absence, inventory))
+    released.then(|| retire_child_memory(memory, children, absence, inventory))
 }
 
 /// The carrier memory's part of a release. Every refusal is a broken
 /// invariant that quarantined the carrier (`CarrierMemory::retire_child`:
 /// no drain can repair one, #3132, #3061), never "not now".
+///
+/// The child root's crossing binding retires here, with the memory's root
+/// registry and on the same absence proof (#3249), never at the retire
+/// crossing: a sibling of the retiring member can still stand on the root
+/// and cross (its post-dispatch settle doorbell) until it switches away.
 fn retire_child_memory<M: CarrierMemoryIo>(
     memory: &mut CarrierMemory<M>,
+    children: &crate::carrier_cpu::CarrierChildBindings,
     absence: &SlotAbsence,
     inventory: &dyn carrick_hal::PhysicalFrameInventory,
 ) -> ReleaseOutcome {
-    match memory.retire_child(absence, inventory) {
+    let root = NonZeroU64::new(absence.mm().raw())
+        .and_then(|mm| memory.root(mm))
+        .map(|context| context.root);
+    if memory.retire_child(absence, inventory).is_err() {
+        return ReleaseOutcome::Broken(BrokenRelease::at("carrier memory retire_child"));
+    }
+    let Some(root) = root else {
+        return ReleaseOutcome::Broken(BrokenRelease::at("retired child has no carrier root"));
+    };
+    match children.retire_absent(root, absence) {
         Ok(_) => ReleaseOutcome::Done,
-        Err(_) => ReleaseOutcome::Broken(BrokenRelease::at("carrier memory retire_child")),
+        Err(_) => ReleaseOutcome::Broken(BrokenRelease::at("retired child root binding")),
     }
 }
 
@@ -1528,6 +1544,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let returns = retained_reservations(&self.ram)?;
         let window = self.lifecycle_window();
         let inventory = Arc::clone(&self.frame_inventory);
+        let children = self.child_bindings.clone();
         let memory = std::cell::RefCell::new(&mut self._vm);
         let mms = std::cell::RefCell::new(&mut self.mm_core);
         let zero = [0u8; 4096];
@@ -1546,6 +1563,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 |absence| {
                     release_retired_child(
                         &mut memory.borrow_mut(),
+                        &children,
                         &*inventory,
                         absence,
                         ChildRelease::Retired {
@@ -2229,6 +2247,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 release_done(
                     release_retired_child(
                         &mut self._vm,
+                        &self.child_bindings,
                         &*frame_inventory,
                         &absence,
                         ChildRelease::Unrun,
@@ -2322,6 +2341,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             release_done(
                 release_retired_child(
                     &mut self._vm,
+                    &self.child_bindings,
                     &*self.frame_inventory,
                     &absence,
                     ChildRelease::Unrun,

@@ -2115,6 +2115,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .collect();
         let returns = anonymous_owner::retained_reservations(&self.ram)?;
         let inventory = Arc::clone(&self.frame_inventory);
+        let children = self.child_bindings.clone();
         let zero = [0u8; 4096];
         for receipt in core::mem::take(&mut self.exec_predecessors.release_permitted) {
             let Some(absence) = carrick_hal::fork_stock::SlotAbsence::scan(
@@ -2139,6 +2140,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 |_, absence| {
                     anonymous_owner::release_retired_child(
                         &mut memory.borrow_mut(),
+                        &children,
                         &*inventory,
                         absence,
                         anonymous_owner::ChildRelease::Retired {
