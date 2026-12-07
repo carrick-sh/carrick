@@ -6,11 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const POLICY: &str = r#"{
-  "schema": 1,
+  "schema": 2,
   "personality_crates": ["carrick-personality-linux"],
   "personality_binders": ["carrick-binder"],
-  "backend_crates": ["carrick-vmm-x"]
+  "backend_crates": ["carrick-vmm-x"],
+  "neutral_crates": ["carrick-debtor", "carrick-devonly", "carrick-neutral"],
+  "external_loads": [],
+  "gate_host_unbuilt": [],
+  "gate_host_features": []
 }"#;
+
+const POLICY_FILE: &str = "scripts/migrate/neutral-debt-policy.json";
 
 const MOVES: &str = "scripts/migrate/authority-moves.json";
 
@@ -50,12 +56,12 @@ impl Fixture {
             "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\n\
              linux-alias = { path = \"crates/carrick-personality-linux\", package = \"carrick-personality-linux\" }\n",
         );
-        fixture.write("scripts/migrate/neutral-debt-policy.json", POLICY);
+        fixture.write(POLICY_FILE, POLICY);
         for (name, tables, source) in [
             (
                 "carrick-personality-linux",
                 "",
-                "pub struct A; pub struct B;\n",
+                "pub struct A; pub struct B;\npub type Result<T> = core::result::Result<T, ()>;\n",
             ),
             ("carrick-neutral", "", "pub fn neutral() {}\n"),
             (
@@ -103,6 +109,30 @@ impl Fixture {
         let path = self.file(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    /// A new workspace crate, listed as neutral: a new crate joins
+    /// `neutral_crates` without an admission.
+    fn add_crate(&self, name: &str, tables: &str, source: &str) {
+        self.write(
+            &format!("crates/{name}/Cargo.toml"),
+            &manifest(name, tables),
+        );
+        self.write(&format!("crates/{name}/src/lib.rs"), source);
+        self.edit_policy(|policy| {
+            policy["neutral_crates"]
+                .as_array_mut()
+                .unwrap()
+                .push(name.into());
+        });
+    }
+
+    fn edit_policy(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+        let mut policy: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(self.file(POLICY_FILE)).unwrap())
+                .unwrap();
+        edit(&mut policy);
+        self.write(POLICY_FILE, &serde_json::to_string_pretty(&policy).unwrap());
     }
 
     fn append(&self, relative: &str, text: &str) {
@@ -159,6 +189,19 @@ impl Fixture {
     }
 }
 
+/// Keep a local package out of the fixture workspace.
+fn exclude(fixture: &Fixture, directory: &str) {
+    let workspace = std::fs::read_to_string(fixture.file("Cargo.toml")).unwrap();
+    fixture.write(
+        "Cargo.toml",
+        &workspace.replacen(
+            "members = [\"crates/*\"]",
+            &format!("members = [\"crates/*\"]\nexclude = [\"{directory}\"]"),
+            1,
+        ),
+    );
+}
+
 /// One head per case: the edit must be refused, naming exactly `expected`.
 fn refused(case: &str, edit: impl FnOnce(&Fixture), expected: &[&str]) {
     let fixture = Fixture::new();
@@ -198,9 +241,6 @@ fn the_census_counts_the_base_debt_exactly() {
             "personality_ref carrick-debtor 2",
             "backend_cfg carrick-debtor 1",
             "backend_item carrick-debtor 1",
-            "personality_side carrick-binder 1",
-            "personality_side carrick-personality-linux 1",
-            "backend_side carrick-vmm-x 1",
         ]
     );
 }
@@ -241,25 +281,24 @@ fn a_new_personality_edge_of_any_kind_is_refused() {
         ),
         (
             "out of tree",
-            "[dependencies]\nacme-personality-plan9 = { path = \"../../../elsewhere\" }\n".to_owned(),
+            "[dependencies]\nacme-personality-plan9 = { path = \"../../elsewhere\" }\n".to_owned(),
         ),
     ] {
         refused(
             case,
-            |fixture| fixture.append(NEUTRAL_MANIFEST, &tables),
+            |fixture| {
+                // An out-of-tree personality, used only by its own case.
+                exclude(fixture, "elsewhere");
+                fixture.write("elsewhere/Cargo.toml", &manifest("acme-personality-plan9", ""));
+                fixture.write("elsewhere/src/lib.rs", "pub struct Plan9;\n");
+                fixture.append(NEUTRAL_MANIFEST, &tables);
+            },
             &edge,
         );
     }
     // The neutral API crate is named like a personality and is not one.
     admitted("neutral api", |fixture| {
-        fixture.write(
-            "crates/carrick-personality-api/Cargo.toml",
-            &manifest("carrick-personality-api", ""),
-        );
-        fixture.write(
-            "crates/carrick-personality-api/src/lib.rs",
-            "pub struct Api;\n",
-        );
+        fixture.add_crate("carrick-personality-api", "", "pub struct Api;\n");
         fixture.append(
             NEUTRAL_MANIFEST,
             "[dependencies]\ncarrick-personality-api = { path = \"../carrick-personality-api\" }\n",
@@ -543,31 +582,39 @@ fn a_new_backend_arm_in_a_neutral_crate_is_refused() {
     );
 }
 
+/// Moving a crate onto any side, between sides, or off one is a recorded
+/// admission (layer 1): each side's list is read from the policy file.
 #[test]
 fn reclassifying_a_crate_out_of_the_census_is_refused() {
     for (list, family) in [
-        ("personality_binders", "personality_side"),
+        ("personality_binders", "binder_side"),
         ("personality_crates", "personality_side"),
         ("backend_crates", "backend_side"),
     ] {
         refused(
             list,
             |fixture| {
-                let mut policy: serde_json::Value = serde_json::from_str(POLICY).unwrap();
-                policy[list]
-                    .as_array_mut()
-                    .unwrap()
-                    .push("carrick-debtor".into());
-                fixture.write(
-                    "scripts/migrate/neutral-debt-policy.json",
-                    &policy.to_string(),
-                );
+                fixture.edit_policy(|policy| {
+                    policy["neutral_crates"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|name| name != "carrick-debtor");
+                    policy[list]
+                        .as_array_mut()
+                        .unwrap()
+                        .push("carrick-debtor".into());
+                });
             },
-            &[&format!("{family} for carrick-debtor: 0 -> 1")],
+            &[
+                "neutral debt membership changed",
+                &format!("carrick-debtor: neutral_side -> {family}"),
+            ],
         );
     }
-    // A crate that is a personality by name alone is exempt without being
-    // listed, so its arrival is a rise of the personality side as well.
+    // A new crate joins `neutral_crates` freely, but nowhere else.
+    admitted("a new neutral crate", |fixture| {
+        fixture.add_crate("carrick-fresh", "", "pub fn fresh() {}\n");
+    });
     refused(
         "a new crate named like a personality",
         |fixture| {
@@ -582,8 +629,73 @@ fn reclassifying_a_crate_out_of_the_census_is_refused() {
                 "crates/carrick-personality-glue/src/lib.rs",
                 "pub use carrick_personality_linux::A;\n",
             );
+            fixture.edit_policy(|policy| {
+                policy["personality_crates"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("carrick-personality-glue".into());
+            });
         },
-        &["personality_side for carrick-personality-glue: 0 -> 1"],
+        &["carrick-personality-glue: unlisted -> personality_side"],
+    );
+    // Named like a personality, it cannot be listed as anything else.
+    refused(
+        "a personality listed as neutral",
+        |fixture| {
+            fixture.add_crate("carrick-Personality-plan9", "", "pub struct A;\n");
+        },
+        &["carrick-Personality-plan9 is named like a personality"],
+    );
+    // A member on no list, and a listed crate that is not a member.
+    refused(
+        "unlisted member",
+        |fixture| {
+            fixture.write(
+                "crates/carrick-stray/Cargo.toml",
+                &manifest("carrick-stray", ""),
+            );
+            fixture.write("crates/carrick-stray/src/lib.rs", "pub fn stray() {}\n");
+        },
+        &["carrick-stray is on no list"],
+    );
+    refused(
+        "stale list entry",
+        |fixture| {
+            fixture.edit_policy(|policy| {
+                policy["personality_binders"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("carrick-future".into());
+            });
+        },
+        &["carrick-future is listed but is not a workspace member"],
+    );
+    // The admitted move passes, and the admission must match a move.
+    admitted("admitted move", |fixture| {
+        fixture.edit_policy(|policy| {
+            policy["neutral_crates"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|name| name != "carrick-debtor");
+            policy["personality_binders"]
+                .as_array_mut()
+                .unwrap()
+                .push("carrick-debtor".into());
+        });
+        fixture.write(
+            MOVES,
+            &moves(&[("binder_side", "carrick-debtor", 1, REASON, 3734)]),
+        );
+    });
+    refused(
+        "admission without a move",
+        |fixture| {
+            fixture.write(
+                MOVES,
+                &moves(&[("binder_side", "carrick-debtor", 1, REASON, 3734)]),
+            );
+        },
+        &["stale neutral debt admission: binder_side for carrick-debtor"],
     );
 }
 
@@ -795,7 +907,7 @@ fn a_corrupt_policy_or_an_empty_tree_fails_closed() {
             std::fs::remove_dir_all(fixture.file("crates")).unwrap();
             std::fs::create_dir(fixture.file("crates")).unwrap();
         },
-        &["the census is vacuous"],
+        &["cargo metadata failed"],
     );
     refused(
         "a workspace member outside crates/",
@@ -809,7 +921,7 @@ fn a_corrupt_policy_or_an_empty_tree_fails_closed() {
                 "kernel/carrick-hidden/Cargo.toml",
                 &manifest(
                     "carrick-hidden",
-                    &format!("[dependencies]\ncarrick-personality-linux = {LINUX}\n"),
+                    "[dependencies]\ncarrick-personality-linux = { path = \"../../crates/carrick-personality-linux\" }\n",
                 ),
             );
             fixture.write(
@@ -817,7 +929,7 @@ fn a_corrupt_policy_or_an_empty_tree_fails_closed() {
                 "pub use carrick_personality_linux::A;\n",
             );
         },
-        &["workspace members must be exactly"],
+        &["workspace members outside crates/", "carrick-hidden"],
     );
     refused(
         "corrupt policy",
@@ -885,7 +997,16 @@ fn an_injected_edge_on_the_real_tree_is_refused() {
     let fixture = tempfile::tempdir().unwrap();
     let files = git(
         &root,
-        &["ls-files", "--", "Cargo.toml", "crates", "scripts/migrate"],
+        &[
+            "ls-files",
+            "--",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".cargo",
+            "crates",
+            "experiments",
+            "scripts/migrate",
+        ],
     );
     for relative in files.lines() {
         let source = root.join(relative);
@@ -907,6 +1028,9 @@ fn an_injected_edge_on_the_real_tree_is_refused() {
             .arg(fixture.path())
             .args(["neutral-debt", "--base", &base])
             .env_remove("CARRICK_AUTHORITY_BASE")
+            // The counters only: the loads compile the whole tree, which
+            // the hosted gate does on the real checkout.
+            .env("CARRICK_NEUTRAL_DEBT_LOADS", "0")
             .output()
             .unwrap();
         (
@@ -1274,6 +1398,9 @@ fn every_binding_of_a_personality_name_counts() {
 #[test]
 fn a_path_dependency_outside_the_census_is_refused() {
     let shim = |fixture: &Fixture| {
+        // Outside the workspace (Cargo makes a path dependency under the
+        // root a member unless it is excluded).
+        exclude(fixture, "tools/shim");
         fixture.write(
             "tools/shim/Cargo.toml",
             &manifest(
@@ -1283,7 +1410,7 @@ fn a_path_dependency_outside_the_census_is_refused() {
         );
         fixture.write("tools/shim/src/lib.rs", X86_ARM);
     };
-    let external = "external_path for carrick-neutral: 0 -> 1";
+    let external = "external_crate for carrick-neutral: 0 -> 1";
     for table in ["dependencies", "build-dependencies", "dev-dependencies"] {
         refused(
             table,
@@ -1304,7 +1431,7 @@ fn a_path_dependency_outside_the_census_is_refused() {
                 "crates/carrick-neutral/subcrate/Cargo.toml",
                 &manifest(
                     "nested-sub",
-                    &format!("[dependencies]\ncarrick-personality-linux = {LINUX}\n"),
+                    "[dependencies]\ncarrick-personality-linux = { path = \"../../carrick-personality-linux\" }\n",
                 ),
             );
             fixture.write("crates/carrick-neutral/subcrate/src/lib.rs", X86_ARM);
@@ -1313,31 +1440,34 @@ fn a_path_dependency_outside_the_census_is_refused() {
                 "[dependencies]\nnested-sub = { path = \"subcrate\" }\n",
             );
         },
-        &[external],
+        // Cargo makes it a member, which the source census would not read.
+        &["workspace members outside crates/", "nested-sub"],
     );
-    for (case, text) in [
-        (
-            "workspace dependency",
-            "helper-shim = { path = \"tools/shim\" }\n",
-        ),
-        (
-            "patch",
-            "[patch.crates-io]\nserde = { path = \"tools/shim\" }\n",
-        ),
-    ] {
-        refused(
-            case,
-            |fixture| {
-                shim(fixture);
-                fixture.append("Cargo.toml", text);
-            },
-            &["external_path for (workspace root): 0 -> 1"],
-        );
-    }
+    // A workspace-inherited entry is resolved like any other. (An unused
+    // `[workspace.dependencies]` or `[patch]` entry compiles nothing, so it
+    // is no debt; a used one is an edge in the resolved graph.)
+    refused(
+        "workspace dependency",
+        |fixture| {
+            shim(fixture);
+            fixture.append("Cargo.toml", "helper-shim = { path = \"tools/shim\" }\n");
+            fixture.append(
+                NEUTRAL_MANIFEST,
+                "[dependencies]\nhelper-shim = { workspace = true }\n",
+            );
+        },
+        &[external, "personality_reach for carrick-neutral: 0 -> 1"],
+    );
     for table in ["build_dependencies", "dev_dependencies"] {
         refused(
             table,
             |fixture| {
+                // Edition 2024 refuses the underscore spellings; 2021 takes them.
+                let text = std::fs::read_to_string(fixture.file(NEUTRAL_MANIFEST)).unwrap();
+                fixture.write(
+                    NEUTRAL_MANIFEST,
+                    &text.replace("edition = \"2024\"", "edition = \"2021\""),
+                );
                 fixture.append(
                     NEUTRAL_MANIFEST,
                     &format!("[{table}]\ncarrick-personality-linux = {LINUX}\n"),
@@ -1377,14 +1507,11 @@ fn reaching_the_personality_through_a_reexport_is_refused() {
         "crates/carrick-debtor/src/lib.rs",
         "pub use carrick_personality_linux as plx;\n",
     );
-    fixture.write(
-        "crates/carrick-user/Cargo.toml",
-        &manifest(
-            "carrick-user",
-            "[dependencies]\ncarrick-debtor = { path = \"../carrick-debtor\" }\n",
-        ),
+    fixture.add_crate(
+        "carrick-user",
+        "[dependencies]\ncarrick-debtor = { path = \"../carrick-debtor\" }\n",
+        "pub fn quiet() {}\n",
     );
-    fixture.write("crates/carrick-user/src/lib.rs", "pub fn quiet() {}\n");
     let base = fixture.commit();
     fixture.append(
         "crates/carrick-user/src/lib.rs",
@@ -1414,22 +1541,32 @@ fn reaching_the_personality_through_a_reexport_is_refused() {
 #[test]
 fn delisting_a_personality_keeps_its_edges_counted() {
     let fixture = Fixture::new();
-    let mut policy: serde_json::Value = serde_json::from_str(POLICY).unwrap();
-    policy["personality_crates"]
-        .as_array_mut()
-        .unwrap()
-        .push("carrick-el1-linux".into());
-    fixture.write(
-        "scripts/migrate/neutral-debt-policy.json",
-        &policy.to_string(),
-    );
     fixture.write(
         "crates/carrick-el1-linux/Cargo.toml",
         &manifest("carrick-el1-linux", ""),
     );
     fixture.write("crates/carrick-el1-linux/src/lib.rs", "pub struct A;\n");
+    fixture.edit_policy(|policy| {
+        policy["personality_crates"]
+            .as_array_mut()
+            .unwrap()
+            .push("carrick-el1-linux".into());
+    });
     let base = fixture.commit();
-    fixture.write("scripts/migrate/neutral-debt-policy.json", POLICY);
+    // Round 1, P0-7: delisting and the edge in one change.
+    let delist = |fixture: &Fixture| {
+        fixture.edit_policy(|policy| {
+            policy["personality_crates"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|name| name != "carrick-el1-linux");
+            policy["neutral_crates"]
+                .as_array_mut()
+                .unwrap()
+                .push("carrick-el1-linux".into());
+        });
+    };
+    delist(&fixture);
     fixture.append(
         NEUTRAL_MANIFEST,
         "[dependencies]\ncarrick-el1-linux = { path = \"../carrick-el1-linux\" }\n",
@@ -1438,29 +1575,34 @@ fn delisting_a_personality_keeps_its_edges_counted() {
     fixture.commit();
     let (passed, output) = fixture.check_from(&base);
     assert!(!passed, "{output}");
-    for line in [
-        "personality_edge for carrick-neutral: 0 -> 1",
-        "personality_ref for carrick-neutral: 0 -> 1",
-    ] {
-        assert!(output.contains(line), "{line}\n{output}");
-    }
-    // A personality by name is one in any letter case.
-    refused(
-        "uppercase personality name",
-        |fixture| {
-            fixture.write(
-                "crates/carrick-Personality-plan9/Cargo.toml",
-                &manifest("carrick-Personality-plan9", ""),
-            );
-            fixture.write(
-                "crates/carrick-Personality-plan9/src/lib.rs",
-                "pub struct A;\n",
-            );
-            fixture.append(
-                NEUTRAL_MANIFEST,
-                "[dependencies]\ncarrick-Personality-plan9 = { path = \"../carrick-Personality-plan9\" }\n",
-            );
-        },
-        &["personality_edge for carrick-neutral: 0 -> 1"],
+    assert!(
+        output.contains("carrick-el1-linux: personality_side -> neutral_side"),
+        "{output}"
+    );
+    // Round 2, P0-1: the first step of a two-step delisting (the policy
+    // edit alone) is refused, so the second step never has a base to use.
+    git(fixture.path(), &["reset", "-q", "--hard", &base]);
+    delist(&fixture);
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(!passed, "policy-only delisting: {output}");
+    assert!(
+        output.contains("carrick-el1-linux: personality_side -> neutral_side"),
+        "{output}"
+    );
+    // Dropping it from every list is refused too.
+    git(fixture.path(), &["reset", "-q", "--hard", &base]);
+    fixture.edit_policy(|policy| {
+        policy["personality_crates"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|name| name != "carrick-el1-linux");
+    });
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(!passed, "{output}");
+    assert!(
+        output.contains("carrick-el1-linux is on no list"),
+        "{output}"
     );
 }
