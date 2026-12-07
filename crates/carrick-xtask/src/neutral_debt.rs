@@ -12,7 +12,9 @@
 //! - `personality_reach`: 1 when the crate reaches a personality crate through
 //!   its own edges of any kind and the normal/build closure behind them;
 //! - `personality_ref`: source references to a personality crate (one per
-//!   imported `use` leaf, one per other path mention), tests included;
+//!   imported `use` leaf, one per other path mention, and each use of a
+//!   file-local `as` alias of the crate or one of its modules), tests
+//!   included. A glob import counts once, whatever it brings in;
 //! - `backend_cfg`: production `cfg` predicates that select on `target_arch`
 //!   or on a backend/ISA-named feature;
 //! - `backend_item`: production items (`mod`, `fn`, types, constants) whose
@@ -303,16 +305,24 @@ fn dependency_counts(manifests: &[Manifest], policy: &Policy, counts: &mut Count
 }
 
 /// Lowercase words of a snake- or camel-case identifier or feature name.
+/// An acronym run ends where a capitalised word starts: `KVMSlot` is
+/// `kvm`, `slot`. Digits stay with the word they follow: `X86Frame`.
 fn words(name: &str) -> Vec<String> {
     let mut words = Vec::new();
     for part in name.split(['_', '-']) {
+        let characters: Vec<char> = part.chars().collect();
         let mut word = String::new();
-        let mut previous_lower = false;
-        for character in part.chars() {
-            if character.is_uppercase() && previous_lower && !word.is_empty() {
+        for (index, character) in characters.iter().enumerate() {
+            let previous = index.checked_sub(1).map(|index| characters[index]);
+            let after_lower = previous
+                .is_some_and(|previous| previous.is_lowercase() || previous.is_ascii_digit());
+            let ends_acronym = previous.is_some_and(char::is_uppercase)
+                && characters
+                    .get(index + 1)
+                    .is_some_and(|next| next.is_lowercase());
+            if character.is_uppercase() && (after_lower || ends_acronym) && !word.is_empty() {
                 words.push(std::mem::take(&mut word));
             }
-            previous_lower = character.is_lowercase() || character.is_ascii_digit();
             word.extend(character.to_lowercase());
         }
         if !word.is_empty() {
@@ -399,6 +409,8 @@ struct SourceCounts {
 
 struct SourceScan<'a> {
     personality_names: &'a BTreeSet<String>,
+    /// `use personality as name;` in this file: `name` is the personality.
+    aliases: BTreeSet<String>,
     counts: SourceCounts,
 }
 
@@ -470,7 +482,7 @@ impl SourceScan<'_> {
                             self.counts.backend_items += 1;
                         }
                     }
-                    if self.personality_names.contains(&name) {
+                    if self.personality_names.contains(&name) || self.aliases.contains(&name) {
                         index = self.reference(&tokens, index + 1);
                         continue;
                     }
@@ -509,6 +521,13 @@ impl SourceScan<'_> {
         loop {
             if !(is_punct(tokens.get(index), ':') && is_punct(tokens.get(index + 1), ':')) {
                 self.counts.personality_refs += 1;
+                if matches!(tokens.get(index), Some(TokenTree::Ident(word)) if word == "as")
+                    && let Some(TokenTree::Ident(alias)) = tokens.get(index + 1)
+                    && alias != "_"
+                {
+                    self.aliases.insert(alias.to_string());
+                    return index + 2;
+                }
                 return index;
             }
             match tokens.get(index + 2) {
@@ -534,6 +553,7 @@ fn scan_source(
     let stream = TokenStream::from_str(source).map_err(|error| error.to_string())?;
     let mut scan = SourceScan {
         personality_names,
+        aliases: BTreeSet::new(),
         counts: SourceCounts::default(),
     };
     scan.walk(stream, production);
@@ -548,11 +568,9 @@ fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         let path = entry.path();
         let kind = entry.file_type().map_err(|error| error.to_string())?;
         if kind.is_dir() {
-            // Nested fixture workspaces are separate crates with their own locks.
-            if !matches!(
-                entry.file_name().to_str(),
-                Some("target" | "fixtures" | "fuzz")
-            ) {
+            // A nested manifest is a separate crate (fixture workspaces); a
+            // directory is never skipped for its name alone.
+            if entry.file_name() != "target" && !path.join("Cargo.toml").exists() {
                 rust_files(&path, out)?;
             }
         } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
@@ -562,17 +580,20 @@ fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// The same file rule as `terminal_custody::production_files`.
+/// The file rule of `terminal_custody::production_files`, plus Cargo's own
+/// top-level `benches` and `examples` targets. `relative` is under the crate.
 fn is_production_file(relative: &Path) -> bool {
+    let top = relative.components().next();
     !relative.components().any(|component| {
         matches!(
             component.as_os_str().to_str(),
-            Some("tests" | "test_support" | "benches" | "examples")
+            Some("tests" | "test_support")
         )
-    }) && !relative.file_name().is_some_and(|name| {
-        let name = name.to_string_lossy();
-        name.ends_with("_tests.rs") || name == "tests.rs" || name == "test_support.rs"
-    })
+    }) && !top.is_some_and(|top| top.as_os_str() == "benches" || top.as_os_str() == "examples")
+        && !relative.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.ends_with("_tests.rs") || name == "tests.rs" || name == "test_support.rs"
+        })
 }
 
 /// Count every family for the tree at `root` under `policy`.
