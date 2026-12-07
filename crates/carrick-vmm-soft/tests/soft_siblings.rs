@@ -100,7 +100,7 @@ fn soft_x86_boot_publishes_carrier_frequency_before_cpl0() {
         let expected = std::env::var("CARRICK_EXPOSED_CPUS")
             .ok()
             .map_or(2, |value| value.parse::<usize>().expect("CPU exposure"))
-            .min(2) as u8;
+            .min(carrick_x86::cpl0_entry::CPL0_MAX_CPUS) as u8;
         assert_eq!(facts.cpu_count().get().get(), expected);
         assert_eq!(facts.vcpu_budget().get().get(), u32::from(expected));
         assert_ne!(facts.counter_frequency().raw().get(), 0);
@@ -123,8 +123,7 @@ fn soft_x86_production_boot_uses_topology_count() {
     let expected = std::env::var("CARRICK_EXPOSED_CPUS")
         .ok()
         .map_or(2, |value| value.parse::<usize>().expect("CPU exposure"))
-        .min(2);
-    assert!(matches!(expected, 1 | 2));
+        .min(carrick_x86::cpl0_entry::CPL0_MAX_CPUS);
     assert_eq!(
         carrier
             .carrier_capabilities()
@@ -135,15 +134,40 @@ fn soft_x86_production_boot_uses_topology_count() {
         expected
     );
     assert_eq!(Cpl0BootCarrier::cpu_count(&carrier), expected);
-    if expected == 1 {
+    assert!(
+        Cpl0BootCarrier::run_cpu(&mut carrier, expected).is_err(),
+        "a CPU past the topology must be refused without entering a soft CPU"
+    );
+    // The neutral handoff runs every non-boot CPU to READY on its own slot.
+    let parts = carrier.into_worker_parts().expect("worker handoff");
+    assert_eq!(parts.cpu_count(), expected);
+    let (_, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    assert_eq!(factory.capture_physical_state().vcpus.len(), expected);
+}
+
+/// #3680: the soft x86 carrier builds one soft core per CPU the shared
+/// topology selects, so three, four and eight CPUs boot and every peer
+/// reports READY on its own slot. Before, the soft carrier held two cores and
+/// clamped the topology to two.
+#[test]
+fn soft_x86_production_boot_reaches_three_four_and_eight_cpus() {
+    for cpus in ["3", "4", "8"] {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg("soft_x86_production_boot_uses_topology_count")
+            .env("CARRICK_EXPOSED_CPUS", cpus)
+            .output()
+            .expect("multi-CPU production boot subprocess");
         assert!(
-            Cpl0BootCarrier::run_cpu(&mut carrier, 1).is_err(),
-            "an absent peer must be refused without entering the soft CPU"
+            output.status.success(),
+            "cpus={cpus}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
-        let parts = carrier.into_worker_parts().expect("worker handoff");
-        assert_eq!(parts.cpu_count(), 1);
-        let (_, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
-        assert_eq!(factory.capture_physical_state().vcpus.len(), 1);
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "cpus={cpus}: the boot witness did not run"
+        );
     }
 }
 
