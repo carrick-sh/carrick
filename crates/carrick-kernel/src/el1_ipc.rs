@@ -328,16 +328,13 @@ pub enum InstallHostDescriptionError {
 }
 
 impl InstallHostDescriptionError {
-    /// The answer for a description-store or table growth the install
-    /// needed and could not get. Only storage the pool cannot supply is
-    /// ENOMEM and only the zone's file ceiling is ENFILE. Any other refusal
-    /// (a retired table, a corrupt extent, an invariant) is `Unavailable`,
+    /// The answer for a table growth the install needed and could not get.
+    /// Only storage the pool cannot supply is ENOMEM. Any other refusal (a
+    /// retired table, a corrupt extent, an invariant) is `Unavailable`,
     /// never a guessed errno (#3722 review P0-2).
     fn from_growth(error: AdmissionError) -> Self {
         match error {
-            AdmissionError::NoMemory
-            | AdmissionError::Shared(IpcError::Fd(fd::Error::NoMemory)) => Self::NoMemory,
-            AdmissionError::Shared(IpcError::ZoneLimit) => Self::FileTableFull,
+            AdmissionError::NoMemory => Self::NoMemory,
             _ => Self::Unavailable,
         }
     }
@@ -1401,7 +1398,12 @@ impl HostIpc {
                 Ok(number) => return Ok(number),
                 Err(fd::Error::NeedsOfds) => {
                     if let Err(error) = self.grow_descriptions(seen) {
-                        return forget(InstallHostDescriptionError::from_growth(error));
+                        return forget(match error {
+                            AdmissionError::Shared(IpcError::ZoneLimit) => {
+                                InstallHostDescriptionError::FileTableFull
+                            }
+                            _ => InstallHostDescriptionError::NoMemory,
+                        });
                     }
                 }
                 Err(fd::Error::NeedsBacking { descriptors }) => {
