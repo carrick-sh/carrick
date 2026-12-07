@@ -4082,6 +4082,183 @@ mod tests {
         assert_eq!(stat_ino(b"/tmp/libc.so.6.again"), ino_cross);
     }
 
+    /// The three guest operations that copy a lower file up (#3615).
+    #[derive(Clone, Copy, Debug)]
+    enum CopyUpTrigger {
+        WritableOpen,
+        HardLink,
+        Rename,
+    }
+
+    /// #3615: a copy-up whose content write fails (an injected mid-copy
+    /// `ENOSPC`) must publish nothing. Through the production native venue,
+    /// for each trigger (writable open, hard link, rename) and the given
+    /// ISA's entry decoder: the call answers `ENOSPC`, the guest still reads
+    /// the complete lower contents under the lower name with the lower
+    /// `st_ino`, the link or rename target stays absent, and no staging file
+    /// is left in the upper. Rerunning the same call without the fault then
+    /// copies up and succeeds.
+    fn copy_up_write_failure_keeps_complete_lower(trigger: CopyUpTrigger, x86: bool) {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault;
+        const LOWER: &[u8] = b"\x7fELF-libc-bytes";
+        const SRC: &[u8] = b"/usr/lib/libc.so.6";
+        const DST: &[u8] = b"/tmp/libc.so.6";
+        {
+            let fixture = mutation_child(Upper::Host);
+            let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+            let stat_ino = |path: &[u8]| -> u64 {
+                let (rc, bytes) = fixture.result(
+                    Some(&authority),
+                    record(
+                        fixture.table,
+                        HostFileOp::Newfstatat,
+                        FDCWD,
+                        [0; 4],
+                        path,
+                        carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                    ),
+                );
+                assert_eq!(rc, 0, "stat {}", String::from_utf8_lossy(path));
+                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
+                    .unwrap()
+                    .st_ino
+            };
+            let call = || -> i64 {
+                let rdwr = carrick_abi::LINUX_O_RDWR;
+                match (trigger, x86) {
+                    (CopyUpTrigger::WritableOpen, false) => fixture.child_call(
+                        &authority,
+                        56,
+                        [FDCWD as u64, 0, rdwr, 0, 0, 0],
+                        &[(1, SRC)],
+                    ),
+                    (CopyUpTrigger::WritableOpen, true) => fixture.child_call_x86(
+                        &authority,
+                        257,
+                        [FDCWD as u64, 0, rdwr, 0, 0, 0],
+                        &[(1, SRC)],
+                    ),
+                    (CopyUpTrigger::HardLink, false) => fixture.child_call(
+                        &authority,
+                        37,
+                        [FDCWD as u64, 0, FDCWD as u64, 0, 0, 0],
+                        &[(1, SRC), (3, DST)],
+                    ),
+                    (CopyUpTrigger::HardLink, true) => {
+                        fixture.child_call_x86(&authority, 86, [0; 6], &[(0, SRC), (1, DST)])
+                    }
+                    (CopyUpTrigger::Rename, false) => fixture.child_call(
+                        &authority,
+                        38,
+                        [FDCWD as u64, 0, FDCWD as u64, 0, 0, 0],
+                        &[(1, SRC), (3, DST)],
+                    ),
+                    (CopyUpTrigger::Rename, true) => {
+                        fixture.child_call_x86(&authority, 82, [0; 6], &[(0, SRC), (1, DST)])
+                    }
+                }
+            };
+            let staging_residue = || -> Vec<std::path::PathBuf> {
+                let mut found = Vec::new();
+                let mut dirs = vec![fixture._upper.as_ref().unwrap().path().to_path_buf()];
+                while let Some(dir) = dirs.pop() {
+                    for entry in std::fs::read_dir(&dir).unwrap() {
+                        let entry = entry.unwrap();
+                        if entry.file_type().unwrap().is_dir() {
+                            dirs.push(entry.path());
+                        } else if entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".carrick-copyup")
+                        {
+                            found.push(entry.path());
+                        }
+                    }
+                }
+                found
+            };
+
+            let lower_ino = stat_ino(SRC);
+            test_copy_up_fault::fail_next_write(libc::ENOSPC);
+            let failed = call();
+            let consumed = !test_copy_up_fault::armed();
+            test_copy_up_fault::disarm();
+            assert!(consumed, "{trigger:?} x86={x86}: the copy-up never wrote");
+            assert_eq!(
+                fixture.venue_contents(&authority, SRC),
+                LOWER,
+                "{trigger:?} x86={x86}: a failed copy-up published partial contents"
+            );
+            assert_eq!(failed, -28, "{trigger:?} x86={x86}: ENOSPC");
+            assert_eq!(stat_ino(SRC), lower_ino, "{trigger:?} x86={x86}");
+            assert_eq!(
+                fixture.venue_open(&authority, DST, carrick_abi::LINUX_O_RDONLY, 0),
+                -2,
+                "{trigger:?} x86={x86}: the target was published"
+            );
+            assert_eq!(staging_residue(), Vec::<std::path::PathBuf>::new());
+
+            // The same call without the fault copies up and succeeds.
+            let rc = call();
+            assert!(rc >= 0, "{trigger:?} x86={x86}: rerun answered {rc}");
+            let published = match trigger {
+                CopyUpTrigger::WritableOpen => SRC,
+                CopyUpTrigger::HardLink | CopyUpTrigger::Rename => DST,
+            };
+            assert_eq!(fixture.venue_contents(&authority, published), LOWER);
+            assert_eq!(stat_ino(published), lower_ino, "{trigger:?} x86={x86}");
+            assert_eq!(staging_residue(), Vec::<std::path::PathBuf>::new());
+        }
+    }
+
+    /// [`copy_up_write_failure_keeps_complete_lower`]: WritableOpen from
+    /// an aarch64 fork child (`openat` 56, `linkat` 37 or
+    /// `renameat` 38).
+    #[test]
+    fn native_writable_open_copy_up_write_failure_keeps_complete_lower() {
+        copy_up_write_failure_keeps_complete_lower(CopyUpTrigger::WritableOpen, false);
+    }
+
+    /// [`copy_up_write_failure_keeps_complete_lower`]: HardLink from
+    /// an aarch64 fork child (`openat` 56, `linkat` 37 or
+    /// `renameat` 38).
+    #[test]
+    fn native_hard_link_copy_up_write_failure_keeps_complete_lower() {
+        copy_up_write_failure_keeps_complete_lower(CopyUpTrigger::HardLink, false);
+    }
+
+    /// [`copy_up_write_failure_keeps_complete_lower`]: Rename from
+    /// an aarch64 fork child (`openat` 56, `linkat` 37 or
+    /// `renameat` 38).
+    #[test]
+    fn native_rename_copy_up_write_failure_keeps_complete_lower() {
+        copy_up_write_failure_keeps_complete_lower(CopyUpTrigger::Rename, false);
+    }
+
+    /// [`copy_up_write_failure_keeps_complete_lower`]: WritableOpen from
+    /// an x86_64 fork child (`openat` 257, `link` 86 or
+    /// `rename` 82, decoded by the production x86 entry decoder).
+    #[test]
+    fn native_x86_writable_open_copy_up_write_failure_keeps_complete_lower() {
+        copy_up_write_failure_keeps_complete_lower(CopyUpTrigger::WritableOpen, true);
+    }
+
+    /// [`copy_up_write_failure_keeps_complete_lower`]: HardLink from
+    /// an x86_64 fork child (`openat` 257, `link` 86 or
+    /// `rename` 82, decoded by the production x86 entry decoder).
+    #[test]
+    fn native_x86_hard_link_copy_up_write_failure_keeps_complete_lower() {
+        copy_up_write_failure_keeps_complete_lower(CopyUpTrigger::HardLink, true);
+    }
+
+    /// [`copy_up_write_failure_keeps_complete_lower`]: Rename from
+    /// an x86_64 fork child (`openat` 257, `link` 86 or
+    /// `rename` 82, decoded by the production x86 entry decoder).
+    #[test]
+    fn native_x86_rename_copy_up_write_failure_keeps_complete_lower() {
+        copy_up_write_failure_keeps_complete_lower(CopyUpTrigger::Rename, true);
+    }
+
     /// #3590 (P0 1): an open file description for a copied-up lower file must
     /// keep its guest `st_ino` across both `unlink` and rename-over (via `fstat`
     /// on the held fd), while recreating the whited-out path after unlink still
