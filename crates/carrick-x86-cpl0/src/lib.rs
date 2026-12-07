@@ -216,15 +216,14 @@ mod test_support {
     /// carrier's post-dispatch settle doorbell, until a sibling member has
     /// crossed `NATIVE_CHILD_RETIRE_PORT` for that root; then owe host work,
     /// so the settle doorbell rings from the still-installed retired root.
-    /// Arms only when the caller runs on guest CPU 0 (`..fe77`) or CPU 1
-    /// (`..fe78`), so the retiring sibling crosses on the other CPU: the
-    /// loaded lease's service or the idle peer's. Returns 0 when armed for
-    /// the caller, 1 on the other CPU, 2 when a member already armed it.
+    /// Arms only when the caller runs on guest CPU 0, the loaded lease, so
+    /// the retiring sibling crosses through the idle peer's service. Returns
+    /// 0 when armed for the caller, 1 on another CPU, 2 when a member
+    /// already armed it.
     /// The spin holds its vCPU. A retirement that never comes (about ten
     /// seconds) is recorded as state 4 and owes nothing, which the fixture
     /// reports as a failure.
     pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0: u64 = 0xffff_ffff_ffff_fe77;
-    pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1: u64 = 0xffff_ffff_ffff_fe78;
     /// The hold's state: 0 unarmed, 1 armed, 2 held on the root, 3 released
     /// by the sibling's retirement, 4 given up with the root unretired.
     pub const INJECT_SETTLE_PAST_RETIRE_STATE: u64 = 0xffff_ffff_ffff_fe76;
@@ -2113,10 +2112,8 @@ mod test_support {
             INJECT_OWNER_SIGNAL_AFTER_DISPATCH => {
                 arm_for(&OWNER_SIGNAL_CONTROL, binding).map(|_| 0)
             }
-            INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0
-            | INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1 => {
-                let wanted = u32::from(native == INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1);
-                if binding.cpu_slot != wanted {
+            INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0 => {
+                if binding.cpu_slot != 0 {
                     return Some(1);
                 }
                 Some(arm_for(&RETIRE_HOLD_CONTROL, binding).map_or(2, |_| {
