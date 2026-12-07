@@ -6460,40 +6460,91 @@ fn eviction_returns_code_arena_memory() {
     assert_eq!(again.regions_created, arena.regions_created);
 }
 
-/// Chaining across evicted and reused code (#3709 on the arena, #3710): a
-/// 20,000-block ring through the 16,384-block budget, three times round.
-/// Every block's recorded successor link outlives its target, whose arena
-/// slot now holds another block's code. Each step must still land on its
-/// own block's successor.
+/// A successor link into an evicted block (#3709 on the arena, #3710). Hot
+/// block A ends in `jz B`; its other arm C stays hot too. B runs once, so A
+/// holds a link to it, then a cold scan of 65,536 one-shot blocks evicts B
+/// while A and C stay resident: B's cache slot and its arena slot now hold
+/// other blocks' code. When A next branches to B, the stale link must miss
+/// and B be translated again; following it would run the slot's new code.
 #[test]
 fn a_link_into_an_evicted_block_never_runs_the_slot_s_new_code() {
-    let blocks = 20_000usize;
-    let (mut cpu, mut mem, va) = setup_working_set(blocks);
-    for pass in 0..3 {
-        for block in 0..blocks {
+    let (chunk, chunks) = (64usize, 1024usize);
+    let (code_va, stack_va) = (0x0040_0000u64, 0x0080_0000u64);
+    // A: test rcx, rcx; jz B.  C: jmp rax.  B: mov edx, 0x5eed_1234; jmp rax.
+    let mut code: Vec<u8> = vec![0x48, 0x85, 0xc9, 0x74, 0x02, 0xff, 0xe0];
+    let b_va = code_va + code.len() as u64;
+    code.extend_from_slice(&[0xba, 0x34, 0x12, 0xed, 0x5e, 0xff, 0xe0]);
+    // Cold chunk: `jmp short $+2` x 63, `jmp rbx` (back to A).
+    let cold_va = code_va + code.len() as u64;
+    for _ in 0..chunks {
+        code.extend(std::iter::repeat_n([0xeb, 0x00], chunk - 1).flatten());
+        code.extend_from_slice(&[0xff, 0xe3]);
+    }
+    let mut mem = TestSoftMmuMemory::new();
+    mem.map_range(
+        code_va,
+        code.len().next_multiple_of(4096),
+        PagePerms::USER_RX,
+    );
+    assert!(mem.write_direct(code_va, &code));
+    mem.map_range(stack_va, 8192, PagePerms::USER_RW);
+    let mut cpu = SoftCpu::new(mem.extents()).expect("SoftCpu");
+    cpu.context_mut().gpr[reg::RSP] = stack_va + 4096;
+    cpu.context_mut().gpr[reg::RBX] = code_va;
+    cpu.context_mut().rip = code_va;
+    let run = |cpu: &mut SoftCpu, mem: &mut TestSoftMmuMemory, blocks: usize| {
+        for _ in 0..blocks {
             assert!(matches!(
-                cpu.step_block(&mut mem).unwrap(),
+                cpu.step_block(mem).unwrap(),
                 SoftCpuExit::Continue { .. }
             ));
-            assert_eq!(
-                cpu.context().rip,
-                va + 2 * (block as u64 + 1),
-                "pass {pass}, block {block}"
-            );
         }
-        assert!(matches!(
-            cpu.step_block(&mut mem).unwrap(),
-            SoftCpuExit::Continue { .. }
-        ));
-        assert_eq!(cpu.context().rip, va);
+    };
+    let chunk_va = |n: usize| cold_va + (2 * chunk * n) as u64;
+    // A -> B -> chunk 0 -> A: A now links to B.
+    cpu.context_mut().gpr[reg::RCX] = 0;
+    cpu.context_mut().gpr[reg::RAX] = chunk_va(0);
+    run(&mut cpu, &mut mem, 1);
+    assert_eq!(cpu.context().rip, b_va);
+    run(&mut cpu, &mut mem, 1 + chunk);
+    assert_eq!(
+        (cpu.context().rip, cpu.context().gpr[reg::RDX]),
+        (code_va, 0x5eed_1234)
+    );
+    // A -> C -> chunk n -> A, for every other chunk: B is never entered.
+    cpu.context_mut().gpr[reg::RCX] = 1;
+    cpu.context_mut().gpr[reg::RDX] = 0;
+    for n in 1..chunks {
+        cpu.context_mut().gpr[reg::RAX] = chunk_va(n);
+        run(&mut cpu, &mut mem, 2 + chunk);
+        assert_eq!(cpu.context().rip, code_va, "chunk {n}");
     }
-    assert_eq!(cpu.translation_count(), 3 * (blocks as u64 + 1));
+    assert_eq!(cpu.context().gpr[reg::RDX], 0);
+    let translated = cpu.translation_count();
+    assert_eq!(
+        translated,
+        (3 + chunk * chunks) as u64,
+        "A and C stayed hot"
+    );
+    assert!(cpu.code_residency().evictions > 40_000);
+    // A -> B again, through A's link to a block that is gone.
+    cpu.context_mut().gpr[reg::RCX] = 0;
+    cpu.context_mut().gpr[reg::RAX] = chunk_va(7);
+    run(&mut cpu, &mut mem, 1);
+    assert_eq!(cpu.context().rip, b_va);
+    run(&mut cpu, &mut mem, 1);
+    assert_eq!(
+        (cpu.context().rip, cpu.context().gpr[reg::RDX]),
+        (chunk_va(7), 0x5eed_1234),
+        "the stale link ran another block's code"
+    );
+    assert_eq!(
+        cpu.translation_count(),
+        translated + 1,
+        "B was translated again"
+    );
     let arena = cpu.code_arena();
     assert_eq!(arena.live_blocks, cpu.code_residency().blocks);
-    assert_eq!(
-        arena.regions_created,
-        (arena.peak_mapped_bytes / carrick_host_jit::REGION_BYTES) as u64
-    );
 }
 
 /// A 16-block hot loop interleaved with cold one-shot blocks well past any
