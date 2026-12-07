@@ -1,3 +1,7 @@
+# #3615: HostFsBackend::create_file_from_rootfs (copy-up, not the
+# immutable-lower fast open) now stages its bytes and publishes with one
+# rename; the fast open is untouched. This contract's expectations,
+# bindings and budgets are unchanged.
 schema_version = 1
 id = "kernel.vfs.immutable-lower-open"
 title = "Immutable-lower open preserves pathname resolution"

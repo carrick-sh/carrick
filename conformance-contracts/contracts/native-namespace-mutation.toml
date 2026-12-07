@@ -1,3 +1,7 @@
+# #3615: HostFsBackend copy-up stages its bytes in the upper and publishes
+# them with one rename, so a failed copy-up leaves the lower visible. New
+# dual-ISA venue witnesses are bound below; this contract's expectations
+# and budgets are unchanged.
 # #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The host fixture edits stage exec replies
 # and check terminal retirement. Namespace mutation fixtures retain their
@@ -77,6 +81,7 @@ vm_free = [
   "carrick-personality-linux::native_host_file::tests::chmod_and_chown_answer_linux_errors_in_ring",
   "carrick-vmm-kvm::cpl0_entry::serial_host_root_legacy_namespace_syscalls_match_linux",
   "carrick-vmm-kvm::cpl0_entry::serial_host_fork_child_legacy_namespace_syscalls_use_canonical_owners",
+  "carrick-kernel::dispatch::native_files::tests::{native_writable_open_copy_up_write_failure_keeps_complete_lower,native_hard_link_copy_up_write_failure_keeps_complete_lower,native_rename_copy_up_write_failure_keeps_complete_lower,native_x86_writable_open_copy_up_write_failure_keeps_complete_lower,native_x86_hard_link_copy_up_write_failure_keeps_complete_lower,native_x86_rename_copy_up_write_failure_keeps_complete_lower,native_writable_open_copy_up_sync_failure_keeps_complete_lower,native_x86_writable_open_copy_up_sync_failure_keeps_complete_lower} (#3615: a copy-up whose host write or fsync fails publishes nothing; the guest reads the complete lower under its name and st_ino, link/rename targets stay ENOENT, no staging file remains, the call answers ENOSPC/EIO)",
 ]
 
 [bindings.unresolved]

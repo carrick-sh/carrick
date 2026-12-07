@@ -1,3 +1,7 @@
+# #3615: only new copy-up witnesses (bound under kernel.native.host-file-
+# venue and kernel.native.namespace-mutation) are added to
+# native_files.rs. This contract's expectations, bindings and budgets are
+# unchanged.
 # #3389 (PR #3473): x86 CarrierCpu::run_loaded admits NATIVE_RUN_FAILURE_PORT
 # on maintenance_root, and Cpl0HostCustody::service_run_failure walks
 # maintenance_root to decode the NativeRunFailure report instead of refusing
