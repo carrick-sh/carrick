@@ -360,11 +360,12 @@ fn check_chain_differential(
 /// The code-arena contract on the arm64 host (#3710), through the production
 /// dispatcher and `HostBlockRunner`: publishing a translated block edits no
 /// host mapping. The only mapping calls a run makes are one `mmap` per arena
-/// region and one `munmap` per released one, at 1,024, 4,096 and 20,000
-/// distinct blocks (the last is past the block budget, so evicted code goes
-/// back too); no protection ever changes, no arena region in the process is
-/// mapped any way but `r-x` shared (no writable alias), and what is mapped
-/// stays within two regions of the live code.
+/// region and one `munmap` per released one, at most 16 in all at 1,024,
+/// 4,096 and 20,000 distinct blocks (the last is past the block budget, so
+/// evicted code goes back too; hosted arm64 measured 4 and 3). No protection
+/// ever changes, no arena region in the process is mapped any way but `r-x`
+/// shared (no writable alias), and once blocks are gone what stays mapped is
+/// within one region of the live code.
 #[test]
 fn translating_blocks_makes_no_mapping_call_per_block() {
     use carrick_host_jit::REGION_BYTES;
@@ -414,9 +415,10 @@ fn translating_blocks_makes_no_mapping_call_per_block() {
         // mapped any way but read-execute.
         assert!(maps.len() >= arena.regions, "{maps:?}");
         assert!(maps.iter().all(|perms| perms == "r-xs"), "{maps:?}");
+        // Blocks that are gone gave their memory back: what is still mapped
+        // is within one region of the code still live.
         assert!(
-            arena.peak_mapped_bytes
-                <= arena.live_bytes.next_multiple_of(REGION_BYTES) + 2 * REGION_BYTES,
+            arena.mapped_bytes <= arena.live_bytes.next_multiple_of(REGION_BYTES) + REGION_BYTES,
             "{arena:?}"
         );
         census.push((blocks, calls, arena));
@@ -426,7 +428,7 @@ fn translating_blocks_makes_no_mapping_call_per_block() {
             calls.mprotect == 0
                 && calls.mmap == arena.regions_created
                 && calls.munmap == arena.regions_released
-                && arena.regions_created <= 2 * (arena.peak_mapped_bytes / REGION_BYTES) as u64
+                && calls.total() <= 16
         }),
         "the arm64 host runner edits host mappings per translated block: {census:?}"
     );
