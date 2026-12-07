@@ -26,15 +26,18 @@ LANELESS=a_block_floor_clock_attached_without_a_lane_still_counts_blocks
 # The soft carrier's witness, through SoftRunner::run.
 RUNNER=soft_runner_counter_reads_include_chained_and_sibling_blocks
 
+# Two live vCPUs on the production worker path.
+LIVE=two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read
+
 witness() {
-    if [ "$1" = "$RUNNER" ]; then
+    if [ "$1" = "$RUNNER" ] || [ "$1" = "$LIVE" ]; then
         cargo test --locked -p carrick-vmm-soft --test soft_siblings -- --exact "$1"
     else
         cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer -- --exact "$1"
     fi
 }
 
-for t in "$BATCH" "$MONO" "$ORDER" "$SKEW" "$CHAIN" "$INCHAIN" "$TIMER" "$PARK" "$LANELESS" "$RUNNER"; do
+for t in "$BATCH" "$MONO" "$ORDER" "$SKEW" "$CHAIN" "$INCHAIN" "$TIMER" "$PARK" "$LANELESS" "$RUNNER" "$LIVE"; do
     log="$LOG_DIR/baseline-$t.log"
     witness "$t" > "$log" 2>&1 || {
         echo "BASELINE-FAILED $t (log: $log)" >&2
@@ -68,6 +71,8 @@ run_mutant M1-fold-every-block "$BATCH" "a running vCPU wrote the shared floor i
 run_mutant M1-fold-every-block "$CHAIN" "metric: SoftcpuBlockClockSharedWritesPerQuantum"
 run_mutant M2-read-unpublished "$ORDER" "vCPU read"
 run_mutant M2-read-unpublished "$MONO" "after vCPU"
+# Guest exit 98: a read below the sibling's earlier read.
+run_mutant M2-read-unpublished "$LIVE" "left: Some(98)"
 run_mutant M3-double-batch "$SKEW" "by more than the budget"
 run_mutant M3-double-batch "$CHAIN" "metric: SoftcpuBlockClockHeldBlocks"
 run_mutant M4-poll-ignores-own-blocks "$TIMER" "assertion failed: matches!"
@@ -85,4 +90,6 @@ run_mutant M9-account-at-chain-exit "$CHAIN" "metric: SoftcpuBlockClockHeldBlock
 run_mutant M9-account-at-chain-exit "$RUNNER" "cpu 0 read host time, not the floor"
 run_mutant M10-never-fold-on-batch "$CHAIN" "never reached the shared floor"
 run_mutant M11-peer-off-the-shared-clock "$RUNNER" "cpu 1 read host time, not the floor"
+# Guest exit 98: the peer reads another counter, below its sibling's.
+run_mutant M11-peer-off-the-shared-clock "$LIVE" "left: Some(98)"
 run_mutant M14-slot0-off-the-shared-clock "$RUNNER" "cpu 0 read host time, not the floor"
