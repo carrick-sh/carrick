@@ -1080,7 +1080,9 @@ fn rust_files(directory: &Path, top: bool, out: &mut Vec<PathBuf>) -> Result<(),
         // A symlink is reached, if at all, through the module tree, which
         // refuses to follow it.
         if kind.is_dir() {
-            if !(top && entry.file_name() == "target") && !path.join("Cargo.toml").exists() {
+            let skipped =
+                (top && entry.file_name() == "target") || path.join("Cargo.toml").exists();
+            if !skipped {
                 rust_files(&path, false, out)?;
             }
         } else if kind.is_file() && rust {
