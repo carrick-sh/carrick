@@ -746,7 +746,8 @@ fn base_counts(root: &Path, base: &str, policy: &Policy) -> Result<Counts, Strin
         counts.retain(|(family, _), _| {
             !matches!(family, Family::PersonalitySide | Family::BackendSide)
         });
-        counts.extend(Policy::parse(&text.stdout)?.membership());
+        let _ = Policy::parse(&text.stdout)?;
+        counts.extend(policy.membership());
     }
     Ok(counts)
 }
