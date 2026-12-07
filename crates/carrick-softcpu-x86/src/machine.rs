@@ -10,7 +10,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::apic::{ApicCluster, ApicNode, MonotonicTscClock, TscClock};
+use crate::apic::{ApicCluster, ApicNode, BLOCK_TSC_FOLD_BLOCKS, MonotonicTscClock, TscClock};
 use crate::context::{SoftCpuContext, SoftSegment, X86Exception, X86ExceptionVector, reg};
 use crate::cpu::{SoftCpu, SoftCpuExit, SoftCpuNewError};
 use crate::cpuid::CpuidAuthority;
@@ -294,9 +294,10 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
     ///
     /// # TSC floor publication bound
     ///
-    /// The vCPU counts each block as it retires, in its own `MsrFile`: a
-    /// private add, not a call on the shared [`TscClock`]. The count is
-    /// published to the clock ([`TscClock::account_blocks`]):
+    /// The launch counts each block as it retires in a local, and stores the
+    /// vCPU's running total into its own `MsrFile`: a private store, not a call
+    /// on the shared [`TscClock`]. The blocks not yet published are folded into
+    /// the clock ([`TscClock::account_blocks`]):
     ///
     /// - every [`crate::BLOCK_TSC_FOLD_BLOCKS`] blocks, mid-chain if need be,
     ///   so the shared floor trails a running vCPU by fewer than that whatever
@@ -361,6 +362,13 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
         }
 
         let mut blocks = 0u64;
+        // The launch counts blocks in locals: the vCPU's running total, stored
+        // back as each block retires, and the total at which it next publishes.
+        // A publication inside a block (a counter read) only moves the published
+        // mark up, so the vCPU never holds back `BLOCK_TSC_FOLD_BLOCKS` or more.
+        let msrs = self.machine.cpu.context().msrs();
+        let mut retired_total = msrs.retired_blocks();
+        let mut publish_at = msrs.published_blocks() + BLOCK_TSC_FOLD_BLOCKS;
         let (last_rip, exit) = loop {
             let ctx = self.machine.cpu.context();
             let (rip, cpl_before) = (ctx.rip, ctx.cpl);
@@ -372,8 +380,14 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
                     .step_block_in_run_polled(&mut self.machine.mem)
             };
             blocks += 1;
+            retired_total += 1;
             // Before the successor runs: its counter reads include this block.
-            self.machine.cpu.context().msrs().retire_block();
+            let msrs = self.machine.cpu.context().msrs();
+            msrs.set_retired_blocks(retired_total);
+            if retired_total >= publish_at {
+                msrs.publish_blocks();
+                publish_at = retired_total + BLOCK_TSC_FOLD_BLOCKS;
+            }
             if cpl_before == 3 {
                 // A block ending in a syscall, software interrupt or fault also
                 // consumes the budget. Kernel execution and user returns cannot reload it.

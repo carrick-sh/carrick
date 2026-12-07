@@ -2,7 +2,8 @@
 """#3703 block-clock mutants: apply one named source mutant to the tree.
 
 Each mutant deletes or weakens one fold site of the flush-before-read
-design: a vCPU counts retired blocks privately (`MsrFile::retire_block`)
+design: a launch counts retired blocks in a local, stores the vCPU's total
+in its `MsrFile` as each block retires,
 and publishes them to the shared clock in batches and before every
 guest-visible counter value.
 """
@@ -14,7 +15,7 @@ MACHINE = "crates/carrick-softcpu-x86/src/machine.rs"
 CONTEXT = "crates/carrick-softcpu-x86/src/context.rs"
 CARRIER = "crates/carrick-vmm-soft/src/carrier.rs"
 
-BATCH_TEST = "        if held >= BLOCK_TSC_FOLD_BLOCKS {\n"
+BATCH_TEST = "            if retired_total >= publish_at {\n"
 READ_PUBLISH = """            self.publish_blocks();
             return self.tsc_base.wrapping_add(clock.now_tsc(tsc_hz));
 """
@@ -25,15 +26,16 @@ POLL_FALLBACK = """            .unwrap_or_else(|| {
                 self.publish_blocks();
                 clock.now_tsc(tsc_hz)
 """
-CHAIN_RETIRE = """            // Before the successor runs: its counter reads include this block.
-            self.machine.cpu.context().msrs().retire_block();
+CHAIN_RETIRE = """            msrs.set_retired_blocks(retired_total);
 """
 CHAIN_RESULT = """        Ok(ChainedLaunch {
             blocks,
 """
-RETIRE_AT_CHAIN_EXIT = """        for _ in 0..blocks {
-            self.machine.cpu.context().msrs().retire_block();
-        }
+RETIRE_AT_CHAIN_EXIT = """        self.machine
+            .cpu
+            .context()
+            .msrs()
+            .set_retired_blocks(retired_total);
 """
 FIRE_PUBLISH = """        if fired {
             // No sibling may read the counter below a timer that has fired.
@@ -60,12 +62,16 @@ PEER_CLOCK = """        if let Some(peer) = self.peer.as_mut() {
 """
 
 MUTANTS = {
-    # retire_block publishes on every block: the shared write per block is back.
-    "M1-fold-every-block": (MSR, BATCH_TEST, "        if held >= 1 {\n"),
-    # retire_block holds two batches back: past the 63-block skew budget.
-    "M3-double-batch": (MSR, BATCH_TEST, "        if held >= 2 * BLOCK_TSC_FOLD_BLOCKS {\n"),
-    # retire_block never publishes on its batch: only reads, halts and exits do.
-    "M10-never-fold-on-batch": (MSR, BATCH_TEST, "        if false {\n"),
+    # run_chain publishes on every block: the shared write per block is back.
+    "M1-fold-every-block": (MACHINE, BATCH_TEST, "            if true {\n"),
+    # run_chain holds two batches back: past the 63-block skew budget.
+    "M3-double-batch": (
+        MACHINE,
+        BATCH_TEST,
+        "            if retired_total >= publish_at + BLOCK_TSC_FOLD_BLOCKS {\n",
+    ),
+    # run_chain never publishes on its batch: only reads, halts and exits do.
+    "M10-never-fold-on-batch": (MACHINE, BATCH_TEST, "            if false {\n"),
     # A guest read (RDTSC, RDMSR(IA32_TSC), LAPIC access) skips the publish.
     "M2-read-unpublished": (MSR, READ_PUBLISH, READ_PUBLISH.replace("            self.publish_blocks();\n", "")),
     # WRMSR(IA32_TSC) takes its base against a counter missing the vCPU's blocks.
@@ -73,7 +79,7 @@ MUTANTS = {
     # The timer poll forgets the vCPU's unpublished blocks.
     "M4-poll-ignores-own-blocks": (
         MSR,
-        ".peek_tsc(tsc_hz, self.unpublished_blocks.0.get())",
+        ".peek_tsc(tsc_hz, self.held_blocks())",
         ".peek_tsc(tsc_hz, 0)",
     ),
     # The shared clock's peek forgets the unpublished blocks it is handed.
@@ -90,7 +96,7 @@ MUTANTS = {
     "M6-no-publish-on-exit": (MACHINE, DROP_PUBLISH, ""),
     # A halting vCPU keeps its blocks, parked or not.
     "M8-halt-unpublished": (MACHINE, HALT_PUBLISH, ""),
-    # #3709's accounting: a chain's blocks are counted when the chain ends.
+    # #3709's accounting: a chain's blocks reach the vCPU's count when the chain ends.
     "M9-account-at-chain-exit": [
         (MACHINE, CHAIN_RETIRE, ""),
         (MACHINE, CHAIN_RESULT, RETIRE_AT_CHAIN_EXIT + CHAIN_RESULT),

@@ -9,7 +9,7 @@ use std::mem::offset_of;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use crate::apic::{BLOCK_TSC_FOLD_BLOCKS, MonotonicTscClock, TscClock};
+use crate::apic::{MonotonicTscClock, TscClock};
 use crate::cpuid::{CpuidAuthority, DEFAULT_TSC_HZ};
 use crate::mmu::is_canonical_va;
 
@@ -142,20 +142,29 @@ pub struct MsrFile {
     tsc_base: u64,
     tsc_anchor: Option<Instant>,
     clock: Option<Arc<dyn TscClock>>,
-    /// Blocks this vCPU retired and has not yet published to `clock`.
-    unpublished_blocks: UnpublishedBlocks,
+    /// Blocks this vCPU retired, and how many of them `clock` has been given.
+    block_count: BlockCount,
 }
 
-/// A vCPU's retired blocks that its clock has not been told about yet (#3703).
+/// A vCPU's retired-block count and the part of it its clock has been given
+/// (#3703). `retired - published` are the blocks the vCPU holds back.
 ///
-/// A plain cell: only the vCPU's own thread counts and publishes, so the
-/// block loop pays a private add, not a shared write. A copy of an `MsrFile`
-/// holds none: the blocks stay with the vCPU that retired them, and are
-/// published once.
+/// Plain cells: only the vCPU's own thread counts and publishes, so the block
+/// loop pays one private store a block, not a shared write. A copy of an
+/// `MsrFile` holds none: the blocks stay with the vCPU that retired them, and
+/// are published once.
+///
+/// The cells sit on a 128-byte line pair of their own (an adjacent-line
+/// prefetch pair): beside the rest of the vCPU state the per-block store
+/// measured 4 to 8% slower at 4 vCPUs on the chained path (#3718's A/B).
 #[derive(Debug, Default)]
-struct UnpublishedBlocks(Cell<u64>);
+#[repr(align(128))]
+struct BlockCount {
+    retired: Cell<u64>,
+    published: Cell<u64>,
+}
 
-impl Clone for UnpublishedBlocks {
+impl Clone for BlockCount {
     fn clone(&self) -> Self {
         Self::default()
     }
@@ -211,7 +220,10 @@ impl MsrFile {
             tsc_base: 0,
             tsc_anchor: None,
             clock: None,
-            unpublished_blocks: UnpublishedBlocks(Cell::new(0)),
+            block_count: BlockCount {
+                retired: Cell::new(0),
+                published: Cell::new(0),
+            },
         }
     }
 
@@ -329,7 +341,7 @@ impl MsrFile {
             return self.read_tsc(tsc_hz);
         };
         let now = clock
-            .peek_tsc(tsc_hz, self.unpublished_blocks.0.get())
+            .peek_tsc(tsc_hz, self.held_blocks())
             .unwrap_or_else(|| {
                 self.publish_blocks();
                 clock.now_tsc(tsc_hz)
@@ -337,25 +349,41 @@ impl MsrFile {
         self.tsc_base.wrapping_add(now)
     }
 
-    /// Count one retired block. The block loop calls this as each block
-    /// retires, inside a chain too; the count reaches the clock in batches of
-    /// [`BLOCK_TSC_FOLD_BLOCKS`], so a running vCPU holds back fewer than that.
+    /// Blocks this vCPU retired and has not published.
     #[inline]
-    pub(crate) fn retire_block(&self) {
-        let held = self.unpublished_blocks.0.get() + 1;
-        self.unpublished_blocks.0.set(held);
-        if held >= BLOCK_TSC_FOLD_BLOCKS {
-            self.publish_blocks();
-        }
+    fn held_blocks(&self) -> u64 {
+        self.block_count.retired.get() - self.block_count.published.get()
+    }
+
+    /// The vCPU's retired-block count, read once per launch by the block loop,
+    /// which keeps it in a local and stores it back as each block retires.
+    #[inline]
+    pub(crate) fn retired_blocks(&self) -> u64 {
+        self.block_count.retired.get()
+    }
+
+    /// The part of [`Self::retired_blocks`] the clock has been given.
+    #[inline]
+    pub(crate) fn published_blocks(&self) -> u64 {
+        self.block_count.published.get()
+    }
+
+    /// Record the block loop's retired-block count: a store, before the next
+    /// block runs, so a counter read in that block includes every block before it.
+    #[inline]
+    pub(crate) fn set_retired_blocks(&self, retired: u64) {
+        self.block_count.retired.set(retired);
     }
 
     /// Publish the blocks this vCPU retired and still holds to its clock.
     pub(crate) fn publish_blocks(&self) {
-        let blocks = self.unpublished_blocks.0.replace(0);
-        if blocks != 0
-            && let Some(clock) = self.clock.as_ref()
-        {
-            clock.account_blocks(blocks);
+        let retired = self.block_count.retired.get();
+        let held = retired - self.block_count.published.get();
+        if held != 0 {
+            self.block_count.published.set(retired);
+            if let Some(clock) = self.clock.as_ref() {
+                clock.account_blocks(held);
+            }
         }
     }
 
