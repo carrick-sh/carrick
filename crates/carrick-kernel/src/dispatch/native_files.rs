@@ -4347,7 +4347,9 @@ mod tests {
             let reclen = u16::from_le_bytes([bytes[at + 16], bytes[at + 17]]) as usize;
             assert!(reclen >= 19, "dirent record length {reclen}");
             let name = &bytes[at + 19..at + reclen];
-            let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+            // Trim the record's NUL padding only: a leaked internal name
+            // decoded with a leading NUL byte must still show.
+            let end = name.iter().rposition(|b| *b != 0).map_or(0, |last| last + 1);
             names.push(name[..end].to_vec());
             at += reclen;
         }
