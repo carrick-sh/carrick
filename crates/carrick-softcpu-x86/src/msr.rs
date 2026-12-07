@@ -8,7 +8,7 @@ use std::mem::offset_of;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use crate::apic::{MonotonicTscClock, TscClock};
+use crate::apic::{BlockTscLane, MonotonicTscClock, TscClock};
 use crate::cpuid::{CpuidAuthority, DEFAULT_TSC_HZ};
 use crate::mmu::is_canonical_va;
 
@@ -141,6 +141,9 @@ pub struct MsrFile {
     tsc_base: u64,
     tsc_anchor: Option<Instant>,
     clock: Option<Arc<dyn TscClock>>,
+    /// `clock` again when it is a [`BlockTscLane`], so the per-block account
+    /// is a direct call. Always the same object as `clock`, or `None`.
+    block_lane: Option<Arc<BlockTscLane>>,
 }
 
 impl PartialEq for MsrFile {
@@ -193,6 +196,7 @@ impl MsrFile {
             tsc_base: 0,
             tsc_anchor: None,
             clock: None,
+            block_lane: None,
         }
     }
 
@@ -205,6 +209,7 @@ impl MsrFile {
     /// Attaches an injectable [`TscClock`] for deterministic or shared TSC reads and deadline waits.
     pub fn set_clock(&mut self, clock: Arc<dyn TscClock>) {
         self.clock = Some(clock);
+        self.block_lane = None;
     }
 
     /// Returns the attached [`TscClock`], if any.
@@ -300,6 +305,22 @@ impl MsrFile {
         match self.clock.as_ref() {
             Some(clock) => self.tsc_base.wrapping_add(clock.poll_tsc(tsc_hz)),
             None => self.read_tsc(tsc_hz),
+        }
+    }
+
+    /// Attach this vCPU's lane on a shared block-floor clock as its clock.
+    pub(crate) fn set_block_lane(&mut self, lane: Arc<BlockTscLane>) {
+        self.clock = Some(Arc::clone(&lane) as Arc<dyn TscClock>);
+        self.block_lane = Some(lane);
+    }
+
+    /// Account one retired block on this vCPU's clock.
+    #[inline]
+    pub(crate) fn account_block(&self) {
+        if let Some(lane) = self.block_lane.as_ref() {
+            lane.account();
+        } else if let Some(clock) = self.clock.as_ref() {
+            clock.account_block();
         }
     }
 

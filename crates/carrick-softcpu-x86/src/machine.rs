@@ -151,7 +151,9 @@ impl<M: SoftMmuMemory> SoftMachine<M> {
     /// Share a host-monotonic block-floor TSC across sibling vCPUs. This vCPU
     /// accounts its blocks on its own [`crate::apic::BlockTscLane`] of `clock`.
     pub fn set_shared_block_tsc_clock(&mut self, clock: Arc<MonotonicTscClock>) {
-        self.set_clock(Arc::new(clock.lane()));
+        self.cpu
+            .context_mut()
+            .set_block_lane(Arc::new(clock.lane()));
         self.wait_for_armed_timer = true;
     }
 
@@ -368,9 +370,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
             };
             blocks += 1;
             // Before the successor runs: its counter reads include this block.
-            if let Some(clock) = self.machine.cpu.context().msrs().clock() {
-                clock.account_block();
-            }
+            self.machine.cpu.context().msrs().account_block();
             if cpl_before == 3 {
                 // A block ending in a syscall, software interrupt or fault also
                 // consumes the budget. Kernel execution and user returns cannot reload it.
@@ -454,6 +454,10 @@ fn wait_for_apic_event(
     let Some(max_wait) =
         max_wait.or_else(|| (wait_for_armed_timer && deadline.is_some()).then_some(Duration::MAX))
     else {
+        // The vCPU halts without waiting here: it still holds nothing back.
+        if let Some(clock) = ctx.msrs().clock() {
+            clock.settle_blocks();
+        }
         return;
     };
     let tsc_hz = ctx.tsc_hz();
