@@ -23,7 +23,8 @@
 // its package archives into fresh heap spans (#3050: `read ...: bad
 // address`). A read that answers anything but the image's size (zero
 // included) exits 93, printing its errno; one whose bytes differ from the
-// image's exits 90.
+// image's exits 90. With -DREADERS -DEXIT_MID_READ the root forks nothing:
+// it sleeps 1.5 s and calls `exit_group(42)` beside the running readers.
 //
 // No libc: the threads are raw `clone` calls on mapped stacks.
 static long sc(long n, long a, long b, long c, long d, long e, long f) {
@@ -291,6 +292,13 @@ void start_c(long *sp) {
             rounds_done = round + 1;
         }
     }
+#elif defined(EXIT_MID_READ)
+    // #3759: no vfork rounds. The root sleeps while the readers loop, then
+    // closes the process with `exit_group(42)` with every reader still
+    // mapping, reading or unmapping. Linux answers 42.
+    long nap[2] = {1, 500000000};
+    sc(35, (long)nap, 0, 0, 0, 0, 0);
+    sc(231, 42, 0, 0, 0, 0, 0);
 #else
     spawn(spawn_rounds);
     wait_for(&spawner_done, 1);
