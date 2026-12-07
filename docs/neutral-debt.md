@@ -35,8 +35,16 @@ symlink, a build script's `OUT_DIR`). Paths are resolved through symlinks,
 and a file in a crate nested inside another belongs to the nested one. Each
 file outside its reader's directory must be listed under `external_loads`
 (as a repository path, or `$OUT_DIR/<path>` for the crate's own build-script
-output). A crate that produced no unit must be listed under
-`gate_host_unbuilt`.
+output). Crates whose default features do not build on the gate host get a
+second pass with `--no-default-features --features <gate_host_features>`
+(the features the Linux lanes build with); a crate that still produces no
+unit must be listed under `gate_host_unbuilt`. An entry of either list that
+the compiler no longer needs is refused as stale, so it cannot pre-admit a
+load. The check compiles in `<target>/neutral-debt/<checkout key>`: Cargo
+names a member's units relative to the workspace root, so two checkouts
+sharing a `CARGO_TARGET_DIR` would otherwise read each other's dep-info.
+`CARRICK_NEUTRAL_DEBT_LOADS=0` skips the compile; only the test that drives
+the counters on a copy of the real tree sets it.
 
 **Layer 2 is a trend counter.** The source census still counts, per crate:
 
@@ -49,7 +57,7 @@ output). A crate that produced no unit must be listed under
 
 A rise in a layer-2 counter still fails CI. A way around a layer-2 counter is
 a P1 follow-up, not a P0, because layer 1 already stops the structural leak.
-Known layer-2 gaps are tracked in the issue linked from #3736.
+Known layer-2 gaps are tracked in #3774.
 
 ### Which files
 
@@ -104,8 +112,9 @@ shared kernel modules still carry it in their names.
 
 - Dep-info covers the gate host's build: Linux x86_64, default features,
   all targets. A load under a cfg or feature that build does not enable is
-  unread by layer 1; layer 2's `external_path` still sees one that leaves
-  `crates/` (#3734 follow-up linked from #3736).
+  unread by layer 1, and so is `carrick-vmm-hvf`, which only builds on
+  macOS; layer 2's `external_path` still sees one that leaves `crates/`
+  (#3775).
 - A glob import of a personality path (`use personality::mm::*`) counts once,
   whatever it brings in (#3756).
 - A macro defined in a backend crate that expands to a backend `cfg` is not
