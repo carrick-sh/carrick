@@ -126,6 +126,9 @@ impl<'a> FsView<'a> {
                     Ok(()) | Err(carrick_vfs::fs_backend::BackendError::Unsupported) => {
                         DispatchOutcome::Returned { value: 0 }
                     }
+                    Err(carrick_vfs::fs_backend::BackendError::Host(errno)) => {
+                        DispatchOutcome::errno(errno)
+                    }
                     Err(_) => DispatchOutcome::errno(LINUX_EROFS),
                 }
             }
@@ -203,6 +206,10 @@ impl<'a> FsView<'a> {
             Ok(()) | Err(carrick_vfs::fs_backend::BackendError::Unsupported) => {
                 self.notify_attrib(context, None, &resolved);
                 Ok(DispatchOutcome::Returned { value: 0 })
+            }
+            // The host refused the mode write (#3748): its errno.
+            Err(carrick_vfs::fs_backend::BackendError::Host(errno)) => {
+                Ok(DispatchOutcome::errno(errno))
             }
             Err(_) => Ok(DispatchOutcome::Returned { value: 0 }),
         }
@@ -424,8 +431,12 @@ impl<'a> FsView<'a> {
                 if let Err(errno) = m.vfs.chown(&m.full_path, uid, gid, false) {
                     return DispatchOutcome::errno(errno);
                 }
-            } else {
-                let _ = self.fs.rootfs_vfs.set_owner(&path, uid, gid);
+            } else if let Err(carrick_vfs::fs_backend::BackendError::Host(errno)) =
+                self.fs.rootfs_vfs.set_owner(&path, uid, gid)
+            {
+                // The host refused the owner write (#3748): its errno, never
+                // a success with the owner lost.
+                return DispatchOutcome::errno(errno);
             }
             self.clear_setid_on_chown(&path);
             if let Some(context) = context {
@@ -574,7 +585,11 @@ impl<'a> FsView<'a> {
                 if let Some(errno) = self.chown_permission_errno(owner, uid, gid) {
                     return Ok(DispatchOutcome::errno(errno));
                 }
-                let _ = self.fs.rootfs_vfs.set_owner(&target_path, uid, gid);
+                if let Err(carrick_vfs::fs_backend::BackendError::Host(errno)) =
+                    self.fs.rootfs_vfs.set_owner(&target_path, uid, gid)
+                {
+                    return Ok(DispatchOutcome::errno(errno));
+                }
                 self.clear_setid_on_chown(&target_path);
                 Ok(DispatchOutcome::Returned { value: 0 })
             }

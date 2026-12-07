@@ -4493,6 +4493,89 @@ mod tests {
         );
     }
 
+    /// #3748 review P0-1: a guest `fchownat` or `fchmodat` (to a mode without
+    /// owner read-write, kept in the guest-mode xattr) on a `--fs host` upper
+    /// file answers the host errno of the refused `fsetxattr`, through the
+    /// production native venue: never success with the metadata lost. (A
+    /// path `utimensat` stays deliberately best-effort in the dispatcher,
+    /// `fs/attr.rs`; the backend's `set_times` errno is witnessed in
+    /// `carrick-vfs`.)
+    fn upper_metadata_setters_answer_host_errno(x86: bool) {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::{self, Step};
+        let fixture = mutation_child(Upper::Host);
+        let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+        const PATH: &[u8] = b"/tmp/meta";
+        let create = carrick_abi::LINUX_O_RDWR | carrick_abi::LINUX_O_CREAT;
+        assert!(fixture.venue_open(&authority, PATH, create, 0o644) >= 0);
+        let times = {
+            let mut bytes = Vec::new();
+            for (sec, nsec) in [(100i64, 123i64), (200, 456)] {
+                bytes.extend_from_slice(&sec.to_le_bytes());
+                bytes.extend_from_slice(&nsec.to_le_bytes());
+            }
+            bytes
+        };
+        let call = |op: Step| -> i64 {
+            let at = FDCWD as u64;
+            match (op, x86) {
+                (Step::OwnerXattr, false) => fixture.child_call(
+                    &authority,
+                    54,
+                    [at, 0, 0x8001_2345, 0x4003_6789, 0, 0],
+                    &[(1, PATH)],
+                ),
+                (Step::OwnerXattr, true) => fixture.child_call_x86(
+                    &authority,
+                    260,
+                    [at, 0, 0x8001_2345, 0x4003_6789, 0, 0],
+                    &[(1, PATH)],
+                ),
+                (Step::ModeXattr, false) => {
+                    fixture.child_call(&authority, 53, [at, 0, 0o444, 0, 0, 0], &[(1, PATH)])
+                }
+                (Step::ModeXattr, true) => {
+                    fixture.child_call_x86(&authority, 268, [at, 0, 0o444, 0, 0, 0], &[(1, PATH)])
+                }
+                (Step::Times, false) => fixture.child_call(
+                    &authority,
+                    88,
+                    [at, 0, 0, 0, 0, 0],
+                    &[(1, PATH), (2, &times)],
+                ),
+                (Step::Times, true) => fixture.child_call_x86(
+                    &authority,
+                    280,
+                    [at, 0, 0, 0, 0, 0],
+                    &[(1, PATH), (2, &times)],
+                ),
+                (other, _) => unreachable!("{other:?}"),
+            }
+        };
+        // (host step, host errno, the Linux errno the guest sees)
+        for (step, errno, linux) in [
+            (Step::OwnerXattr, libc::EIO, 5),
+            (Step::ModeXattr, libc::ENOSPC, 28),
+        ] {
+            test_copy_up_fault::fail_next(step, errno);
+            let rc = call(step);
+            let consumed = !test_copy_up_fault::armed();
+            test_copy_up_fault::disarm();
+            assert!(consumed, "x86={x86}: {step:?} never reached its host call");
+            assert_eq!(rc, -linux, "x86={x86}: {step:?} answers the host errno");
+            assert_eq!(call(step), 0, "x86={x86}: {step:?} without the fault");
+        }
+    }
+
+    #[test]
+    fn native_upper_metadata_setters_answer_host_errno() {
+        upper_metadata_setters_answer_host_errno(false);
+    }
+
+    #[test]
+    fn native_x86_upper_metadata_setters_answer_host_errno() {
+        upper_metadata_setters_answer_host_errno(true);
+    }
+
     /// [`two_guests_copy_up_publish_once`]: A is an aarch64 fork child, B an
     /// x86_64 one.
     #[test]
