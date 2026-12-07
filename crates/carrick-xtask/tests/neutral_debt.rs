@@ -1822,3 +1822,80 @@ fn a_crate_built_with_the_gate_host_features_is_read() {
         &["carrick-neutral reads extra/sneaky.rs"],
     );
 }
+
+/// A list entry the compiler no longer needs is refused: it would admit the
+/// load, or the unread crate, before anyone writes it again.
+#[test]
+fn a_stale_load_or_unbuilt_entry_is_refused() {
+    refused(
+        "stale load",
+        |fixture| {
+            fixture.edit_policy(|policy| {
+                policy["external_loads"].as_array_mut().unwrap().push(
+                    serde_json::json!({"crate_name": "carrick-neutral", "file": "extra/sneaky.rs"}),
+                );
+            });
+            fixture.write(
+                MOVES,
+                &moves(&[("external_load", "carrick-neutral", 1, REASON, 3734)]),
+            );
+        },
+        &["stale `external_loads` entry: carrick-neutral no longer reads extra/sneaky.rs"],
+    );
+    refused(
+        "stale unbuilt",
+        |fixture| {
+            fixture.edit_policy(|policy| {
+                policy["gate_host_unbuilt"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("carrick-neutral".into());
+            });
+            fixture.write(
+                MOVES,
+                &moves(&[("gate_host_unbuilt", "carrick-neutral", 1, REASON, 3734)]),
+            );
+        },
+        &["stale `gate_host_unbuilt` entry: carrick-neutral builds on the gate host"],
+    );
+}
+
+/// Two checkouts of one tree sharing a `CARGO_TARGET_DIR` cannot read each
+/// other's dep-info: one adds a load, the other is clean, and run together
+/// each gets its own verdict.
+#[test]
+fn checkouts_sharing_a_target_directory_keep_their_own_loads() {
+    let shared = tempfile::tempdir().unwrap();
+    let dirty = Fixture::new();
+    let clean = Fixture::new();
+    dirty.write("extra/sneaky.rs", SNEAKY);
+    dirty.append(
+        NEUTRAL_SOURCE,
+        "#[path = \"../../../extra\"]\npub mod a { pub mod sneaky; }\n",
+    );
+    dirty.commit();
+    clean.append(NEUTRAL_SOURCE, "pub fn later() {}\n");
+    clean.commit();
+    let run = |fixture: &Fixture| {
+        Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+            .arg("--root")
+            .arg(fixture.path())
+            .args(["neutral-debt", "--base", &fixture.base])
+            .env_remove("CARRICK_AUTHORITY_BASE")
+            .env("CARGO_TARGET_DIR", shared.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    for _ in 0..3 {
+        let (mut dirty_run, mut clean_run) = (run(&dirty), run(&clean));
+        let dirty_status = dirty_run.wait().unwrap();
+        let clean_status = clean_run.wait().unwrap();
+        assert!(
+            !dirty_status.success(),
+            "the dirty checkout must be refused"
+        );
+        assert!(clean_status.success(), "the clean checkout must pass");
+    }
+}

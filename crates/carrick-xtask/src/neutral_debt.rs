@@ -1516,6 +1516,25 @@ fn check_loads(loads: &graph::Loads, policy: &Policy) -> Result<(), String> {
                 format!("  {name} did not build on the gate host, so its loads are unread")
             }),
     );
+    // A listed entry the compiler no longer needs would pre-admit the load
+    // or the gap it names, so it must go (only where it can be read).
+    problems.extend(
+        listed
+            .difference(&loads.outside)
+            .filter(|(name, _)| !loads.unbuilt.contains(name))
+            .map(|(name, file)| {
+                format!("  stale `external_loads` entry: {name} no longer reads {file}")
+            }),
+    );
+    problems.extend(
+        policy
+            .gate_host_unbuilt
+            .iter()
+            .filter(|name| !loads.unbuilt.contains(*name))
+            .map(|name| {
+                format!("  stale `gate_host_unbuilt` entry: {name} builds on the gate host")
+            }),
+    );
     if problems.is_empty() {
         return Ok(());
     }

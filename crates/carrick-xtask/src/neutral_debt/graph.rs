@@ -329,6 +329,24 @@ struct Pass {
     stderr: String,
 }
 
+/// A target directory of this checkout's own. Cargo names a member's units
+/// by a hash relative to the workspace root, so two checkouts of one tree
+/// sharing a `CARGO_TARGET_DIR` write the same `.d` files, and one run could
+/// read the other's.
+fn own_target_directory(graph: &Graph) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(graph.root.as_os_str().as_encoded_bytes());
+    let key: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    graph
+        .metadata
+        .target_directory
+        .join("neutral-debt")
+        .join(key)
+}
+
 fn check_pass(root: &Path, graph: &Graph, selection: &[String]) -> Result<Pass, String> {
     let output = cargo(root)
         .args([
@@ -337,6 +355,8 @@ fn check_pass(root: &Path, graph: &Graph, selection: &[String]) -> Result<Pass, 
             "--keep-going",
             "--message-format=json",
         ])
+        .arg("--target-dir")
+        .arg(own_target_directory(graph))
         .args(selection)
         .output()
         .map_err(|error| format!("neutral debt: cargo check: {error}"))?;
