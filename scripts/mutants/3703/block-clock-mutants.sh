@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# #3703 block-clock mutants: each one removes one property of the batched
-# per-vCPU block accounting and must turn its witness red for the stated
-# reason. Runs on Linux x86_64.
+# #3703 block-clock mutants: each one removes one property, or one production
+# site, of the batched per-vCPU block accounting and must turn its witness red
+# for the stated reason. Runs on Linux x86_64.
 set -euo pipefail
 
 if ! (git diff --quiet HEAD && git diff --cached --quiet); then
@@ -16,15 +16,23 @@ trap 'git checkout HEAD -- crates/' EXIT
 
 BATCH=running_vcpu_folds_block_ticks_into_the_shared_floor_in_batches
 MONO=guest_tsc_reads_stay_monotonic_across_two_running_vcpus
-SKEW=sibling_read_trails_a_running_vcpu_by_at_most_the_skew_budget
+SKEW=sibling_read_trails_a_vcpu_mid_chain_by_at_most_the_skew_budget
+CHAIN=chained_launch_keeps_the_shared_floor_inside_the_registry_budgets
+INCHAIN=counter_read_inside_a_chain_includes_the_blocks_the_chain_retired
 TIMER=timer_fires_on_unpublished_blocks_and_publishes_the_deadline
 PARK=parking_in_hlt_publishes_the_blocks_the_vcpu_holds
+# The soft carrier's witness, through SoftRunner::run.
+RUNNER=soft_runner_counter_reads_include_chained_and_sibling_blocks
 
 witness() {
-    cargo test --locked --release -p carrick-softcpu-x86 --test softcpu_apic_timer -- --exact "$1"
+    if [ "$1" = "$RUNNER" ]; then
+        cargo test --locked -p carrick-vmm-soft --test soft_siblings -- --exact "$1"
+    else
+        cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer -- --exact "$1"
+    fi
 }
 
-for t in "$BATCH" "$MONO" "$SKEW" "$TIMER" "$PARK"; do
+for t in "$BATCH" "$MONO" "$SKEW" "$CHAIN" "$INCHAIN" "$TIMER" "$PARK" "$RUNNER"; do
     log="$LOG_DIR/baseline-$t.log"
     witness "$t" > "$log" 2>&1 || {
         echo "BASELINE-FAILED $t (log: $log)" >&2
@@ -39,8 +47,8 @@ for t in "$BATCH" "$MONO" "$SKEW" "$TIMER" "$PARK"; do
 done
 
 run_mutant() {
-    local name="$1" test="$2" expected="$3" log="$LOG_DIR/$1.log" rc=0
-    python3 "$DIR/mutate.py" "$name"
+    local name="$1" test="$2" expected="$3" log="$LOG_DIR/$1-$2.log" rc=0
+    python3 -I "$DIR/mutate.py" "$name"
     witness "$test" > "$log" 2>&1 || rc=$?
     git checkout HEAD -- crates/
     if [ "$rc" -eq 0 ]; then
@@ -55,10 +63,19 @@ run_mutant() {
 }
 
 run_mutant M1-fold-every-block "$BATCH" "a running vCPU wrote the shared floor inside its batch"
+run_mutant M1-fold-every-block "$CHAIN" "metric: SoftcpuBlockClockSharedWritesPerQuantum"
 run_mutant M2-read-unpublished "$MONO" "after vCPU"
 run_mutant M3-double-batch "$SKEW" "by more than the budget"
+run_mutant M3-double-batch "$CHAIN" "metric: SoftcpuBlockClockHeldBlocks"
 run_mutant M4-poll-ignores-own-blocks "$TIMER" "assertion failed: matches!"
 run_mutant M5-fire-unpublished "$TIMER" "but a sibling still reads"
-run_mutant M6-no-settle-on-exit "$BATCH" "leaving the block loop must publish the 22 blocks still held"
+run_mutant M6-no-settle-on-exit "$BATCH" "leaving the block loop must publish the blocks still held"
+run_mutant M6-no-settle-on-exit "$RUNNER" "the read misses blocks the sibling or its own chain retired"
 run_mutant M7-poll-publishes "$TIMER" "polling an unexpired timer published the batch"
 run_mutant M8-park-unpublished "$PARK" "the parked vCPU still holds blocks its siblings cannot see"
+run_mutant M9-account-at-chain-exit "$INCHAIN" "misses blocks its own chain retired"
+run_mutant M9-account-at-chain-exit "$SKEW" "by more than the budget"
+run_mutant M9-account-at-chain-exit "$CHAIN" "metric: SoftcpuBlockClockHeldBlocks"
+run_mutant M9-account-at-chain-exit "$RUNNER" "the read misses the 40 blocks its own chain retired"
+run_mutant M10-never-fold-on-batch "$CHAIN" "never reached the shared floor"
+run_mutant M11-peer-off-the-shared-clock "$RUNNER" "read host time, not the floor"
