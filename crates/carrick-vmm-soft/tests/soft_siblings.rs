@@ -124,6 +124,15 @@ fn soft_x86_production_boot_uses_topology_count() {
         .ok()
         .map_or(2, |value| value.parse::<usize>().expect("CPU exposure"))
         .min(carrick_x86::cpl0_entry::CPL0_MAX_CPUS);
+    // The multi-CPU parent names the count it exposed: the carrier must
+    // reach it, not a smaller clamp.
+    if let Ok(required) = std::env::var("CARRICK_SOFT_REQUIRED_CPUS") {
+        assert_eq!(
+            expected,
+            required.parse::<usize>().expect("required CPUs"),
+            "the soft carrier clamped the exposed CPUs"
+        );
+    }
     assert_eq!(
         carrier
             .carrier_capabilities()
@@ -156,6 +165,7 @@ fn soft_x86_production_boot_reaches_three_four_and_eight_cpus() {
             .arg("--exact")
             .arg("soft_x86_production_boot_uses_topology_count")
             .env("CARRICK_EXPOSED_CPUS", cpus)
+            .env("CARRICK_SOFT_REQUIRED_CPUS", cpus)
             .output()
             .expect("multi-CPU production boot subprocess");
         assert!(
