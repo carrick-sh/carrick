@@ -23,9 +23,11 @@ pub mod memory;
 pub mod probe;
 
 pub use backend::{SoftCpuBackend, SoftKick, SoftRunContext};
+#[cfg(any(test, feature = "test-support"))]
+pub use carrier::{FirstUserBlock, FirstUserBlockLog};
 pub use carrier::{
-    FirstUserBlock, FirstUserBlockLog, SoftBootImage, SoftCarrier, SoftCpuIo, SoftRunTrace,
-    SoftRunner, SoftStop, SoftWorkerParts, soft_cpuid,
+    SoftBootImage, SoftCarrier, SoftCpuIo, SoftRunTrace, SoftRunner, SoftStop, SoftWorkerParts,
+    soft_cpuid,
 };
 pub use cpu::{SoftBootVcpu, SoftCpuView, apply_boot_cpu_state};
 pub use memory::{SoftCarrierMemory, SoftVm, publish_worker_backings};

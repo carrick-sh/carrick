@@ -1382,6 +1382,7 @@ dependencies = [
  "carrick-sched-core",
  "carrick-softcpu-x86",
  "carrick-softmmu",
+ "carrick-vmm-soft",
  "carrick-x86",
  "carrick-x86-cpl0-host",
  "goblin",
