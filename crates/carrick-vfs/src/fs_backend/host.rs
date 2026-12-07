@@ -8437,14 +8437,14 @@ fn sweep_copy_up_work(root: &OwnedFd) {
     sweep_stale_mounts(&work);
 }
 
-/// A fresh mount-directory nonce: per-process random keys, mixed with a
-/// process-wide counter so one process's mounts never repeat it.
+/// A fresh mount-directory nonce from the process's randomly keyed hasher
+/// state (each `RandomState::new` advances its keys). A clash with another
+/// mount's name is refused by `mkdirat` and simply draws again.
 fn copy_up_mount_nonce() -> u64 {
     use std::hash::{BuildHasher as _, Hasher as _};
-    static MOUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u64(MOUNTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    hasher.finish()
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
 }
 
 impl CopyUpWork {
