@@ -2407,16 +2407,17 @@ fn guest_tsc_reads_stay_monotonic_across_two_running_vcpus() {
                         .unwrap();
                     // One real guest RDTSC on this thread's running vCPU.
                     let now = guest_rdtsc(&mut session);
-                    let behind = now < state.0;
                     let last = state.0;
                     *state = (now.max(last), 1 - me);
                     handed.notify_all();
-                    drop(state);
+                    // Checked under the lock: a failure poisons it, so the
+                    // other thread stops too instead of waiting for a turn.
                     assert!(
-                        !behind,
+                        now >= last,
                         "vCPU {me} read {now:#x} after vCPU {} read {last:#x} (read {read})",
                         1 - me
                     );
+                    drop(state);
                 }
             })
         })
