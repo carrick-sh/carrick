@@ -703,6 +703,10 @@ pub struct Reservations<
     unlocked: ResourceUnlocked,
     pending_on_entry: bool,
     retiring_notifications: bool,
+    /// The closed child's own editor this root retires under (#3708); set
+    /// only by [`Self::retire_closed_child`], which holds that guard until
+    /// this root's retiring release has made the source `CLOSING`.
+    retiring_editor: Option<carrick_sched_core::EditorHolder>,
 }
 impl<
     Policy: ReservationPolicy,
@@ -730,6 +734,7 @@ impl<
                         venue.release,
                         &self.root.locked,
                         self.unlocked,
+                        self.retiring_editor,
                     );
                 } else {
                     lease.release_resource(venue.release, &self.root.locked, self.unlocked, causes);
@@ -1082,6 +1087,7 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
             },
             pending_on_entry: false,
             retiring_notifications: false,
+            retiring_editor: None,
         };
         if root.key.load(Ordering::Acquire) != mm.raw() {
             return Err(Refusal::Stale);
@@ -4065,6 +4071,38 @@ impl<
         }
         self.retire_final().map(|_| ())
     }
+    /// Retire a never-opened fork child under the custody of its own held
+    /// editor (#3708). Fork abort holds the child's editor from admission
+    /// through this retirement, so no other lane can take that editor in
+    /// between and turn an already-committed parent rollback into a bare
+    /// `Busy`. The guard is released only after this root's retiring
+    /// release made the child's source `CLOSING`, so a later admission is
+    /// refused as stale rather than editing a retired child.
+    pub fn retire_closed_child(
+        mut self,
+        editor: carrick_sched_core::spaces::ClosedChildEditor<'_, C>,
+    ) -> Result<(), Refusal> {
+        if editor.key() != self.mm.raw() {
+            return Err(Refusal::Stale);
+        }
+        if let Some(venue) = self.release_venue
+            && self.notification.is_some()
+        {
+            let identity = self.notification_identity()?;
+            let entry = venue
+                .release
+                .zone
+                .space_entry(identity.mm)
+                .ok_or(Refusal::Stale)?;
+            if entry.index() != editor.index() {
+                return Err(Refusal::Stale);
+            }
+            self.retiring_editor = Some(editor.holder());
+        }
+        let retired = self.retire();
+        drop(editor);
+        retired
+    }
     /// Final-MM settlement: retire the closed root even though it still owes
     /// returns. Unlike ordinary retirement (also used for fork rollback),
     /// owed returns do not make it `Busy`, because the entire MM is being
@@ -4100,14 +4138,16 @@ impl<
             if venue.release.zone.spaces.gate(entry.index())
                 & carrick_sched_core::spaces::GATE_CLOSED
                 == 0
-                || venue
-                    .release
-                    .zone
-                    .spaces
-                    .active_editor(entry.index())
-                    .is_some()
+                || venue.release.zone.spaces.active_editor(entry.index()) != self.retiring_editor
             {
-                return Err(Refusal::Busy);
+                // Under its own held editor (#3708) a closed child excludes
+                // every other editor and gate opener: a refusal is a broken
+                // invariant there, never contention.
+                return Err(if self.retiring_editor.is_some() {
+                    Refusal::Stale
+                } else {
+                    Refusal::Busy
+                });
             }
             self.retiring_notifications = true;
             self.unlocked = ResourceUnlocked::Plain;

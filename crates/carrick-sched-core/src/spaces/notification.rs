@@ -402,6 +402,11 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceNotificationLease<'a,
     /// Close an exact source and release its final protected resource before
     /// delivering terminal edges. The counted lease keeps all cause pins live.
     ///
+    /// `held_by` names the editor a closed child retires under (#3708): that
+    /// guard still holds the child's editor word, so no other lane can take
+    /// it between retirement and this release; it releases after `CLOSING`
+    /// is visible, when a new admission is already refused as stale.
+    ///
     /// # Safety
     /// The caller owns `word` exclusively for this exact MM and has finished
     /// all protected mutation. It must not unlock or access that resource again.
@@ -410,10 +415,18 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceNotificationLease<'a,
         venue: SpaceReleaseVenue<'_, C>,
         word: &AtomicU64,
         unlocked: ResourceUnlocked,
+        held_by: Option<super::EditorHolder>,
     ) {
         assert!(core::ptr::eq(venue.zone, self.zone), "retiring source zone");
         assert!(self.zone.spaces.gate(self.index) & super::GATE_CLOSED != 0);
-        assert!(self.zone.spaces.is_editor_word_clear(self.index));
+        match held_by {
+            None => assert!(self.zone.spaces.is_editor_word_clear(self.index)),
+            Some(holder) => assert_eq!(
+                self.zone.spaces.active_editor(self.index),
+                Some(holder),
+                "a closed child retires under its own held editor"
+            ),
+        }
         self.source.state.fetch_or(CLOSING, Ordering::SeqCst);
         // SAFETY: the caller supplies the same exact exclusive resource custody.
         unsafe { self.release_resource(venue, word, unlocked, &SpaceWaitCause::RESOURCE) };
@@ -1191,7 +1204,7 @@ mod tests {
         zone.spaces.close(entry.index());
         let held = core::sync::atomic::AtomicU64::new(1);
         // SAFETY: models the reservations guard's ordered root release before entry retirement.
-        unsafe { lease.release_retiring_resource(venue, &held, ResourceUnlocked::Plain) };
+        unsafe { lease.release_retiring_resource(venue, &held, ResourceUnlocked::Plain, None) };
         drop(lease);
         entry.retire_entry(venue);
         for record in records {

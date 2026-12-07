@@ -258,6 +258,19 @@ fn x86_owed_child_abort_names_the_held_childs_release() {
     compact_native_fork_ending(ForkSelection::None, ForkEnd::AbortUnder(ChildHold::Root));
 }
 
+/// #3708, on the x86 owner MMU through the production
+/// `UnpublishedEl1Child::abort`, with two live threads: the abort retires
+/// the never-published child under the child editor it held since
+/// admission. A peer thread that tries the closed-child edit the instant the
+/// abort releases that editor is refused as stale (the child's source is
+/// already `CLOSING`), and the abort succeeds once. Releasing before
+/// retirement would admit the peer and turn the committed rollback into a
+/// bare `Busy`.
+#[test]
+fn x86_owed_child_abort_retires_under_its_held_child_editor() {
+    compact_native_fork_ending(ForkSelection::None, ForkEnd::AbortRacedAtChildRelease);
+}
+
 #[derive(Clone, Copy)]
 enum ForkSelection {
     None,
@@ -275,6 +288,7 @@ enum ChildHold {
 enum ForkEnd {
     Commit,
     AbortUnder(ChildHold),
+    AbortRacedAtChildRelease,
 }
 
 fn compact_native_fork(selection: ForkSelection) {
@@ -598,6 +612,58 @@ fn compact_native_fork_ending(selection: ForkSelection, end: ForkEnd) {
         plan
     };
     let mut pending = portal.publish_fork(plan, &words, 0).unwrap();
+    if let ForkEnd::AbortRacedAtChildRelease = end {
+        use carrick_sched_core::spaces::{EditAdmissionRefusal, editor_release_hook};
+        let child_index = indices[1];
+        let child_mm = mms[1].raw();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (peer, abort) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let taken = go_rx.recv().ok().map(|()| {
+                    CompactVenue::space_access(zone, SlotId::new(2))
+                        .try_begin_closed_child_edit_cause(
+                            child_index,
+                            child_mm,
+                            carrick_sched_core::EditorHolder::from_worker(2).unwrap(),
+                        )
+                });
+                let answer: Option<Result<(), EditAdmissionRefusal>> = taken
+                    .as_ref()
+                    .map(|taken| taken.as_ref().map(|_| ()).map_err(|e| *e));
+                let _ = seen_tx.send(answer);
+                let _ = release_rx.recv();
+                drop(taken);
+            });
+            let stored = std::sync::Arc::clone(&seen);
+            editor_release_hook::install_after_release(child_mm, move || {
+                go_tx.send(()).unwrap();
+                *stored.lock().unwrap() = seen_rx.recv().unwrap();
+            });
+            let abort = pending.abort(&portal, &words, 0);
+            editor_release_hook::clear();
+            drop(release_tx);
+            (seen.lock().unwrap().take(), abort)
+        });
+        assert_eq!(
+            peer,
+            Some(Err(EditAdmissionRefusal::Stale)),
+            "#3708: a peer admitted at the child editor's release would retire a held child"
+        );
+        assert!(
+            abort.is_ok(),
+            "#3708: the abort retires under its own child editor, never a bare Busy after the rollback: {abort:?}"
+        );
+        assert_ne!(
+            parent.words[1537].load(Ordering::Acquire) & WRITE,
+            0,
+            "the abort restores the parent's writable leaf"
+        );
+        assert!(zone.spaces.is_editor_word_clear(child_index));
+        return;
+    }
     let ForkEnd::AbortUnder(hold) = end else {
         pending.commit(&portal, 0).unwrap();
         assert_eq!(parent.words[1537].load(Ordering::Acquire) & WRITE, 0);
