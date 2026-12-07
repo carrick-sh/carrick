@@ -70,7 +70,7 @@ run_mutant() {
     echo "KILLED $name rc=$rc ($test: $expected)"
 }
 
-# MsrFile::retire_block: the 64-block batch.
+# run_chain: the 64-block batch.
 run_mutant M1-fold-every-block "$BATCH" "a running vCPU wrote the shared floor inside its batch"
 run_mutant M1-fold-every-block "$CHAIN" "metric: SoftcpuBlockClockSharedWritesPerQuantum"
 run_mutant M3-double-batch "$SKEW" "by more than the budget"
