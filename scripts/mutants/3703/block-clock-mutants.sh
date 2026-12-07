@@ -77,7 +77,7 @@ run_mutant M8-park-unpublished "$PARK" "the parked halted vCPU still holds block
 run_mutant M12-unparked-hlt-unpublished "$PARK" "the unparked halted vCPU still holds blocks its siblings cannot see"
 run_mutant M13-laneless-clock-counts-nothing "$LANELESS" "attached without a lane dropped its vCPU's blocks"
 run_mutant M9-account-at-chain-exit "$INCHAIN" "misses blocks its own chain retired"
-run_mutant M9-account-at-chain-exit "$SKEW" "by more than the budget"
+run_mutant M9-account-at-chain-exit "$SKEW" "lost the vCPU's own"
 run_mutant M9-account-at-chain-exit "$CHAIN" "metric: SoftcpuBlockClockHeldBlocks"
 run_mutant M9-account-at-chain-exit "$RUNNER" "the read misses the 40 blocks its own chain retired"
 run_mutant M10-never-fold-on-batch "$CHAIN" "never reached the shared floor"
