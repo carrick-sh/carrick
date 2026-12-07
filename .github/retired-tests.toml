@@ -474,3 +474,33 @@ test = "softcpu_apic_timer::run_chain_publishes_tsc_floor_within_one_chain_budge
 reason = "#3703 (PR #3718): `BlockTscLane` and per-launch chain-exit `account_blocks` accounting were replaced by the flush-before-read design (`MsrFile` local block count flushed every 64 blocks and before every guest-visible read, timer, or exit); the chain-budget skew and floor-publication claims are now covered by `softcpu_apic_timer::chained_launch_keeps_the_shared_floor_inside_the_registry_budgets` and `softcpu_apic_timer::counter_read_inside_a_chain_includes_the_blocks_the_chain_retired`."
 replaced_by = "softcpu_apic_timer::chained_launch_keeps_the_shared_floor_inside_the_registry_budgets"
 pr = 3718
+
+[[retired]]
+test = "carrick_runtime::vcpu_loop::executor::cpl0::forward_owner_tests::host_readiness_capture_has_no_guest_syscall_number"
+reason = "#3631 (PR #3761): the forward-settlement core moved out of the x86 CPL0 executor into the neutral carrier forward core (`executor::carrier::forward`), and this unit test moved with it unchanged (using a unit readiness payload so it runs on every host)."
+replaced_by = "carrick_runtime::vcpu_loop::executor::carrier::forward::tests::host_readiness_capture_has_no_guest_syscall_number"
+pr = 3761
+
+[[retired]]
+test = "carrick_runtime::vcpu_loop::executor::cpl0::resume_effect_tests::reserved_signal_refuses_guest_call_and_requeues_the_reservation"
+reason = "#3631 (PR #3761): the forward-settlement core moved out of the x86 CPL0 executor into the neutral carrier forward core (`executor::carrier::forward`), and this unit test moved with it unchanged so it runs on every host."
+replaced_by = "carrick_runtime::vcpu_loop::executor::carrier::forward::tests::reserved_signal_refuses_guest_call_and_requeues_the_reservation"
+pr = 3761
+
+[[retired]]
+test = "carrick_runtime::vcpu_loop::executor::cpl0::resume_effect_tests::restart_effect_stays_available_for_kvm_resume"
+reason = "#3631 (PR #3761): the forward-settlement core moved out of the x86 CPL0 executor into the neutral carrier forward core (`executor::carrier::forward`), and this unit test moved with it unchanged so it runs on every host."
+replaced_by = "carrick_runtime::vcpu_loop::executor::carrier::forward::tests::restart_effect_stays_available_for_kvm_resume"
+pr = 3761
+
+[[retired]]
+test = "carrick_runtime::vcpu_loop::executor::cpl0::tests::in_zone_child_host_fd_write_predicate_refuses_root_task_context"
+reason = "#3631 (PR #3761): the forward-settlement core moved out of the x86 CPL0 executor into the neutral carrier forward core (`executor::carrier::forward`), and this unit test moved with it unchanged so it runs on every host."
+replaced_by = "carrick_runtime::vcpu_loop::executor::carrier::forward::tests::in_zone_child_host_fd_write_predicate_refuses_root_task_context"
+pr = 3761
+
+[[retired]]
+test = "carrick_runtime::vcpu_loop::executor::cpl0::tests::member_crossing_splits_finished_from_waiting"
+reason = "#3631 (PR #3761): the forward-settlement core moved out of the x86 CPL0 executor into the neutral carrier forward core (`executor::carrier::forward`), and this unit test moved with it unchanged so it runs on every host."
+replaced_by = "carrick_runtime::vcpu_loop::executor::carrier::forward::tests::member_crossing_splits_finished_from_waiting"
+pr = 3761
