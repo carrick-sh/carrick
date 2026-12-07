@@ -2578,7 +2578,23 @@ mod forward_execution_tests {
             }
         );
 
+        // The predecessor's root keeps its key until its release proves it
+        // absent from every CPU (#3249); only then is its forward refused.
         fx.stop_child_on_peer(predecessor, issued, 102);
+        assert!(fx.enter_venue(1, predecessor.context().root).is_ok());
+        let absence = carrick_hal::fork_stock::SlotAbsence::scan(
+            carrick_el1_abi::ReservationMm::new(predecessor.context().mm.raw().get())
+                .expect("predecessor MM"),
+            [],
+        )
+        .expect("predecessor absence");
+        assert_eq!(
+            fx.children
+                .retire_absent(predecessor.context().root, &absence)
+                .unwrap(),
+            Some(predecessor)
+        );
+        fx.stop_child_on_peer(predecessor, issued, 103);
         let retired_predecessor = fx
             .enter_venue(1, predecessor.context().root)
             .err()
