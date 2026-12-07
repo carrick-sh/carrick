@@ -207,7 +207,9 @@ pub const BLOCK_TSC_FOLD_BLOCKS: u64 = 64;
 ///
 /// The floor is one word shared by every vCPU of the machine. vCPUs don't write
 /// it per block: each accounts its blocks on its own [`BlockTscLane`], which
-/// folds them into the floor in batches (#3703).
+/// folds them into the floor in batches (#3703). `SoftMachine`'s block-clock
+/// setters attach a lane; the clock attached as a [`TscClock`] itself still
+/// counts every block, unbatched.
 #[derive(Debug)]
 pub struct MonotonicTscClock {
     base_tsc: u64,
@@ -281,6 +283,16 @@ impl TscClock for MonotonicTscClock {
     fn now_tsc(&self, tsc_hz: u64) -> u64 {
         self.host_tsc(tsc_hz)
             .max(self.block_ticks.0.load(Ordering::Relaxed))
+    }
+
+    /// A clock attached to a vCPU directly, without a [`BlockTscLane`],
+    /// publishes every block itself: correct, and a shared write a block.
+    fn account_block(&self) {
+        if self.ticks_per_block != 0 {
+            self.block_ticks
+                .0
+                .fetch_add(self.ticks_per_block, Ordering::Relaxed);
+        }
     }
 
     fn wait_until(
@@ -368,6 +380,20 @@ impl BlockTscLane {
         self.pending_blocks.load(Ordering::Relaxed)
     }
 
+    /// Count one retired block, and fold when a batch has gathered.
+    #[inline]
+    pub(crate) fn account(&self) {
+        if self.clock.ticks_per_block == 0 {
+            return;
+        }
+        // Single owner: see the type's docs.
+        let pending = self.pending_blocks.load(Ordering::Relaxed) + 1;
+        self.pending_blocks.store(pending, Ordering::Relaxed);
+        if pending >= BLOCK_TSC_FOLD_BLOCKS {
+            self.fold();
+        }
+    }
+
     fn fold(&self) {
         let blocks = self.pending_blocks.load(Ordering::Relaxed);
         if blocks != 0 {
@@ -393,15 +419,7 @@ impl TscClock for BlockTscLane {
     }
 
     fn account_block(&self) {
-        if self.clock.ticks_per_block == 0 {
-            return;
-        }
-        // Single owner: see the type's docs.
-        let pending = self.pending_blocks.load(Ordering::Relaxed) + 1;
-        self.pending_blocks.store(pending, Ordering::Relaxed);
-        if pending >= BLOCK_TSC_FOLD_BLOCKS {
-            self.fold();
-        }
+        self.account();
     }
 
     fn poll_tsc(&self, tsc_hz: u64) -> u64 {

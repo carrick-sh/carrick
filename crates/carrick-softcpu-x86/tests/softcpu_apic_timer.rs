@@ -2638,37 +2638,60 @@ fn timer_fires_on_unpublished_blocks_and_publishes_the_deadline() {
     );
 }
 
-/// A vCPU that parks in `HLT` holds no blocks back: the five jump blocks and
-/// the `HLT` block are in the shared floor while the vCPU is still parked in
-/// its block loop.
+/// A vCPU that halts holds no blocks back: the five jump blocks and the `HLT`
+/// block are in the shared floor while the vCPU is still in its block loop,
+/// whether it parks for a bounded wait (as the production carrier sets it) or
+/// reports the `HLT` without waiting.
 #[test]
 fn parking_in_hlt_publishes_the_blocks_the_vcpu_holds() {
+    for wait in [Some(Duration::from_millis(1)), None] {
+        let clock = shared_floor_clock();
+        let code = [
+            0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xf4,
+        ];
+        let (mut machine, _, _) = setup_apic_machine(0, &code); // 5 x jmp +0; hlt
+        machine.set_shared_block_tsc_clock(Arc::clone(&clock));
+        machine.set_hlt_wait_timeout(wait);
+        let mut session = machine.running();
+        // One chained launch of the production quantum runs the five jumps
+        // into the `HLT` block and halts there.
+        let mut followed = 0u64;
+        let launch = session
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {
+                followed += 1;
+                assert!(
+                    published_tsc(&clock) < FLOOR_TICKS_PER_BLOCK,
+                    "a block before the park wrote the shared floor"
+                );
+            })
+            .unwrap();
+        assert_eq!((launch.blocks, followed), (6, 5));
+        assert!(matches!(launch.exit, Some(SoftMachineExit::Hlt { .. })));
+        let parked = if wait.is_some() { "parked" } else { "unparked" };
+        assert_eq!(
+            published_tsc(&clock),
+            6 * FLOOR_TICKS_PER_BLOCK,
+            "the {parked} halted vCPU still holds blocks its siblings cannot see"
+        );
+    }
+}
+
+/// A `MonotonicTscClock` attached to a vCPU as its clock directly, without a
+/// lane, still counts every block the vCPU retires.
+#[test]
+fn a_block_floor_clock_attached_without_a_lane_still_counts_blocks() {
     let clock = shared_floor_clock();
-    let code = [
-        0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xf4,
-    ];
-    let (mut machine, _, _) = setup_apic_machine(0, &code); // 5 x jmp +0; hlt
-    machine.set_shared_block_tsc_clock(Arc::clone(&clock));
-    machine.set_hlt_wait_timeout(Some(Duration::from_millis(1)));
-    let mut session = machine.running();
-    // One chained launch of the production quantum runs the five jumps into
-    // the `HLT` block and parks there.
-    let mut followed = 0u64;
-    let launch = session
-        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {
-            followed += 1;
-            assert!(
-                published_tsc(&clock) < FLOOR_TICKS_PER_BLOCK,
-                "a block before the park wrote the shared floor"
-            );
-        })
+    let mut machine = spinning_machine();
+    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_softcpu_x86::TscClock>);
+    let launch = machine
+        .running()
+        .run_chain(100, &|| false, |_, _| {})
         .unwrap();
-    assert_eq!((launch.blocks, followed), (6, 5));
-    assert!(matches!(launch.exit, Some(SoftMachineExit::Hlt { .. })));
+    assert_eq!((launch.blocks, launch.exit), (100, None));
     assert_eq!(
         published_tsc(&clock),
-        6 * FLOOR_TICKS_PER_BLOCK,
-        "the parked vCPU still holds blocks its siblings cannot see"
+        100 * FLOOR_TICKS_PER_BLOCK,
+        "a block-floor clock attached without a lane dropped its vCPU's blocks"
     );
 }
 
