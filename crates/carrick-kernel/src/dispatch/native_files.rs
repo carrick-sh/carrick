@@ -3197,7 +3197,11 @@ mod tests {
 
     /// [`mutation_child`] over a caller-built immutable `lower`.
     fn mutation_child_over(upper: Upper, lower: tempfile::TempDir) -> Fixture {
-        let mut fixture = writable_fixture_over(upper, lower);
+        fork_child_of(writable_fixture_over(upper, lower))
+    }
+
+    /// `fixture`'s root forks a native child; the fixture then serves as it.
+    fn fork_child_of(mut fixture: Fixture) -> Fixture {
         fixture
             .dispatcher
             .kernel_binding
@@ -4121,6 +4125,19 @@ mod tests {
         step: carrick_vfs::fs_backend::host::test_copy_up_fault::Step,
         errno: i32,
     ) {
+        copy_up_failure_keeps_complete_lower_with_mode(trigger, x86, step, errno, None);
+    }
+
+    /// [`copy_up_failure_keeps_complete_lower`] over a lower file with host
+    /// mode `lower_mode` (a mode without owner read-write is stored in the
+    /// guest-mode xattr).
+    fn copy_up_failure_keeps_complete_lower_with_mode(
+        trigger: CopyUpTrigger,
+        x86: bool,
+        step: carrick_vfs::fs_backend::host::test_copy_up_fault::Step,
+        errno: i32,
+        lower_mode: Option<u32>,
+    ) {
         use carrick_vfs::fs_backend::host::test_copy_up_fault;
         const LOWER: &[u8] = b"\x7fELF-libc-bytes";
         const SRC: &[u8] = b"/usr/lib/libc.so.6";
@@ -4145,6 +4162,14 @@ mod tests {
             lower_backend
                 .set_times("/usr/lib/libc.so.6", None, Some(LOWER_MTIME), false)
                 .unwrap();
+        }
+        if let Some(mode) = lower_mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                lower.path().join("usr/lib/libc.so.6"),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
         }
         {
             let fixture = mutation_child_over(Upper::Host, lower);
@@ -4200,25 +4225,8 @@ mod tests {
                     }
                 }
             };
-            let staging_residue = || -> Vec<std::path::PathBuf> {
-                let mut found = Vec::new();
-                let mut dirs = vec![fixture._upper.as_ref().unwrap().path().to_path_buf()];
-                while let Some(dir) = dirs.pop() {
-                    for entry in std::fs::read_dir(&dir).unwrap() {
-                        let entry = entry.unwrap();
-                        if entry.file_type().unwrap().is_dir() {
-                            dirs.push(entry.path());
-                        } else if entry
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with(".carrick-copyup")
-                        {
-                            found.push(entry.path());
-                        }
-                    }
-                }
-                found
-            };
+            let staging_residue =
+                || copy_up_staging_residue(fixture._upper.as_ref().unwrap().path());
 
             let lower_ino = stat_ino(SRC);
             let lower_mode = stat(SRC).st_mode;
@@ -4283,6 +4291,295 @@ mod tests {
                 "{trigger:?} x86={x86}: the copy-up lost the lower owner or mtime"
             );
             assert_eq!(staging_residue(), Vec::<std::path::PathBuf>::new());
+        }
+    }
+
+    /// Every staged copy left in `upper`: a staging file in the guest
+    /// namespace (the pre-#3615-round-2 `.carrick-copyup.*` name) or any file
+    /// in the Carrick work directory other than a mount's lock.
+    fn copy_up_staging_residue(upper: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut dirs = vec![upper.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let in_work = entry
+                    .path()
+                    .strip_prefix(upper)
+                    .unwrap()
+                    .starts_with(COPY_UP_WORK_DIR);
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(entry.path());
+                } else if name.starts_with(".carrick-copyup")
+                    || (in_work && name != ".carrick.lock")
+                {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    /// The Carrick-owned copy-up work directory's host name in the upper root.
+    /// Spelled here, not imported, so the witnesses also run on a head
+    /// without it.
+    const COPY_UP_WORK_DIR: &str = "\u{EE00}carrick-work";
+
+    /// Guest names in one `getdents64` record buffer.
+    fn dirent_raw_names(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at + 19 <= bytes.len() {
+            let reclen = u16::from_le_bytes([bytes[at + 16], bytes[at + 17]]) as usize;
+            assert!(reclen >= 19, "dirent record length {reclen}");
+            let name = &bytes[at + 19..at + reclen];
+            let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+            names.push(name[..end].to_vec());
+            at += reclen;
+        }
+        names
+    }
+
+    impl Fixture {
+        /// The guest names `getdents64` lists for directory `path`.
+        fn venue_list(&self, authority: &CallerAccess, path: &[u8]) -> Vec<Vec<u8>> {
+            let fd = self.venue_open(authority, path, carrick_abi::LINUX_O_DIRECTORY, 0);
+            assert!(
+                fd >= 0,
+                "open dir {:?}: {fd}",
+                String::from_utf8_lossy(path)
+            );
+            let mut names = Vec::new();
+            loop {
+                let (n, bytes) = self.result(
+                    None,
+                    record(
+                        self.table,
+                        HostFileOp::Getdents64,
+                        fd as i32,
+                        [0; 4],
+                        &[],
+                        4096,
+                    ),
+                );
+                assert!(n >= 0, "getdents64: {n}");
+                if n == 0 {
+                    break;
+                }
+                names.extend(dirent_raw_names(&bytes[..n as usize]));
+            }
+            names
+        }
+    }
+
+    /// A native fork child whose `--fs host` upper is attached to the
+    /// existing directory `upper` with `HostFsBackend::attach`, as a second
+    /// guest (`carrick exec`) shares a running container's upper.
+    fn attached_mutation_child(upper: &std::path::Path) -> Fixture {
+        let lower = rootfs();
+        let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path()).unwrap();
+        let mut dispatcher = SyscallDispatcher::with_rootfs(rootfs);
+        dispatcher.set_fs_backend(Box::new(
+            carrick_vfs::fs_backend::HostFsBackend::attach(upper, Arc::default()).unwrap(),
+        ));
+        fork_child_of(fixture_with(dispatcher, Some(lower)))
+    }
+
+    /// #3615 (round 2, P0-2/P0-3): two live guests share one upper, as a
+    /// container and a `carrick exec` into it do, and copy up the same lower
+    /// file at once. Guest A (aarch64, or x86 when `a_x86`) opens it
+    /// `O_RDWR|O_APPEND`; with its copy fully staged and about to publish,
+    /// guest B (the other ISA) lists `/`, then opens the same file, which
+    /// copies it up and publishes first, and writes `BBBB` over its first
+    /// bytes. A then publishes. The witness: B's listing shows no staging
+    /// entry; A's publish does not replace B's (B's bytes survive); A's write
+    /// appends to the one published upper; no staged copy is left.
+    fn two_guests_copy_up_publish_once(a_x86: bool) {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault;
+        use std::sync::mpsc;
+        const LOWER: &[u8] = b"\x7fELF-libc-bytes";
+        const SRC: &[u8] = b"/usr/lib/libc.so.6";
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+        fn open(fixture: &Fixture, auth: &CallerAccess, x86: bool, flags: u64) -> i64 {
+            if x86 {
+                fixture.child_call_x86(auth, 257, [FDCWD as u64, 0, flags, 0, 0, 0], &[(1, SRC)])
+            } else {
+                fixture.child_call(auth, 56, [FDCWD as u64, 0, flags, 0, 0, 0], &[(1, SRC)])
+            }
+        }
+        let upper = tempfile::tempdir().unwrap();
+        let rdwr = carrick_abi::LINUX_O_RDWR;
+        // Guest B: its own dispatcher and attached upper, on its own thread.
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<Vec<Vec<u8>>>();
+        let (end_tx, end_rx) = mpsc::channel::<()>();
+        let (contents_tx, contents_rx) = mpsc::channel::<Vec<u8>>();
+        let b_upper = upper.path().to_path_buf();
+        let guest_b = std::thread::spawn(move || {
+            let b = attached_mutation_child(&b_upper);
+            let b_auth = authority_of(&b.dispatcher).in_cwd("/");
+            go_rx
+                .recv_timeout(BOUND)
+                .expect("guest A reached its publish step");
+            let listing = b.venue_list(&b_auth, b"/");
+            let fd = open(&b, &b_auth, !a_x86, rdwr);
+            assert!(fd >= 0, "guest B's copy-up open: {fd}");
+            assert_eq!(b.venue_write(fd, b"BBBB"), 4, "guest B's write");
+            done_tx.send(listing).unwrap();
+            end_rx.recv_timeout(BOUND).expect("guest A finished");
+            contents_tx.send(b.venue_contents(&b_auth, SRC)).unwrap();
+        });
+        let a = attached_mutation_child(upper.path());
+        let a_auth = authority_of(&a.dispatcher).in_cwd("/");
+        let (listing_tx, listing_rx) = mpsc::channel::<Vec<Vec<u8>>>();
+        test_copy_up_fault::on_next_publish(move || {
+            go_tx.send(()).unwrap();
+            let listing = done_rx
+                .recv_timeout(BOUND)
+                .expect("guest B published first");
+            listing_tx.send(listing).unwrap();
+        });
+        let a_fd = open(&a, &a_auth, a_x86, rdwr | carrick_abi::LINUX_O_APPEND);
+        let listing = listing_rx
+            .try_recv()
+            .expect("guest A's copy-up reached its publish step");
+        assert!(a_fd >= 0, "guest A's copy-up open: {a_fd}");
+        assert_eq!(a.venue_write(a_fd, b"AAAA"), 4, "guest A's write");
+        end_tx.send(()).unwrap();
+        let b_contents = contents_rx
+            .recv_timeout(BOUND)
+            .expect("guest B's read-back");
+        guest_b.join().unwrap();
+        let mut want = b"BBBB".to_vec();
+        want.extend_from_slice(&LOWER[4..]);
+        want.extend_from_slice(b"AAAA");
+        assert_eq!(
+            String::from_utf8_lossy(&b_contents),
+            String::from_utf8_lossy(&want),
+            "guest B sees one upper carrying both guests' writes"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&a.venue_contents(&a_auth, SRC)),
+            String::from_utf8_lossy(&want),
+            "guest A sees the same upper"
+        );
+        let leaked: Vec<String> = listing
+            .iter()
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .filter(|name| name.contains("carrick"))
+            .collect();
+        assert_eq!(
+            leaked,
+            Vec::<String>::new(),
+            "a concurrent guest listing of / saw copy-up staging"
+        );
+        assert_eq!(
+            copy_up_staging_residue(upper.path()),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
+
+    /// [`two_guests_copy_up_publish_once`]: A is an aarch64 fork child, B an
+    /// x86_64 one.
+    #[test]
+    fn native_two_guests_sharing_an_upper_copy_up_publish_once() {
+        two_guests_copy_up_publish_once(false);
+    }
+
+    /// [`two_guests_copy_up_publish_once`]: A is an x86_64 fork child, B an
+    /// aarch64 one.
+    #[test]
+    fn native_x86_two_guests_sharing_an_upper_copy_up_publish_once() {
+        two_guests_copy_up_publish_once(true);
+    }
+
+    /// #3615 (round 2, P0-2): the copy-up work directory is outside the guest
+    /// namespace by construction. A guest creates every spelling that could
+    /// reach it: the UTF-8 bytes of its host name, and its name without the
+    /// escape scalar. Each is an ordinary guest file; a copy-up then still
+    /// succeeds, and the guest listing of `/` shows the guest's two files
+    /// and no work directory.
+    fn copy_up_work_dir_outside_guest_namespace(x86: bool) {
+        const SRC: &[u8] = b"/usr/lib/libc.so.6";
+        let upper = tempfile::tempdir().unwrap();
+        let fixture = attached_mutation_child(upper.path());
+        let auth = authority_of(&fixture.dispatcher).in_cwd("/");
+        let lookalike = format!("/{COPY_UP_WORK_DIR}");
+        let plain = format!("/{}", COPY_UP_WORK_DIR.trim_start_matches('\u{EE00}'));
+        let create =
+            carrick_abi::LINUX_O_RDWR | carrick_abi::LINUX_O_CREAT | carrick_abi::LINUX_O_EXCL;
+        for name in [&lookalike, &plain] {
+            let fd = fixture.venue_open(&auth, name.as_bytes(), create, 0o644);
+            assert!(fd >= 0, "guest create {name:?}: {fd}");
+            assert_eq!(fixture.venue_write(fd, b"guest"), 5);
+        }
+        let rc = if x86 {
+            fixture.child_call_x86(
+                &auth,
+                257,
+                [FDCWD as u64, 0, carrick_abi::LINUX_O_RDWR, 0, 0, 0],
+                &[(1, SRC)],
+            )
+        } else {
+            fixture.child_call(
+                &auth,
+                56,
+                [FDCWD as u64, 0, carrick_abi::LINUX_O_RDWR, 0, 0, 0],
+                &[(1, SRC)],
+            )
+        };
+        assert!(rc >= 0, "copy-up beside the guest's lookalikes: {rc}");
+        for name in [&lookalike, &plain] {
+            assert_eq!(fixture.venue_contents(&auth, name.as_bytes()), b"guest");
+        }
+        let mut listed: Vec<Vec<u8>> = fixture
+            .venue_list(&auth, b"/")
+            .into_iter()
+            .filter(|name| name.windows(7).any(|w| w == b"carrick"))
+            .collect();
+        listed.sort();
+        let mut want = vec![
+            lookalike[1..].as_bytes().to_vec(),
+            plain[1..].as_bytes().to_vec(),
+        ];
+        want.sort();
+        assert_eq!(
+            listed, want,
+            "the guest lists its own files and no work directory"
+        );
+    }
+
+    #[test]
+    fn native_copy_up_work_dir_is_outside_the_guest_namespace() {
+        copy_up_work_dir_outside_guest_namespace(false);
+    }
+
+    #[test]
+    fn native_x86_copy_up_work_dir_is_outside_the_guest_namespace() {
+        copy_up_work_dir_outside_guest_namespace(true);
+    }
+
+    /// #3615 (round 2, P0-1): a mode without owner read-write is published
+    /// through the guest-mode xattr. A failed `fsetxattr` of it (`ENOSPC`)
+    /// publishes nothing and answers `ENOSPC`, for each trigger and ISA.
+    #[test]
+    fn native_copy_up_mode_xattr_failure_keeps_complete_lower() {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::Step;
+        for x86 in [false, true] {
+            for trigger in [
+                CopyUpTrigger::WritableOpen,
+                CopyUpTrigger::HardLink,
+                CopyUpTrigger::Rename,
+            ] {
+                copy_up_failure_keeps_complete_lower_with_mode(
+                    trigger,
+                    x86,
+                    Step::ModeXattr,
+                    libc::ENOSPC,
+                    Some(0o444),
+                );
+            }
         }
     }
 
@@ -4371,7 +4668,7 @@ mod tests {
             CopyUpTrigger::HardLink,
             CopyUpTrigger::Rename,
         ] {
-            copy_up_failure_keeps_complete_lower(trigger, false, Step::Owner, libc::EIO);
+            copy_up_failure_keeps_complete_lower(trigger, false, Step::OwnerXattr, libc::EIO);
         }
     }
 
@@ -4385,7 +4682,7 @@ mod tests {
             CopyUpTrigger::HardLink,
             CopyUpTrigger::Rename,
         ] {
-            copy_up_failure_keeps_complete_lower(trigger, true, Step::Owner, libc::EIO);
+            copy_up_failure_keeps_complete_lower(trigger, true, Step::OwnerXattr, libc::EIO);
         }
     }
 
