@@ -908,26 +908,33 @@ fn an_injected_edge_on_the_real_tree_is_refused() {
         )
     };
 
+    // Each personality-side crate of the director's ruling on #3736: the
+    // Linux personality itself and the two Linux-specific kernel crates.
     let manifest = fixture.path().join("crates/carrick-sched-core/Cargo.toml");
     let clean = std::fs::read_to_string(&manifest).unwrap();
-    std::fs::write(
-        &manifest,
-        format!(
-            "{clean}\n[target.'cfg(any())'.dev-dependencies]\ncarrick-personality-linux = {{ path = \"../carrick-personality-linux\" }}\n"
-        ),
-    )
-    .unwrap();
-    git(fixture.path(), &["commit", "-q", "-am", "inject"]);
-    let (passed, output) = check();
-    assert!(!passed, "{output}");
-    assert!(
-        output.contains("personality_edge for carrick-sched-core: 0 -> 1"),
-        "{output}"
-    );
-
-    // The same head without the edge is green, so the edge is the cause.
-    std::fs::write(&manifest, clean).unwrap();
-    git(fixture.path(), &["commit", "-q", "-am", "retract"]);
-    let (passed, output) = check();
-    assert!(passed, "{output}");
+    for personality in [
+        "carrick-personality-linux",
+        "carrick-el1-linux",
+        "carrick-signal-linux",
+    ] {
+        std::fs::write(
+            &manifest,
+            format!(
+                "{clean}\n[target.'cfg(any())'.dev-dependencies]\n{personality} = {{ path = \"../{personality}\" }}\n"
+            ),
+        )
+        .unwrap();
+        git(fixture.path(), &["commit", "-q", "-am", "inject"]);
+        let (passed, output) = check();
+        assert!(!passed, "{personality}: {output}");
+        assert!(
+            output.contains("personality_edge for carrick-sched-core: 0 -> 1"),
+            "{personality}: {output}"
+        );
+        // The same head without the edge is green, so the edge is the cause.
+        std::fs::write(&manifest, &clean).unwrap();
+        git(fixture.path(), &["commit", "-q", "-am", "retract"]);
+        let (passed, output) = check();
+        assert!(passed, "{personality}: {output}");
+    }
 }
