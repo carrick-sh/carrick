@@ -12,8 +12,9 @@
  *               runs the child's other member, which keeps crossing to
  *               the host (a one-byte stdout write) from the child's root.
  * The run's result is the run failure (exit 125, "carrick: run failed").
- * Exit 91: a syscall failed. 92: the root reaped the child. 160 + errno:
- * the root's wait failed. 94: the members never stood on both CPUs.
+ * Exit 91: a syscall failed. 160 + errno: the root's wait failed. The
+ * root reaped the child instead: 100 + its exit status (191: a syscall
+ * failed, 194: its members never stood on both CPUs), or 200 + its signal.
  */
 #ifndef FAIL_CPU
 #error FAIL_CPU must be 0 or 1
@@ -35,15 +36,24 @@ _start:
     xor %r10d, %r10d
     mov $61, %eax
     syscall
-    /* The run must have failed first. 92: the child was reaped (its
-       status in `status`); 160 + errno: the wait failed. */
+    /* The run must have failed first: a reap or a failed wait names
+       what happened instead. */
     cmp %r12d, %eax
     je reaped
     neg %eax
     lea 160(%rax), %edi
     jmp exit
 reaped:
-    mov $92, %edi
+    /* 100 + the child's exit status, or 200 + its terminating signal. */
+    mov status(%rip), %edi
+    mov %edi, %eax
+    and $0x7f, %eax
+    jz 1f
+    lea 200(%rax), %edi
+    jmp exit
+1:  shr $8, %edi
+    and $0xff, %edi
+    add $100, %edi
     jmp exit
 child:
     mov $0x50f00, %edi            /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
@@ -55,14 +65,19 @@ child:
     syscall
     test %rax, %rax
     js failure
-    /* Both members contend from here, each with its own r13. */
+    /* Both members contend from here, each with its own r13. Until both
+       roles are taken every member yields, so the two spread over the two
+       CPUs; only the spinner never yields once it commits. */
     xor %r13d, %r13d
 contend:
     movabs $INJECT_CURRENT_CPU, %rax
     syscall
     cmp $FAIL_CPU, %rax
     je on_fail_cpu
-    /* On the other CPU: claim the spinner's role, publish it, spin. */
+    /* On the other CPU: once a member holds FAIL_CPU, claim the
+       spinner's role, publish it and loop there without yielding. */
+    cmpl $1, failer(%rip)
+    jne retry
     xor %eax, %eax
     mov $1, %ecx
     lock cmpxchg %ecx, spinner(%rip)
@@ -83,20 +98,29 @@ on_fail_cpu:
     mov $1, %ecx
     lock cmpxchg %ecx, failer(%rip)
     jne retry
-wait_spinner:
+hold_fail_cpu:
+    /* Yield until the spinner commits, then end the run from FAIL_CPU.
+       A yield that moved this member gives the role back. */
     cmpl $1, spinning(%rip)
-    je fail_run
+    je check_fail_cpu
     inc %r13
-    cmp $100000000, %r13
+    cmp $1000000, %r13
     je unplaced
-    pause
-    jmp wait_spinner
-fail_run:
+    mov $24, %eax                 /* sched_yield */
+    syscall
+check_fail_cpu:
+    movabs $INJECT_CURRENT_CPU, %rax
+    syscall
+    cmp $FAIL_CPU, %rax
+    jne give_back
+    cmpl $1, spinning(%rip)
+    jne hold_fail_cpu
     movabs $INJECT_RUN_FAILURE, %rax
     syscall
     ud2
+give_back:
+    movl $0, failer(%rip)
 retry:
-    /* This member's CPU already has its role: yield so it can move. */
     inc %r13
     cmp $1000000, %r13
     je unplaced

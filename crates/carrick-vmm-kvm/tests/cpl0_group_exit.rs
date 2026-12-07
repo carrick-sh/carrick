@@ -320,8 +320,9 @@ fn run_failure_beside_child(test: &str, fail_cpu: &str) {
     assert_eq!(
         outcome.run.exit_code, 125,
         "the injected run failure must be the run's result (91: a syscall \
-         failed, 92: the root reaped the child, 160 + errno: the root's wait \
-         failed, 94: the members never stood on both CPUs): {stderr}"
+         failed, 160 + errno: the root's wait failed; the root reaped the \
+         child instead: 100 + its status, 194: its members never stood on \
+         both CPUs, 200 + its signal): {stderr}"
     );
     assert!(stderr.contains("carrick: run failed"), "{stderr}");
     assert_eq!(
