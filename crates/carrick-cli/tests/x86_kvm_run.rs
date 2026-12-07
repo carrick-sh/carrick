@@ -2923,25 +2923,42 @@ fn mounted_static_x86_thread_vfork_exec_matches_native_on_three_or_more_cpus() {
 /// this defect.
 #[test]
 fn mounted_static_x86_host_file_reads_beside_a_vfork_on_three_or_more_cpus() {
+    let counts = readers_cpu_counts(&[3, 4]);
+    if counts.is_empty() {
+        eprintln!(
+            "skipped on the soft CPU: the readers shape runs at most \
+             {SOFT_READERS_MAX_CPUS} soft CPUs until #3275 (tracked for soft in #3747)"
+        );
+        return;
+    }
     threads_vfork_exec_matches_native_on_cpus(
         &["-DREADERS"],
         "threads-vfork-exec-readers",
-        readers_cpu_counts(&[3, 4]),
+        &counts,
     );
 }
 
-/// The readers rows' CPU counts on this venue. The soft carrier runs every
-/// count, but at four or more soft CPUs the four busy readers run beside the
-/// vforking thread on their own soft cores and the fixture's five-second
-/// deadline ends first (12 to 14 of 16 rounds at four, 8 of 16 at eight):
-/// #3275's custody contention at soft speed, tracked in #3747. Soft keeps
-/// the counts up to three; the other #3680 rows reach eight on soft.
-fn readers_cpu_counts(counts: &'static [u32]) -> &'static [u32] {
-    if !using_soft_vcpu() {
-        return counts;
-    }
-    let end = counts.iter().take_while(|&&count| count <= 3).count();
-    &counts[..end]
+/// The most soft CPUs the readers rows run on. Each sibling's `pread` into a
+/// fresh map is supplied one destination page per rerun, and the reruns
+/// contend for the MM's custody with the other readers and the vforker:
+/// #3275's pathology (~600x native). On soft one such read takes 6 to 10 s
+/// at 2 CPUs on main and on #3690 alike, so a reader finishing its last
+/// iteration after `stop` already brushes the fixture's own five-second
+/// deadline at 2 CPUs (2.2 to 5.6 s on main), and a third soft core's
+/// extra contention crosses it (3.8 to 5.1 s, #3690's review). Raise this
+/// with #3275's fix; #3747 tracks the soft gap. The other #3680 rows reach
+/// eight on soft.
+const SOFT_READERS_MAX_CPUS: u32 = 2;
+
+/// The readers rows' CPU counts on this venue: every count on hardware,
+/// and on the soft CPU only those within [`SOFT_READERS_MAX_CPUS`],
+/// whatever the order of `counts`.
+fn readers_cpu_counts(counts: &[u32]) -> Vec<u32> {
+    counts
+        .iter()
+        .copied()
+        .filter(|&count| !using_soft_vcpu() || count <= SOFT_READERS_MAX_CPUS)
+        .collect()
 }
 
 /// A fifth thread vforks while four siblings map, touch and unmap memory.
@@ -2991,7 +3008,7 @@ fn mounted_static_x86_host_file_reads_beside_vfork_bounds_editor_reruns_by_inten
         ],
     );
 
-    for &cpus in readers_cpu_counts(&[2, 3, 8]) {
+    for cpus in readers_cpu_counts(&[2, 3, 8]) {
         let census_dir = dir.path().join(format!("census-{cpus}"));
         std::fs::create_dir_all(&census_dir).unwrap();
         let run_dir = dir.path().join(format!("run-{cpus}"));
