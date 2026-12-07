@@ -322,19 +322,33 @@ impl CarrierChildBindings {
     /// exec settlement calls this before it can release the predecessor,
     /// whose binding then retires on its absence proof
     /// ([`Self::retire_absent`], #3249): a sibling may still stand on it.
+    /// The key is carried only from the predecessor's own MM: a binding of
+    /// another MM on the predecessor's root is a broken invariant, refused
+    /// with nothing registered, as is a successor root that already names
+    /// another binding.
     pub(crate) fn rebind_successor(
         &self,
         successor: GuestArchBinding,
-        predecessor: Option<RootGpa>,
+        predecessor: Option<carrick_hal::guest_arch_binding::core_arch::AddressContext<RootGpa>>,
         root_successor: bool,
     ) -> Result<(), TrapError> {
         let mut children = self
             .0
             .lock()
             .map_err(|_| boundary_error("child binding authority poisoned"))?;
-        let issued = predecessor
-            .and_then(|root| children.get(&root))
-            .and_then(|(_, key)| *key);
+        let found = predecessor.and_then(|context| {
+            children
+                .get(&context.root)
+                .map(|(binding, key)| (context, binding.context().mm, *key))
+        });
+        if let Some((context, bound_mm, _)) = found
+            && bound_mm != context.mm
+        {
+            return Err(boundary_error(
+                "exec predecessor's root names another MM's child binding",
+            ));
+        }
+        let issued = found.and_then(|(_, _, key)| key);
         let record = match (issued, root_successor) {
             (Some(issued), _) => (successor, Some(issued)),
             (None, true) => (successor, None),
@@ -2081,7 +2095,7 @@ pub(crate) mod tests {
         let successor = context(3).binding();
         let successor_root = successor.context().root;
         bindings
-            .rebind_successor(successor, Some(root), false)
+            .rebind_successor(successor, Some(child.context()), false)
             .unwrap();
         // #3249: the predecessor's root keeps its binding until its release
         // proves it absent from every CPU; a sibling may still stand on it.
@@ -2122,6 +2136,80 @@ pub(crate) mod tests {
                 .is_err()
         );
         owner.unregister_child_binding(successor_root).unwrap();
+    }
+
+    /// #3749 P0-3: an exec successor takes its predecessor's issued entry
+    /// key only from the predecessor's own MM, onto a root no other binding
+    /// names. Each refusal registers nothing and leaves every binding as it
+    /// was: a foreign MM on the predecessor's root, a predecessor whose
+    /// binding already retired on its absence proof (or an unknown root),
+    /// and a successor root that already names another binding.
+    #[test]
+    fn exec_rebind_refuses_foreign_retired_and_colliding_roots_unchanged() {
+        let bindings = CarrierChildBindings::default();
+        let mut owner = CarrierCpu::new_with_children(
+            TestIo {
+                arm: carrick_hal::ArmCell::new(),
+                image: context(1).hardware_image(),
+            },
+            bindings.clone(),
+        )
+        .unwrap();
+        let predecessor = context(2).binding();
+        let predecessor_root = predecessor.context().root;
+        let issued = carrick_el1_abi::EntryTaskKey::from_raw(0x7a5c_31e9);
+        owner
+            .register_child_binding_with_entry_task(predecessor, issued)
+            .unwrap();
+        let successor = context(3).binding();
+        let successor_root = successor.context().root;
+        let unchanged = |bindings: &CarrierChildBindings| {
+            assert_eq!(bindings.get(predecessor_root).unwrap(), Some(predecessor));
+            assert_eq!(bindings.entry_task(predecessor_root).unwrap(), Some(issued));
+        };
+
+        // A foreign MM's context on the predecessor's root: refused.
+        let foreign = context_with_root(5, predecessor_root).binding().context();
+        assert_ne!(foreign.mm, predecessor.context().mm);
+        let refused = bindings
+            .rebind_successor(successor, Some(foreign), false)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("another MM's child binding"), "{refused}");
+        assert_eq!(bindings.get(successor_root).unwrap(), None);
+        unchanged(&bindings);
+
+        // The successor's root already names another binding: refused.
+        let squatter = context_with_root(6, successor_root).binding();
+        owner.register_child_binding(squatter).unwrap();
+        let refused = bindings
+            .rebind_successor(successor, Some(predecessor.context()), false)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("already has another binding"), "{refused}");
+        assert_eq!(bindings.get(successor_root).unwrap(), Some(squatter));
+        assert_eq!(bindings.entry_task(successor_root).unwrap(), None);
+        unchanged(&bindings);
+        owner.unregister_child_binding(successor_root).unwrap();
+
+        // The predecessor retired on its absence proof: no key to carry.
+        let absence = carrick_hal::fork_stock::SlotAbsence::scan(
+            carrick_el1_abi::ReservationMm::new(predecessor.context().mm.raw().get())
+                .expect("child MM"),
+            [],
+        )
+        .expect("absence");
+        assert_eq!(
+            bindings.retire_absent(predecessor_root, &absence).unwrap(),
+            Some(predecessor)
+        );
+        let refused = bindings
+            .rebind_successor(successor, Some(predecessor.context()), false)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("no issued entry key"), "{refused}");
+        assert_eq!(bindings.get(successor_root).unwrap(), None);
+        assert_eq!(bindings.get(predecessor_root).unwrap(), None);
     }
 
     #[test]

@@ -2060,9 +2060,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             Ok(ExecSettlement::NotHere) => false,
             Err(_) => false,
         };
-        let predecessor_root = NonZeroU64::new(predecessor.raw())
-            .and_then(|mm| self._vm.root(mm))
-            .map(|context| context.root);
+        let predecessor_context =
+            NonZeroU64::new(predecessor.raw()).and_then(|mm| self._vm.root(mm));
         if known && root.is_none() {
             // The successor takes the predecessor's issued entry key now,
             // before the predecessor's release below can retire its binding
@@ -2072,7 +2071,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 .is_some_and(|initial| initial.mm == context.mm);
             self.child_bindings.rebind_successor(
                 GuestArchBinding::x86(exec_settled_task(&self._vm, binding)?, context),
-                predecessor_root,
+                predecessor_context,
                 root_successor,
             )?;
         }
