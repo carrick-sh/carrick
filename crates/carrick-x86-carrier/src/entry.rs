@@ -573,8 +573,8 @@ fn admission(
         start..end,
         extent.map(|license| {
             [
-                license.working.start().raw()..license.working.end().raw(),
-                license.reserve.start().raw()..license.reserve.end().raw(),
+                license.working().start().raw()..license.working().end().raw(),
+                license.reserve().start().raw()..license.reserve().end().raw(),
             ]
         }),
     )

@@ -11,8 +11,13 @@ pub struct X86PrepareTableSpan {
 impl X86PrepareTableSpan {
     /// Each physical lane can stop with one owner-selected Prepare window.
     /// A page-aligned target window may intersect two tables at each lower
-    /// x86 level; capacity follows the canonical owner window bound.
-    pub fn working_bytes(physical_lanes: NonZeroUsize) -> Option<GuestLen> {
+    /// x86 level; capacity follows the canonical owner window bound. The
+    /// lane count is the image's CPU capacity
+    /// ([`crate::CPL0_IMAGE_CPU_CAPACITY`]), never a caller's argument: the
+    /// host and the image size this suffix from one constant, so neither can
+    /// license a span the other does not (#3690).
+    pub fn working_bytes() -> Option<GuestLen> {
+        let physical_lanes = NonZeroUsize::new(crate::CPL0_IMAGE_CPU_CAPACITY)?;
         let maximum = crate::EL1_FRAME_GRANT_TARGET_SIZE;
         if maximum < 4096 || !maximum.is_multiple_of(4096) {
             return None;
@@ -33,11 +38,7 @@ impl X86PrepareTableSpan {
     /// `occupied_end` includes every actual serialized record and initial
     /// frame grant; the retained physical owner must separately prove zero
     /// bytes and backing custody before issuing loans from this suffix.
-    pub fn derive(
-        extent_bytes: GuestLen,
-        occupied_end: FrameGpa,
-        physical_lanes: NonZeroUsize,
-    ) -> Option<Self> {
+    fn derive(extent_bytes: GuestLen, occupied_end: FrameGpa) -> Option<Self> {
         let base = crate::X86_CPL0_INITIAL_EXTENT_GPA;
         let bytes = extent_bytes.raw();
         if bytes == 0
@@ -49,7 +50,7 @@ impl X86PrepareTableSpan {
             return None;
         }
         let end = base.checked_add(bytes)?;
-        let start = end.checked_sub(Self::working_bytes(physical_lanes)?.raw())?;
+        let start = end.checked_sub(Self::working_bytes()?.raw())?;
         if start < base || occupied_end.raw() > start {
             return None;
         }
@@ -105,7 +106,7 @@ impl X86TableReserve {
     /// `occupied_end` is the page-aligned end of the boot records and grants;
     /// `working` is the suffix [`X86PrepareTableSpan::derive`] placed after
     /// it in the same extent. The reserve may be empty.
-    pub fn derive(occupied_end: FrameGpa, working: X86PrepareTableSpan) -> Option<Self> {
+    fn derive(occupied_end: FrameGpa, working: X86PrepareTableSpan) -> Option<Self> {
         let start = occupied_end.raw();
         if !start.is_multiple_of(4096)
             || start < crate::X86_CPL0_INITIAL_EXTENT_GPA
@@ -137,66 +138,133 @@ impl X86TableReserve {
     }
 }
 
+/// Every page-table span boot licenses in the initial extent besides its own
+/// grants: the Prepare working suffix and the never-issued reserve before it.
+/// The host (which issues fork stock and Prepare loans from these spans) and
+/// the CPL0 image (which admits their words as tables) both obtain them only
+/// here, from the same two boot values, so the two sides cannot disagree on
+/// a bound. The suffix holds [`crate::CPL0_IMAGE_CPU_CAPACITY`] lanes; an
+/// extent with room for fewer is refused on both sides.
+///
+/// The parts are derived together and cannot be built or passed apart:
+///
+/// ```compile_fail,E0061
+/// use carrick_core_abi::X86ExtentTableLicense;
+/// use carrick_guest_arch::{FrameGpa, GuestLen};
+/// let lanes = core::num::NonZeroUsize::new(2).unwrap();
+/// let _ = X86ExtentTableLicense::derive(GuestLen::new(0x20_0000), FrameGpa::new(0), lanes);
+/// ```
+///
+/// ```compile_fail,E0624
+/// use carrick_core_abi::X86PrepareTableSpan;
+/// use carrick_guest_arch::{FrameGpa, GuestLen};
+/// let _ = X86PrepareTableSpan::derive(GuestLen::new(0x20_0000), FrameGpa::new(0));
+/// ```
+///
+/// ```compile_fail,E0451
+/// use carrick_core_abi::{X86ExtentTableLicense, X86PrepareTableSpan, X86TableReserve};
+/// fn forge(working: X86PrepareTableSpan, reserve: X86TableReserve) -> X86ExtentTableLicense {
+///     X86ExtentTableLicense { working, reserve }
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct X86ExtentTableLicense {
+    working: X86PrepareTableSpan,
+    reserve: X86TableReserve,
+}
+impl X86ExtentTableLicense {
+    /// `extent_bytes` is the initial extent's size and `occupied_end` the
+    /// page-aligned absolute end of its boot records and grants.
+    pub fn derive(extent_bytes: GuestLen, occupied_end: FrameGpa) -> Option<Self> {
+        let working = X86PrepareTableSpan::derive(extent_bytes, occupied_end)?;
+        let reserve = X86TableReserve::derive(occupied_end, working)?;
+        Some(Self { working, reserve })
+    }
+    pub const fn working(self) -> X86PrepareTableSpan {
+        self.working
+    }
+    pub const fn reserve(self) -> X86TableReserve {
+        self.reserve
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    /// Six tables per lane (one per lower level, two windows each where a
+    /// window may straddle), one lane per CPU the image holds.
+    const LANE_PAGES: u64 = 6;
+    const WORKING: u64 = LANE_PAGES * crate::CPL0_IMAGE_CPU_CAPACITY as u64 * 4096;
+
     #[test]
     fn working_table_aperture_preserves_disjoint_word_custody() {
-        let lanes = NonZeroUsize::new(2).unwrap();
         let base = crate::X86_CPL0_INITIAL_EXTENT_GPA;
+        assert_eq!(crate::CPL0_IMAGE_CPU_CAPACITY, 8);
         assert_eq!(
-            X86PrepareTableSpan::working_bytes(lanes),
-            Some(GuestLen::new(12 * 4096))
+            X86PrepareTableSpan::working_bytes(),
+            Some(GuestLen::new(0x30000))
         );
-        let expected = X86PrepareTableSpan {
-            start: FrameGpa::new(base + 0x14000),
-            end: FrameGpa::new(base + 0x20000),
-        };
+        let extent = 0x10000 + 0x8000 + WORKING;
+        let license =
+            X86ExtentTableLicense::derive(GuestLen::new(extent), FrameGpa::new(base + 0x10000))
+                .unwrap();
+        let expected = license.working();
         assert_eq!(
-            X86PrepareTableSpan::derive(
-                GuestLen::new(0x20000),
-                FrameGpa::new(base + 0x10000),
-                lanes
-            ),
-            Some(expected)
+            (expected.start(), expected.end()),
+            (FrameGpa::new(base + 0x18000), FrameGpa::new(base + 0x48000))
         );
         assert!(expected.contains_word(expected.start()));
         assert!(expected.contains_word(FrameGpa::new(expected.end().raw() - 8)));
         for address in [
             base + 0x8000,
             base + 0x10000,
-            base + 0x13ff8,
-            base + 0x14001,
-            base + 0x20000,
+            base + 0x17ff8,
+            base + 0x18001,
+            base + 0x48000,
         ] {
             assert!(!expected.contains_word(FrameGpa::new(address)));
         }
-        let reserve = X86TableReserve::derive(FrameGpa::new(base + 0x10000), expected).unwrap();
+        let reserve = license.reserve();
         assert_eq!(
             (reserve.start(), reserve.end(), reserve.page_count()),
-            (FrameGpa::new(base + 0x10000), expected.start(), 4)
+            (FrameGpa::new(base + 0x10000), expected.start(), 8)
         );
-        assert!(reserve.contains_word(FrameGpa::new(base + 0x13ff8)));
-        assert!(!reserve.contains_word(FrameGpa::new(base + 0x14000)));
+        assert!(reserve.contains_word(FrameGpa::new(base + 0x17ff8)));
+        assert!(!reserve.contains_word(FrameGpa::new(base + 0x18000)));
         assert!(!reserve.contains_word(FrameGpa::new(base + 0xfff8)));
         assert_eq!(
-            X86TableReserve::derive(expected.start(), expected).map(X86TableReserve::page_count),
+            X86ExtentTableLicense::derive(GuestLen::new(extent), expected.start())
+                .map(|license| license.reserve().page_count()),
             Some(0)
         );
-        for occupied in [base + 0x15000, base + 0x10001, base - 4096] {
-            assert!(X86TableReserve::derive(FrameGpa::new(occupied), expected).is_none());
-        }
         for (extent, occupied) in [
-            (0x18000, base + 0x10000),
-            (0x20000, base + 0x15000),
-            (0x20001, base + 0x10000),
-            (0x20000, base - 4096),
+            (extent, base + 0x19000),
+            (extent, base + 0x10001),
+            (extent, base - 4096),
+            (extent + 1, base + 0x10000),
         ] {
             assert!(
-                X86PrepareTableSpan::derive(GuestLen::new(extent), FrameGpa::new(occupied), lanes)
+                X86ExtentTableLicense::derive(GuestLen::new(extent), FrameGpa::new(occupied))
                     .is_none()
             );
         }
+    }
+
+    /// #3690 P0-2: an extent with room past its records for only two lanes'
+    /// working tables (the pre-#3680 capacity) is refused, and one with room
+    /// for exactly the image's capacity is admitted with an empty reserve.
+    #[test]
+    fn an_extent_sized_for_two_lanes_is_refused() {
+        let base = crate::X86_CPL0_INITIAL_EXTENT_GPA;
+        let occupied = FrameGpa::new(base + 0x10000);
+        let two_lanes = 0x10000 + LANE_PAGES * 2 * 4096;
+        assert!(X86ExtentTableLicense::derive(GuestLen::new(two_lanes), occupied).is_none());
+        let one_short = 0x10000 + WORKING - 4096;
+        assert!(X86ExtentTableLicense::derive(GuestLen::new(one_short), occupied).is_none());
+        let exact = X86ExtentTableLicense::derive(GuestLen::new(0x10000 + WORKING), occupied)
+            .expect("an extent with every lane's working tables");
+        assert_eq!(exact.working().len(), GuestLen::new(WORKING));
+        assert_eq!(exact.reserve().page_count(), 0);
     }
 }

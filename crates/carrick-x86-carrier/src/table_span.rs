@@ -8,19 +8,16 @@ static TABLE_END: AtomicU64 = AtomicU64::new(0);
 
 /// The extent spans boot licenses as page tables besides its own grants: the
 /// Prepare working suffix and the never-issued table reserve the host's fork
-/// stock draws from (#3017). Both derive from the same boot values.
-#[derive(Clone, Copy, Debug)]
-pub struct ExtentTableLicense {
-    pub working: carrick_core_abi::X86PrepareTableSpan,
-    pub reserve: carrick_core_abi::X86TableReserve,
-}
+/// stock draws from (#3017). The host derives the same license from the same
+/// boot values through the one shared derivation (#3690).
+pub type ExtentTableLicense = carrick_core_abi::X86ExtentTableLicense;
 
 // Boot publishes this disjoint physical license before either native actor runs.
 static EXTENT_TABLES: carrick_el1::lock::SpinLock<Option<ExtentTableLicense>> =
     carrick_el1::lock::SpinLock::new(None);
 
 pub fn working_tables() -> Option<carrick_core_abi::X86PrepareTableSpan> {
-    EXTENT_TABLES.lock().map(|license| license.working)
+    EXTENT_TABLES.lock().map(|license| license.working())
 }
 
 pub fn extent_tables() -> Option<ExtentTableLicense> {
