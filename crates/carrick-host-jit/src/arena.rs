@@ -268,7 +268,7 @@ pub struct CodeArena {
     inner: Arc<Mutex<Inner>>,
 }
 
-fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+fn bookkeeping(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     // The bookkeeping is updated only after each step that can fail, so a
     // panic elsewhere while the lock was held leaves it consistent.
     inner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -288,10 +288,10 @@ impl CodeArena {
             return Err(ArenaError::Size);
         }
         let slot = bytes.len().next_multiple_of(SLOT_QUANTUM);
-        let mut inner = lock(&self.inner);
+        let mut inner = bookkeeping(&self.inner);
         let (region_id, offset) = inner.allocate(slot)?;
         let entry = inner.region(region_id).and_then(|region| {
-            backing::write(&region.backing, bytes, offset)?;
+            backing::put(&region.backing, bytes, offset)?;
             // SAFETY: the slot lies inside the region's mapping.
             let entry = unsafe { region.exec.add(offset) };
             publish_instructions(entry.as_ptr(), bytes.len()).ok()?;
@@ -313,12 +313,12 @@ impl CodeArena {
     }
 
     pub fn census(&self) -> ArenaCensus {
-        lock(&self.inner).census
+        bookkeeping(&self.inner).census
     }
 
     /// The `[start, end)` host address range of every mapped region.
     pub fn region_spans(&self) -> Vec<(usize, usize)> {
-        lock(&self.inner)
+        bookkeeping(&self.inner)
             .regions
             .iter()
             .flatten()
@@ -374,7 +374,7 @@ impl ArenaCode {
 
 impl Drop for ArenaCode {
     fn drop(&mut self) {
-        let mut inner = lock(&self.arena);
+        let mut inner = bookkeeping(&self.arena);
         inner.census.live_blocks -= 1;
         inner.census.live_bytes -= self.slot;
         inner.release(self.region, self.offset, self.slot);
@@ -444,7 +444,7 @@ mod backing {
         }
     }
 
-    pub(super) fn write(backing: &OwnedFd, bytes: &[u8], offset: usize) -> Option<()> {
+    pub(super) fn put(backing: &OwnedFd, bytes: &[u8], offset: usize) -> Option<()> {
         #[cfg(test)]
         if FAIL_WRITE.with(std::cell::Cell::get) {
             return None;
@@ -485,7 +485,7 @@ mod backing {
         None
     }
 
-    pub(super) fn write(_backing: &OwnedFd, _bytes: &[u8], _offset: usize) -> Option<()> {
+    pub(super) fn put(_backing: &OwnedFd, _bytes: &[u8], _offset: usize) -> Option<()> {
         None
     }
 }

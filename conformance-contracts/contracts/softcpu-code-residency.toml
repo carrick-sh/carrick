@@ -9,7 +9,7 @@ semantic_authority = [
 ]
 fixture = "carrick-softcpu-aarch64-host::soft_dispatch_witness"
 scale_points = [3, 10, 30]
-rationale = "Each soft CPU owns one carrick-softmmu BlockCache bounded by its ResidencyBudget (AARCH64_RESIDENCY, X86_RESIDENCY: 16,384 blocks and 64 MiB of code). Since #3710 a block's code lives in a slot of its CPU's carrick-host-jit CodeArena: 2 MiB shared regions mapped once, read and execute only, and written through their backing descriptor, so publishing a block edits no host mapping and no page is ever writable through any mapping. CodeBytes counts the slot (the code rounded up to 64 bytes), no longer a page per block; an evicted block's slot is reused at once and an empty region is unmapped. Eviction is CLOCK: a hit sets a reference bit, so a hot loop outlives cold one-shot code. The FIFO(1,024) it replaces re-decoded 98.71% of CPython startup's decodes (#2717)."
+rationale = "Each soft CPU owns one carrick-softmmu BlockCache bounded by its ResidencyBudget (AARCH64_RESIDENCY, X86_RESIDENCY: 16,384 blocks and 64 MiB of code). Since #3710 a block's code lives in a slot of its CPU's carrick-host-jit CodeArena: 2 MiB shared regions mapped once, read and execute only, and written through their backing descriptor, so publishing a block edits no host mapping and no page is ever writable through any mapping. CodeBytes counts the slot (the code rounded up to 64 bytes), no longer a page per block; an evicted block's slot is reused at once and an empty region is unmapped. Mapping-call budget, bound by translating_blocks_makes_no_mapping_call_per_block on both ISAs: translating 1,024, 4,096 and 40,000 blocks after the first makes at most 8 host mmap, mprotect and munmap calls in all (one mmap per region, one munmap per released region, no mprotect), where one mapping per block made 39,999 mmap, 39,999 mprotect and 23,616 munmap at 40,000 blocks. Eviction is CLOCK: a hit sets a reference bit, so a hot loop outlives cold one-shot code. The FIFO(1,024) it replaces re-decoded 98.71% of CPython startup's decodes (#2717)."
 
 [[structural_budgets]]
 kind = "upper-bound"
@@ -17,13 +17,6 @@ metric = "softcpu_block_emits"
 maximum = 4113
 layers = ["vm-free"]
 rationale = "A 4,096-block working set plus its loop, svc and EL1 vector blocks is 4,105 first sights at 3, 10 and 30 passes; at most 8 more. The FIFO emitted 12,307, 41,007 and 123,007."
-
-[[structural_budgets]]
-kind = "upper-bound"
-metric = "softcpu_host_mapping_calls"
-maximum = 8
-layers = ["vm-free"]
-rationale = "Host mmap, mprotect and munmap calls made while translating 1,024, 4,096 and 40,000 blocks after the first: one mmap per 2 MiB arena region and one munmap per released one, and no mprotect at all. One mapping per block made 39,999 mmap, 39,999 mprotect and 23,616 munmap at 40,000 blocks (#3710). The arm64 host runner's witness binds the same shape: every call is a region's, never a block's."
 
 [bindings]
 vm_free = [
