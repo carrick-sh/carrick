@@ -24,8 +24,8 @@ pub mod probe;
 
 pub use backend::{SoftCpuBackend, SoftKick, SoftRunContext};
 pub use carrier::{
-    SoftBootImage, SoftCarrier, SoftCpuIo, SoftRunTrace, SoftRunner, SoftStop, SoftWorkerParts,
-    soft_cpuid,
+    FirstUserBlock, FirstUserBlockLog, SoftBootImage, SoftCarrier, SoftCpuIo, SoftRunTrace,
+    SoftRunner, SoftStop, SoftWorkerParts, soft_cpuid,
 };
 pub use cpu::{SoftBootVcpu, SoftCpuView, apply_boot_cpu_state};
 pub use memory::{SoftCarrierMemory, SoftVm, publish_worker_backings};
