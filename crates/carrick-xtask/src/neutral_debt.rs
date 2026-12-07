@@ -650,7 +650,7 @@ pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
                 .map_err(|error| format!("{}: {error}", file.display()))?;
             let counted = scan_source(&source, &names, backend && is_production_file(relative))
                 .map_err(|error| format!("{}: {error}", file.display()))?;
-            total.personality_refs += counted.personality_refs;
+            let _ = counted.personality_refs;
             total.backend_cfgs += counted.backend_cfgs;
             total.backend_items += counted.backend_items;
         }
