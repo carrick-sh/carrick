@@ -8343,7 +8343,7 @@ fn open_lock_at(
 
 /// The upper's work directory, if it exists (`create` makes it first).
 fn open_copy_up_work_dir(root: &OwnedFd, create: bool) -> Result<Option<OwnedFd>, i32> {
-    let name = std::ffi::CString::new(COPY_UP_WORK_DIR).expect("no NUL in the work dir name");
+    let name = std::ffi::CString::new(COPY_UP_WORK_DIR).map_err(|_| libc::EINVAL)?;
     if create {
         // SAFETY: a NUL-terminated name under the open upper root.
         if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
@@ -8462,7 +8462,7 @@ impl CopyUpWork {
                 "{COPY_UP_MOUNT_PREFIX}{:016x}",
                 copy_up_mount_nonce()
             ))
-            .expect("no NUL in a mount directory name");
+            .map_err(|_| libc::EINVAL)?;
             // SAFETY: a NUL-terminated name under the open work directory.
             if unsafe { libc::mkdirat(work.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
                 break (open_dir_at(work.as_raw_fd(), &name)?, name);

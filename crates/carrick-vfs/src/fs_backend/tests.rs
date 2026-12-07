@@ -4035,7 +4035,8 @@ fn host_metadata_setters_answer_the_host_errno() {
     let upper = tempfile::tempdir().unwrap();
     let backend = HostFsBackend::from_path(upper.path()).unwrap();
     backend.create_file("/f").unwrap();
-    let cases: [(Step, i32, &dyn Fn() -> Result<(), BackendError>); 3] = [
+    type Setter<'a> = &'a dyn Fn() -> Result<(), BackendError>;
+    let cases: [(Step, i32, Setter<'_>); 3] = [
         (Step::Times, libc::EDQUOT, &|| {
             backend.set_times("/f", None, Some((200, 456)), false)
         }),

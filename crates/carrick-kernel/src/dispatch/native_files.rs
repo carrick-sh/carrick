@@ -4349,7 +4349,10 @@ mod tests {
             let name = &bytes[at + 19..at + reclen];
             // Trim the record's NUL padding only: a leaked internal name
             // decoded with a leading NUL byte must still show.
-            let end = name.iter().rposition(|b| *b != 0).map_or(0, |last| last + 1);
+            let end = name
+                .iter()
+                .rposition(|b| *b != 0)
+                .map_or(0, |last| last + 1);
             names.push(name[..end].to_vec());
             at += reclen;
         }
@@ -4638,8 +4641,8 @@ mod tests {
             .collect();
         listed.sort();
         let mut want = vec![
-            lookalike[1..].as_bytes().to_vec(),
-            plain[1..].as_bytes().to_vec(),
+            lookalike.as_bytes()[1..].to_vec(),
+            plain.as_bytes()[1..].to_vec(),
         ];
         want.sort();
         assert_eq!(
