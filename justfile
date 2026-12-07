@@ -1009,7 +1009,7 @@ test-soft-a64-runtime *ARGS:
             exit 2
         fi
     done
-    runtime_features="platform-linux,syscall-shim,test-support,kvm-pool-test-control${features:+,$features}"
+    runtime_features="platform-linux,syscall-shim,test-support,carrier-pool-test-control${features:+,$features}"
     logs="${CARRICK_SOFT_A64_LOG_DIR:-${CARGO_TARGET_DIR:-target}/soft-a64-runtime}"
     mkdir -p "$logs"
     # Every soft-a64 lane target, one `-p <pkg> --test <t>... [features]` line
