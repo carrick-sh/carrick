@@ -227,13 +227,13 @@ impl<
         self.root_any(mm, worker)
     }
 
-    /// The handle of `mm`, a closed fork child that was published but never
-    /// opened (#3708). Fork publication admitted the child root and its
-    /// release source, so a holder of the child's editor or root releases
-    /// there; this handle lets a refused child-side edit name the wait to
-    /// enrol on rather than a bare `Busy`. A child whose gate opened is not
-    /// this closed child: stale. `None` only for a source-free model
-    /// fixture, which has no source to wait on.
+    /// The handle of `mm`, a fork child that was published but never opened
+    /// (#3708). Fork publication admitted the child root and its release
+    /// source, so a holder of the child's editor or root releases there;
+    /// this handle lets a refused child-side edit name the wait to enrol on
+    /// rather than a bare `Busy`. The closed-child edit itself refuses a
+    /// child whose gate opened. `None` only for a source-free model fixture,
+    /// which has no source to wait on.
     pub fn closed_child_handle(
         &self,
         mm: carrick_core_abi::ReservationMm,
@@ -243,10 +243,6 @@ impl<
             #[cfg(any(test, feature = "host-test"))]
             return Ok(None);
             #[cfg(not(any(test, feature = "host-test")))]
-            return Err(MmError::Stale);
-        }
-        let index = self.spaces.find(mm.raw()).ok_or(MmError::Stale)?;
-        if self.spaces.gate(index) & carrick_sched_core::spaces::GATE_CLOSED == 0 {
             return Err(MmError::Stale);
         }
         self.admitted_handle(mm, slot).map(Some)
