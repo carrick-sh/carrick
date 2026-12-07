@@ -2551,6 +2551,7 @@ fn sibling_read_trails_a_vcpu_mid_chain_by_at_most_the_skew_budget() {
     let mut own = 0u64;
     let mut max_trail = 0u64;
     for _ in 0..2 {
+        let launched_at = retired;
         let launch = running
             .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {
                 retired += 1;
@@ -2577,7 +2578,8 @@ fn sibling_read_trails_a_vcpu_mid_chain_by_at_most_the_skew_budget() {
             })
             .unwrap();
         assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
-        retired += 1;
+        // The launch's last block has no successor callback.
+        retired = launched_at + launch.blocks;
     }
     // The bound is reached, so the witness would see one block more.
     assert_eq!(

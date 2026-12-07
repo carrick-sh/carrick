@@ -376,10 +376,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
                 // consumes the budget. Kernel execution and user returns cannot reload it.
                 self.machine.cpu.context_mut().lapic.account_user_block();
             }
-            let exit = match exit {
-                Ok(exit) => exit,
-                Err(error) => return Err(error),
-            };
+            let exit = exit?;
             let ctx = self.machine.cpu.context();
             let follow = blocks < budget
                 && matches!(exit, SoftCpuExit::Continue { .. })
