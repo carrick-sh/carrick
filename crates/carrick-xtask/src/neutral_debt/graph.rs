@@ -67,6 +67,7 @@ struct DepKind {
 /// The resolved workspace graph of one tree.
 pub(super) struct Graph {
     metadata: Metadata,
+    resolve: Resolve,
     root: PathBuf,
 }
 
@@ -94,13 +95,16 @@ impl Graph {
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
-        let metadata: Metadata = serde_json::from_slice(&output.stdout)
+        let mut metadata: Metadata = serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("neutral debt: cargo metadata: {error}"))?;
-        if metadata.resolve.is_none() || metadata.workspace_members.is_empty() {
-            return Err("neutral debt: cargo metadata resolved no workspace".to_owned());
-        }
+        let resolve = metadata
+            .resolve
+            .take()
+            .filter(|_| !metadata.workspace_members.is_empty())
+            .ok_or_else(|| "neutral debt: cargo metadata resolved no workspace".to_owned())?;
         Ok(Self {
             metadata,
+            resolve,
             root: fs::canonicalize(root).map_err(|error| error.to_string())?,
         })
     }
@@ -172,11 +176,7 @@ impl Graph {
     /// A self edge (a crate's dev-dependency on itself for its test
     /// features) adds no reach: the crate is already counted as itself.
     pub(super) fn counts(&self, policy: &Policy) -> Counts {
-        let resolve = self
-            .metadata
-            .resolve
-            .as_ref()
-            .expect("checked in Graph::of");
+        let resolve = &self.resolve;
         let name_of = |id: &str| self.package(id).map(|package| package.name.as_str());
         let mut shipped: BTreeSet<&str> = BTreeSet::new();
         loop {
