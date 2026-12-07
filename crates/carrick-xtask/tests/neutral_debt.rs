@@ -252,6 +252,14 @@ fn a_new_personality_edge_of_any_kind_is_refused() {
     }
     // The neutral API crate is named like a personality and is not one.
     admitted("neutral api", |fixture| {
+        fixture.write(
+            "crates/carrick-personality-api/Cargo.toml",
+            &manifest("carrick-personality-api", ""),
+        );
+        fixture.write(
+            "crates/carrick-personality-api/src/lib.rs",
+            "pub struct Api;\n",
+        );
         fixture.append(
             NEUTRAL_MANIFEST,
             "[dependencies]\ncarrick-personality-api = { path = \"../carrick-personality-api\" }\n",
@@ -284,9 +292,12 @@ fn reaching_the_personality_through_another_crate_is_refused() {
             output.contains("personality_reach for carrick-neutral: 0 -> 1"),
             "{output}"
         );
-        assert!(
-            !output.contains("personality_edge"),
-            "no direct edge: {output}"
+        // A binder sits above the kernel: an edge onto one is an edge onto
+        // the personality. Any other crate is reached, not depended on.
+        assert_eq!(
+            output.contains("personality_edge for carrick-neutral: 0 -> 1"),
+            through == "carrick-binder",
+            "{through}: {output}"
         );
     }
     // A dependency's dev edge is not shipped to its dependents.
@@ -937,4 +948,503 @@ fn an_injected_edge_on_the_real_tree_is_refused() {
         let (passed, output) = check();
         assert!(passed, "{personality}: {output}");
     }
+}
+
+// Review round 1 on #3736: seven ways around the census, each refused.
+
+/// P0-1: a `cfg_attr`'s applied `cfg`, and a raw string feature, select a
+/// backend as surely as a plain `cfg` does.
+#[test]
+fn a_backend_arm_inside_cfg_attr_or_a_raw_string_is_refused() {
+    for (case, text) in [
+        (
+            "applied cfg",
+            "#[cfg_attr(all(), cfg(target_arch = \"x86_64\"))]\npub fn handler_a() {}\n",
+        ),
+        (
+            "applied feature",
+            "#[cfg_attr(not(test), cfg(feature = \"soft-a64\"))]\npub fn handler_b() {}\n",
+        ),
+        (
+            "raw feature",
+            "#[cfg(feature = r\"hvf\")]\npub fn handler_c() {}\n",
+        ),
+        (
+            "raw hashed feature",
+            "#[cfg(feature = r#\"soft\"#)]\npub fn handler_d() {}\n",
+        ),
+        (
+            "backend-named custom cfg",
+            "#[cfg(carrick_kvm)]\npub fn handler_e() {}\n",
+        ),
+    ] {
+        refused(
+            case,
+            |fixture| fixture.append(NEUTRAL_SOURCE, text),
+            &["backend_cfg for carrick-neutral: 0 -> 1"],
+        );
+    }
+    admitted("cfg_attr on a neutral condition", |fixture| {
+        fixture.append(
+            NEUTRAL_SOURCE,
+            "#[cfg_attr(all(), cfg(feature = \"std\"))]\npub fn handler() {}\n",
+        );
+    });
+}
+
+/// P0-2: a selector passed to a macro that applies it with `#[cfg($p)]`.
+#[test]
+fn a_macro_generated_backend_arm_is_refused() {
+    refused(
+        "selector as a macro argument",
+        |fixture| {
+            fixture.append(
+                NEUTRAL_SOURCE,
+                "macro_rules! arch_gate { ($p:meta, $i:item) => { #[cfg($p)] $i }; }\n",
+            );
+            // The definition alone is a predicate the scanner cannot see.
+            fixture.commit();
+            fixture.append(
+                NEUTRAL_SOURCE,
+                "arch_gate!(target_arch = \"x86_64\", pub fn handler() {});\n",
+            );
+        },
+        &["backend_cfg for carrick-neutral: 0 -> 2"],
+    );
+    refused(
+        "feature as a macro argument",
+        |fixture| {
+            fixture.append(
+                NEUTRAL_SOURCE,
+                "gate!(feature = \"hvf\", pub fn handler() {});\n",
+            );
+        },
+        &["backend_cfg for carrick-neutral: 0 -> 1"],
+    );
+}
+
+const X86_ARM: &str = "#[cfg(target_arch = \"x86_64\")]\npub fn x86_copy() {}\n";
+
+/// P0-3: no file name, directory name, `#[path]`, nested manifest or
+/// symlink takes compiled code out of the census.
+#[test]
+fn code_loaded_from_anywhere_is_counted() {
+    let cfg = "backend_cfg for carrick-neutral: 0 -> 1";
+    for (case, declaration, file) in [
+        (
+            "path into a tests directory",
+            "#[path = \"tests/prod.rs\"] pub mod prod1;\n",
+            "crates/carrick-neutral/src/tests/prod.rs",
+        ),
+        (
+            "path to a *_tests.rs file",
+            "#[path = \"prod_tests.rs\"] pub mod prod2;\n",
+            "crates/carrick-neutral/src/prod_tests.rs",
+        ),
+        (
+            "plain module named tests",
+            "pub mod tests;\n",
+            "crates/carrick-neutral/src/tests.rs",
+        ),
+        (
+            "module named target",
+            "pub mod target;\n",
+            "crates/carrick-neutral/src/target/mod.rs",
+        ),
+        (
+            "path into the crate's test target",
+            "#[path = \"../tests/prod.rs\"] pub mod prod3;\n",
+            "crates/carrick-neutral/tests/prod.rs",
+        ),
+    ] {
+        refused(
+            case,
+            |fixture| {
+                fixture.append(NEUTRAL_SOURCE, declaration);
+                fixture.write(file, X86_ARM);
+            },
+            &[cfg],
+        );
+    }
+    refused(
+        "module beside a dummy manifest",
+        |fixture| {
+            fixture.append(NEUTRAL_SOURCE, "pub mod hidden;\n");
+            fixture.write("crates/carrick-neutral/src/hidden/Cargo.toml", "");
+            fixture.write("crates/carrick-neutral/src/hidden/mod.rs", X86_ARM);
+        },
+        &[cfg],
+    );
+    // A file of another crate is counted for the crate that loads it.
+    refused(
+        "path into a binder's sources",
+        |fixture| {
+            fixture.append(
+                "crates/carrick-debtor/src/lib.rs",
+                "#[path = \"../../carrick-binder/src/sneaky_ref.rs\"] pub mod sneaky_ref;\n",
+            );
+            fixture.write(
+                "crates/carrick-binder/src/sneaky_ref.rs",
+                "pub type T = (carrick_personality_linux::A, carrick_personality_linux::B);\n",
+            );
+        },
+        &["personality_ref for carrick-debtor: 2 -> 4"],
+    );
+    let external = "external_path for carrick-neutral: 0 -> 1";
+    for (case, declaration) in [
+        (
+            "path outside crates/",
+            "#[path = \"../../../extra/sneaky.rs\"] pub mod sneaky;\n",
+        ),
+        (
+            "cfg_attr path outside crates/",
+            "#[cfg_attr(all(), path = \"../../../extra/sneaky.rs\")] pub mod sneaky;\n",
+        ),
+        (
+            "include outside crates/",
+            "include!(\"../../../extra/sneaky.rs\");\n",
+        ),
+        (
+            "include of a computed path",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+        ),
+    ] {
+        refused(
+            case,
+            |fixture| {
+                fixture.append(NEUTRAL_SOURCE, declaration);
+                fixture.write("extra/sneaky.rs", X86_ARM);
+            },
+            &[external],
+        );
+    }
+    refused(
+        "module through a symlink",
+        |fixture| {
+            fixture.write("extra/linked.rs", X86_ARM);
+            std::os::unix::fs::symlink(
+                "../../../extra/linked.rs",
+                fixture.file("crates/carrick-neutral/src/linked.rs"),
+            )
+            .unwrap();
+            fixture.append(NEUTRAL_SOURCE, "pub mod linked;\n");
+        },
+        &[external],
+    );
+    refused(
+        "module in a symlinked directory",
+        |fixture| {
+            fixture.write("extra/dir/mod.rs", X86_ARM);
+            std::os::unix::fs::symlink(
+                "../../../extra/dir",
+                fixture.file("crates/carrick-neutral/src/linkdir"),
+            )
+            .unwrap();
+            fixture.append(NEUTRAL_SOURCE, "pub mod linkdir;\n");
+        },
+        &[external],
+    );
+    refused(
+        "a library target outside crates/",
+        |fixture| {
+            fixture.append(NEUTRAL_MANIFEST, "[lib]\npath = \"../../extra/lib.rs\"\n");
+            fixture.write("extra/lib.rs", X86_ARM);
+        },
+        &["outside crates/"],
+    );
+    // A `#[cfg(test)]` module is still test-only, whatever its file is called.
+    admitted("test-only module", |fixture| {
+        fixture.append(NEUTRAL_SOURCE, "#[cfg(test)]\nmod checks;\n");
+        fixture.write("crates/carrick-neutral/src/checks.rs", X86_ARM);
+    });
+}
+
+/// P0-4: every way Rust binds a personality name counts its uses.
+#[test]
+fn every_binding_of_a_personality_name_counts() {
+    let debtor = "crates/carrick-debtor/src/lib.rs";
+    let four = "pub type T = (p::mm::A, p::mm::B, p::mm::C, p::mm::D);\n";
+    for (case, files) in [
+        (
+            "braced self alias",
+            vec![(debtor, format!("use carrick_personality_linux::{{self as p}};\n{four}"))],
+        ),
+        (
+            "braced module alias",
+            vec![(
+                debtor,
+                "use carrick_personality_linux::{mm as m};\npub type T = (m::A, m::B, m::C, m::D);\n"
+                    .to_owned(),
+            )],
+        ),
+        (
+            "alias declared below its uses",
+            vec![(debtor, format!("{four}use carrick_personality_linux as p;\n"))],
+        ),
+        (
+            "module import without an alias",
+            vec![(
+                debtor,
+                "use carrick_personality_linux::mm;\npub type T = (mm::A, mm::B, mm::C, mm::D);\n"
+                    .to_owned(),
+            )],
+        ),
+        (
+            "alias in another file",
+            vec![
+                (
+                    debtor,
+                    "pub(crate) use carrick_personality_linux as p;\npub mod sub;\n".to_owned(),
+                ),
+                (
+                    "crates/carrick-debtor/src/sub.rs",
+                    "pub type T = (crate::p::mm::A, crate::p::mm::B, crate::p::mm::C, crate::p::mm::D);\n"
+                        .to_owned(),
+                ),
+            ],
+        ),
+        (
+            "extern crate alias in another file",
+            vec![
+                (
+                    debtor,
+                    "extern crate carrick_personality_linux as p;\npub mod sub;\n".to_owned(),
+                ),
+                (
+                    "crates/carrick-debtor/src/sub.rs",
+                    format!("use super::*;\n{four}"),
+                ),
+            ],
+        ),
+        (
+            "raw identifier",
+            vec![(
+                debtor,
+                "use r#carrick_personality_linux::mm::{A, B, C, D};\n".to_owned(),
+            )],
+        ),
+    ] {
+        refused(
+            case,
+            |fixture| {
+                for (file, text) in &files {
+                    fixture.write(file, text);
+                }
+            },
+            &["personality_ref for carrick-debtor: 2 -> "],
+        );
+    }
+    refused(
+        "raw backend item names",
+        |fixture| {
+            fixture.append(
+                NEUTRAL_SOURCE,
+                "pub fn r#x86_setup() {}\npub struct r#KvmSlot;\n",
+            )
+        },
+        &["backend_item for carrick-neutral: 0 -> 2"],
+    );
+    // A local name that is not a personality binding stays out.
+    admitted("an unrelated local of the same name", |fixture| {
+        fixture.append(
+            "crates/carrick-neutral/src/lib.rs",
+            "pub fn f() { let p = 1; let _ = p; }\n",
+        );
+    });
+}
+
+/// P0-5: code a path dependency compiles from outside the census, and the
+/// underscore spellings of the dev and build tables.
+#[test]
+fn a_path_dependency_outside_the_census_is_refused() {
+    let shim = |fixture: &Fixture| {
+        fixture.write(
+            "tools/shim/Cargo.toml",
+            &manifest(
+                "helper-shim",
+                "[dependencies]\ncarrick-personality-linux = { path = \"../../crates/carrick-personality-linux\" }\n",
+            ),
+        );
+        fixture.write("tools/shim/src/lib.rs", X86_ARM);
+    };
+    let external = "external_path for carrick-neutral: 0 -> 1";
+    for table in ["dependencies", "build-dependencies", "dev-dependencies"] {
+        refused(
+            table,
+            |fixture| {
+                shim(fixture);
+                fixture.append(
+                    NEUTRAL_MANIFEST,
+                    &format!("[{table}]\nhelper-shim = {{ path = \"../../tools/shim\" }}\n"),
+                );
+            },
+            &[external],
+        );
+    }
+    refused(
+        "nested package",
+        |fixture| {
+            fixture.write(
+                "crates/carrick-neutral/subcrate/Cargo.toml",
+                &manifest(
+                    "nested-sub",
+                    &format!("[dependencies]\ncarrick-personality-linux = {LINUX}\n"),
+                ),
+            );
+            fixture.write("crates/carrick-neutral/subcrate/src/lib.rs", X86_ARM);
+            fixture.append(
+                NEUTRAL_MANIFEST,
+                "[dependencies]\nnested-sub = { path = \"subcrate\" }\n",
+            );
+        },
+        &[external],
+    );
+    for (case, text) in [
+        (
+            "workspace dependency",
+            "helper-shim = { path = \"tools/shim\" }\n",
+        ),
+        (
+            "patch",
+            "[patch.crates-io]\nserde = { path = \"tools/shim\" }\n",
+        ),
+    ] {
+        refused(
+            case,
+            |fixture| {
+                shim(fixture);
+                fixture.append("Cargo.toml", text);
+            },
+            &["external_path for (workspace root): 0 -> 1"],
+        );
+    }
+    for table in ["build_dependencies", "dev_dependencies"] {
+        refused(
+            table,
+            |fixture| {
+                fixture.append(
+                    NEUTRAL_MANIFEST,
+                    &format!("[{table}]\ncarrick-personality-linux = {LINUX}\n"),
+                );
+            },
+            &["personality_edge for carrick-neutral: 0 -> 1"],
+        );
+    }
+}
+
+/// P0-6: a binder, or any crate that re-exports the personality, is the
+/// personality to the crate that uses it.
+#[test]
+fn reaching_the_personality_through_a_reexport_is_refused() {
+    refused(
+        "binder edge and references",
+        |fixture| {
+            fixture.append(
+                NEUTRAL_MANIFEST,
+                "[dependencies]\ncarrick-binder = { path = \"../carrick-binder\" }\n",
+            );
+            fixture.append(
+                NEUTRAL_SOURCE,
+                "pub type Leaked = (carrick_binder::mm::A, carrick_binder::mm::C);\n",
+            );
+        },
+        &[
+            "personality_edge for carrick-neutral: 0 -> 1",
+            "personality_reach for carrick-neutral: 0 -> 1",
+            "personality_ref for carrick-neutral: 0 -> 2",
+        ],
+    );
+    // A crate that already reaches the personality through a re-exporting
+    // dependency: more use of the re-export is more debt.
+    let fixture = Fixture::new();
+    fixture.append(
+        "crates/carrick-debtor/src/lib.rs",
+        "pub use carrick_personality_linux as plx;\n",
+    );
+    fixture.write(
+        "crates/carrick-user/Cargo.toml",
+        &manifest(
+            "carrick-user",
+            "[dependencies]\ncarrick-debtor = { path = \"../carrick-debtor\" }\n",
+        ),
+    );
+    fixture.write("crates/carrick-user/src/lib.rs", "pub fn quiet() {}\n");
+    let base = fixture.commit();
+    fixture.append(
+        "crates/carrick-user/src/lib.rs",
+        "pub type Leaked = (carrick_debtor::plx::A, carrick_debtor::plx::B);\n",
+    );
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(!passed, "{output}");
+    assert!(
+        output.contains("personality_ref for carrick-user: 0 -> 2"),
+        "{output}"
+    );
+    // A second reaching edge is a second count.
+    refused(
+        "second reaching edge",
+        |fixture| {
+            fixture.append(
+                "crates/carrick-devonly/Cargo.toml",
+                "[dependencies]\ncarrick-debtor = { path = \"../carrick-debtor\" }\n",
+            );
+        },
+        &["personality_reach for carrick-devonly: 1 -> 2"],
+    );
+}
+
+/// P0-7: dropping a personality from the policy does not drop its debt.
+#[test]
+fn delisting_a_personality_keeps_its_edges_counted() {
+    let fixture = Fixture::new();
+    let mut policy: serde_json::Value = serde_json::from_str(POLICY).unwrap();
+    policy["personality_crates"]
+        .as_array_mut()
+        .unwrap()
+        .push("carrick-el1-linux".into());
+    fixture.write(
+        "scripts/migrate/neutral-debt-policy.json",
+        &policy.to_string(),
+    );
+    fixture.write(
+        "crates/carrick-el1-linux/Cargo.toml",
+        &manifest("carrick-el1-linux", ""),
+    );
+    fixture.write("crates/carrick-el1-linux/src/lib.rs", "pub struct A;\n");
+    let base = fixture.commit();
+    fixture.write("scripts/migrate/neutral-debt-policy.json", POLICY);
+    fixture.append(
+        NEUTRAL_MANIFEST,
+        "[dependencies]\ncarrick-el1-linux = { path = \"../carrick-el1-linux\" }\n",
+    );
+    fixture.append(NEUTRAL_SOURCE, "pub type X = carrick_el1_linux::A;\n");
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(!passed, "{output}");
+    for line in [
+        "personality_edge for carrick-neutral: 0 -> 1",
+        "personality_ref for carrick-neutral: 0 -> 1",
+    ] {
+        assert!(output.contains(line), "{line}\n{output}");
+    }
+    // A personality by name is one in any letter case.
+    refused(
+        "uppercase personality name",
+        |fixture| {
+            fixture.write(
+                "crates/carrick-Personality-plan9/Cargo.toml",
+                &manifest("carrick-Personality-plan9", ""),
+            );
+            fixture.write(
+                "crates/carrick-Personality-plan9/src/lib.rs",
+                "pub struct A;\n",
+            );
+            fixture.append(
+                NEUTRAL_MANIFEST,
+                "[dependencies]\ncarrick-Personality-plan9 = { path = \"../carrick-Personality-plan9\" }\n",
+            );
+        },
+        &["personality_edge for carrick-neutral: 0 -> 1"],
+    );
 }

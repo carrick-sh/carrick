@@ -8,17 +8,27 @@
 //! per workspace crate, from source alone:
 //!
 //! - `personality_edge`: declared Cargo dependency edges (normal, dev, build;
-//!   any target table) onto a personality crate;
-//! - `personality_reach`: 1 when the crate reaches a personality crate through
-//!   its own edges of any kind and the normal/build closure behind them;
+//!   either table spelling; any target table) onto a personality crate or a
+//!   binder;
+//! - `personality_reach`: one per declared edge that reaches a personality
+//!   crate directly, through a binder, or through the normal/build closure
+//!   behind it;
 //! - `personality_ref`: source references to a personality crate (one per
-//!   imported `use` leaf, one per other path mention, and each use of a
-//!   file-local `as` alias of the crate or one of its modules), tests
-//!   included. A glob import counts once, whatever it brings in;
-//! - `backend_cfg`: production `cfg` predicates that select on `target_arch`
-//!   or on a backend/ISA-named feature;
+//!   imported `use` leaf, one per other path mention, one per use of every
+//!   name the crate binds from a personality path, and each path through a
+//!   dependency's re-export), tests included. A glob import of a personality
+//!   path counts once, whatever it brings in;
+//! - `backend_cfg`: production backend selectors inside `cfg`, `cfg_attr`
+//!   (applied attributes included) and `cfg!`, plus `target_arch` and backend
+//!   features written anywhere else (macro arguments);
 //! - `backend_item`: production items (`mod`, `fn`, types, constants) whose
-//!   name carries an ISA or backend word.
+//!   name carries an ISA or backend word;
+//! - `external_path`: code compiled from outside `crates/` (a non-member path
+//!   dependency, an escaping `#[path]` or `include!`, a computed `include!`).
+//!
+//! Files are found by following each crate's module tree from its Cargo
+//! target roots, so no file or directory name exempts code, and a file is
+//! counted for the crate that loads it.
 //!
 //! Personality crates and their binders are exempt from the personality
 //! families; ISA and backend crates are exempt from the backend families. The
@@ -54,10 +64,11 @@ pub enum Family {
     BackendItem,
     PersonalitySide,
     BackendSide,
+    ExternalPath,
 }
 
 impl Family {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::PersonalityEdge,
         Self::PersonalityReach,
         Self::PersonalityRef,
@@ -65,6 +76,7 @@ impl Family {
         Self::BackendItem,
         Self::PersonalitySide,
         Self::BackendSide,
+        Self::ExternalPath,
     ];
 
     pub fn name(self) -> &'static str {
@@ -76,6 +88,7 @@ impl Family {
             Self::BackendItem => "backend_item",
             Self::PersonalitySide => "personality_side",
             Self::BackendSide => "backend_side",
+            Self::ExternalPath => "external_path",
         }
     }
 
@@ -131,7 +144,22 @@ impl Policy {
     fn is_personality(&self, package: &str) -> bool {
         // An out-of-tree personality is caught by name; in-tree ones are listed.
         self.personality_crates.iter().any(|name| name == package)
-            || (package.contains("personality") && package != NEUTRAL_API)
+            || (package.to_ascii_lowercase().contains("personality") && package != NEUTRAL_API)
+    }
+
+    /// The head's policy, still counting every crate the base counted as a
+    /// personality: dropping one from the list cannot drop its debt. A
+    /// personality leaves the census only by leaving the tree.
+    fn keeping_personalities_of(mut self, base: &Self) -> Self {
+        for name in &base.personality_crates {
+            if !self.personality_crates.contains(name) {
+                self.personality_crates.push(name.clone());
+            }
+        }
+        let personalities = self.personality_crates.clone();
+        self.personality_binders
+            .retain(|name| !personalities.contains(name));
+        self
     }
 
     fn personality_exempt(&self, package: &str) -> bool {
@@ -170,22 +198,71 @@ fn rust_name(package: &str) -> String {
     package.replace('-', "_")
 }
 
+/// An identifier as Rust resolves it: `r#name` is `name`.
+fn unraw(ident: &proc_macro2::Ident) -> String {
+    let name = ident.to_string();
+    match name.strip_prefix("r#") {
+        Some(bare) => bare.to_owned(),
+        None => name,
+    }
+}
+
+/// `path` with `.` and `..` resolved lexically.
+fn normalized(path: &Path) -> PathBuf {
+    crate::authority_source::normalized_path(path)
+}
+
+/// The census reads only `crates/`, and follows no symlink: a file Cargo or
+/// rustc would load from anywhere else is debt it cannot see, so it fails
+/// closed instead.
+fn contained(root: &Path, path: &Path, what: &str) -> Result<PathBuf, String> {
+    let crates = root.join("crates");
+    let path = normalized(path);
+    let relative = path.strip_prefix(&crates).map_err(|_| {
+        format!(
+            "neutral debt: {what} {} is outside crates/; the census cannot count it",
+            path.display()
+        )
+    })?;
+    let mut walked = crates.clone();
+    for component in relative.components() {
+        walked.push(component);
+        if fs::symlink_metadata(&walked).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(format!(
+                "neutral debt: {what} {} goes through a symlink; the census follows none",
+                path.display()
+            ));
+        }
+    }
+    Ok(path)
+}
+
 struct Manifest {
     package: String,
     directory: PathBuf,
+    /// The library's Rust name when `[lib] name` renames it.
+    lib_name: Option<String>,
     /// (dependency key as written, real package name, kind).
     edges: BTreeSet<(String, String, &'static str)>,
+    /// Cargo target roots: (file, production).
+    roots: Vec<(PathBuf, bool)>,
+    /// Path dependencies onto code outside the census.
+    external_paths: u64,
 }
 
+/// Cargo accepts both spellings of the dev and build tables.
+const DEPENDENCY_KINDS: [(&str, &str); 5] = [
+    ("dependencies", "normal"),
+    ("dev-dependencies", "dev"),
+    ("dev_dependencies", "dev"),
+    ("build-dependencies", "build"),
+    ("build_dependencies", "build"),
+];
+
 fn dependency_tables<'a>(manifest: &'a toml::Table) -> Vec<(&'static str, &'a toml::Table)> {
-    const KINDS: [(&str, &str); 3] = [
-        ("dependencies", "normal"),
-        ("dev-dependencies", "dev"),
-        ("build-dependencies", "build"),
-    ];
     let mut tables = Vec::new();
     let mut collect = |table: &'a toml::Table| {
-        for (key, kind) in KINDS {
+        for (key, kind) in DEPENDENCY_KINDS {
             if let Some(dependencies) = table.get(key).and_then(toml::Value::as_table) {
                 tables.push((kind, dependencies));
             }
@@ -200,7 +277,86 @@ fn dependency_tables<'a>(manifest: &'a toml::Table) -> Vec<(&'static str, &'a to
     tables
 }
 
-fn read_manifest(path: &Path, workspace: Option<&toml::Table>) -> Result<Option<Manifest>, String> {
+/// A local `path` dependency that is not a workspace crate under
+/// `crates/` compiles code the census never reads. Each one is counted
+/// (`external_path`), so a new one is a rise.
+fn external_path(root: &Path, from: &Path, value: &toml::Value) -> bool {
+    let Some(path) = value.get("path").and_then(toml::Value::as_str) else {
+        return false;
+    };
+    !contained(root, &from.join(path), "path dependency").is_ok_and(|target| {
+        target
+            .parent()
+            .is_some_and(|parent| parent == root.join("crates"))
+            && target.join("Cargo.toml").is_file()
+    })
+}
+
+/// Every Cargo target root, default or declared. `crate_sources` checks a
+/// declared path where it checks every file: inside `crates/`, no symlink.
+fn target_roots(directory: &Path, manifest: &toml::Table) -> Result<Vec<(PathBuf, bool)>, String> {
+    let mut roots = Vec::new();
+    if let Some(path) = manifest
+        .get("lib")
+        .and_then(|lib| lib.get("path"))
+        .and_then(toml::Value::as_str)
+    {
+        roots.push((directory.join(path), true));
+    }
+    for (table, production) in [
+        ("bin", true),
+        ("test", false),
+        ("example", false),
+        ("bench", false),
+    ] {
+        for target in manifest
+            .get(table)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(path) = target.get("path").and_then(toml::Value::as_str) {
+                roots.push((directory.join(path), production));
+            }
+        }
+    }
+    match manifest
+        .get("package")
+        .and_then(|package| package.get("build"))
+    {
+        Some(toml::Value::String(path)) => roots.push((directory.join(path), true)),
+        Some(toml::Value::Boolean(false)) => {}
+        _ => roots.push((directory.join("build.rs"), true)),
+    }
+    roots.push((directory.join("src/lib.rs"), true));
+    roots.push((directory.join("src/main.rs"), true));
+    for (folder, production) in [
+        ("src/bin", true),
+        ("tests", false),
+        ("examples", false),
+        ("benches", false),
+    ] {
+        let Ok(entries) = fs::read_dir(directory.join(folder)) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.map_err(|error| error.to_string())?.path();
+            roots.push((path.join("main.rs"), production));
+            if path.extension().is_some_and(|extension| extension == "rs") {
+                roots.push((path, production));
+            }
+        }
+    }
+    // A declared root that is missing is Cargo's error, not debt.
+    roots.retain(|(path, _)| path.is_file() || fs::symlink_metadata(path).is_ok());
+    Ok(roots)
+}
+
+fn read_manifest(
+    root: &Path,
+    path: &Path,
+    workspace: Option<&toml::Table>,
+) -> Result<Option<Manifest>, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let manifest: toml::Table =
         toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -211,9 +367,12 @@ fn read_manifest(path: &Path, workspace: Option<&toml::Table>) -> Result<Option<
     else {
         return Ok(None);
     };
+    let directory = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut edges = BTreeSet::new();
+    let mut external_paths = 0;
     for (kind, table) in dependency_tables(&manifest) {
         for (key, value) in table {
+            external_paths += u64::from(external_path(root, &directory, value));
             let own = value.get("package").and_then(toml::Value::as_str);
             let inherited = value
                 .get("workspace")
@@ -231,14 +390,25 @@ fn read_manifest(path: &Path, workspace: Option<&toml::Table>) -> Result<Option<
             edges.insert((key.clone(), real.to_owned(), kind));
         }
     }
+    let lib_name = manifest
+        .get("lib")
+        .and_then(|lib| lib.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(rust_name);
     Ok(Some(Manifest {
         package: package.to_owned(),
-        directory: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        roots: target_roots(&directory, &manifest)?,
+        directory,
+        lib_name,
         edges,
+        external_paths,
     }))
 }
 
-fn manifests(root: &Path) -> Result<Vec<Manifest>, String> {
+/// The workspace root's own path entries outside the census.
+const WORKSPACE_ROOT: &str = "(workspace root)";
+
+fn manifests(root: &Path) -> Result<(Vec<Manifest>, u64), String> {
     let workspace_text = fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|error| format!("workspace manifest: {error}"))?;
     let workspace: toml::Table =
@@ -257,10 +427,34 @@ fn manifests(root: &Path) -> Result<Vec<Manifest>, String> {
                 .to_owned(),
         );
     }
-    let workspace = workspace
+    if workspace.contains_key("package") {
+        return Err(
+            "neutral debt: the workspace root is a package; its sources would not be counted"
+                .to_owned(),
+        );
+    }
+    let dependencies = workspace
         .get("workspace")
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(toml::Value::as_table);
+    // A workspace dependency, a patch or a replacement onto local code
+    // outside `crates/*` is code the census cannot see.
+    let patches = workspace
+        .get("patch")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|sources| sources.values().filter_map(toml::Value::as_table));
+    let mut root_external = 0;
+    for table in dependencies
+        .into_iter()
+        .chain(patches)
+        .chain(workspace.get("replace").and_then(toml::Value::as_table))
+    {
+        root_external += table
+            .values()
+            .filter(|value| external_path(root, root, value))
+            .count() as u64;
+    }
     let crates = root.join("crates");
     let mut manifests = Vec::new();
     for entry in fs::read_dir(&crates).map_err(|error| format!("{}: {error}", crates.display()))? {
@@ -269,7 +463,7 @@ fn manifests(root: &Path) -> Result<Vec<Manifest>, String> {
             .path()
             .join("Cargo.toml");
         if path.exists()
-            && let Some(manifest) = read_manifest(&path, workspace)?
+            && let Some(manifest) = read_manifest(root, &path, dependencies)?
         {
             manifests.push(manifest);
         }
@@ -278,19 +472,21 @@ fn manifests(root: &Path) -> Result<Vec<Manifest>, String> {
         return Err("neutral debt: no workspace crates found; the census is vacuous".to_owned());
     }
     manifests.sort_by(|left, right| left.package.cmp(&right.package));
-    Ok(manifests)
+    Ok((manifests, root_external))
 }
 
 fn dependency_counts(manifests: &[Manifest], policy: &Policy, counts: &mut Counts) {
     // Fixed point over the normal/build closure: a dev edge counts for the
-    // crate that declares it, never for that crate's dependents.
+    // crate that declares it, never for that crate's dependents. A binder
+    // ships the personality by definition.
     let mut shipped: BTreeSet<&str> = BTreeSet::new();
     loop {
         let before = shipped.len();
         for manifest in manifests {
             if manifest.edges.iter().any(|(_, real, kind)| {
-                *kind != "dev" && (policy.is_personality(real) || shipped.contains(real.as_str()))
-            }) || policy.is_personality(&manifest.package)
+                *kind != "dev"
+                    && (policy.personality_exempt(real) || shipped.contains(real.as_str()))
+            }) || policy.personality_exempt(&manifest.package)
             {
                 shipped.insert(&manifest.package);
             }
@@ -303,10 +499,12 @@ fn dependency_counts(manifests: &[Manifest], policy: &Policy, counts: &mut Count
         if policy.personality_exempt(&manifest.package) {
             continue;
         }
+        // An edge onto a binder is an edge onto the personality: binders sit
+        // above the kernel and re-export it.
         let direct: BTreeSet<_> = manifest
             .edges
             .iter()
-            .filter(|(_, real, _)| policy.is_personality(real))
+            .filter(|(_, real, _)| policy.personality_exempt(real))
             .map(|(_, real, kind)| (real, kind))
             .collect();
         if !direct.is_empty() {
@@ -315,12 +513,21 @@ fn dependency_counts(manifests: &[Manifest], policy: &Policy, counts: &mut Count
                 direct.len() as u64,
             );
         }
-        if manifest
+        // One per edge that reaches the personality, so one more reaching
+        // edge is one more count.
+        let reaching: BTreeSet<_> = manifest
             .edges
             .iter()
-            .any(|(_, real, _)| policy.is_personality(real) || shipped.contains(real.as_str()))
-        {
-            counts.insert((Family::PersonalityReach, manifest.package.clone()), 1);
+            .filter(|(_, real, _)| {
+                policy.personality_exempt(real) || shipped.contains(real.as_str())
+            })
+            .map(|(_, real, kind)| (real, kind))
+            .collect();
+        if !reaching.is_empty() {
+            counts.insert(
+                (Family::PersonalityReach, manifest.package.clone()),
+                reaching.len() as u64,
+            );
         }
     }
 }
@@ -329,6 +536,7 @@ fn dependency_counts(manifests: &[Manifest], policy: &Policy, counts: &mut Count
 /// An acronym run ends where a capitalised word starts: `KVMSlot` is
 /// `kvm`, `slot`. Digits stay with the word they follow: `X86Frame`.
 fn words(name: &str) -> Vec<String> {
+    let name = name.strip_prefix("r#").unwrap_or(name);
     let mut words = Vec::new();
     for part in name.split(['_', '-']) {
         let characters: Vec<char> = part.chars().collect();
@@ -375,18 +583,47 @@ fn is_punct(token: Option<&TokenTree>, character: char) -> bool {
     matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == character)
 }
 
-fn predicate_selects_backend(tokens: &[TokenTree]) -> bool {
-    tokens.iter().enumerate().any(|(index, token)| match token {
-        TokenTree::Ident(ident) if ident == "target_arch" => true,
-        TokenTree::Ident(ident) if ident == "feature" && is_punct(tokens.get(index + 1), '=') => {
-            matches!(tokens.get(index + 2), Some(TokenTree::Literal(literal))
-                if feature_names_backend(literal.to_string().trim_matches('"')))
-        }
-        TokenTree::Group(group) => {
-            predicate_selects_backend(&group.stream().into_iter().collect::<Vec<_>>())
-        }
-        _ => false,
-    })
+/// The value of a string literal, raw or not.
+fn string_value(token: Option<&TokenTree>) -> Option<String> {
+    let Some(TokenTree::Literal(literal)) = token else {
+        return None;
+    };
+    syn::parse_str::<syn::LitStr>(&literal.to_string())
+        .ok()
+        .map(|literal| literal.value())
+}
+
+/// `feature = "<backend>"` at `index`.
+fn backend_feature_at(tokens: &[TokenTree], index: usize) -> bool {
+    matches!(&tokens[index], TokenTree::Ident(ident) if unraw(ident) == "feature")
+        && is_punct(tokens.get(index + 1), '=')
+        && string_value(tokens.get(index + 2)).is_some_and(|value| feature_names_backend(&value))
+}
+
+/// Backend selectors inside a `cfg`/`cfg_attr`/`cfg!` argument list, every
+/// applied attribute of a `cfg_attr` included: each `target_arch`, each
+/// backend-named feature or custom cfg, and each macro metavariable (a
+/// predicate the scanner cannot see is counted, not trusted).
+fn predicate_fragments(tokens: &[TokenTree]) -> u64 {
+    let mut fragments = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        fragments += match token {
+            TokenTree::Ident(ident) => {
+                let name = unraw(ident);
+                u64::from(
+                    name == "target_arch"
+                        || backend_feature_at(tokens, index)
+                        || (name != "feature" && names_backend(&name)),
+                )
+            }
+            TokenTree::Punct(punct) => u64::from(punct.as_char() == '$'),
+            TokenTree::Group(group) => {
+                predicate_fragments(&group.stream().into_iter().collect::<Vec<_>>())
+            }
+            TokenTree::Literal(_) => 0,
+        };
+    }
+    fragments
 }
 
 /// Only a proven-false predicate exempts code, as in `terminal_custody`.
@@ -398,6 +635,23 @@ fn attribute_is_test_only(body: &[TokenTree]) -> bool {
                 .is_ok_and(|meta| crate::terminal_custody::absent_in_production(&meta))
         }
         _ => false,
+    }
+}
+
+/// Every `path = "..."` in an attribute, a `cfg_attr`'s applied ones too.
+fn path_literals(tokens: &[TokenTree], out: &mut Vec<String>) {
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Ident(ident)
+                if unraw(ident) == "path" && is_punct(tokens.get(index + 1), '=') =>
+            {
+                out.extend(string_value(tokens.get(index + 2)));
+            }
+            TokenTree::Group(group) => {
+                path_literals(&group.stream().into_iter().collect::<Vec<_>>(), out);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -421,6 +675,83 @@ fn use_leaves(group: TokenStream) -> u64 {
     leaves + u64::from(pending)
 }
 
+/// One binding a `use` or `extern crate` item makes.
+#[derive(Debug, Clone)]
+struct UseLeaf {
+    /// Every segment of the imported path, the leaf included.
+    path: Vec<String>,
+    /// The name it binds; `None` for a glob.
+    binding: Option<String>,
+    /// `pub` (not `pub(crate)` and narrower): visible to dependents.
+    public: bool,
+}
+
+fn parse_use(tokens: &[TokenTree], prefix: &[String], public: bool, out: &mut Vec<UseLeaf>) {
+    if tokens.is_empty() {
+        return;
+    }
+    let mut path = prefix.to_vec();
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        match token {
+            TokenTree::Ident(ident) if ident == "as" => {
+                let binding = match tokens.get(index + 1) {
+                    Some(TokenTree::Ident(alias)) => unraw(alias),
+                    _ => return,
+                };
+                if path.last().is_some_and(|last| last == "self") {
+                    path.pop();
+                }
+                if binding != "_" {
+                    out.push(UseLeaf {
+                        path,
+                        binding: Some(binding),
+                        public,
+                    });
+                }
+                return;
+            }
+            TokenTree::Ident(ident) => path.push(unraw(ident)),
+            TokenTree::Punct(punct) if punct.as_char() == '*' => {
+                out.push(UseLeaf {
+                    path,
+                    binding: None,
+                    public,
+                });
+                return;
+            }
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+                for part in inner.split(|token| is_punct(Some(token), ',')) {
+                    parse_use(part, &path, public, out);
+                }
+                return;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if path.last().is_some_and(|last| last == "self") {
+        path.pop();
+    }
+    if let Some(binding) = path.last().cloned() {
+        out.push(UseLeaf {
+            path,
+            binding: Some(binding),
+            public,
+        });
+    }
+}
+
+/// `pub` without a narrowing `(crate)`, `(super)`, `(self)` or `(in ...)`.
+fn is_public(tokens: &[TokenTree], index: usize) -> bool {
+    match index.checked_sub(1).map(|at| &tokens[at]) {
+        Some(TokenTree::Ident(ident)) => ident == "pub",
+        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis => false,
+        _ => false,
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SourceCounts {
     personality_refs: u64,
@@ -428,10 +759,37 @@ struct SourceCounts {
     backend_items: u64,
 }
 
+/// What one file loads and binds, read once before anything is counted.
+#[derive(Debug, Default)]
+struct FileShape {
+    /// Files a `mod name;` or `include!` may load: (candidates, live). Live is
+    /// relative to the file: false inside test-only code.
+    loads: Vec<(Vec<PathBuf>, bool)>,
+    /// `include!`s of a computed path.
+    opaque_includes: u64,
+    uses: Vec<UseLeaf>,
+}
+
+/// How a crate's sources name the personality.
+#[derive(Default)]
+struct Names<'a> {
+    /// Personality and binder crate names, as this crate may write them.
+    roots: BTreeSet<String>,
+    /// Names bound in this file from a personality path, wherever they are
+    /// written in it.
+    file: BTreeSet<String>,
+    /// Names bound anywhere in this crate: they count where they are
+    /// reached by path (`crate::p`, `super::p`).
+    crate_wide: BTreeSet<String>,
+    /// A dependency's key, and the personality names it exports.
+    exports: BTreeMap<String, &'a BTreeSet<String>>,
+}
+
 struct SourceScan<'a> {
-    personality_names: &'a BTreeSet<String>,
-    /// `use personality as name;` in this file: `name` is the personality.
-    aliases: BTreeSet<String>,
+    names: &'a Names<'a>,
+    file: &'a Path,
+    inline: Vec<String>,
+    shape: FileShape,
     counts: SourceCounts,
 }
 
@@ -439,7 +797,33 @@ const ITEM_KEYWORDS: [&str; 9] = [
     "mod", "fn", "struct", "enum", "trait", "type", "const", "static", "union",
 ];
 
-impl SourceScan<'_> {
+impl<'a> SourceScan<'a> {
+    fn new(names: &'a Names<'a>, file: &'a Path) -> Self {
+        Self {
+            names,
+            file,
+            inline: Vec::new(),
+            shape: FileShape::default(),
+            counts: SourceCounts::default(),
+        }
+    }
+
+    /// Where `mod name;` may load from, read conservatively: both the
+    /// mod-rs and the non-mod-rs lookup directory, each `path` attribute
+    /// (a `cfg_attr`'s too) under each, and beside the file.
+    fn module_candidates(&self, name: &str, paths: &[String]) -> Vec<PathBuf> {
+        let directory = self.file.parent().unwrap_or(Path::new("."));
+        let mut candidates = Vec::new();
+        for base in [directory.to_path_buf(), self.file.with_extension("")] {
+            let base = self.inline.iter().fold(base, |base, part| base.join(part));
+            candidates.push(base.join(format!("{name}.rs")));
+            candidates.push(base.join(name).join("mod.rs"));
+            candidates.extend(paths.iter().map(|path| base.join(path)));
+        }
+        candidates.extend(paths.iter().map(|path| directory.join(path)));
+        candidates
+    }
+
     /// `production` is false inside test-only code: references still count,
     /// backend arms do not (a test may drive one ISA on purpose).
     fn walk(&mut self, stream: TokenStream, mut production: bool) {
@@ -447,6 +831,8 @@ impl SourceScan<'_> {
         let mut index = 0;
         // Tokens of the item a test-only attribute applies to.
         let mut test_item = false;
+        // `path` attributes of the item that follows.
+        let mut paths: Vec<String> = Vec::new();
         while index < tokens.len() {
             let live = production && !test_item;
             match &tokens[index] {
@@ -463,33 +849,117 @@ impl SourceScan<'_> {
                             } else {
                                 test_item = true;
                             }
-                        } else if live {
-                            self.attribute(&body);
                         }
-                        self.walk(group.stream(), false);
+                        path_literals(&body, &mut paths);
+                        self.walk(group.stream(), production && !test_item);
                         index = at + 1;
                         continue;
                     }
                 }
-                TokenTree::Punct(punct) if punct.as_char() == ';' => test_item = false,
+                TokenTree::Punct(punct) if punct.as_char() == ';' => {
+                    test_item = false;
+                    paths.clear();
+                }
                 TokenTree::Group(group) => {
                     self.walk(group.stream(), live);
                     if group.delimiter() == Delimiter::Brace {
                         test_item = false;
+                        paths.clear();
                     }
                 }
                 TokenTree::Ident(ident) => {
-                    let name = ident.to_string();
-                    if name == "cfg"
+                    let name = unraw(ident);
+                    if name == "cfg" || name == "cfg_attr" {
+                        let at = index + 1 + usize::from(is_punct(tokens.get(index + 1), '!'));
+                        if let Some(TokenTree::Group(group)) = tokens.get(at)
+                            && group.delimiter() == Delimiter::Parenthesis
+                        {
+                            if live {
+                                self.counts.backend_cfgs += predicate_fragments(
+                                    &group.stream().into_iter().collect::<Vec<_>>(),
+                                );
+                            }
+                            // References still count; selectors are counted.
+                            self.walk(group.stream(), false);
+                            index = at + 1;
+                            continue;
+                        }
+                    }
+                    // A selector outside any `cfg`: a macro argument that a
+                    // `#[cfg($p)]` will apply.
+                    if live && (name == "target_arch" || backend_feature_at(&tokens, index)) {
+                        self.counts.backend_cfgs += 1;
+                    }
+                    if name == "use" {
+                        let end = tokens[index..]
+                            .iter()
+                            .position(|token| is_punct(Some(token), ';'))
+                            .map_or(tokens.len(), |end| index + end);
+                        let public = is_public(&tokens, index);
+                        let mut tree = &tokens[index + 1..end];
+                        while is_punct(tree.first(), ':') {
+                            tree = &tree[1..];
+                        }
+                        parse_use(tree, &[], public, &mut self.shape.uses);
+                    }
+                    if name == "extern"
+                        && matches!(tokens.get(index + 1), Some(TokenTree::Ident(word)) if word == "crate")
+                        && let Some(TokenTree::Ident(krate)) = tokens.get(index + 2)
+                    {
+                        let binding = match (tokens.get(index + 3), tokens.get(index + 4)) {
+                            (Some(TokenTree::Ident(word)), Some(TokenTree::Ident(alias)))
+                                if word == "as" =>
+                            {
+                                unraw(alias)
+                            }
+                            _ => unraw(krate),
+                        };
+                        self.shape.uses.push(UseLeaf {
+                            path: vec![unraw(krate)],
+                            binding: Some(binding),
+                            public: is_public(&tokens, index),
+                        });
+                    }
+                    if name == "mod"
+                        && let Some(TokenTree::Ident(module)) = tokens.get(index + 1)
+                    {
+                        let module = unraw(module);
+                        if live && names_backend(&module) {
+                            self.counts.backend_items += 1;
+                        }
+                        match tokens.get(index + 2) {
+                            Some(TokenTree::Punct(punct)) if punct.as_char() == ';' => {
+                                let candidates = self.module_candidates(&module, &paths);
+                                self.shape.loads.push((candidates, live));
+                            }
+                            Some(TokenTree::Group(group))
+                                if group.delimiter() == Delimiter::Brace =>
+                            {
+                                self.inline.push(module);
+                                self.walk(group.stream(), live);
+                                self.inline.pop();
+                                test_item = false;
+                                paths.clear();
+                                index += 3;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    if name == "include"
                         && is_punct(tokens.get(index + 1), '!')
                         && let Some(TokenTree::Group(group)) = tokens.get(index + 2)
                     {
-                        let predicate: Vec<TokenTree> = group.stream().into_iter().collect();
-                        if live && predicate_selects_backend(&predicate) {
-                            self.counts.backend_cfgs += 1;
+                        let arguments: Vec<TokenTree> = group.stream().into_iter().collect();
+                        match (arguments.len(), string_value(arguments.first())) {
+                            (1, Some(path)) => {
+                                let directory = self.file.parent().unwrap_or(Path::new("."));
+                                self.shape.loads.push((vec![directory.join(path)], live));
+                            }
+                            _ => self.shape.opaque_includes += 1,
                         }
-                        index += 3;
-                        continue;
                     }
                     if live && ITEM_KEYWORDS.contains(&name.as_str()) {
                         let mut next = index + 1;
@@ -498,41 +968,45 @@ impl SourceScan<'_> {
                             next += 1;
                         }
                         if let Some(TokenTree::Ident(item)) = tokens.get(next)
-                            && names_backend(&item.to_string())
+                            && names_backend(&unraw(item))
                         {
                             self.counts.backend_items += 1;
                         }
                     }
-                    if self.personality_names.contains(&name) || self.aliases.contains(&name) {
+                    let qualified = index >= 2
+                        && is_punct(tokens.get(index - 1), ':')
+                        && is_punct(tokens.get(index - 2), ':');
+                    if self.names.roots.contains(&name)
+                        || self.names.file.contains(&name)
+                        || (qualified && self.names.crate_wide.contains(&name))
+                    {
                         index = self.reference(&tokens, index + 1);
                         continue;
+                    }
+                    // A dependency's re-export of the personality, reached by
+                    // path: `dep::reexported::Item`.
+                    if let Some(exported) = self.names.exports.get(&name) {
+                        let mut at = index + 1;
+                        while is_punct(tokens.get(at), ':') && is_punct(tokens.get(at + 1), ':') {
+                            match tokens.get(at + 2) {
+                                Some(TokenTree::Ident(segment))
+                                    if exported.contains(&unraw(segment)) =>
+                                {
+                                    index = self.reference(&tokens, at + 3);
+                                    break;
+                                }
+                                Some(TokenTree::Ident(_)) => at += 3,
+                                _ => break,
+                            }
+                        }
+                        if index > at {
+                            continue;
+                        }
                     }
                 }
                 _ => {}
             }
             index += 1;
-        }
-    }
-
-    fn attribute(&mut self, body: &[TokenTree]) {
-        let [TokenTree::Ident(ident), TokenTree::Group(group)] = body else {
-            return;
-        };
-        let arguments: Vec<TokenTree> = group.stream().into_iter().collect();
-        let predicate = if ident == "cfg" {
-            &arguments[..]
-        } else if ident == "cfg_attr" {
-            // Only the condition selects; the applied attribute is walked.
-            let end = arguments
-                .iter()
-                .position(|token| is_punct(Some(token), ','))
-                .unwrap_or(arguments.len());
-            &arguments[..end]
-        } else {
-            return;
-        };
-        if predicate_selects_backend(predicate) {
-            self.counts.backend_cfgs += 1;
         }
     }
 
@@ -542,11 +1016,10 @@ impl SourceScan<'_> {
         loop {
             if !(is_punct(tokens.get(index), ':') && is_punct(tokens.get(index + 1), ':')) {
                 self.counts.personality_refs += 1;
+                // The name an `as` binds is the binding, not another mention.
                 if matches!(tokens.get(index), Some(TokenTree::Ident(word)) if word == "as")
-                    && let Some(TokenTree::Ident(alias)) = tokens.get(index + 1)
-                    && alias != "_"
+                    && matches!(tokens.get(index + 1), Some(TokenTree::Ident(_)))
                 {
-                    self.aliases.insert(alias.to_string());
                     return index + 2;
                 }
                 return index;
@@ -566,93 +1039,287 @@ impl SourceScan<'_> {
     }
 }
 
-fn scan_source(
-    source: &str,
-    personality_names: &BTreeSet<String>,
-    production: bool,
-) -> Result<SourceCounts, String> {
-    let stream = TokenStream::from_str(source).map_err(|error| error.to_string())?;
-    let mut scan = SourceScan {
-        personality_names,
-        aliases: BTreeSet::new(),
-        counts: SourceCounts::default(),
-    };
-    scan.walk(stream, production);
-    Ok(scan.counts)
+fn tokens_of(file: &Path) -> Result<TokenStream, String> {
+    let source =
+        fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))?;
+    TokenStream::from_str(&source).map_err(|error| format!("{}: {error}", file.display()))
 }
 
-fn rust_files(directory: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+/// Every `.rs` file in a crate's directory. Only the crate root's `target`
+/// and nested packages (fixture workspaces) are skipped here; a file of
+/// theirs that the crate loads is still reached through its module tree.
+fn rust_files(directory: &Path, top: bool, out: &mut Vec<PathBuf>) -> Result<(), String> {
     for entry in
         fs::read_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?
     {
         let entry = entry.map_err(|error| error.to_string())?;
         let path = entry.path();
         let kind = entry.file_type().map_err(|error| error.to_string())?;
+        let rust = path.extension().is_some_and(|extension| extension == "rs");
+        // A symlink is reached, if at all, through the module tree, which
+        // refuses to follow it.
         if kind.is_dir() {
-            // A nested manifest is a separate crate (fixture workspaces); a
-            // directory is never skipped for its name alone.
-            if entry.file_name() != "target" && !path.join("Cargo.toml").exists() {
-                rust_files(&path, out)?;
+            if !(top && entry.file_name() == "target") && !path.join("Cargo.toml").exists() {
+                rust_files(&path, false, out)?;
             }
-        } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
+        } else if kind.is_file() && rust {
             out.push(path);
         }
     }
     Ok(())
 }
 
-/// The file rule of `terminal_custody::production_files`, plus Cargo's own
-/// top-level `benches` and `examples` targets. `relative` is under the crate.
-fn is_production_file(relative: &Path) -> bool {
-    let top = relative.components().next();
-    !relative.components().any(|component| {
-        matches!(
-            component.as_os_str().to_str(),
-            Some("tests" | "test_support")
-        )
-    }) && !top.is_some_and(|top| top.as_os_str() == "benches" || top.as_os_str() == "examples")
-        && !relative.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy();
-            name.ends_with("_tests.rs") || name == "tests.rs" || name == "test_support.rs"
-        })
+/// One crate's sources: each file the crate compiles or holds, whether any
+/// production path reaches it, and what it loads and binds.
+struct CrateSources {
+    files: BTreeMap<PathBuf, (bool, FileShape)>,
+    /// Loads (`#[path]`, `include!`) of code outside the census: outside
+    /// `crates/`, through a symlink, or a computed `include!` path.
+    external: u64,
+}
+
+/// Follow the module tree from every Cargo target root: `mod`, `#[path]`,
+/// `cfg_attr` paths and `include!`, wherever they lead inside `crates/`.
+/// A file is production when any production root reaches it through live
+/// code. A file of the crate that no root reaches is production unless it
+/// sits in a test, example or bench target directory: no file name exempts
+/// code.
+fn crate_sources(root: &Path, manifest: &Manifest) -> Result<CrateSources, String> {
+    let empty = Names::default();
+    let mut shapes: BTreeMap<PathBuf, FileShape> = BTreeMap::new();
+    let mut production: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    let mut pending: Vec<(PathBuf, bool)> = manifest.roots.clone();
+    let mut external = 0;
+    let mut counted: BTreeSet<PathBuf> = BTreeSet::new();
+    while let Some((file, live)) = pending.pop() {
+        let file = contained(root, &file, "source file")?;
+        if production.get(&file).is_some_and(|known| *known || !live) {
+            continue;
+        }
+        production.insert(file.clone(), live);
+        if !shapes.contains_key(&file) {
+            let mut scan = SourceScan::new(&empty, &file);
+            scan.walk(tokens_of(&file)?, true);
+            shapes.insert(file.clone(), scan.shape);
+        }
+        let shape = &shapes[&file];
+        // Each escaping load counts once per file, whether or not its
+        // target exists in this tree (a base archive holds `crates/` only).
+        let first_visit = counted.insert(file.clone());
+        if first_visit {
+            external += shape.opaque_includes;
+        }
+        for (candidates, reached_live) in &shape.loads {
+            let escapes = candidates
+                .iter()
+                .any(|candidate| contained(root, candidate, "module file").is_err());
+            if escapes {
+                external += u64::from(first_visit);
+                continue;
+            }
+            for candidate in candidates {
+                if candidate.is_file() {
+                    pending.push((candidate.clone(), live && *reached_live));
+                }
+            }
+        }
+    }
+    let mut unreached = Vec::new();
+    rust_files(&manifest.directory, true, &mut unreached)?;
+    for file in unreached {
+        let file = normalized(&file);
+        if production.contains_key(&file) {
+            continue;
+        }
+        let relative = file.strip_prefix(&manifest.directory).unwrap_or(&file);
+        let test_target = relative.components().next().is_some_and(|top| {
+            matches!(
+                top.as_os_str().to_str(),
+                Some("tests" | "examples" | "benches")
+            )
+        });
+        let mut scan = SourceScan::new(&empty, &file);
+        scan.walk(tokens_of(&file)?, true);
+        shapes.insert(file.clone(), scan.shape);
+        production.insert(file, !test_target);
+    }
+    Ok(CrateSources {
+        external,
+        files: production
+            .into_iter()
+            .map(|(file, live)| {
+                let shape = shapes.remove(&file).unwrap_or_default();
+                (file, (live, shape))
+            })
+            .collect(),
+    })
+}
+
+/// Names a crate binds from a personality path, to a fixed point across
+/// all its files (a `use` is order-independent and crate-visible): every
+/// `use ... as`, braced `self as`, plain module or item import, and
+/// `extern crate ... as`. Returns (crate-wide names, exported names).
+fn bound_names(
+    sources: &CrateSources,
+    roots: &BTreeSet<String>,
+    exports: &BTreeMap<String, &BTreeSet<String>>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut bound: BTreeSet<String> = BTreeSet::new();
+    let mut exported: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let before = bound.len();
+        for (_, shape) in sources.files.values() {
+            for leaf in &shape.uses {
+                let derived = leaf
+                    .path
+                    .iter()
+                    .any(|segment| roots.contains(segment) || bound.contains(segment))
+                    || leaf
+                        .path
+                        .first()
+                        .and_then(|first| exports.get(first))
+                        .is_some_and(|names| {
+                            leaf.path
+                                .iter()
+                                .skip(1)
+                                .any(|segment| names.contains(segment))
+                        });
+                if derived && let Some(binding) = &leaf.binding {
+                    bound.insert(binding.clone());
+                    if leaf.public {
+                        exported.insert(binding.clone());
+                    }
+                }
+            }
+        }
+        if bound.len() == before {
+            return (bound, exported);
+        }
+    }
 }
 
 /// Count every family for the tree at `root` under `policy`.
 pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
-    let manifests = manifests(root)?;
+    let root = &fs::canonicalize(root).map_err(|error| format!("{}: {error}", root.display()))?;
+    let (manifests, root_external) = manifests(root)?;
     let mut counts = policy.membership(&manifests);
     dependency_counts(&manifests, policy, &mut counts);
+    let mut sources = BTreeMap::new();
+    for manifest in &manifests {
+        sources.insert(manifest.package.clone(), crate_sources(root, manifest)?);
+    }
+    for (name, external) in manifests
+        .iter()
+        .map(|manifest| {
+            (
+                manifest.package.as_str(),
+                manifest.external_paths + sources[&manifest.package].external,
+            )
+        })
+        .chain([(WORKSPACE_ROOT, root_external)])
+    {
+        if external != 0 {
+            counts.insert((Family::ExternalPath, name.to_owned()), external);
+        }
+    }
+    // Personality crate names as source writes them: package, library name,
+    // and each crate's own renamed keys.
+    let mut personality_names: BTreeSet<String> = BTreeSet::new();
+    for manifest in &manifests {
+        if policy.personality_exempt(&manifest.package) {
+            personality_names.insert(rust_name(&manifest.package));
+            personality_names.extend(manifest.lib_name.clone());
+        }
+    }
+    personality_names.extend(
+        policy
+            .personality_crates
+            .iter()
+            .chain(&policy.personality_binders)
+            .map(|name| rust_name(name)),
+    );
+    let roots_of = |manifest: &Manifest| -> BTreeSet<String> {
+        let mut names = personality_names.clone();
+        names.extend(
+            manifest
+                .edges
+                .iter()
+                .filter(|(_, real, _)| policy.personality_exempt(real))
+                .map(|(key, _, _)| rust_name(key)),
+        );
+        names
+    };
+    // A crate's exported personality names, to a fixed point across the
+    // dependency graph (re-exports of re-exports).
+    let mut exports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut bound: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    loop {
+        let mut changed = false;
+        for manifest in &manifests {
+            let dependency_exports: BTreeMap<String, &BTreeSet<String>> = manifest
+                .edges
+                .iter()
+                .filter_map(|(key, real, _)| exports.get(real).map(|names| (rust_name(key), names)))
+                .collect();
+            let (names, exported) = bound_names(
+                &sources[&manifest.package],
+                &roots_of(manifest),
+                &dependency_exports,
+            );
+            bound.insert(manifest.package.clone(), names);
+            if !exported.is_empty() && exports.get(&manifest.package) != Some(&exported) {
+                exports.insert(manifest.package.clone(), exported);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     for manifest in &manifests {
         let personality = !policy.personality_exempt(&manifest.package);
         let backend = !policy.backend_exempt(&manifest.package);
         if !personality && !backend {
             continue;
         }
-        // Canonical names, plus this crate's own renames of a personality.
-        let mut names: BTreeSet<String> = BTreeSet::new();
-        if personality {
-            names.extend(policy.personality_crates.iter().map(|name| rust_name(name)));
-            names.extend(
-                manifest
-                    .edges
-                    .iter()
-                    .filter(|(_, real, _)| policy.is_personality(real))
-                    .flat_map(|(key, real, _)| [rust_name(key), rust_name(real)]),
-            );
-        }
-        let mut files = Vec::new();
-        rust_files(&manifest.directory, &mut files)?;
-        files.sort();
+        let crate_wide = &bound[&manifest.package];
+        let dependency_exports: BTreeMap<String, &BTreeSet<String>> = manifest
+            .edges
+            .iter()
+            .filter_map(|(key, real, _)| exports.get(real).map(|names| (rust_name(key), names)))
+            .collect();
         let mut total = SourceCounts::default();
-        for file in files {
-            let relative = file.strip_prefix(&manifest.directory).unwrap_or(&file);
-            let source = fs::read_to_string(&file)
-                .map_err(|error| format!("{}: {error}", file.display()))?;
-            let counted = scan_source(&source, &names, backend && is_production_file(relative))
-                .map_err(|error| format!("{}: {error}", file.display()))?;
-            total.personality_refs += counted.personality_refs;
-            total.backend_cfgs += counted.backend_cfgs;
-            total.backend_items += counted.backend_items;
+        for (file, (live, shape)) in &sources[&manifest.package].files {
+            let mut names = Names::default();
+            if personality {
+                names.roots = roots_of(manifest);
+                names.crate_wide = crate_wide.clone();
+                names.exports = dependency_exports.clone();
+                // Names bound in this file, and every crate-wide one a local
+                // glob (`use super::*`) brings in.
+                for leaf in &shape.uses {
+                    if let Some(binding) = &leaf.binding
+                        && crate_wide.contains(binding)
+                    {
+                        names.file.insert(binding.clone());
+                    }
+                    if leaf.binding.is_none()
+                        && leaf.path.first().is_some_and(|first| {
+                            matches!(first.as_str(), "crate" | "super" | "self")
+                        })
+                    {
+                        names.file.extend(crate_wide.iter().cloned());
+                    }
+                }
+            }
+            let mut scan = SourceScan::new(&names, file);
+            scan.walk(tokens_of(file)?, backend && *live);
+            total.personality_refs += scan.counts.personality_refs;
+            total.backend_cfgs += scan.counts.backend_cfgs;
+            total.backend_items += scan.counts.backend_items;
+        }
+        if !personality {
+            total.personality_refs = 0;
         }
         for (family, count) in [
             (Family::PersonalityRef, total.personality_refs),
@@ -740,7 +1407,28 @@ fn head_policy(root: &Path) -> Result<Policy, String> {
 /// Count the base from its own sources, with the head's scanner. The base's
 /// own policy supplies its exemption membership; a base from before the
 /// policy existed is the first admission and takes the head's.
-fn base_counts(root: &Path, base: &str, policy: &Policy) -> Result<Counts, String> {
+fn base_policy(root: &Path, base: &str) -> Result<Option<Policy>, String> {
+    let listed =
+        crate::command::run_checked("git", ["ls-tree", base, "--", POLICY_PATH], Some(root))
+            .map_err(|error| error.to_string())?;
+    if listed.stdout.trim().is_empty() {
+        return Ok(None);
+    }
+    let text = crate::command::run_checked(
+        "git",
+        ["show", &format!("{base}:{POLICY_PATH}")],
+        Some(root),
+    )
+    .map_err(|error| error.to_string())?;
+    Policy::parse(&text.stdout).map(Some)
+}
+
+fn base_counts(
+    root: &Path,
+    base: &str,
+    policy: &Policy,
+    base_policy: Option<&Policy>,
+) -> Result<Counts, String> {
     let archive = std::process::Command::new("git")
         .args(["archive", base, "--", "Cargo.toml", "crates"])
         .current_dir(root)
@@ -754,20 +1442,12 @@ fn base_counts(root: &Path, base: &str, policy: &Policy) -> Result<Counts, Strin
         .unpack(temporary.path())
         .map_err(|error| error.to_string())?;
     let mut counts = census(temporary.path(), policy)?;
-    let listed =
-        crate::command::run_checked("git", ["ls-tree", base, "--", POLICY_PATH], Some(root))
-            .map_err(|error| error.to_string())?;
-    if !listed.stdout.trim().is_empty() {
-        let text = crate::command::run_checked(
-            "git",
-            ["show", &format!("{base}:{POLICY_PATH}")],
-            Some(root),
-        )
-        .map_err(|error| error.to_string())?;
+    if let Some(base_policy) = base_policy {
         counts.retain(|(family, _), _| {
             !matches!(family, Family::PersonalitySide | Family::BackendSide)
         });
-        counts.extend(Policy::parse(&text.stdout)?.membership(&manifests(temporary.path())?));
+        let tree = fs::canonicalize(temporary.path()).map_err(|error| error.to_string())?;
+        counts.extend(base_policy.membership(&manifests(&tree)?.0));
     }
     Ok(counts)
 }
@@ -800,16 +1480,28 @@ pub fn list(root: &Path) -> Result<Vec<String>, String> {
 pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
     let base =
         crate::authority_debt::comparison_base(root, base).map_err(|error| error.to_string())?;
-    let policy = head_policy(root)?;
+    let mut policy = head_policy(root)?;
+    let base_policy = match &base {
+        Some(base) => base_policy(root, base)?,
+        None => None,
+    };
+    if let Some(base_policy) = &base_policy {
+        policy = policy.keeping_personalities_of(base_policy);
+    }
     let head = census(root, &policy)?;
     let moves = DebtMoves::load(root)?;
+    let mut listed = BTreeSet::new();
     for admission in &moves.neutral_debt_admissions {
-        admission_key(admission)?;
+        if !listed.insert(admission_key(admission)?) {
+            return Err(format!(
+                "neutral debt admission listed twice: {admission:?}"
+            ));
+        }
     }
     if let Some(base) = base {
         let inherited = DebtMoves::load_at(root, &base)?;
         ratchet(
-            &base_counts(root, &base, &policy)?,
+            &base_counts(root, &base, &policy, base_policy.as_ref())?,
             &head,
             &moves.neutral_debt_admissions,
             &inherited.neutral_debt_admissions,
