@@ -211,6 +211,63 @@ mod test_support {
             .is_ok()
     }
 
+    /// #3249: hold the calling member's next suspending syscall return on
+    /// its own root, after its dispatch suspended it and before the
+    /// carrier's post-dispatch settle doorbell, until a sibling member has
+    /// crossed `NATIVE_CHILD_RETIRE_PORT` for that root; then owe host work,
+    /// so the settle doorbell rings from the still-installed retired root.
+    /// The spin holds its vCPU; the retiring sibling runs on the other. A
+    /// retirement that never comes (about ten seconds) is recorded as state
+    /// 4 and owes nothing, which the fixture reports as a failure.
+    pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE: u64 = 0xffff_ffff_ffff_fe75;
+    /// The hold's state: 0 unarmed, 1 armed, 2 held on the root, 3 released
+    /// by the sibling's retirement, 4 given up with the root unretired.
+    pub const INJECT_SETTLE_PAST_RETIRE_STATE: u64 = 0xffff_ffff_ffff_fe76;
+    const RETIRE_HOLD_ARMED: u8 = 1;
+    const RETIRE_HOLD_HELD: u8 = 2;
+    const RETIRE_HOLD_RELEASED: u8 = 3;
+    const RETIRE_HOLD_UNRETIRED: u8 = 4;
+    static RETIRE_HOLD_CONTROL: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    static RETIRE_HOLD_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    /// The root of the last child MM whose retire crossing returned.
+    static RETIRED_CHILD_ROOT: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+
+    /// A child MM's `NATIVE_CHILD_RETIRE_PORT` crossing returned.
+    pub fn note_child_retired(root: u64) {
+        RETIRED_CHILD_ROOT.store(root, Ordering::Release);
+    }
+
+    /// Called at a suspending syscall's completion, still on its root.
+    pub fn hold_suspended_past_child_retire(
+        task: &carrick_el1_abi::CurrentTask,
+        control: &carrick_el1_abi::ThreadControlSlot,
+    ) {
+        if !take_for(&RETIRE_HOLD_CONTROL, control) {
+            return;
+        }
+        let root = carrick_el1::isa::x86::hardware_live_root()
+            .map(|root| root.address().raw())
+            .unwrap_or_else(|_| carrick_x86_carrier::entry::fatal_boot!());
+        RETIRE_HOLD_STATE.store(RETIRE_HOLD_HELD, Ordering::Release);
+        let mut spins = 0_u64;
+        while RETIRED_CHILD_ROOT.load(Ordering::Acquire) != root {
+            spins += 1;
+            if spins > 1 << 28 {
+                RETIRE_HOLD_STATE.store(RETIRE_HOLD_UNRETIRED, Ordering::Release);
+                return;
+            }
+            // A held CPU still acknowledges the sibling's shootdowns.
+            if carrick_el1::isa::x86::interrupt::sync_user_memory_generation().is_err() {
+                carrick_x86_carrier::entry::fatal_boot!();
+            }
+            core::hint::spin_loop();
+        }
+        task.linux.mark_pending_host_work();
+        RETIRE_HOLD_STATE.store(RETIRE_HOLD_RELEASED, Ordering::Release);
+    }
+
     /// Consume an armed `INJECT_INGRESS_AFTER_DOORBELL` for `control`.
     pub fn take_ingress_signal_after_doorbell(
         control: &carrick_el1_abi::ThreadControlSlot,
@@ -2050,6 +2107,15 @@ mod test_support {
             }
             INJECT_OWNER_SIGNAL_AFTER_DISPATCH => {
                 arm_for(&OWNER_SIGNAL_CONTROL, binding).map(|_| 0)
+            }
+            INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE => {
+                arm_for(&RETIRE_HOLD_CONTROL, binding).map(|_| {
+                    RETIRE_HOLD_STATE.store(RETIRE_HOLD_ARMED, Ordering::Release);
+                    0
+                })
+            }
+            INJECT_SETTLE_PAST_RETIRE_STATE => {
+                Some(u64::from(RETIRE_HOLD_STATE.load(Ordering::Acquire)))
             }
             INJECT_QUERY_WINDOW_RETURN => Some(query_window_return()),
             INJECT_WAIT_FOR_TERMINAL_REQUEST => wait_for_terminal_request(binding),

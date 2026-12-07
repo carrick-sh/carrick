@@ -60,13 +60,23 @@ fn group_exit_with_output(flags: &[&str], test: &str, expected: i32, stdout: &st
         carrick_vfs::fs_backend::HostFsBackend::from_path(std::path::Path::new("/"))
             .expect("host filesystem"),
     ));
-    let outcome = kvm_pool_fixture::try_run_program_with_dispatcher(
-        &program,
-        256,
-        kvm_pool_fixture::ROOT_AFFINITY_ANY,
-        |_| {},
-        dispatcher,
-    )
+    // A fixture that calls a CPL0 injection runs on the test-support image.
+    let outcome = if flags.contains(&"-DSETTLE_PAST_RETIRE") {
+        kvm_pool_fixture::try_run_instrumented_program_with_dispatcher(
+            &program,
+            256,
+            kvm_pool_fixture::ROOT_AFFINITY_ANY,
+            dispatcher,
+        )
+    } else {
+        kvm_pool_fixture::try_run_program_with_dispatcher(
+            &program,
+            256,
+            kvm_pool_fixture::ROOT_AFFINITY_ANY,
+            |_| {},
+            dispatcher,
+        )
+    }
     .map_err(|failure| failure.error)
     .expect("production CPL0 group exit");
     assert_eq!(
@@ -98,6 +108,20 @@ fn fork_child_exit_group_retires_computing_worker() {
     group_exit(
         &["-DCOMPUTING_WORKER"],
         "fork_child_exit_group_retires_computing_worker",
+    );
+}
+
+/// #3249: a fork child's worker raw-exits and is held on the child's root
+/// after its dispatch suspended it, before the settle doorbell, while the
+/// leader's `exit_group` crosses the child's retirement on the other CPU.
+/// The held doorbell then rings from the retired root: the carrier must
+/// still authenticate it, since the root stays installed on that CPU until
+/// it switches away, and the run must end with the group's status.
+#[test]
+fn fork_child_settle_doorbell_after_sibling_retire_is_served() {
+    group_exit(
+        &["-DSETTLE_PAST_RETIRE"],
+        "fork_child_settle_doorbell_after_sibling_retire_is_served",
     );
 }
 
