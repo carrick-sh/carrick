@@ -90,6 +90,12 @@ MUTANTS = {
     "M10-never-fold-on-batch": (APIC, "if pending >= BLOCK_TSC_FOLD_BLOCKS {", "if false {"),
     # set_execution_clock leaves the peer vCPU on the machine's old counter.
     "M11-peer-off-the-shared-clock": (CARRIER, PEER_CLOCK, ""),
+    # ... or leaves slot 0 on it.
+    "M14-slot0-off-the-shared-clock": (
+        CARRIER,
+        "        self.runner.machine_mut().set_shared_block_tsc_clock(clock);\n",
+        "        drop(clock);\n",
+    ),
     # A vCPU that halts without waiting keeps its blocks.
     "M12-unparked-hlt-unpublished": (MACHINE, UNPARKED_SETTLE, ""),
     # The shared clock attached without a lane counts no blocks.

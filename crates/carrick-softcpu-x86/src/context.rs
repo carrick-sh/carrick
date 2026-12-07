@@ -782,12 +782,6 @@ impl SoftCpuContext {
         self.msrs.set_clock(clock);
     }
 
-    /// Attaches this vCPU's lane on a shared block-floor clock as its clock.
-    pub(crate) fn set_block_lane(&mut self, lane: Arc<crate::apic::BlockTscLane>) {
-        lane.register_node(Arc::downgrade(&self.lapic.node()));
-        self.msrs.set_block_lane(lane);
-    }
-
     /// Attaches this vCPU's local xAPIC to a shared [`ApicCluster`].
     pub fn attach_apic_cluster(&mut self, cluster: Arc<ApicCluster>) {
         self.lapic.attach_cluster(cluster);
