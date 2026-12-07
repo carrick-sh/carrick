@@ -894,6 +894,11 @@ mod test_support {
     static GATE_PARKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static GATE_POLLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static GATE_RAISES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// Gate-refused switch-ins that left the slot's word vacant while CR3
+    /// still stood on the refused MM's root (#3249): the slot's absence
+    /// would be provable while it can still cross on that root.
+    static GATE_VACANT_UNDER_ROOT: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
 
     fn arm_gate(
         kind: u8,
@@ -944,6 +949,20 @@ mod test_support {
         GATE_MM.store(mm, Ordering::Release);
         source.zone.spaces.raise(index);
         GATE_RAISES.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Called where a gate-refused switch-in parks its record, on its own
+    /// CPU before it schedules again: a word vacated with CR3 still on the
+    /// refused MM's root is counted (census bits 48..).
+    pub fn observe_gate_refused_park(
+        source: carrick_el1_abi::BornInZoneSource<'static, carrick_sched_core::ParkedContextWords>,
+        root: carrick_guest_arch::RootGpa,
+    ) {
+        if source.zone.installed_space(source.slot) == 0
+            && carrick_el1::isa::x86::hardware_live_root().ok() == Some(root)
+        {
+            GATE_VACANT_UNDER_ROOT.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Called at the top of each scheduler pass: once the refused record
@@ -2230,7 +2249,8 @@ mod test_support {
             INJECT_GATE_CENSUS => Some(
                 GATE_PARKS.load(Ordering::Acquire)
                     | GATE_POLLS.load(Ordering::Acquire) << 16
-                    | GATE_RAISES.load(Ordering::Acquire) << 32,
+                    | GATE_RAISES.load(Ordering::Acquire) << 32
+                    | GATE_VACANT_UNDER_ROOT.load(Ordering::Acquire) << 48,
             ),
             INJECT_GATE_TARGET_STATE => {
                 let slot = carrick_el1::isa::x86::context::native::checked_scheduler_slot(
