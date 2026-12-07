@@ -213,7 +213,8 @@ pub trait ForkParentRoot<C: ForkChildRoot> {
     fn commit_fork_generation(&mut self) -> Result<ReservationGeneration, ForkError>;
 }
 
-fn refusal_to_fork_error(e: Refusal) -> ForkError {
+/// The fork verdict for a root refusal.
+pub fn refusal_to_fork_error(e: Refusal) -> ForkError {
     match e {
         Refusal::Stale => ForkError::Stale,
         Refusal::Busy | Refusal::PreparedConflict => ForkError::Busy,
@@ -530,8 +531,27 @@ impl<B: OwnerForkMmu> UnpublishedChild<B> {
     pub fn abort<W: LiveDescriptorWords + ?Sized, C: ForkChildRoot, P: ForkParentRoot<C>>(
         &mut self,
         words: &W,
+        parent: P,
+        child: C,
+    ) -> Result<(), ForkError> {
+        self.abort_retiring(words, parent, child, C::retire)
+    }
+
+    /// [`Self::abort`], retiring the child through `retire`, which owns
+    /// whatever custody the child must retire under (#3708: the closed
+    /// child's own editor, held from the abort's admission through its
+    /// retirement so no other lane can take it after the parent rolled back).
+    pub fn abort_retiring<
+        W: LiveDescriptorWords + ?Sized,
+        C: ForkChildRoot,
+        P: ForkParentRoot<C>,
+        R: FnOnce(C) -> Result<(), ForkError>,
+    >(
+        &mut self,
+        words: &W,
         mut parent: P,
         mut child: C,
+        retire: R,
     ) -> Result<(), ForkError> {
         let request = self.completion.request;
         if parent.incarnation() != request.operation.incarnation.get()
@@ -558,7 +578,7 @@ impl<B: OwnerForkMmu> UnpublishedChild<B> {
         self.completion.child_tables_used = 0;
         drop(parent);
         child.finish_fork_publication(request.operation)?;
-        child.retire()?;
+        retire(child)?;
         Ok(())
     }
 

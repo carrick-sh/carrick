@@ -211,9 +211,16 @@ impl<B: OwnerForkMmu> UnpublishedEl1Child<B> {
             })?;
         let root = portal.root_for(parent_handle, worker)?;
         let child_root = portal.closed_child_root(child, child_handle, worker)?;
-        drop(child_editor);
+        // The child retires under the editor held since admission (#3708):
+        // dropping it before the rollback would let another lane take it
+        // after the parent rolled back, and retirement would then answer a
+        // bare `Busy` with the parent already restored.
         self.inner
-            .abort(words, root, child_root)
+            .abort_retiring(words, root, child_root, move |child_root| {
+                child_root
+                    .retire_closed_child(child_editor)
+                    .map_err(carrick_core::mm::fork::refusal_to_fork_error)
+            })
             .map_err(Into::into)
     }
 }

@@ -10162,3 +10162,144 @@ fn owed_child_abort_names_the_held_childs_release(hold: ClosedChildHold) {
         .expect("the rerun after the release aborts");
     assert_eq!(parent_tables.words[1536].load(Ordering::Acquire), original);
 }
+
+/// #3708: an owed abort retires the never-published child under the child
+/// editor it held since admission, so a peer lane cannot take that editor
+/// after the parent rolled back. Two live threads on the ARM owner MMU,
+/// through the production `UnpublishedEl1Child::abort`: the instant the
+/// abort releases the child's editor word, a peer thread tries the
+/// closed-child edit. Releasing before retirement (the pre-fix order) lets
+/// the peer in, and retirement then answers a bare `Busy` with the parent
+/// already restored, which the exec settle quarantines (fatal 186). Under
+/// custody the release comes after the child's source is `CLOSING`: the
+/// peer's admission is refused as stale and the abort succeeds once.
+#[test]
+fn arm_owed_child_abort_retires_under_its_held_child_editor() {
+    let mut region = Region::new();
+    region.add_bank();
+    let zone = region.zone();
+    let parent = admit_notified(&region, 77, ROOT, 2, 128);
+    let view = nodes(&region);
+    let portal = MmPortal::new(
+        NonZeroU64::new(1).unwrap(),
+        region.table(),
+        &zone.spaces,
+        &view,
+    )
+    .with_zone(zone)
+    .unwrap();
+    let parent_tables = Tables::new(ROOT, IPA, 2);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let request = fork_request_with_root(
+        &region,
+        &zone.spaces,
+        parent,
+        portal.root(parent, 0).unwrap(),
+        78,
+        &child,
+        &supply,
+    );
+    let arenas = [&parent_tables, &child, &supply];
+    let words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let original = parent_tables.words[1536].load(Ordering::Acquire);
+    let plan = portal
+        .prepare_fork(
+            request,
+            ForkScratch::new(request, portal.fork_mapping_count(parent, 0).unwrap()).unwrap(),
+            &words,
+            no_cow(),
+            0,
+        )
+        .unwrap();
+    let mut unpublished = portal.publish_fork(plan, &words, 0).unwrap();
+    let child_mm = request.child_mm;
+    let child_index = zone.spaces.find(child_mm.raw()).unwrap();
+    let verdict = owed_child_abort_meets_a_peer_at_the_child_editor_release(
+        child_mm.raw(),
+        |peer| {
+            peer.recv().ok()?;
+            let holder = carrick_sched_core::EditorHolder::from_worker(2).unwrap();
+            // The peer lane's own access, through the production venue.
+            Some(
+                carrick_el1::substrate::sched::object_wait::space_access(
+                    zone,
+                    carrick_sched_core::SlotId::from_index(2).unwrap(),
+                )
+                .try_begin_closed_child_edit_cause(
+                    child_index,
+                    child_mm.raw(),
+                    holder,
+                ),
+            )
+        },
+        || unpublished.abort(&portal, &words, 0),
+    );
+    assert_eq!(
+        verdict.peer,
+        Some(Err(carrick_sched_core::spaces::EditAdmissionRefusal::Stale)),
+        "#3708: a peer admitted at the child editor's release would retire a held child"
+    );
+    assert_eq!(
+        verdict.abort,
+        Ok(()),
+        "#3708: the abort retires under its own child editor, never a bare Busy after the rollback"
+    );
+    assert_eq!(
+        parent_tables.words[1536].load(Ordering::Acquire),
+        original,
+        "the parent is restored"
+    );
+    assert!(zone.spaces.is_editor_word_clear(child_index));
+}
+
+/// What a peer lane saw at the instant an owed child abort released the
+/// child's editor word, and what the abort answered (#3708).
+pub(super) struct ChildEditorReleaseVerdict<E> {
+    pub(super) peer: Option<Result<(), carrick_sched_core::spaces::EditAdmissionRefusal>>,
+    pub(super) abort: Result<(), E>,
+}
+
+/// Run `abort` on this thread while a second live thread waits to run
+/// `peer` at the exact instant the abort releases the editor of `child`.
+/// The releasing thread blocks until the peer's admission answered; a peer
+/// that was admitted holds its guard until the abort returned.
+pub(super) fn owed_child_abort_meets_a_peer_at_the_child_editor_release<'p, G, E>(
+    child: u64,
+    peer: impl FnOnce(
+        std::sync::mpsc::Receiver<()>,
+    ) -> Option<Result<G, carrick_sched_core::spaces::EditAdmissionRefusal>>
+    + Send
+    + 'p,
+    abort: impl FnOnce() -> Result<(), E>,
+) -> ChildEditorReleaseVerdict<E> {
+    use carrick_sched_core::spaces::editor_release_hook;
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let taken = peer(go_rx);
+            let answer = taken
+                .as_ref()
+                .map(|taken| taken.as_ref().map(|_| ()).map_err(|e| *e));
+            let _ = seen_tx.send(answer);
+            let _ = release_rx.recv();
+            drop(taken);
+        });
+        let stored = std::sync::Arc::clone(&seen);
+        editor_release_hook::install_after_release(child, move || {
+            go_tx.send(()).unwrap();
+            *stored.lock().unwrap() = seen_rx.recv().unwrap();
+        });
+        let abort = abort();
+        editor_release_hook::clear();
+        drop(release_tx);
+        let peer = seen.lock().unwrap().take();
+        ChildEditorReleaseVerdict { peer, abort }
+    })
+}

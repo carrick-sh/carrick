@@ -654,6 +654,42 @@ pub struct SpaceGrant {
     pub cow_owed: Option<u64>,
 }
 
+/// Host-test seam at the end of an editor release (#3708): a witness runs a
+/// peer lane at the exact instant an MM's editor word clears, so a window
+/// between that release and a later step of the same operation is
+/// observable deterministically. It only runs a closure on the releasing
+/// thread; it mints no guard and changes no state.
+#[cfg(any(test, all(feature = "host-test", not(target_os = "none"))))]
+#[doc(hidden)]
+pub mod editor_release_hook {
+    std::thread_local! {
+        #[allow(clippy::type_complexity)]
+        static AFTER_RELEASE: core::cell::RefCell<Option<(u64, std::boxed::Box<dyn FnOnce()>)>> =
+            const { core::cell::RefCell::new(None) };
+    }
+    /// Run `hook` once, on this thread, right after the editor of MM `key`
+    /// is released.
+    pub fn install_after_release(key: u64, hook: impl FnOnce() + 'static) {
+        AFTER_RELEASE.with(|slot| *slot.borrow_mut() = Some((key, std::boxed::Box::new(hook))));
+    }
+    /// Drop an installed hook that never fired.
+    pub fn clear() {
+        AFTER_RELEASE.with(|slot| *slot.borrow_mut() = None);
+    }
+    pub(super) fn after_release(key: u64) {
+        let hook = AFTER_RELEASE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            match slot.as_ref() {
+                Some((armed, _)) if *armed == key => slot.take().map(|(_, hook)| hook),
+                _ => None,
+            }
+        });
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) mod editor_test_hook {
     std::thread_local! {
@@ -702,6 +738,19 @@ pub struct ClosedChildEditor<'a, C: Copy + Send + Sync + zerocopy::FromZeros = T
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> ClosedChildEditor<'_, C> {
     pub fn grant(&self) -> SpaceGrant {
         self.grant
+    }
+    /// The exact closed child (the host MM id) this guard holds.
+    pub fn key(&self) -> u64 {
+        self.editor.key
+    }
+    /// The slot of that closed child in the table.
+    pub fn index(&self) -> SpaceIndex {
+        self.editor.index
+    }
+    /// The holder this guard wrote into the child's editor word. A root
+    /// retiring under this guard's custody (#3708) expects exactly it.
+    pub fn holder(&self) -> EditorHolder {
+        self.editor.owner
     }
     pub fn set_mmap_next(&self, value: u64) {
         self.editor.set_mmap_next(value);
@@ -912,6 +961,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> SpaceEditor<'_, C> {
                 Err(actual) => current = EditorWord(actual),
             }
         }
+        #[cfg(any(test, all(feature = "host-test", not(target_os = "none"))))]
+        editor_release_hook::after_release(self.key);
     }
 }
 impl<C: Copy + Send + Sync + zerocopy::FromZeros> Drop for SpaceEditor<'_, C> {
