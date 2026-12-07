@@ -543,6 +543,18 @@ impl SyscallDispatcher {
                 // Carrick's VFS names paths as UTF-8; any other byte string is
                 // not served rather than altered.
                 let path = std::str::from_utf8(path).map_err(|_| NativeHostFileRefusal)?;
+                // The VFS's reversible path form, as the dispatcher reads a
+                // guest path (`read_guest_c_string`): a guest's own scalar in
+                // the codec's escape window is itself escaped, so it names
+                // its own entry and can never spell a Carrick-internal one
+                // (#3615's copy-up work directory).
+                let escaped;
+                let path = if carrick_vfs::pathcodec::has_escaped_bytes(path) {
+                    escaped = carrick_vfs::pathcodec::encode_bytes(path.as_bytes());
+                    escaped.as_str()
+                } else {
+                    path
+                };
                 let capacity = view.output_capacity();
                 if matches!(
                     header.op,
@@ -4296,7 +4308,7 @@ mod tests {
 
     /// Every staged copy left in `upper`: a staging file in the guest
     /// namespace (the pre-#3615-round-2 `.carrick-copyup.*` name) or any file
-    /// in the Carrick work directory other than a mount's lock.
+    /// in the Carrick work directory other than its sweep and mount locks.
     fn copy_up_staging_residue(upper: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut found = Vec::new();
         let mut dirs = vec![upper.to_path_buf()];
@@ -4312,7 +4324,8 @@ mod tests {
                 if entry.file_type().unwrap().is_dir() {
                     dirs.push(entry.path());
                 } else if name.starts_with(".carrick-copyup")
-                    || (in_work && name != ".carrick.lock")
+                    || (in_work
+                        && !matches!(name.as_str(), ".carrick.lock" | ".carrick.sweep.lock"))
                 {
                     found.push(entry.path());
                 }
