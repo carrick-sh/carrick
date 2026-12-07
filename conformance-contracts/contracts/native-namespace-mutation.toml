@@ -56,6 +56,7 @@ setresuid stays with #1861 (root credentials are its host task's).
 
 [bindings]
 vm_free = [
+  "carrick-kernel::dispatch::native_files::tests::native_concurrent_opens_of_one_process_never_answer_enomem (#3695: a native process's concurrent venue opens grow its one shared ring table without answering ENOMEM; this surface shares native_files.rs and its host-file install path)",
   "carrick-el1-linux::aarch64_process_tests::native_child_handoff_tests::native_namespace_mutation_baseline_two_live_children",
   "carrick-el1-linux::native_process_runtime::host_test_support::native_namespace_mutation_baseline_exec_successor (six namespace refusals after successful real owner exec adoption, then exit/reap and slot reuse)",
   "carrick-el1-linux::dispatch::tests::native_fork_child_unclaimed_syscall_is_refused_before_any_crossing (negative control remains authoritative for genuinely unclaimed calls)",
