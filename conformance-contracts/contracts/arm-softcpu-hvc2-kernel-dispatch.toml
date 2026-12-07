@@ -40,6 +40,12 @@
 # the legacy venue, never admitted to the MM portal owner, so the owner
 # cannot publish a signal frame: installing a caught handler stays a counted
 # ENOSYS until slice D admits the MM and delivers it (#2814).
+# #3631 layer 1: behaviour-preserving split of the soft root loop
+# (drive_single_process_syscalls) into the shared lane's three steps:
+# SoftRootLane::prepare_entry, enter_soft_root and SoftRootLane::service_stop.
+# Semantics, bindings and budgets are unchanged; the soft_zone population is
+# identical base vs head, and scripts/mutants/3631-soft-a64-lane-steps.sh
+# breaks each step alone against it.
 schema_version = 1
 id = "arm.softcpu.hvc2-kernel-dispatch"
 title = "Serve single-process soft AArch64 HVC #2 syscalls through production kernel dispatch"
