@@ -234,13 +234,12 @@ mod test_support {
     static RETIRE_HOLD_CONTROL: core::sync::atomic::AtomicUsize =
         core::sync::atomic::AtomicUsize::new(0);
     static RETIRE_HOLD_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-    /// The root of the last child MM whose retire crossing returned.
-    static RETIRED_CHILD_ROOT: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(0);
+    /// The last child MM whose retire crossing returned.
+    static RETIRED_CHILD_MM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
     /// A child MM's `NATIVE_CHILD_RETIRE_PORT` crossing returned.
-    pub fn note_child_retired(root: u64) {
-        RETIRED_CHILD_ROOT.store(root, Ordering::Release);
+    pub fn note_child_retired(mm: u64) {
+        RETIRED_CHILD_MM.store(mm, Ordering::Release);
     }
 
     /// Called at a suspending syscall's completion, still on its root.
@@ -251,12 +250,11 @@ mod test_support {
         if !take_for(&RETIRE_HOLD_CONTROL, control) {
             return;
         }
-        let root = carrick_el1::isa::x86::hardware_live_root()
-            .map(|root| root.address().raw())
-            .unwrap_or_else(|_| carrick_x86_carrier::entry::fatal_boot!());
+        // The parked member's MM is still the CPU's installed space.
+        let mm = task.mm.key.load(Ordering::Acquire);
         RETIRE_HOLD_STATE.store(RETIRE_HOLD_HELD, Ordering::Release);
         let mut spins = 0_u64;
-        while RETIRED_CHILD_ROOT.load(Ordering::Acquire) != root {
+        while RETIRED_CHILD_MM.load(Ordering::Acquire) != mm {
             spins += 1;
             if spins > 1 << 28 {
                 RETIRE_HOLD_STATE.store(RETIRE_HOLD_UNRETIRED, Ordering::Release);
