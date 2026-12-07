@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "personality_crates": [
     "carrick-personality-linux",
     "carrick-el1-linux",
@@ -28,5 +28,347 @@
     "carrick-x86-carrier",
     "carrick-x86-cpl0",
     "carrick-x86-cpl0-host"
+  ],
+  "neutral_crates": [
+    "carrick-abi",
+    "carrick-capture",
+    "carrick-conformance",
+    "carrick-conformance-next",
+    "carrick-coordinator",
+    "carrick-core",
+    "carrick-core-abi",
+    "carrick-el1",
+    "carrick-el1-abi",
+    "carrick-el1-control-abi",
+    "carrick-el1-image",
+    "carrick-embed",
+    "carrick-engine",
+    "carrick-fatal",
+    "carrick-fd-core",
+    "carrick-guest-mem",
+    "carrick-hal",
+    "carrick-host",
+    "carrick-host-bsd",
+    "carrick-host-linux",
+    "carrick-image",
+    "carrick-inotify-core",
+    "carrick-investigation",
+    "carrick-kernel",
+    "carrick-kernel-arena",
+    "carrick-mem",
+    "carrick-mmu-core",
+    "carrick-model",
+    "carrick-observability",
+    "carrick-personality-api",
+    "carrick-pipe-core",
+    "carrick-portable",
+    "carrick-runtime",
+    "carrick-sched-core",
+    "carrick-signal-core",
+    "carrick-spec",
+    "carrick-syscall-abi",
+    "carrick-test-support",
+    "carrick-thread",
+    "carrick-time-core",
+    "carrick-timer-core",
+    "carrick-vfs",
+    "carrick-zeroed-pages"
+  ],
+  "external_loads": [
+    {
+      "crate_name": "carrick-cli",
+      "file": "docs/design/arm-ring-first-flip.tsv"
+    },
+    {
+      "crate_name": "carrick-cli",
+      "file": "scripts/dtrace/host-namespace-work.d"
+    },
+    {
+      "crate_name": "carrick-cli",
+      "file": "scripts/dtrace/hvpatch-carrier-cpu-attribution.d"
+    },
+    {
+      "crate_name": "carrick-cli",
+      "file": "scripts/dtrace/hvpatch-carrier-cpu-low-rate.d"
+    },
+    {
+      "crate_name": "carrick-cli",
+      "file": "scripts/dtrace/hvpatch-exit-attribution.d"
+    },
+    {
+      "crate_name": "carrick-cli",
+      "file": "scripts/dtrace/hvpatch-inotify09-completed-population.d"
+    },
+    {
+      "crate_name": "carrick-cli",
+      "file": "scripts/dtrace/hvpatch-mm-reuse-isolation.d"
+    },
+    {
+      "crate_name": "carrick-cli",
+      "file": "scripts/dtrace/hvpatch-scheduler-terminal.d"
+    },
+    {
+      "crate_name": "carrick-cli",
+      "file": "scripts/dtrace/native-amplification.d"
+    },
+    {
+      "crate_name": "carrick-cli",
+      "file": "scripts/perf/fixtures/paired-stats-v1.json"
+    },
+    {
+      "crate_name": "carrick-conformance",
+      "file": "scripts/bpftrace/oracle-served.bt"
+    },
+    {
+      "crate_name": "carrick-conformance",
+      "file": "scripts/conformance/oracle-cache.jsonl"
+    },
+    {
+      "crate_name": "carrick-conformance-next",
+      "file": "$OUT_DIR/shard_arrays.rs"
+    },
+    {
+      "crate_name": "carrick-conformance-next",
+      "file": "conformance-probes/Cargo.lock"
+    },
+    {
+      "crate_name": "carrick-conformance-next",
+      "file": "conformance-probes/Cargo.toml"
+    },
+    {
+      "crate_name": "carrick-conformance-next",
+      "file": "conformance-probes/src/bin/forkexecstorm.rs"
+    },
+    {
+      "crate_name": "carrick-conformance-next",
+      "file": "conformance-probes/src/lib.rs"
+    },
+    {
+      "crate_name": "carrick-el1",
+      "file": "crates/carrick-x86/src/cpl0_entry.rs"
+    },
+    {
+      "crate_name": "carrick-el1",
+      "file": "crates/carrick-x86/src/cpl0_scheduler.rs"
+    },
+    {
+      "crate_name": "carrick-el1-image",
+      "file": "$OUT_DIR/carrick-el1.bin"
+    },
+    {
+      "crate_name": "carrick-el1-linux",
+      "file": "docs/design/arm-ring-first-flip.md"
+    },
+    {
+      "crate_name": "carrick-investigation",
+      "file": "conformance-contracts/contracts/write-seek.toml"
+    },
+    {
+      "crate_name": "carrick-kernel",
+      "file": "crates/carrick-el1-abi/src/lib.rs"
+    },
+    {
+      "crate_name": "carrick-kernel",
+      "file": "crates/carrick-sched-core/src/lib.rs"
+    },
+    {
+      "crate_name": "carrick-kernel",
+      "file": "docs/superpowers/plans/2026-08-12-per-run-file-authority-atomic-migration.md"
+    },
+    {
+      "crate_name": "carrick-mem",
+      "file": "crates/carrick-runtime/tools/vdso_getrandom_blob.rs"
+    },
+    {
+      "crate_name": "carrick-observability",
+      "file": "scripts/dtrace/owner-grant-descriptor-refusals.d"
+    },
+    {
+      "crate_name": "carrick-personality-linux",
+      "file": "docs/design/arm-ring-first-flip.tsv"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-aarch64/src/descriptor_drain.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-aarch64/src/engine.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-aarch64/src/stage1_authority.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-kernel/src/dispatch/fs.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-kernel/src/dispatch/ioring.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-kernel/src/dispatch/net.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-kernel/src/dispatch/proc.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-kernel/src/dispatch/wait_plan.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-kernel/src/kernel/continuation.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-kernel/src/kernel/continuation/wait_service.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-kernel/tests/integration/common/syscall_support.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-observability/src/probes.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-vmm-hvf/src/syscall_mailbox.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-vmm-hvf/src/trap/cow_engine.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "crates/carrick-vmm-hvf/src/trap/sparse_materialization.rs"
+    },
+    {
+      "crate_name": "carrick-runtime",
+      "file": "scripts/dtrace/hvpatch-stop-the-world.d"
+    },
+    {
+      "crate_name": "carrick-vmm-kvm",
+      "file": "$OUT_DIR/carrick-x86-cpl0"
+    },
+    {
+      "crate_name": "carrick-vmm-soft",
+      "file": "$OUT_DIR/carrick-x86-cpl0"
+    },
+    {
+      "crate_name": "carrick-vmm-soft",
+      "file": "$OUT_DIR/carrick-x86-cpl0-fixture"
+    },
+    {
+      "crate_name": "carrick-vmm-soft",
+      "file": "crates/carrick-cli/tests/fixtures/x86_process_entry.rs"
+    },
+    {
+      "crate_name": "carrick-x86-cpl0-host",
+      "file": "docs/design/arm-fork-stock-crossing.md"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": ".github/pull_request_template.md"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": ".github/workflows/ci.yml"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": ".github/workflows/kernel-runtime.yml"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "Cargo.lock"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "Cargo.toml"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "crates/carrick-el1-image/build.rs"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "crates/carrick-el1-image/frame_budget.rs"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "crates/carrick-el1-image/frame_budget_tests.rs"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "crates/carrick-el1-image/image_budget.rs"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "justfile"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "rust-toolchain.toml"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/ci/admit-job.sh"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/ci/build-template-debian.sh"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/ci/inputs/agent-tools.json"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/ci/inputs/codex-sdk-requirements.txt"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/ci/inputs/copilot-sdk-requirements.txt"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/ci/inputs/semgrep-requirements.txt"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/ci/runner-once.sh"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/lib/build-env.sh"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/lib/test-signed-body.sh"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/migrate/authority-attribute-allowlist.json"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/migrate/authority-macro-allowlist.json"
+    },
+    {
+      "crate_name": "carrick-xtask",
+      "file": "scripts/migrate/authority-vocabulary.json"
+    }
+  ],
+  "gate_host_unbuilt": [
+    "carrick-vmm-hvf"
+  ],
+  "gate_host_features": [
+    "syscall-shim",
+    "platform-linux"
   ]
 }

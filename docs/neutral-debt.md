@@ -6,23 +6,54 @@ remaining debt from growing while the cuts land. It runs inside
 `xtask lint-source`, which `just lint-domains-source` and the hosted
 `lint-domains` job run on every change.
 
-## What it counts
+## Two layers
 
-Per workspace crate, from source alone (`just xtask neutral-debt --list`):
+The check has two layers with different authority (director ruling on #3736,
+after two review rounds found seven evasions each in a hand-written parser).
+
+**Layer 1 is the hard boundary.** It reads only what Cargo and rustc resolve,
+so no spelling of a manifest or of Rust source can hide from it:
+
+| Family | Source | Counts |
+| --- | --- | --- |
+| `personality_edge` | `cargo metadata --all-features` | One per resolved (dependency, kind, target) from a crate onto a personality crate or a binder. All platforms, all features, dev and build, renames, `workspace = true`, `[patch]` and `[replace]` are already resolved. |
+| `personality_reach` | `cargo metadata` | One per resolved (dependency, kind, target) whose dependency is one of those, or ships one through its normal/build closure. A crate's dev edge onto itself adds none. |
+| `codegen_edge` | `cargo metadata` | One per edge onto a local (path or git) proc-macro, whose output no source census reads. |
+| `external_crate` | `cargo metadata` | One per edge onto a local package that is not a workspace member. |
+| `external_load` | the policy file, checked against dep-info | Each file a crate's compiled units read from outside the crate's own directory, listed in `external_loads`. |
+| `gate_host_unbuilt` | the policy file, checked against the build | Each crate the gate host cannot compile, listed in `gate_host_unbuilt`. |
+
+A neutral crate with no edge onto the personality cannot name it, so edges
+and reach are the boundary; the source families below only measure debt
+behind an edge that already exists.
+
+Loads come from the compiler. After the counters hold, the check runs
+`cargo check --workspace --all-targets --keep-going` and reads the `.d`
+dep-info rustc wrote for every unit, fresh or rebuilt: every file rustc read,
+whatever made it read it (`mod`, `#[path]`, `include!` under any alias, a
+symlink, a build script's `OUT_DIR`). Paths are resolved through symlinks,
+and a file in a crate nested inside another belongs to the nested one. Each
+file outside its reader's directory must be listed under `external_loads`
+(as a repository path, or `$OUT_DIR/<path>` for the crate's own build-script
+output). A crate that produced no unit must be listed under
+`gate_host_unbuilt`.
+
+**Layer 2 is a trend counter.** The source census still counts, per crate:
 
 | Family | Counts |
 | --- | --- |
-| `personality_edge` | Declared Cargo edges (normal, dev, build in either spelling, any target table, renamed or workspace-inherited) onto a personality crate or a binder. A binder sits above the kernel, so depending on one is depending on the personality. |
-| `personality_reach` | One per declared edge (by target and kind) that reaches a personality crate: directly, through a binder, or through the normal/build closure behind it. |
 | `personality_ref` | Source references to a personality crate, tests included: one per imported `use` leaf, one per other path mention, and one per use of every name the crate binds from a personality path. See [Names](#names). |
 | `backend_cfg` | Production backend selectors: each `target_arch`, backend- or ISA-named feature (raw strings decoded), backend-named custom cfg and macro metavariable inside a `cfg`, `cfg_attr` (applied attributes included) or `cfg!`; and each `target_arch` or backend feature written anywhere else, such as a macro argument a `#[cfg($p)]` applies. |
 | `backend_item` | Production items (`mod`, `fn`, types, constants) whose name, raw or not, carries an ISA or backend word (`x86`, `aarch64`, `a64`, `kvm`, `hvf`, `cpl0`, …). |
-| `external_path` | Code the crate compiles from outside the census: a `path` dependency that is not a workspace crate under `crates/`, and a `#[path]`, `cfg_attr` path or `include!` that leaves `crates/` or whose path is computed. The workspace root's `[workspace.dependencies]`, `[patch]` and `[replace]` count under `(workspace root)`. |
-| `personality_side`, `backend_side` | Membership of the exemption lists below. |
+| `external_path` | A `#[path]`, `cfg_attr` path or `include!` the parser sees leave `crates/`, or whose path is computed. Unlike dep-info, it also sees loads under a cfg the gate host does not enable. |
+
+A rise in a layer-2 counter still fails CI. A way around a layer-2 counter is
+a P1 follow-up, not a P0, because layer 1 already stops the structural leak.
+Known layer-2 gaps are tracked in the issue linked from #3736.
 
 ### Which files
 
-The census follows each crate's module tree from every Cargo target root
+Layer 2 follows each crate's module tree from every Cargo target root
 (`[lib]`, `[[bin]]`, the build script, tests, examples, benches; default or
 declared): `mod`, `#[path]`, a `cfg_attr`'s `path`, and literal `include!`,
 wherever they lead inside `crates/`. A file is counted for the crate that
@@ -31,8 +62,8 @@ production when a production root reaches it through code that is not proven
 test-only (`#[cfg(test)]` and other proven-false predicates). File and
 directory names exempt nothing. A file of the crate that no root reaches is
 production unless it is under the crate's `tests`, `examples` or `benches`.
-A declared target path outside `crates/`, and any symlinked source file or
-directory on the way to one, fail the check: the census follows no symlink.
+So every file of the crate's directory is counted, which covers every file
+dep-info names inside it; every file outside it is layer 1's.
 
 ### Names
 
@@ -46,14 +77,22 @@ every use of any of them reached by path (`crate::x`, `super::x`). A
 dependency's `pub use` of a personality path is the personality too:
 `dependency::reexport::Item` counts.
 
-`scripts/migrate/neutral-debt-policy.json` names the crates that are exempt:
-the personality and its clients, the crates that bind a personality to the
-kernel, and the ISA and backend crates. A crate that is not listed is neutral.
-An out-of-tree personality is recognised by name (`*personality*` in any
-letter case, except `carrick-personality-api`), and a crate so named counts
-as a member of the personality side, so adding one needs an admission too.
-A crate the base lists as a personality stays one for the comparison while it
-exists: dropping it from the list cannot drop the edges onto it.
+## Membership
+
+`scripts/migrate/neutral-debt-policy.json` puts every workspace member on
+exactly one list: `personality_crates` (the personality and its
+Linux-specific kernel crates), `personality_binders` (crates that bind a
+personality to the kernel), `backend_crates` (ISA and backend crates, exempt
+from the backend families only) or `neutral_crates`. A member on no list, a
+listed crate that is not a member, and a member named like a personality
+(`*personality*` in any letter case, except `carrick-personality-api`) that
+is not in `personality_crates` all fail the check.
+
+Any change of side is a recorded admission: joining any list but
+`neutral_crates`, leaving one, or moving between them, delisting included.
+The admission names the side the crate moves to (`personality_side`,
+`binder_side`, `backend_side` or `neutral_side`), with a ceiling of 1. A new
+crate may join `neutral_crates` without one, because that exempts nothing.
 
 The backend families are a mechanical proxy for backend-specific copies of
 neutral logic. They don't see a copy that lives in a backend crate under a
@@ -63,6 +102,10 @@ shared kernel modules still carry it in their names.
 
 ## What it does not see
 
+- Dep-info covers the gate host's build: Linux x86_64, default features,
+  all targets. A load under a cfg or feature that build does not enable is
+  unread by layer 1; layer 2's `external_path` still sees one that leaves
+  `crates/` (#3734 follow-up linked from #3736).
 - A glob import of a personality path (`use personality::mm::*`) counts once,
   whatever it brings in (#3756).
 - A macro defined in a backend crate that expands to a backend `cfg` is not
@@ -72,19 +115,17 @@ shared kernel modules still carry it in their names.
   personality path is counted wherever that file uses it, and a same-named
   unrelated item reached by path in the same crate also counts. This
   over-counts; it never under-counts a binding.
-- An out-of-tree personality whose name lacks `personality` must be listed in
-  `personality_crates`.
-- Only `crates/*` is scanned, so the check fails when the workspace lists a
-  member anywhere else, or when the workspace root is itself a package.
 - Counters are keyed by crate name. Renaming a crate, or moving debt from one
   neutral crate to another, reads as a rise and needs an admission.
 
 ## How it ratchets
 
 There is no ceilings file. The check counts the PR base from the base's own
-sources, with the head's scanner and policy, and compares. Every counter may
-only fall, so retired debt leaves no room to add it back, and a crate cannot
-leave the census by being added to an exemption list.
+sources and graph, with the head's scanner and policy, and compares. Every
+counter may only fall, so retired debt leaves no room to add it back. The
+policy's `external_loads` and `gate_host_unbuilt` are counted from each
+side's own policy file, so adding an entry is a rise. Membership is compared
+by change, as above.
 
 ## Admitting a rise
 
