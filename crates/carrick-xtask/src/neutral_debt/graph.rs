@@ -73,11 +73,9 @@ pub(super) struct Graph {
 fn cargo(root: &Path) -> Command {
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     command.current_dir(root);
-    // The tree's own lock file pins the graph; without one (a fixture
-    // workspace) Cargo resolves the path-only graph itself.
-    if root.join("Cargo.lock").is_file() {
-        command.arg("--locked");
-    }
+    // Not `--locked`: the lock file's freshness is the `--locked` build
+    // gates' to judge, and the graph is resolved from the manifests either
+    // way. A fixture workspace has no lock file at all.
     command
 }
 
@@ -108,11 +106,17 @@ impl Graph {
     }
 
     fn package(&self, id: &str) -> Option<&Package> {
-        self.metadata.packages.iter().find(|package| package.id == id)
+        self.metadata
+            .packages
+            .iter()
+            .find(|package| package.id == id)
     }
 
     fn is_member(&self, id: &str) -> bool {
-        self.metadata.workspace_members.iter().any(|member| member == id)
+        self.metadata
+            .workspace_members
+            .iter()
+            .any(|member| member == id)
     }
 
     /// Workspace member names.
@@ -122,6 +126,18 @@ impl Graph {
             .iter()
             .filter_map(|id| self.package(id))
             .map(|package| package.name.clone())
+            .collect()
+    }
+
+    /// Members whose directory is not `<root>/crates/<dir>`. Cargo makes a
+    /// path dependency inside the workspace root a member wherever it sits,
+    /// and the source census reads only `crates/`.
+    pub(super) fn members_outside_crates(&self) -> Vec<String> {
+        let crates = self.root.join("crates");
+        self.member_directories()
+            .into_iter()
+            .filter(|(_, directory)| directory.parent() != Some(crates.as_path()))
+            .map(|(name, directory)| format!("{name} ({})", directory.display()))
             .collect()
     }
 
@@ -156,7 +172,11 @@ impl Graph {
     /// A self edge (a crate's dev-dependency on itself for its test
     /// features) adds no reach: the crate is already counted as itself.
     pub(super) fn counts(&self, policy: &Policy) -> Counts {
-        let resolve = self.metadata.resolve.as_ref().expect("checked in Graph::of");
+        let resolve = self
+            .metadata
+            .resolve
+            .as_ref()
+            .expect("checked in Graph::of");
         let name_of = |id: &str| self.package(id).map(|package| package.name.as_str());
         let mut shipped: BTreeSet<&str> = BTreeSet::new();
         loop {
@@ -276,7 +296,10 @@ fn dep_info_paths(text: &str) -> Vec<String> {
 fn dep_info_of(artifact: &Path) -> Option<PathBuf> {
     let directory = artifact.parent()?;
     let stem = artifact.file_stem()?.to_str()?;
-    let stem = stem.strip_prefix("lib").filter(|_| artifact.extension().is_some()).unwrap_or(stem);
+    let stem = stem
+        .strip_prefix("lib")
+        .filter(|_| artifact.extension().is_some())
+        .unwrap_or(stem);
     let candidate = directory.join(format!("{stem}.d"));
     candidate.is_file().then_some(candidate)
 }

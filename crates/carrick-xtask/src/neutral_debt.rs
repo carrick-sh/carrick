@@ -210,7 +210,11 @@ impl Policy {
         {
             return Err("neutral debt policy lists a load or an unbuilt crate twice".to_owned());
         }
-        if policy.personality_crates.iter().any(|name| name == NEUTRAL_API) {
+        if policy
+            .personality_crates
+            .iter()
+            .any(|name| name == NEUTRAL_API)
+        {
             return Err("the neutral API crate cannot be a personality".to_owned());
         }
         Ok(policy)
@@ -274,8 +278,14 @@ impl Policy {
                 problems.push(format!("  {name} is listed but is not a workspace member"));
             }
         }
-        for name in self.gate_host_unbuilt.iter().filter(|name| !members.contains(*name)) {
-            problems.push(format!("  {name} is listed as unbuilt but is not a workspace member"));
+        for name in self
+            .gate_host_unbuilt
+            .iter()
+            .filter(|name| !members.contains(*name))
+        {
+            problems.push(format!(
+                "  {name} is listed as unbuilt but is not a workspace member"
+            ));
         }
         if problems.is_empty() {
             return Ok(());
@@ -449,10 +459,7 @@ fn target_roots(directory: &Path, manifest: &toml::Table) -> Result<Vec<(PathBuf
     Ok(roots)
 }
 
-fn read_manifest(
-    path: &Path,
-    workspace: Option<&toml::Table>,
-) -> Result<Option<Manifest>, String> {
+fn read_manifest(path: &Path, workspace: Option<&toml::Table>) -> Result<Option<Manifest>, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let manifest: toml::Table =
         toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -1505,7 +1512,9 @@ fn check_loads(loads: &graph::Loads, policy: &Policy) -> Result<(), String> {
             .unbuilt
             .iter()
             .filter(|name| !policy.gate_host_unbuilt.contains(name))
-            .map(|name| format!("  {name} did not build on the gate host, so its loads are unread")),
+            .map(|name| {
+                format!("  {name} did not build on the gate host, so its loads are unread")
+            }),
     );
     if problems.is_empty() {
         return Ok(());
@@ -1616,6 +1625,13 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
         crate::authority_debt::comparison_base(root, base).map_err(|error| error.to_string())?;
     let policy = head_policy(root)?;
     let graph = graph::Graph::of(root)?;
+    let outside = graph.members_outside_crates();
+    if !outside.is_empty() {
+        return Err(format!(
+            "neutral debt: workspace members outside crates/ are not counted by the source census: {}",
+            outside.join(", ")
+        ));
+    }
     policy.classify(&graph.members())?;
     let moves = DebtMoves::load(root)?;
     let mut listed = BTreeSet::new();
@@ -1662,7 +1678,13 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
         println!("neutral debt delta: no base provided; delta ratchet not applicable");
     }
     // The compiler's own account of what it read, last: it compiles the
-    // workspace, so it runs only once the counters hold.
+    // workspace, so it runs only once the counters hold. `=0` is the opt-out
+    // for the tests that drive the counters on a copy of the real tree.
+    if std::env::var("CARRICK_NEUTRAL_DEBT_LOADS").as_deref() == Ok("0") {
+        println!("neutral debt: compiler loads not checked (CARRICK_NEUTRAL_DEBT_LOADS=0)");
+        println!("neutral debt: {}", totals(&head));
+        return Ok(());
+    }
     check_loads(
         &graph::loads(root, &graph, &policy.gate_host_features)?,
         &policy,
