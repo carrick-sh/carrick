@@ -97,6 +97,15 @@ runs both of a soft carrier's vCPUs through `SoftRunner::run` in turn: a read
 includes the 40 blocks its own chain retired, and every block the other vCPU
 retired before it stopped.
 
+`carrick-vmm-soft::soft_siblings::two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read`
+runs two guest threads on the production worker path, each on its own soft
+vCPU and host thread through `SoftRunner::run`. They take strict turns reading
+`RDTSC` over 400 reads, and the turn passes in a few blocks, so a reader's
+sibling is mid-chain with unpublished blocks. The carrier's counter steps 2^20
+ticks a block, so the block floor, not host time, decides the reads (the
+guest fails unless it decides at least half). No read is below the sibling's
+earlier one.
+
 `carrick-cli::x86_kvm_run::mounted_static_x86_clock_monotonic_holds_across_two_threads`
 runs two live guest threads taking strict turns on
 `clock_gettime(CLOCK_MONOTONIC)` through the production CLI on KVM and on the

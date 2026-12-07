@@ -488,6 +488,37 @@ fn two_threads_observe_monotonic_clock_through_chained_code() {
     assert_eq!(stdout, b"ok");
 }
 
+/// #3703 on the production worker path with both vCPUs live: two guest
+/// threads, each on its own soft vCPU and host thread through
+/// `SoftRunner::run`, take strict turns reading `RDTSC`. The turn passes in a
+/// few blocks, so the sibling of every reader is mid-chain with blocks it has
+/// not published. The carrier's counter steps 2^20 ticks a block, far ahead
+/// of host time, so the reads are the block floor's (the guest exits 90
+/// unless at least half are). No read may be below the sibling's earlier
+/// read (exit 98) or the thread's own (exit 97).
+#[test]
+fn two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read() {
+    if run_with_two_exposed_cpus(
+        "two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read",
+    ) {
+        return;
+    }
+    // Must match FLOOR_TICKS in the fixture.
+    const FLOOR_TICKS: u64 = 1 << 20;
+    let (exit_code, stdout) = run_production_c_fixture_on(
+        "tests/fixtures/soft_two_threads_counter_turns.c",
+        &["-nostdlib"],
+        std::num::NonZeroU64::new(FLOOR_TICKS),
+    );
+    assert_eq!(
+        exit_code,
+        Some(7),
+        "98: a read below the sibling's earlier read; 97: below the thread's own; \
+         90: host time, not the block floor, decided most reads"
+    );
+    assert_eq!(stdout, b"ok");
+}
+
 #[test]
 fn peer_code_write_invalidates_cached_instruction_and_executes_new_bytes() {
     if run_with_two_exposed_cpus(
@@ -609,11 +640,29 @@ fn run_production_c_fixture(rel_source: &str) -> (Option<i32>, Vec<u8>) {
 }
 
 fn run_production_c_fixture_with(rel_source: &str, flags: &[&str]) -> (Option<i32>, Vec<u8>) {
-    let run = run_production_c_fixture_diag(rel_source, flags);
+    run_production_c_fixture_on(rel_source, flags, None)
+}
+
+/// `floor_ticks` moves the carrier's vCPUs to a counter with that block floor
+/// before the worker hand-off.
+fn run_production_c_fixture_on(
+    rel_source: &str,
+    flags: &[&str],
+    floor_ticks: Option<std::num::NonZeroU64>,
+) -> (Option<i32>, Vec<u8>) {
+    let run = run_production_c_fixture_diag_on(rel_source, flags, floor_ticks);
     (run.exit_code, run.stdout)
 }
 
 fn run_production_c_fixture_diag(rel_source: &str, flags: &[&str]) -> FixtureRun {
+    run_production_c_fixture_diag_on(rel_source, flags, None)
+}
+
+fn run_production_c_fixture_diag_on(
+    rel_source: &str,
+    flags: &[&str],
+    floor_ticks: Option<std::num::NonZeroU64>,
+) -> FixtureRun {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_source);
     // The flags are part of the name: tests of one source run in parallel.
     let output = std::path::Path::new(env!("OUT_DIR")).join(format!(
@@ -630,6 +679,9 @@ fn run_production_c_fixture_diag(rel_source: &str, flags: &[&str]) -> FixtureRun
     let reporter = carrick_kernel::compat::CompatReporter::default();
     let root = dispatcher.capture_one_task_context().expect("issued root");
     let mut carrier = boot_initial_mm(&elf, &dispatcher, &root).expect("initial MM");
+    if let Some(ticks) = floor_ticks {
+        carrier.set_execution_clock(ticks, MAX_BLOCKS);
+    }
     let ram = Arc::clone(carrier.custody().ram());
     let first_block_log = carrier.record_first_user_blocks();
     let cpu_count = Cpl0BootCarrier::cpu_count(&carrier);
