@@ -500,7 +500,7 @@ impl SoftCarrier {
                 .context_mut()
                 .lapic_mut()
                 .attach_cluster(vm.cluster());
-            let peer_slot = carrick_guest_arch::CpuId::new(index);
+            let peer_slot = carrick_guest_arch::CpuId::new(u32::from(apic_id));
             let peer_state = BootCpuState::new(
                 plan.entry,
                 &boot,
@@ -577,7 +577,9 @@ impl SoftCarrier {
                 return Err(fail("invalid APIC slot publication"));
             }
             for (index, peer) in peer_machines.iter().enumerate() {
-                let peer_slot = carrick_guest_arch::CpuId::new(index + 1);
+                let peer_slot = u32::try_from(index + 1)
+                    .map(carrick_guest_arch::CpuId::new)
+                    .map_err(|_| fail("soft peer CPU slot"))?;
                 if !routes.publish(peer_slot, PublishedApicId(peer.context().lapic().apic_id())) {
                     return Err(fail("invalid APIC slot publication"));
                 }
@@ -757,7 +759,9 @@ impl SoftCarrier {
             maintenance_root: self.custody.maintenance_root(),
         };
         let first_run = run(0);
-        let peer_runs: Vec<_> = (1..=self.peers.len()).map(run).collect();
+        let peer_count =
+            u32::try_from(self.peers.len()).map_err(|_| fail("soft peer CPU count"))?;
+        let peer_runs: Vec<_> = (1..=peer_count).map(run).collect();
         let maintenance_root = self
             .custody
             .maintenance_root()
