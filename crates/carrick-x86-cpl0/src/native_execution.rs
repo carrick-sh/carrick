@@ -115,7 +115,11 @@ pub fn schedule(slot: SlotId) -> ! {
                 || source.zone.install_space(slot, mm_raw).is_some(),
             ) {
                 GatedSwitchIn::Ready(result) => result,
-                GatedSwitchIn::Parked => continue 'schedule,
+                GatedSwitchIn::Parked => {
+                    #[cfg(feature = "test-support")]
+                    crate::test_support::observe_gate_refused_park(source, state.address.root);
+                    continue 'schedule;
+                }
                 GatedSwitchIn::Refused(_unsettled) => fatal_boot!(),
             };
             settle_current_work(current);

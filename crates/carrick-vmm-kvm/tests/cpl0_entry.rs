@@ -5915,7 +5915,9 @@ die:
 /// The injected gate is lowered through the MM's release venue once the
 /// refused record parks on it, or once a scheduler pass finds it requeued
 /// (a poll, counted). Busy once, then success: the census must show both
-/// raises, both parks, and no poll.
+/// raises, both parks, and no poll. Neither refusal may vacate the slot's
+/// word while CR3 still stands on the refused MM's root (#3249): that
+/// vacancy is the absence proof the host retires a child root's binding on.
 #[test]
 fn production_schedule_gate_refusal_parks_and_resumes_the_woken_wait() {
     let asm = r#"
@@ -6018,7 +6020,7 @@ census:
     jne fail_worker
     mov $-444, %rax /* INJECT_GATE_CENSUS */
     syscall
-    /* raises = 2, polls = 0, parks = 2 */
+    /* vacant-under-root = 0, raises = 2, polls = 0, parks = 2 */
     movabs $0x0000000200000002, %rdx
     cmp %rdx, %rax
     jne fail_census
@@ -6112,6 +6114,14 @@ fail_futex_result:  mov $87, %edi; jmp die
 fail_join_timeout:  mov $88, %edi; jmp die
 fail_worker:        mov $89, %edi; jmp die
 fail_census:
+    /* 120 + n: n refused switch-ins vacated the slot's word while CR3
+     * still stood on the refused MM's root (#3249). */
+    mov %rax, %rdx
+    shr $48, %rdx
+    jz 1f
+    lea 120(%rdx), %edi
+    jmp die
+1:
     /* 100 + polls: a requeued (polling) refusal is 101 or 102. */
     shr $16, %rax
     and $0xffff, %eax
@@ -6130,8 +6140,9 @@ die:
         outcome.run.exit_code,
         7,
         "a gate-refused switch-in must park on the gate's release and resume \
-         its woken wait (exit 101/102: it polled the gate instead; 128 and \
-         up: the worker's bounded wait for it ran out): {}",
+         its woken wait (exit 101/102: it polled the gate instead; 121/122: \
+         it vacated the slot's word with CR3 still on the MM's root, #3249; \
+         128 and up: the worker's bounded wait for it ran out): {}",
         String::from_utf8_lossy(&outcome.run.stderr)
     );
     assert_eq!(outcome.run.terminating_signal, None);
