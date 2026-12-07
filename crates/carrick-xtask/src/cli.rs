@@ -226,6 +226,20 @@ pub enum Commands {
     },
 
     #[command(
+        name = "neutral-debt",
+        about = "Ratchet personality and backend debt in neutral crates (#3734)"
+    )]
+    NeutralDebt {
+        #[arg(long, help = "Print every nonzero counter as `family crate count`")]
+        list: bool,
+        #[arg(
+            long,
+            help = "Actual change-range base; defaults to CARRICK_AUTHORITY_BASE"
+        )]
+        base: Option<String>,
+    },
+
+    #[command(
         name = "terminal-custody",
         about = "Ratchet neutral terminal decision ownership"
     )]
@@ -850,6 +864,23 @@ where
                     .map_err(CliError::Impact)
             }
         }
+        Commands::NeutralDebt { list, base } => {
+            let info = resolve_repo_info(cli.root.as_deref())?;
+            if list {
+                for line in
+                    crate::neutral_debt::list(&info.repository_root).map_err(CliError::Impact)?
+                {
+                    writeln!(writer, "{line}").map_err(|source| CliError::Io {
+                        path: PathBuf::from("stdout"),
+                        source,
+                    })?;
+                }
+                Ok(())
+            } else {
+                crate::neutral_debt::check(&info.repository_root, base.as_deref())
+                    .map_err(CliError::Impact)
+            }
+        }
         Commands::TerminalCustody { list, base } => {
             let info = resolve_repo_info(cli.root.as_deref())?;
             if list {
@@ -890,9 +921,10 @@ where
 }
 
 fn run_lint_source<W: Write>(root: Option<PathBuf>, writer: &mut W) -> Result<(), CliError> {
-    let checks: [&[&str]; 9] = [
+    let checks: [&[&str]; 10] = [
         &["workflow-patches"],
         &["terminal-custody"],
+        &["neutral-debt"],
         &["copyout-debt"],
         &["guest-copy-debt"],
         &["test-lanes", "check"],

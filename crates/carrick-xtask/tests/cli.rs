@@ -359,6 +359,7 @@ fn lint_source_reports_later_checks_after_a_ratchet_failure() {
         [
             "lint-source: workflow-patches: ok",
             "lint-source: terminal-custody: FAIL",
+            "lint-source: neutral-debt: ok",
             "lint-source: copyout-debt: ok",
             "lint-source: guest-copy-debt: ok",
             "lint-source: test-lanes check: ok",
