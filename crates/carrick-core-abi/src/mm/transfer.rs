@@ -26,7 +26,11 @@ pub struct El1MmHandle {
 impl El1MmHandle {
     /// # Safety
     /// Mint only while borrowing the production owner's admitted root, or from
-    /// the exact completed EL1 bind service under its borrowed TTBR0 admission.
+    /// the exact completed EL1 bind service under its borrowed TTBR0 admission,
+    /// or (#3708) while borrowing the live release source of a closed,
+    /// never-published fork child, to name that child's owner waits. Such a
+    /// handle names no admitted root: every root operation re-checks admission
+    /// and refuses it as stale.
     pub unsafe fn from_admitted_owner(
         carrier: NonZeroU64,
         mm: ReservationMm,

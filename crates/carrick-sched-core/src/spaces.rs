@@ -1849,17 +1849,44 @@ impl AddressSpaces {
         owner: EditorHolder,
         venue: Option<SpaceReleaseVenue<'a, C>>,
     ) -> Option<ClosedChildEditor<'a, C>> {
+        self.try_begin_closed_child_edit_cause_with_venue(index, key, owner, venue)
+            .ok()
+    }
+
+    /// [`Self::try_begin_closed_child_edit_with_venue`], naming its refusal
+    /// from the exact admission observation (#3708). Only the editor word
+    /// held by another holder is contention ([`EditAdmissionRefusal::Editor`],
+    /// ended by that holder's `Editor` release on this child's own source);
+    /// every other refusal (a foreign venue, a missing release source, a
+    /// reused key, an opened gate or an unrooted space) is
+    /// [`EditAdmissionRefusal::Stale`], which no release ends.
+    pub fn try_begin_closed_child_edit_cause_with_venue<
+        'a,
+        C: Copy + Send + Sync + zerocopy::FromZeros,
+    >(
+        &'a self,
+        index: SpaceIndex,
+        key: u64,
+        owner: EditorHolder,
+        venue: Option<SpaceReleaseVenue<'a, C>>,
+    ) -> Result<ClosedChildEditor<'a, C>, EditAdmissionRefusal> {
         let entry = self.entry(index);
         assert!(
             !entry.notifications.attached() || venue.is_some(),
             "admitted closed child requires release venue"
         );
         if venue.is_some_and(|v| !core::ptr::eq(&v.zone.spaces, self)) {
-            return None;
+            return Err(EditAdmissionRefusal::Stale);
         }
         let release = if entry.notifications.attached() {
-            let venue = venue?;
-            Some((venue, venue.zone.editor_notification(index, key)?))
+            let venue = venue.ok_or(EditAdmissionRefusal::Stale)?;
+            Some((
+                venue,
+                venue
+                    .zone
+                    .editor_notification(index, key)
+                    .ok_or(EditAdmissionRefusal::Stale)?,
+            ))
         } else {
             None
         };
@@ -1871,7 +1898,7 @@ impl AddressSpaces {
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             )
-            .ok()?;
+            .map_err(|_| EditAdmissionRefusal::Editor)?;
         let editor = SpaceEditor {
             entry,
             owner,
@@ -1885,16 +1912,16 @@ impl AddressSpaces {
             || entry.key.load(Ordering::SeqCst) != key
             || entry.gate.load(Ordering::SeqCst) != GATE_CLOSED
         {
-            return None;
+            return Err(EditAdmissionRefusal::Stale);
         }
         let ttbr0 = entry.ttbr0.load(Ordering::Acquire);
         let ttbr1 = entry.ttbr1.load(Ordering::Acquire);
         // Match ordinary grant authentication: a single-root address space
         // has no secondary root, but retains its admitted primary root.
         if ttbr0 == 0 {
-            return None;
+            return Err(EditAdmissionRefusal::Stale);
         }
-        Some(ClosedChildEditor {
+        Ok(ClosedChildEditor {
             editor,
             grant: SpaceGrant {
                 index,
