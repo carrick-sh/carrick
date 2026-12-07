@@ -1,4 +1,10 @@
-// Minimal two-thread witness for soft x86 sibling vCPU execution (#3386).
+// Cross-CPU code-generation invalidation witness for soft x86 sibling vCPUs
+// (#3386, #3746).
+//
+// Parent caches the translation of `code_page` on vCPU 0, then keeps its vCPU
+// live across a user-mode rendezvous while the child executes on the sibling
+// vCPU and overwrites `code_page[1]` so vCPU 0 cannot park in futex(WAIT) and
+// steal the child off vCPU 1's run queue.
 
 static long sc(long n, long a, long b, long c, long d, long e, long f) {
     register long r10 __asm__("r10") = d;
@@ -18,13 +24,21 @@ static unsigned int current_apic_id(void) {
     return (ebx >> 24) & 0xffu;
 }
 
+static int child_entered = 0;
+static int parent_ack = 0;
+static int child_wrote = 0;
 static int done_flag = 0;
 static unsigned int child_apic_plus1 = 0;
 static volatile unsigned char *code_page = 0;
 
 static void child_entry(void) {
+    __atomic_store_n(&child_entered, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&parent_ack, __ATOMIC_ACQUIRE) == 0) {
+        (void)current_apic_id();
+    }
     __atomic_store_n(&child_apic_plus1, current_apic_id() + 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&code_page[1], 9, __ATOMIC_RELEASE);
+    __atomic_store_n(&child_wrote, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&done_flag, 1, __ATOMIC_RELEASE);
     sc(202, (long)&done_flag, 129, 1, 0, 0, 0);
     sc(60, 0, 0, 0, 0, 0, 0);
@@ -61,14 +75,22 @@ void _start(void) {
         : "D"(flags), "S"(sp), "r"(fn)
         : "rcx", "rdx", "r8", "r10", "r11", "memory");
     if (tid < 0) sc(231, 92, 0, 0, 0, 0, 0);
-    while (__atomic_load_n(&done_flag, __ATOMIC_ACQUIRE) == 0) {
-        long rc = sc(202, (long)&done_flag, 128, 0, 0, 0, 0);
-        if (rc != 0 && rc != -11) sc(231, 94, 0, 0, 0, 0, 0);
+    while (__atomic_load_n(&child_entered, __ATOMIC_ACQUIRE) == 0) {
+        (void)current_apic_id();
+    }
+    if (current_apic_id() != parent_apic) sc(231, 96, 0, 0, 0, 0, 0);
+    __atomic_store_n(&parent_ack, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&child_wrote, __ATOMIC_ACQUIRE) == 0) {
+        (void)current_apic_id();
     }
     unsigned int cap = __atomic_load_n(&child_apic_plus1, __ATOMIC_ACQUIRE);
     if (cap == 0 || (cap - 1u) == parent_apic) sc(231, 95, 0, 0, 0, 0, 0);
     if (current_apic_id() != parent_apic) sc(231, 96, 0, 0, 0, 0, 0);
     if (jit_fn() != 9) sc(231, 93, 0, 0, 0, 0, 0);
+    while (__atomic_load_n(&done_flag, __ATOMIC_ACQUIRE) == 0) {
+        long rc = sc(202, (long)&done_flag, 128, 0, 0, 0, 0);
+        if (rc != 0 && rc != -11) sc(231, 94, 0, 0, 0, 0, 0);
+    }
     sc(1, 1, (long)"ok", 2, 0, 0, 0);
     sc(231, 7, 0, 0, 0, 0, 0);
 }
