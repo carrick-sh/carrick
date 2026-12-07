@@ -5412,6 +5412,7 @@ fn an_exec_with_a_contended_owed_fork_abort_enrols_on_editor_and_adopts_successo
 }
 
 /// Which release an exec's owed fork abort meets held (#3250, #3708).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwedAbortHold {
     /// A peer vCPU still holds the parent MM's `SpaceEditor` (#3250).
@@ -5445,6 +5446,7 @@ fn an_exec_whose_owed_abort_meets_the_held_closed_child_root_enrols_and_adopts_s
     exec_with_an_owed_fork_abort_enrols_on_the_holders_release(OwedAbortHold::ClosedChildRoot);
 }
 
+#[cfg(test)]
 #[allow(clippy::disallowed_methods)] // VM-free peer lane holding the closed child.
 fn exec_with_an_owed_fork_abort_enrols_on_the_holders_release(hold: OwedAbortHold) {
     use carrick_core_abi::service::{
