@@ -1682,6 +1682,18 @@ fn the_compiler_reads_every_load_from_outside_the_crate() {
         },
         &[sneaky],
     );
+    // Every target is compiled: a test target's load is read too.
+    refused(
+        "integration test",
+        |fixture| {
+            fixture.write("extra/sneaky.rs", SNEAKY);
+            fixture.write(
+                "crates/carrick-neutral/tests/escape.rs",
+                "#[path = \"../../../extra/sneaky.rs\"]\nmod sneaky;\n#[test]\nfn t() { sneaky::sneaky(); }\n",
+            );
+        },
+        &[sneaky],
+    );
     // A build script's output is outside the crate too.
     refused(
         "build script output",
