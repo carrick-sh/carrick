@@ -4,24 +4,17 @@
  * NATIVE_CHILD_RETIRE on the other guest CPU. The held doorbell then rings
  * from the retired root, which the host must still authenticate.
  * The child's two members contend for a CPL0 test-support hold that arms
- * only on one guest CPU (HOLD_ON_CPU0 or HOLD_ON_CPU1): whichever member
- * runs there arms it and parks in a futex wait, where the hold keeps it;
- * the other exits the group once the park is held. The retirement thus
- * crosses on the other CPU: CPU 1's idle-peer service, or CPU 0's loaded
- * lease. The root reaps the child and checks its status (5) and that the
+ * only on guest CPU 0, the loaded lease: whichever member runs there arms
+ * it and parks in a futex wait, where the hold keeps it; the other exits
+ * the group once the park is held, so the retirement crosses through
+ * CPU 1's idle-peer service. The root reaps the child and checks its status (5) and that the
  * retirement released the hold (state 3).
  * Exit 0: served. 91: a syscall failed. 94: no member armed the hold.
  * 100 + the child's exit status, or 200 + its terminating signal.
  * 70 + the hold's state when the retirement did not release it.
  */
 #define INJECT_SETTLE_PAST_RETIRE_STATE 0xfffffffffffffe76
-#if defined(HOLD_ON_CPU0)
 #define INJECT_HOLD 0xfffffffffffffe77
-#elif defined(HOLD_ON_CPU1)
-#define INJECT_HOLD 0xfffffffffffffe78
-#else
-#error "HOLD_ON_CPU0 or HOLD_ON_CPU1"
-#endif
 #define HOLD_ARMED_HERE 0
 #define HOLD_HELD 2
 #define HOLD_RELEASED 3

@@ -233,11 +233,11 @@ fn fork_child_worker_abort_retires_parked_leader() {
     );
 }
 
-/// #3249: run `native_settle_past_retire.S` with the hold armed on one
-/// guest CPU, on the test-support CPL0 image, in a bounded child process.
+/// #3249: run `native_settle_past_retire.S` with the hold armed on guest
+/// CPU 0, on the test-support CPL0 image, in a bounded child process.
 /// The fixture's exit code names any failure; 0 means the held settle
 /// doorbell crossed from the retired child root and was served.
-fn settle_past_retire(cpu_flag: &str, test: &str) {
+fn settle_past_retire(test: &str) {
     if std::env::var_os("CARRICK_GROUP_EXIT_CHILD").is_none() {
         let output = std::process::Command::new("timeout")
             .args(["--signal=KILL", "60"])
@@ -255,7 +255,7 @@ fn settle_past_retire(cpu_flag: &str, test: &str) {
         );
         return;
     }
-    let elf = kvm_pool_fixture::assemble_fixture("native_settle_past_retire.S", &[cpu_flag]);
+    let elf = kvm_pool_fixture::assemble_fixture("native_settle_past_retire.S", &[]);
     let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
     let outcome = kvm_pool_fixture::try_run_instrumented_program_with_dispatcher(
         &program,
@@ -273,21 +273,10 @@ fn settle_past_retire(cpu_flag: &str, test: &str) {
 
 /// The parked member is held on CPU 0 (the loaded lease) while its
 /// sibling's `exit_group` crosses the retirement through CPU 1's idle-peer
-/// service.
+/// service. (Held on CPU 1 instead, the idle peer's doorbell is served
+/// without a loaded lease, so no CR3 binding is checked: the loaded-lease
+/// retire site races a held CPU only with three or more CPUs, #3690.)
 #[test]
 fn settle_doorbell_on_cpu0_after_idle_peer_child_retire_is_served() {
-    settle_past_retire(
-        "-DHOLD_ON_CPU0",
-        "settle_doorbell_on_cpu0_after_idle_peer_child_retire_is_served",
-    );
-}
-
-/// The parked member is held on CPU 1 (the idle peer) while its sibling's
-/// `exit_group` crosses the retirement through CPU 0's loaded lease.
-#[test]
-fn settle_doorbell_on_cpu1_after_loaded_child_retire_is_served() {
-    settle_past_retire(
-        "-DHOLD_ON_CPU1",
-        "settle_doorbell_on_cpu1_after_loaded_child_retire_is_served",
-    );
+    settle_past_retire("settle_doorbell_on_cpu0_after_idle_peer_child_retire_is_served");
 }
