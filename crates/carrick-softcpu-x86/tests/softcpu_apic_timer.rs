@@ -2351,10 +2351,37 @@ fn running_vcpu_folds_block_ticks_into_the_shared_floor_in_batches() {
     );
 }
 
+/// The contract's monotonic half, in a fixed order: two live vCPUs take turns
+/// reading the counter in chained launches. One retires 21 blocks before each
+/// read and the other 2, so a read that returned blocks the reader had not
+/// published would be ahead of its sibling's next read.
+#[test]
+fn a_counter_read_is_never_below_a_siblings_earlier_read() {
+    let clock = shared_floor_clock();
+    let (mut slow, _, _) = setup_apic_machine(0, &spin_then_rdtsc_loop(21));
+    slow.set_shared_block_tsc_clock(Arc::clone(&clock));
+    let (mut fast, _, _) = setup_apic_machine(1, &spin_then_rdtsc_loop(2));
+    fast.set_shared_block_tsc_clock(Arc::clone(&clock));
+    let mut slow = slow.running();
+    let mut fast = fast.running();
+    let mut last = 0u64;
+    for round in 0..12 {
+        for (name, session) in [("21-block", &mut slow), ("2-block", &mut fast)] {
+            let now = guest_rdtsc(session);
+            assert!(
+                now >= last,
+                "round {round}: the {name} vCPU read {now:#x} after its sibling read {last:#x}"
+            );
+            last = now;
+        }
+    }
+    assert!(last >= 12 * 23 * FLOOR_TICKS_PER_BLOCK);
+}
+
 /// The contract's monotonic half, from two live vCPUs on two host threads:
 /// a guest `RDTSC` on either vCPU is never below one the other vCPU already
-/// returned. The vCPUs retire different block counts per read, so a read that
-/// counted blocks its sibling can't see would run ahead of the sibling's next.
+/// returned. This is the concurrent run of the property; the fixed-order
+/// witness above is the one that fails every time the property is broken.
 #[test]
 fn guest_tsc_reads_stay_monotonic_across_two_running_vcpus() {
     let clock = shared_floor_clock();
