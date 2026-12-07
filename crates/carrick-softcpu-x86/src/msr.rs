@@ -294,6 +294,22 @@ impl MsrFile {
         self.tsc_base.wrapping_add(delta)
     }
 
+    /// Sample the guest TSC for this vCPU's own timer poll (see [`TscClock::poll_tsc`]).
+    #[must_use]
+    pub(crate) fn poll_tsc(&self, tsc_hz: u64) -> u64 {
+        match self.clock.as_ref() {
+            Some(clock) => self.tsc_base.wrapping_add(clock.poll_tsc(tsc_hz)),
+            None => self.read_tsc(tsc_hz),
+        }
+    }
+
+    /// Publish the block progress the timer poll's sample counted.
+    pub(crate) fn settle_blocks(&self) {
+        if let Some(clock) = self.clock.as_ref() {
+            clock.settle_blocks();
+        }
+    }
+
     /// Synchronize hardware-owned `IA32_EFER.LMA` (`LME && CR0.PG`) after a `CR0` write.
     pub(crate) fn sync_lma(&mut self, cr0: u64) {
         let lma = if (self.efer & EFER_LME) != 0 && (cr0 & (1 << 31)) != 0 {
