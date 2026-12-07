@@ -1788,6 +1788,85 @@ mod tests {
         );
     }
 
+    /// The neutral `block_forward` parks the lease and retains the stopped
+    /// frame with its request, so the resume completes the same call; a
+    /// second park while one forward is retained is refused.
+    #[test]
+    fn block_forward_retains_the_stopped_frame_for_its_resume() {
+        use crate::vcpu_loop::executor::carrier::forward::RetainedForward;
+        let _signal_guard =
+            crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(
+                "block_forward_retains_the_stopped_frame_for_its_resume",
+            );
+        let (kernel, context) = bootstrap(14_002);
+        let state = make_x86_state(&context);
+        let binding = make_x86_binding(&context, &state);
+        let scheduler = Arc::new(Scheduler::new(kernel));
+        context
+            .thread()
+            .publish_initial_task_state(state)
+            .expect("publish initial state");
+        let lease = context
+            .thread()
+            .claim_runnable(
+                ExecutorId::for_transitional_thread(ThreadId::synthetic_for_tests(42))
+                    .expect("transitional executor"),
+            )
+            .expect("claim running lease");
+        let reject_descendant = |_, _| {
+            Err(TrapError::Hypervisor(
+                "test publishes no descendants".to_owned(),
+            ))
+        };
+        let mut submission = ExecutorSubmissionContext {
+            registration: None,
+            scheduler: &scheduler,
+            publish_test_descendant: &reject_descendant,
+            current: None,
+            authority: ExecutionLeaseAuthoritySlot::from(Some(lease)),
+            exec_replacement: None,
+        };
+        let wait = || DispatchOutcome::WaitOnFds {
+            fds: WaitFds::empty(),
+            timeout: None,
+            sig_mask: WaitSigMask::NONE,
+            completion: FdWaitCompletion::Fd { on_timeout: 0 },
+        };
+        let slot = RetainedForwardSlot::<u64, ()>::default();
+        let frame = 0xa5a5_0000_0000_0001_u64;
+        let exit = block_forward(
+            &context,
+            binding.futex(),
+            &slot,
+            &mut submission,
+            ForwardRequest::Syscall(SyscallRequest::new(0x7_0048, SyscallArgs::new([0; 6]))),
+            wait(),
+            Some(frame),
+        )
+        .expect("block_forward");
+        assert!(matches!(exit, ExecutorExit::BlockedContinuation { .. }));
+        let retained = slot.take().expect("the stopped frame is retained");
+        assert_eq!(retained.frame, frame);
+        assert_eq!(
+            retained
+                .request
+                .syscall()
+                .expect("a syscall request")
+                .number
+                .0,
+            0x7_0048
+        );
+        slot.retain(retained).expect("retain again");
+        assert!(
+            slot.retain(RetainedForward {
+                frame: 0x5a5a_0000_0000_0002,
+                request: ForwardRequest::HostReadiness(()),
+            })
+            .is_err(),
+            "one retained forward per task"
+        );
+        assert_eq!(slot.take().expect("first frame").frame, frame);
+    }
     #[test]
     fn kvm_block_forward_ppoll_host_readiness_installs_temporary_signal_mask_and_binds_futex() {
         let _signal_guard =
