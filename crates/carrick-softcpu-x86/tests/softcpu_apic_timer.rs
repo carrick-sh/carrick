@@ -2236,7 +2236,7 @@ fn evaluate_block_clock(scale: u64, held_blocks: u64, quantum_writes: u64) {
         &[ContractObservation {
             contract_id: ContractId::new(BLOCK_CLOCK_CONTRACT).unwrap(),
             layer: ExecutionLayer::VmFree,
-            implementation_revision: "softcpu-block-clock-lanes".into(),
+            implementation_revision: "softcpu-block-clock-flush-before-read".into(),
             fixture_identity: contract.fixture.clone(),
             scale,
             semantic_assertions: vec![SemanticAssertion::pass(
@@ -2486,7 +2486,7 @@ fn chained_launch_keeps_the_shared_floor_inside_the_registry_budgets() {
     assert!(max_held <= held_blocks_budget());
     assert!(max_writes <= quantum_writes_budget());
     assert_eq!(
-        clock.lane_skew_budget_ticks(),
+        clock.block_skew_budget_ticks(),
         held_blocks_budget() * FLOOR_TICKS_PER_BLOCK
     );
 }

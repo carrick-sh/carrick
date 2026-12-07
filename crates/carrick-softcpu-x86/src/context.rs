@@ -845,7 +845,7 @@ impl SoftCpuContext {
             .poll_timer(hw_enabled, now, self.msrs.tsc_deadline_mut());
         if fired {
             // No sibling may read the counter below a timer that has fired.
-            self.msrs.settle_blocks();
+            self.msrs.publish_blocks();
         }
         self.cr8 = u64::from(self.lapic.cr8());
         fired
