@@ -1,3 +1,7 @@
+# #3615: only new copy-up witnesses (bound under kernel.native.host-file-
+# venue and kernel.native.namespace-mutation) are added to
+# native_files.rs. This contract's expectations, bindings and budgets are
+# unchanged.
 # #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The host fixture edits select two prepared
 # exec replies. Owner waits retain the existing release and rerun bindings.

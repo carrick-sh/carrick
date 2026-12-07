@@ -8179,9 +8179,6 @@ fn joined(base: &str, name: &str) -> String {
     }
 }
 
-/// Monotonic suffix for copy-up staging names (#3615).
-static COPY_UP_STAGE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Prefix of a copy-up staging file in the upper root. A staging file holds
 /// a copy-up's bytes until one `renameat` publishes it at the guest name; it
 /// is never bound to a guest name before its contents are complete.
@@ -8201,7 +8198,10 @@ struct CopyUpStage<'a> {
 impl<'a> CopyUpStage<'a> {
     fn create(backend: &'a HostFsBackend) -> Result<Self, BackendError> {
         let pid = unsafe { libc::getpid() } as u64;
-        let seq = COPY_UP_STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The scratch-name counter the anonymous and exchange temp names
+        // already share: unique within the run, so `O_EXCL` never collides
+        // with another copy-up's staging file.
+        let seq = ANON_FD_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let leaf = format!("{COPY_UP_STAGE_PREFIX}{pid}.{seq}");
         let name = std::ffi::CString::new(leaf.clone()).map_err(|_| BackendError::Invalid)?;
         // SAFETY: a NUL-terminated leaf under the open upper root.

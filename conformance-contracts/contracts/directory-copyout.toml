@@ -1,3 +1,7 @@
+# #3615: only new copy-up witnesses (bound under kernel.native.host-file-
+# venue and kernel.native.namespace-mutation) are added to
+# native_files.rs. This contract's expectations, bindings and budgets are
+# unchanged.
 # #2645 slice A: behaviour-preserving move. The HVF BIND/open helpers
 # (enter_mm_executor_then_register, the leased-root check and
 # open_first_address_space) and the stopped zone-slot publication move to
