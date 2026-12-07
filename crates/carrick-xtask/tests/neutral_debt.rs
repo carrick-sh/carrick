@@ -281,9 +281,8 @@ fn a_new_personality_edge_of_any_kind_is_refused() {
         ),
         (
             "optional",
-            format!(
-                "[dependencies]\ncarrick-personality-linux = {{ path = \"../carrick-personality-linux\", optional = true }}\n"
-            ),
+            "[dependencies]\ncarrick-personality-linux = { path = \"../carrick-personality-linux\", optional = true }\n"
+                .to_owned(),
         ),
         (
             "out of tree",
