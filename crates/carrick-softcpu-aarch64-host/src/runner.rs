@@ -986,12 +986,27 @@ where
     X::Error: core::fmt::Debug,
     F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
 {
-    run_single_process_inner(config, executor, setup, |_, publish| publish())
+    run_single_process_inner(config, executor, setup, |_, _, publish| publish())
 }
 
-/// Witness entry wrapping each pre-entry `publish_soft_host_signals` boundary
-/// so a test can deterministically force the mid-`bind_zone_record` odd-seqlock
-/// window without bypassing any production code path (#3380).
+/// The runner boundary at which `publish_soft_host_signals` runs. Every call
+/// to it goes through the signal-publish hook with its site, so a witness
+/// can see which boundary carried a host signal and force the odd
+/// `zone_record` window on whichever one does (#3380, #3728).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftSignalPublishSite {
+    /// Before the root (re-)enters the guest at the top of a syscall turn.
+    PreEntry,
+    /// After EL1's idle exit with the root parked, before serving it.
+    IdleExit,
+    /// Completing a host-dispatched syscall for a native signal owner.
+    SyscallCompletion,
+}
+
+/// Witness entry wrapping every `publish_soft_host_signals` boundary (pre-entry,
+/// idle exit and syscall completion, named by [`SoftSignalPublishSite`]) so a
+/// test can deterministically force the mid-`bind_zone_record` odd-seqlock
+/// window without bypassing any production code path (#3380, #3728).
 #[cfg(any(test, feature = "test-support"))]
 pub fn run_single_process_with_executor_setup_and_signal_publish_hook<X, F, H>(
     config: &SoftSingleProcessConfig<'_>,
@@ -1004,6 +1019,7 @@ where
     X::Error: core::fmt::Debug,
     F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
     H: FnMut(
+        SoftSignalPublishSite,
         &carrick_kernel::kernel::KernelContext,
         &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String>,
@@ -1022,6 +1038,7 @@ where
     X::Error: core::fmt::Debug,
     F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
     H: FnMut(
+        SoftSignalPublishSite,
         &carrick_kernel::kernel::KernelContext,
         &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String>,
@@ -1410,7 +1427,7 @@ where
         &wake_slot,
         None,
         max_syscalls,
-        |_, publish| publish(),
+        |_, _, publish| publish(),
     )?;
     Ok(SoftProcessRun {
         exit_code: summary.exit_code,
@@ -1451,6 +1468,7 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
     H: FnMut(
+        SoftSignalPublishSite,
         &carrick_kernel::kernel::KernelContext,
         &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String>,
@@ -1560,7 +1578,7 @@ where
             pre_ctx.resources().files().id().raw(),
         );
 
-        signal_publish_hook(&pre_ctx, &mut || {
+        signal_publish_hook(SoftSignalPublishSite::PreEntry, &pre_ctx, &mut || {
             publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut external_signals)
         })?;
         if pre_ctx.thread().control_slot().native_signal_owner()
@@ -1605,7 +1623,7 @@ where
                         ));
                     }
                     syscall_turns += 1;
-                    signal_publish_hook(&pre_ctx, &mut || {
+                    signal_publish_hook(SoftSignalPublishSite::IdleExit, &pre_ctx, &mut || {
                         publish_soft_host_signals(
                             engine,
                             dispatcher,
@@ -1838,6 +1856,7 @@ where
                     dispatcher,
                     &kernel_context,
                     &mut external_signals,
+                    &mut signal_publish_hook,
                     value,
                 )
                 .map_err(|e| format!("complete_syscall({}): {e}", raw.number.raw()))?;
@@ -1849,6 +1868,7 @@ where
                     dispatcher,
                     &kernel_context,
                     &mut external_signals,
+                    &mut signal_publish_hook,
                     errno.guest_retval(),
                 )
                 .map_err(|e| format!("complete_syscall({} errno): {e}", raw.number.raw()))?;
@@ -1860,6 +1880,7 @@ where
                     dispatcher,
                     &kernel_context,
                     &mut external_signals,
+                    &mut signal_publish_hook,
                     0,
                 )
                 .map_err(|e| format!("complete_syscall(sched_yield): {e}"))?;
@@ -1872,6 +1893,7 @@ where
                     dispatcher,
                     &kernel_context,
                     &mut external_signals,
+                    &mut signal_publish_hook,
                     value,
                 )
                 .map_err(|e| format!("complete_syscall(futex wake): {e}"))?;
@@ -1886,6 +1908,7 @@ where
                     dispatcher,
                     &kernel_context,
                     &mut external_signals,
+                    &mut signal_publish_hook,
                     0,
                 )
                 .map_err(|e| format!("complete_syscall(set_memory_model): {e}"))?;
@@ -1923,6 +1946,7 @@ where
                     dispatcher,
                     &kernel_context,
                     &mut external_signals,
+                    &mut signal_publish_hook,
                     alias_result,
                 )
                 .map_err(|e| format!("complete_syscall(MapHostAlias): {e}"))?;
@@ -1975,19 +1999,27 @@ where
 /// default-ignore signals and `SIGCONT` (the process is never stopped) are
 /// discarded, terminating ones end the process, and a stop signal, which has
 /// no job control here, fails the run closed.
-fn complete_soft_syscall<X>(
+fn complete_soft_syscall<X, H>(
     engine: &mut SoftAarch64Engine<X>,
     dispatcher: &SyscallDispatcher,
     context: &carrick_kernel::kernel::KernelContext,
     external_signals: &mut carrick_kernel::signal_ingress_producer::HostSignalIngressProducer,
+    signal_publish_hook: &mut H,
     value: i64,
 ) -> Result<(), String>
 where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
+    H: FnMut(
+        SoftSignalPublishSite,
+        &carrick_kernel::kernel::KernelContext,
+        &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String>,
 {
     if context.thread().control_slot().native_signal_owner() {
-        publish_soft_host_signals(engine, dispatcher, context, external_signals)?;
+        signal_publish_hook(SoftSignalPublishSite::SyscallCompletion, context, &mut || {
+            publish_soft_host_signals(engine, dispatcher, context, external_signals)
+        })?;
         return engine
             .complete_native_signal_return(value, true)
             .map_err(|e| e.to_string());

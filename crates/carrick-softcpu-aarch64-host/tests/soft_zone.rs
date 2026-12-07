@@ -1575,6 +1575,15 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
 /// (`DispatchOutcome::ZoneFutexWoken`), publishes the pending `SIGTERM`, runs the
 /// guest's handler (writing `T`), and exits 0.
 ///
+/// The hook forces the odd window on every publish boundary while armed
+/// (pre-entry, idle exit and syscall completion: `SoftSignalPublishSite`) and
+/// counts the one whose window already sees the SIGTERM pending, so the
+/// window lands on the publish that carries the signal whatever the timing.
+/// #3704's version forced it only at the two pre-entry boundaries and only
+/// when the signal was pending before the window, so a signal carried by the
+/// syscall-completion publish, or landing between that check and the
+/// publish, fired the window 0 times under load (#3728).
+///
 /// Red when the `MarkPendingHostWorkAndEnter` block in
 /// `crates/carrick-softcpu-aarch64-host/src/runner.rs::publish_soft_host_signals`
 /// is removed: the one-shot kick is already spent, `FUTEX_WAKE_PRIVATE` keeps
@@ -1679,6 +1688,17 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     let arm_in_hook = Arc::clone(&arm_odd_window);
     let odd_window_hits = Arc::new(AtomicUsize::new(0));
     let hits_in_hook = Arc::clone(&odd_window_hits);
+    #[allow(dead_code, reason = "read through Debug in the population tally")]
+    #[derive(Debug)]
+    struct OddWindowEvent {
+        site: carrick_softcpu_aarch64_host::SoftSignalPublishSite,
+        native_signal_owner: bool,
+        pending_at_hook_entry: bool,
+        pending_in_window: bool,
+        pending_after_publish: bool,
+    }
+    let odd_window_events = Arc::new(Mutex::new(Vec::<OddWindowEvent>::new()));
+    let events_in_hook = Arc::clone(&odd_window_events);
 
     let run_res = run_single_process_with_executor_setup_and_signal_publish_hook(
         &config,
@@ -1714,41 +1734,89 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
             }));
             Ok(())
         },
-        move |ctx, publish| {
+        move |site, ctx, publish| {
+            // Every publish boundary (pre-entry, idle exit, syscall
+            // completion) passes through here. While armed, each one a native
+            // signal owner reaches runs inside a forced odd window, so the
+            // SIGTERM is published there whichever boundary carries it and
+            // whenever it lands: inside the window `zone_record()` is `None`,
+            // the producer has no ring target and cannot take the signal, so
+            // it stays pending for `entry_action` to see. The window counts
+            // as a hit only when the signal was already pending inside it,
+            // so the hit is the publish that carries the SIGTERM (#3728).
             let control = ctx.thread().control_slot();
-            if control.native_signal_owner()
-                && carrick_signal_linux::has_process_pending()
-                && arm_in_hook.swap(false, Ordering::AcqRel)
-            {
-                assert!(
-                    control.zone_record().is_some(),
-                    "ring-bound root must have a bound zone_record before the forced odd window"
-                );
-                let result = control.with_zone_record_seqlock_odd_for_test(|| {
-                    assert!(
-                        control.zone_record().is_none(),
-                        "odd seqlock must hide zone_record during publish_soft_host_signals"
-                    );
-                    hits_in_hook.fetch_add(1, Ordering::AcqRel);
-                    publish()
-                });
-                assert!(
-                    control.zone_record().is_some(),
-                    "zone_record must be visible again after the odd seqlock finishes"
-                );
-                return result;
+            if !arm_in_hook.load(Ordering::Acquire) {
+                return publish();
             }
-            publish()
+            let pending_at_hook_entry = carrick_signal_linux::has_process_pending();
+            if !control.native_signal_owner() {
+                // Not the path under test; record it when it could carry the
+                // SIGTERM so a miss names its path instead of a bare 0.
+                if pending_at_hook_entry {
+                    events_in_hook.lock().unwrap().push(OddWindowEvent {
+                    site,
+                    native_signal_owner: false,
+                    pending_at_hook_entry,
+                    pending_in_window: false,
+                    pending_after_publish: false,
+                    });
+                }
+                return publish();
+            }
+            assert!(
+                control.zone_record().is_some(),
+                "ring-bound root must have a bound zone_record before the forced odd window"
+            );
+            let result = control.with_zone_record_seqlock_odd_for_test(|| {
+                assert!(
+                    control.zone_record().is_none(),
+                    "odd seqlock must hide zone_record during publish_soft_host_signals"
+                );
+                let pending_in_window = carrick_signal_linux::has_process_pending();
+                let result = publish();
+                let pending_after_publish = carrick_signal_linux::has_process_pending();
+                if pending_in_window {
+                    arm_in_hook.store(false, Ordering::Release);
+                    hits_in_hook.fetch_add(1, Ordering::AcqRel);
+                    events_in_hook.lock().unwrap().push(OddWindowEvent {
+                        site,
+                        native_signal_owner: true,
+                        pending_at_hook_entry,
+                        pending_in_window,
+                        pending_after_publish,
+                    });
+                }
+                result
+            });
+            assert!(
+                control.zone_record().is_some(),
+                "zone_record must be visible again after the odd seqlock finishes"
+            );
+            result
         },
     );
     guard.handle = host_thread.lock().unwrap().take();
     drop(guard);
     carrick_signal_linux::clear_proc_pending();
     carrick_signal_linux::clear_thread_pending();
+    let events = std::mem::take(&mut *odd_window_events.lock().unwrap());
+    // One line per run, so a population of runs can be tallied by the site
+    // that carried the SIGTERM and by whether #3704's pre-window predicate
+    // (`native_signal_owner() && has_process_pending()` at hook entry) would
+    // have seen it (#3728).
+    println!("soft odd-seqlock SIGTERM window events: {events:?}");
     assert_eq!(
         odd_window_hits.load(Ordering::Acquire),
         1,
-        "forced odd-seqlock window must have fired exactly once on the SIGTERM kick"
+        "forced odd-seqlock window must have carried the pending SIGTERM exactly once: {events:?}"
+    );
+    let hit = events
+        .iter()
+        .find(|event| event.pending_in_window)
+        .expect("the hit records its event");
+    assert!(
+        hit.pending_after_publish,
+        "a publish inside the odd window has no ring target and must leave the SIGTERM pending: {hit:?}"
     );
     let run = run_res.expect(
         "ring-bound root must receive host SIGTERM after an odd zone_record seqlock window",
