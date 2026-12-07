@@ -62,8 +62,9 @@ pub enum HostError {
 /// delivered mid-block writes its frame below the engine frame, inside it.
 pub const FRAME_REGION_BYTES: usize = 64 * 1024;
 
-/// An immutable executable block. Its mapping lives as long as the resident
-/// dispatcher entry, so no later publication can change these instructions.
+/// An immutable executable block. It owns its code arena slot for as long as
+/// the resident dispatcher entry lives, so no later publication can change
+/// these instructions.
 pub struct HostCode {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     _mapping: carrick_host_jit::ArenaCode,

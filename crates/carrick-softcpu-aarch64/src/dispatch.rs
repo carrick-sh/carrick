@@ -543,10 +543,10 @@ struct CacheContext {
 
 /// The AArch64 soft CPU's resident code budget. CPython startup touches
 /// ~78k distinct blocks, but its hot set fits well inside this bound under
-/// use-aware eviction (#2717). Each block owns one page-rounded executable
-/// mapping, so the byte budget binds first only for blocks over 4 KiB; the
-/// block count also keeps the per-block mappings far below the host's
-/// mapping-count limit.
+/// use-aware eviction (#2717). On the arm64 host each block owns one slot
+/// of its runner's shared code arena (#3710) and the byte budget counts
+/// that slot, the block's code rounded up to a cache line, so it binds on
+/// real code; small blocks reach the block count first.
 pub const AARCH64_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
     ResidentBlocks::new(NonZeroUsize::new(16 * 1024).unwrap()),
     CodeBytes::new(64 << 20),
