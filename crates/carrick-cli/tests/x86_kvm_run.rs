@@ -3090,6 +3090,107 @@ fn exit_group_beside_host_file_readers_answers_its_status() {
     }
 }
 
+/// #3275: a host-file `pread64` into a fresh anonymous map must cross to the
+/// host a small constant number of times per call, not once per destination
+/// page. `threads` threads each read this image (about 130 fresh pages) into
+/// a fresh map `ITERATIONS` times; the EL1 census counts every crossing of
+/// the syscall: its forwards (the host read and each destination supply),
+/// host services and continuation redispatches.
+fn host_file_pread_into_fresh_maps_crosses_a_bounded_number_of_times(threads: u32) {
+    // Per call: the host read itself, plus at most a few destination supply
+    // windows. Never one per destination page (about 130 here).
+    const CROSSINGS_PER_PREAD: u64 = 8;
+    // `x86_pread_fresh_map.c`'s ITERATIONS.
+    const FRESH_MAP_READS_PER_THREAD: u64 = 8;
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let run_id = format!("pread-fresh-map-{threads}t");
+    let elf = dir.path().join(&run_id);
+    let threads_flag = format!("-DTHREADS={threads}");
+    compile_assembly_with_flags(
+        "x86_pread_fresh_map.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+            &threads_flag,
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native pread-fresh-map oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    let census_dir = dir.path().join("census");
+    let (guest, _) = run_mounted_binary_in_archive_with_census(
+        &elf,
+        &run_id,
+        false,
+        &empty_image_archive(),
+        Some(&census_dir),
+    );
+    // A read may be short (the call count is not compared); every image
+    // read must still answer the image's bytes.
+    assert_eq!(
+        guest.status.code(),
+        native.status.code(),
+        "92 an unreadable image, 93 a wrong read answer, 90 wrong bytes, 99 a failed \
+         mmap or munmap. Stdout: {} Stderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    let preads: u64 = std::str::from_utf8(&guest.stdout)
+        .unwrap()
+        .trim()
+        .strip_prefix("preads=")
+        .and_then(|count| count.parse().ok())
+        .expect("preads=<count>");
+    let census_files: Vec<_> = std::fs::read_dir(&census_dir)
+        .expect("census directory")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(census_files.len(), 1, "{census_files:?}");
+    let census: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&census_files[0]).unwrap()).expect("census json");
+    assert_eq!(census["el1_counters"], true, "EL1 counters unreadable");
+    let row = census["rows"]
+        .as_array()
+        .expect("census rows")
+        .iter()
+        .find(|row| row["name"] == "pread64")
+        .unwrap_or_else(|| panic!("a pread64 census row: {census}"));
+    let count = |field: &str| row[field].as_u64().unwrap_or(0);
+    let crossings = count("el1_forwarded") + count("host_services") + count("redispatches");
+    println!(
+        "pread64 into fresh maps, {threads} thread(s): {preads} calls (plus the root's \
+         warm read), {crossings} crossings: {row}"
+    );
+    // Each image read (the fixture's ITERATIONS per thread, plus the root's
+    // warm read of the image) may take several calls when the kernel answers
+    // short; the bound is per image read, so short answers cannot hide a
+    // per-page cost.
+    let image_reads = u64::from(threads) * FRESH_MAP_READS_PER_THREAD + 1;
+    assert!(
+        crossings <= CROSSINGS_PER_PREAD * image_reads,
+        "host-file pread64s into fresh maps crossed {crossings} times for {image_reads} \
+         image reads ({preads} calls), over {CROSSINGS_PER_PREAD} per read (#3275): {row}"
+    );
+}
+
+#[test]
+fn mounted_static_x86_host_file_pread_into_a_fresh_map_crosses_a_bounded_number_of_times() {
+    host_file_pread_into_fresh_maps_crosses_a_bounded_number_of_times(1);
+}
+
+/// Two live readers share one MM's supply and editor.
+#[test]
+fn mounted_static_x86_host_file_preads_from_two_threads_cross_a_bounded_number_of_times() {
+    host_file_pread_into_fresh_maps_crosses_a_bounded_number_of_times(2);
+}
+
 /// Witnesses 1 & 2 (#3633): under continuous shared-MM editors (four readers
 /// doing host-file preads into fresh maps beside a vforking thread) across 2,
 /// 3, and 8 exposed CPUs, fork-intent handoff bounds ordinary-editor reruns to
