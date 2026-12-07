@@ -1642,24 +1642,35 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
             ));
         }
     }
-    let mut head = census(root, &policy)?;
-    head.extend(policy.listed_counts());
-    if let Some(base) = &base {
+    // Every finding of both layers is reported together, so a change that
+    // trips a source counter, or that the source census refuses to read,
+    // still gets the compiler's verdict on its loads.
+    let mut failures = Vec::new();
+    let head = census(root, &policy)
+        .map(|mut head| {
+            head.extend(policy.listed_counts());
+            head
+        })
+        .map_err(|failure| failures.push(failure))
+        .ok();
+    if let (Some(base), Some(head)) = (&base, &head) {
         let inherited = DebtMoves::load_at(root, base)?;
         // A base from before the policy existed is the first admission: its
         // lists and membership are this change's to set.
         let base_policy = base_policy(root, base)?;
-        if let Some(base_policy) = &base_policy {
-            membership(
+        if let Some(base_policy) = &base_policy
+            && let Err(failure) = membership(
                 &graph.members(),
                 &policy,
                 base_policy,
                 &moves.neutral_debt_admissions,
                 &inherited.neutral_debt_admissions,
-            )?;
+            )
+        {
+            failures.push(failure);
         }
         // The base is counted with the head's policy, so a change of side
-        // moves no counter; the change itself was admitted above.
+        // moves no counter; the change itself is admitted above.
         let tree = base_tree(root, base)?;
         let mut old = census(tree.path(), &policy)?;
         old.extend(
@@ -1667,29 +1678,36 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
                 .as_ref()
                 .map_or_else(|| policy.listed_counts(), Policy::listed_counts),
         );
-        ratchet(
+        match ratchet(
             &old,
-            &head,
+            head,
             &moves.neutral_debt_admissions,
             &inherited.neutral_debt_admissions,
-        )?;
-        println!("neutral debt PR-base ratchet passed ({base})");
-    } else {
+        ) {
+            Ok(()) => println!("neutral debt PR-base ratchet passed ({base})"),
+            Err(failure) => failures.push(failure),
+        }
+    } else if head.is_some() {
         println!("neutral debt delta: no base provided; delta ratchet not applicable");
     }
-    // The compiler's own account of what it read, last: it compiles the
-    // workspace, so it runs only once the counters hold. `=0` is the opt-out
-    // for the tests that drive the counters on a copy of the real tree.
+    // The compiler's own account of what it read. `=0` is the opt-out for
+    // the tests that drive the counters on a copy of the real tree.
     if std::env::var("CARRICK_NEUTRAL_DEBT_LOADS").as_deref() == Ok("0") {
         println!("neutral debt: compiler loads not checked (CARRICK_NEUTRAL_DEBT_LOADS=0)");
-        println!("neutral debt: {}", totals(&head));
+    } else {
+        match check_loads(
+            &graph::loads(root, &graph, &policy.gate_host_features)?,
+            &policy,
+        ) {
+            Ok(()) => println!("neutral debt: compiler loads match {POLICY_PATH}"),
+            Err(failure) => failures.push(failure),
+        }
+    }
+    if let Some(head) = &head {
+        println!("neutral debt: {}", totals(head));
+    }
+    if failures.is_empty() {
         return Ok(());
     }
-    check_loads(
-        &graph::loads(root, &graph, &policy.gate_host_features)?,
-        &policy,
-    )?;
-    println!("neutral debt: compiler loads match {POLICY_PATH}");
-    println!("neutral debt: {}", totals(&head));
-    Ok(())
+    Err(failures.join("\n"))
 }

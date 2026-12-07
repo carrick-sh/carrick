@@ -1606,3 +1606,179 @@ fn delisting_a_personality_keeps_its_edges_counted() {
         "{output}"
     );
 }
+
+// Layer 1 (director ruling after round 2 on #3736): the compiler's own
+// dep-info and Cargo's resolved graph are the hard boundary.
+
+/// A sneaky file outside every crate, which compiles on its own.
+const SNEAKY: &str = "pub fn sneaky() {}\n";
+
+/// Each way the reviewers made rustc read a file from outside the crate is
+/// refused by the compiler's own record of what it read, whatever the
+/// syntax, and whether or not the source census sees it.
+#[test]
+fn the_compiler_reads_every_load_from_outside_the_crate() {
+    let sneaky = "carrick-neutral reads extra/sneaky.rs";
+    for (case, source, expected) in [
+        // Round 2, P0-2: `#[path]` on an inline module.
+        (
+            "path on an inline module",
+            "#[path = \"../../../extra\"]\npub mod a { pub mod sneaky; }\n",
+            sneaky,
+        ),
+        (
+            "cfg_attr path on an inline module",
+            "#[cfg_attr(all(), path = \"../../../extra\")]\npub mod a { pub mod sneaky; }\n",
+            sneaky,
+        ),
+        // Round 2, P0-4: `include!` under another name.
+        (
+            "aliased include",
+            "use core::include as inc;\ninc!(\"../../../extra/sneaky.rs\");\n",
+            sneaky,
+        ),
+        // Round 1, P0-3: a computed path, a plain escape, another crate.
+        (
+            "computed include",
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../extra/sneaky.rs\"));\n",
+            sneaky,
+        ),
+        (
+            "path outside crates/",
+            "#[path = \"../../../extra/sneaky.rs\"]\npub mod sneaky;\n",
+            sneaky,
+        ),
+        (
+            "another crate's file",
+            "#[path = \"../../carrick-vmm-x/src/lib.rs\"]\npub mod stolen;\n",
+            "carrick-neutral reads crates/carrick-vmm-x/src/lib.rs",
+        ),
+    ] {
+        refused(
+            case,
+            |fixture| {
+                fixture.write("extra/sneaky.rs", SNEAKY);
+                fixture.append(NEUTRAL_SOURCE, source);
+            },
+            &["the compiler read code the policy does not list", expected],
+        );
+    }
+    // Round 1, P0-3: a symlink resolves to where the file really is.
+    refused(
+        "module through a symlink",
+        |fixture| {
+            fixture.write("extra/sneaky.rs", SNEAKY);
+            std::os::unix::fs::symlink(
+                "../../../extra/sneaky.rs",
+                fixture.file("crates/carrick-neutral/src/linked.rs"),
+            )
+            .unwrap();
+            fixture.append(NEUTRAL_SOURCE, "pub mod linked;\n");
+        },
+        &[sneaky],
+    );
+    // A build script's output is outside the crate too.
+    refused(
+        "build script output",
+        |fixture| {
+            fixture.write("extra/sneaky.rs", SNEAKY);
+            fixture.write(
+                "crates/carrick-neutral/build.rs",
+                "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                 std::fs::copy(\"../../extra/sneaky.rs\", format!(\"{out}/generated.rs\")).unwrap();\n}\n",
+            );
+            fixture.append(
+                NEUTRAL_SOURCE,
+                "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+            );
+        },
+        &["carrick-neutral reads $OUT_DIR/generated.rs"],
+    );
+    // Listing the load is a rise of `external_load`: it needs an admission,
+    // and with one the same load passes.
+    let list = |fixture: &Fixture| {
+        fixture.write("extra/sneaky.rs", SNEAKY);
+        fixture.append(
+            NEUTRAL_SOURCE,
+            "#[path = \"../../../extra\"]\npub mod a { pub mod sneaky; }\n",
+        );
+        fixture.edit_policy(|policy| {
+            policy["external_loads"].as_array_mut().unwrap().push(
+                serde_json::json!({"crate_name": "carrick-neutral", "file": "extra/sneaky.rs"}),
+            );
+        });
+    };
+    refused(
+        "listed without an admission",
+        list,
+        &["external_load for carrick-neutral: 0 -> 1"],
+    );
+    admitted("listed with an admission", |fixture| {
+        list(fixture);
+        fixture.write(
+            MOVES,
+            &moves(&[("external_load", "carrick-neutral", 1, REASON, 3734)]),
+        );
+    });
+}
+
+/// A crate the gate host cannot compile has unread loads, so it must be
+/// listed; listing it is a rise like any other.
+#[test]
+fn a_crate_the_gate_host_cannot_build_is_refused() {
+    let broken = |fixture: &Fixture| {
+        fixture.append(NEUTRAL_SOURCE, "pub fn broken() -> u32 { \"no\" }\n");
+    };
+    refused(
+        "unbuilt",
+        broken,
+        &["carrick-neutral did not build on the gate host"],
+    );
+    refused(
+        "listed without an admission",
+        |fixture| {
+            broken(fixture);
+            fixture.edit_policy(|policy| {
+                policy["gate_host_unbuilt"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("carrick-neutral".into());
+            });
+        },
+        &["gate_host_unbuilt for carrick-neutral: 0 -> 1"],
+    );
+}
+
+/// Round 2, P0-7: a workspace proc-macro can emit anything from a string,
+/// so an edge onto a local one is counted from the resolved graph.
+#[test]
+fn an_edge_onto_a_local_proc_macro_is_refused() {
+    refused(
+        "proc-macro",
+        |fixture| {
+            fixture.add_crate(
+                "carrick-gen",
+                "[lib]\nproc-macro = true\n",
+                "extern crate proc_macro;\n#[proc_macro]\npub fn emit(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \"pub fn x86_copy() {}\".parse().unwrap()\n}\n",
+            );
+            fixture.append(
+                NEUTRAL_MANIFEST,
+                "[dependencies]\ncarrick-gen = { path = \"../carrick-gen\" }\n",
+            );
+            fixture.append(NEUTRAL_SOURCE, "carrick_gen::emit!();\n");
+        },
+        &["codegen_edge for carrick-neutral: 0 -> 1"],
+    );
+}
+
+/// Round 2, P0-6: a crate's dev-dependency on itself (for its own test
+/// features) adds no edge and no reach.
+#[test]
+fn a_self_dev_dependency_adds_no_reach() {
+    admitted("self dev-dependency", |fixture| {
+        fixture.append(
+            "crates/carrick-debtor/Cargo.toml",
+            "[features]\ntest-support = []\n[dev-dependencies]\ncarrick-debtor = { path = \".\", features = [\"test-support\"] }\n",
+        );
+    });
+}
