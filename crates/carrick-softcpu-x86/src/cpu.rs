@@ -484,7 +484,6 @@ impl SoftCpu {
         self.ctx.seat.enter_count()
     }
 
-    /// Resident translated code now, and its high-water mark.
     /// What this CPU's code arena holds of the host now (#3710).
     pub fn code_arena(&self) -> carrick_host_jit::ArenaCensus {
         self.arena.census()
@@ -495,6 +494,7 @@ impl SoftCpu {
         self.arena.region_spans()
     }
 
+    /// Resident translated code now, and its high-water mark.
     pub fn code_residency(&self) -> ResidencyCensus {
         self.blocks.census()
     }
