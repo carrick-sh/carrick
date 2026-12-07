@@ -2983,6 +2983,91 @@ fn mounted_static_x86_host_file_reads_into_fresh_maps_beside_a_vfork() {
     threads_vfork_exec_matches_native(&["-DREADERS"], "threads-vfork-exec-readers");
 }
 
+/// #3759: `exit_group` beside four threads mid host-file `pread` into fresh
+/// maps (`-DREADERS -DEXIT_MID_READ`: the root sleeps 1.5 s, then calls
+/// `exit_group(42)` with no vfork). A reader whose copy faulted while a
+/// sibling edited the space parks with the contended-fault metadata
+/// receipt; woken before the close, it is retired by the closing group
+/// instead of replaying. On main the terminal release kept that receipt as a
+/// pending operation and the run died with rc 125, "native process
+/// quarantined at native_process_runtime.rs:8497:36" (KVM and soft x86,
+/// most runs at 2 or 3 exposed CPUs). Linux answers 42 every time.
+#[test]
+fn mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("threads-readers-exit-group");
+    compile_assembly_with_flags(
+        "x86_threads_vfork_exec.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+            "-DREADERS",
+            "-DEXIT_MID_READ",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native readers exit_group oracle");
+    assert_eq!(native.status.code(), Some(42), "native oracle");
+    assert!(native.stdout.is_empty(), "native oracle");
+    let deadline = if using_soft_vcpu() {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(10)
+    };
+    // One close races the readers differently each run; main quarantined
+    // most of them, so a few runs per CPU count make the witness reliable.
+    for cpus in [2u32, 3] {
+        for run in 0..3 {
+            let run_dir = dir.path().join(format!("run-{cpus}-{run}"));
+            std::fs::create_dir_all(&run_dir).unwrap();
+            let label = format!("threads-readers-exit-group-{cpus}cpu-{run}");
+            let (mut command, _scope) = mounted_run_command(
+                &elf,
+                &label,
+                false,
+                &empty_image_archive(),
+                None,
+                &[],
+                &run_dir,
+            );
+            command.env("CARRICK_EXPOSED_CPUS", cpus.to_string());
+            let mut child = command
+                .spawn()
+                .expect("spawn x86_threads_vfork_exec -DREADERS -DEXIT_MID_READ");
+            if child
+                .wait_timeout(deadline)
+                .expect("wait for x86_threads_vfork_exec")
+                .is_none()
+            {
+                let _ = child.kill();
+                let output = child.wait_with_output().expect("collect hung run");
+                panic!(
+                    "cpus={cpus} run={run}: exit_group beside readers hung past {deadline:?}; \
+                     stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let output = child
+                .wait_with_output()
+                .expect("collect x86_threads_vfork_exec output");
+            assert_eq!(
+                (output.status.code(), output.stdout.as_slice()),
+                (native.status.code(), native.stdout.as_slice()),
+                "cpus={cpus} run={run}: 125 is a carrier failure such as the #3759 \
+                 quarantine. stderr={}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+}
+
 /// Witnesses 1 & 2 (#3633): under continuous shared-MM editors (four readers
 /// doing host-file preads into fresh maps beside a vforking thread) across 2,
 /// 3, and 8 exposed CPUs, fork-intent handoff bounds ordinary-editor reruns to
