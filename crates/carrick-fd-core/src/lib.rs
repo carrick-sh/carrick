@@ -2246,10 +2246,44 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
         self.close_range(successor, first, last, cloexec, release)?;
         Ok(successor)
     }
-    /// Replace backing without changing table identity, entries or OFD refs.
-    /// `storage` receives the retired extent, reusable or reclaimable after
-    /// this call. Failure changes neither input nor installed storage.
-    pub fn grow_table(&self, table: TableId, storage: &mut Extent) -> Result<(), Error> {
+    /// Grow `table`'s backing to hold `descriptors`, funding it at most once
+    /// per demand. The table's lock is held from the capacity check to the
+    /// installation, so growers of one shared table take turns: a caller
+    /// whose demand a peer already met returns `Ok` without calling `fund`
+    /// (its `storage` stays empty), and no two growers ever hold a new
+    /// extent for the same table at once. Otherwise `fund` fills `storage`
+    /// with an extent of at least `descriptors` slots, which replaces the
+    /// backing without changing table identity, entries or OFD refs;
+    /// `storage` then receives the retired extent. On `Err` nothing is
+    /// installed and `storage` holds whatever `fund` supplied, for the
+    /// caller to reclaim. `fund` runs under the table's lock: it may take
+    /// the venue's storage lock and must not reenter this authority.
+    pub fn grow_table_to(
+        &self,
+        table: TableId,
+        descriptors: usize,
+        storage: &mut Extent,
+        fund: impl FnOnce(&mut Extent) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if storage.capacity != 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let (guard, t) = self.lock_in_states(table, &[TABLE_LIVE])?;
+        if t.storage.capacity() >= descriptors {
+            return Ok(());
+        }
+        fund(storage)?;
+        if storage.capacity < descriptors as u64 {
+            return Err(Error::InvalidArgument);
+        }
+        self.install_backing(guard, t, storage)
+    }
+
+    /// Swap caller-provisioned backing into `table`; `storage` receives the
+    /// retired extent. Failure changes neither input nor installed storage.
+    /// Venues grow through [`Self::grow_table_to`], which also funds once.
+    #[cfg(test)]
+    pub(crate) fn grow_table(&self, table: TableId, storage: &mut Extent) -> Result<(), Error> {
         self.grow_table_in_states(table, storage, &[TABLE_LIVE])
     }
 
@@ -2263,6 +2297,15 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
         if storage.capacity < t.storage.capacity() as u64 {
             return Err(Error::InvalidArgument);
         }
+        self.install_backing(guard, t, storage)
+    }
+
+    fn install_backing(
+        &self,
+        guard: Locked<'a>,
+        t: Table<'a>,
+        storage: &mut Extent,
+    ) -> Result<(), Error> {
         let larger = self.storage(*storage)?;
         larger.clear();
         for (fd, slot) in t.storage.entries.iter().enumerate() {

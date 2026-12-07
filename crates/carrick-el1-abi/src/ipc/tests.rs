@@ -1600,9 +1600,7 @@ fn vector_input_survives_concurrent_descriptor_growth_and_retired_lookup() {
             ready
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
-            let mut larger = region.provision_descriptors(128, &Spin).unwrap();
-            region.fd(Spin).grow_table(table, &mut larger).unwrap();
-            region.reclaim_descriptors(&mut larger, &Spin).unwrap();
+            region.ensure_table_capacity(table, 128, &Spin).unwrap();
             // Model the delayed lock-free reader's atomic loads before seq
             // rejects its retired extent, while that memory is reused.
             for word in retired_words {

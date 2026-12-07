@@ -1663,6 +1663,14 @@ impl<'a> IpcRegion<'a> {
     /// Grow `table`'s descriptor backing to at least `descriptors` (rounded up
     /// to a power of two within `MAX_DESCRIPTORS`) and reclaim the retired
     /// extent in the same synchronized pool.
+    ///
+    /// Growers of one shared table take turns under its lock
+    /// ([`fd::Authority::grow_table_to`]), and the pool funds the growth
+    /// only after that lock shows the demand is still unmet. A thread that
+    /// lost the race to a peer therefore allocates nothing and succeeds,
+    /// even at a full pool, and N racing threads need one new extent, not
+    /// N (#3695). `NoMemory` means the pool cannot supply the one extent
+    /// this table needs.
     pub fn ensure_table_capacity<W: LockWait>(
         &self,
         table: fd::TableId,
@@ -1683,26 +1691,29 @@ impl<'a> IpcRegion<'a> {
         if capacity < descriptors {
             return Err(IpcError::Fd(fd::Error::NoMemory));
         }
-        let mut extent =
-            self.provision_descriptors(capacity, wait)
-                .map_err(|error| match error {
-                    fd::storage::StorageError::Contended => IpcError::Contended,
-                    _ => IpcError::Fd(fd::Error::NoMemory),
-                })?;
-        let authority = self.fd(BorrowedWait(wait));
-        let result = authority.grow_table(table, &mut extent);
-        let result = match result {
-            Err(fd::Error::InvalidArgument)
-                if authority
-                    .backing_capacity(table)
-                    .is_ok_and(|seen| seen >= descriptors) =>
-            {
-                Ok(())
-            }
-            result => result,
-        };
+        let mut extent = Extent::default();
+        let mut pool_contended = false;
+        let result = self.fd(BorrowedWait(wait)).grow_table_to(
+            table,
+            descriptors,
+            &mut extent,
+            |extent| match self.provision_descriptors(capacity, wait) {
+                Ok(funded) => {
+                    *extent = funded;
+                    Ok(())
+                }
+                Err(fd::storage::StorageError::Contended) => {
+                    pool_contended = true;
+                    Err(fd::Error::Contended)
+                }
+                Err(_) => Err(fd::Error::NoMemory),
+            },
+        );
         self.reclaim_descriptors(&mut extent, &carrick_sched_core::ShortLockSpin)
             .map_err(|_| IpcError::Corrupt)?;
+        if pool_contended {
+            return Err(IpcError::Contended);
+        }
         result.map_err(IpcError::Fd)
     }
 

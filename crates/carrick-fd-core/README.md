@@ -22,16 +22,19 @@ capacity is independent of the configured soft limit. The venue validates that
 limit against RLIMIT_NOFILE's hard limit and `nr_open`; the core imposes only
 the signed descriptor number's representation limit. When the lowest free
 descriptor needs additional storage, `NeedsBacking` reports the required
-descriptor count without changing entries or refcounts. The venue provisions a
-larger extent **outside any lock** (`bitmap_words(capacity)` u64 words beside
-the slots), calls `grow_table`, and retries. Geometric growth amortizes storage
+descriptor count without changing entries or refcounts. The venue calls
+`grow_table_to` with that demand and retries. It checks the demand under the
+table's lock and only then asks the venue to fund a larger extent
+(`bitmap_words(capacity)` u64 words beside the slots), so threads sharing a
+table fund one growth between them: a thread whose demand a peer already met
+allocates nothing and succeeds. Geometric growth amortizes storage
 replacement; `NeedsBacking` reports the minimum, not an allocation policy. The
 venue must never translate `NeedsBacking` to EMFILE. EL1 never provisions: it
 forwards before effects. `TooManyFiles` means no free descriptor exists below
 the configured soft limit. A table may start with no backing (`Extent::EMPTY`),
 including with a 1,048,576 soft limit.
 
-`create_table` and `fork` consume an `Extent` only on success. `grow_table`
+`create_table` and `fork` consume an `Extent` only on success. `grow_table_to`
 swaps larger backing into an existing table, preserving its identity, flags,
 offsets, free holes and shared OFD reference counts; the argument receives the
 retired extent. `destroy_table` likewise returns its extent after
