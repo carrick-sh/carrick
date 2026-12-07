@@ -327,6 +327,22 @@ pub enum InstallHostDescriptionError {
     Unavailable,
 }
 
+impl InstallHostDescriptionError {
+    /// The answer for a description-store or table growth the install
+    /// needed and could not get. Only storage the pool cannot supply is
+    /// ENOMEM and only the zone's file ceiling is ENFILE. Any other refusal
+    /// (a retired table, a corrupt extent, an invariant) is `Unavailable`,
+    /// never a guessed errno (#3722 review P0-2).
+    fn from_growth(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::NoMemory
+            | AdmissionError::Shared(IpcError::Fd(fd::Error::NoMemory)) => Self::NoMemory,
+            AdmissionError::Shared(IpcError::ZoneLimit) => Self::FileTableFull,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 /// Why a native host-file service could not reach a host resource.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PinnedHostResourceError {
@@ -1385,17 +1401,12 @@ impl HostIpc {
                 Ok(number) => return Ok(number),
                 Err(fd::Error::NeedsOfds) => {
                     if let Err(error) = self.grow_descriptions(seen) {
-                        return forget(match error {
-                            AdmissionError::Shared(IpcError::ZoneLimit) => {
-                                InstallHostDescriptionError::FileTableFull
-                            }
-                            _ => InstallHostDescriptionError::NoMemory,
-                        });
+                        return forget(InstallHostDescriptionError::from_growth(error));
                     }
                 }
                 Err(fd::Error::NeedsBacking { descriptors }) => {
-                    if self.ensure_capacity(table, descriptors).is_err() {
-                        return forget(InstallHostDescriptionError::NoMemory);
+                    if let Err(error) = self.ensure_capacity(table, descriptors) {
+                        return forget(InstallHostDescriptionError::from_growth(error));
                     }
                 }
                 Err(fd::Error::TooManyFiles) => {
