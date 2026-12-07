@@ -223,6 +223,13 @@ mod test_support {
     /// The hold's state: 0 unarmed, 1 armed, 2 held on the root, 3 released
     /// by the sibling's retirement, 4 given up with the root unretired.
     pub const INJECT_SETTLE_PAST_RETIRE_STATE: u64 = 0xffff_ffff_ffff_fe76;
+    /// As [`INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE`], armed only when the
+    /// caller runs on guest CPU 0 (`..fe77`) or CPU 1 (`..fe78`); elsewhere
+    /// it returns 1 and arms nothing, so the caller yields and asks again.
+    /// The two placements put the sibling's retire crossing on the other
+    /// CPU: the idle peer's service or the loaded lease's.
+    pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0: u64 = 0xffff_ffff_ffff_fe77;
+    pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1: u64 = 0xffff_ffff_ffff_fe78;
     const RETIRE_HOLD_ARMED: u8 = 1;
     const RETIRE_HOLD_HELD: u8 = 2;
     const RETIRE_HOLD_RELEASED: u8 = 3;
@@ -2108,7 +2115,17 @@ mod test_support {
             INJECT_OWNER_SIGNAL_AFTER_DISPATCH => {
                 arm_for(&OWNER_SIGNAL_CONTROL, binding).map(|_| 0)
             }
-            INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE => {
+            INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE
+            | INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0
+            | INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1 => {
+                let wanted = match native {
+                    INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0 => Some(0),
+                    INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1 => Some(1),
+                    _ => None,
+                };
+                if wanted.is_some_and(|slot| slot != binding.cpu_slot) {
+                    return Some(1);
+                }
                 arm_for(&RETIRE_HOLD_CONTROL, binding).map(|_| {
                     RETIRE_HOLD_STATE.store(RETIRE_HOLD_ARMED, Ordering::Release);
                     0
