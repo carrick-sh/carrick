@@ -1,6 +1,6 @@
 schema_version = 1
 id = "x86.softcpu.block-clock"
-title = "Soft x86 block-floor counter: monotonic across vCPUs, batched per-vCPU accounting"
+title = "Soft x86 block-floor counter: monotonic across vCPUs, flush-before-read per-vCPU accounting"
 guest_surfaces = ["isa:x86_64", "vmm:soft", "timer:tsc", "syscall:clock_gettime"]
 semantic_authority = [
   "clock_gettime(2): CLOCK_MONOTONIC is a monotonically increasing clock; successive reads, from any thread, never step back",
@@ -8,13 +8,18 @@ semantic_authority = [
 ]
 fixture = "carrick-softcpu-x86::softcpu_apic_timer block-clock witnesses; carrick-vmm-soft::soft_siblings::soft_runner_counter_reads_include_chained_and_sibling_blocks and ::two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read; carrick-cli::x86_kvm_run::mounted_static_x86_clock_monotonic_holds_across_two_threads"
 scale_points = [256]
-rationale = "Every soft vCPU of a machine reads one counter: host monotonic time, floored by the blocks the vCPUs have retired. A vCPU counts each block on its own lane as the block retires, inside a chained launch too, and folds the lane into the shared floor once per 64 blocks, before every counter value it hands its guest, when its timer fires, before it parks in HLT, and when it leaves its block loop. Each guest-visible sample is taken from the shared floor after the reading vCPU's fold, so a later read on any vCPU is never lower, and a read inside a chain includes the blocks the chain already retired. A read includes all of the reading vCPU's own blocks and each running sibling's blocks less at most 63 (the skew budget: 6.3 microseconds at the production 100 ns a block), wherever the sibling is in its chain. A vCPU's own timer poll counts its unpublished blocks, and a poll that fires the timer publishes them before the guest runs another block. Folds add the exact tick total, so no tick is lost. The scale is the production chain quantum, 256 blocks (carrick_softmmu::block_cache::CHAIN_QUANTUM): the two structural budgets are measured over full quanta launched as SoftRunner::run launches them."
+rationale = "Every soft vCPU of a machine reads one counter: host monotonic time, floored by the blocks the vCPUs have retired. A vCPU counts each block privately as the block retires, inside a chained launch too, and publishes the count to the shared floor once per 64 blocks, before every counter value it hands its guest (RDTSC, IA32_TSC read and write, local APIC access and the timer deadline computed there), when its timer fires, when it halts, and when it leaves its block loop. Each guest-visible sample is taken from the shared floor after the reading vCPU's publication, so a later read on any vCPU is never lower, and a read inside a chain includes the blocks the chain already retired. A read includes all of the reading vCPU's own blocks and each running sibling's blocks less at most 63 (the skew budget: 6.3 microseconds at the production 100 ns a block), wherever the sibling is in its chain. A vCPU's own timer poll counts its unpublished blocks, and a poll that fires the timer publishes them before the guest runs another block. Folds add the exact tick total, so no tick is lost. The scale is the production chain quantum, 256 blocks (carrick_softmmu::block_cache::CHAIN_QUANTUM): the two structural budgets are measured over full quanta launched as SoftRunner::run launches them."
 
 [bindings]
 vm_free = [
   "carrick-softcpu-x86::softcpu_apic_timer::a_counter_read_is_never_below_a_siblings_earlier_read",
   "carrick-softcpu-x86::softcpu_apic_timer::chained_launch_keeps_the_shared_floor_inside_the_registry_budgets",
   "carrick-softcpu-x86::softcpu_apic_timer::counter_read_inside_a_chain_includes_the_blocks_the_chain_retired",
+  "carrick-softcpu-x86::softcpu_apic_timer::ia32_tsc_msr_read_inside_a_chain_includes_the_blocks_the_chain_retired",
+  "carrick-softcpu-x86::softcpu_apic_timer::ia32_tsc_write_does_not_gain_the_blocks_retired_before_it",
+  "carrick-softcpu-x86::softcpu_apic_timer::lapic_timer_count_read_inside_a_chain_includes_the_blocks_the_chain_retired",
+  "carrick-softcpu-x86::softcpu_apic_timer::timer_armed_on_unpublished_blocks_expires_a_full_count_later",
+  "carrick-softcpu-x86::softcpu_apic_timer::timer_poll_publishes_to_a_clock_that_cannot_count_unpublished_blocks",
   "carrick-softcpu-x86::softcpu_apic_timer::guest_tsc_reads_stay_monotonic_across_two_running_vcpus",
   "carrick-softcpu-x86::softcpu_apic_timer::parking_in_hlt_publishes_the_blocks_the_vcpu_holds",
   "carrick-softcpu-x86::softcpu_apic_timer::running_vcpu_folds_block_ticks_into_the_shared_floor_in_batches",
