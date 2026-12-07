@@ -837,10 +837,16 @@ impl SoftCpuContext {
             self.cr8 = u64::from(self.lapic.cr8());
             return false;
         }
-        let now = self.now_tsc();
+        // The poll counts block progress this vCPU has not published yet, so an
+        // unexpired timer costs no shared write (#3703).
+        let now = self.msrs.poll_tsc(self.tsc_hz);
         let fired = self
             .lapic
             .poll_timer(hw_enabled, now, self.msrs.tsc_deadline_mut());
+        if fired {
+            // No sibling may read the counter below a timer that has fired.
+            self.msrs.settle_blocks();
+        }
         self.cr8 = u64::from(self.lapic.cr8());
         fired
     }

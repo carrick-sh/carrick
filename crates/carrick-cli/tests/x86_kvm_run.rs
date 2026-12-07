@@ -2365,6 +2365,44 @@ fn mounted_static_x86_root_and_its_thread_sleep_in_ring() {
     );
 }
 
+/// #3703: `clock_gettime(CLOCK_MONOTONIC)` never steps back between two live
+/// threads taking strict turns, whichever vCPU each read runs on. The soft
+/// carrier's vCPUs share one block-floor counter and publish their blocks to
+/// it in batches; a read that ran ahead of what its sibling can see would
+/// show here as a step back.
+#[test]
+fn mounted_static_x86_clock_monotonic_holds_across_two_threads() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("clock-monotonic-two-threads");
+    compile_assembly_with_flags(
+        "x86_clock_monotonic_two_threads.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native clock-monotonic oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"clock=ok\n", "native oracle");
+
+    let guest = run_mounted_binary(&elf, "clock-monotonic-two-threads", false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "95 is a CLOCK_MONOTONIC step back between the two threads. Stdout: {} Stderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// #3081: `exit_group` ends every thread of the group, whatever it is
 /// blocked in. Four `CLONE_THREAD` siblings park in `nanosleep` loops and
 /// the root calls `exit_group(7)` once they all have. Linux exits 7 at

@@ -45,10 +45,11 @@ rationale = "Level 0 same-ISA copy-through binary translation in carrick-softcpu
 # execute-TLB mapping, including unmap+INVLPG and CR3 switch). A chained launch
 # (RunningMachine::run_chain) follows plain control flow for at most
 # CHAIN_QUANTUM blocks and reads the host kick and the local APIC IRR before
-# every successor; per-launch TSC floor publication (account_blocks) lags
-# retired blocks by at most one chain budget (<= CHAIN_QUANTUM) and keeps
-# guest-visible time (RDTSC / CLOCK_MONOTONIC) monotonic per CPU and across
-# CPUs. softcpu_apic_timer.rs and soft_siblings.rs bind each bound with a
+# every successor; each block is accounted on the vCPU's clock as it retires,
+# so a counter read inside a chain includes the chain's earlier blocks and the
+# shared TSC floor's bounds are those of x86.softcpu.block-clock whatever the
+# chain budget, keeping guest-visible time (RDTSC / CLOCK_MONOTONIC) monotonic
+# per CPU and across CPUs. softcpu_apic_timer.rs and soft_siblings.rs bind each bound with a
 # negative witness.
 # #626 items 4 (cross-page LOCK
 # atomicity) and 5 (in-block self-modification) remain outside this contract.
