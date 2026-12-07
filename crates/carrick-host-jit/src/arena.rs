@@ -25,6 +25,11 @@
 //! sends no TLB shootdown to sibling threads. A region costs one `mmap` when
 //! it is created and one `munmap` when it is released.
 //!
+//! **Host fork.** A region is shared memory, so a child of a host `fork`
+//! sees the parent's regions and holds its backing descriptors: it must not
+//! publish or drop blocks, or it would write the parent's code. No soft CPU
+//! forks the host: a guest `fork` creates no host process.
+//!
 //! **Reuse is safe because a slot is owned.** A slot is free only once its
 //! [`ArenaCode`] has dropped, and whoever may still run a block holds its
 //! `ArenaCode` (the block cache entry, or a native link's owner slot). New
@@ -49,7 +54,8 @@ pub const REGION_GRAIN: usize = 64 << 10;
 /// The largest block the arena takes.
 pub const MAX_BLOCK_BYTES: usize = 1 << 30;
 
-/// Why a block was not published. The arena is unchanged in every case.
+/// Why a block was not published. No slot is taken in any case; a region
+/// mapped for the attempt stays as the arena's one empty region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArenaError {
     /// No bytes, or more than [`MAX_BLOCK_BYTES`].
@@ -282,7 +288,7 @@ impl CodeArena {
 
     /// Publish `bytes` and return the block's owner. Its
     /// [`entry`](ArenaCode::entry) is executable and stays unchanged until
-    /// the owner drops. On an error the arena is as it was.
+    /// the owner drops. On an error no slot is taken.
     pub fn publish(&self, bytes: &[u8]) -> Result<ArenaCode, ArenaError> {
         if bytes.is_empty() || bytes.len() > MAX_BLOCK_BYTES {
             return Err(ArenaError::Size);
@@ -712,8 +718,22 @@ mod tests {
         assert_eq!(refused, Some(ArenaError::Allocate));
         assert_eq!(arena.census(), ArenaCensus::default());
 
+        // A first block whose write fails: the region mapped for it stays as
+        // the one empty region, and holds nothing.
+        backing::FAIL_WRITE.with(|fail| fail.set(true));
+        let refused = arena.publish(&returning(0x50)).err();
+        backing::FAIL_WRITE.with(|fail| fail.set(false));
+        assert_eq!(refused, Some(ArenaError::Publish));
+        let empty = arena.census();
+        assert_eq!(
+            (empty.regions, empty.mapped_bytes, empty.live_blocks, empty.live_bytes),
+            (1, REGION_BYTES, 0, 0)
+        );
+
         let live = arena.publish(&returning(0x51)).unwrap();
+        assert_eq!(live.entry() as usize, arena.region_spans()[0].0);
         let census = arena.census();
+        assert_eq!(census.regions_created, 1);
         backing::FAIL_WRITE.with(|fail| fail.set(true));
         let refused = arena.publish(&returning(0x52)).err();
         backing::FAIL_WRITE.with(|fail| fail.set(false));

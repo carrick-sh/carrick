@@ -16,9 +16,12 @@ pub enum PublishError {
 }
 
 /// Make `len` bytes just stored at `start` visible to this host's instruction
-/// fetch. x86_64 keeps instruction fetch coherent with the storing core's
-/// writes (the mprotect system call that follows serializes it), so there is
-/// nothing to do.
+/// fetch. x86_64 checks stores against the instructions it holds by physical
+/// address (Intel SDM Vol. 3A, "Self-Modifying Code"), whichever linear
+/// address the store went through: the buffer's own writable mapping, or the
+/// kernel's when an arena slot is written through its descriptor. The block
+/// is first entered after that system call (or the buffer's `mprotect`)
+/// returns, so there is nothing to do.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn publish_instructions(_start: *const u8, _len: usize) -> Result<(), PublishError> {
     Ok(())

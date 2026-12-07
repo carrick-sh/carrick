@@ -1,7 +1,10 @@
 //! `carrick-host-jit` — host executable memory for the soft CPUs' translated
 //! blocks, shared by every ISA (moved whole from `carrick-softcpu-x86`,
-//! #1236). Code is written while the mapping is RW and published RX; the
-//! mapping is never writable and executable at once. Publication works on
+//! #1236). Translated blocks go into the shared [`CodeArena`] (#3710): its
+//! regions are mapped read and execute only and never writable at all. The
+//! few one-off buffers that are not per block use [`JitCodeBuffer`], whose
+//! code is written while the mapping is RW and published RX; neither is
+//! ever writable and executable at once. Publication works on
 //! x86_64 and Linux arm64 hosts; every other host, macOS arm64 included, is
 //! refused with [`PublishError::UnsupportedHost`] (see `publish.rs`).
 
