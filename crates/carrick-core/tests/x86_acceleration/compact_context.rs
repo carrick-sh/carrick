@@ -647,14 +647,14 @@ fn compact_native_fork_ending(selection: ForkSelection, end: ForkEnd) {
             drop(release_tx);
             (seen.lock().unwrap().take(), abort)
         });
+        assert!(
+            abort.is_ok(),
+            "#3708: the abort retires under its own child editor, never a bare Busy after the rollback: {abort:?}"
+        );
         assert_eq!(
             peer,
             Some(Err(EditAdmissionRefusal::Stale)),
             "#3708: a peer admitted at the child editor's release would retire a held child"
-        );
-        assert!(
-            abort.is_ok(),
-            "#3708: the abort retires under its own child editor, never a bare Busy after the rollback: {abort:?}"
         );
         assert_ne!(
             parent.words[1537].load(Ordering::Acquire) & WRITE,

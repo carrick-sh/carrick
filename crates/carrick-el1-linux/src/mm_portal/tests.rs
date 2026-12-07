@@ -10239,14 +10239,14 @@ fn arm_owed_child_abort_retires_under_its_held_child_editor() {
         || unpublished.abort(&portal, &words, 0),
     );
     assert_eq!(
-        verdict.peer,
-        Some(Err(carrick_sched_core::spaces::EditAdmissionRefusal::Stale)),
-        "#3708: a peer admitted at the child editor's release would retire a held child"
-    );
-    assert_eq!(
         verdict.abort,
         Ok(()),
         "#3708: the abort retires under its own child editor, never a bare Busy after the rollback"
+    );
+    assert_eq!(
+        verdict.peer,
+        Some(Err(carrick_sched_core::spaces::EditAdmissionRefusal::Stale)),
+        "#3708: a peer admitted at the child editor's release would retire a held child"
     );
     assert_eq!(
         parent_tables.words[1536].load(Ordering::Acquire),

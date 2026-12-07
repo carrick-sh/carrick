@@ -5408,6 +5408,45 @@ fn an_exit_with_a_fork_abort_owed_returns_the_loan_to_stock() {
 /// the successor MM.
 #[test]
 fn an_exec_with_a_contended_owed_fork_abort_enrols_on_editor_and_adopts_successor() {
+    exec_with_an_owed_fork_abort_enrols_on_the_holders_release(OwedAbortHold::ParentEditor);
+}
+
+/// Which release an exec's owed fork abort meets held (#3250, #3708).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwedAbortHold {
+    /// A peer vCPU still holds the parent MM's `SpaceEditor` (#3250).
+    ParentEditor,
+    /// A peer lane holds the never-published child's editor (#3708).
+    ClosedChildEditor,
+    /// A peer lane holds the never-published child's root (#3708).
+    ClosedChildRoot,
+}
+
+/// #3708: an exec whose owed fork abort meets the never-published child's
+/// editor held by a second live thread enrols in-ring on that child's own
+/// release (`PortalWaitCause::Editor` on the child's source) through the
+/// production path: sibling 42's `fork` parks owing its abort, the leader
+/// calls `execve`, 42 retires, a peer thread takes the closed child's editor
+/// and the parent's editor is released; the sole-member leader's
+/// `settle_exec_owed_fork_abort` runs `Aarch64NativeProcessService::abort_mm`
+/// -> `UnpublishedEl1Child::abort`, meets the held child and parks
+/// (`park_exec_owed_abort_wait`), not selectable while the peer holds; the
+/// peer's release wakes it and the one rerun aborts the child and adopts
+/// the successor MM. Busy once, then success.
+#[test]
+fn an_exec_whose_owed_abort_meets_the_held_closed_child_editor_enrols_and_adopts_successor() {
+    exec_with_an_owed_fork_abort_enrols_on_the_holders_release(OwedAbortHold::ClosedChildEditor);
+}
+
+/// #3708: as above, with the peer thread holding the never-published
+/// child's root (`PortalWaitCause::Reservations` on the child's source).
+#[test]
+fn an_exec_whose_owed_abort_meets_the_held_closed_child_root_enrols_and_adopts_successor() {
+    exec_with_an_owed_fork_abort_enrols_on_the_holders_release(OwedAbortHold::ClosedChildRoot);
+}
+
+#[allow(clippy::disallowed_methods)] // VM-free peer lane holding the closed child.
+fn exec_with_an_owed_fork_abort_enrols_on_the_holders_release(hold: OwedAbortHold) {
     use carrick_core_abi::service::{
         ExecAdoptionReceipt, ExecSuccessorBacking, ExecSuccessorEntry, ExecSuccessorManifest,
         ServiceCell,
@@ -5612,6 +5651,57 @@ fn an_exec_with_a_contended_owed_fork_abort_enrols_on_editor_and_adopts_successo
         "sibling retirement does not run the owed abort"
     );
 
+    // #3708: a second live thread takes the never-published child's editor
+    // or root, and only then does the vCPU release the parent's editor, so
+    // the leader's owed abort meets the child's own holder.
+    let (child_held_tx, child_held_rx) = std::sync::mpsc::channel::<()>();
+    let (child_release_tx, child_release_rx) = std::sync::mpsc::channel::<()>();
+    let mut child_peer = None;
+    if hold != OwedAbortHold::ParentEditor {
+        let child_mm = runtime
+            .with_root_owed_fork_abort_for_test(
+                |prepared: &Box<super::aarch64_process::Prepared>| {
+                    prepared.child.completion().child.mm()
+                },
+            )
+            .expect("the root owes its never-published child");
+        let region = core::ptr::from_ref(fixture.region) as usize;
+        let zone = core::ptr::from_ref(fixture.zone) as usize;
+        child_peer = Some(std::thread::spawn(move || {
+            // SAFETY: the fixture leaks both for the life of the test.
+            let region: &'static crate::mm_portal::test_support::Region =
+                unsafe { &*(region as *const crate::mm_portal::test_support::Region) };
+            // SAFETY: as above.
+            let zone: &'static ZoneTables<Aarch64ParkedContext> =
+                unsafe { &*(zone as *const ZoneTables<Aarch64ParkedContext>) };
+            let owner =
+                super::aarch64_process::Portal::for_zone(NonZeroU64::MIN, region.table(), zone);
+            let index = zone.spaces.find(child_mm.raw()).unwrap();
+            let editor = (hold == OwedAbortHold::ClosedChildEditor).then(|| {
+                owner
+                    .space_access(3)
+                    .unwrap()
+                    .try_begin_closed_child_edit(
+                        index,
+                        child_mm.raw(),
+                        carrick_sched_core::EditorHolder::from_worker(3).unwrap(),
+                    )
+                    .expect("the peer takes the closed child's editor")
+            });
+            let root = (hold == OwedAbortHold::ClosedChildRoot).then(|| {
+                owner
+                    .child_root(child_mm, 3)
+                    .expect("the peer takes the closed child's root")
+            });
+            child_held_tx.send(()).unwrap();
+            let _ = child_release_rx.recv();
+            drop(editor);
+            drop(root);
+        }));
+        child_held_rx.recv().unwrap();
+        editor_guard.release();
+    }
+
     // Leader is now sole member and resumes `exec_closing` WHILE `vcpu` STILL
     // holds the real parent `SpaceEditor`. The owed fork abort meets
     // `PortalWaitCause::Editor`: contention must enrol in-ring on the editor
@@ -5676,7 +5766,12 @@ fn an_exec_with_a_contended_owed_fork_abort_enrols_on_editor_and_adopts_successo
 
     // Release the parent SpaceEditor: `SpaceEditor::drop` notifies
     // `SpaceWaitCause::Editor`, waking the leader in-ring.
-    editor_guard.release();
+    if let Some(peer) = child_peer.take() {
+        child_release_tx.send(()).unwrap();
+        peer.join().unwrap();
+    } else {
+        editor_guard.release();
+    }
     let woken = fixture
         .zone
         .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
