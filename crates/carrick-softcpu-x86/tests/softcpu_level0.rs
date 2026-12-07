@@ -6270,10 +6270,15 @@ fn stopped_soft_cpu_moves_to_another_host_thread_and_runs() {
 
 /// `jmp short $+2` x `blocks`, then `jmp` back: `blocks + 1` distinct blocks.
 fn setup_working_set(blocks: usize) -> (SoftCpu, TestSoftMmuMemory, u64) {
+    setup_working_set_of(blocks, &[])
+}
+
+/// `blocks` one-shot blocks, each `body` then a jump to the next, and a
+/// final jump back to the first.
+fn setup_working_set_of(blocks: usize, body: &[u8]) -> (SoftCpu, TestSoftMmuMemory, u64) {
     let (code_va, stack_va) = (0x0040_0000u64, 0x0080_0000u64);
-    let mut code: Vec<u8> = std::iter::repeat_n([0xeb, 0x00], blocks)
-        .flatten()
-        .collect();
+    let block: Vec<u8> = body.iter().copied().chain([0xeb, 0x00]).collect();
+    let mut code: Vec<u8> = std::iter::repeat_n(block, blocks).flatten().collect();
     let back = -(code.len() as i32 + 5);
     code.push(0xe9);
     code.extend_from_slice(&back.to_le_bytes());
@@ -6458,6 +6463,67 @@ fn eviction_returns_code_arena_memory() {
     assert_eq!(again.live_blocks, cpu.code_residency().blocks);
     assert_eq!(again.peak_mapped_bytes, arena.peak_mapped_bytes);
     assert_eq!(again.regions_created, arena.regions_created);
+}
+
+/// Emptied regions go back to the host through the soft CPU's own
+/// invalidation (#3710). A full 16,384-block cache spans more than one
+/// region; `SoftCpu::set_cpuid_view` drops every cached block, so every
+/// region but the one kept empty is unmapped (one `munmap` each), nothing
+/// stays live, and the CPU then translates into the kept region without
+/// mapping another.
+#[test]
+fn dropping_every_block_unmaps_all_but_one_code_region() {
+    use carrick_host_jit::REGION_BYTES;
+    let blocks = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
+    // 32 `inc rax` per block: each block's code takes several slot quanta,
+    // so a full cache holds more than one region of code.
+    let body = [0x48u8, 0xff, 0xc0].repeat(32);
+    let (mut cpu, mut mem, _) = setup_working_set_of(blocks, &body);
+    for _ in 0..blocks {
+        assert!(matches!(
+            cpu.step_block(&mut mem).unwrap(),
+            SoftCpuExit::Continue { .. }
+        ));
+    }
+    let full = cpu.code_arena();
+    assert_eq!(full.live_blocks, blocks);
+    assert!(
+        full.regions >= 2 && full.regions_released == 0,
+        "the working set must span regions for this witness: {full:?}"
+    );
+    let before = carrick_host_jit::mapping_calls();
+
+    cpu.set_cpuid_view(Box::new(carrick_softcpu_x86::GuestCpuidView::default()))
+        .unwrap();
+
+    let emptied = cpu.code_arena();
+    let calls = carrick_host_jit::mapping_calls().since(before);
+    assert_eq!(
+        (
+            emptied.live_blocks,
+            emptied.live_bytes,
+            emptied.regions,
+            emptied.mapped_bytes,
+            emptied.regions_released,
+        ),
+        (0, 0, 1, REGION_BYTES, (full.regions - 1) as u64),
+        "regions emptied by invalidation stayed mapped: {emptied:?}"
+    );
+    assert_eq!(
+        (calls.mmap, calls.mprotect, calls.munmap),
+        (0, 0, (full.regions - 1) as u64)
+    );
+    assert_eq!(cpu.code_arena_spans().len(), 1);
+
+    assert!(matches!(
+        cpu.step_block(&mut mem).unwrap(),
+        SoftCpuExit::Continue { .. }
+    ));
+    let after = cpu.code_arena();
+    assert_eq!(
+        (after.live_blocks, after.regions, after.regions_created),
+        (1, 1, full.regions_created)
+    );
 }
 
 /// A successor link into an evicted block (#3709 on the arena, #3710). Hot
