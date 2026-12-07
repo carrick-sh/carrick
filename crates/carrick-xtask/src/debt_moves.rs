@@ -40,6 +40,24 @@ pub struct DebtAdmission {
     pub issue: u32,
 }
 
+/// An owner-approved rise of one neutral-debt counter (`neutral_debt`,
+/// #3734): a personality edge or reference, or a backend-specific arm, that
+/// truly cannot go to the shared path yet. It admits the rise only in the
+/// change that adds it; inherited from the base's file it is already spent.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeutralDebtAdmission {
+    /// A `neutral_debt::Family` name, such as `personality_edge`.
+    pub family: String,
+    pub crate_name: String,
+    /// The highest count this admission allows for the counter.
+    pub ceiling: u64,
+    /// Why the shared path cannot take this code now.
+    pub reason: String,
+    /// The issue that retires the admitted debt.
+    pub issue: u32,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DebtMoves {
@@ -50,6 +68,8 @@ pub struct DebtMoves {
     pub authority_debt_admissions: Vec<DebtAdmission>,
     #[serde(default)]
     pub terminal_custody: Vec<DebtMove>,
+    #[serde(default)]
+    pub neutral_debt_admissions: Vec<NeutralDebtAdmission>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
