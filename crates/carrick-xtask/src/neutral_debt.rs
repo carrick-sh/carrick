@@ -1596,6 +1596,7 @@ fn base_tree(root: &Path, base: &str) -> Result<tempfile::TempDir, String> {
 fn totals(counts: &Counts) -> String {
     Family::ALL
         .into_iter()
+        .filter(|family| !family.is_membership())
         .map(|family| {
             let (crates, total) = counts
                 .iter()
