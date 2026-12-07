@@ -678,9 +678,7 @@ pub fn ratchet(
                 "neutral debt admission listed twice: {admission:?}"
             ));
         }
-        if inherited.contains(admission) {
-            continue;
-        }
+
         let old = base.get(&key).copied().unwrap_or(0);
         let new = head.get(&key).copied().unwrap_or(0);
         if new <= old || new > admission.ceiling {
