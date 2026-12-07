@@ -102,7 +102,7 @@ run_mutant M8-halt-unpublished "$PARK" "the parked halted vCPU still holds block
 # run_chain: count each block as it retires (#3709 counted at chain exit).
 run_mutant M9-account-at-chain-exit "$INCHAIN" "misses blocks its own chain retired"
 run_mutant M9-account-at-chain-exit "$SKEW" "lost the vCPU's own"
-run_mutant M9-account-at-chain-exit "$CHAIN" "metric: SoftcpuBlockClockHeldBlocks"
+run_mutant M9-account-at-chain-exit "$CHAIN" "never reached the shared floor"
 run_mutant M9-account-at-chain-exit "$RUNNER" "cpu 0 read host time, not the floor"
 # MonotonicTscClock::account_blocks: the shared floor's add.
 run_mutant M13-floor-drops-publication "$CHAIN" "never reached the shared floor"
