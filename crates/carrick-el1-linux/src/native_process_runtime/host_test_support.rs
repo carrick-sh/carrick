@@ -3953,6 +3953,30 @@ fn park_anonymous_sibling_on<C: ProcessContext + 'static>(
     sibling: &ExecSibling,
     cause: carrick_sched_core::spaces::notification::SpaceWaitCause,
 ) -> carrick_sched_core::object_wait::ObjectWaitKey {
+    park_edit_sibling_on(fixture, sibling, cause, EditParkToken::AnonymousEdit)
+}
+
+/// Which receipt a sibling's address-space edit park holds.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditParkToken {
+    /// The anonymous syscall replay token `coordinate_anonymous_edit_wait`
+    /// mints (ARM and x86 syscall edits).
+    AnonymousEdit,
+    /// The metadata receipt the x86 contended-fault park publishes on the
+    /// same edit key (`carrick-x86-cpl0` `anonymous.rs`, `park_contended_fault`
+    /// and the portal fault wait): a fault in a host-file `pread`'s copy into
+    /// a fresh map parks with it.
+    ContendedFault,
+}
+
+#[cfg(test)]
+fn park_edit_sibling_on<C: ProcessContext + 'static>(
+    fixture: &NativeSignalFixture<C>,
+    sibling: &ExecSibling,
+    cause: carrick_sched_core::spaces::notification::SpaceWaitCause,
+    token: EditParkToken,
+) -> carrick_sched_core::object_wait::ObjectWaitKey {
     use carrick_core::wait::{
         EditWaitOutcome, ObjectParkRequest, coordinate_anonymous_edit_wait, park_object_record,
     };
@@ -3971,11 +3995,24 @@ fn park_anonymous_sibling_on<C: ProcessContext + 'static>(
         .unwrap();
     let notifications = space.notifications(NonZeroU64::MIN).unwrap();
     let key = notifications.key(cause);
+    let metadata_generation = core::cell::Cell::new(0);
     let outcome = coordinate_anonymous_edit_wait(
         &notifications,
         None,
         || Some(Some(cause)),
         |key, snapshot, operation| {
+            let operation = match token {
+                EditParkToken::AnonymousEdit => operation,
+                EditParkToken::ContendedFault => {
+                    let metadata =
+                        carrick_sched_core::object_wait::OperationToken::metadata_request(
+                            snapshot.observed().revision().max(1),
+                        )
+                        .unwrap();
+                    metadata_generation.set(metadata.generation());
+                    metadata
+                }
+            };
             let request = ObjectParkRequest::from_locked_snapshot(key, snapshot, operation, None);
             let parked = park_object_record(
                 fixture.zone,
@@ -4030,14 +4067,22 @@ fn park_anonymous_sibling_on<C: ProcessContext + 'static>(
             census.operation,
             census.operation_generation,
         ),
-        (
-            key.index(),
-            key.generation(),
-            carrick_sched_core::object_wait::OperationToken::anonymous_edit(key)
-                .unwrap()
-                .index(),
-            key.generation(),
-        )
+        match token {
+            EditParkToken::AnonymousEdit => (
+                key.index(),
+                key.generation(),
+                carrick_sched_core::object_wait::OperationToken::anonymous_edit(key)
+                    .unwrap()
+                    .index(),
+                key.generation(),
+            ),
+            EditParkToken::ContendedFault => (
+                key.index(),
+                key.generation(),
+                u64::MAX,
+                metadata_generation.get(),
+            ),
+        }
     );
     assert!(matches!(
         fixture.zone.record(sibling.record.id).claim(),
@@ -4751,15 +4796,58 @@ mod anonymous_wait_cancellation_tests {
         >(arm_words);
     }
 
+    /// #3759: a reader thread whose host-file `pread` copy faulted into a
+    /// fresh map while another thread edited the address space parks on the
+    /// edit key with the x86 contended-fault park's metadata receipt. The
+    /// editor finishes and wakes it; the root's `exit_group` then closes the
+    /// process before the reader replays its fault. Its next selection
+    /// retires it through `resume_checkpoint` -> `retire_closing_member`.
+    /// Before, the terminal release took only an anonymous-edit token, so the
+    /// metadata receipt read as a pending operation: the record requeued,
+    /// `retire_zone_current` refused and the run quarantined ("native process
+    /// quarantined at native_process_runtime.rs:8497:36", KVM and soft x86).
+    #[test]
+    fn exit_group_retires_a_woken_contended_fault_member_without_quarantine() {
+        woken_edit_member_retires_on_close::<
+            ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(words, EditParkToken::ContendedFault);
+    }
+
+    /// The same metadata receipt on the ARM lane's context and MMU: the
+    /// neutral terminal release owns it whichever ISA parked it.
+    #[test]
+    fn arm_exit_group_retires_a_woken_contended_fault_member_without_quarantine() {
+        woken_edit_member_retires_on_close::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words, EditParkToken::ContendedFault);
+    }
+
     fn woken_anonymous_edit_member_retires_on_close<
         C: ProcessContext + 'static,
         B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
     >(
         make_words: fn(AddressContext<RootGpa>) -> C,
     ) {
+        woken_edit_member_retires_on_close::<C, B>(make_words, EditParkToken::AnonymousEdit);
+    }
+
+    fn woken_edit_member_retires_on_close<
+        C: ProcessContext + 'static,
+        B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+    >(
+        make_words: fn(AddressContext<RootGpa>) -> C,
+        token: EditParkToken,
+    ) {
         let fixture = native_exec_fixture_for::<C, B>(make_words);
         let sibling = add_signal_sibling(&fixture, None, false);
-        let key = park_anonymous_sibling(&fixture, &sibling);
+        let key = park_edit_sibling_on(
+            &fixture,
+            &sibling,
+            carrick_sched_core::spaces::notification::SpaceWaitCause::Editor,
+            token,
+        );
         fixture
             .zone
             .object_wait_with_completion(key, &carrick_sched_core::ShortLockSpin, &|effects| {
@@ -4771,8 +4859,19 @@ mod anonymous_wait_cancellation_tests {
         let woken = fixture.zone.record(sibling.record.id);
         assert_eq!(
             woken.object_operation_kind(),
-            Some(carrick_sched_core::object_wait::OperationKind::AnonymousEdit),
+            Some(match token {
+                EditParkToken::AnonymousEdit => {
+                    carrick_sched_core::object_wait::OperationKind::AnonymousEdit
+                }
+                EditParkToken::ContendedFault => {
+                    carrick_sched_core::object_wait::OperationKind::Metadata
+                }
+            }),
             "the woken member keeps its replay token until it replays"
+        );
+        assert!(
+            !woken.is_cancelled(),
+            "an edit wake before the close leaves the member uncancelled"
         );
         {
             let source = BornInZoneSource {
