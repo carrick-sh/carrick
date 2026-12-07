@@ -280,6 +280,12 @@ fn a_new_personality_edge_of_any_kind_is_refused() {
             "[dependencies]\nlinux-alias = { workspace = true }\n".to_owned(),
         ),
         (
+            "optional",
+            format!(
+                "[dependencies]\ncarrick-personality-linux = {{ path = \"../carrick-personality-linux\", optional = true }}\n"
+            ),
+        ),
+        (
             "out of tree",
             "[dependencies]\nacme-personality-plan9 = { path = \"../../elsewhere\" }\n".to_owned(),
         ),
@@ -1781,4 +1787,38 @@ fn a_self_dev_dependency_adds_no_reach() {
             "[features]\ntest-support = []\n[dev-dependencies]\ncarrick-debtor = { path = \".\", features = [\"test-support\"] }\n",
         );
     });
+}
+
+/// A crate whose default features do not build on the gate host is read in
+/// a second pass with the policy's `gate_host_features`, so its loads are
+/// still the compiler's to report.
+#[test]
+fn a_crate_built_with_the_gate_host_features_is_read() {
+    let platform = |fixture: &Fixture| {
+        fixture.write("extra/sneaky.rs", SNEAKY);
+        fixture.append(
+            NEUTRAL_MANIFEST,
+            "[features]\ndefault = [\"other-host\"]\nother-host = []\nthis-host = []\n",
+        );
+        fixture.append(
+            NEUTRAL_SOURCE,
+            "#[cfg(feature = \"other-host\")]\ncompile_error!(\"not on this host\");\n\
+             #[path = \"../../../extra\"]\npub mod a { pub mod sneaky; }\n",
+        );
+    };
+    refused(
+        "without gate host features",
+        platform,
+        &["carrick-neutral did not build on the gate host"],
+    );
+    refused(
+        "with gate host features",
+        |fixture| {
+            platform(fixture);
+            fixture.edit_policy(|policy| {
+                policy["gate_host_features"] = serde_json::json!(["this-host"]);
+            });
+        },
+        &["carrick-neutral reads extra/sneaky.rs"],
+    );
 }
