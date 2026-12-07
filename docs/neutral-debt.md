@@ -23,7 +23,8 @@ Per workspace crate, from source alone (`just xtask neutral-debt --list`):
 the personality and its clients, the crates that bind a personality to the
 kernel, and the ISA and backend crates. A crate that is not listed is neutral.
 An out-of-tree personality is recognised by name (`*personality*`, except
-`carrick-personality-api`).
+`carrick-personality-api`), and a crate so named counts as a member of the
+personality side, so adding one needs an admission too.
 
 The backend families are a mechanical proxy for backend-specific copies of
 neutral logic. They don't see a copy that lives in a backend crate under a
@@ -67,5 +68,5 @@ an entry to `neutral_debt_admissions` in `scripts/migrate/authority-moves.json`:
 
 `issue` is the issue that retires the debt. The entry admits the rise only in
 the change that adds it. Once it is in the base it is spent: a later rise
-needs a new entry. An entry that admits nothing, or lacks a reason or an
-issue, fails the check.
+of the same counter needs that entry's ceiling and reason rewritten. An
+entry that admits nothing, or lacks a reason or an issue, fails the check.
