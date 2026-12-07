@@ -222,10 +222,7 @@ impl MsrFile {
     }
 
     /// Attaches an injectable [`TscClock`] for deterministic or shared TSC reads and deadline waits.
-    ///
-    /// Blocks this vCPU still holds are published to the clock it leaves.
     pub fn set_clock(&mut self, clock: Arc<dyn TscClock>) {
-        self.publish_blocks();
         self.clock = Some(clock);
     }
 

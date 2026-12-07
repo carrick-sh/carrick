@@ -2707,22 +2707,298 @@ fn parking_in_hlt_publishes_the_blocks_the_vcpu_holds() {
     }
 }
 
-/// A `MonotonicTscClock` attached to a vCPU as its clock directly, without a
-/// lane, still counts every block the vCPU retires.
+/// `rdmsr(IA32_TSC)` into `r8` (`first`) or `r9`.
+fn rdmsr_tsc_into(first: bool) -> Vec<u8> {
+    #[rustfmt::skip]
+    let mut code = vec![
+        0xb9, 0x10, 0x00, 0x00, 0x00,       // mov ecx, 0x10 (IA32_TSC)
+        0x0f, 0x32,                         // rdmsr
+        0x48, 0xc1, 0xe2, 0x20,             // shl rdx, 32
+        0x48, 0x09, 0xd0,                   // or rax, rdx
+    ];
+    code.extend_from_slice(if first {
+        &[0x49, 0x89, 0xc0] // mov r8, rax
+    } else {
+        &[0x49, 0x89, 0xc1] // mov r9, rax
+    });
+    code
+}
+
+/// Guest code: `first`, then `spin` plain one-jump-back blocks, then `second`,
+/// then `out 0x80, al`.
+fn read_spin_read_code(first: &[u8], spin: u32, second: &[u8]) -> Vec<u8> {
+    let mut code = first.to_vec();
+    code.push(0xb9); // mov ecx, spin
+    code.extend_from_slice(&spin.to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xc9, 0x75, 0xfc]); // 1: dec ecx; jnz 1b
+    code.extend_from_slice(second);
+    code.extend_from_slice(&[0xe6, 0x80]); // out 0x80, al
+    code
+}
+
+/// Run [`read_spin_read_code`] in chained launches of the production quantum.
+/// Returns `(r8, r9, blocks retired)`.
+fn run_read_spin_read(machine: &mut SoftMachine<ApicTestMemory>) -> (u64, u64, u64) {
+    let mut session = machine.running();
+    let mut total = 0u64;
+    let mut launches = 0u64;
+    loop {
+        let launch = session
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        total += launch.blocks;
+        launches += 1;
+        match launch.exit {
+            None => assert!(total < 2_000, "the loop did not exit"),
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    assert!(
+        launches < total / 8,
+        "the {total} blocks did not chain ({launches} launches)"
+    );
+    let ctx = session.context();
+    (ctx.gpr[reg::R8], ctx.gpr[reg::R9], total)
+}
+
+/// The `IA32_TSC` MSR read path of the same claim: a `RDMSR(IA32_TSC)` in a
+/// later block of a chain includes every block the chain retired before it.
 #[test]
-fn a_block_floor_clock_attached_without_a_lane_still_counts_blocks() {
+fn ia32_tsc_msr_read_inside_a_chain_includes_the_blocks_the_chain_retired() {
+    for spin in [40u32, 300] {
+        let clock = shared_floor_clock();
+        let code = read_spin_read_code(&rdmsr_tsc_into(true), spin, &rdmsr_tsc_into(false));
+        let (mut machine, _, _) = setup_apic_machine(0, &code);
+        machine.set_shared_block_tsc_clock(Arc::clone(&clock));
+        let (t1, t2, total) = run_read_spin_read(&mut machine);
+        let spin = u64::from(spin);
+        assert!(
+            t2 >= t1 + spin * FLOOR_TICKS_PER_BLOCK,
+            "spin {spin}: the second IA32_TSC read {t2:#x} misses blocks its own chain \
+             retired after the first read {t1:#x}"
+        );
+        assert!(
+            t2 <= total * FLOOR_TICKS_PER_BLOCK,
+            "spin {spin}: the IA32_TSC read {t2:#x} is ahead of the {total} blocks retired"
+        );
+    }
+}
+
+/// A floor step the local APIC timer can count: with the divider at 128, one
+/// block is `1 << 25` timer counts, so a 32-bit count spans 127 blocks. Host
+/// time stays far below one step for the length of a test.
+const LAPIC_FLOOR_TICKS_PER_BLOCK: u64 = 1 << 32;
+const LAPIC_COUNTS_PER_BLOCK: u64 = LAPIC_FLOOR_TICKS_PER_BLOCK / 128;
+const LAPIC_DCR_DIVIDE_BY_128: u32 = 0b1010;
+
+fn lapic_floor_machine(code: &[u8]) -> SoftMachine<ApicTestMemory> {
+    let clock = Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
+        0,
+        LAPIC_FLOOR_TICKS_PER_BLOCK,
+    ));
+    let (mut machine, _, _) = setup_apic_machine(0, code);
+    machine.set_shared_block_tsc_clock(clock);
+    let ctx = machine.context_mut();
+    // Interrupts off: a fired timer latches and the witness reads its count.
+    ctx.rflags &= !(1 << 9);
+    ctx.gpr[reg::RSI] = LAPIC_DEFAULT_PHYS_BASE;
+    ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &0x1ffu32.to_le_bytes());
+    ctx.lapic_mmio_write(
+        LAPIC_LVT_TIMER_OFFSET,
+        &(LAPIC_LVT_TIMER_MODE_ONESHOT | 0xef).to_le_bytes(),
+    );
+    ctx.lapic_mmio_write(
+        LAPIC_TIMER_DCR_OFFSET,
+        &LAPIC_DCR_DIVIDE_BY_128.to_le_bytes(),
+    );
+    machine
+}
+
+/// The local APIC register read path of the same claim: the timer's current
+/// count, read through the xAPIC page in a later block of a chain, has counted
+/// down by every block the chain retired since the earlier read.
+#[test]
+fn lapic_timer_count_read_inside_a_chain_includes_the_blocks_the_chain_retired() {
+    let ccr = LAPIC_TIMER_CCR_OFFSET.to_le_bytes();
+    let spin = 40u32;
+    let mut machine = lapic_floor_machine(&read_spin_read_code(
+        &[0x44, 0x8b, 0x86, ccr[0], ccr[1], 0x00, 0x00], // mov r8d, [rsi + CCR]
+        spin,
+        &[0x44, 0x8b, 0x8e, ccr[0], ccr[1], 0x00, 0x00], // mov r9d, [rsi + CCR]
+    ));
+    // 120 blocks of count: it does not expire inside the witness.
+    let initial = u32::try_from(120 * LAPIC_COUNTS_PER_BLOCK).unwrap();
+    machine
+        .context_mut()
+        .lapic_mmio_write(LAPIC_TIMER_ICR_OFFSET, &initial.to_le_bytes());
+    let (c1, c2, total) = run_read_spin_read(&mut machine);
+    assert!(c1 <= u64::from(initial) && c2 != 0, "the timer expired");
+    let counted = c1 - c2;
+    // The first read is host time, which is below one block.
+    let least = u64::from(spin - 1) * LAPIC_COUNTS_PER_BLOCK;
+    assert!(
+        counted >= least,
+        "the timer count fell {counted:#x} between the reads: it misses blocks the \
+         chain retired ({} blocks are {least:#x})",
+        spin - 1
+    );
+    assert!(
+        u64::from(initial) - c2 <= total * LAPIC_COUNTS_PER_BLOCK,
+        "the timer count {c2:#x} is ahead of the {total} blocks retired"
+    );
+}
+
+/// A timer's deadline is computed from a counter that includes the blocks the
+/// vCPU holds. The guest retires 40 blocks (fewer than a batch, so all are
+/// unpublished), then arms a one-shot timer 100 blocks out through the xAPIC
+/// page. The timer fires 100 blocks after the write, not 100 blocks after the
+/// last publication. The launches are unchained so the poll sees every block.
+#[test]
+fn timer_armed_on_unpublished_blocks_expires_a_full_count_later() {
+    const ARMED_AFTER: u32 = 40;
+    const COUNT_BLOCKS: u64 = 100;
+    let count = u32::try_from(COUNT_BLOCKS * LAPIC_COUNTS_PER_BLOCK).unwrap();
+    let icr = LAPIC_TIMER_ICR_OFFSET.to_le_bytes();
+    let mut code = vec![0xb9]; // mov ecx, ARMED_AFTER
+    code.extend_from_slice(&ARMED_AFTER.to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xc9, 0x75, 0xfc]); // 1: dec ecx; jnz 1b
+    code.extend_from_slice(&[0xc7, 0x86, icr[0], icr[1], 0x00, 0x00]); // mov dword [rsi + ICR], count
+    code.extend_from_slice(&count.to_le_bytes());
+    code.extend_from_slice(&[0xeb, 0xfe]); // jmp self
+    let mut machine = lapic_floor_machine(&code);
+    let mut session = machine.running();
+    let mut retired = 0u64;
+    while session.context().lapic().timer_fire_count() == 0 {
+        assert!(retired < 400, "the timer never fired");
+        assert_eq!(session.step_with_kick(&|| false).unwrap(), None);
+        retired += 1;
+    }
+    let armed_after = u64::from(ARMED_AFTER);
+    assert!(
+        retired >= armed_after + COUNT_BLOCKS,
+        "the timer fired {retired} blocks in: armed after {armed_after} blocks for \
+         {COUNT_BLOCKS} more, its deadline was computed without the blocks the vCPU held"
+    );
+    assert!(
+        retired <= armed_after + COUNT_BLOCKS + 4,
+        "the timer fired late, {retired} blocks in"
+    );
+}
+
+/// A guest write to `IA32_TSC` sets the counter from that instruction on: the
+/// blocks the vCPU retired before the write and had not published are not
+/// added to the written value afterwards. The guest retires 40 blocks, writes
+/// the counter, and reads it back two blocks later, in one chain.
+#[test]
+fn ia32_tsc_write_does_not_gain_the_blocks_retired_before_it() {
+    // Asymmetric in every byte, with the top bit of the low half set.
+    const WRITTEN: u64 = 0x0123_4567_89ab_cdef;
+    #[rustfmt::skip]
+    let code = [
+        0xb9, 0x28, 0x00, 0x00, 0x00,       // mov ecx, 40
+        0xff, 0xc9,                         // 1: dec ecx
+        0x75, 0xfc,                         // jnz 1b
+        0xb9, 0x10, 0x00, 0x00, 0x00,       // mov ecx, 0x10 (IA32_TSC)
+        0xb8, 0xef, 0xcd, 0xab, 0x89,       // mov eax, 0x89abcdef
+        0xba, 0x67, 0x45, 0x23, 0x01,       // mov edx, 0x01234567
+        0x0f, 0x30,                         // wrmsr
+        0x0f, 0x31,                         // rdtsc
+        0x48, 0xc1, 0xe2, 0x20,             // shl rdx, 32
+        0x48, 0x09, 0xd0,                   // or rax, rdx
+        0x49, 0x89, 0xc1,                   // mov r9, rax
+        0xe6, 0x80,                         // out 0x80, al
+    ];
     let clock = shared_floor_clock();
-    let mut machine = spinning_machine();
+    let (mut machine, _, _) = setup_apic_machine(0, &code);
+    machine.set_shared_block_tsc_clock(Arc::clone(&clock));
+    let mut session = machine.running();
+    loop {
+        let launch = session
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        match launch.exit {
+            None => {}
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    let read = session.context().gpr[reg::R9];
+    let gained = read.wrapping_sub(WRITTEN) / FLOOR_TICKS_PER_BLOCK;
+    assert!(
+        read >= WRITTEN && gained <= 2,
+        "the counter was written {WRITTEN:#x} and read {read:#x} two blocks later: it \
+         gained {gained} blocks, those the vCPU retired before the write"
+    );
+}
+
+/// A clock that only counts whole blocks and cannot answer a poll for blocks
+/// it has not been given ([`carrick_softcpu_x86::TscClock::peek_tsc`]'s default).
+#[derive(Debug, Default)]
+struct BlockStepClock(std::sync::atomic::AtomicU64);
+
+impl BlockStepClock {
+    const TICKS_PER_BLOCK: u64 = 1_000;
+}
+
+impl carrick_softcpu_x86::TscClock for BlockStepClock {
+    fn now_tsc(&self, _tsc_hz: u64) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn account_block(&self) {
+        self.0
+            .fetch_add(Self::TICKS_PER_BLOCK, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn wait_until(
+        &self,
+        _deadline_tsc: Option<u64>,
+        _tsc_hz: u64,
+        _node: &carrick_softcpu_x86::ApicNode,
+        _max_wait: Duration,
+        ready: &dyn Fn() -> bool,
+    ) -> bool {
+        ready()
+    }
+}
+
+/// A vCPU's timer is exact on any clock: one that cannot answer a poll for
+/// unpublished blocks is given them before the poll reads it. A deadline ten
+/// blocks out fires at the poll after the tenth block.
+#[test]
+fn timer_poll_publishes_to_a_clock_that_cannot_count_unpublished_blocks() {
+    let clock = Arc::new(BlockStepClock::default());
+    let (mut machine, _, _) = setup_apic_machine(0, &[0xeb, 0xfe]); // jmp self
     machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_softcpu_x86::TscClock>);
-    let launch = machine
-        .running()
-        .run_chain(100, &|| false, |_, _| {})
-        .unwrap();
-    assert_eq!((launch.blocks, launch.exit), (100, None));
+    let ctx = machine.context_mut();
+    // Interrupts off: the fired timer latches and the witness reads its count.
+    ctx.rflags &= !(1 << 9);
+    ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &0x1ffu32.to_le_bytes());
+    ctx.lapic_mmio_write(
+        LAPIC_LVT_TIMER_OFFSET,
+        &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
+    );
+    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+        &GuestCpuidView::default()
+            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+    );
+    ctx.write_msr(
+        MSR_IA32_TSC_DEADLINE,
+        10 * BlockStepClock::TICKS_PER_BLOCK,
+        caps,
+    )
+    .unwrap();
+    let mut session = machine.running();
+    // The poll at the head of a launch sees the blocks retired before it.
+    step_blocks(&mut session, 10);
+    assert_eq!(session.context().lapic().timer_fire_count(), 0);
+    step_blocks(&mut session, 1);
     assert_eq!(
-        published_tsc(&clock),
-        100 * FLOOR_TICKS_PER_BLOCK,
-        "a block-floor clock attached without a lane dropped its vCPU's blocks"
+        session.context().lapic().timer_fire_count(),
+        1,
+        "the timer did not fire at its tenth block: the poll read a clock that \
+         had not been given the vCPU's blocks"
     );
 }
 
