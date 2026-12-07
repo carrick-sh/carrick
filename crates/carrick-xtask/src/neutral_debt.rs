@@ -236,6 +236,20 @@ fn manifests(root: &Path) -> Result<Vec<Manifest>, String> {
         .map_err(|error| format!("workspace manifest: {error}"))?;
     let workspace: toml::Table =
         toml::from_str(&workspace_text).map_err(|error| format!("workspace manifest: {error}"))?;
+    // Only `crates/*` is scanned, so a member anywhere else would be debt the
+    // census cannot see.
+    let members = workspace
+        .get("workspace")
+        .and_then(|workspace| workspace.get("members"))
+        .and_then(toml::Value::as_array);
+    if !members.is_some_and(|members| members.len() == 1 && members[0].as_str() == Some("crates/*"))
+    {
+        return Err(
+            "neutral debt: workspace members must be exactly [\"crates/*\"]; a member \
+             elsewhere would not be counted"
+                .to_owned(),
+        );
+    }
     let workspace = workspace
         .get("workspace")
         .and_then(|workspace| workspace.get("dependencies"))
