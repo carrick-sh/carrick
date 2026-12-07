@@ -528,6 +528,39 @@ mod tests {
         f()
     }
 
+    /// The backing object of each of `arena`'s regions, by inode: what names
+    /// a region in the host's table whatever address it is mapped at. An
+    /// address does not: a region unmapped here can have its range taken by
+    /// another test's region at once.
+    fn region_objects(arena: &CodeArena) -> Vec<u64> {
+        use std::os::fd::AsRawFd;
+        bookkeeping(&arena.inner)
+            .regions
+            .iter()
+            .flatten()
+            .map(|region| {
+                // SAFETY: an all-zero `stat` is a valid value to overwrite.
+                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: a live descriptor and a writable `stat`.
+                assert_eq!(
+                    unsafe { libc::fstat(region.backing.as_raw_fd(), &mut stat) },
+                    0
+                );
+                stat.st_ino
+            })
+            .collect()
+    }
+
+    /// The inode of every arena backing object mapped in this process.
+    fn mapped_objects() -> Vec<u64> {
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("memfd:carrick-jit"))
+            .map(|line| line.split_whitespace().nth(4).unwrap().parse().unwrap())
+            .collect()
+    }
+
     /// `(start, end, perms)` of every mapping of an arena backing object in
     /// this process, from the host's own table.
     fn arena_mappings() -> Vec<(usize, usize, String)> {
@@ -651,7 +684,8 @@ mod tests {
             (full.regions, full.mapped_bytes, full.live_bytes),
             (3, 3 * REGION_BYTES, 3 * REGION_BYTES)
         );
-        let spans = arena.region_spans();
+        let objects = region_objects(&arena);
+        assert_eq!(objects.len(), 3);
         // One region's blocks go: with no other empty region, it is kept.
         blocks.drain(..per_region);
         assert_eq!(arena.census().regions, 3);
@@ -668,13 +702,10 @@ mod tests {
         );
         assert_eq!((after.regions_created, after.regions_released), (3, 2));
         assert_eq!(after.peak_mapped_bytes, 3 * REGION_BYTES);
-        let still: Vec<_> = spans
+        let mapped = mapped_objects();
+        let still: Vec<_> = objects
             .iter()
-            .filter(|&&(start, end)| {
-                arena_mappings()
-                    .iter()
-                    .any(|&(s, e, _)| s < end && e > start)
-            })
+            .filter(|object| mapped.contains(object))
             .collect();
         assert_eq!(still.len(), 1, "{still:?}");
         let calls = crate::mapping_calls().since(before);
@@ -685,13 +716,10 @@ mod tests {
         drop(huge);
         assert_eq!(arena.census().mapped_bytes, REGION_BYTES);
         // The last handle unmaps the kept region too.
-        let last = arena.region_spans();
+        let last = region_objects(&arena);
+        assert_eq!(last.len(), 1);
         drop(arena);
-        assert!(
-            !arena_mappings()
-                .iter()
-                .any(|&(s, e, _)| s < last[0].1 && e > last[0].0)
-        );
+        assert!(!mapped_objects().contains(&last[0]));
     }
 
     /// A block keeps its region mapped after every `CodeArena` handle is
