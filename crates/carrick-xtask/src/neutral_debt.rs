@@ -142,13 +142,20 @@ impl Policy {
         self.backend_crates.iter().any(|name| name == package)
     }
 
-    /// The exemption lists as counters, so membership is ratcheted as well.
-    fn membership(&self) -> Counts {
+    /// The exemptions as counters, so membership is ratcheted as well: every
+    /// listed crate, and every crate of the tree that is a personality by
+    /// name alone.
+    fn membership(&self, manifests: &[Manifest]) -> Counts {
         let mut counts = Counts::new();
+        let by_name = manifests
+            .iter()
+            .map(|manifest| &manifest.package)
+            .filter(|package| self.is_personality(package));
         for name in self
             .personality_crates
             .iter()
             .chain(&self.personality_binders)
+            .chain(by_name)
         {
             counts.insert((Family::PersonalitySide, name.clone()), 1);
         }
@@ -613,7 +620,7 @@ fn is_production_file(relative: &Path) -> bool {
 /// Count every family for the tree at `root` under `policy`.
 pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
     let manifests = manifests(root)?;
-    let mut counts = policy.membership();
+    let mut counts = policy.membership(&manifests);
     dependency_counts(&manifests, policy, &mut counts);
     for manifest in &manifests {
         let personality = !policy.personality_exempt(&manifest.package);
@@ -760,7 +767,7 @@ fn base_counts(root: &Path, base: &str, policy: &Policy) -> Result<Counts, Strin
         counts.retain(|(family, _), _| {
             !matches!(family, Family::PersonalitySide | Family::BackendSide)
         });
-        counts.extend(Policy::parse(&text.stdout)?.membership());
+        counts.extend(Policy::parse(&text.stdout)?.membership(&manifests(temporary.path())?));
     }
     Ok(counts)
 }

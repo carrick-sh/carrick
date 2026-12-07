@@ -555,6 +555,25 @@ fn reclassifying_a_crate_out_of_the_census_is_refused() {
             &[&format!("{family} for carrick-debtor: 0 -> 1")],
         );
     }
+    // A crate that is a personality by name alone is exempt without being
+    // listed, so its arrival is a rise of the personality side as well.
+    refused(
+        "a new crate named like a personality",
+        |fixture| {
+            fixture.write(
+                "crates/carrick-personality-glue/Cargo.toml",
+                &manifest(
+                    "carrick-personality-glue",
+                    &format!("[dependencies]\ncarrick-personality-linux = {LINUX}\n"),
+                ),
+            );
+            fixture.write(
+                "crates/carrick-personality-glue/src/lib.rs",
+                "pub use carrick_personality_linux::A;\n",
+            );
+        },
+        &["personality_side for carrick-personality-glue: 0 -> 1"],
+    );
 }
 
 fn moves(entries: &[(&str, &str, u64, &str, u32)]) -> String {
