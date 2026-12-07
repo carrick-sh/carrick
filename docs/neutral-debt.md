@@ -14,7 +14,7 @@ Per workspace crate, from source alone (`just xtask neutral-debt --list`):
 | --- | --- |
 | `personality_edge` | Declared Cargo edges (normal, dev, build, any target table, renamed or workspace-inherited) onto a personality crate. |
 | `personality_reach` | 1 when the crate reaches a personality crate through its own edges and the normal/build closure behind them. |
-| `personality_ref` | Source references to a personality crate: one per imported `use` leaf, one per other path mention. Tests count. |
+| `personality_ref` | Source references to a personality crate: one per imported `use` leaf, one per other path mention, and each use of a file-local `as` alias. Tests count. |
 | `backend_cfg` | Production `cfg`, `cfg_attr` and `cfg!` predicates that select on `target_arch` or a backend- or ISA-named feature. |
 | `backend_item` | Production items (`mod`, `fn`, types, constants) whose name carries an ISA or backend word (`x86`, `aarch64`, `a64`, `kvm`, `hvf`, `cpl0`, …). |
 | `personality_side`, `backend_side` | Membership of the exemption lists below. |
@@ -30,6 +30,15 @@ neutral logic. They don't see a copy that lives in a backend crate under a
 neutral name; `authority-debt` already keys host threads, waits and timers by
 owner and lane for those crates. `el1` is not a backend word, because the
 shared kernel modules still carry it in their names.
+
+## What it does not see
+
+- A glob import (`use personality::mm::*`) counts once, whatever it brings in.
+- A personality item re-exported by another crate is not a reference where it
+  is used. `personality_reach` still records that the crate reaches it.
+- An out-of-tree personality whose name lacks `personality` must be listed in
+  `personality_crates`.
+- Workspace members outside `crates/` are not scanned; today there are none.
 
 ## How it ratchets
 

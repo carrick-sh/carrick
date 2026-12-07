@@ -599,7 +599,7 @@ fn is_production_file(relative: &Path) -> bool {
 /// Count every family for the tree at `root` under `policy`.
 pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
     let manifests = manifests(root)?;
-    let mut counts = policy.membership();
+    let mut counts = Counts::new();
     dependency_counts(&manifests, policy, &mut counts);
     for manifest in &manifests {
         let personality = !policy.personality_exempt(&manifest.package);
