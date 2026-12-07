@@ -1898,4 +1898,9 @@ fn checkouts_sharing_a_target_directory_keep_their_own_loads() {
         );
         assert!(clean_status.success(), "the clean checkout must pass");
     }
+    // Deterministically: each checkout compiled into a directory of its own.
+    let own: Vec<_> = std::fs::read_dir(shared.path().join("neutral-debt"))
+        .expect("the load check builds under <target>/neutral-debt")
+        .collect();
+    assert_eq!(own.len(), 2, "{own:?}");
 }
