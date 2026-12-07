@@ -4119,7 +4119,7 @@ mod tests {
         {
             let fixture = mutation_child(Upper::Host);
             let authority = authority_of(&fixture.dispatcher).in_cwd("/");
-            let stat_ino = |path: &[u8]| -> u64 {
+            let stat = |path: &[u8]| -> carrick_abi::LinuxStat {
                 let (rc, bytes) = fixture.result(
                     Some(&authority),
                     record(
@@ -4132,10 +4132,9 @@ mod tests {
                     ),
                 );
                 assert_eq!(rc, 0, "stat {}", String::from_utf8_lossy(path));
-                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes)
-                    .unwrap()
-                    .st_ino
+                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes).unwrap()
             };
+            let stat_ino = |path: &[u8]| stat(path).st_ino;
             let call = || -> i64 {
                 let rdwr = carrick_abi::LINUX_O_RDWR;
                 match (trigger, x86) {
@@ -4192,6 +4191,7 @@ mod tests {
             };
 
             let lower_ino = stat_ino(SRC);
+            let lower_mode = stat(SRC).st_mode;
             test_copy_up_fault::fail_next(step, errno);
             let failed = call();
             let consumed = !test_copy_up_fault::armed();
@@ -4223,6 +4223,13 @@ mod tests {
             };
             assert_eq!(fixture.venue_contents(&authority, published), LOWER);
             assert_eq!(stat_ino(published), lower_ino, "{trigger:?} x86={x86}");
+            // The staging file is created 0600; the lower's mode is applied
+            // before publication.
+            assert_eq!(
+                { stat(published).st_mode },
+                lower_mode,
+                "{trigger:?} x86={x86}: the copy-up lost the lower mode"
+            );
             assert_eq!(staging_residue(), Vec::<std::path::PathBuf>::new());
         }
     }
