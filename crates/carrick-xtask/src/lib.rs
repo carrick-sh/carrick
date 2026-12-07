@@ -26,6 +26,7 @@ pub mod host_lease;
 pub mod host_load;
 #[cfg(feature = "impact")]
 pub mod impact;
+pub(crate) mod justfile_features;
 pub mod lease_supervisor;
 pub mod ledger_merge;
 mod lock_file;
