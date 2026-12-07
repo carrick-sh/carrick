@@ -4581,6 +4581,47 @@ mod tests {
         upper_metadata_setters_answer_host_errno(true);
     }
 
+    /// #3748 fix round: the root metadata-xattr marker is Carrick's own
+    /// bookkeeping. When the host refuses its stamp (EACCES, as on a host
+    /// `/` the carrier cannot write), the guest's `fchownat` and `fchmodat`
+    /// answer only their own host calls: 0, through the production decode
+    /// and venue of each ISA.
+    fn upper_metadata_setters_ignore_a_refused_root_marker(x86: bool) {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::{self, Step};
+        let fixture = mutation_child(Upper::Host);
+        let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+        const PATH: &[u8] = b"/tmp/meta";
+        let create = carrick_abi::LINUX_O_RDWR | carrick_abi::LINUX_O_CREAT;
+        assert!(fixture.venue_open(&authority, PATH, create, 0o644) >= 0);
+        let at = FDCWD as u64;
+        let chown = [at, 0, 0x8001_2345, 0x4003_6789, 0, 0];
+        let chmod = [at, 0, 0o444, 0, 0, 0];
+        for (name, native, canonical, args) in
+            [("fchownat", 260, 54, chown), ("fchmodat", 268, 53, chmod)]
+        {
+            test_copy_up_fault::fail_next(Step::MetaRootMarker, libc::EACCES);
+            let rc = if x86 {
+                fixture.child_call_x86(&authority, native, args, &[(1, PATH)])
+            } else {
+                fixture.child_call(&authority, canonical, args, &[(1, PATH)])
+            };
+            let consumed = !test_copy_up_fault::armed();
+            test_copy_up_fault::disarm();
+            assert!(consumed, "x86={x86}: {name} never stamped the root marker");
+            assert_eq!(rc, 0, "x86={x86}: {name} answers its own host call");
+        }
+    }
+
+    #[test]
+    fn native_upper_metadata_setters_ignore_a_refused_root_marker() {
+        upper_metadata_setters_ignore_a_refused_root_marker(false);
+    }
+
+    #[test]
+    fn native_x86_upper_metadata_setters_ignore_a_refused_root_marker() {
+        upper_metadata_setters_ignore_a_refused_root_marker(true);
+    }
+
     /// [`two_guests_copy_up_publish_once`]: A is an aarch64 fork child, B an
     /// x86_64 one.
     #[test]
