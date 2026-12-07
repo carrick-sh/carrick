@@ -280,3 +280,68 @@ fn settle_past_retire(test: &str) {
 fn settle_doorbell_on_cpu0_after_idle_peer_child_retire_is_served() {
     settle_past_retire("settle_doorbell_on_cpu0_after_idle_peer_child_retire_is_served");
 }
+
+/// #3249 P0-2: run `native_run_failure_beside_child.S` with `FAIL_CPU`, on
+/// the test-support CPL0 image, in a bounded child process. The run's result
+/// is the run failure, and no executor may die at teardown: every CPU still
+/// standing on the live child's root detaches through its binding.
+fn run_failure_beside_child(test: &str, fail_cpu: &str) {
+    if std::env::var_os("CARRICK_GROUP_EXIT_CHILD").is_none() {
+        let output = std::process::Command::new("timeout")
+            .args(["--signal=KILL", "60"])
+            .arg(std::env::current_exe().expect("test executable"))
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env("CARRICK_GROUP_EXIT_CHILD", "1")
+            .output()
+            .expect("bounded run-failure witness");
+        assert!(
+            output.status.success(),
+            "run-failure witness must finish: {:?}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let define = format!("-DFAIL_CPU={fail_cpu}");
+    let elf = kvm_pool_fixture::assemble_fixture("native_run_failure_beside_child.S", &[&define]);
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+    let outcome = kvm_pool_fixture::try_run_instrumented_program_with_dispatcher(
+        &program,
+        256,
+        kvm_pool_fixture::ROOT_AFFINITY_ANY,
+        carrick_kernel::dispatch::SyscallDispatcher::default(),
+    )
+    .map_err(|failure| failure.error)
+    .expect("production CPL0 run failure beside a live child");
+    let stderr = String::from_utf8_lossy(&outcome.run.stderr);
+    assert_eq!(
+        outcome.run.exit_code, 125,
+        "the injected run failure must be the run's result (91: a syscall \
+         failed, 92: the root's wait returned, 94: the members never stood \
+         on both CPUs): {stderr}"
+    );
+    assert!(stderr.contains("carrick: run failed"), "{stderr}");
+    assert_eq!(
+        outcome.teardown_death, None,
+        "every CPU on the live child's root must detach after the run failure"
+    );
+}
+
+/// CPU 0 (the loaded lease) crosses the run failure on the child's root:
+/// its own exit service must not drop the binding its detach then reads.
+#[test]
+fn run_failure_on_cpu0_from_a_child_root_detaches() {
+    run_failure_beside_child("run_failure_on_cpu0_from_a_child_root_detaches", "0");
+}
+
+/// CPU 1 (the idle peer) crosses the run failure while CPU 0 still runs the
+/// child's other member: the peer's exit service must not drop the binding
+/// CPU 0 detaches through.
+#[test]
+fn run_failure_on_idle_peer_beside_a_child_on_cpu0_detaches() {
+    run_failure_beside_child(
+        "run_failure_on_idle_peer_beside_a_child_on_cpu0_detaches",
+        "1",
+    );
+}

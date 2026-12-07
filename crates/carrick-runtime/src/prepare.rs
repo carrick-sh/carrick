@@ -140,6 +140,11 @@ pub struct PreparedCpl0PoolOutcome<
     pub run: RunResult,
     pub physical: Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>,
     pub fault_record: Option<carrick_x86::FaultDoorbellRecord>,
+    /// An executor that died after the guest's exit was already the run's
+    /// result (#2420): the death does not unsay the exit, but it is a broken
+    /// teardown, never silent (#3249: a CPU detaching on a child root whose
+    /// binding an exit crossing had dropped).
+    pub teardown_death: Option<String>,
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
@@ -1035,7 +1040,13 @@ fn settle_cpl0_pool_completion<
     authority_refusals: Vec<ForwardAuthorityRefusal>,
     stats: &crate::vcpu_loop::executor::cpl0::Cpl0ForwardStats,
     physical: Option<Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>>,
-) -> Result<crate::vcpu_loop::executor::cpl0::InitialProcessExit, PreparedCpl0PoolFailure<M, Mem>> {
+) -> Result<
+    (
+        crate::vcpu_loop::executor::cpl0::InitialProcessExit,
+        Option<String>,
+    ),
+    PreparedCpl0PoolFailure<M, Mem>,
+> {
     let failure_with_drain =
         |error: RuntimeError, authority_refusals: Vec<ForwardAuthorityRefusal>| {
             let error = match &exec_drain {
@@ -1080,14 +1091,16 @@ fn settle_cpl0_pool_completion<
             };
             failure_with_drain(runtime_error, authority_refusals.clone())
         })?;
-    match (shutdown, executor_death) {
-        (Ok(()), _) => {}
+    let teardown_death = match (shutdown, executor_death) {
+        (Ok(()), _) => None,
         // The run's first completion was its guest exit. A worker that died
         // after it, while the run ended or at teardown, fails its own join
         // but does not unsay the exit: the death would have been the run's
-        // result only by reaching the completion first (#2420).
+        // result only by reaching the completion first (#2420). It rides on
+        // the outcome instead.
         (Err(error), Some(death)) => {
             tracing::error!(%death, %error, "executor died after the guest exit was the run's result");
+            Some(format!("{death}: {error}"))
         }
         (Err(error), None) => {
             return Err(failure_with_drain(
@@ -1095,13 +1108,13 @@ fn settle_cpl0_pool_completion<
                 authority_refusals,
             ));
         }
-    }
+    };
     exec_drain.map_err(|error| PreparedCpl0PoolFailure {
         error: RuntimeError::from(error),
         authority_refusals: Vec::new(),
         physical,
     })?;
-    Ok(outcome)
+    Ok((outcome, teardown_death))
 }
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
@@ -1370,7 +1383,7 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
     // before any `?` so `Err` exits never leave sealed rows live.
     let exec_drain = physical.retire_exec_preparations_at_carrier_exit();
     let authority_refusals = stats.authority_refusals().unwrap_or_default();
-    let outcome = settle_cpl0_pool_completion(
+    let (outcome, teardown_death) = settle_cpl0_pool_completion(
         census,
         completion,
         shutdown,
@@ -1506,6 +1519,7 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
         },
         physical,
         fault_record,
+        teardown_death,
     })
 }
 
