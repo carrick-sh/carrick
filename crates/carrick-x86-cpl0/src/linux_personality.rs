@@ -2246,6 +2246,12 @@ impl Personality for LinuxPersonality {
                 ControlFlow::Return(())
             }
             CompletionRoute::Suspended => {
+                #[cfg(feature = "test-support")]
+                if root_exit.is_none()
+                    && let Some((_, control)) = task.lifecycle_refs()
+                {
+                    crate::test_support::hold_suspended_past_child_retire(task, control);
+                }
                 if let Some(status) = root_exit {
                     ControlFlow::Terminate(TerminationRequest::new(
                         status.terminal_status().unwrap_or_else(|_| fatal_boot!()),

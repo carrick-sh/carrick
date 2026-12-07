@@ -145,6 +145,28 @@ pub fn try_run_program_with_dispatcher(
     try_run_program_with_dispatcher_image(program, max_exits, affinity, configure, dispatcher, None)
 }
 
+/// [`try_run_program_with_dispatcher`] on the test-support CPL0 image,
+/// whose injection pseudo-syscalls a fixture may call.
+#[allow(dead_code)]
+pub fn try_run_instrumented_program_with_dispatcher(
+    program: &carrick_mem::elf::ElfProgram<'_>,
+    max_exits: usize,
+    affinity: u64,
+    dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
+) -> Result<
+    carrick_runtime::prepare::PreparedKvmPoolOutcome,
+    carrick_runtime::prepare::PreparedKvmPoolFailure,
+> {
+    try_run_program_with_dispatcher_image(
+        program,
+        max_exits,
+        affinity,
+        |_| {},
+        dispatcher,
+        Some(include_bytes!(env!("CARRICK_X86_CPL0_TEST_IMAGE"))),
+    )
+}
+
 fn try_run_program_with_dispatcher_image(
     program: &carrick_mem::elf::ElfProgram<'_>,
     max_exits: usize,

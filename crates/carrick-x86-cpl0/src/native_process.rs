@@ -1638,6 +1638,8 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             }
             None => fatal(),
         }
+        #[cfg(feature = "test-support")]
+        crate::test_support::note_child_retired(mm.root.address().raw());
         // The MM never runs again (its gate is closed): forget its live
         // context before publishing slot absence, so a concurrent fork that
         // reclaims this root page from quarantine after `leave_space` can
