@@ -1682,6 +1682,16 @@ fn the_compiler_reads_every_load_from_outside_the_crate() {
         },
         &[sneaky],
     );
+    // The source census refuses a target root outside `crates/`; the
+    // compiler's verdict on the load is still reported beside it.
+    refused(
+        "library root outside crates/",
+        |fixture| {
+            fixture.write("extra/lib.rs", SNEAKY);
+            fixture.append(NEUTRAL_MANIFEST, "[lib]\npath = \"../../extra/lib.rs\"\n");
+        },
+        &["outside crates/", "carrick-neutral reads extra/lib.rs"],
+    );
     // Every target is compiled: a test target's load is read too.
     refused(
         "integration test",
