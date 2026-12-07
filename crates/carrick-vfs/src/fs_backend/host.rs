@@ -5735,6 +5735,9 @@ impl FsBackend for HostFsBackend {
         crate::host_size::write_admitted(std::os::fd::AsFd::as_fd(&file), |_| {
             #[cfg(any(test, feature = "test-support"))]
             crate::host_size::test_resize_hook::pause_before_write_all();
+            #[cfg(any(test, feature = "test-support"))]
+            return test_copy_up_fault::write_all(&file, &contents);
+            #[cfg(not(any(test, feature = "test-support")))]
             (&file).write_all(&contents)
         })
         .map_err(|_| BackendError::Io)?;
@@ -8151,6 +8154,47 @@ fn joined(base: &str, name: &str) -> String {
         format!("/{name}")
     } else {
         format!("{}/{name}", base.trim_end_matches('/'))
+    }
+}
+
+/// Fault injection for the copy-up content write (#3615). Armed per thread,
+/// consumed by the next copy-up write: it writes the first half of the bytes
+/// for real and then fails with the armed host errno, as a mid-copy `ENOSPC`
+/// does. Test-only; production never arms it.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_copy_up_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ARMED: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+
+    /// Fail this thread's next copy-up content write with host `errno`.
+    pub fn fail_next_write(errno: i32) {
+        ARMED.with(|slot| slot.set(Some(errno)));
+    }
+
+    /// Whether an armed fault is still waiting for a copy-up write.
+    pub fn armed() -> bool {
+        ARMED.with(|slot| slot.get().is_some())
+    }
+
+    /// Clear an unconsumed fault.
+    pub fn disarm() {
+        ARMED.with(|slot| slot.set(None));
+    }
+
+    /// `write_all`, unless a fault is armed: then half the bytes, then the
+    /// armed errno.
+    pub(super) fn write_all(file: &std::fs::File, contents: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        match ARMED.with(|slot| slot.take()) {
+            None => (&*file).write_all(contents),
+            Some(errno) => {
+                (&*file).write_all(&contents[..contents.len() / 2])?;
+                Err(std::io::Error::from_raw_os_error(errno))
+            }
+        }
     }
 }
 
