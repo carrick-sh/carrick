@@ -2317,6 +2317,509 @@ mod tests {
         assert_eq!(owner.region().descriptor_allocations(), 0);
     }
 
+    /// A host resource that knows who it is and counts its drops, so a
+    /// witness can tell a lost, doubled or swapped install from a clean one.
+    struct Tagged {
+        id: u64,
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Drop for Tagged {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn install_tagged(
+        owner: &HostIpc,
+        table: fd::TableId,
+        id: u64,
+        drops: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<fd::Fd, InstallHostDescriptionError> {
+        owner.install_host_description(
+            table,
+            Box::new(Tagged {
+                id,
+                drops: std::sync::Arc::clone(drops),
+            }),
+            fd::AccessMode::ReadOnly,
+            fd::StatusFlags::default(),
+            None,
+            false,
+        )
+    }
+    /// The identity of the resource `number` names, through the lock-free
+    /// lookup. `Ok(None)`: the description's resource was already released.
+    fn tag_of(
+        owner: &HostIpc,
+        table: fd::TableId,
+        number: fd::Fd,
+    ) -> Result<Option<u64>, fd::Error> {
+        let description = owner.region().fd(HostLockWait).get(table, number)?;
+        let Some(IpcBacking::Host(token)) = IpcBacking::decode(description.backing) else {
+            panic!("fd {number:?} holds a non-host backing: a torn entry");
+        };
+        Ok(owner.host_resource(token).map(|resource| {
+            resource
+                .downcast_ref::<Tagged>()
+                .expect("a tagged resource")
+                .id
+        }))
+    }
+    fn retire_table(owner: &HostIpc, table: fd::TableId) {
+        let mut backings = Vec::new();
+        let extent = owner
+            .region()
+            .fd(HostLockWait)
+            .destroy_table(table, |description| backings.push(description.backing))
+            .unwrap();
+        for backing in backings {
+            owner.release(backing).unwrap();
+        }
+        owner.reclaim_descriptors(extent).unwrap();
+    }
+    fn live_resources(owner: &HostIpc) -> usize {
+        owner.resources.lock().live.len()
+    }
+
+    /// #3722 review P0-1, the reviewer's reproduction: the pool is full and
+    /// a peer already grew the shared table to 1024. The loser still carries
+    /// its stale demand of 8. It needs no storage, so the full pool is not
+    /// its problem: it succeeds without allocating. Before the fix the
+    /// grower provisioned first and answered the guest's `open` ENOMEM.
+    #[test]
+    fn serial_host_el1_ipc_lost_growth_race_at_a_full_pool_is_not_enomem() {
+        let owner = HostIpc::new(64 << 10).unwrap();
+        let table = owner.create_table(4096, 1).unwrap();
+        owner.ensure_capacity(table, 1024).unwrap();
+        let filler = owner.create_table(4096, 1024).unwrap();
+        // Not one more page: the descriptor pool is full.
+        assert_eq!(
+            owner.create_table(4096, 1).err(),
+            Some(AdmissionError::NoMemory)
+        );
+        let allocations = owner.region().descriptor_allocations();
+        assert_eq!(owner.ensure_capacity(table, 8), Ok(()));
+        assert_eq!(owner.ensure_capacity(table, 1024), Ok(()));
+        assert_eq!(
+            owner.region().fd(HostLockWait).backing_capacity(table),
+            Ok(1024)
+        );
+        assert_eq!(owner.region().descriptor_allocations(), allocations);
+        // Real demand at the same full pool is still refused.
+        assert_eq!(
+            owner.ensure_capacity(table, 1025),
+            Err(AdmissionError::NoMemory)
+        );
+        retire_table(&owner, filler);
+        retire_table(&owner, table);
+        assert_eq!(owner.region().descriptor_allocations(), 0);
+    }
+
+    /// #3722 review P0-1 with live threads: the shared table is full at
+    /// 1024 and the pool has room for exactly one growth to 2048. Threads
+    /// of the process open at once. One growth is all they need, so every
+    /// open succeeds. Before the fix each thread provisioned its own copy
+    /// of the new extent, and the ones the pool could not fund answered
+    /// ENOMEM beside a table with free slots.
+    #[test]
+    fn serial_host_el1_ipc_racing_installs_fund_one_growth_at_a_tight_pool() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 32;
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for round in 0..ROUNDS {
+            let owner = HostIpc::new(128 << 10).unwrap();
+            let table = owner.create_table(4096, 1024).unwrap();
+            for id in 0..1024 {
+                assert_eq!(
+                    install_tagged(&owner, table, id, &drops),
+                    Ok(fd::Fd(id as i32))
+                );
+            }
+            let filler = owner.create_table(4096, 1024).unwrap();
+            // Room for the one growth to 2048, and not for a second.
+            let probe = owner.create_table(4096, 2048).unwrap();
+            assert_eq!(
+                owner.create_table(4096, 1).err(),
+                Some(AdmissionError::NoMemory)
+            );
+            retire_table(&owner, probe);
+            let start = std::sync::Barrier::new(THREADS);
+            let results: Vec<(u64, Result<fd::Fd, InstallHostDescriptionError>)> =
+                std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..THREADS as u64)
+                        .map(|thread| {
+                            let (owner, start, drops) = (&owner, &start, &drops);
+                            scope.spawn(move || {
+                                let id = 0x8000_0000 + thread;
+                                start.wait();
+                                (id, install_tagged(owner, table, id, drops))
+                            })
+                        })
+                        .collect();
+                    workers.into_iter().map(|w| w.join().unwrap()).collect()
+                });
+            let mut numbers = Vec::new();
+            for (id, result) in results {
+                let number = result.unwrap_or_else(|error| {
+                    panic!("round {round}: a racing install answered {error:?}")
+                });
+                assert_eq!(tag_of(&owner, table, number), Ok(Some(id)));
+                numbers.push(number.0);
+            }
+            numbers.sort_unstable();
+            assert_eq!(numbers, (1024..1024 + THREADS as i32).collect::<Vec<_>>());
+            assert_eq!(
+                owner.region().fd(HostLockWait).backing_capacity(table),
+                Ok(2048)
+            );
+            // The table and the filler: the retired extent went back.
+            assert_eq!(owner.region().descriptor_allocations(), 2);
+            retire_table(&owner, filler);
+            retire_table(&owner, table);
+            assert_eq!(owner.region().descriptor_allocations(), 0);
+            assert_eq!(live_resources(&owner), 0);
+        }
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::SeqCst),
+            ROUNDS * (1024 + THREADS)
+        );
+    }
+
+    /// Real exhaustion is still ENOMEM, through the production install on
+    /// the default pool: every page of it is held by other tables, so the
+    /// full table's growth cannot be funded. The open answers `NoMemory`
+    /// and keeps nothing: the resource is dropped once, the table and the
+    /// pool are as they were. It is not sticky: once a page frees, the same
+    /// open succeeds.
+    #[test]
+    fn serial_host_el1_ipc_install_at_an_exhausted_default_pool_is_enomem_and_keeps_nothing() {
+        let owner = HostIpc::new(HostIpc::DEFAULT_POOL_BYTES).unwrap();
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let table = owner.create_table(1 << 20, 1).unwrap();
+        assert_eq!(
+            install_tagged(&owner, table, 0xa11c_e000, &drops),
+            Ok(fd::Fd(0))
+        );
+        let mut fillers = Vec::new();
+        let mut capacity = 1usize << 20;
+        loop {
+            match owner.create_table(1 << 20, capacity) {
+                Ok(filler) => fillers.push(filler),
+                Err(AdmissionError::NoMemory) if capacity > 1 => capacity /= 2,
+                Err(AdmissionError::NoMemory) => break,
+                Err(error) => panic!("exhausting the default pool: {error:?}"),
+            }
+        }
+        let allocations = owner.region().descriptor_allocations();
+        let resources = live_resources(&owner);
+        assert_eq!(
+            install_tagged(&owner, table, 0xb0b0_0001, &drops),
+            Err(InstallHostDescriptionError::NoMemory)
+        );
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(live_resources(&owner), resources);
+        assert_eq!(owner.region().descriptor_allocations(), allocations);
+        assert_eq!(
+            owner.region().fd(HostLockWait).backing_capacity(table),
+            Ok(1)
+        );
+        assert_eq!(tag_of(&owner, table, fd::Fd(0)), Ok(Some(0xa11c_e000)));
+        assert_eq!(
+            tag_of(&owner, table, fd::Fd(1)),
+            Err(fd::Error::BadFd),
+            "a refused install published nothing"
+        );
+        retire_table(&owner, fillers.pop().unwrap());
+        assert_eq!(
+            install_tagged(&owner, table, 0xb0b0_0002, &drops),
+            Ok(fd::Fd(1))
+        );
+        assert_eq!(tag_of(&owner, table, fd::Fd(1)), Ok(Some(0xb0b0_0002)));
+        for filler in fillers {
+            retire_table(&owner, filler);
+        }
+        retire_table(&owner, table);
+        assert_eq!(owner.region().descriptor_allocations(), 0);
+        assert_eq!(live_resources(&owner), 0);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// #3722 review P0-2: a growth refused for any reason but storage is
+    /// not ENOMEM. A thread's open meets `NeedsBacking` on a full table
+    /// while the process's table is retired under it (a sibling's exit), so
+    /// the growth is refused `StaleTable`. That is `Unavailable`, the same
+    /// answer a retired table gives the install itself, never `NoMemory`.
+    ///
+    /// The opener and the retirer are both parked on the table's lock,
+    /// which a third thread holds through a real `fork_published` whose
+    /// publisher refuses. Its release lets them through in either order,
+    /// and in every order the open is a clean install or `Unavailable`.
+    #[test]
+    fn serial_host_el1_ipc_growth_refused_for_a_retired_table_is_not_enomem() {
+        const ROUNDS: usize = 512;
+        let owner = HostIpc::new(1 << 20).unwrap();
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut installed = 0;
+        let mut unavailable = 0;
+        for round in 0..ROUNDS {
+            let table = owner.create_table(4096, 1).unwrap();
+            assert_eq!(install_tagged(&owner, table, 1, &drops), Ok(fd::Fd(0)));
+            let (held, is_held) = std::sync::mpsc::sync_channel::<()>(1);
+            let (go, may_go) = std::sync::mpsc::sync_channel::<()>(1);
+            let (opened, retired) = std::thread::scope(|scope| {
+                let (owner, drops) = (&owner, &drops);
+                scope.spawn(move || {
+                    let mut extent = owner.provision_descriptors(1).unwrap();
+                    let forked =
+                        owner
+                            .region()
+                            .fd(HostLockWait)
+                            .fork_published(table, &mut extent, |_| {
+                                held.send(()).unwrap();
+                                may_go.recv().unwrap();
+                                Err(fd::Error::Busy)
+                            });
+                    assert_eq!(forked, Err(fd::Error::Busy));
+                    owner.reclaim_descriptors(extent).unwrap();
+                });
+                is_held.recv().unwrap();
+                let opener = scope.spawn(move || install_tagged(owner, table, 2, drops));
+                let retirer = scope.spawn(move || {
+                    let mut backings = Vec::new();
+                    let extent = owner
+                        .region()
+                        .fd(HostLockWait)
+                        .destroy_table(table, |description| backings.push(description.backing));
+                    (extent, backings)
+                });
+                // Both reach the held lock; how far past it each gets
+                // before the release differs by round.
+                for _ in 0..round % 32 {
+                    std::thread::yield_now();
+                }
+                go.send(()).unwrap();
+                (opener.join().unwrap(), retirer.join().unwrap())
+            });
+            match opened {
+                Ok(number) => {
+                    assert_eq!(number, fd::Fd(1));
+                    installed += 1;
+                }
+                Err(InstallHostDescriptionError::Unavailable) => unavailable += 1,
+                Err(error) => {
+                    panic!("round {round}: growth refused for a retired table answered {error:?}")
+                }
+            }
+            let (extent, backings) = retired;
+            assert_eq!(backings.len(), 1 + usize::from(opened.is_ok()));
+            for backing in backings {
+                owner.release(backing).unwrap();
+            }
+            owner.reclaim_descriptors(extent.unwrap()).unwrap();
+            assert_eq!(live_resources(&owner), 0, "round {round}");
+        }
+        assert_eq!(installed + unavailable, ROUNDS);
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::SeqCst),
+            2 * ROUNDS,
+            "every resource dropped exactly once"
+        );
+        assert_eq!(owner.region().descriptor_allocations(), 0);
+    }
+
+    /// #3722 review P0-3: a rerun after a lost growth race neither loses,
+    /// doubles nor swaps an install. Every thread installs resources that
+    /// know their own identity into one shared table that starts at a
+    /// single slot. Each returned descriptor names exactly the resource
+    /// its thread installed, across every growth, and each resource is
+    /// released exactly once.
+    #[test]
+    fn serial_host_el1_ipc_concurrent_installs_keep_each_resource_on_its_fd() {
+        const THREADS: u64 = 8;
+        const PER_THREAD: u64 = 64;
+        const ROUNDS: usize = 16;
+        let total = (THREADS * PER_THREAD) as usize;
+        let owner = HostIpc::new(8 << 20).unwrap();
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for round in 0..ROUNDS {
+            let table = owner.create_table(4096, 1).unwrap();
+            let start = std::sync::Barrier::new(THREADS as usize);
+            let installs: Vec<(fd::Fd, u64)> = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..THREADS)
+                    .map(|thread| {
+                        let (owner, start, drops) = (&owner, &start, &drops);
+                        scope.spawn(move || {
+                            start.wait();
+                            (0..PER_THREAD)
+                                .map(|index| {
+                                    let id = (thread << 32) | (0xf000_0000 + index);
+                                    let number = install_tagged(owner, table, id, drops)
+                                        .expect("a concurrent install answered an errno");
+                                    (number, id)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .flat_map(|w| w.join().unwrap())
+                    .collect()
+            });
+            let mut numbers: Vec<i32> = installs.iter().map(|(number, _)| number.0).collect();
+            numbers.sort_unstable();
+            assert_eq!(numbers, (0..total as i32).collect::<Vec<_>>());
+            for (number, id) in installs {
+                assert_eq!(
+                    tag_of(&owner, table, number),
+                    Ok(Some(id)),
+                    "round {round}: {number:?} names another install's resource"
+                );
+            }
+            assert_eq!(live_resources(&owner), total);
+            assert_eq!(
+                drops.load(std::sync::atomic::Ordering::SeqCst),
+                round * total
+            );
+            retire_table(&owner, table);
+            assert_eq!(live_resources(&owner), 0);
+            assert_eq!(
+                drops.load(std::sync::atomic::Ordering::SeqCst),
+                (round + 1) * total
+            );
+        }
+        assert_eq!(owner.region().descriptor_allocations(), 0);
+    }
+
+    /// #3722 review P0-3: `close` and the lock-free lookup race the table's
+    /// growth. Installers grow one shared table from a single slot. Half of
+    /// their descriptors are handed to a closer and half are kept; a reader
+    /// looks the kept ones up without the table's lock the whole time.
+    /// An open descriptor is never `BadFd` and never names another
+    /// resource, a closed one never comes back after a growth, and every
+    /// backing is released exactly once.
+    #[test]
+    fn serial_host_el1_ipc_close_and_lookup_race_table_growth() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const INSTALLERS: u64 = 3;
+        const PER_THREAD: u64 = 192;
+        const ROUNDS: usize = 16;
+        let owner = HostIpc::new(8 << 20).unwrap();
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut dropped = 0;
+        let mut lookups = 0usize;
+        for round in 0..ROUNDS {
+            let table = owner.create_table(4096, 1).unwrap();
+            let kept = std::sync::Mutex::new(Vec::<(fd::Fd, u64)>::new());
+            let done = AtomicBool::new(false);
+            let (to_close, closing) = std::sync::mpsc::channel::<(fd::Fd, u64)>();
+            let start = std::sync::Barrier::new(INSTALLERS as usize + 2);
+            let (closed, looked) = std::thread::scope(|scope| {
+                let (owner, start, drops, kept, done) = (&owner, &start, &drops, &kept, &done);
+                let installers: Vec<_> = (0..INSTALLERS)
+                    .map(|thread| {
+                        let to_close = to_close.clone();
+                        scope.spawn(move || {
+                            start.wait();
+                            for index in 0..PER_THREAD {
+                                let id = (thread << 32) | (0xf000_0000 + index);
+                                let number = install_tagged(owner, table, id, drops)
+                                    .expect("an install racing close answered an errno");
+                                if index % 2 == 0 {
+                                    to_close.send((number, id)).unwrap();
+                                } else {
+                                    kept.lock().unwrap().push((number, id));
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                drop(to_close);
+                let closer = scope.spawn(move || {
+                    start.wait();
+                    let mut closed = 0usize;
+                    for (number, id) in closing {
+                        assert_eq!(
+                            tag_of(owner, table, number),
+                            Ok(Some(id)),
+                            "an open fd was lost before its close"
+                        );
+                        let description = owner
+                            .region()
+                            .fd(HostLockWait)
+                            .close(table, number)
+                            .expect("closing an open fd")
+                            .expect("the fd's only reference");
+                        owner.release(description.backing).unwrap();
+                        // The number may be reused by a later install, but
+                        // the closed resource never comes back.
+                        match tag_of(owner, table, number) {
+                            Err(fd::Error::BadFd) => {}
+                            Ok(Some(other)) => assert_ne!(other, id, "a closed fd came back"),
+                            other => panic!("a closed fd reads {other:?}"),
+                        }
+                        closed += 1;
+                    }
+                    closed
+                });
+                let reader = scope.spawn(move || {
+                    start.wait();
+                    let mut looked = 0usize;
+                    loop {
+                        let finished = done.load(Ordering::Acquire);
+                        let snapshot = kept.lock().unwrap().clone();
+                        for (number, id) in snapshot {
+                            assert_eq!(
+                                tag_of(owner, table, number),
+                                Ok(Some(id)),
+                                "a lock-free lookup of an open fd raced growth"
+                            );
+                            looked += 1;
+                        }
+                        if finished {
+                            return looked;
+                        }
+                    }
+                });
+                for installer in installers {
+                    installer.join().unwrap();
+                }
+                let closed = closer.join().unwrap();
+                done.store(true, Ordering::Release);
+                (closed, reader.join().unwrap())
+            });
+            lookups += looked;
+            dropped += closed;
+            let kept = kept.into_inner().unwrap();
+            assert_eq!(closed + kept.len(), (INSTALLERS * PER_THREAD) as usize);
+            assert_eq!(drops.load(Ordering::SeqCst), dropped, "round {round}");
+            assert_eq!(live_resources(&owner), kept.len());
+            // The table holds exactly the kept descriptors: no closed one
+            // was resurrected by a growth's copy.
+            let capacity = owner
+                .region()
+                .fd(HostLockWait)
+                .backing_capacity(table)
+                .unwrap();
+            let mut open = Vec::new();
+            for number in 0..capacity as i32 {
+                match tag_of(&owner, table, fd::Fd(number)) {
+                    Ok(Some(id)) => open.push((fd::Fd(number), id)),
+                    Err(fd::Error::BadFd) => {}
+                    other => panic!("fd {number} reads {other:?}"),
+                }
+            }
+            let mut expected = kept;
+            expected.sort_unstable_by_key(|(number, _)| number.0);
+            assert_eq!(open, expected);
+            dropped += expected.len();
+            retire_table(&owner, table);
+            assert_eq!(drops.load(Ordering::SeqCst), dropped);
+            assert_eq!(live_resources(&owner), 0);
+        }
+        assert!(lookups > 0, "the reader never ran beside the growth");
+        assert_eq!(owner.region().descriptor_allocations(), 0);
+    }
+
     #[test]
     fn serial_host_el1_ipc_descriptor_admission_reclaims_extents() {
         let owner = HostIpc::new(1 << 20).unwrap();
