@@ -2801,6 +2801,61 @@ fn threads_vfork_exec_matches_native_on_cpus(flags: &[&str], run_id: &str, cpus:
     }
 }
 
+/// #3680: carriers of three, four and eight CPUs, chosen through the one
+/// neutral topology source (`CARRICK_EXPOSED_CPUS`), boot and expose every
+/// CPU, and one live thread per CPU, each pinned to its own CPU, is alive at
+/// once. The native oracle runs the same binary under `taskset` on the same
+/// count. Runs on KVM and, under `CARRICK_VCPU=soft`, on the soft carrier.
+/// On main the CPL0 image held two CPUs and the guest saw `cpus=2`.
+#[test]
+fn mounted_static_x86_live_thread_per_cpu_on_three_or_more_cpus() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("topology-threads");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/x86_topology_threads.c");
+    x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
+    for count in [3u32, 4, 8] {
+        let expected = format!("cpus={count}\n");
+        let native = Command::new("taskset")
+            .arg("-c")
+            .arg(format!("0-{}", count - 1))
+            .arg(&elf)
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("run native topology oracle");
+        // A host with fewer CPUs cannot pin the oracle; the expected line
+        // is the exposure itself.
+        if native.status.success() {
+            assert_eq!(native.stdout, expected.as_bytes(), "native oracle");
+        }
+        let run_dir = dir.path().join(format!("run-{count}"));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let (mut command, _scope) = mounted_run_command(
+            &elf,
+            &format!("topology-threads-{count}cpu"),
+            false,
+            &empty_image_archive(),
+            None,
+            &[],
+            &run_dir,
+        );
+        command.env("CARRICK_EXPOSED_CPUS", count.to_string());
+        let guest = Command::from_std(command)
+            .timeout(Duration::from_secs(60))
+            .output()
+            .expect("run topology threads guest");
+        assert_eq!(
+            (guest.status.code(), String::from_utf8_lossy(&guest.stdout)),
+            (Some(0), expected.as_str().into()),
+            "cpus={count}: stderr={}",
+            String::from_utf8_lossy(&guest.stderr),
+        );
+    }
+}
+
 /// #3680: the root's vfork and exec on carriers of three, four and eight
 /// CPUs.
 #[test]
