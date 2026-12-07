@@ -679,6 +679,7 @@ pub fn ratchet(
             ));
         }
         if inherited.contains(admission) {
+            admitted.insert(key, admission.ceiling);
             continue;
         }
         let old = base.get(&key).copied().unwrap_or(0);
