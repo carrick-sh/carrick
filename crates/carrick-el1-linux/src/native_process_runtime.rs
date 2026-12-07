@@ -516,6 +516,10 @@ pub enum NativeServiceQuarantine {
     AdapterOperationIdentity,
     ServiceOutcome,
     OwnerWaitParkRefused,
+    /// An owed fork abort met contention that named no holder's release
+    /// (#3708): every production abort refusal names its wait, so this is
+    /// a broken invariant, never a requeue-retry.
+    OwedForkAbortUnnamedContention,
     ExecAdoption,
     WaitRecordMissing,
     WaitHandoffStart,
@@ -1752,6 +1756,15 @@ impl OwedForkAbort {
             parent,
             prepared: Box::new(prepared),
         }
+    }
+
+    /// The owed child as `&P`, if this parent owes a `P`: read in place,
+    /// for an owed abort's contention to name its own child (#3708).
+    fn peek_as<P: Send + 'static>(&self, parent: TaskKey) -> Option<&P> {
+        if self.parent != parent {
+            return None;
+        }
+        self.prepared.downcast_ref::<P>()
     }
 
     /// The owed child as `P`, if this parent owes a `P`.
@@ -10507,6 +10520,21 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             None => Ok(()),
             Some(contention) => Err(contention),
         }
+    }
+    /// The MM of the child this process owes an abort for, if it owes one
+    /// of this service's type (#3708). An owed abort's child-side contention
+    /// names that child's own release, so its waiter authenticates the wait
+    /// against this, never against the wait's own handle.
+    pub(super) fn owed_fork_abort_child_mm(&self) -> Option<carrick_core_abi::ReservationMm> {
+        let mut graph = self.runtime.graph.lock();
+        let row = graph.owner.task_mut(self.key).ok()?;
+        let prepared = row
+            .native_mut()
+            .resources_mut()
+            .owed_fork_abort
+            .as_ref()?
+            .peek_as::<S::PreparedMm>(self.key)?;
+        carrick_core_abi::ReservationMm::new(self.service.prepared_context(prepared).mm.raw().get())
     }
     /// An owed abort this entry can't run as its own: a foreign prepared
     /// type, another parent, or a second owed abort. A broken invariant.

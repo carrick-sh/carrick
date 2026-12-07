@@ -3815,6 +3815,9 @@ fn native_service_fatal_reason(
             }
             Quarantine::ServiceOutcome => Fatal::NativeServiceQuarantinedServiceOutcome,
             Quarantine::OwnerWaitParkRefused => Fatal::NativeServiceQuarantinedOwnerWaitParkRefused,
+            Quarantine::OwedForkAbortUnnamedContention => {
+                Fatal::NativeServiceQuarantinedOwedForkAbortUnnamedContention
+            }
             Quarantine::ExecAdoption => Fatal::NativeServiceQuarantinedExecAdoption,
             Quarantine::WaitRecordMissing => Fatal::NativeServiceQuarantinedWaitRecordMissing,
             Quarantine::WaitHandoffStart => Fatal::NativeServiceQuarantinedWaitHandoffStart,
@@ -8347,6 +8350,10 @@ mod tests {
             (
                 Quarantine::TerminalServiceParked,
                 Fatal::NativeServiceQuarantinedTerminalServiceParked,
+            ),
+            (
+                Quarantine::OwedForkAbortUnnamedContention,
+                Fatal::NativeServiceQuarantinedOwedForkAbortUnnamedContention,
             ),
             (
                 Quarantine::ParkResultMissing,

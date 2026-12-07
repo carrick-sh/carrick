@@ -203,6 +203,10 @@ pub enum EntryBindingFatalReason {
     NativeServiceQuarantinedNoticeParkExhausted = 183,
     NativeServiceQuarantinedExecAdoptServiceParked = 184,
     NativeServiceQuarantinedTerminalServiceParked = 185,
+    /// An owed fork abort's contention named no release to enrol on
+    /// (#3708). Every production abort refusal names its holder's wait, so
+    /// a bare `Busy` there is a broken invariant, never a requeue-retry.
+    NativeServiceQuarantinedOwedForkAbortUnnamedContention = 186,
     SignalWaitAdapterQuarantine = 200,
     RetainedControlQuarantine = 201,
     /// A fault supply's step broke an invariant (#3398 P0-4: a
@@ -390,6 +394,7 @@ impl EntryBindingFatalReason {
             183 => Some(Self::NativeServiceQuarantinedNoticeParkExhausted),
             184 => Some(Self::NativeServiceQuarantinedExecAdoptServiceParked),
             185 => Some(Self::NativeServiceQuarantinedTerminalServiceParked),
+            186 => Some(Self::NativeServiceQuarantinedOwedForkAbortUnnamedContention),
             200 => Some(Self::SignalWaitAdapterQuarantine),
             201 => Some(Self::RetainedControlQuarantine),
             202 => Some(Self::FaultSupplyBroken),
@@ -772,6 +777,10 @@ mod tests {
         assert_eq!(
             format!("{}", FatalDetail(Some(185), Some(0))),
             "reason=NativeServiceQuarantinedTerminalServiceParked at=0:0"
+        );
+        assert_eq!(
+            format!("{}", FatalDetail(Some(186), Some(0))),
+            "reason=NativeServiceQuarantinedOwedForkAbortUnnamedContention at=0:0"
         );
         let unnamed = (1..=u64::from(u8::MAX))
             .find(|raw| EntryBindingFatalReason::from_raw(*raw).is_none())
@@ -1168,7 +1177,7 @@ mod tests {
             observed.claim_after = claim;
             // Every named reason, the longest included, and an unknown one.
             for reason in (1..=48)
-                .chain(60..=185)
+                .chain(60..=186)
                 .chain([200, 201, 202, 203, 204, 205, u64::MAX])
             {
                 capture.registers.reason = Some(reason);

@@ -5066,7 +5066,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         wait: carrick_core_abi::PortalOwnerWait,
     ) -> Result<bool, NativeProcessError> {
         use carrick_sched_core::object_wait::ObjectWaitError;
-        let expected_mm = self
+        let predecessor = self
             .runtime
             .graph
             .lock()
@@ -5077,9 +5077,21 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .identity
             .birth
             .mm;
+        // The abort's holder is on the predecessor MM, or (#3708) on the
+        // owed child's own release source: the child-side refusals name the
+        // never-published child, which only this process's owed abort holds.
+        let expected = if wait.handle() == predecessor {
+            predecessor
+        } else if wait.handle().carrier() == predecessor.carrier()
+            && self.owed_fork_abort_child_mm() == Some(wait.handle().mm())
+        {
+            wait.handle()
+        } else {
+            return Err(NativeProcessError::Stale);
+        };
         let zone = self.source.zone;
         let enrollment =
-            carrick_core_abi::wait::PortalWaitEnrollment::for_owner(zone, expected_mm, wait)
+            carrick_core_abi::wait::PortalWaitEnrollment::for_owner(zone, expected, wait)
                 .map_err(|_| NativeProcessError::Stale)?;
         let key = enrollment.key();
         let token = OperationToken::new(u64::from(key.index()), key.generation())
@@ -5145,9 +5157,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Settle any owed fork abort against the predecessor MM before exec
     /// settles process closing and replaces the MM (#3250). Contention is
     /// "not now": keep the pending exec adoption and its claim, enrol on the
-    /// abort's observed owner wait (or yield through the owner checkpoint on
-    /// bare Busy), probe once, and rerun. Returns `Ok(true)` if the caller
-    /// left the CPU waiting to rerun, `Ok(false)` once no abort is owed.
+    /// abort's observed owner wait (the parent's, or the owed child's own,
+    /// #3708), probe once, and rerun. Every production abort refusal names
+    /// its holder's release, so a bare `Busy` is a broken invariant, never a
+    /// requeue-retry. Returns `Ok(true)` if the caller left the CPU waiting
+    /// to rerun, `Ok(false)` once no abort is owed.
     #[inline(never)]
     fn settle_exec_owed_fork_abort(&mut self) -> Result<bool, NativeProcessError> {
         loop {
@@ -5163,8 +5177,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         }
                     }
                     None => {
-                        let _ = self.yield_owner_checkpoint(OwnerEntry::Syscall)?;
-                        return Ok(true);
+                        return Err(NativeProcessError::ServiceQuarantined(
+                            NativeServiceQuarantine::OwedForkAbortUnnamedContention,
+                        ));
                     }
                 },
             }

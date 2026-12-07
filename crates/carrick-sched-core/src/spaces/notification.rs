@@ -901,6 +901,17 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> SpaceAccess<'a, C> {
         self.spaces
             .try_begin_closed_child_edit_with_venue(index, key, owner, self.venue)
     }
+    /// [`Self::try_begin_closed_child_edit`], naming its refusal (#3708):
+    /// only [`super::EditAdmissionRefusal::Editor`] is contention.
+    pub fn try_begin_closed_child_edit_cause(
+        self,
+        index: SpaceIndex,
+        key: u64,
+        owner: super::EditorHolder,
+    ) -> Result<super::ClosedChildEditor<'a, C>, super::EditAdmissionRefusal> {
+        self.spaces
+            .try_begin_closed_child_edit_cause_with_venue(index, key, owner, self.venue)
+    }
     pub fn try_begin_edit_bounded(
         self,
         index: SpaceIndex,

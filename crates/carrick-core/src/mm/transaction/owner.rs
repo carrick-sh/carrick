@@ -227,6 +227,69 @@ impl<
         self.root_any(mm, worker)
     }
 
+    /// The handle naming the release source of `mm`, a closed fork child
+    /// that was never published (#3708). Its fork copy admitted the child
+    /// root's notifications, so a holder of the child's editor or root
+    /// releases on that source; this handle lets a refused child-side edit
+    /// name the wait to enrol on rather than a bare `Busy`. The child is not
+    /// admitted: [`Self::root_for`], [`Self::begin`] and every other root
+    /// operation refuse this handle as [`MmError::Stale`]. A child whose gate
+    /// opened, or whose source retired, is stale. `None` only for a
+    /// source-free model fixture, which has no source to wait on.
+    pub fn closed_child_handle(
+        &self,
+        mm: carrick_core_abi::ReservationMm,
+    ) -> Result<Option<El1MmHandle>, MmError> {
+        let Some(zone) = self.zone else {
+            #[cfg(any(test, feature = "host-test"))]
+            return Ok(None);
+            #[cfg(not(any(test, feature = "host-test")))]
+            return Err(MmError::Stale);
+        };
+        let index = self.spaces.find(mm.raw()).ok_or(MmError::Stale)?;
+        if self.spaces.gate(index) & carrick_sched_core::spaces::GATE_CLOSED == 0 {
+            return Err(MmError::Stale);
+        }
+        let entry = zone
+            .space_entry(NonZeroU64::new(mm.raw()).ok_or(MmError::Stale)?)
+            .ok_or(MmError::Stale)?;
+        let source = entry.live_notifications().map_err(|_| MmError::Stale)?;
+        // SAFETY: the live release source of this exact closed child is
+        // borrowed here; the handle names only its waits (see above).
+        Ok(Some(unsafe {
+            El1MmHandle::from_admitted_owner(self.carrier, mm, source.identity().incarnation)
+        }))
+    }
+
+    /// The root of the closed fork child `mm`, observing its `Reservations`
+    /// source (named by `handle`, from [`Self::closed_child_handle`]) before
+    /// the lock probe, as [`Self::root_for`] does for an admitted MM: a held
+    /// child root answers [`MmError::Wait`] on its holder's release (#3708).
+    pub fn closed_child_root(
+        &self,
+        mm: carrick_core_abi::ReservationMm,
+        handle: Option<El1MmHandle>,
+        worker: u32,
+    ) -> Result<Reservations<'_, Policy, Geometry, Context>, MmError> {
+        if handle.is_some_and(|handle| handle.mm() != mm) {
+            return Err(MmError::Stale);
+        }
+        let observed = handle
+            .map(|handle| {
+                self.observe_wait(handle, carrick_core_abi::PortalWaitCause::Reservations)
+            })
+            .transpose()?
+            .flatten();
+        let root = self.child_root(mm, worker).map_err(|error| match error {
+            MmError::Busy => observed.map_or(MmError::Busy, MmError::Wait),
+            other => other,
+        })?;
+        if handle.is_some_and(|handle| root.incarnation().raw() != handle.incarnation().get()) {
+            return Err(MmError::Stale);
+        }
+        Ok(root)
+    }
+
     /// Add the production scheduler, using the same address-space authority.
     pub fn with_zone(
         mut self,

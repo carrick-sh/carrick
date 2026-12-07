@@ -189,12 +189,28 @@ impl<B: OwnerForkMmu> UnpublishedEl1Child<B> {
                 | carrick_sched_core::spaces::EditAdmissionRefusal::Closed => MmError::Stale,
             })?;
         let child_index = portal.spaces.find(child.raw()).ok_or(MmError::Stale)?;
+        // The never-published child has its own release source (#3708): a
+        // holder of its editor or root releases there, so its refusals name
+        // that wait, observed before each probe, rather than a bare `Busy`
+        // nothing could enrol on.
+        let child_handle = portal.closed_child_handle(child)?;
+        let child_editor_wait = child_handle
+            .map(|handle| portal.observe_wait(handle, carrick_core_abi::PortalWaitCause::Editor))
+            .transpose()?
+            .flatten();
         let child_editor = portal
             .space_access(worker)?
-            .try_begin_closed_child_edit(child_index, child.raw(), owner)
-            .ok_or(MmError::Busy)?;
+            .try_begin_closed_child_edit_cause(child_index, child.raw(), owner)
+            .map_err(|cause| match cause {
+                carrick_sched_core::spaces::EditAdmissionRefusal::Editor => {
+                    child_editor_wait.map_or(MmError::Busy, MmError::Wait)
+                }
+                carrick_sched_core::spaces::EditAdmissionRefusal::Gate
+                | carrick_sched_core::spaces::EditAdmissionRefusal::Stale
+                | carrick_sched_core::spaces::EditAdmissionRefusal::Closed => MmError::Stale,
+            })?;
         let root = portal.root_for(parent_handle, worker)?;
-        let child_root = portal.child_root(child, worker)?;
+        let child_root = portal.closed_child_root(child, child_handle, worker)?;
         drop(child_editor);
         self.inner
             .abort(words, root, child_root)
