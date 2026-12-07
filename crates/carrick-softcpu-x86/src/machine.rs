@@ -151,9 +151,7 @@ impl<M: SoftMmuMemory> SoftMachine<M> {
     /// Share a host-monotonic block-floor TSC across sibling vCPUs. This vCPU
     /// accounts its blocks on its own [`crate::apic::BlockTscLane`] of `clock`.
     pub fn set_shared_block_tsc_clock(&mut self, clock: Arc<MonotonicTscClock>) {
-        self.cpu
-            .context_mut()
-            .set_block_lane(Arc::new(clock.lane()));
+        self.set_clock(Arc::new(clock.lane()));
         self.wait_for_armed_timer = true;
     }
 

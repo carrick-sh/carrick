@@ -380,20 +380,6 @@ impl BlockTscLane {
         self.pending_blocks.load(Ordering::Relaxed)
     }
 
-    /// Count one retired block, and fold when a batch has gathered.
-    #[inline]
-    pub(crate) fn account(&self) {
-        if self.clock.ticks_per_block == 0 {
-            return;
-        }
-        // Single owner: see the type's docs.
-        let pending = self.pending_blocks.load(Ordering::Relaxed) + 1;
-        self.pending_blocks.store(pending, Ordering::Relaxed);
-        if pending >= BLOCK_TSC_FOLD_BLOCKS {
-            self.fold();
-        }
-    }
-
     fn fold(&self) {
         let blocks = self.pending_blocks.load(Ordering::Relaxed);
         if blocks != 0 {
@@ -406,12 +392,6 @@ impl BlockTscLane {
     }
 }
 
-impl Drop for BlockTscLane {
-    fn drop(&mut self) {
-        self.fold();
-    }
-}
-
 impl TscClock for BlockTscLane {
     fn now_tsc(&self, tsc_hz: u64) -> u64 {
         self.fold();
@@ -419,7 +399,15 @@ impl TscClock for BlockTscLane {
     }
 
     fn account_block(&self) {
-        self.account();
+        if self.clock.ticks_per_block == 0 {
+            return;
+        }
+        // Single owner: see the type's docs.
+        let pending = self.pending_blocks.load(Ordering::Relaxed) + 1;
+        self.pending_blocks.store(pending, Ordering::Relaxed);
+        if pending >= BLOCK_TSC_FOLD_BLOCKS {
+            self.fold();
+        }
     }
 
     fn poll_tsc(&self, tsc_hz: u64) -> u64 {

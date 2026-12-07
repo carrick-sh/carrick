@@ -2380,50 +2380,51 @@ fn a_counter_read_is_never_below_a_siblings_earlier_read() {
 
 /// The contract's monotonic half, from two live vCPUs on two host threads:
 /// a guest `RDTSC` on either vCPU is never below one the other vCPU already
-/// returned. This is the concurrent run of the property; the fixed-order
-/// witness above is the one that fails every time the property is broken.
+/// returned. The threads hand the turn to each other after every read, so
+/// each of the 800 reads follows a read on the other vCPU's thread.
 #[test]
 fn guest_tsc_reads_stay_monotonic_across_two_running_vcpus() {
     let clock = shared_floor_clock();
-    // (last value any vCPU read, the vCPU that read it, reads so far)
-    let last = Arc::new(std::sync::Mutex::new((0u64, usize::MAX, 0u32)));
+    // (last value read, whose turn it is) and the hand-over between threads.
+    let turns = Arc::new((
+        std::sync::Mutex::new((0u64, 0usize)),
+        std::sync::Condvar::new(),
+    ));
     let handles: Vec<_> = [(0u8, 21usize), (1u8, 2usize)]
         .into_iter()
         .map(|(apic_id, spin)| {
             let clock = Arc::clone(&clock);
-            let last = Arc::clone(&last);
+            let turns = Arc::clone(&turns);
             thread::spawn(move || {
                 let (mut machine, _, _) = setup_apic_machine(apic_id, &spin_then_rdtsc_loop(spin));
                 machine.set_shared_block_tsc_clock(clock);
                 let mut session = machine.running();
                 let me = usize::from(apic_id);
-                let mut crossings = 0u32;
-                for _ in 0..400 {
-                    // The lock orders the two vCPUs' reads; each read is one
-                    // real guest RDTSC on this thread's running vCPU.
-                    let mut last = last.lock().unwrap();
+                let (state, handed) = &*turns;
+                for read in 0..400 {
+                    let mut state = handed
+                        .wait_while(state.lock().unwrap(), |state| state.1 != me)
+                        .unwrap();
+                    // One real guest RDTSC on this thread's running vCPU.
                     let now = guest_rdtsc(&mut session);
+                    let behind = now < state.0;
+                    let last = state.0;
+                    *state = (now.max(last), 1 - me);
+                    handed.notify_all();
+                    drop(state);
                     assert!(
-                        now >= last.0,
-                        "vCPU {me} read {now:#x} after vCPU {} read {:#x} (read {})",
-                        last.1,
-                        last.0,
-                        last.2
+                        !behind,
+                        "vCPU {me} read {now:#x} after vCPU {} read {last:#x} (read {read})",
+                        1 - me
                     );
-                    crossings += u32::from(last.1 != me && last.1 != usize::MAX);
-                    *last = (now, me, last.2 + 1);
-                    drop(last);
-                    thread::yield_now();
                 }
-                crossings
             })
         })
         .collect();
-    let crossings: u32 = handles.into_iter().map(|h| h.join().unwrap()).sum();
-    assert!(
-        crossings >= 2,
-        "the two vCPUs never read after each other ({crossings} crossings)"
-    );
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert!(turns.0.lock().unwrap().0 >= 400 * 23 * FLOOR_TICKS_PER_BLOCK);
 }
 
 /// The cost and skew bounds on the chained production launch, held to the

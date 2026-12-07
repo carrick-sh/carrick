@@ -87,7 +87,7 @@ clock cannot mask the floor.
 | `counter_read_inside_a_chain_includes_the_blocks_the_chain_retired` | Two `RDTSC` reads 40 and 300 chained blocks apart differ by at least that many blocks. |
 | `sibling_read_trails_a_vcpu_mid_chain_by_at_most_the_skew_budget` | While one vCPU is inside a chained launch, a second vCPU reads after each of its blocks: within the held-blocks budget of every retired block, never ahead, and the budget is reached. |
 | `a_counter_read_is_never_below_a_siblings_earlier_read` | Two live vCPUs take turns, retiring 21 and 2 blocks before each read: no read is below the other's earlier one, over 24 reads in a fixed order. |
-| `guest_tsc_reads_stay_monotonic_across_two_running_vcpus` | Two vCPUs on two host threads, retiring 21 and 2 blocks between reads, never read below each other over 800 reads. |
+| `guest_tsc_reads_stay_monotonic_across_two_running_vcpus` | The same on two host threads that hand the turn over after every read: 800 reads, each after a read on the other thread. |
 | `running_vcpu_folds_block_ticks_into_the_shared_floor_in_batches` | Stepped one block a launch: nothing is published through the budget's 63 blocks; 64 at block 64; 128 at block 150; all 150 once the loop is left. |
 | `parking_in_hlt_publishes_the_blocks_the_vcpu_holds` | One chained launch of five blocks and a `HLT`: all six are in the shared floor while the vCPU is parked. |
 | `timer_fires_on_unpublished_blocks_and_publishes_the_deadline` | A deadline ten blocks out fires at the tenth block with nothing published before, and the deadline published after. |
