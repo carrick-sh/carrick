@@ -4024,3 +4024,41 @@ fn copy_up_work_sweep_at_attach_keeps_live_mounts() {
         .unwrap();
     assert_eq!(std::fs::read(upper.path().join("b")).unwrap(), b"def");
 }
+
+/// #3748 review P0-1: `HostFsBackend::set_times` answers the host errno of
+/// a refused `futimens` (and `set_owner`/`set_mode` that of a refused
+/// `fsetxattr`), failed at the real host call, instead of collapsing it to
+/// `BackendError::Io` or dropping it.
+#[test]
+fn host_metadata_setters_answer_the_host_errno() {
+    use host::test_copy_up_fault::{self, Step};
+    let upper = tempfile::tempdir().unwrap();
+    let backend = HostFsBackend::from_path(upper.path()).unwrap();
+    backend.create_file("/f").unwrap();
+    let cases: [(Step, i32, &dyn Fn() -> Result<(), BackendError>); 3] = [
+        (Step::Times, libc::EDQUOT, &|| {
+            backend.set_times("/f", None, Some((200, 456)), false)
+        }),
+        (Step::OwnerXattr, libc::EIO, &|| {
+            backend.set_owner("/f", Some(NsUid::new(0x8001_2345)), Some(NsGid::new(7)))
+        }),
+        (Step::ModeXattr, libc::ENOSPC, &|| {
+            backend.set_mode("/f", 0o444)
+        }),
+    ];
+    for (step, errno, call) in cases {
+        test_copy_up_fault::fail_next(step, errno);
+        let result = call();
+        assert!(
+            !test_copy_up_fault::armed(),
+            "{step:?} never reached its host call"
+        );
+        test_copy_up_fault::disarm();
+        assert_eq!(
+            result,
+            Err(BackendError::Host(crate::host_to_linux_errno(errno))),
+            "{step:?}"
+        );
+        assert_eq!(call(), Ok(()), "{step:?} without the fault");
+    }
+}
