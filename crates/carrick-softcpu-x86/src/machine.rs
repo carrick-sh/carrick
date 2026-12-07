@@ -148,10 +148,9 @@ impl<M: SoftMmuMemory> SoftMachine<M> {
         )));
     }
 
-    /// Share a host-monotonic block-floor TSC across sibling vCPUs. This vCPU
-    /// accounts its blocks on its own [`crate::apic::BlockTscLane`] of `clock`.
+    /// Share a host-monotonic block-floor TSC across sibling vCPUs.
     pub fn set_shared_block_tsc_clock(&mut self, clock: Arc<MonotonicTscClock>) {
-        self.set_clock(Arc::new(clock.lane()));
+        self.set_clock(clock);
         self.wait_for_armed_timer = true;
     }
 
@@ -295,15 +294,21 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
     ///
     /// # TSC floor publication bound
     ///
-    /// Each block is accounted on the vCPU's [`TscClock`] as it retires
-    /// ([`TscClock::account_block`]), before the chain follows its successor.
-    /// So a counter read in a later block of the same chain (`RDTSC`,
-    /// `IA32_TSC`, a local APIC register) already includes every block the
-    /// chain retired before it, and the clock's own batching bound holds
-    /// inside a chain as it does across launches: on the production
-    /// [`crate::BlockTscLane`] the shared floor trails this vCPU by fewer than
-    /// [`crate::BLOCK_TSC_FOLD_BLOCKS`] blocks whatever `budget` is (#3703).
-    /// Guest-visible time stays monotonic per CPU and across CPUs.
+    /// The vCPU counts each block as it retires, in its own `MsrFile`: a
+    /// private add, not a call on the shared [`TscClock`]. The count is
+    /// published to the clock ([`TscClock::account_blocks`]):
+    ///
+    /// - every [`crate::BLOCK_TSC_FOLD_BLOCKS`] blocks, mid-chain if need be,
+    ///   so the shared floor trails a running vCPU by fewer than that whatever
+    ///   `budget` is;
+    /// - before every counter value the guest can see (`RDTSC`, `IA32_TSC`
+    ///   read or written, a local APIC register access, which is also where a
+    ///   timer's deadline is computed), so a read in a later block of the same
+    ///   chain includes every block the chain retired before it;
+    /// - when the vCPU's timer fires, before it halts, and when it leaves its
+    ///   block loop ([`RunningMachine`]'s drop).
+    ///
+    /// Guest-visible time stays monotonic per CPU and across CPUs (#3703).
     ///
     /// `retired(start, next)` is called for each block the chain follows past
     /// (not for the last one, whose start is [`ChainedLaunch::last_rip`]).
@@ -368,7 +373,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
             };
             blocks += 1;
             // Before the successor runs: its counter reads include this block.
-            self.machine.cpu.context().msrs().account_block();
+            self.machine.cpu.context().msrs().retire_block();
             if cpl_before == 3 {
                 // A block ending in a syscall, software interrupt or fault also
                 // consumes the budget. Kernel execution and user returns cannot reload it.
@@ -425,9 +430,8 @@ impl ChainedLaunch {
 
 impl<M: SoftMmuMemory> Drop for RunningMachine<'_, M> {
     fn drop(&mut self) {
-        if let Some(clock) = self.machine.cpu.context().msrs().clock() {
-            clock.settle_blocks();
-        }
+        // A vCPU that is not in its block loop holds no blocks back.
+        self.machine.cpu.context().msrs().publish_blocks();
         self.machine.cpu.park_seat();
     }
 }
@@ -439,6 +443,8 @@ fn wait_for_apic_event(
     host_kicked: &dyn Fn() -> bool,
 ) {
     let ctx = cpu.context();
+    // A halted vCPU holds no blocks back, whether it parks below or not.
+    ctx.msrs().publish_blocks();
     let interruptible = (ctx.rflags & RFLAGS_IF) != 0;
     let deadline = if interruptible && ctx.lapic().timer_outranks_ppr() {
         ctx.next_timer_deadline_tsc()
@@ -449,10 +455,6 @@ fn wait_for_apic_event(
     let Some(max_wait) =
         max_wait.or_else(|| (wait_for_armed_timer && deadline.is_some()).then_some(Duration::MAX))
     else {
-        // The vCPU halts without waiting here: it still holds nothing back.
-        if let Some(clock) = ctx.msrs().clock() {
-            clock.settle_blocks();
-        }
         return;
     };
     let tsc_hz = ctx.tsc_hz();

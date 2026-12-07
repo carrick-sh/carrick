@@ -159,27 +159,32 @@ pub trait TscClock: Send + Sync + fmt::Debug {
     fn now_tsc(&self, tsc_hz: u64) -> u64;
 
     /// Account for a guest block that ran, including a block that ended in a guest fault.
-    ///
-    /// [`crate::RunningMachine::run_chain`] calls this as each block retires,
-    /// inside a chain too, before the next block runs: a counter read in a
-    /// later block of the same chain already includes it.
     fn account_block(&self) {}
 
-    /// Samples the counter for this vCPU's own timer poll.
+    /// Account for `blocks` guest blocks at once, as that many
+    /// [`Self::account_block`] calls would.
     ///
-    /// A clock that batches block accounting answers from all the blocks this
-    /// vCPU has retired, published or not, so the poll costs no shared write.
-    /// The sample is for this vCPU's timer decision only: the caller calls
-    /// [`Self::settle_blocks`] before it acts on a timer the sample expired,
-    /// so no vCPU reads the counter below a timer that already fired.
-    fn poll_tsc(&self, tsc_hz: u64) -> u64 {
-        self.now_tsc(tsc_hz)
+    /// A vCPU counts the blocks it retires privately and publishes them here
+    /// in one call: every [`BLOCK_TSC_FOLD_BLOCKS`] blocks, before every
+    /// counter value it hands its guest, when its timer fires, before it
+    /// halts, and when it leaves its block loop (#3703).
+    fn account_blocks(&self, blocks: u64) {
+        for _ in 0..blocks {
+            self.account_block();
+        }
     }
 
-    /// Publish block progress this vCPU still holds. Called when the vCPU leaves its
-    /// block loop, so a vCPU that isn't running holds nothing back, and when its
-    /// timer fires on a [`Self::poll_tsc`] sample.
-    fn settle_blocks(&self) {}
+    /// The counter as this vCPU's own timer poll sees it: [`Self::now_tsc`]
+    /// as it would read once `unpublished_blocks` more blocks were accounted,
+    /// without accounting them.
+    ///
+    /// `None` (the default) means the clock cannot answer without the blocks
+    /// being published; the caller then publishes them and reads
+    /// [`Self::now_tsc`]. A clock that answers saves the vCPU a shared write
+    /// on every unexpired poll.
+    fn peek_tsc(&self, _tsc_hz: u64, _unpublished_blocks: u64) -> Option<u64> {
+        None
+    }
 
     /// Waits until `ready` reports a deliverable interrupt, the deadline, or `max_wait`.
     ///
@@ -198,18 +203,19 @@ pub trait TscClock: Send + Sync + fmt::Debug {
     fn register_node(&self, _node: Weak<ApicNode>) {}
 }
 
-/// Blocks one [`BlockTscLane`] retires before it folds them into the shared floor.
+/// Blocks a running soft vCPU retires before it folds them into its clock.
 ///
-/// This is the skew budget's unit: see [`MonotonicTscClock::lane_skew_budget_ticks`].
+/// This is the skew budget's unit: see [`MonotonicTscClock::block_skew_budget_ticks`].
 pub const BLOCK_TSC_FOLD_BLOCKS: u64 = 64;
 
 /// Host monotonic TSC source backed by [`Instant`] with an optional block progress floor.
 ///
-/// The floor is one word shared by every vCPU of the machine. vCPUs don't write
-/// it per block: each accounts its blocks on its own [`BlockTscLane`], which
-/// folds them into the floor in batches (#3703). `SoftMachine`'s block-clock
-/// setters attach a lane; the clock attached as a [`TscClock`] itself still
-/// counts every block, unbatched.
+/// The floor is one word shared by every vCPU of the machine. A vCPU does not
+/// write it per block: it counts retired blocks in its own `MsrFile` and
+/// publishes them through [`TscClock::account_blocks`] in batches of
+/// [`BLOCK_TSC_FOLD_BLOCKS`], and before any counter value its guest can see
+/// (#3703). [`Self::now_tsc`] returns `host_tsc.max(floor)`, so guest-visible
+/// `RDTSC` and `CLOCK_MONOTONIC` stay monotonic per CPU and across CPUs.
 #[derive(Debug)]
 pub struct MonotonicTscClock {
     base_tsc: u64,
@@ -219,7 +225,7 @@ pub struct MonotonicTscClock {
 }
 
 /// The floor word every vCPU reads on its timer poll, on a line of its own so
-/// a fold doesn't take the clock's read-only fields from the other vCPUs.
+/// a publication doesn't take the clock's read-only fields from the other vCPUs.
 #[derive(Debug)]
 #[repr(align(128))]
 struct SharedFloor(AtomicU64);
@@ -241,23 +247,14 @@ impl MonotonicTscClock {
         }
     }
 
-    /// A vCPU's accounting lane on this clock: the [`TscClock`] a soft vCPU runs on.
-    #[must_use]
-    pub fn lane(self: &Arc<Self>) -> BlockTscLane {
-        BlockTscLane {
-            clock: Arc::clone(self),
-            pending_blocks: AtomicU64::new(0),
-        }
-    }
-
     /// The most the shared floor can trail the blocks one running sibling vCPU
     /// has retired, in TSC ticks: `(BLOCK_TSC_FOLD_BLOCKS - 1) * ticks_per_block`.
     ///
     /// A vCPU's counter reads include all of its own blocks, and every other
-    /// vCPU's blocks less at most this much each. A vCPU that parked in `HLT`
-    /// or left its block loop holds nothing back.
+    /// vCPU's blocks less at most this much each. A vCPU that halted or left
+    /// its block loop holds nothing back.
     #[must_use]
-    pub const fn lane_skew_budget_ticks(&self) -> u64 {
+    pub const fn block_skew_budget_ticks(&self) -> u64 {
         (BLOCK_TSC_FOLD_BLOCKS - 1).saturating_mul(self.ticks_per_block)
     }
 
@@ -285,14 +282,25 @@ impl TscClock for MonotonicTscClock {
             .max(self.block_ticks.0.load(Ordering::Relaxed))
     }
 
-    /// A clock attached to a vCPU directly, without a [`BlockTscLane`],
-    /// publishes every block itself: correct, and a shared write a block.
     fn account_block(&self) {
-        if self.ticks_per_block != 0 {
+        self.account_blocks(1);
+    }
+
+    fn account_blocks(&self, blocks: u64) {
+        if self.ticks_per_block != 0 && blocks != 0 {
             self.block_ticks
                 .0
-                .fetch_add(self.ticks_per_block, Ordering::Relaxed);
+                .fetch_add(self.ticks_per_block.wrapping_mul(blocks), Ordering::Relaxed);
         }
+    }
+
+    fn peek_tsc(&self, tsc_hz: u64, unpublished_blocks: u64) -> Option<u64> {
+        let own_floor = self
+            .block_ticks
+            .0
+            .load(Ordering::Relaxed)
+            .saturating_add(unpublished_blocks.saturating_mul(self.ticks_per_block));
+        Some(self.host_tsc(tsc_hz).max(own_floor))
     }
 
     fn wait_until(
@@ -331,116 +339,6 @@ impl TscClock for MonotonicTscClock {
         kick.wait_for_event(wait_duration, || {
             ready() || deadline_tsc.is_some_and(|d| self.now_tsc(tsc_hz) >= d)
         })
-    }
-}
-
-/// One soft vCPU's block accounting on a shared [`MonotonicTscClock`].
-///
-/// The vCPU counts each block it retires on its own cache line, inside a
-/// chained launch too. The blocks reach the shared floor when
-/// [`BLOCK_TSC_FOLD_BLOCKS`] have gathered (mid-chain if need be), before every
-/// counter value the vCPU hands its guest, when its timer fires, before it
-/// parks, and when it leaves its block loop. Each fold adds the exact tick
-/// total, so no tick is lost and the floor only rises.
-///
-/// **One owner.** A lane belongs to one vCPU and only that vCPU's thread
-/// accounts, reads or folds through it, so the count is a plain load and store
-/// rather than a locked add. [`MonotonicTscClock::lane`] hands out an owned
-/// lane; siblings share the clock, never a lane.
-///
-/// **Monotonic across vCPUs.** Every guest-visible sample is taken from the
-/// shared floor after this lane's fold, so it never exceeds what a later read
-/// on any vCPU sees.
-///
-/// **Bounded skew.** A read misses at most
-/// [`MonotonicTscClock::lane_skew_budget_ticks`] of each running sibling's
-/// blocks.
-#[repr(align(128))]
-pub struct BlockTscLane {
-    clock: Arc<MonotonicTscClock>,
-    /// Blocks retired and not yet folded. Only this lane's vCPU adds to it.
-    pending_blocks: AtomicU64,
-}
-
-impl fmt::Debug for BlockTscLane {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BlockTscLane")
-            .field(
-                "pending_blocks",
-                &self.pending_blocks.load(Ordering::Relaxed),
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-impl BlockTscLane {
-    /// Blocks this lane has retired and not yet folded into the shared floor.
-    #[must_use]
-    pub fn pending_blocks(&self) -> u64 {
-        self.pending_blocks.load(Ordering::Relaxed)
-    }
-
-    fn fold(&self) {
-        let blocks = self.pending_blocks.load(Ordering::Relaxed);
-        if blocks != 0 {
-            self.pending_blocks.store(0, Ordering::Relaxed);
-            self.clock.block_ticks.0.fetch_add(
-                blocks.saturating_mul(self.clock.ticks_per_block),
-                Ordering::Relaxed,
-            );
-        }
-    }
-}
-
-impl TscClock for BlockTscLane {
-    fn now_tsc(&self, tsc_hz: u64) -> u64 {
-        self.fold();
-        self.clock.now_tsc(tsc_hz)
-    }
-
-    fn account_block(&self) {
-        if self.clock.ticks_per_block == 0 {
-            return;
-        }
-        // Single owner: see the type's docs.
-        let pending = self.pending_blocks.load(Ordering::Relaxed) + 1;
-        self.pending_blocks.store(pending, Ordering::Relaxed);
-        if pending >= BLOCK_TSC_FOLD_BLOCKS {
-            self.fold();
-        }
-    }
-
-    fn poll_tsc(&self, tsc_hz: u64) -> u64 {
-        let pending = self.pending_blocks.load(Ordering::Relaxed);
-        let own_floor = self
-            .clock
-            .block_ticks
-            .0
-            .load(Ordering::Relaxed)
-            .saturating_add(pending.saturating_mul(self.clock.ticks_per_block));
-        self.clock.host_tsc(tsc_hz).max(own_floor)
-    }
-
-    fn settle_blocks(&self) {
-        self.fold();
-    }
-
-    fn wait_until(
-        &self,
-        deadline_tsc: Option<u64>,
-        tsc_hz: u64,
-        kick: &ApicNode,
-        max_wait: Duration,
-        ready: &dyn Fn() -> bool,
-    ) -> bool {
-        // A parked vCPU holds no progress back from its siblings.
-        self.fold();
-        self.clock
-            .wait_until(deadline_tsc, tsc_hz, kick, max_wait, ready)
-    }
-
-    fn register_node(&self, node: Weak<ApicNode>) {
-        self.clock.register_node(node);
     }
 }
 
