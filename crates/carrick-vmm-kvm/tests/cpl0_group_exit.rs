@@ -125,6 +125,33 @@ fn fork_child_settle_doorbell_after_sibling_retire_is_served() {
     );
 }
 
+/// As above, with the held worker on guest CPU 0 (the loaded lease), so the
+/// leader's retirement crosses through the idle peer's service on CPU 1.
+#[test]
+fn fork_child_settle_doorbell_on_cpu0_after_peer_retire_is_served() {
+    group_exit(
+        &["-DSETTLE_PAST_RETIRE", "-DHOLD_ON_CPU0"],
+        "fork_child_settle_doorbell_on_cpu0_after_peer_retire_is_served",
+    );
+}
+
+/// As above, with the parked leader held on guest CPU 1 (the idle peer),
+/// so the worker's `exit_group` crosses the retirement through the loaded
+/// lease on CPU 0.
+#[test]
+fn fork_child_settle_doorbell_on_cpu1_after_loaded_retire_is_served() {
+    group_exit(
+        &[
+            "-DSETTLE_PAST_RETIRE",
+            "-DWORKER_EXITS",
+            "-DLEADER_PARKED",
+            "-DHOLD_LEADER",
+            "-DHOLD_ON_CPU1",
+        ],
+        "fork_child_settle_doorbell_on_cpu1_after_loaded_retire_is_served",
+    );
+}
+
 #[test]
 fn fork_child_worker_exit_group_retires_entryless_leader() {
     group_exit(
