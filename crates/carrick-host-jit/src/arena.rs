@@ -726,7 +726,12 @@ mod tests {
         assert_eq!(refused, Some(ArenaError::Publish));
         let empty = arena.census();
         assert_eq!(
-            (empty.regions, empty.mapped_bytes, empty.live_blocks, empty.live_bytes),
+            (
+                empty.regions,
+                empty.mapped_bytes,
+                empty.live_blocks,
+                empty.live_bytes
+            ),
             (1, REGION_BYTES, 0, 0)
         );
 
