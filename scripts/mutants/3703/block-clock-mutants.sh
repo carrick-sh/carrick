@@ -67,6 +67,7 @@ run_mutant() {
 run_mutant M1-fold-every-block "$BATCH" "a running vCPU wrote the shared floor inside its batch"
 run_mutant M1-fold-every-block "$CHAIN" "metric: SoftcpuBlockClockSharedWritesPerQuantum"
 run_mutant M2-read-unpublished "$ORDER" "vCPU read"
+run_mutant M2-read-unpublished "$MONO" "after vCPU"
 run_mutant M3-double-batch "$SKEW" "by more than the budget"
 run_mutant M3-double-batch "$CHAIN" "metric: SoftcpuBlockClockHeldBlocks"
 run_mutant M4-poll-ignores-own-blocks "$TIMER" "assertion failed: matches!"
@@ -84,3 +85,4 @@ run_mutant M9-account-at-chain-exit "$CHAIN" "metric: SoftcpuBlockClockHeldBlock
 run_mutant M9-account-at-chain-exit "$RUNNER" "cpu 0 read host time, not the floor"
 run_mutant M10-never-fold-on-batch "$CHAIN" "never reached the shared floor"
 run_mutant M11-peer-off-the-shared-clock "$RUNNER" "cpu 1 read host time, not the floor"
+run_mutant M14-slot0-off-the-shared-clock "$RUNNER" "cpu 0 read host time, not the floor"
