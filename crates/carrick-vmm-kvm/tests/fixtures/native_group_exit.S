@@ -6,16 +6,7 @@
    fixture built with -DSUCCESSOR, which runs the members as its own.
    WORKER_ABORTS (#2780) has the worker end the group with a fatal SIGABRT
    on itself instead of exit_group; WORKER_WRITES (#2780) has the worker
-   write one line to stdout before it reports ready.
-   SETTLE_PAST_RETIRE (#3249) has the worker arm a CPL0 hold and park in
-   its futex wait: that suspending call stays on the child's root, before
-   the settle doorbell, until the leader's exit_group has crossed the
-   child's retirement; then the held settle doorbell rings from that root.
-   Its root exits 100 + the child's exit status, 200 + its terminating
-   signal, 70 + the hold's state when the hold was not released by the
-   retirement, or the arm's low result byte when the arm was refused. */
-#define INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE 0xfffffffffffffe75
-#define INJECT_SETTLE_PAST_RETIRE_STATE 0xfffffffffffffe76
+   write one line to stdout before it reports ready. */
 .global _start
 .text
 _start:
@@ -46,17 +37,6 @@ _start:
     cmp $6, %eax
 #else
     cmpl $(5 << 8), status(%rip)
-#endif
-#ifdef SETTLE_PAST_RETIRE
-    jne status_failure
-    /* The held doorbell must have been released by the retirement. */
-    movabs $INJECT_SETTLE_PAST_RETIRE_STATE, %rax
-    syscall
-    cmp $3, %rax
-    je 2f
-    lea 70(%rax), %edi
-    jmp exit
-2:
 #endif
     jne failure
     xor %edi, %edi
@@ -171,18 +151,6 @@ leader_compute:
     jmp leader_compute
 #endif
 #endif
-#ifdef SETTLE_PAST_RETIRE
-    /* exit_group only once the worker's exit is held on this MM's root. */
-wait_held:
-    movabs $INJECT_SETTLE_PAST_RETIRE_STATE, %rax
-    syscall
-    cmp $2, %rax
-    je held
-    mov $24, %eax
-    syscall
-    jmp wait_held
-held:
-#endif
 #ifdef COMPUTING_WORKER
     movl $1, go(%rip)
 wait_computing:
@@ -217,15 +185,6 @@ worker:
     syscall
     cmp $2, %rax
     jne failure
-#endif
-#ifdef SETTLE_PAST_RETIRE
-    movabs $INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE, %rax
-    syscall
-    test %rax, %rax
-    jnz arm_failure
-    movl $1, ready(%rip)
-    /* Park in the futex wait below: its dispatch suspends the member, which
-       the leader's exit_group then retires while this CPU is held. */
 #endif
     movl $1, ready(%rip)
 #ifdef EPOLL_WORKER
@@ -290,25 +249,6 @@ compute:
 #endif
     syscall
     jmp worker_loop
-#ifdef SETTLE_PAST_RETIRE
-status_failure:
-    /* 100 + exit status, or 200 + terminating signal. */
-    mov status(%rip), %edi
-    mov %edi, %eax
-    and $0x7f, %eax
-    jz 1f
-    lea 200(%rax), %edi
-    jmp exit
-1:  shr $8, %edi
-    and $0xff, %edi
-    add $100, %edi
-    jmp exit
-arm_failure:
-    /* The arm's low result byte (an errno's two's complement). */
-    mov %eax, %edi
-    and $0xff, %edi
-    jmp exit
-#endif
 failure:
     mov $91, %edi
 exit:
