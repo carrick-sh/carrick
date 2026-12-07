@@ -3973,3 +3973,54 @@ mod serial_host {
         assert_eq!(st.size, 16384);
     }
 }
+
+/// #3615 (round 2, P0-2): attaching an upper sweeps the copy-up staging a
+/// crashed carrier left in its Carrick work directory, through the
+/// production `HostFsBackend::attach`, and keeps a live mount's. A mount
+/// directory whose lock is free, or that has no lock (its maker died before
+/// locking it), is removed with its staged copy; the live mount that shares
+/// the upper keeps its directory and can still copy up.
+#[test]
+fn copy_up_work_sweep_at_attach_keeps_live_mounts() {
+    let meta = CopyUpMetadata {
+        mode: 0o644,
+        owner: None,
+        times: None,
+    };
+    let upper = tempfile::tempdir().unwrap();
+    let live = HostFsBackend::attach(upper.path(), std::sync::Arc::default()).unwrap();
+    live.create_file_from_rootfs("/a", std::sync::Arc::from(&b"abc"[..]), meta)
+        .unwrap();
+    let work = upper.path().join(host::COPY_UP_WORK_DIR);
+    let mounts = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("m."))
+            .collect();
+        names.sort();
+        names
+    };
+    let live_mounts = mounts();
+    assert_eq!(
+        live_mounts.len(),
+        1,
+        "the live mount's directory: {live_mounts:?}"
+    );
+    let stale = work.join("m.dead");
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::write(stale.join(".carrick.lock"), b"").unwrap();
+    std::fs::write(stale.join("7"), b"partial").unwrap();
+    std::fs::create_dir(work.join("m.unlocked")).unwrap();
+
+    let _second = HostFsBackend::attach(upper.path(), std::sync::Arc::default()).unwrap();
+
+    assert_eq!(
+        mounts(),
+        live_mounts,
+        "the sweep removes exactly the dead mounts"
+    );
+    live.create_file_from_rootfs("/b", std::sync::Arc::from(&b"def"[..]), meta)
+        .unwrap();
+    assert_eq!(std::fs::read(upper.path().join("b")).unwrap(), b"def");
+}

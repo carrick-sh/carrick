@@ -426,6 +426,9 @@ pub struct HostFsBackend {
     /// the layered resolver's Linux-rooted semantics.
     symlink_seen: std::sync::atomic::AtomicBool,
     symlink_absent_gen: std::sync::atomic::AtomicU64,
+    /// This mount's copy-up staging directory in the upper's Carrick work
+    /// directory, made on the first copy-up (#3615).
+    copy_up_work: parking_lot::Mutex<Option<Arc<CopyUpWork>>>,
 }
 
 /// A cached `RealStat` plus the snapshot needed to revalidate it cheaply. The
@@ -1544,6 +1547,7 @@ impl HostFsBackend {
             whiteout_absent_gen: std::sync::atomic::AtomicU64::new(0),
             symlink_seen: std::sync::atomic::AtomicBool::new(false),
             symlink_absent_gen: std::sync::atomic::AtomicU64::new(0),
+            copy_up_work: parking_lot::Mutex::new(None),
         })
     }
 
@@ -1621,6 +1625,7 @@ impl HostFsBackend {
             whiteout_absent_gen: std::sync::atomic::AtomicU64::new(0),
             symlink_seen: std::sync::atomic::AtomicBool::new(false),
             symlink_absent_gen: std::sync::atomic::AtomicU64::new(0),
+            copy_up_work: parking_lot::Mutex::new(None),
         }
     }
 
@@ -1659,6 +1664,8 @@ impl HostFsBackend {
     ) -> std::io::Result<Self> {
         let mut backend = Self::from_path(path)?;
         backend.coherence = coherence;
+        // An attached upper may hold a crashed carrier's staged copies.
+        sweep_copy_up_work(&backend.root_fd);
         Ok(backend)
     }
 
@@ -1709,6 +1716,8 @@ impl HostFsBackend {
         if authority.cleanup_on_drop {
             backend._attached_cleanup_path = Some(path);
         }
+        // The pre-exec image's mount lock closed with its descriptors.
+        sweep_copy_up_work(&backend.root_fd);
         backend.owner_pid = unsafe { libc::getpid() as u32 };
         backend.sparse_upper_fast_miss = authority.sparse_upper_fast_miss;
         Ok(backend)
@@ -3013,14 +3022,27 @@ impl HostFsBackend {
     /// node that motivates it exists, so no process can ever observe the node
     /// while the corresponding query still answers "none".
     fn stamp_root_marker(&self, name: &[u8], seen: &std::sync::atomic::AtomicBool) {
+        let _ = self.try_stamp_root_marker(name, seen);
+    }
+
+    /// [`Self::stamp_root_marker`], answering the host errno when the marker
+    /// could not be written: a guest-metadata write must not proceed past a
+    /// marker that readers would not see.
+    fn try_stamp_root_marker(
+        &self,
+        name: &[u8],
+        seen: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), i32> {
         use std::os::fd::AsRawFd;
-        if let Some(fd) = self.root_meta_fd() {
-            fset_u32_xattr(Some(&self.coherence), fd.as_raw_fd(), name, 1);
-        }
+        let result = match self.root_meta_fd() {
+            Some(fd) => try_fset_u32_xattr(Some(&self.coherence), fd.as_raw_fd(), name, 1),
+            None => Ok(()),
+        };
         seen.store(true, std::sync::atomic::Ordering::Relaxed);
         // After the xattr is durable: every process's cached ABSENT reading of
         // any root marker is now stale (see `current_marker_generation`).
         self.coherence.bump_marker_generation();
+        result
     }
 
     /// Record that entries under this root MAY carry guest metadata xattrs
@@ -4212,30 +4234,56 @@ fn lget_u32_xattr(path: *const libc::c_char, name: &[u8]) -> Option<u32> {
     (n == 4).then(|| u32::from_le_bytes(v))
 }
 
+/// Best-effort [`try_fset_u32_xattr`]: a caller whose xattr is advisory
+/// (a marker or hint whose absence only costs a slower path) ignores the
+/// host's refusal. Guest metadata (owner, mode) uses the fallible form.
 pub(crate) fn fset_u32_xattr(
     coherence: Option<&crate::fs_resolve_cache::FsCacheCoherence>,
     fd: std::os::fd::RawFd,
     name: &[u8],
     val: u32,
 ) {
+    let _ = try_fset_u32_xattr(coherence, fd, name, val);
+}
+
+/// Set the u32 xattr `name` on `fd`: the host errno on failure.
+pub(crate) fn try_fset_u32_xattr(
+    coherence: Option<&crate::fs_resolve_cache::FsCacheCoherence>,
+    fd: std::os::fd::RawFd,
+    name: &[u8],
+    val: u32,
+) -> Result<(), i32> {
     let v = val.to_le_bytes();
     #[cfg(any(test, feature = "test-support"))]
-    if test_copy_up_fault::xattr(name).is_some() {
-        return;
-    }
-    // Portable fd-xattr (Linux fsetxattr / macOS f*xattr+position / FreeBSD extattr_set_fd).
-    unsafe {
-        carrick_portable::fsetxattr(
-            fd,
-            name.as_ptr() as *const libc::c_char,
-            v.as_ptr() as *const libc::c_void,
-            v.len(),
-            0,
-        );
-    }
+    let injected = test_copy_up_fault::xattr(name);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let injected: Option<i32> = None;
+    let result = match injected {
+        Some(errno) => Err(errno),
+        // Portable fd-xattr (Linux fsetxattr / macOS f*xattr+position / FreeBSD extattr_set_fd).
+        // SAFETY: `name` is NUL-terminated and `v` holds `v.len()` bytes.
+        None => match unsafe {
+            carrick_portable::fsetxattr(
+                fd,
+                name.as_ptr() as *const libc::c_char,
+                v.as_ptr() as *const libc::c_void,
+                v.len(),
+                0,
+            )
+        } {
+            rc if rc < 0 => Err(carrick_portable::errno()),
+            _ => Ok(()),
+        },
+    };
     if let Some(coherence) = coherence {
         coherence.bump_meta_generation();
     }
+    result
+}
+
+/// A host errno from a guest-metadata write, as the backend reports it.
+fn host_metadata_error(errno: i32) -> BackendError {
+    BackendError::Host(crate::host_to_linux_errno(errno))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -4422,12 +4470,7 @@ pub(crate) fn fset_owner_xattr(
     uid: Option<carrick_abi::NsUid>,
     gid: Option<carrick_abi::NsGid>,
 ) {
-    if let Some(u) = uid {
-        fset_u32_xattr(coherence, fd, CARRICK_UID_XATTR, u.raw());
-    }
-    if let Some(g) = gid {
-        fset_u32_xattr(coherence, fd, CARRICK_GID_XATTR, g.raw());
-    }
+    let _ = try_fset_owner_xattr(coherence, fd, uid, gid);
 }
 
 /// Open a short-lived fd for `rel` (file or dir) and run `f` on it.
@@ -4606,6 +4649,9 @@ pub(crate) fn is_internal_sidecar_name(name: &str) -> bool {
         // scratch with the COW clone; it is carrick bookkeeping, never a
         // guest-visible entry.
         || name == crate::layer_cache::CLEAN_META_MARKER
+        // The copy-up work directory: no guest path can name it (see
+        // `COPY_UP_WORK_DIR`); enumeration hides it too.
+        || name == COPY_UP_WORK_DIR
 }
 
 fn host_whiteout_sidecar_rel(normalized: &Path) -> Option<PathBuf> {
@@ -4743,8 +4789,9 @@ fn read_owner_xattr(
     (uid.map(NsUid::new), gid.map(NsGid::new))
 }
 
-/// Write the guest owner uid/gid xattrs for `rel`. Pass `None` to leave unchanged.
-/// Best-effort.
+/// Write the guest owner uid/gid xattrs for `rel`. Pass `None` to leave
+/// unchanged. A regular file's or directory's write answers the host errno;
+/// a symlink's sidecar write stays best-effort (#3753).
 pub(crate) fn write_owner_xattr(
     backend: &HostFsBackend,
     rel: &Path,
@@ -4752,7 +4799,7 @@ pub(crate) fn write_owner_xattr(
     symlink: bool,
     uid: Option<NsUid>,
     gid: Option<NsGid>,
-) {
+) -> Result<(), BackendError> {
     if symlink {
         // lchown: the owner lives on the LINK itself (XATTR_NOFOLLOW).
         if let Some(uid) = uid {
@@ -4761,16 +4808,30 @@ pub(crate) fn write_owner_xattr(
         if let Some(gid) = gid {
             symlink_set_u32_xattr(backend, rel, CARRICK_GID_XATTR, gid.raw());
         }
-        return;
+        return Ok(());
     }
-    let _ = with_entry_fd(backend, rel, is_dir, !is_dir, |fd| {
-        if let Some(uid) = uid {
-            fset_u32_xattr(Some(&backend.coherence), fd, CARRICK_UID_XATTR, uid.raw());
-        }
-        if let Some(gid) = gid {
-            fset_u32_xattr(Some(&backend.coherence), fd, CARRICK_GID_XATTR, gid.raw());
-        }
-    });
+    with_entry_fd(backend, rel, is_dir, !is_dir, |fd| {
+        try_fset_owner_xattr(Some(&backend.coherence), fd, uid, gid)
+    })
+    .ok_or(BackendError::Io)?
+    .map_err(host_metadata_error)
+}
+
+/// Set the (uid, gid) owner xattrs on an open fd: the host errno of the
+/// first refused write.
+pub(crate) fn try_fset_owner_xattr(
+    coherence: Option<&crate::fs_resolve_cache::FsCacheCoherence>,
+    fd: std::os::fd::RawFd,
+    uid: Option<NsUid>,
+    gid: Option<NsGid>,
+) -> Result<(), i32> {
+    if let Some(uid) = uid {
+        try_fset_u32_xattr(coherence, fd, CARRICK_UID_XATTR, uid.raw())?;
+    }
+    if let Some(gid) = gid {
+        try_fset_u32_xattr(coherence, fd, CARRICK_GID_XATTR, gid.raw())?;
+    }
+    Ok(())
 }
 
 fn read_whiteout_leaf_from_marker(
@@ -5765,33 +5826,27 @@ impl FsBackend for HostFsBackend {
             None => self.ensure_parent_dirs(rel).map_err(|_| BackendError::Io)?,
         };
         // Lower, or a complete upper (#3615): the bytes, mode, owner and
-        // times go into a private staging file in the upper root, which is
-        // flushed and then published under the guest name by one `renameat`.
-        // A failure before that rename leaves the guest name unbound, so the
-        // lower stays visible.
-        let stage = CopyUpStage::create(self)?;
+        // times go into a private staging file in this mount's Carrick work
+        // directory (outside the guest namespace), which is flushed and then
+        // published under the guest name by one no-replace rename. A failure
+        // before that rename leaves the guest name unbound, so the lower
+        // stays visible.
+        let stage = self.copy_up_work()?.stage()?;
         let staged = (|| {
             stage.write_contents(&contents)?;
-            self.set_mode(&stage.guest_path, metadata.mode)?;
-            if let Some((uid, gid)) = metadata.owner {
-                self.set_owner(&stage.guest_path, Some(uid), Some(gid))?;
-            }
-            if let Some(times) = metadata.times {
-                self.set_times(
-                    &stage.guest_path,
-                    Some(times.atime),
-                    Some(times.mtime),
-                    false,
-                )?;
-            }
+            stage.apply_metadata(self, metadata)?;
             stage.sync()
         })();
         if let Err(err) = staged {
             stage.discard();
             return Err(err);
         }
-        stage.publish(&parent_fd, &leaf_c)?;
-        self.clear_whiteout_normalized(&normalized);
+        match stage.publish(&parent_fd, &leaf_c)? {
+            CopyUpPublish::Published => self.clear_whiteout_normalized(&normalized),
+            // Another carrier sharing this upper published the name first:
+            // its upper is the copy, and ours is gone.
+            CopyUpPublish::AlreadyPublished => {}
+        }
         self.coherence.bump_generation();
         Ok(())
     }
@@ -6884,9 +6939,15 @@ impl FsBackend for HostFsBackend {
                 return Ok(());
             }
         }
-        self.stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen);
-        fset_mode_xattr(Some(&self.coherence), fd.as_raw_fd(), mode);
-        Ok(())
+        self.try_stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen)
+            .map_err(host_metadata_error)?;
+        try_fset_u32_xattr(
+            Some(&self.coherence),
+            fd.as_raw_fd(),
+            CARRICK_MODE_XATTR,
+            mode,
+        )
+        .map_err(host_metadata_error)
     }
 
     fn set_owner(
@@ -6896,7 +6957,8 @@ impl FsBackend for HostFsBackend {
         gid: Option<NsGid>,
     ) -> Result<(), BackendError> {
         let _mutation = self.archive_mutation_gate.mutation();
-        self.stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen);
+        self.try_stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen)
+            .map_err(host_metadata_error)?;
         let normalized = normalize(path).ok_or(BackendError::Invalid)?;
         let rel = Self::rel_path(&normalized).ok_or(BackendError::Invalid)?;
         let (parent_fd, leaf_c) = self.namei_leaf(rel).ok_or(BackendError::Invalid)?;
@@ -6927,8 +6989,7 @@ impl FsBackend for HostFsBackend {
                 return Ok(());
             }
         }
-        write_owner_xattr(self, rel, is_dir, is_symlink, uid, gid);
-        Ok(())
+        write_owner_xattr(self, rel, is_dir, is_symlink, uid, gid)
     }
 
     fn get_owner(&self, path: &str) -> Option<(NsUid, NsGid)> {
@@ -6999,8 +7060,10 @@ impl FsBackend for HostFsBackend {
                 )
             };
             return if rc < 0 {
+                // Read errno before the probe can disturb it.
+                let errno = carrick_portable::errno();
                 crate::probes::fs_op("set_times:lutimensat_err", path, 30);
-                Err(BackendError::Io)
+                Err(host_metadata_error(errno))
             } else {
                 Ok(())
             };
@@ -7015,8 +7078,10 @@ impl FsBackend for HostFsBackend {
         };
         let rc = host_futimens(host_fd, &times);
         let err = if rc < 0 {
+            // Read errno before the probe can disturb it.
+            let errno = carrick_portable::errno();
             crate::probes::fs_op("set_times:futimens_err", path, 30);
-            Err(BackendError::Io)
+            Err(host_metadata_error(errno))
         } else {
             Ok(())
         };
@@ -8196,52 +8261,295 @@ fn joined(base: &str, name: &str) -> String {
     }
 }
 
-/// Prefix of a copy-up staging file in the upper root. A staging file holds
-/// a copy-up's bytes until one `renameat` publishes it at the guest name; it
-/// is never bound to a guest name before its contents are complete.
-pub(crate) const COPY_UP_STAGE_PREFIX: &str = ".carrick-copyup.";
+/// The Carrick work directory in an upper root: copy-up staging lives here,
+/// on the upper's own filesystem (so publication is one rename) but outside
+/// the guest namespace. Its name starts with U+EE00, the path codec's escape
+/// of the byte 0x00 (`crate::pathcodec`). A Linux path never contains NUL, so
+/// no guest path encodes to this name: a guest can neither reach it nor
+/// create a colliding entry. Directory enumeration also hides it
+/// ([`is_internal_sidecar_name`]).
+pub(crate) const COPY_UP_WORK_DIR: &str = "\u{EE00}carrick-work";
 
-/// One copy-up's private staging file in the upper root. Owned by
-/// `HostFsBackend::create_file_from_rootfs`: it is either published with
-/// [`Self::publish`] or removed with [`Self::discard`].
-struct CopyUpStage<'a> {
-    backend: &'a HostFsBackend,
-    file: std::fs::File,
-    name: std::ffi::CString,
-    /// The staging file's backend path, for the path-keyed metadata setters.
-    guest_path: String,
+/// Serialises sweeping the work directory against making a mount directory
+/// in it, so a sweep never sees a mount directory before its lock is held.
+const COPY_UP_SWEEP_LOCK: &std::ffi::CStr = c".carrick.sweep.lock";
+/// A mount directory's lock, held by its live mount for its whole lifetime.
+const COPY_UP_MOUNT_LOCK: &std::ffi::CStr = c".carrick.lock";
+const COPY_UP_MOUNT_PREFIX: &str = "m.";
+
+/// One mount's copy-up staging directory, `<work>/m.<nonce>`. Each backend
+/// that copies up takes its own, locked for its lifetime, so a sweep at a
+/// later mount removes only the directories of carriers that are gone.
+struct CopyUpWork {
+    dir: OwnedFd,
+    /// Holds the mount directory's flock; dropped (unlocked) with the backend.
+    _lock: fd_lock::RwLock<std::fs::File>,
+    /// Stage names within the mount directory.
+    next: std::sync::atomic::AtomicU64,
 }
 
-impl<'a> CopyUpStage<'a> {
-    fn create(backend: &'a HostFsBackend) -> Result<Self, BackendError> {
-        let pid = unsafe { libc::getpid() } as u64;
-        // The scratch-name counter the anonymous and exchange temp names
-        // already share: unique within the run, so `O_EXCL` never collides
-        // with another copy-up's staging file.
-        let seq = ANON_FD_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let leaf = format!("{COPY_UP_STAGE_PREFIX}{pid}.{seq}");
-        let name = std::ffi::CString::new(leaf.clone()).map_err(|_| BackendError::Invalid)?;
-        // SAFETY: a NUL-terminated leaf under the open upper root.
-        let fd = unsafe {
-            host_openat!(
-                backend.root_fd.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            return Err(copy_up_host_error(&std::io::Error::last_os_error()));
+impl HostFsBackend {
+    /// This mount's copy-up staging directory, made on first use.
+    fn copy_up_work(&self) -> Result<Arc<CopyUpWork>, BackendError> {
+        let mut slot = self.copy_up_work.lock();
+        if let Some(work) = slot.as_ref() {
+            return Ok(Arc::clone(work));
         }
+        let work = Arc::new(CopyUpWork::mount(&self.root_fd).map_err(copy_up_errno_error)?);
+        *slot = Some(Arc::clone(&work));
+        Ok(work)
+    }
+}
+
+/// `openat` a directory under `dir` without following a final symlink.
+fn open_dir_at(dir: std::os::fd::RawFd, name: &std::ffi::CStr) -> Result<OwnedFd, i32> {
+    // SAFETY: a NUL-terminated name under an open directory.
+    let fd = unsafe {
+        host_openat!(
+            dir,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(carrick_portable::errno());
+    }
+    // SAFETY: a fresh descriptor the open returned.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Open (creating) the lock file `name` under `dir`.
+fn open_lock_at(
+    dir: &OwnedFd,
+    name: &std::ffi::CStr,
+) -> Result<fd_lock::RwLock<std::fs::File>, i32> {
+    // SAFETY: a NUL-terminated name under an open directory.
+    let fd = unsafe {
+        host_openat!(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(carrick_portable::errno());
+    }
+    // SAFETY: a fresh descriptor the open returned.
+    Ok(fd_lock::RwLock::new(unsafe {
+        std::fs::File::from_raw_fd(fd)
+    }))
+}
+
+/// The upper's work directory, if it exists (`create` makes it first).
+fn open_copy_up_work_dir(root: &OwnedFd, create: bool) -> Result<Option<OwnedFd>, i32> {
+    let name = std::ffi::CString::new(COPY_UP_WORK_DIR).expect("no NUL in the work dir name");
+    if create {
+        // SAFETY: a NUL-terminated name under the open upper root.
+        if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            let errno = carrick_portable::errno();
+            if errno != libc::EEXIST {
+                return Err(errno);
+            }
+        }
+    }
+    match open_dir_at(root.as_raw_fd(), &name) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(libc::ENOENT) if !create => Ok(None),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// The entry names in directory `dir`.
+fn dir_entry_names(dir: &OwnedFd) -> Vec<std::ffi::CString> {
+    // SAFETY: `dup` of an open directory; `fdopendir` takes the duplicate.
+    let dup = unsafe { libc::dup(dir.as_raw_fd()) };
+    if dup < 0 {
+        return Vec::new();
+    }
+    // SAFETY: `dup` is an open directory descriptor this call owns.
+    let stream = unsafe { libc::fdopendir(dup) };
+    if stream.is_null() {
+        // SAFETY: `fdopendir` failed, so `dup` is still ours.
+        unsafe { libc::close(dup) };
+        return Vec::new();
+    }
+    // SAFETY: rewind the shared offset the duplicate inherited.
+    unsafe { libc::rewinddir(stream) };
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `stream` is an open directory stream.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is NUL-terminated within the entry.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    }
+    // SAFETY: closes the stream and `dup`.
+    unsafe { libc::closedir(stream) };
+    names
+}
+
+/// Remove every mount directory in `work` whose mount is gone: its lock is
+/// free, or it has none (a sweep and a mount exclude each other, so a lockless
+/// mount directory is one whose maker died before locking it). Each removed
+/// directory holds only staging files.
+fn sweep_stale_mounts(work: &OwnedFd) {
+    for name in dir_entry_names(work) {
+        if !name.to_bytes().starts_with(COPY_UP_MOUNT_PREFIX.as_bytes()) {
+            continue;
+        }
+        let Ok(mount) = open_dir_at(work.as_raw_fd(), &name) else {
+            continue;
+        };
+        let live = match open_lock_at(&mount, COPY_UP_MOUNT_LOCK) {
+            Ok(mut lock) => lock.try_write().is_err(),
+            Err(_) => false,
+        };
+        if live {
+            continue;
+        }
+        for staged in dir_entry_names(&mount) {
+            // SAFETY: a NUL-terminated name under an open directory.
+            unsafe { libc::unlinkat(mount.as_raw_fd(), staged.as_ptr(), 0) };
+        }
+        // SAFETY: a NUL-terminated name under the open work directory.
+        unsafe { libc::unlinkat(work.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+    }
+}
+
+/// At mount: remove the staged copies a crashed carrier left in `root`'s
+/// work directory. Live mounts sharing the upper keep theirs.
+fn sweep_copy_up_work(root: &OwnedFd) {
+    let Ok(Some(work)) = open_copy_up_work_dir(root, false) else {
+        return;
+    };
+    let Ok(mut sweep) = open_lock_at(&work, COPY_UP_SWEEP_LOCK) else {
+        return;
+    };
+    let Ok(_sweeping) = sweep.write() else {
+        return;
+    };
+    sweep_stale_mounts(&work);
+}
+
+/// A fresh mount-directory nonce: per-process random keys, mixed with a
+/// process-wide counter so one process's mounts never repeat it.
+fn copy_up_mount_nonce() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    static MOUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(MOUNTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    hasher.finish()
+}
+
+impl CopyUpWork {
+    /// Make this mount's staging directory under `root`'s work directory,
+    /// sweeping stale mounts first.
+    fn mount(root: &OwnedFd) -> Result<Self, i32> {
+        let work = open_copy_up_work_dir(root, true)?.ok_or(libc::ENOENT)?;
+        let mut sweep = open_lock_at(&work, COPY_UP_SWEEP_LOCK)?;
+        let _sweeping = sweep
+            .write()
+            .map_err(|err| err.raw_os_error().unwrap_or(libc::EIO))?;
+        sweep_stale_mounts(&work);
+        let (dir, name) = loop {
+            let name = std::ffi::CString::new(format!(
+                "{COPY_UP_MOUNT_PREFIX}{:016x}",
+                copy_up_mount_nonce()
+            ))
+            .expect("no NUL in a mount directory name");
+            // SAFETY: a NUL-terminated name under the open work directory.
+            if unsafe { libc::mkdirat(work.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+                break (open_dir_at(work.as_raw_fd(), &name)?, name);
+            }
+            let errno = carrick_portable::errno();
+            if errno != libc::EEXIST {
+                return Err(errno);
+            }
+        };
+        let mut lock = match open_lock_at(&dir, COPY_UP_MOUNT_LOCK) {
+            Ok(lock) => lock,
+            Err(errno) => {
+                // SAFETY: a NUL-terminated name under the open work directory.
+                unsafe { libc::unlinkat(work.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+                return Err(errno);
+            }
+        };
+        // A fresh directory's lock is free. The flock lives on the open file
+        // description, so it is held until `_lock` closes.
+        std::mem::forget(
+            lock.try_write()
+                .map_err(|err| err.raw_os_error().unwrap_or(libc::EIO))?,
+        );
         Ok(Self {
-            backend,
-            // SAFETY: a fresh descriptor the open returned.
-            file: unsafe { std::fs::File::from_raw_fd(fd) },
-            name,
-            guest_path: format!("/{leaf}"),
+            dir,
+            _lock: lock,
+            next: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
+    /// A new, empty staging file in this mount's directory.
+    fn stage(self: Arc<Self>) -> Result<CopyUpStage, BackendError> {
+        loop {
+            let seq = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name =
+                std::ffi::CString::new(format!("{seq}")).map_err(|_| BackendError::Invalid)?;
+            // SAFETY: a NUL-terminated leaf under the open mount directory.
+            let fd = unsafe {
+                host_openat!(
+                    self.dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_WRONLY
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW,
+                    0o600,
+                )
+            };
+            if fd >= 0 {
+                return Ok(CopyUpStage {
+                    work: self,
+                    // SAFETY: a fresh descriptor the open returned.
+                    file: unsafe { std::fs::File::from_raw_fd(fd) },
+                    name,
+                });
+            }
+            let err = std::io::Error::last_os_error();
+            // A host-forked sibling sharing this mount took the name: take
+            // the next one.
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(copy_up_host_error(&err));
+            }
+        }
+    }
+}
+
+/// How a staged copy-up ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyUpPublish {
+    /// This stage is now the upper at the guest name.
+    Published,
+    /// The guest name was already bound (another carrier sharing the upper
+    /// published it first); this stage was dropped.
+    AlreadyPublished,
+}
+
+/// One copy-up's private staging file in its mount's work directory. Owned
+/// by `HostFsBackend::create_file_from_rootfs`: it is either published with
+/// [`Self::publish`] or removed with [`Self::discard`].
+struct CopyUpStage {
+    work: Arc<CopyUpWork>,
+    file: std::fs::File,
+    name: std::ffi::CString,
+}
+
+impl CopyUpStage {
     /// Write every byte of the copy.
     fn write_contents(&self, contents: &[u8]) -> Result<(), BackendError> {
         crate::host_size::write_admitted(std::os::fd::AsFd::as_fd(&self.file), |_| {
@@ -8253,6 +8561,47 @@ impl<'a> CopyUpStage<'a> {
         .map_err(|err| copy_up_host_error(&err))
     }
 
+    /// Apply the lower's mode, guest owner and times to the staged file, on
+    /// its own descriptor. Every host refusal answers its errno.
+    fn apply_metadata(
+        &self,
+        backend: &HostFsBackend,
+        metadata: crate::fs_backend::CopyUpMetadata,
+    ) -> Result<(), BackendError> {
+        let fd = self.file.as_raw_fd();
+        let mode = metadata.mode & 0o7777;
+        let owner_ok = mode & 0o600 == 0o600;
+        let native_mode = if owner_ok { mode } else { mode | 0o700 };
+        // SAFETY: `fd` is open.
+        unsafe { libc::fchmod(fd, native_mode as libc::mode_t) }
+            .host_syscall_errno()
+            .map_err(BackendError::Host)?;
+        let needs_meta_xattrs = !owner_ok || metadata.owner.is_some();
+        if needs_meta_xattrs {
+            backend
+                .try_stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &backend.meta_xattr_seen)
+                .map_err(host_metadata_error)?;
+        }
+        if !owner_ok {
+            try_fset_u32_xattr(Some(&backend.coherence), fd, CARRICK_MODE_XATTR, mode)
+                .map_err(host_metadata_error)?;
+        }
+        if let Some((uid, gid)) = metadata.owner {
+            try_fset_owner_xattr(Some(&backend.coherence), fd, Some(uid), Some(gid))
+                .map_err(host_metadata_error)?;
+        }
+        if let Some(times) = metadata.times {
+            let ts = |(sec, nsec): (i64, i64)| libc::timespec {
+                tv_sec: sec as libc::time_t,
+                tv_nsec: nsec as libc::c_long,
+            };
+            if host_futimens(fd, &[ts(times.atime), ts(times.mtime)]) < 0 {
+                return Err(host_metadata_error(carrick_portable::errno()));
+            }
+        }
+        Ok(())
+    }
+
     /// Flush the complete staging file (bytes and metadata) to the host
     /// before publication.
     fn sync(&self) -> Result<(), BackendError> {
@@ -8262,38 +8611,94 @@ impl<'a> CopyUpStage<'a> {
         copy_up_sync(&self.file).map_err(|err| copy_up_host_error(&err))
     }
 
-    /// Bind the complete staging file to `leaf` under `parent_fd`.
+    /// Bind the complete staging file to `leaf` under `parent_fd`, unless the
+    /// name is already bound: a no-replace rename never overwrites another
+    /// carrier's published upper.
     fn publish(
         self,
-        parent_fd: &std::os::fd::OwnedFd,
+        parent_fd: &OwnedFd,
         leaf: &std::ffi::CStr,
-    ) -> Result<(), BackendError> {
+    ) -> Result<CopyUpPublish, BackendError> {
         #[cfg(any(test, feature = "test-support"))]
         test_copy_up_fault::before_publish();
-        // SAFETY: NUL-terminated leaves under two open directories.
-        let rc = unsafe {
-            libc::renameat(
-                self.backend.root_fd.as_raw_fd(),
-                self.name.as_ptr(),
-                parent_fd.as_raw_fd(),
-                leaf.as_ptr(),
-            )
-        };
-        if rc != 0 {
-            let err = copy_up_host_error(&std::io::Error::last_os_error());
-            self.discard();
-            return Err(err);
+        match rename_noreplace(
+            self.work.dir.as_raw_fd(),
+            &self.name,
+            parent_fd.as_raw_fd(),
+            leaf,
+        ) {
+            Ok(()) => Ok(CopyUpPublish::Published),
+            Err(libc::EEXIST) => {
+                self.discard();
+                Ok(CopyUpPublish::AlreadyPublished)
+            }
+            Err(errno) => {
+                self.discard();
+                Err(copy_up_errno_error(errno))
+            }
         }
-        Ok(())
     }
 
     /// Remove an unpublished staging file.
     fn discard(self) {
-        // SAFETY: a NUL-terminated leaf under the open upper root.
+        // SAFETY: a NUL-terminated leaf under the open mount directory.
         unsafe {
-            libc::unlinkat(self.backend.root_fd.as_raw_fd(), self.name.as_ptr(), 0);
+            libc::unlinkat(self.work.dir.as_raw_fd(), self.name.as_ptr(), 0);
         }
     }
+}
+
+/// Rename `from` under `from_dir` to `to` under `to_dir` only if `to` is
+/// unbound: `EEXIST` otherwise, and nothing moves. `renameat2(RENAME_NOREPLACE)`
+/// on Linux, `renameatx_np(RENAME_EXCL)` on macOS; elsewhere `linkat`, which
+/// refuses an existing name atomically, then `unlinkat` of the source.
+fn rename_noreplace(
+    from_dir: std::os::fd::RawFd,
+    from: &std::ffi::CStr,
+    to_dir: std::os::fd::RawFd,
+    to: &std::ffi::CStr,
+) -> Result<(), i32> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: NUL-terminated leaves under two open directories.
+    let rc = unsafe {
+        libc::renameat2(
+            from_dir,
+            from.as_ptr(),
+            to_dir,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: NUL-terminated leaves under two open directories.
+    let rc = unsafe {
+        libc::renameatx_np(
+            from_dir,
+            from.as_ptr(),
+            to_dir,
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    // SAFETY: NUL-terminated leaves under two open directories.
+    let rc = unsafe {
+        let rc = libc::linkat(from_dir, from.as_ptr(), to_dir, to.as_ptr(), 0);
+        if rc == 0 {
+            // Published by the link; the staging name is only a leftover.
+            libc::unlinkat(from_dir, from.as_ptr(), 0);
+        }
+        rc
+    };
+    if rc != 0 {
+        return Err(carrick_portable::errno());
+    }
+    Ok(())
+}
+
+/// [`copy_up_host_error`] of a raw host errno.
+fn copy_up_errno_error(errno: i32) -> BackendError {
+    copy_up_host_error(&std::io::Error::from_raw_os_error(errno))
 }
 
 /// `futimens(2)` on `fd`: the host return code, errno set on failure. The one
