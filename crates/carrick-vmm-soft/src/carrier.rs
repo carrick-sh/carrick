@@ -785,8 +785,12 @@ impl SoftCarrier {
 
     /// Override the per-block TSC progress floor of this carrier's soft vCPUs
     /// and slot 0's future run block ceiling, before handing slot 0 to worker
-    /// custody. Every vCPU moves to one new shared counter, each on its own
-    /// lane, so a read on one still includes its siblings' blocks.
+    /// custody. Every vCPU moves to one new shared counter, so a read on one
+    /// still includes its siblings' blocks.
+    ///
+    /// A test and fixture hook (`test-support`, #3718): production keeps the
+    /// clock the carrier booted with.
+    #[cfg(feature = "test-support")]
     pub fn set_execution_clock(&mut self, ticks_per_block: NonZeroU64, max_blocks: u64) {
         let clock = Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
             0,
