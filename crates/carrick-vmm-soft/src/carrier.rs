@@ -7,8 +7,12 @@
 //! M1 is single-vCPU (#2397): only physical slot 0 exists.
 
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::Mutex;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use carrick_hal::{PhysicalFrameInventory, TrapError, VcpuExit};
 use carrick_softcpu_x86::{
@@ -157,6 +161,7 @@ pub type SoftStepIrqInjector = Box<dyn FnMut(u8, u8, Option<u8>) -> Option<u8> +
 /// use carrick_vmm_soft::FirstUserBlock;
 /// let _ = FirstUserBlock { apic_id: 0, stack_page: 0, first_rip: 0, first_rsp: 0, at_block: 0 };
 /// ```
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirstUserBlock {
     apic_id: u8,
@@ -166,6 +171,7 @@ pub struct FirstUserBlock {
     at_block: u64,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FirstUserBlock {
     pub fn apic_id(&self) -> u8 {
         self.apic_id
@@ -188,6 +194,7 @@ impl FirstUserBlock {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct FirstUserBlockLogInner {
     entries: Mutex<Vec<FirstUserBlock>>,
@@ -204,9 +211,11 @@ struct FirstUserBlockLogInner {
 /// use carrick_vmm_soft::FirstUserBlockLog;
 /// let _ = FirstUserBlockLog(todo!());
 /// ```
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct FirstUserBlockLog(Arc<FirstUserBlockLogInner>);
 
+#[cfg(any(test, feature = "test-support"))]
 impl FirstUserBlockLog {
     /// Recorded `(vCPU, user stack page)` first-block entries in execution
     /// order.
@@ -226,7 +235,8 @@ impl FirstUserBlockLog {
             .map_or(0, |counter| counter.load(Ordering::Acquire))
     }
 
-    /// External interrupt deliveries observed on vCPU `slot` (0 or 1).
+    /// Changes to the highest active LAPIC ISR vector observed across launches
+    /// on vCPU `slot` (0 or 1).
     pub fn cpu_irqs(&self, slot: usize) -> u64 {
         self.0
             .cpu_irqs
@@ -235,6 +245,7 @@ impl FirstUserBlockLog {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 const MAX_SEEN_USER_STACKS: usize = 8;
 
 /// One soft CPU's block loop: runs its [`SoftMachine`] to the next carrier
@@ -248,8 +259,11 @@ pub struct SoftRunner {
     trace: SoftRunTrace,
     step_observer: Option<SoftStepObserver>,
     step_irq_injector: Option<SoftStepIrqInjector>,
+    #[cfg(any(test, feature = "test-support"))]
     first_user_blocks: Option<Arc<FirstUserBlockLogInner>>,
+    #[cfg(any(test, feature = "test-support"))]
     seen_user_stacks: [u64; MAX_SEEN_USER_STACKS],
+    #[cfg(any(test, feature = "test-support"))]
     seen_user_stacks_len: usize,
 }
 
@@ -266,8 +280,11 @@ impl SoftRunner {
             trace: SoftRunTrace::default(),
             step_observer: None,
             step_irq_injector: None,
+            #[cfg(any(test, feature = "test-support"))]
             first_user_blocks: None,
+            #[cfg(any(test, feature = "test-support"))]
             seen_user_stacks: [0; MAX_SEEN_USER_STACKS],
+            #[cfg(any(test, feature = "test-support"))]
             seen_user_stacks_len: 0,
         }
     }
@@ -330,11 +347,17 @@ impl SoftRunner {
             }
             let head = session.context().rip;
             let before_cpl = session.context().cpl;
-            let before_rsp = session.context().gpr[carrick_softcpu_x86::reg::RSP];
-            let before_isr = session.context().lapic().highest_isr_vector();
-            let apic_id = session.context().lapic().apic_id();
             let cr3 = session.context().cr3;
-            let blocks_before = self.trace.blocks;
+            #[cfg(any(test, feature = "test-support"))]
+            let first_user_block_before = self.first_user_blocks.is_some().then(|| {
+                let ctx = session.context();
+                (
+                    ctx.gpr[carrick_softcpu_x86::reg::RSP],
+                    ctx.lapic().highest_isr_vector(),
+                    ctx.lapic().apic_id(),
+                    self.trace.blocks,
+                )
+            });
             let (recent, deliveries) = (&mut self.trace.recent, &mut self.trace.deliveries);
             let mut started = |rip: u64| {
                 if recent.len() == RECENT_BLOCKS {
@@ -374,7 +397,10 @@ impl SoftRunner {
                     (head, Err(error))
                 }
             };
-            if let Some(log) = self.first_user_blocks.as_ref() {
+            #[cfg(any(test, feature = "test-support"))]
+            if let (Some(log), Some((before_rsp, before_isr, apic_id, blocks_before))) =
+                (self.first_user_blocks.as_ref(), first_user_block_before)
+            {
                 let slot = usize::from(apic_id);
                 if let Some(counter) = log.cpu_blocks.get(slot) {
                     counter.store(self.trace.blocks, Ordering::Release);
@@ -780,6 +806,7 @@ impl SoftCarrier {
 
     /// Record the first CPL3 basic block each thread stack executes on each
     /// live soft vCPU without disabling block chaining (#3746).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_first_user_blocks(&mut self) -> FirstUserBlockLog {
         let log = Arc::new(FirstUserBlockLogInner::default());
         self.runner.first_user_blocks = Some(Arc::clone(&log));
