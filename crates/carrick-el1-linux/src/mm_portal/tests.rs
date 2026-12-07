@@ -10029,3 +10029,136 @@ fn arm_unpublished_child_abort_passes_under_foreign_fork_intent_and_loaned_fork_
     zone.spaces.clear_fork_intent_for_test(parent_index);
     zone.free_record(forker);
 }
+
+/// Which side of a never-published child an owed abort meets held (#3708).
+#[derive(Clone, Copy, Debug)]
+enum ClosedChildHold {
+    Editor,
+    Root,
+}
+
+/// #3708, on the ARM owner MMU through the production
+/// `UnpublishedEl1Child::abort` both native services call: an abort that
+/// meets the never-published child's editor or root held answers
+/// `MmError::Wait` on that child's own release source, observed before the
+/// probe, never a bare `Busy` nothing could enrol on. The abort changes
+/// nothing; the holder makes progress and its release moves the observed
+/// revision (the enrolment's wake edge); the rerun then aborts: wait once,
+/// then success.
+#[test]
+fn arm_owed_child_abort_names_the_held_childs_release() {
+    for hold in [ClosedChildHold::Editor, ClosedChildHold::Root] {
+        owed_child_abort_names_the_held_childs_release(hold);
+    }
+}
+
+fn owed_child_abort_names_the_held_childs_release(hold: ClosedChildHold) {
+    use carrick_el1_abi::PortalWaitCause;
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
+    let mut region = Region::new();
+    region.add_bank();
+    let zone = region.zone();
+    let parent = admit_notified(&region, 77, ROOT, 2, 128);
+    let view = nodes(&region);
+    let portal = MmPortal::new(
+        NonZeroU64::new(1).unwrap(),
+        region.table(),
+        &zone.spaces,
+        &view,
+    )
+    .with_zone(zone)
+    .unwrap();
+    let parent_tables = Tables::new(ROOT, IPA, 2);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let request = fork_request_with_root(
+        &region,
+        &zone.spaces,
+        parent,
+        portal.root(parent, 0).unwrap(),
+        78,
+        &child,
+        &supply,
+    );
+    let arenas = [&parent_tables, &child, &supply];
+    let words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let original = parent_tables.words[1536].load(Ordering::Acquire);
+    let plan = portal
+        .prepare_fork(
+            request,
+            ForkScratch::new(request, portal.fork_mapping_count(parent, 0).unwrap()).unwrap(),
+            &words,
+            no_cow(),
+            0,
+        )
+        .unwrap();
+    let mut unpublished = portal.publish_fork(plan, &words, 0).unwrap();
+    let forked = parent_tables.words[1536].load(Ordering::Acquire);
+    assert!(carrick_mmu_core::aarch64::terminal_descriptor_is_fork_cow(
+        forked
+    ));
+    let child_mm = request.child_mm;
+    let child_index = zone.spaces.find(child_mm.raw()).unwrap();
+    let source = zone
+        .space_entry(NonZeroU64::new(child_mm.raw()).unwrap())
+        .unwrap()
+        .live_notifications()
+        .expect("the fork copy admits the closed child's release source");
+    let holder = carrick_sched_core::EditorHolder::from_worker(2).unwrap();
+    let (cause, held_editor, held_root) = match hold {
+        ClosedChildHold::Editor => (
+            PortalWaitCause::Editor,
+            Some(
+                portal
+                    .space_access(2)
+                    .unwrap()
+                    .try_begin_closed_child_edit(child_index, child_mm.raw(), holder)
+                    .expect("another lane holds the closed child's editor"),
+            ),
+            None,
+        ),
+        ClosedChildHold::Root => (
+            PortalWaitCause::Reservations,
+            None,
+            Some(portal.child_root(child_mm, 2).unwrap()),
+        ),
+    };
+    let wait = match unpublished.abort(&portal, &words, 0) {
+        Err(MmError::Wait(wait)) => wait,
+        other => panic!("{hold:?}: a held closed child must name its release, got {other:?}"),
+    };
+    assert_eq!(wait.cause(), cause, "{hold:?}");
+    assert_eq!(
+        wait.handle().mm(),
+        child_mm,
+        "{hold:?}: the child's own source"
+    );
+    let space_cause = match hold {
+        ClosedChildHold::Editor => SpaceWaitCause::Editor,
+        ClosedChildHold::Root => SpaceWaitCause::Reservations,
+    };
+    assert_eq!(
+        source.observe(space_cause).revision(),
+        wait.revision(),
+        "{hold:?}: the abort observed the source before its probe"
+    );
+    // Not now: the refused abort changed nothing.
+    assert_eq!(parent_tables.words[1536].load(Ordering::Acquire), forked);
+    assert!(zone.spaces.find(child_mm.raw()).is_some());
+    // The holder makes progress and releases: its release is the edge the
+    // enrolment wakes on.
+    drop(held_editor);
+    drop(held_root);
+    assert!(
+        source.observe(space_cause).revision() > wait.revision(),
+        "{hold:?}: the holder's release moves the observed revision"
+    );
+    drop(source);
+    unpublished
+        .abort(&portal, &words, 0)
+        .expect("the rerun after the release aborts");
+    assert_eq!(parent_tables.words[1536].load(Ordering::Acquire), original);
+}

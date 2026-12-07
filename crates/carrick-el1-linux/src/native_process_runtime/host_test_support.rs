@@ -167,6 +167,8 @@ std::thread_local! {
     static ABORT_MM_ERRORS: std::cell::RefCell<std::collections::VecDeque<NativeProcessError>> = const {
         std::cell::RefCell::new(std::collections::VecDeque::new())
     };
+    /// Every owed-abort probe this thread's test service served (#3708).
+    static ABORT_MM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // One-shot fork MM preparation refusals, as a carrier lease or the parent's
@@ -708,6 +710,8 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         &mut self,
         p: Self::PreparedMm,
     ) -> Result<(), (NativeProcessError, Self::PreparedMm)> {
+        #[cfg(test)]
+        ABORT_MM_CALLS.with(|calls| calls.set(calls.get() + 1));
         #[cfg(test)]
         if let Some(error) = ABORT_MM_ERRORS.with(|errors| errors.borrow_mut().pop_front()) {
             return Err((error, p));
@@ -18204,13 +18208,15 @@ fn native_exec_settles_owed_fork_abort_before_replacing_mm() {
     );
 }
 
-/// #3250: contention (`Busy`) while settling an owed fork abort at `execve`
-/// is "not now", never a guest-visible SIGSEGV past the point of no return.
-/// The exec keeps its pending adoption and claim, yields through the owner
-/// checkpoint, and reruns to settle the owed abort and adopt the successor MM.
+/// #3708: every production owed-abort refusal names its holder's release
+/// (the parent's, or the never-published child's own), so a bare `Busy`
+/// at the exec settle is a broken invariant: the typed
+/// `OwedForkAbortUnnamedContention` quarantine, never a requeue-retry
+/// through the owner checkpoint (#3699's yield arm). No yield: the record
+/// is not requeued, so the slot selects nothing after the refusal.
 #[cfg(test)]
 #[test]
-fn native_exec_contended_owed_fork_abort_reruns_and_adopts_successor() {
+fn native_exec_owed_fork_abort_bare_busy_is_a_broken_invariant_not_a_yield() {
     let fixture = native_exec_fixture();
     let source = BornInZoneSource {
         zone: fixture.zone,
@@ -18283,67 +18289,30 @@ fn native_exec_contended_owed_fork_abort_reruns_and_adopts_successor() {
             )
             .unwrap();
         let resumed = entry.resume_checkpoint(|_| Ok(None));
-        let root_exit = entry.take_root_exit();
+        let quarantined = crate::native_process_runtime::NativeFailure::ServiceQuarantined(
+            crate::native_process_runtime::NativeServiceQuarantine::OwedForkAbortUnnamedContention,
+        )
+        .run_failure_reason();
         assert!(
-            root_exit.is_none(),
-            "#3250: a contended owed fork abort at execve must not kill the process, got root_exit={root_exit:?}"
-        );
-        assert!(
-            matches!(resumed, Ok(NativeResume::Left(None))),
-            "contended owed fork abort at execve must park/yield as Left(None)"
+            matches!(resumed, Err(cause) if cause.reason == quarantined),
+            "#3708: a bare Busy at the exec settle is the typed quarantine, never a yield"
         );
     }
     assert!(
-        take_exec_cancellations().is_empty(),
-        "contended owed fork abort must keep the prepared exec successor, not cancel it"
-    );
-    assert!(
         ABORT_MM_ERRORS.with(|errors| errors.borrow().is_empty()),
-        "queued Busy must be consumed by the first exec settlement attempt"
+        "the settle probed the owed abort exactly once"
     );
     assert!(
-        fixture.runtime.root_owes_fork_abort_for_test(),
-        "owed fork abort must remain stored for the exec rerun"
+        fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .is_none(),
+        "#3708: a bare Busy must not requeue the exec for a retry spin"
     );
-    // Second turn: the rerun settles the owed abort and adopts the successor MM.
-    let selected = fixture
-        .zone
-        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
-        .unwrap();
-    assert_eq!(selected, fixture.record.id);
-    // SAFETY: `switch_in` handed this selected record exclusively to this lane.
-    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
-        .unwrap()
-        .words;
-    let mut entry = fixture
-        .runtime
-        .enter_registered(
-            fixture.registry,
-            source,
-            fixture.task,
-            fixture.address,
-            &saved,
-            &mut service,
-        )
-        .unwrap();
-    let resumed = entry.resume_checkpoint(|_| Ok(None));
-    assert!(
-        matches!(resumed, Ok(NativeResume::NoPending)),
-        "exec rerun must complete once the owed fork abort succeeds"
-    );
-    assert!(entry.take_root_exit().is_none());
-    assert!(take_exec_cancellations().is_empty());
-    assert_eq!(
+    assert_ne!(
         fixture.task.mm.key.load(Ordering::Acquire),
-        successor_mm.raw()
-    );
-    assert!(
-        !fixture.runtime.root_owes_fork_abort_for_test(),
-        "exec rerun must settle the owed fork abort before replacing the predecessor MM"
-    );
-    assert!(
-        fixture.zone.spaces.find(owed_mm.raw().get()).is_none(),
-        "exec's owed fork abort must free the unpublished child's closed space"
+        successor_mm.raw(),
+        "a quarantined settle never adopts the successor MM"
     );
 }
 
@@ -18530,6 +18499,249 @@ fn native_exec_contended_owed_fork_abort_owner_wait_probes_once_and_enrols() {
     }
 }
 
+/// #3708: an owed abort whose never-published child is held answers the
+/// child's own `Editor` release (the production `UnpublishedEl1Child::abort`
+/// names it, `arm_owed_child_abort_names_the_held_childs_release`). The exec
+/// settle authenticates that wait against the owed abort's own child and
+/// enrols on it: one probe, park, no reselection while the holder works
+/// (no retry spin), exactly one wake on the holder's release, then one
+/// probe that succeeds. Negative: a wait naming an MM that is neither the
+/// predecessor nor the owed child is refused as stale, leaving the abort
+/// owed, nothing parked and the predecessor MM in place.
+#[cfg(test)]
+#[test]
+fn native_exec_owed_abort_enrols_on_the_held_childs_release_once() {
+    for foreign in [false, true] {
+        exec_owed_abort_enrols_on_child_release(foreign);
+    }
+}
+
+#[cfg(test)]
+fn exec_owed_abort_enrols_on_child_release(foreign: bool) {
+    use carrick_core_abi::{El1MmHandle, PortalOwnerWait, PortalWaitCause, ReservationMm};
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
+
+    let fixture = native_exec_fixture();
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let mut service = fixture.service();
+    let owed_mm = MmGeneration::new(NonZeroU64::new(99).unwrap());
+    let owed_address = AddressContext {
+        root: RootGpa::page_aligned(FrameGpa::new(0x9000)).unwrap(),
+        mm: owed_mm,
+        generation: ContextGeneration::new(NonZeroU64::MIN),
+    };
+    // The waited MM: the owed child, or (negative) an unrelated closed MM.
+    let waited = if foreign { 98 } else { 99 };
+    for mm in [99_u64, 98] {
+        assert!(
+            fixture
+                .zone
+                .spaces
+                .publish_closed(mm, 0x9000 + (99 - mm) * 0x1000, 0)
+                .is_some()
+        );
+    }
+    fixture
+        .runtime
+        .owe_root_fork_abort_for_test(|root| OwedForkAbort::for_test(root, owed_address));
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        let result = entry.begin_exec_service(
+            test_exec_payload(b"/bin/static"),
+            None,
+            crate::native_process_runtime::NativeServiceCall::new(
+                carrick_guest_arch::NativeOrdinal::new(221),
+                &carrick_el1_abi::Counters::new(),
+            ),
+        );
+        assert!(matches!(result, Ok(NativeResume::Left(None))));
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    let successor_mm =
+        publish_test_exec_reply(&fixture, fixture.control, fixture.slot, 50, 0x93_0000);
+    let selected = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected, fixture.record.id);
+    // SAFETY: `switch_in` handed this selected record exclusively to this lane.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+
+    let predecessor = service.service_mm_handle(&fixture.address).unwrap();
+    let incarnation = NonZeroU64::new(0x8000_0000_0000_0007).unwrap();
+    // SAFETY: this test venue owns the never-reused synthetic MMs, at the
+    // predecessor's carrier and the incarnation admitted just below.
+    let handle = unsafe {
+        El1MmHandle::from_admitted_owner(
+            predecessor.carrier(),
+            ReservationMm::new(waited).unwrap(),
+            incarnation,
+        )
+    };
+    let space = fixture
+        .zone
+        .space_entry(NonZeroU64::new(waited).unwrap())
+        .unwrap();
+    space
+        .admit_notifications(
+            incarnation,
+            &carrick_sched_core::BoundedSpin(0),
+            &|effects| {
+                let _ = effects.defer_handbacks();
+            },
+        )
+        .unwrap();
+    let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
+    let observed = space
+        .notifications(incarnation)
+        .unwrap()
+        .observe(SpaceWaitCause::Editor);
+    // Another lane holds the closed child's editor.
+    let holder = access
+        .try_begin_closed_child_edit(
+            space.index(),
+            waited,
+            carrick_sched_core::EditorHolder::from_worker(5).unwrap(),
+        )
+        .expect("the holder takes the closed child's editor");
+    // SAFETY: the receipt names this exact MM and the revision its editor
+    // source had when the refusal sampled it, before the probe.
+    let wait = unsafe {
+        PortalOwnerWait::from_owner(handle, PortalWaitCause::Editor, observed.revision())
+    };
+    let _ = take_exec_cancellations();
+    ABORT_MM_CALLS.with(|calls| calls.set(0));
+    ABORT_MM_ERRORS.with(|errors| {
+        errors
+            .borrow_mut()
+            .push_back(NativeProcessError::OwnerWait(wait))
+    });
+    let resumed = {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
+        assert!(entry.take_root_exit().is_none());
+        resumed
+    };
+    assert_eq!(ABORT_MM_CALLS.with(std::cell::Cell::get), 1, "one probe");
+    assert!(take_exec_cancellations().is_empty());
+    if foreign {
+        assert!(
+            matches!(resumed, Err(cause) if cause.reason == crate::native_process_runtime::NativeFailure::Stale.run_failure_reason()),
+            "a wait naming neither the predecessor nor the owed child is refused as stale"
+        );
+        assert!(fixture.runtime.root_owes_fork_abort_for_test());
+        assert!(
+            !fixture
+                .zone
+                .record(fixture.record.id)
+                .has_object_operation(),
+            "a refused wait parks nothing"
+        );
+        assert_ne!(
+            fixture.task.mm.key.load(Ordering::Acquire),
+            successor_mm.raw()
+        );
+        drop(holder);
+        return;
+    }
+    assert!(
+        matches!(resumed, Ok(NativeResume::Left(None))),
+        "the exec enrols on the child's release and parks"
+    );
+    // The holder makes progress while the exec waits: the exec occupies no
+    // run queue, so no reselection (no retry spin) happens however often
+    // the slot selects.
+    for _ in 0..3 {
+        assert!(
+            fixture
+                .zone
+                .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+                .is_none(),
+            "#3708: the exec stays parked on the child's release, never requeued"
+        );
+    }
+    assert!(fixture.runtime.root_owes_fork_abort_for_test());
+    assert_eq!(
+        ABORT_MM_CALLS.with(std::cell::Cell::get),
+        1,
+        "no retry probe"
+    );
+    drop(holder);
+    let woken = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .expect("the holder's release wakes the parked exec");
+    assert_eq!(woken, fixture.record.id);
+    // This test service frees the aborted child's space directly, which
+    // needs its synthetic release source retired first.
+    space
+        .close_notifications(incarnation, access.venue().unwrap())
+        .unwrap();
+    // SAFETY: `switch_in` handed this selected record exclusively to this lane.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let completed = entry.resume_checkpoint(|_| Ok(None));
+        assert!(matches!(completed, Ok(NativeResume::NoPending)));
+        assert!(entry.take_root_exit().is_none());
+    }
+    assert_eq!(
+        ABORT_MM_CALLS.with(std::cell::Cell::get),
+        2,
+        "Busy once, then success: exactly one rerun probe"
+    );
+    assert!(take_exec_cancellations().is_empty());
+    assert_eq!(
+        fixture.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw()
+    );
+    assert!(!fixture.runtime.root_owes_fork_abort_for_test());
+    assert!(
+        fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .is_none(),
+        "exactly one wake"
+    );
+}
+
 /// Negative witness (#3250): if the record's operation token was stripped or
 /// does not match the `abort_wait` recorded on `PendingExecAdoption`,
 /// `resume_exec_closing` must refuse with `Stale` rather than settling the
@@ -18537,6 +18749,15 @@ fn native_exec_contended_owed_fork_abort_owner_wait_probes_once_and_enrols() {
 #[cfg(test)]
 #[test]
 fn native_exec_resume_refuses_mismatched_abort_wait_token() {
+    for foreign in [false, true] {
+        exec_resume_refuses_abort_wait_token(foreign);
+    }
+}
+
+/// `foreign`: plant the same queue index at another generation (#3708 P2)
+/// instead of stripping the token.
+#[cfg(test)]
+fn exec_resume_refuses_abort_wait_token(foreign: bool) {
     use carrick_core_abi::{PortalOwnerWait, PortalWaitCause};
     use carrick_sched_core::spaces::notification::SpaceWaitCause;
 
@@ -18654,11 +18875,19 @@ fn native_exec_resume_refuses_mismatched_abort_wait_token() {
     // Strip the expected operation token before resuming: `resume_exec_closing`
     // must refuse with `Stale` and leave the predecessor MM intact.
     let identity = fixture.zone.record(fixture.record.id).identity();
-    assert!(
-        carrick_core::wait::take_object_operation(fixture.zone, fixture.slot, identity)
-            .unwrap()
-            .is_some()
-    );
+    let token = carrick_core::wait::take_object_operation(fixture.zone, fixture.slot, identity)
+        .unwrap()
+        .expect("the parked exec retained its wait token");
+    if foreign {
+        let planted = carrick_sched_core::object_wait::OperationToken::new(
+            token.index(),
+            token.generation().wrapping_add(1).max(1),
+        )
+        .unwrap();
+        assert_ne!(planted.generation(), token.generation());
+        carrick_core::wait::restore_object_operation(fixture.zone, fixture.slot, identity, planted)
+            .unwrap();
+    }
     // SAFETY: `switch_in` handed this selected record exclusively to this lane.
     let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
         .unwrap()

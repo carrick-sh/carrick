@@ -245,6 +245,19 @@ fn x86_fork_waits_for_unbound_fault_selection() {
     compact_native_fork(ForkSelection::Lane);
 }
 
+/// #3708, on the x86 owner MMU through the production
+/// `UnpublishedEl1Child::abort` the CPL0 service calls: an abort that meets
+/// the never-published child's editor or root held answers `MmError::Wait`
+/// on that child's own release source, observed before the probe, never a
+/// bare `Busy`. The refused abort changes nothing, the holder's release
+/// moves the observed revision, and the rerun aborts: wait once, then
+/// success.
+#[test]
+fn x86_owed_child_abort_names_the_held_childs_release() {
+    compact_native_fork_ending(ForkSelection::None, ForkEnd::AbortUnder(ChildHold::Editor));
+    compact_native_fork_ending(ForkSelection::None, ForkEnd::AbortUnder(ChildHold::Root));
+}
+
 #[derive(Clone, Copy)]
 enum ForkSelection {
     None,
@@ -252,7 +265,23 @@ enum ForkSelection {
     Lane,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ChildHold {
+    Editor,
+    Root,
+}
+
+#[derive(Clone, Copy)]
+enum ForkEnd {
+    Commit,
+    AbortUnder(ChildHold),
+}
+
 fn compact_native_fork(selection: ForkSelection) {
+    compact_native_fork_ending(selection, ForkEnd::Commit);
+}
+
+fn compact_native_fork_ending(selection: ForkSelection, end: ForkEnd) {
     type Portal<'a> = MmPortal<
         'a,
         NoPin,
@@ -569,7 +598,65 @@ fn compact_native_fork(selection: ForkSelection) {
         plan
     };
     let mut pending = portal.publish_fork(plan, &words, 0).unwrap();
-    pending.commit(&portal, 0).unwrap();
-    assert_eq!(parent.words[1537].load(Ordering::Acquire) & WRITE, 0);
-    assert_eq!(portal.admitted_handle(mms[1], 0).unwrap().mm(), mms[1]);
+    let ForkEnd::AbortUnder(hold) = end else {
+        pending.commit(&portal, 0).unwrap();
+        assert_eq!(parent.words[1537].load(Ordering::Acquire) & WRITE, 0);
+        assert_eq!(portal.admitted_handle(mms[1], 0).unwrap().mm(), mms[1]);
+        return;
+    };
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
+    let forked = parent.words[1537].load(Ordering::Acquire);
+    assert_eq!(
+        forked & WRITE,
+        0,
+        "the published fork write-protects the parent"
+    );
+    let source = zone
+        .space_entry(NonZeroU64::new(mms[1].raw()).unwrap())
+        .unwrap()
+        .live_notifications()
+        .expect("the fork copy admits the closed child's release source");
+    let holder = carrick_sched_core::EditorHolder::from_worker(2).unwrap();
+    let (cause, space_cause) = match hold {
+        ChildHold::Editor => (PortalWaitCause::Editor, SpaceWaitCause::Editor),
+        ChildHold::Root => (PortalWaitCause::Reservations, SpaceWaitCause::Reservations),
+    };
+    let held_editor = matches!(hold, ChildHold::Editor).then(|| {
+        CompactVenue::space_access(zone, SlotId::new(2))
+            .try_begin_closed_child_edit(indices[1], mms[1].raw(), holder)
+            .expect("another lane holds the closed child's editor")
+    });
+    let held_root = matches!(hold, ChildHold::Root).then(|| portal.child_root(mms[1], 2).unwrap());
+    let wait = match pending.abort(&portal, &words, 0) {
+        Err(MmError::Wait(wait)) => wait,
+        other => panic!("{hold:?}: a held closed child must name its release, got {other:?}"),
+    };
+    assert_eq!(wait.cause(), cause, "{hold:?}");
+    assert_eq!(
+        wait.handle().mm(),
+        mms[1],
+        "{hold:?}: the child's own source"
+    );
+    assert_eq!(
+        source.observe(space_cause).revision(),
+        wait.revision(),
+        "{hold:?}: the abort observed the source before its probe"
+    );
+    assert_eq!(parent.words[1537].load(Ordering::Acquire), forked);
+    assert!(zone.spaces.find(mms[1].raw()).is_some());
+    drop(held_editor);
+    drop(held_root);
+    assert!(
+        source.observe(space_cause).revision() > wait.revision(),
+        "{hold:?}: the holder's release moves the observed revision"
+    );
+    drop(source);
+    pending
+        .abort(&portal, &words, 0)
+        .expect("the rerun after the release aborts");
+    assert_ne!(
+        parent.words[1537].load(Ordering::Acquire) & WRITE,
+        0,
+        "the abort restores the parent's writable leaf"
+    );
 }
