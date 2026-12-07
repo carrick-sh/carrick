@@ -836,7 +836,7 @@ impl SoftCarrier {
     pub fn record_first_user_blocks(&mut self) -> FirstUserBlockLog {
         let log = Arc::new(FirstUserBlockLogInner::default());
         self.runner.first_user_blocks = Some(Arc::clone(&log));
-        if let Some(peer) = self.peer.as_mut() {
+        for peer in &mut self.peers {
             peer.first_user_blocks = Some(Arc::clone(&log));
         }
         FirstUserBlockLog(log)
