@@ -5679,7 +5679,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut pending_backing = None;
         let mut exec_rebind = None;
         let mut take_work = false;
-        let (exit, register_child, unregister_child) = self.cpu.with_idle_peer_io(|io| {
+        let (exit, register_child) = self.cpu.with_idle_peer_io(|io| {
             let lease = StoppedCpuLease {
                 cpu: carrick_guest_arch::CpuId::new(1),
                 io,
@@ -5691,7 +5691,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
                     custody.service_anonymous_grant(&lease, file)?;
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 carrick_el1_abi::FORK_STOCK_PORT => {
                     custody.owner_grant_crossings = custody
@@ -5699,7 +5699,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
                     let child_binding = custody.service_fork_stock(&lease)?;
-                    Ok((None, child_binding, None))
+                    Ok((None, child_binding))
                 }
                 carrick_el1_abi::NATIVE_EXEC_PORT => {
                     match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::Peer)? {
@@ -5713,22 +5713,19 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         }
                         exec_service::NativeExecCrossing::Answered => {}
                     }
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 carrick_el1_abi::NATIVE_CHILD_RETIRE_PORT => {
                     custody.child_retire_crossings = custody
                         .child_retire_crossings
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    let live_root = lease.io.get_reg(X86Reg::Cr3)? & !0xfff;
-                    let root_gpa = RootGpa::page_aligned(FrameGpa::new(live_root))
-                        .ok_or_else(|| fail("unaligned child retire CR3"))?;
-                    let retire_result = custody.service_child_retire(&lease);
-                    Ok((None, None, Some((root_gpa, retire_result))))
+                    custody.service_child_retire(&lease)?;
+                    Ok((None, None))
                 }
                 carrick_el1_abi::NATIVE_SPACE_RETIRED_PORT => {
                     custody.service_space_retired(&lease)?;
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 carrick_core_abi::NATIVE_RUN_FAILURE_PORT => {
                     let cause = custody.service_run_failure(&lease)?;
@@ -5736,7 +5733,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .run_failure_crossings
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    Ok((Some(PhysicalProcessExit::RunFailed(cause)), None, None))
+                    Ok((Some(PhysicalProcessExit::RunFailed(cause)), None))
                 }
                 carrick_core_abi::NATIVE_ROOT_EXIT_PORT => {
                     custody.root_exit_crossings = custody
@@ -5745,7 +5742,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
                     custody
                         .service_root_exit(&lease)
-                        .map(|status| (Some(PhysicalProcessExit::Exited(status)), None, None))
+                        .map(|status| (Some(PhysicalProcessExit::Exited(status)), None))
                 }
                 NATIVE_SERVICE_PORT => {
                     match custody.service_native_notice(&lease, native_entropy)? {
@@ -5763,7 +5760,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         }
                         anonymous_owner::native_service::NativeNoticeStep::Settled => {}
                     }
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 WORK_PORT => {
                     if let Ok(execution) = custody.physical_execution(&lease) {
@@ -5776,7 +5773,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         }
                     }
                     take_work = true;
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 _ => {
                     if *port == FATAL_PORT
@@ -5806,10 +5803,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         if let Some((child_binding, entry_task)) = register_child {
             self.cpu
                 .register_child_binding_with_entry_task(child_binding, entry_task)?;
-        }
-        if let Some((live_root, retire_result)) = unregister_child {
-            self.cpu.unregister_child_binding(live_root)?;
-            retire_result?;
         }
         if let Some((successor, predecessor)) = exec_rebind {
             let root_successor = custody
@@ -6186,7 +6179,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut exec_rebind = None;
         let mut root_exec = None;
         let mut take_work = false;
-        let (exit, register_child, unregister_child) = self.cpu.with_stopped_io(task, |io| {
+        let (exit, register_child) = self.cpu.with_stopped_io(task, |io| {
             let lease = StoppedCpuLease { cpu: slot, io };
             let served = match production_port(*port) {
                 Some(ProductionPort::OwnerGrant) => {
@@ -6195,7 +6188,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
                     custody.service_anonymous_grant(&lease, file)?;
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 Some(ProductionPort::ForkStock) => {
                     custody.owner_grant_crossings = custody
@@ -6203,7 +6196,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
                     let child_binding = custody.service_fork_stock(&lease)?;
-                    Ok((None, child_binding, None))
+                    Ok((None, child_binding))
                 }
                 Some(ProductionPort::NativeExec) => {
                     match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::RootCustody)? {
@@ -6215,36 +6208,33 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         }
                         exec_service::NativeExecCrossing::Answered => {}
                     }
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 Some(ProductionPort::ChildRetire) => {
                     custody.child_retire_crossings = custody
                         .child_retire_crossings
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    let live_root = lease.io.get_reg(X86Reg::Cr3)? & !0xfff;
-                    let root_gpa = RootGpa::page_aligned(FrameGpa::new(live_root))
-                        .ok_or_else(|| fail("unaligned child retire CR3"))?;
-                    let retire_result = custody.service_child_retire(&lease);
-                    Ok((None, None, Some((root_gpa, retire_result))))
+                    custody.service_child_retire(&lease)?;
+                    Ok((None, None))
                 }
                 Some(ProductionPort::SpaceRetired) => {
                     custody.service_space_retired(&lease)?;
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 Some(ProductionPort::RunFailure) => {
                     let cause = custody.service_run_failure(&lease)?;
                     custody.run_failure_crossings = custody.run_failure_crossings
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    Ok((Some(PhysicalProcessExit::RunFailed(cause)), None, None))
+                    Ok((Some(PhysicalProcessExit::RunFailed(cause)), None))
                 }
                 Some(ProductionPort::RootExit) => {
                     custody.root_exit_crossings = custody
                         .root_exit_crossings
                         .checked_add(1)
                         .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    custody.service_root_exit(&lease).map(|status| (Some(PhysicalProcessExit::Exited(status)), None, None))
+                    custody.service_root_exit(&lease).map(|status| (Some(PhysicalProcessExit::Exited(status)), None))
                 }
                 Some(ProductionPort::NativeService) => {
                     match custody.service_native_notice(&lease, native_entropy)? {
@@ -6262,7 +6252,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         }
                         anonymous_owner::native_service::NativeNoticeStep::Settled => {}
                     }
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 Some(ProductionPort::Work) => {
                     if let Ok(execution) = custody.physical_execution(&lease) {
@@ -6275,7 +6265,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         }
                     }
                     take_work = true;
-                    Ok((None, None, None))
+                    Ok((None, None))
                 }
                 None => {
                     if *port == FATAL_PORT
@@ -6308,10 +6298,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         if let Some((child_binding, entry_task)) = register_child {
             self.cpu
                 .register_child_binding_with_entry_task(child_binding, entry_task)?;
-        }
-        if let Some((live_root, retire_result)) = unregister_child {
-            self.cpu.unregister_child_binding(live_root)?;
-            retire_result?;
         }
         if let Some((successor, predecessor)) = exec_rebind {
             let root_successor = custody
@@ -7474,6 +7460,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionWorkerParts<M, Mem> {
         let root = CarrierRootBinding::issued(root_state.binding());
         for cpu in cpus.iter_mut().flatten() {
             cpu.bind_root(root.clone());
+            cpu.bind_children(custody.0.child_bindings.clone());
         }
         Self {
             cpus,
@@ -7732,6 +7719,10 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     host_yields: u64,
     kicks: u64,
     work_exits: u64,
+    /// The carrier's child-root crossing bindings, shared with every CPU
+    /// (`ProductionWorkerParts::new`). A root's binding retires only with
+    /// its MM's release, on the fork stock's absence proof (#3249).
+    pub(crate) child_bindings: CarrierChildBindings,
 }
 
 impl<M: CarrierMemoryIo> Drop for Cpl0HostCustody<M> {
@@ -9171,6 +9162,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
         }
         let mm_core = anonymous_owner::new_mm_core(memory.identity());
         Ok(Self(Cpl0HostCustody {
+            child_bindings: CarrierChildBindings::default(),
             _vm: memory,
             ram,
             birth_live: BirthSourceRevocation::new(),

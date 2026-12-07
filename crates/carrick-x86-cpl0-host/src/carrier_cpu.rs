@@ -317,6 +317,33 @@ impl CarrierChildBindings {
             .get(&root)
             .and_then(|(_, key)| *key))
     }
+    /// Retire `root`'s binding on the fork stock's absence proof, the only
+    /// retirement a live child root has (#3249). The proof says every CPU
+    /// that ran the MM reloaded CR3 before publishing its absence, so no
+    /// crossing can still stand on the root. A retire crossing proves
+    /// nothing of the kind: a sibling of the retiring member may still be
+    /// on the root, ringing its settle doorbell before its switch. A root
+    /// without a binding (an unrun child, or one the root exit cleared)
+    /// retires nothing; a binding of another MM is a broken invariant.
+    pub(crate) fn retire_absent(
+        &self,
+        root: RootGpa,
+        absence: &carrick_hal::fork_stock::SlotAbsence,
+    ) -> Result<Option<GuestArchBinding>, TrapError> {
+        let mut children = self
+            .0
+            .lock()
+            .map_err(|_| boundary_error("child binding authority poisoned"))?;
+        match children.get(&root) {
+            None => Ok(None),
+            Some((binding, _)) if binding.context().mm.raw().get() == absence.mm().raw() => {
+                Ok(children.remove(&root).map(|(binding, _)| binding))
+            }
+            Some(_) => Err(boundary_error(
+                "absent MM's root names another MM's child binding",
+            )),
+        }
+    }
     fn get(&self, root: RootGpa) -> Result<Option<GuestArchBinding>, TrapError> {
         Ok(self
             .0
@@ -421,6 +448,11 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
     /// root `execve` replaces it.
     pub(crate) fn bind_root(&mut self, root: CarrierRootBinding) {
         self.root_binding = root;
+    }
+    /// Share the custody's child-binding registry: the custody retires a
+    /// child root's binding when the fork stock proves its absence (#3249).
+    pub(crate) fn bind_children(&mut self, children: CarrierChildBindings) {
+        self.child_bindings = children;
     }
 
     /// Move the loaded run root to its `execve` successor: the carrier's
@@ -755,12 +787,15 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
                 "exec child successor has no issued entry key",
             ));
         }
-        if let Some(root) = predecessor {
-            self.unregister_child_binding(root)?;
-        }
+        // The predecessor's binding stays until its release proves the
+        // root absent from every CPU (`CarrierChildBindings::retire_absent`,
+        // #3249): a sibling may still be on it.
         Ok(())
     }
-    pub fn unregister_child_binding(
+    /// Test-only: production retires a child root only on its absence
+    /// proof (`CarrierChildBindings::retire_absent`, #3249).
+    #[cfg(test)]
+    pub(crate) fn unregister_child_binding(
         &mut self,
         root: RootGpa,
     ) -> Result<Option<GuestArchBinding>, TrapError> {
@@ -2029,7 +2064,7 @@ pub(crate) mod tests {
                 arm: carrick_hal::ArmCell::new(),
                 image: context(1).hardware_image(),
             },
-            bindings,
+            bindings.clone(),
         )
         .unwrap();
         owner
@@ -2044,7 +2079,34 @@ pub(crate) mod tests {
         owner
             .rebind_child_successor(successor, Some(root), false)
             .unwrap();
+        // #3249: the predecessor's root keeps its binding until its release
+        // proves it absent from every CPU; a sibling may still stand on it.
+        assert_eq!(
+            peer.registered_child_entry_task(root).unwrap(),
+            Some(issued),
+            "exec predecessor's binding outlives the rebind"
+        );
+        let absent = |binding: GuestArchBinding| {
+            carrick_hal::fork_stock::SlotAbsence::scan(
+                carrick_el1_abi::ReservationMm::new(binding.context().mm.raw().get())
+                    .expect("child MM"),
+                [],
+            )
+            .expect("absence")
+        };
+        // A foreign MM's absence names this root: refused, nothing retires.
+        assert!(bindings.retire_absent(root, &absent(successor)).is_err());
+        assert_eq!(
+            peer.registered_child_entry_task(root).unwrap(),
+            Some(issued)
+        );
+        assert_eq!(
+            bindings.retire_absent(root, &absent(child)).unwrap(),
+            Some(child)
+        );
         assert_eq!(peer.registered_child_entry_task(root).unwrap(), None);
+        // Retiring an unregistered root retires nothing.
+        assert_eq!(bindings.retire_absent(root, &absent(child)).unwrap(), None);
         assert_eq!(
             peer.registered_child_entry_task(successor_root).unwrap(),
             Some(issued),

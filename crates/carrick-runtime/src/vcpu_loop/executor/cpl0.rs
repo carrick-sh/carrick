@@ -413,9 +413,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             && tracker.probe.arm_retired_child_root
             && !tracker.retired_child_armed
         {
-            if cpu.has_child_binding(live_root)? {
+            // The retiring child's root keeps its binding until the MM's
+            // release proves it absent from every CPU (#3249).
+            if !cpu.has_child_binding(live_root)? {
                 return Err(TrapError::Hypervisor(
-                    "ChildRetire left the retired child's binding registered".into(),
+                    "ChildRetire dropped the binding of a root CR3 still names".into(),
                 ));
             }
             tracker.retired_child_armed = true;
