@@ -21,6 +21,7 @@ CHAIN=chained_launch_keeps_the_shared_floor_inside_the_registry_budgets
 INCHAIN=counter_read_inside_a_chain_includes_the_blocks_the_chain_retired
 TIMER=timer_fires_on_unpublished_blocks_and_publishes_the_deadline
 PARK=parking_in_hlt_publishes_the_blocks_the_vcpu_holds
+LANELESS=a_block_floor_clock_attached_without_a_lane_still_counts_blocks
 # The soft carrier's witness, through SoftRunner::run.
 RUNNER=soft_runner_counter_reads_include_chained_and_sibling_blocks
 
@@ -32,7 +33,7 @@ witness() {
     fi
 }
 
-for t in "$BATCH" "$MONO" "$SKEW" "$CHAIN" "$INCHAIN" "$TIMER" "$PARK" "$RUNNER"; do
+for t in "$BATCH" "$MONO" "$SKEW" "$CHAIN" "$INCHAIN" "$TIMER" "$PARK" "$LANELESS" "$RUNNER"; do
     log="$LOG_DIR/baseline-$t.log"
     witness "$t" > "$log" 2>&1 || {
         echo "BASELINE-FAILED $t (log: $log)" >&2
@@ -72,7 +73,9 @@ run_mutant M5-fire-unpublished "$TIMER" "but a sibling still reads"
 run_mutant M6-no-settle-on-exit "$BATCH" "leaving the block loop must publish the blocks still held"
 run_mutant M6-no-settle-on-exit "$RUNNER" "the read misses blocks the sibling or its own chain retired"
 run_mutant M7-poll-publishes "$TIMER" "polling an unexpired timer published the batch"
-run_mutant M8-park-unpublished "$PARK" "the parked vCPU still holds blocks its siblings cannot see"
+run_mutant M8-park-unpublished "$PARK" "the parked halted vCPU still holds blocks its siblings cannot see"
+run_mutant M12-unparked-hlt-unpublished "$PARK" "the unparked halted vCPU still holds blocks its siblings cannot see"
+run_mutant M13-laneless-clock-counts-nothing "$LANELESS" "attached without a lane dropped its vCPU's blocks"
 run_mutant M9-account-at-chain-exit "$INCHAIN" "misses blocks its own chain retired"
 run_mutant M9-account-at-chain-exit "$SKEW" "by more than the budget"
 run_mutant M9-account-at-chain-exit "$CHAIN" "metric: SoftcpuBlockClockHeldBlocks"

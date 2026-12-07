@@ -33,18 +33,22 @@ SETTLE = """        if let Some(clock) = self.machine.cpu.context().msrs().clock
 """
 POLL_SITE = """        let now = self.msrs.poll_tsc(self.tsc_hz);"""
 CHAIN_ACCOUNT = """            // Before the successor runs: its counter reads include this block.
-            if let Some(clock) = self.machine.cpu.context().msrs().clock() {
-                clock.account_block();
-            }
+            self.machine.cpu.context().msrs().account_block();
 """
 CHAIN_RESULT = """        Ok(ChainedLaunch {
             blocks,
 """
-ACCOUNT_AT_CHAIN_EXIT = """        if let Some(clock) = self.machine.cpu.context().msrs().clock() {
-            for _ in 0..blocks {
-                clock.account_block();
-            }
+ACCOUNT_AT_CHAIN_EXIT = """        for _ in 0..blocks {
+            self.machine.cpu.context().msrs().account_block();
         }
+"""
+UNPARKED_SETTLE = """        if let Some(clock) = ctx.msrs().clock() {
+            clock.settle_blocks();
+        }
+"""
+LANELESS_ACCOUNT = """            self.block_ticks
+                .0
+                .fetch_add(self.ticks_per_block, Ordering::Relaxed);
 """
 PEER_CLOCK = """        if let Some(peer) = self.peer.as_mut() {
             peer.machine_mut()
@@ -86,6 +90,10 @@ MUTANTS = {
     "M10-never-fold-on-batch": (APIC, "if pending >= BLOCK_TSC_FOLD_BLOCKS {", "if false {"),
     # set_execution_clock leaves the peer vCPU on the machine's old counter.
     "M11-peer-off-the-shared-clock": (CARRIER, PEER_CLOCK, ""),
+    # A vCPU that halts without waiting keeps its blocks.
+    "M12-unparked-hlt-unpublished": (MACHINE, UNPARKED_SETTLE, ""),
+    # The shared clock attached without a lane counts no blocks.
+    "M13-laneless-clock-counts-nothing": (APIC, LANELESS_ACCOUNT, ""),
 }
 
 
