@@ -216,20 +216,18 @@ mod test_support {
     /// carrier's post-dispatch settle doorbell, until a sibling member has
     /// crossed `NATIVE_CHILD_RETIRE_PORT` for that root; then owe host work,
     /// so the settle doorbell rings from the still-installed retired root.
-    /// The spin holds its vCPU; the retiring sibling runs on the other. A
-    /// retirement that never comes (about ten seconds) is recorded as state
-    /// 4 and owes nothing, which the fixture reports as a failure.
-    pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE: u64 = 0xffff_ffff_ffff_fe75;
+    /// Arms only when the caller runs on guest CPU 0 (`..fe77`) or CPU 1
+    /// (`..fe78`), so the retiring sibling crosses on the other CPU: the
+    /// loaded lease's service or the idle peer's. Returns 0 when armed for
+    /// the caller, 1 on the other CPU, 2 when a member already armed it.
+    /// The spin holds its vCPU. A retirement that never comes (about ten
+    /// seconds) is recorded as state 4 and owes nothing, which the fixture
+    /// reports as a failure.
+    pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0: u64 = 0xffff_ffff_ffff_fe77;
+    pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1: u64 = 0xffff_ffff_ffff_fe78;
     /// The hold's state: 0 unarmed, 1 armed, 2 held on the root, 3 released
     /// by the sibling's retirement, 4 given up with the root unretired.
     pub const INJECT_SETTLE_PAST_RETIRE_STATE: u64 = 0xffff_ffff_ffff_fe76;
-    /// As [`INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE`], armed only when the
-    /// caller runs on guest CPU 0 (`..fe77`) or CPU 1 (`..fe78`); elsewhere
-    /// it returns 1 and arms nothing, so the caller yields and asks again.
-    /// The two placements put the sibling's retire crossing on the other
-    /// CPU: the idle peer's service or the loaded lease's.
-    pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0: u64 = 0xffff_ffff_ffff_fe77;
-    pub const INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1: u64 = 0xffff_ffff_ffff_fe78;
     const RETIRE_HOLD_ARMED: u8 = 1;
     const RETIRE_HOLD_HELD: u8 = 2;
     const RETIRE_HOLD_RELEASED: u8 = 3;
@@ -2115,21 +2113,16 @@ mod test_support {
             INJECT_OWNER_SIGNAL_AFTER_DISPATCH => {
                 arm_for(&OWNER_SIGNAL_CONTROL, binding).map(|_| 0)
             }
-            INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE
-            | INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0
+            INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0
             | INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1 => {
-                let wanted = match native {
-                    INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU0 => Some(0),
-                    INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1 => Some(1),
-                    _ => None,
-                };
-                if wanted.is_some_and(|slot| slot != binding.cpu_slot) {
+                let wanted = u32::from(native == INJECT_HOLD_SETTLE_PAST_CHILD_RETIRE_ON_CPU1);
+                if binding.cpu_slot != wanted {
                     return Some(1);
                 }
-                arm_for(&RETIRE_HOLD_CONTROL, binding).map(|_| {
+                Some(arm_for(&RETIRE_HOLD_CONTROL, binding).map_or(2, |_| {
                     RETIRE_HOLD_STATE.store(RETIRE_HOLD_ARMED, Ordering::Release);
                     0
-                })
+                }))
             }
             INJECT_SETTLE_PAST_RETIRE_STATE => {
                 Some(u64::from(RETIRE_HOLD_STATE.load(Ordering::Acquire)))

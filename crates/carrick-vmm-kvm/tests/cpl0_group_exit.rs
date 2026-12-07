@@ -60,23 +60,13 @@ fn group_exit_with_output(flags: &[&str], test: &str, expected: i32, stdout: &st
         carrick_vfs::fs_backend::HostFsBackend::from_path(std::path::Path::new("/"))
             .expect("host filesystem"),
     ));
-    // A fixture that calls a CPL0 injection runs on the test-support image.
-    let outcome = if flags.contains(&"-DSETTLE_PAST_RETIRE") {
-        kvm_pool_fixture::try_run_instrumented_program_with_dispatcher(
-            &program,
-            256,
-            kvm_pool_fixture::ROOT_AFFINITY_ANY,
-            dispatcher,
-        )
-    } else {
-        kvm_pool_fixture::try_run_program_with_dispatcher(
-            &program,
-            256,
-            kvm_pool_fixture::ROOT_AFFINITY_ANY,
-            |_| {},
-            dispatcher,
-        )
-    }
+    let outcome = kvm_pool_fixture::try_run_program_with_dispatcher(
+        &program,
+        256,
+        kvm_pool_fixture::ROOT_AFFINITY_ANY,
+        |_| {},
+        dispatcher,
+    )
     .map_err(|failure| failure.error)
     .expect("production CPL0 group exit");
     assert_eq!(
@@ -108,47 +98,6 @@ fn fork_child_exit_group_retires_computing_worker() {
     group_exit(
         &["-DCOMPUTING_WORKER"],
         "fork_child_exit_group_retires_computing_worker",
-    );
-}
-
-/// #3249: a fork child's worker raw-exits and is held on the child's root
-/// after its dispatch suspended it, before the settle doorbell, while the
-/// leader's `exit_group` crosses the child's retirement on the other CPU.
-/// The held doorbell then rings from the retired root: the carrier must
-/// still authenticate it, since the root stays installed on that CPU until
-/// it switches away, and the run must end with the group's status.
-#[test]
-fn fork_child_settle_doorbell_after_sibling_retire_is_served() {
-    group_exit(
-        &["-DSETTLE_PAST_RETIRE"],
-        "fork_child_settle_doorbell_after_sibling_retire_is_served",
-    );
-}
-
-/// As above, with the held worker on guest CPU 0 (the loaded lease), so the
-/// leader's retirement crosses through the idle peer's service on CPU 1.
-#[test]
-fn fork_child_settle_doorbell_on_cpu0_after_peer_retire_is_served() {
-    group_exit(
-        &["-DSETTLE_PAST_RETIRE", "-DHOLD_ON_CPU0"],
-        "fork_child_settle_doorbell_on_cpu0_after_peer_retire_is_served",
-    );
-}
-
-/// As above, with the parked leader held on guest CPU 1 (the idle peer),
-/// so the worker's `exit_group` crosses the retirement through the loaded
-/// lease on CPU 0.
-#[test]
-fn fork_child_settle_doorbell_on_cpu1_after_loaded_retire_is_served() {
-    group_exit(
-        &[
-            "-DSETTLE_PAST_RETIRE",
-            "-DWORKER_EXITS",
-            "-DLEADER_PARKED",
-            "-DHOLD_LEADER",
-            "-DHOLD_ON_CPU1",
-        ],
-        "fork_child_settle_doorbell_on_cpu1_after_loaded_retire_is_served",
     );
 }
 
@@ -281,5 +230,64 @@ fn fork_child_worker_abort_retires_parked_leader() {
     group_exit(
         &["-DWORKER_EXITS", "-DLEADER_PARKED", "-DWORKER_ABORTS"],
         "fork_child_worker_abort_retires_parked_leader",
+    );
+}
+
+/// #3249: run `native_settle_past_retire.S` with the hold armed on one
+/// guest CPU, on the test-support CPL0 image, in a bounded child process.
+/// The fixture's exit code names any failure; 0 means the held settle
+/// doorbell crossed from the retired child root and was served.
+fn settle_past_retire(cpu_flag: &str, test: &str) {
+    if std::env::var_os("CARRICK_GROUP_EXIT_CHILD").is_none() {
+        let output = std::process::Command::new("timeout")
+            .args(["--signal=KILL", "60"])
+            .arg(std::env::current_exe().expect("test executable"))
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env("CARRICK_GROUP_EXIT_CHILD", "1")
+            .output()
+            .expect("bounded settle witness");
+        assert!(
+            output.status.success(),
+            "settle witness must finish: {:?}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let elf = kvm_pool_fixture::assemble_fixture("native_settle_past_retire.S", &[cpu_flag]);
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+    let outcome = kvm_pool_fixture::try_run_instrumented_program_with_dispatcher(
+        &program,
+        256,
+        kvm_pool_fixture::ROOT_AFFINITY_ANY,
+        carrick_kernel::dispatch::SyscallDispatcher::default(),
+    )
+    .map_err(|failure| failure.error)
+    .expect("production CPL0 settle past a sibling's retire");
+    assert_eq!(
+        outcome.run.exit_code, 0,
+        "the held settle doorbell must be served and the group reaped"
+    );
+}
+
+/// The parked member is held on CPU 0 (the loaded lease) while its
+/// sibling's `exit_group` crosses the retirement through CPU 1's idle-peer
+/// service.
+#[test]
+fn settle_doorbell_on_cpu0_after_idle_peer_child_retire_is_served() {
+    settle_past_retire(
+        "-DHOLD_ON_CPU0",
+        "settle_doorbell_on_cpu0_after_idle_peer_child_retire_is_served",
+    );
+}
+
+/// The parked member is held on CPU 1 (the idle peer) while its sibling's
+/// `exit_group` crosses the retirement through CPU 0's loaded lease.
+#[test]
+fn settle_doorbell_on_cpu1_after_loaded_child_retire_is_served() {
+    settle_past_retire(
+        "-DHOLD_ON_CPU1",
+        "settle_doorbell_on_cpu1_after_loaded_child_retire_is_served",
     );
 }
