@@ -4244,6 +4244,149 @@ mod host_tests {
         assert_eq!(zone.slot(SLOT).host_record(), None);
     }
 
+    /// #3759: the x86 contended-fault park's metadata receipt on the edit
+    /// key, woken (unlinked) and switched in, not cancelled.
+    fn switched_in_metadata_replay(zone: &ZoneTables, tid: u64) -> RecordId {
+        let key = ObjectWaitKey::address_space(0, 17).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let record = allocate(zone, tid);
+        let queue = zone
+            .object_wait(key, &SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        queue
+            .park(
+                queue.snapshot(),
+                record,
+                OperationToken::metadata_request(0x8000_0000_0000_0011).unwrap(),
+            )
+            .unwrap();
+        queue
+            .notify_object(SLOT, &mut WakeEffects::default())
+            .unwrap();
+        drop(queue);
+        assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(record));
+        assert_eq!(
+            zone.record(record).object_operation_kind(),
+            Some(OperationKind::Metadata)
+        );
+        assert!(!zone.record(record).is_cancelled());
+        record
+    }
+
+    /// #3759: the terminal release is the last owner of an unlinked metadata
+    /// receipt too. Before, only a cancelled record's receipt was consumed,
+    /// so a member woken before its group's close requeued here and the
+    /// closing lane quarantined.
+    #[test]
+    fn terminal_release_retires_an_unlinked_metadata_receipt() {
+        let zone = fixture(true);
+        let record = switched_in_metadata_replay(&zone, 141);
+        assert_eq!(
+            zone.release_current_with(SLOT, record, &SpinForever, || true, &OwedPasses::new()),
+            Some(CurrentRelease::Released)
+        );
+        assert_eq!(zone.slot(SLOT).current(), None);
+        assert_eq!(zone.slot(SLOT).queued(), 0, "nothing is requeued");
+    }
+
+    /// A refused terminal commit keeps the metadata receipt, and the host
+    /// boundary keeps it for the fault's replay: it requeues.
+    #[test]
+    fn refused_terminal_commit_and_host_boundary_keep_the_metadata_receipt() {
+        let zone = fixture(true);
+        let record = switched_in_metadata_replay(&zone, 142);
+        assert_eq!(
+            zone.release_current_with(SLOT, record, &SpinForever, || false, &OwedPasses::new()),
+            None
+        );
+        assert_eq!(
+            zone.record(record).object_operation_kind(),
+            Some(OperationKind::Metadata),
+            "a refused commit must not consume the receipt"
+        );
+        assert_eq!(
+            zone.release_current(SLOT, record, &SpinForever, &OwedPasses::new()),
+            CurrentRelease::Requeued
+        );
+        assert_eq!(
+            zone.record(record).object_operation_kind(),
+            Some(OperationKind::Metadata),
+            "the host boundary keeps the receipt for the replay"
+        );
+    }
+
+    /// A linked metadata wait belongs to its queue's waker or canceller: the
+    /// terminal take refuses it and leaves the record as it was.
+    #[test]
+    fn terminal_take_refuses_a_linked_metadata_wait() {
+        let zone = fixture(true);
+        let key = ObjectWaitKey::address_space(0, 17).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        let record = allocate(&zone, 143);
+        let queue = zone
+            .object_wait(key, &SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        queue
+            .park(
+                queue.snapshot(),
+                record,
+                OperationToken::metadata_request(0x11).unwrap(),
+            )
+            .unwrap();
+        drop(queue);
+        assert_eq!(zone.record(record).take_terminal_replay_operation(), None);
+        assert_eq!(
+            zone.record(record).object_operation_kind(),
+            Some(OperationKind::Metadata)
+        );
+        assert_eq!(
+            zone.object_queue_census(key.index()).unwrap().waiters,
+            1,
+            "the linked wait stays on its queue"
+        );
+    }
+
+    /// The host-home terminal release retires an unlinked metadata receipt.
+    #[test]
+    fn terminal_host_home_release_retires_an_unlinked_metadata_receipt() {
+        let zone = fixture(true);
+        let record = zone
+            .current_or_new(
+                SLOT,
+                ThreadIdentity {
+                    tid: 144,
+                    serial: 144,
+                    mm: MM,
+                    file_table: 99,
+                    generation: 1,
+                    affinity_source: crate::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                },
+            )
+            .unwrap();
+        // SAFETY: this test owns the unqueued host-home record exclusively.
+        unsafe {
+            zone.record(record)
+                .restore_object_operation(OperationToken::metadata_request(0x11).unwrap())
+        }
+        .unwrap();
+        assert!(zone.record(record).holds_custody());
+        assert!(zone.release_host_home_with(SLOT, record, || true));
+        assert_eq!(zone.slot(SLOT).host_record(), None);
+    }
+
     #[test]
     fn anonymous_cancel_after_wake_has_no_ipc_handback() {
         let zone = fixture(true);
