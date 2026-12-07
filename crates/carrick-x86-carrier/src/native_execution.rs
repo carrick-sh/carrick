@@ -88,6 +88,12 @@ pub fn publish_root_exit(
     halt();
 }
 
+/// The root CR3 names on this CPU now: the one read both the maintenance
+/// park and the switch-in keep decision take.
+fn live_root() -> Option<carrick_guest_arch::RootGpa> {
+    x86::hardware_live_root().ok()
+}
+
 /// Switch CR3 to the carrier's maintenance root unless it is already live.
 /// Returns whether the carrier published one. The slot's occupancy is left to
 /// the caller, which names the next space (exec) or its absence (exit).
@@ -100,9 +106,7 @@ pub fn park_on_maintenance_root(source: BornInZoneSource<'static, ParkedContextW
             fatal_boot!();
         };
         // Already parked on the maintenance root: no second CR3 write.
-        if x86::hardware_live_root().ok() != Some(root)
-            && x86::interrupt::install_maintenance_root(root).is_err()
-        {
+        if live_root() != Some(root) && x86::interrupt::install_maintenance_root(root).is_err() {
             fatal_boot!();
         }
     }
@@ -134,9 +138,7 @@ pub fn keeps_installed_space(
     carrick_sched_core::switch_in_root(
         source.zone.installed_space(source.slot),
         mm,
-        x86::hardware_live_root()
-            .ok()
-            .map(|root| root.address().raw()),
+        live_root().map(|root| root.address().raw()),
         authority,
         source.zone.spaces.idle_ttbr() & ROOT_BASE,
     ) == carrick_sched_core::SwitchInRoot::Keep
