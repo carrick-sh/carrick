@@ -2327,3 +2327,72 @@ fn run_chain_publishes_tsc_floor_within_one_chain_budget() {
         "post-exit TSC floor must include all {total_blocks} retired blocks: t2={t2}, t_after={t_after}"
     );
 }
+
+/// #3703 measurement: blocks per second on one shared block-floor clock.
+/// `CARRICK_BLOCK_CLOCK_BENCH="<vcpus> <millis> [<launch budget>]"`; every vCPU spins one-jump
+/// blocks with a TSC-deadline timer armed far out, as the production tick is.
+#[test]
+#[ignore = "measurement: prints blocks per second"]
+fn block_clock_throughput_report() {
+    let spec = std::env::var("CARRICK_BLOCK_CLOCK_BENCH").unwrap_or_else(|_| "1 1000".into());
+    let mut parts = spec.split_whitespace().map(|p| p.parse::<u64>().unwrap());
+    let (vcpus, millis) = (parts.next().unwrap(), parts.next().unwrap());
+    // Blocks per launch: the production quantum unless a third field says
+    // otherwise (1 is the unchained launch a step observer gets).
+    let budget = parts.next().unwrap_or(CHAIN_QUANTUM);
+    // The production floor: 100 ns a block at 2 GHz.
+    let clock = Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
+        0, 200,
+    ));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start = Arc::new(std::sync::Barrier::new(usize::try_from(vcpus).unwrap() + 1));
+    let handles: Vec<_> = (0..vcpus)
+        .map(|id| {
+            let (clock, stop, start) = (Arc::clone(&clock), Arc::clone(&stop), Arc::clone(&start));
+            thread::spawn(move || {
+                let (mut machine, _, _) =
+                    setup_apic_machine(u8::try_from(id).unwrap(), &[0xeb, 0xfe]);
+                machine.set_shared_block_tsc_clock(clock);
+                let ctx = machine.context_mut();
+                ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &0x1ffu32.to_le_bytes());
+                ctx.lapic_mmio_write(
+                    LAPIC_LVT_TIMER_OFFSET,
+                    &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
+                );
+                let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+                    &GuestCpuidView::default()
+                        .with_tsc(carrick_x86::TscCrystalRatio::from_hz(2_000_000_000u64)),
+                );
+                ctx.write_msr(MSR_IA32_TSC_DEADLINE, u64::MAX / 2, caps)
+                    .unwrap();
+                let mut session = machine.running();
+                start.wait();
+                let mut blocks = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut left = 1024u64;
+                    while left != 0 {
+                        let launch = session
+                            .run_chain(budget.min(left), &|| false, |_, _| {})
+                            .unwrap();
+                        assert_eq!(launch.exit, None);
+                        left -= launch.blocks;
+                    }
+                    blocks += 1024;
+                }
+                blocks
+            })
+        })
+        .collect();
+    start.wait();
+    let began = std::time::Instant::now();
+    thread::sleep(Duration::from_millis(millis));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let per_vcpu: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let secs = began.elapsed().as_secs_f64();
+    let total: u64 = per_vcpu.iter().sum();
+    println!(
+        "block-clock-bench vcpus={vcpus} budget={budget} blocks_per_sec_per_vcpu={:.0} ns_per_block={:.1} total_blocks={total}",
+        total as f64 / secs / vcpus as f64,
+        secs * 1e9 * vcpus as f64 / total as f64,
+    );
+}
