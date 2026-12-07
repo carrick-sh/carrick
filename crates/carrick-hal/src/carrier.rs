@@ -804,8 +804,10 @@ mod tests {
         let legitimate = topology.capabilities(counter);
         let raw = RawCarrierCapabilitiesSlot::new();
         let slot = unsafe { CarrierCapabilitiesSlot::<Cpl0>::from_raw(&raw) };
+        // One seat past the CPL0 image's capacity, whatever that capacity is.
+        let seats = u64::from(Cpl0Image::CPU_CAPACITY.get()) + 1;
         let too_many_seats = CarrierCapabilities::decode_from_wire(
-            2 | (3 << 8) | (3 << 16),
+            2 | (seats << 8) | (seats << 16),
             counter.raw().get(),
             legitimate.encode_policies(),
         )
