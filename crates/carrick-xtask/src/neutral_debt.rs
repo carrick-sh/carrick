@@ -50,6 +50,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+mod graph;
+
 pub const POLICY_PATH: &str = "scripts/migrate/neutral-debt-policy.json";
 
 /// The neutral API crate is named like a personality and is not one.
@@ -57,47 +59,112 @@ const NEUTRAL_API: &str = "carrick-personality-api";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Family {
+    // Layer 1, from `cargo metadata` and the compiler's dep-info.
     PersonalityEdge,
     PersonalityReach,
+    CodegenEdge,
+    ExternalCrate,
+    ExternalLoad,
+    GateHostUnbuilt,
+    // Layer 2, trend counters from the source census.
     PersonalityRef,
     BackendCfg,
     BackendItem,
-    PersonalitySide,
-    BackendSide,
     ExternalPath,
+    // Membership: a change of side is admitted, never counted.
+    PersonalitySide,
+    BinderSide,
+    BackendSide,
+    NeutralSide,
 }
 
 impl Family {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 14] = [
         Self::PersonalityEdge,
         Self::PersonalityReach,
+        Self::CodegenEdge,
+        Self::ExternalCrate,
+        Self::ExternalLoad,
+        Self::GateHostUnbuilt,
         Self::PersonalityRef,
         Self::BackendCfg,
         Self::BackendItem,
-        Self::PersonalitySide,
-        Self::BackendSide,
         Self::ExternalPath,
+        Self::PersonalitySide,
+        Self::BinderSide,
+        Self::BackendSide,
+        Self::NeutralSide,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::PersonalityEdge => "personality_edge",
             Self::PersonalityReach => "personality_reach",
+            Self::CodegenEdge => "codegen_edge",
+            Self::ExternalCrate => "external_crate",
+            Self::ExternalLoad => "external_load",
+            Self::GateHostUnbuilt => "gate_host_unbuilt",
             Self::PersonalityRef => "personality_ref",
             Self::BackendCfg => "backend_cfg",
             Self::BackendItem => "backend_item",
-            Self::PersonalitySide => "personality_side",
-            Self::BackendSide => "backend_side",
             Self::ExternalPath => "external_path",
+            Self::PersonalitySide => "personality_side",
+            Self::BinderSide => "binder_side",
+            Self::BackendSide => "backend_side",
+            Self::NeutralSide => "neutral_side",
         }
     }
 
     fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|family| family.name() == name)
     }
+
+    /// A membership family names the side a crate moves to; it is admitted
+    /// per change of side, not ratcheted as a count.
+    fn is_membership(self) -> bool {
+        matches!(
+            self,
+            Self::PersonalitySide | Self::BinderSide | Self::BackendSide | Self::NeutralSide
+        )
+    }
 }
 
 pub type Counts = BTreeMap<(Family, String), u64>;
+
+/// The side of the boundary a workspace crate is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// The personality and its Linux-specific kernel crates.
+    Personality,
+    /// Crates that bind a personality to the kernel.
+    Binder,
+    /// ISA and backend crates: exempt from the backend families only.
+    Backend,
+    /// Everything else.
+    Neutral,
+}
+
+impl Side {
+    fn family(self) -> Family {
+        match self {
+            Self::Personality => Family::PersonalitySide,
+            Self::Binder => Family::BinderSide,
+            Self::Backend => Family::BackendSide,
+            Self::Neutral => Family::NeutralSide,
+        }
+    }
+}
+
+/// A file a crate's compiled units read from outside the crate's own
+/// directory (layer 1, from dep-info).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExternalLoad {
+    crate_name: String,
+    /// Relative to the repository root, or `$OUT_DIR/<path>` for the
+    /// crate's own build-script output.
+    file: String,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,56 +177,65 @@ pub struct Policy {
     personality_binders: Vec<String>,
     /// ISA and backend crates: per-arch mechanics are their purpose.
     backend_crates: Vec<String>,
+    /// Every other workspace crate. Each member is on exactly one list.
+    neutral_crates: Vec<String>,
+    /// Every file a crate's units read from outside its own directory.
+    external_loads: Vec<ExternalLoad>,
+    /// Members the gate host cannot compile, so their loads go unread.
+    gate_host_unbuilt: Vec<String>,
+    /// Features for a second pass over members whose default features do
+    /// not build on the gate host (`--no-default-features --features ...`).
+    gate_host_features: Vec<String>,
 }
 
 impl Policy {
     fn parse(text: &str) -> Result<Self, String> {
         let policy: Self =
             serde_json::from_str(text).map_err(|error| format!("{POLICY_PATH}: {error}"))?;
-        if policy.schema != 1 {
+        if policy.schema != 2 {
             return Err("unknown neutral debt policy schema".to_owned());
         }
-        for list in [
-            &policy.personality_crates,
-            &policy.personality_binders,
-            &policy.backend_crates,
-        ] {
-            let unique: BTreeSet<_> = list.iter().collect();
-            if unique.len() != list.len() || list.iter().any(String::is_empty) {
-                return Err("neutral debt policy lists a crate twice or an empty name".to_owned());
+        let mut seen = BTreeSet::new();
+        for name in policy.lists().flat_map(|(_, list)| list) {
+            if name.is_empty() || !seen.insert(name) {
+                return Err(format!(
+                    "neutral debt policy lists `{name}` twice or an empty name; each crate is on one side"
+                ));
             }
         }
-        if policy
-            .personality_crates
-            .iter()
-            .any(|name| policy.personality_binders.contains(name) || name == NEUTRAL_API)
+        let loads: BTreeSet<_> = policy.external_loads.iter().collect();
+        let unbuilt: BTreeSet<_> = policy.gate_host_unbuilt.iter().collect();
+        if loads.len() != policy.external_loads.len()
+            || unbuilt.len() != policy.gate_host_unbuilt.len()
         {
-            return Err(
-                "a personality crate cannot also be a binder or the neutral API".to_owned(),
-            );
+            return Err("neutral debt policy lists a load or an unbuilt crate twice".to_owned());
+        }
+        if policy.personality_crates.iter().any(|name| name == NEUTRAL_API) {
+            return Err("the neutral API crate cannot be a personality".to_owned());
         }
         Ok(policy)
+    }
+
+    fn lists(&self) -> impl Iterator<Item = (Side, &Vec<String>)> {
+        [
+            (Side::Personality, &self.personality_crates),
+            (Side::Binder, &self.personality_binders),
+            (Side::Backend, &self.backend_crates),
+            (Side::Neutral, &self.neutral_crates),
+        ]
+        .into_iter()
+    }
+
+    fn side(&self, package: &str) -> Option<Side> {
+        self.lists()
+            .find(|(_, list)| list.iter().any(|name| name == package))
+            .map(|(side, _)| side)
     }
 
     fn is_personality(&self, package: &str) -> bool {
         // An out-of-tree personality is caught by name; in-tree ones are listed.
         self.personality_crates.iter().any(|name| name == package)
-            || (package.to_ascii_lowercase().contains("personality") && package != NEUTRAL_API)
-    }
-
-    /// The head's policy, still counting every crate the base counted as a
-    /// personality: dropping one from the list cannot drop its debt. A
-    /// personality leaves the census only by leaving the tree.
-    fn keeping_personalities_of(mut self, base: &Self) -> Self {
-        for name in &base.personality_crates {
-            if !self.personality_crates.contains(name) {
-                self.personality_crates.push(name.clone());
-            }
-        }
-        let personalities = self.personality_crates.clone();
-        self.personality_binders
-            .retain(|name| !personalities.contains(name));
-        self
+            || named_like_personality(package)
     }
 
     /// A crate whose name, written in a neutral crate's source, is a
@@ -176,28 +252,60 @@ impl Policy {
         self.backend_crates.iter().any(|name| name == package)
     }
 
-    /// The exemptions as counters, so membership is ratcheted as well: every
-    /// listed crate, and every crate of the tree that is a personality by
-    /// name alone.
-    fn membership(&self, manifests: &[Manifest]) -> Counts {
-        let mut counts = Counts::new();
-        let by_name = manifests
-            .iter()
-            .map(|manifest| &manifest.package)
-            .filter(|package| self.is_personality(package));
-        for name in self
-            .personality_crates
-            .iter()
-            .chain(&self.personality_binders)
-            .chain(by_name)
-        {
-            counts.insert((Family::PersonalitySide, name.clone()), 1);
+    /// Every workspace member is on exactly one list, every listed crate is
+    /// a member, and a member named like a personality is listed as one.
+    fn classify(&self, members: &BTreeSet<String>) -> Result<(), String> {
+        let mut problems = Vec::new();
+        for member in members {
+            match self.side(member) {
+                None => problems.push(format!(
+                    "  {member} is on no list: add it to `neutral_crates` (or admit another side)"
+                )),
+                Some(side) if named_like_personality(member) && side != Side::Personality => {
+                    problems.push(format!(
+                        "  {member} is named like a personality and must be in `personality_crates`"
+                    ));
+                }
+                Some(_) => {}
+            }
         }
-        for name in &self.backend_crates {
-            counts.insert((Family::BackendSide, name.clone()), 1);
+        for (_, list) in self.lists() {
+            for name in list.iter().filter(|name| !members.contains(*name)) {
+                problems.push(format!("  {name} is listed but is not a workspace member"));
+            }
+        }
+        for name in self.gate_host_unbuilt.iter().filter(|name| !members.contains(*name)) {
+            problems.push(format!("  {name} is listed as unbuilt but is not a workspace member"));
+        }
+        if problems.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "neutral debt: {POLICY_PATH} does not classify the workspace:\n{}",
+            problems.join("\n")
+        ))
+    }
+
+    /// The policy's own lists as counters, so adding a load or an unbuilt
+    /// crate is a rise like any other.
+    fn listed_counts(&self) -> Counts {
+        let mut counts = Counts::new();
+        for load in &self.external_loads {
+            *counts
+                .entry((Family::ExternalLoad, load.crate_name.clone()))
+                .or_default() += 1;
+        }
+        for name in &self.gate_host_unbuilt {
+            counts.insert((Family::GateHostUnbuilt, name.clone()), 1);
         }
         counts
     }
+}
+
+/// An out-of-tree personality is recognised by name (`*personality*` in any
+/// letter case), except the neutral API crate.
+fn named_like_personality(package: &str) -> bool {
+    package.to_ascii_lowercase().contains("personality") && package != NEUTRAL_API
 }
 
 fn rust_name(package: &str) -> String {
@@ -252,8 +360,6 @@ struct Manifest {
     edges: BTreeSet<(String, String, &'static str)>,
     /// Cargo target roots: (file, production).
     roots: Vec<(PathBuf, bool)>,
-    /// Path dependencies onto code outside the census.
-    external_paths: u64,
 }
 
 /// Cargo accepts both spellings of the dev and build tables.
@@ -281,21 +387,6 @@ fn dependency_tables<'a>(manifest: &'a toml::Table) -> Vec<(&'static str, &'a to
         }
     }
     tables
-}
-
-/// A local `path` dependency that is not a workspace crate under
-/// `crates/` compiles code the census never reads. Each one is counted
-/// (`external_path`), so a new one is a rise.
-fn external_path(root: &Path, from: &Path, value: &toml::Value) -> bool {
-    let Some(path) = value.get("path").and_then(toml::Value::as_str) else {
-        return false;
-    };
-    !contained(root, &from.join(path), "path dependency").is_ok_and(|target| {
-        target
-            .parent()
-            .is_some_and(|parent| parent == root.join("crates"))
-            && target.join("Cargo.toml").is_file()
-    })
 }
 
 /// Every Cargo target root, default or declared. `crate_sources` checks a
@@ -359,7 +450,6 @@ fn target_roots(directory: &Path, manifest: &toml::Table) -> Result<Vec<(PathBuf
 }
 
 fn read_manifest(
-    root: &Path,
     path: &Path,
     workspace: Option<&toml::Table>,
 ) -> Result<Option<Manifest>, String> {
@@ -375,10 +465,8 @@ fn read_manifest(
     };
     let directory = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut edges = BTreeSet::new();
-    let mut external_paths = 0;
     for (kind, table) in dependency_tables(&manifest) {
         for (key, value) in table {
-            external_paths += u64::from(external_path(root, &directory, value));
             let own = value.get("package").and_then(toml::Value::as_str);
             let inherited = value
                 .get("workspace")
@@ -407,14 +495,10 @@ fn read_manifest(
         directory,
         lib_name,
         edges,
-        external_paths,
     }))
 }
 
-/// The workspace root's own path entries outside the census.
-const WORKSPACE_ROOT: &str = "(workspace root)";
-
-fn manifests(root: &Path) -> Result<(Vec<Manifest>, u64), String> {
+fn manifests(root: &Path) -> Result<Vec<Manifest>, String> {
     let workspace_text = fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|error| format!("workspace manifest: {error}"))?;
     let workspace: toml::Table =
@@ -443,24 +527,6 @@ fn manifests(root: &Path) -> Result<(Vec<Manifest>, u64), String> {
         .get("workspace")
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(toml::Value::as_table);
-    // A workspace dependency, a patch or a replacement onto local code
-    // outside `crates/*` is code the census cannot see.
-    let patches = workspace
-        .get("patch")
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .flat_map(|sources| sources.values().filter_map(toml::Value::as_table));
-    let mut root_external = 0;
-    for table in dependencies
-        .into_iter()
-        .chain(patches)
-        .chain(workspace.get("replace").and_then(toml::Value::as_table))
-    {
-        root_external += table
-            .values()
-            .filter(|value| external_path(root, root, value))
-            .count() as u64;
-    }
     let crates = root.join("crates");
     let mut manifests = Vec::new();
     for entry in fs::read_dir(&crates).map_err(|error| format!("{}: {error}", crates.display()))? {
@@ -469,7 +535,7 @@ fn manifests(root: &Path) -> Result<(Vec<Manifest>, u64), String> {
             .path()
             .join("Cargo.toml");
         if path.exists()
-            && let Some(manifest) = read_manifest(root, &path, dependencies)?
+            && let Some(manifest) = read_manifest(&path, dependencies)?
         {
             manifests.push(manifest);
         }
@@ -478,64 +544,7 @@ fn manifests(root: &Path) -> Result<(Vec<Manifest>, u64), String> {
         return Err("neutral debt: no workspace crates found; the census is vacuous".to_owned());
     }
     manifests.sort_by(|left, right| left.package.cmp(&right.package));
-    Ok((manifests, root_external))
-}
-
-fn dependency_counts(manifests: &[Manifest], policy: &Policy, counts: &mut Counts) {
-    // Fixed point over the normal/build closure: a dev edge counts for the
-    // crate that declares it, never for that crate's dependents. A binder
-    // ships the personality by definition.
-    let mut shipped: BTreeSet<&str> = BTreeSet::new();
-    loop {
-        let before = shipped.len();
-        for manifest in manifests {
-            if manifest.edges.iter().any(|(_, real, kind)| {
-                *kind != "dev"
-                    && (policy.personality_exempt(real) || shipped.contains(real.as_str()))
-            }) || policy.personality_exempt(&manifest.package)
-            {
-                shipped.insert(&manifest.package);
-            }
-        }
-        if shipped.len() == before {
-            break;
-        }
-    }
-    for manifest in manifests {
-        if policy.personality_exempt(&manifest.package) {
-            continue;
-        }
-        // An edge onto a binder is an edge onto the personality: binders sit
-        // above the kernel and re-export it.
-        let direct: BTreeSet<_> = manifest
-            .edges
-            .iter()
-            .filter(|(_, real, _)| policy.personality_exempt(real))
-            .map(|(_, real, kind)| (real, kind))
-            .collect();
-        if !direct.is_empty() {
-            counts.insert(
-                (Family::PersonalityEdge, manifest.package.clone()),
-                direct.len() as u64,
-            );
-        }
-        // One per edge that reaches the personality, so one more reaching
-        // edge is one more count.
-        let reaching: BTreeSet<_> = manifest
-            .edges
-            .iter()
-            .filter(|(_, real, _)| {
-                policy.personality_exempt(real) || shipped.contains(real.as_str())
-            })
-            .map(|(_, real, kind)| (real, kind))
-            .collect();
-        if !reaching.is_empty() {
-            counts.insert(
-                (Family::PersonalityReach, manifest.package.clone()),
-                reaching.len() as u64,
-            );
-        }
-    }
+    Ok(manifests)
 }
 
 /// Lowercase words of a snake- or camel-case identifier or feature name.
@@ -1233,27 +1242,21 @@ fn bound_names(
 }
 
 /// Count every family for the tree at `root` under `policy`.
+/// Both layers' counters for the tree at `root`: layer 1 from the resolved
+/// graph, layer 2 from the source census. The policy's own lists are
+/// counted by the caller, from the policy of the side being counted.
 pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
     let root = &fs::canonicalize(root).map_err(|error| format!("{}: {error}", root.display()))?;
-    let (manifests, root_external) = manifests(root)?;
-    let mut counts = policy.membership(&manifests);
-    dependency_counts(&manifests, policy, &mut counts);
+    let mut counts = graph::Graph::of(root)?.counts(policy);
+    let manifests = manifests(root)?;
     let mut sources = BTreeMap::new();
     for manifest in &manifests {
         sources.insert(manifest.package.clone(), crate_sources(root, manifest)?);
     }
-    for (name, external) in manifests
-        .iter()
-        .map(|manifest| {
-            (
-                manifest.package.as_str(),
-                manifest.external_paths + sources[&manifest.package].external,
-            )
-        })
-        .chain([(WORKSPACE_ROOT, root_external)])
-    {
+    for manifest in &manifests {
+        let external = sources[&manifest.package].external;
         if external != 0 {
-            counts.insert((Family::ExternalPath, name.to_owned()), external);
+            counts.insert((Family::ExternalPath, manifest.package.clone()), external);
         }
     }
     // Personality and binder names as source writes them: package and
@@ -1394,7 +1397,7 @@ pub fn ratchet(
                 "neutral debt admission listed twice: {admission:?}"
             ));
         }
-        if inherited.contains(admission) {
+        if inherited.contains(admission) || key.0.is_membership() {
             continue;
         }
         let old = base.get(&key).copied().unwrap_or(0);
@@ -1425,6 +1428,97 @@ pub fn ratchet(
     ))
 }
 
+/// Membership is ratcheted by change, not by count: a crate that changes
+/// side (onto any list, off any list, or between lists) needs an admission
+/// this change adds, naming the side it moves to (`personality_side`,
+/// `binder_side`, `backend_side` or `neutral_side`). A crate the base did not
+/// list may join `neutral_crates` freely: that exempts nothing. A delisting
+/// is a change like any other, so a personality cannot quietly become
+/// neutral (round 2, P0-1).
+fn membership(
+    members: &BTreeSet<String>,
+    head: &Policy,
+    base: &Policy,
+    admissions: &[NeutralDebtAdmission],
+    inherited: &[NeutralDebtAdmission],
+) -> Result<(), String> {
+    let mut moved = BTreeSet::new();
+    let mut unadmitted = Vec::new();
+    let fresh: BTreeSet<(Family, String)> = admissions
+        .iter()
+        .filter(|admission| !inherited.contains(admission))
+        .map(admission_key)
+        .collect::<Result<_, _>>()?;
+    for member in members {
+        let (old, new) = (base.side(member), head.side(member));
+        if old == new || (old.is_none() && new == Some(Side::Neutral)) {
+            continue;
+        }
+        let Some(new) = new else {
+            continue; // `classify` already refused a member on no list.
+        };
+        let key = (new.family(), member.clone());
+        if !fresh.contains(&key) {
+            unadmitted.push(format!(
+                "  {member}: {} -> {}",
+                old.map_or("unlisted", |side| side.family().name()),
+                new.family().name()
+            ));
+        }
+        moved.insert(key);
+    }
+    for key in fresh.iter().filter(|key| key.0.is_membership()) {
+        if !moved.contains(key) {
+            return Err(format!(
+                "stale neutral debt admission: {} for {} admits a change of side this change does not make",
+                key.0.name(),
+                key.1
+            ));
+        }
+    }
+    if unadmitted.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "neutral debt membership changed (#3734):\n{}\nA change of side needs a `neutral_debt_admissions` entry \
+         naming the new side (family `<side>_side`, crate_name, ceiling 1, reason, retiring issue) in \
+         scripts/migrate/authority-moves.json",
+        unadmitted.join("\n")
+    ))
+}
+
+/// Every load the compiler made from outside a crate's directory, and every
+/// crate the gate host could not build, must be listed in the policy file.
+fn check_loads(loads: &graph::Loads, policy: &Policy) -> Result<(), String> {
+    let listed: BTreeSet<(String, String)> = policy
+        .external_loads
+        .iter()
+        .map(|load| (load.crate_name.clone(), load.file.clone()))
+        .collect();
+    let mut problems: Vec<String> = loads
+        .outside
+        .difference(&listed)
+        .map(|(name, file)| format!("  {name} reads {file}"))
+        .collect();
+    problems.extend(
+        loads
+            .unbuilt
+            .iter()
+            .filter(|name| !policy.gate_host_unbuilt.contains(name))
+            .map(|name| format!("  {name} did not build on the gate host, so its loads are unread")),
+    );
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "neutral debt: the compiler read code the policy does not list (#3734):\n{}\nMove the code into the \
+         crate that compiles it. If it truly cannot move, list it under `external_loads` (or \
+         `gate_host_unbuilt`) in {POLICY_PATH}; that list is ratcheted, so the change needs a \
+         `neutral_debt_admissions` entry.",
+        problems.join("\n")
+    ))
+}
+
 fn head_policy(root: &Path) -> Result<Policy, String> {
     let path = root.join(POLICY_PATH);
     Policy::parse(
@@ -1451,33 +1545,42 @@ fn base_policy(root: &Path, base: &str) -> Result<Option<Policy>, String> {
     Policy::parse(&text.stdout).map(Some)
 }
 
-fn base_counts(
-    root: &Path,
-    base: &str,
-    policy: &Policy,
-    base_policy: Option<&Policy>,
-) -> Result<Counts, String> {
+/// The base tree as Cargo and the census need it: the workspace and lock
+/// file, Cargo's config, every manifest (a path dependency may live outside
+/// `crates/`) and every Rust source Cargo discovers targets from.
+fn base_tree(root: &Path, base: &str) -> Result<tempfile::TempDir, String> {
+    let top = crate::command::run_checked("git", ["ls-tree", "--name-only", base], Some(root))
+        .map_err(|error| error.to_string())?;
+    let mut pathspecs = vec![
+        "Cargo.toml".to_owned(),
+        "crates".to_owned(),
+        ":(glob)**/Cargo.toml".to_owned(),
+        ":(glob)**/*.rs".to_owned(),
+    ];
+    // An unmatched pathspec fails the archive, so name these only if present.
+    pathspecs.extend(
+        top.stdout
+            .lines()
+            .filter(|name| matches!(*name, "Cargo.lock" | ".cargo"))
+            .map(str::to_owned),
+    );
     let archive = std::process::Command::new("git")
-        .args(["archive", base, "--", "Cargo.toml", "crates"])
+        .args(["archive", base, "--"])
+        .args(&pathspecs)
         .current_dir(root)
         .output()
         .map_err(|error| error.to_string())?;
     if !archive.status.success() {
-        return Err("cannot read neutral debt base sources".to_owned());
+        return Err(format!(
+            "cannot read neutral debt base sources: {}",
+            String::from_utf8_lossy(&archive.stderr)
+        ));
     }
     let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
     tar::Archive::new(archive.stdout.as_slice())
         .unpack(temporary.path())
         .map_err(|error| error.to_string())?;
-    let mut counts = census(temporary.path(), policy)?;
-    if let Some(base_policy) = base_policy {
-        counts.retain(|(family, _), _| {
-            !matches!(family, Family::PersonalitySide | Family::BackendSide)
-        });
-        let tree = fs::canonicalize(temporary.path()).map_err(|error| error.to_string())?;
-        counts.extend(base_policy.membership(&manifests(&tree)?.0));
-    }
-    Ok(counts)
+    Ok(temporary)
 }
 
 /// Totals per family, for the summary line.
@@ -1499,7 +1602,10 @@ fn totals(counts: &Counts) -> String {
 
 /// One `family crate count` line per nonzero counter.
 pub fn list(root: &Path) -> Result<Vec<String>, String> {
-    Ok(census(root, &head_policy(root)?)?
+    let policy = head_policy(root)?;
+    let mut counts = census(root, &policy)?;
+    counts.extend(policy.listed_counts());
+    Ok(counts
         .into_iter()
         .map(|((family, name), count)| format!("{} {name} {count}", family.name()))
         .collect())
@@ -1508,15 +1614,9 @@ pub fn list(root: &Path) -> Result<Vec<String>, String> {
 pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
     let base =
         crate::authority_debt::comparison_base(root, base).map_err(|error| error.to_string())?;
-    let mut policy = head_policy(root)?;
-    let base_policy = match &base {
-        Some(base) => base_policy(root, base)?,
-        None => None,
-    };
-    if let Some(base_policy) = &base_policy {
-        policy = policy.keeping_personalities_of(base_policy);
-    }
-    let head = census(root, &policy)?;
+    let policy = head_policy(root)?;
+    let graph = graph::Graph::of(root)?;
+    policy.classify(&graph.members())?;
     let moves = DebtMoves::load(root)?;
     let mut listed = BTreeSet::new();
     for admission in &moves.neutral_debt_admissions {
@@ -1526,10 +1626,33 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
             ));
         }
     }
-    if let Some(base) = base {
-        let inherited = DebtMoves::load_at(root, &base)?;
+    let mut head = census(root, &policy)?;
+    head.extend(policy.listed_counts());
+    if let Some(base) = &base {
+        let inherited = DebtMoves::load_at(root, base)?;
+        // A base from before the policy existed is the first admission: its
+        // lists and membership are this change's to set.
+        let base_policy = base_policy(root, base)?;
+        if let Some(base_policy) = &base_policy {
+            membership(
+                &graph.members(),
+                &policy,
+                base_policy,
+                &moves.neutral_debt_admissions,
+                &inherited.neutral_debt_admissions,
+            )?;
+        }
+        // The base is counted with the head's policy, so a change of side
+        // moves no counter; the change itself was admitted above.
+        let tree = base_tree(root, base)?;
+        let mut old = census(tree.path(), &policy)?;
+        old.extend(
+            base_policy
+                .as_ref()
+                .map_or_else(|| policy.listed_counts(), Policy::listed_counts),
+        );
         ratchet(
-            &base_counts(root, &base, &policy, base_policy.as_ref())?,
+            &old,
             &head,
             &moves.neutral_debt_admissions,
             &inherited.neutral_debt_admissions,
@@ -1538,6 +1661,13 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
     } else {
         println!("neutral debt delta: no base provided; delta ratchet not applicable");
     }
+    // The compiler's own account of what it read, last: it compiles the
+    // workspace, so it runs only once the counters hold.
+    check_loads(
+        &graph::loads(root, &graph, &policy.gate_host_features)?,
+        &policy,
+    )?;
+    println!("neutral debt: compiler loads match {POLICY_PATH}");
     println!("neutral debt: {}", totals(&head));
     Ok(())
 }
