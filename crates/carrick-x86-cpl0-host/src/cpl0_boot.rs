@@ -2559,7 +2559,7 @@ mod forward_execution_tests {
             .exec_successor(fx.install_child_mm(0x8000, 303, 3, 12, 23))
             .unwrap();
         fx.children
-            .rebind_successor(successor, Some(predecessor.context().root), false)
+            .rebind_successor(successor, Some(predecessor.context()), false)
             .unwrap();
 
         fx.stop_child_on_peer(successor, issued, 202);
