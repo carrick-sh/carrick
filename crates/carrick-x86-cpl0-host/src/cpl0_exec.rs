@@ -1355,10 +1355,9 @@ impl RootExecSettled {
 /// root to the successor's.
 pub(in crate::cpl0_boot) enum NativeExecCrossing {
     Answered,
-    Settled {
-        successor: GuestArchBinding,
-        predecessor: Option<RootGpa>,
-    },
+    /// A child's exec settled: its successor's binding is registered under
+    /// the predecessor's entry key.
+    Settled,
     /// The run root's exec: its custody moves only through the executor.
     RootSettled(Box<RootExecSettled>),
 }
@@ -2064,6 +2063,19 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let predecessor_root = NonZeroU64::new(predecessor.raw())
             .and_then(|mm| self._vm.root(mm))
             .map(|context| context.root);
+        if known && root.is_none() {
+            // The successor takes the predecessor's issued entry key now,
+            // before the predecessor's release below can retire its binding
+            // (#3249).
+            let root_successor = self
+                .initial_task
+                .is_some_and(|initial| initial.mm == context.mm);
+            self.child_bindings.rebind_successor(
+                GuestArchBinding::x86(exec_settled_task(&self._vm, binding)?, context),
+                predecessor_root,
+                root_successor,
+            )?;
+        }
         if known {
             self.settle_exec_predecessors()?;
             record.accept();
@@ -2086,20 +2098,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         if let Some(root) = root {
             return Ok(NativeExecCrossing::RootSettled(Box::new(root)));
         }
-        let task = TaskIdentity {
-            carrier: carrick_guest_arch::CarrierGeneration::new(self._vm.identity().nonzero()),
-            task: TaskSerial::new(
-                NonZeroU64::new(binding.task.raw()).ok_or_else(|| fail("exec settlement task"))?,
-            ),
-            execution: ExecutionGeneration::new(
-                NonZeroU64::new(binding.generation.raw())
-                    .ok_or_else(|| fail("exec settlement generation"))?,
-            ),
-        };
-        Ok(NativeExecCrossing::Settled {
-            successor: GuestArchBinding::x86(task, context),
-            predecessor: predecessor_root,
-        })
+        Ok(NativeExecCrossing::Settled)
     }
 
     /// Release every post-settlement exec predecessor no slot still runs: its
@@ -2161,6 +2160,23 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         }
         Ok(())
     }
+}
+
+/// The task identity an exec settlement's successor runs as.
+fn exec_settled_task<M: CarrierMemoryIo>(
+    vm: &CarrierMemory<M>,
+    binding: carrick_el1_abi::ExecutionBinding,
+) -> Result<TaskIdentity, TrapError> {
+    Ok(TaskIdentity {
+        carrier: carrick_guest_arch::CarrierGeneration::new(vm.identity().nonzero()),
+        task: TaskSerial::new(
+            NonZeroU64::new(binding.task.raw()).ok_or_else(|| fail("exec settlement task"))?,
+        ),
+        execution: ExecutionGeneration::new(
+            NonZeroU64::new(binding.generation.raw())
+                .ok_or_else(|| fail("exec settlement generation"))?,
+        ),
+    })
 }
 
 impl<M: CarrierMemoryIo> BootstrapCustody<M> {

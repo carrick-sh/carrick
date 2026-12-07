@@ -317,6 +317,42 @@ impl CarrierChildBindings {
             .get(&root)
             .and_then(|(_, key)| *key))
     }
+    /// Register an exec successor's binding under its predecessor's issued
+    /// entry key (or, for the run root's own successor, without one). The
+    /// exec settlement calls this before it can release the predecessor,
+    /// whose binding then retires on its absence proof
+    /// ([`Self::retire_absent`], #3249): a sibling may still stand on it.
+    pub(crate) fn rebind_successor(
+        &self,
+        successor: GuestArchBinding,
+        predecessor: Option<RootGpa>,
+        root_successor: bool,
+    ) -> Result<(), TrapError> {
+        let mut children = self
+            .0
+            .lock()
+            .map_err(|_| boundary_error("child binding authority poisoned"))?;
+        let issued = predecessor
+            .and_then(|root| children.get(&root))
+            .and_then(|(_, key)| *key);
+        let record = match (issued, root_successor) {
+            (Some(issued), _) => (successor, Some(issued)),
+            (None, true) => (successor, None),
+            (None, false) => {
+                return Err(boundary_error(
+                    "exec child successor has no issued entry key",
+                ));
+            }
+        };
+        let root = successor.context().root;
+        if children.get(&root).is_some_and(|old| *old != record) {
+            return Err(boundary_error(
+                "live child root already has another binding",
+            ));
+        }
+        children.insert(root, record);
+        Ok(())
+    }
     /// Retire `root`'s binding on the fork stock's absence proof, the only
     /// retirement a live child root has (#3249). The proof says every CPU
     /// that ran the MM reloaded CR3 before publishing its absence, so no
@@ -767,30 +803,6 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             .map_err(|_| boundary_error("child binding authority poisoned"))?
             .get(&root)
             .and_then(|(_, key)| *key))
-    }
-    pub(crate) fn rebind_child_successor(
-        &mut self,
-        successor: GuestArchBinding,
-        predecessor: Option<RootGpa>,
-        root_successor: bool,
-    ) -> Result<(), TrapError> {
-        let issued = predecessor
-            .map(|root| self.registered_child_entry_task(root))
-            .transpose()?
-            .flatten();
-        if let Some(issued) = issued {
-            self.register_child_binding_with_entry_task(successor, issued)?;
-        } else if root_successor {
-            self.register_child_binding(successor)?;
-        } else {
-            return Err(boundary_error(
-                "exec child successor has no issued entry key",
-            ));
-        }
-        // The predecessor's binding stays until its release proves the
-        // root absent from every CPU (`CarrierChildBindings::retire_absent`,
-        // #3249): a sibling may still be on it.
-        Ok(())
     }
     /// Test-only: production retires a child root only on its absence
     /// proof (`CarrierChildBindings::retire_absent`, #3249).
@@ -2076,8 +2088,8 @@ pub(crate) mod tests {
         );
         let successor = context(3).binding();
         let successor_root = successor.context().root;
-        owner
-            .rebind_child_successor(successor, Some(root), false)
+        bindings
+            .rebind_successor(successor, Some(root), false)
             .unwrap();
         // #3249: the predecessor's root keeps its binding until its release
         // proves it absent from every CPU; a sibling may still stand on it.
@@ -2113,8 +2125,8 @@ pub(crate) mod tests {
             "exec successor retains the predecessor's issued key"
         );
         assert!(
-            owner
-                .rebind_child_successor(context(4).binding(), None, false)
+            bindings
+                .rebind_successor(context(4).binding(), None, false)
                 .is_err()
         );
         owner.unregister_child_binding(successor_root).unwrap();
