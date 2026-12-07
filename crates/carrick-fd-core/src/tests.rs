@@ -2929,3 +2929,143 @@ fn exec_defers_exactly_one_final_backing_and_preserves_survivors() {
     assert_eq!(c.take_retired_ofd(), Ok(None));
     assert_eq!(c.get(t, Fd(3)), Ok(description(73)));
 }
+
+/// #3695: growth is funded only after the table's lock shows the demand
+/// unmet. A demand a peer already met funds nothing and succeeds.
+#[test]
+fn grow_table_to_funds_nothing_when_the_demand_is_already_met() {
+    let c = authority::<2, 8>();
+    let t = c.create_table(4096, &mut storage(64)).unwrap();
+    assert_eq!(c.open(t, Fd(0), description(7), false), Ok(Fd(0)));
+    let mut extent = Extent::default();
+    let mut funded = 0;
+    for demand in [0, 8, 64] {
+        assert_eq!(
+            c.grow_table_to(t, demand, &mut extent, |_| {
+                funded += 1;
+                Err(Error::NoMemory)
+            }),
+            Ok(())
+        );
+    }
+    assert_eq!(funded, 0);
+    assert_eq!(extent, Extent::default());
+    assert_eq!(c.backing_capacity(t), Ok(64));
+    assert_eq!(c.get(t, Fd(0)).unwrap().backing, BackingToken(7));
+}
+
+#[test]
+fn grow_table_to_funds_once_and_returns_the_retired_extent() {
+    let c = authority::<2, 8>();
+    let first = storage(4);
+    let t = c.create_table(4096, &mut first.clone()).unwrap();
+    assert_eq!(c.open(t, Fd(3), description(9), true), Ok(Fd(3)));
+    let mut extent = Extent::default();
+    let mut funded = 0;
+    c.grow_table_to(t, 65, &mut extent, |extent| {
+        funded += 1;
+        *extent = storage(128);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(funded, 1);
+    assert_eq!(extent, first, "the caller receives the retired extent");
+    assert_eq!(c.backing_capacity(t), Ok(128));
+    assert_eq!(c.get(t, Fd(3)).unwrap().backing, BackingToken(9));
+    assert_eq!(c.getfd(t, Fd(3)), Ok(true));
+    assert_eq!(c.open(t, Fd(0), description(10), false), Ok(Fd(0)));
+}
+
+/// Every refusal leaves the table as it was and hands back exactly what
+/// the funder supplied.
+#[test]
+fn grow_table_to_refusals_install_nothing() {
+    let c = authority::<2, 8>();
+    let t = c.create_table(4096, &mut storage(4)).unwrap();
+    assert_eq!(c.open(t, Fd(0), description(7), false), Ok(Fd(0)));
+    // The pool refused: the funder's error is the answer.
+    let mut extent = Extent::default();
+    assert_eq!(
+        c.grow_table_to(t, 8, &mut extent, |_| Err(Error::NoMemory)),
+        Err(Error::NoMemory)
+    );
+    assert_eq!(extent, Extent::default());
+    // An extent smaller than the demand is refused and returned.
+    let small = storage(4);
+    assert_eq!(
+        c.grow_table_to(t, 8, &mut extent, |extent| {
+            *extent = small;
+            Ok(())
+        }),
+        Err(Error::InvalidArgument)
+    );
+    assert_eq!(extent, small);
+    // An extent the venue cannot resolve is refused and returned.
+    let bogus = Extent {
+        token: 0xdead_0000,
+        capacity: 8,
+    };
+    extent = Extent::default();
+    assert_eq!(
+        c.grow_table_to(t, 8, &mut extent, |extent| {
+            *extent = bogus;
+            Ok(())
+        }),
+        Err(Error::BadBacking)
+    );
+    assert_eq!(extent, bogus);
+    // The out-slot must start empty: an extent already in it is never
+    // overwritten (it would leak), and the funder does not run.
+    let mut occupied = storage(16);
+    let before = occupied;
+    assert_eq!(
+        c.grow_table_to(t, 8, &mut occupied, |_| panic!("funded")),
+        Err(Error::InvalidArgument)
+    );
+    assert_eq!(occupied, before);
+    assert_eq!(c.backing_capacity(t), Ok(4));
+    assert_eq!(c.get(t, Fd(0)).unwrap().backing, BackingToken(7));
+    // A retired table funds nothing.
+    c.destroy_table(t, |_| {}).unwrap();
+    extent = Extent::default();
+    assert_eq!(
+        c.grow_table_to(t, 8, &mut extent, |_| panic!("funded")),
+        Err(Error::StaleTable)
+    );
+    assert_eq!(extent, Extent::default());
+}
+
+/// #3695 with live threads: every thread of a process meets the same
+/// `NeedsBacking` on its shared table. They take turns under the table's
+/// lock, so exactly one of them funds the growth and the rest find it done.
+#[cfg(not(feature = "loom"))]
+#[test]
+fn grow_table_to_racing_growers_fund_one_extent() {
+    use core::sync::atomic::AtomicUsize;
+    const THREADS: usize = 8;
+    let (core, arena) = core_with::<2>(8);
+    for round in 0..64 {
+        let c = core.bind(arena, Spin);
+        let t = c.create_table(4096, &mut storage(64)).unwrap();
+        let funded = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    let c = core.bind(arena, Spin);
+                    let mut extent = Extent::default();
+                    start.wait();
+                    c.grow_table_to(t, 65, &mut extent, |extent| {
+                        funded.fetch_add(1, Ordering::Relaxed);
+                        *extent = storage(128);
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(funded.load(Ordering::Relaxed), 1, "round {round}");
+        assert_eq!(c.backing_capacity(t), Ok(128));
+        c.destroy_table(t, |_| {}).unwrap();
+    }
+}
