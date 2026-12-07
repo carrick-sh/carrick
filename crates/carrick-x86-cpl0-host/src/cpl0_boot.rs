@@ -759,12 +759,6 @@ pub fn fixture_cpuid_with_tsc_hz(
     *entries = selected;
     Ok(())
 }
-/// The host's disposition of one Linux call forwarded by the shared guest.
-pub enum InitialSyscallDisposition {
-    Return(i64),
-    Refused(carrick_abi::LinuxErrno),
-    Exit(GuestExitStatus),
-}
 
 /// Physical services carry no guest Linux policy or host dispatch authority.
 /// Authenticated terminal outcome from a stopped production CPU.
@@ -875,24 +869,6 @@ pub fn initial_reservation_layout(
         external_address_bytes: 0,
         external_data_bytes: 0,
     })
-}
-
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub struct GuestExitStatus(u8);
-impl GuestExitStatus {
-    pub const fn from_linux_code(code: i32) -> Self {
-        Self(code as u8)
-    }
-
-    pub const fn code(self) -> i32 {
-        self.0 as i32
-    }
 }
 
 pub fn backing_identity(ids: &dyn PhysicalFrameInventory) -> Result<BackingIdentity, TrapError> {
