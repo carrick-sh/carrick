@@ -1,5 +1,5 @@
-# #3615: HostFsBackend copy-up stages its bytes in the upper and publishes
-# them with one rename, so a failed copy-up leaves the lower visible. New
+# #3615: HostFsBackend copy-up stages its bytes, mode, owner and times in
+# the upper and publishes them with one rename, so a failed copy-up leaves the lower visible. New
 # dual-ISA venue witnesses are bound below; this contract's expectations
 # and budgets are unchanged.
 # #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
@@ -82,6 +82,7 @@ vm_free = [
   "carrick-vmm-kvm::cpl0_entry::serial_host_root_legacy_namespace_syscalls_match_linux",
   "carrick-vmm-kvm::cpl0_entry::serial_host_fork_child_legacy_namespace_syscalls_use_canonical_owners",
   "carrick-kernel::dispatch::native_files::tests::{native_writable_open_copy_up_write_failure_keeps_complete_lower,native_hard_link_copy_up_write_failure_keeps_complete_lower,native_rename_copy_up_write_failure_keeps_complete_lower,native_x86_writable_open_copy_up_write_failure_keeps_complete_lower,native_x86_hard_link_copy_up_write_failure_keeps_complete_lower,native_x86_rename_copy_up_write_failure_keeps_complete_lower,native_writable_open_copy_up_sync_failure_keeps_complete_lower,native_x86_writable_open_copy_up_sync_failure_keeps_complete_lower} (#3615: a copy-up whose host write or fsync fails publishes nothing; the guest reads the complete lower under its name and st_ino, link/rename targets stay ENOENT, no staging file remains, the call answers ENOSPC/EIO)",
+  "carrick-kernel::dispatch::native_files::tests::{native_copy_up_owner_failure_keeps_complete_lower,native_x86_copy_up_owner_failure_keeps_complete_lower,native_copy_up_times_failure_keeps_complete_lower,native_x86_copy_up_times_failure_keeps_complete_lower} (#3615: the lower owner and times are applied to the staged copy before its rename; a failed chown or utimensat publishes nothing, the guest stats the lower owner, mtime and st_ino under the lower name, link/rename targets stay ENOENT, no staging file remains, the call answers EIO; the rerun publishes the lower owner and mtime)",
 ]
 
 [bindings.unresolved]
