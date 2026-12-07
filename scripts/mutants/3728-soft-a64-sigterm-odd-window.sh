@@ -11,7 +11,7 @@
 #      (`has_process_pending()` at hook entry, pre-entry and idle-exit sites
 #      only) would have seen it. The tally names the paths that made #3704's
 #      version fire 0 times.
-#   2. M1_RUNS (default 3) runs of the M1 mutant runner under the same load;
+#   2. M1_RUNS (default 5) runs of the M1 mutant runner under the same load;
 #      each must kill M1.
 #
 # Runs on Linux arm64 only (the soft-a64-dispatch workflow's host). Finds the
@@ -22,7 +22,7 @@ cd "$repo"
 logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
 runs=${RUNS:-20}
-m1_runs=${M1_RUNS:-3}
+m1_runs=${M1_RUNS:-5}
 export CARRICK_ALLOW_LOAD=1
 
 if [ -z "${CARRICK_A64_ELF:-}" ]; then

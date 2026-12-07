@@ -1576,13 +1576,17 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
 /// guest's handler (writing `T`), and exits 0.
 ///
 /// The hook forces the odd window on every publish boundary while armed
-/// (pre-entry, idle exit and syscall completion: `SoftSignalPublishSite`) and
-/// counts the one whose window already sees the SIGTERM pending, so the
-/// window lands on the publish that carries the signal whatever the timing.
-/// #3704's version forced it only at the two pre-entry boundaries and only
-/// when the signal was pending before the window, so a signal carried by the
-/// syscall-completion publish, or landing between that check and the
-/// publish, fired the window 0 times under load (#3728).
+/// (pre-entry, idle exit and syscall completion: `SoftSignalPublishSite`),
+/// so no publish can take the SIGTERM with the record bound before an entry
+/// boundary has published it inside the window. It counts the entry boundary
+/// (pre-entry or idle exit) whose window sees the SIGTERM pending. #3704's
+/// version left the syscall-completion publish unhooked; a population of 20
+/// runs under load showed that site carrying the SIGTERM in 11 (run
+/// 47722286898), with the record bound, so the window fired 0 times (#3728).
+/// A completion-site window alone is not the claim: the loop's next
+/// pre-entry publish would deliver the signal with or without the mark, so
+/// the hit must be an entry boundary, after which the guest re-enters the
+/// ring with nothing but `pending_host_work` to bring it back.
 ///
 /// Red when the `MarkPendingHostWorkAndEnter` block in
 /// `crates/carrick-softcpu-aarch64-host/src/runner.rs::publish_soft_host_signals`
@@ -1592,6 +1596,7 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root() {
+    use carrick_softcpu_aarch64_host::SoftSignalPublishSite;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     let _carrier_lock = lock_soft_carrier_test();
@@ -1691,7 +1696,7 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     #[allow(dead_code, reason = "read through Debug in the population tally")]
     #[derive(Debug)]
     struct OddWindowEvent {
-        site: carrick_softcpu_aarch64_host::SoftSignalPublishSite,
+        site: SoftSignalPublishSite,
         native_signal_owner: bool,
         pending_at_hook_entry: bool,
         pending_in_window: bool,
@@ -1737,13 +1742,12 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
         move |site, ctx, publish| {
             // Every publish boundary (pre-entry, idle exit, syscall
             // completion) passes through here. While armed, each one a native
-            // signal owner reaches runs inside a forced odd window, so the
-            // SIGTERM is published there whichever boundary carries it and
-            // whenever it lands: inside the window `zone_record()` is `None`,
-            // the producer has no ring target and cannot take the signal, so
-            // it stays pending for `entry_action` to see. The window counts
-            // as a hit only when the signal was already pending inside it,
-            // so the hit is the publish that carries the SIGTERM (#3728).
+            // signal owner reaches runs inside a forced odd window: there
+            // `zone_record()` is `None`, the producer has no ring target and
+            // cannot take the SIGTERM, so it stays pending however and
+            // whenever it lands, until an entry boundary (pre-entry or idle
+            // exit) publishes it inside the window. That window is the hit;
+            // it disarms the hook (#3728).
             let control = ctx.thread().control_slot();
             if !arm_in_hook.load(Ordering::Acquire) {
                 return publish();
@@ -1754,11 +1758,11 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
                 // SIGTERM so a miss names its path instead of a bare 0.
                 if pending_at_hook_entry {
                     events_in_hook.lock().unwrap().push(OddWindowEvent {
-                    site,
-                    native_signal_owner: false,
-                    pending_at_hook_entry,
-                    pending_in_window: false,
-                    pending_after_publish: false,
+                        site,
+                        native_signal_owner: false,
+                        pending_at_hook_entry,
+                        pending_in_window: false,
+                        pending_after_publish: false,
                     });
                 }
                 return publish();
@@ -1776,8 +1780,10 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
                 let result = publish();
                 let pending_after_publish = carrick_signal_linux::has_process_pending();
                 if pending_in_window {
-                    arm_in_hook.store(false, Ordering::Release);
-                    hits_in_hook.fetch_add(1, Ordering::AcqRel);
+                    if site != SoftSignalPublishSite::SyscallCompletion {
+                        arm_in_hook.store(false, Ordering::Release);
+                        hits_in_hook.fetch_add(1, Ordering::AcqRel);
+                    }
                     events_in_hook.lock().unwrap().push(OddWindowEvent {
                         site,
                         native_signal_owner: true,
@@ -1812,12 +1818,20 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     );
     let hit = events
         .iter()
-        .find(|event| event.pending_in_window)
-        .expect("the hit records its event");
+        .find(|event| {
+            event.pending_in_window && event.site != SoftSignalPublishSite::SyscallCompletion
+        })
+        .expect("the hit records its entry-boundary event");
     assert!(
-        hit.pending_after_publish,
-        "a publish inside the odd window has no ring target and must leave the SIGTERM pending: {hit:?}"
+        hit.native_signal_owner,
+        "the hit is a native-owner window: {hit:?}"
     );
+    for event in events.iter().filter(|event| event.pending_in_window) {
+        assert!(
+            event.pending_after_publish,
+            "a publish inside the odd window has no ring target and must leave the SIGTERM pending: {event:?}"
+        );
+    }
     let run = run_res.expect(
         "ring-bound root must receive host SIGTERM after an odd zone_record seqlock window",
     );

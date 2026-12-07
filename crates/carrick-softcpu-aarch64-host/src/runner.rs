@@ -2017,9 +2017,11 @@ where
     ) -> Result<(), String>,
 {
     if context.thread().control_slot().native_signal_owner() {
-        signal_publish_hook(SoftSignalPublishSite::SyscallCompletion, context, &mut || {
-            publish_soft_host_signals(engine, dispatcher, context, external_signals)
-        })?;
+        signal_publish_hook(
+            SoftSignalPublishSite::SyscallCompletion,
+            context,
+            &mut || publish_soft_host_signals(engine, dispatcher, context, external_signals),
+        )?;
         return engine
             .complete_native_signal_return(value, true)
             .map_err(|e| e.to_string());
