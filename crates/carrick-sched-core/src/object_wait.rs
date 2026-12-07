@@ -1724,38 +1724,77 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
     /// again, and its next switch-in resumes the saved context exactly as a
     /// preempted thread's does.
     ///
-    /// The record must be `OnCpu`, own an operation, and have no wait
-    /// registration and no service park (a service's link is its own). A
-    /// false recheck, a moved epoch or a host request that won `OnCpu`
-    /// returns it unchanged to its running owner.
-    pub fn park_running_retained_rechecked(
+    /// `running` is the scheduler's proof that the record is its slot's
+    /// committed current thread ([`crate::ZoneTables::running_record`]); a
+    /// switch-in that still owes its consumed wake has none, and parks
+    /// through [`Self::park_retained_rechecked`] with its `SwitchedIn`
+    /// instead. The proof is checked again under this queue's guard: it must
+    /// be this zone's, name the record's live incarnation and the exact
+    /// `OnCpu` claim it was issued for, and the slot word must be the plain
+    /// record. The record must own an operation and have no wait
+    /// registration, no service park (a service's link is its own) and no
+    /// retained wait already. Success consumes the proof and frees the slot.
+    /// A refusal, a false recheck, a moved epoch or a host request that won
+    /// `OnCpu` returns the proof with the record exactly as it was.
+    ///
+    /// The proof cannot be forged, and a raw record id is not accepted:
+    /// ```compile_fail,E0308
+    /// use carrick_sched_core::object_wait::{ObjectWaitGuard, ObjectWaitSnapshot};
+    /// use carrick_sched_core::RecordId;
+    /// fn bypass(guard: &ObjectWaitGuard<'_>, snapshot: ObjectWaitSnapshot, record: RecordId) {
+    ///     let _ = guard.park_running_retained_rechecked(snapshot, record, || true);
+    /// }
+    /// ```
+    /// ```compile_fail,E0451
+    /// use carrick_sched_core::{RecordRef, RunningRecord, SlotId, ThreadCtx, ZoneTables};
+    /// fn forge(zone: &ZoneTables, record: RecordRef, slot: SlotId) -> RunningRecord<'_, ThreadCtx> {
+    ///     RunningRecord { zone, record, slot, seq: 1 }
+    /// }
+    /// ```
+    pub fn park_running_retained_rechecked<'r>(
         &self,
         snapshot: ObjectWaitSnapshot,
-        record: RecordId,
+        running: crate::RunningRecord<'r, C>,
         still_blocked: impl FnOnce() -> bool,
-    ) -> Result<(), ObjectWaitError> {
-        if snapshot.key != self.key {
-            return Err(ObjectWaitError::Stale);
+    ) -> Result<(), (ObjectWaitError, crate::RunningRecord<'r, C>)> {
+        if !core::ptr::eq(running.zone, self.zone) || snapshot.key != self.key {
+            return Err((ObjectWaitError::Stale, running));
         }
         if snapshot.epoch != self.queue().epoch.load(Ordering::Relaxed) {
-            return Err(ObjectWaitError::Changed);
+            return Err((ObjectWaitError::Changed, running));
         }
+        let record = running.record.id;
+        let slot = running.slot;
         let rec = self.zone.record(record);
         let observed = rec.claim();
-        let crate::Claim::OnCpu { slot, .. } = observed else {
-            return Err(ObjectWaitError::Occupied);
-        };
+        if self.zone.record_ref(record) != running.record {
+            return Err((ObjectWaitError::Stale, running));
+        }
+        // A host request (`OnCpuRequested`) closes the park, as it closes
+        // every other one; a claim of another park number is not the one
+        // the proof was issued for.
+        if observed
+            != (crate::Claim::OnCpu {
+                slot,
+                seq: running.seq,
+            })
+        {
+            return Err((ObjectWaitError::Occupied, running));
+        }
         if !rec.has_object_operation()
-            || rec.service_parked()
+            || rec.object.expired.load(Ordering::Relaxed) & (SERVICE_PARK | RETAINED_WAIT) != 0
             || rec.object.queue.load(Ordering::Relaxed) != 0
             || rec.entry_count() != 0
-            || self.zone.slot(slot).current() != Some(record)
+            || self.zone.slot(slot).current.load(Ordering::Acquire) != record.raw()
         {
-            return Err(ObjectWaitError::Occupied);
+            return Err((ObjectWaitError::Occupied, running));
         }
-        rec.object
+        // The link's generation word is this queue's while the link is
+        // borrowed; a closed park puts the owner's back.
+        let owner_generation = rec
+            .object
             .generation
-            .store(self.key.generation, Ordering::Relaxed);
+            .swap(self.key.generation, Ordering::Relaxed);
         rec.object
             .expired
             .fetch_or(RETAINED_WAIT, Ordering::Relaxed);
@@ -1781,16 +1820,29 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
             service_link: false,
             service_continuation: 0,
         };
-        if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
-            return Err(ObjectWaitError::Changed);
-        }
-        if !self
-            .zone
-            .publish_running_retained_park(record, self.zone.next_seq(record), observed)
-        {
-            return Err(ObjectWaitError::Occupied);
+        let closed =
+            if !still_blocked() || snapshot.epoch != self.queue().epoch.load(Ordering::SeqCst) {
+                Some(ObjectWaitError::Changed)
+            } else if !self.zone.publish_running_retained_park(
+                record,
+                self.zone.next_seq(record),
+                observed,
+            ) {
+                Some(ObjectWaitError::Occupied)
+            } else {
+                None
+            };
+        if let Some(error) = closed {
+            drop(rollback);
+            rec.object
+                .generation
+                .store(owner_generation, Ordering::Relaxed);
+            return Err((error, running));
         }
         rollback.armed = false;
+        // The proof is spent: the record is parked and its slot is free
+        // before any waker can see the link.
+        self.zone.clear_retained_switch_in(slot, record.raw());
         Ok(())
     }
 
@@ -2037,10 +2089,13 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
         let rec = self.zone.live(record)?;
         // A service park owns the record's link (the model's link owner), so
         // an owner-operation wake never matches it, even on the service's
-        // own queue with the owner's operation installed.
+        // own queue with the owner's operation installed. A retained wait
+        // borrows the link the same way (#3694): the operation's own wait
+        // already ended, and only the link's release ends this park.
         if rec.object.queue.load(Ordering::Acquire) != self.key.index
             || rec.object.generation.load(Ordering::Relaxed) != self.key.generation
             || rec.service_parked()
+            || rec.object.retained_wait()
             || rec.installed_identity() != Some(operation)
         {
             return None;
@@ -7394,6 +7449,218 @@ mod host_tests {
     /// consumes its installed object operation must preserve `Signal` and
     /// `Timeout` (with `service_parked() == false`), while still resetting a
     /// plain `Woken` handback without an installed object operation to `Resumed`.
+    /// A committed running record on `SLOT` that owns an adapter operation,
+    /// and a bound queue (another record's service queue) to wait on.
+    fn running_owner(zone: &ZoneTables, tid: u64) -> (RecordId, ObjectWaitKey) {
+        let record = allocate(zone, tid);
+        assert!(zone.mark_native_owned(record));
+        assert!(
+            zone.requeue_preempted(SLOT, record, &OwedPasses::new())
+                .is_queued()
+        );
+        assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(record));
+        // SAFETY: the test lane runs this exact record.
+        unsafe {
+            zone.record(record).restore_object_operation(
+                OperationToken::new(0x4000_0051, 0x8000_0000_0000_0007).unwrap(),
+            )
+        }
+        .unwrap();
+        let other = allocate(zone, tid + 1);
+        let key = ObjectWaitKey::native_service(zone.record_ref(other)).unwrap();
+        zone.bind_object_wait(key, &SpinForever, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        (record, key)
+    }
+
+    /// Every word a refused park must leave alone.
+    fn park_words(zone: &ZoneTables, record: RecordId) -> (Claim, u32, u32, u64, u64, u32, u32) {
+        let rec = zone.record(record);
+        (
+            rec.claim(),
+            rec.object.queue.load(Ordering::Relaxed),
+            rec.object.expired.load(Ordering::Relaxed),
+            rec.object.generation.load(Ordering::Relaxed),
+            rec.object.operation.load(Ordering::Relaxed),
+            rec.raw_handback(),
+            zone.slot(SLOT).current.load(Ordering::Relaxed),
+        )
+    }
+
+    /// #3720 review P0-1: the running-record proof is checked again under
+    /// the queue guard. Each stale or foreign proof, and each record state
+    /// the borrowed link may not enter, is refused with the proof returned
+    /// and the record, the queue and the slot word unchanged.
+    #[test]
+    fn running_retained_park_refuses_every_stale_proof_and_occupied_record_unchanged() {
+        #[derive(Clone, Copy, Debug)]
+        enum Bad {
+            ForeignZone,
+            StaleIncarnation,
+            StalePark,
+            UncommittedWake,
+            HostRequested,
+            NoOperation,
+            RetainedAlready,
+            ServiceParked,
+        }
+        let complete = |owned: OwnedObjectWakeEffects<'_, crate::ThreadCtx>| {
+            let _ = owned.into_parts();
+        };
+        for bad in [
+            Bad::ForeignZone,
+            Bad::StaleIncarnation,
+            Bad::StalePark,
+            Bad::UncommittedWake,
+            Bad::HostRequested,
+            Bad::NoOperation,
+            Bad::RetainedAlready,
+            Bad::ServiceParked,
+        ] {
+            let zone = fixture(true);
+            let foreign = fixture(true);
+            let (record, key) = running_owner(&zone, 0x4000_0611);
+            let (foreign_record, _) = running_owner(&foreign, 0x4000_0611);
+            assert_eq!(record, foreign_record);
+            let rec = zone.record(record);
+            let mut running = zone.running_record(SLOT, record).unwrap();
+            let expected = match bad {
+                Bad::ForeignZone => {
+                    running = foreign.running_record(SLOT, foreign_record).unwrap();
+                    ObjectWaitError::Stale
+                }
+                Bad::StaleIncarnation => {
+                    running.record.incarnation = running.record.incarnation.wrapping_add(1);
+                    ObjectWaitError::Stale
+                }
+                Bad::StalePark => {
+                    // The proof's park ended: the record was preempted and
+                    // switched in again under the same slot.
+                    let seq = zone.next_seq(record);
+                    let Claim::OnCpu { slot, seq: old } = rec.claim() else {
+                        panic!()
+                    };
+                    assert_ne!(seq, old);
+                    assert!(rec.cas(Claim::OnCpu { slot, seq: old }, Claim::OnCpu { slot, seq }));
+                    ObjectWaitError::Occupied
+                }
+                Bad::UncommittedWake => {
+                    // The slot word of a switch-in that still owes its wake.
+                    zone.slot(SLOT)
+                        .current
+                        .store(record.raw() | crate::SWITCHED_WAKE, Ordering::Release);
+                    ObjectWaitError::Occupied
+                }
+                Bad::HostRequested => {
+                    assert!(matches!(
+                        zone.claim_for_host(
+                            zone.record_ref(record),
+                            None,
+                            Handback::Control,
+                            &SpinForever,
+                            &complete,
+                            &OwedPasses::new()
+                        ),
+                        HostClaim::El1Held { slot } if slot == SLOT
+                    ));
+                    ObjectWaitError::Occupied
+                }
+                Bad::NoOperation => {
+                    // SAFETY: the test lane runs this exact record.
+                    assert!(unsafe { rec.take_object_operation() }.is_some());
+                    ObjectWaitError::Occupied
+                }
+                Bad::RetainedAlready => {
+                    rec.object
+                        .expired
+                        .fetch_or(RETAINED_WAIT, Ordering::Relaxed);
+                    ObjectWaitError::Occupied
+                }
+                Bad::ServiceParked => {
+                    rec.object.expired.fetch_or(SERVICE_PARK, Ordering::Relaxed);
+                    ObjectWaitError::Occupied
+                }
+            };
+            let before = park_words(&zone, record);
+            let queue = zone.object_wait(key, &SpinForever, &complete).unwrap();
+            let refused = queue.park_running_retained_rechecked(queue.snapshot(), running, || true);
+            let Err((error, _proof)) = refused else {
+                panic!("{bad:?}: the borrowed-link park admitted the record");
+            };
+            assert_eq!(error, expected, "{bad:?}");
+            assert_eq!(park_words(&zone, record), before, "{bad:?}");
+            assert_eq!(queue.queue().head.load(Ordering::Relaxed), NIL, "{bad:?}");
+            assert_eq!(queue.queue().tail.load(Ordering::Relaxed), NIL, "{bad:?}");
+        }
+
+        // The control: a live proof parks, the slot is free and the proof is
+        // spent; the queue's release makes the record runnable again.
+        let zone = fixture(true);
+        let (record, key) = running_owner(&zone, 0x4000_0611);
+        let running = zone.running_record(SLOT, record).unwrap();
+        {
+            let queue = zone.object_wait(key, &SpinForever, &complete).unwrap();
+            assert!(
+                queue
+                    .park_running_retained_rechecked(queue.snapshot(), running, || true)
+                    .is_ok()
+            );
+            assert_eq!(queue.queue().head.load(Ordering::Relaxed), record.raw());
+        }
+        assert!(matches!(zone.record(record).claim(), Claim::Parked { .. }));
+        assert!(zone.record(record).object.retained_wait());
+        assert_eq!(zone.slot(SLOT).current(), None);
+        assert!(zone.running_record(SLOT, record).is_none());
+    }
+
+    /// #3720 review P0-4 (1): a host request that wins `OnCpu` inside the
+    /// park's window closes it, and the owner's handback is what it was.
+    /// The switch-in of a running record normally leaves `Resumed` there,
+    /// which the park's own `Resumed` would hide, so this row stores the
+    /// handback a control claim leaves (`Control`) before the park.
+    #[test]
+    fn running_retained_park_closed_by_a_host_request_restores_the_handback() {
+        let complete = |owned: OwnedObjectWakeEffects<'_, crate::ThreadCtx>| {
+            let _ = owned.into_parts();
+        };
+        let zone = fixture(true);
+        let (record, key) = running_owner(&zone, 0x4000_0621);
+        let rec = zone.record(record);
+        assert_eq!(
+            rec.store_owner_wake(Handback::Control, None),
+            crate::OwnerWake::Written
+        );
+        let before = park_words(&zone, record);
+        let running = zone.running_record(SLOT, record).unwrap();
+        let queue = zone.object_wait(key, &SpinForever, &complete).unwrap();
+        let refused = queue.park_running_retained_rechecked(queue.snapshot(), running, || {
+            assert!(matches!(
+                zone.claim_for_host(
+                    zone.record_ref(record),
+                    None,
+                    Handback::Signal,
+                    &SpinForever,
+                    &complete,
+                    &OwedPasses::new()
+                ),
+                HostClaim::El1Held { slot } if slot == SLOT
+            ));
+            true
+        });
+        assert!(matches!(refused, Err((ObjectWaitError::Occupied, _))));
+        let after = park_words(&zone, record);
+        assert!(matches!(after.0, Claim::OnCpuRequested { slot, .. } if slot == SLOT));
+        assert_eq!(
+            (after.1, after.2, after.3, after.4, after.5, after.6),
+            (before.1, before.2, before.3, before.4, before.5, before.6),
+            "the closed park did not return the record unchanged"
+        );
+        assert_eq!(rec.raw_handback(), Handback::Control as u32);
+        assert_eq!(queue.queue().head.load(Ordering::Relaxed), NIL);
+    }
+
     #[test]
     fn requeue_preempted_preserves_signal_and_timeout_while_object_operation_is_installed() {
         for kind in [Handback::Signal, Handback::Timeout] {
