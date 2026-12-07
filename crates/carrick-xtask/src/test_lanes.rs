@@ -1570,6 +1570,12 @@ pub fn run(
                 source,
             })?;
             errors.extend(coverage_errors(root, &text, &targets));
+            let package_features =
+                crate::justfile_features::package_features_from_metadata(&metadata);
+            errors.extend(crate::justfile_features::feature_errors(
+                &text,
+                &package_features,
+            ));
             let linux_libs = linux_only_libs(&metadata);
             errors.extend(linux_lib_errors(
                 root,
@@ -2566,6 +2572,92 @@ _test-unit-workspace:
         assert_eq!(
             resolve(&in_test_lanes).1,
             vec!["demo: test-lanes names `lib`, which is not a test target of the package"]
+        );
+    }
+
+    #[test]
+    fn check_rejects_nonexistent_justfile_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("carrick-cli/src")).unwrap();
+        std::fs::write(
+            root.join("carrick-cli/Cargo.toml"),
+            "[package]\nname = \"carrick-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\nplatform-linux = []\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("carrick-cli/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"carrick-cli\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join("conformance-contracts/contracts")).unwrap();
+        std::fs::write(root.join(".github/workflows/ci.yml"), "jobs: {}\n").unwrap();
+        let mut lock_cmd = Command::new("cargo");
+        crate::test_cargo_env::clean_cargo_env(&mut lock_cmd);
+        let lock = lock_cmd
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            lock.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+        let good_justfile = r#"_platform_crates:
+    @true
+
+test:
+    x test-lanes args --lane host
+
+test-kvm:
+    x test-lanes args --lane kvm
+
+test-soft-x86:
+    x test-lanes args --lane soft-x86
+
+test-soft-a64-runtime:
+    x test-lanes args --lane soft-a64
+    runtime_features="platform-linux"
+    cargo test -p carrick-cli --no-default-features --features "$runtime_features" --lib
+"#;
+        std::fs::write(root.join("justfile"), good_justfile).unwrap();
+        let mut out = Vec::new();
+        run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut out,
+        )
+        .expect("valid justfile feature must pass test-lanes check");
+
+        let bad_justfile = good_justfile.replace(
+            "runtime_features=\"platform-linux\"",
+            "runtime_features=\"platform-linux,kvm-pool-test-control\"",
+        );
+        std::fs::write(root.join("justfile"), bad_justfile).unwrap();
+        let err = run(
+            root,
+            TestLanesArgs {
+                metadata: None,
+                action: TestLanesAction::Check {
+                    justfile: PathBuf::from("justfile"),
+                },
+            },
+            &mut out,
+        )
+        .expect_err("nonexistent justfile feature must fail test-lanes check");
+        assert!(
+            err.to_string().contains("kvm-pool-test-control")
+                && err.to_string().contains("carrick-cli"),
+            "unexpected error: {err}"
         );
     }
 }
