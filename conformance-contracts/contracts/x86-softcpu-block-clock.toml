@@ -12,6 +12,7 @@ rationale = "Every soft vCPU of a machine reads one counter: host monotonic time
 
 [bindings]
 vm_free = [
+  "carrick-softcpu-x86::softcpu_apic_timer::a_counter_read_is_never_below_a_siblings_earlier_read",
   "carrick-softcpu-x86::softcpu_apic_timer::chained_launch_keeps_the_shared_floor_inside_the_registry_budgets",
   "carrick-softcpu-x86::softcpu_apic_timer::counter_read_inside_a_chain_includes_the_blocks_the_chain_retired",
   "carrick-softcpu-x86::softcpu_apic_timer::guest_tsc_reads_stay_monotonic_across_two_running_vcpus",
