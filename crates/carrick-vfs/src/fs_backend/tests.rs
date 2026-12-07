@@ -4063,3 +4063,120 @@ fn host_metadata_setters_answer_the_host_errno() {
         assert_eq!(call(), Ok(()), "{step:?} without the fault");
     }
 }
+
+/// Make `dir` non-writable for the test's lifetime, restoring it on drop so
+/// the temporary directory can be removed.
+struct ReadOnlyDir<'a>(&'a std::path::Path);
+
+impl<'a> ReadOnlyDir<'a> {
+    fn new(dir: &'a std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for ReadOnlyDir<'_> {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// #3748 fix round: on an upper whose ROOT the host will not let Carrick
+/// stamp (a host `/` mounted by an unprivileged carrier, here a 0o555
+/// root), the guest's chmod, chown and owner-carrying copy-up answer only
+/// their own host calls: they succeed, and every later reader (this
+/// backend, and a fresh attach of the same upper in a new cohort) reads the
+/// guest mode and owner back instead of trusting the unstampable root's
+/// missing marker.
+#[test]
+fn unstampable_root_keeps_guest_metadata_writes_and_their_read_back() {
+    if unsafe { libc::geteuid() } == 0 {
+        // Root bypasses the directory permission this witness relies on.
+        return;
+    }
+    let upper = tempfile::tempdir().unwrap();
+    let backend = HostFsBackend::attach(upper.path(), std::sync::Arc::default()).unwrap();
+    backend.make_dir("/d").unwrap();
+    backend.create_file("/d/f").unwrap();
+    // Create the copy-up work directory while the root is still writable.
+    let plain = CopyUpMetadata {
+        mode: 0o644,
+        owner: None,
+        times: None,
+    };
+    backend
+        .create_file_from_rootfs("/d/warm", std::sync::Arc::from(&b"w"[..]), plain)
+        .unwrap();
+    let _read_only = ReadOnlyDir::new(upper.path());
+
+    let uid = NsUid::new(0x8001_2345);
+    let gid = NsGid::new(0x4000_0007);
+    assert_eq!(backend.set_owner("/d/f", Some(uid), Some(gid)), Ok(()));
+    assert_eq!(backend.set_mode("/d/f", 0o444), Ok(()));
+    let owned = CopyUpMetadata {
+        mode: 0o440,
+        owner: Some((NsUid::new(0x8000_0101), NsGid::new(0x4000_0202))),
+        times: None,
+    };
+    assert_eq!(
+        backend.create_file_from_rootfs("/d/c", std::sync::Arc::from(&b"abc"[..]), owned),
+        Ok(())
+    );
+
+    let fresh = HostFsBackend::attach(upper.path(), std::sync::Arc::default()).unwrap();
+    for (who, reader) in [("writer", &backend), ("fresh cohort", &fresh)] {
+        assert!(
+            !reader.serves_plain_metadata(),
+            "{who}: an unstampable root's absent marker proves nothing"
+        );
+        let st = reader.real_stat("/d/f", false).unwrap();
+        assert_eq!(
+            (st.uid, st.gid, st.mode & 0o7777),
+            (uid, gid, 0o444),
+            "{who}"
+        );
+        let st = reader.real_stat("/d/c", false).unwrap();
+        assert_eq!(
+            (st.uid, st.gid, st.mode & 0o7777),
+            (NsUid::new(0x8000_0101), NsGid::new(0x4000_0202), 0o440),
+            "{who}"
+        );
+    }
+}
+
+/// #3748 fix round: a refused root-marker stamp on a root that LOOKS
+/// stampable (a transient host error, failed at the real `fsetxattr`) is
+/// recorded in the cohort's shared unavailable set: the guest's chown still
+/// succeeds, and a sibling of the same cohort (a host-fork child shares the
+/// coherence page) reads the marker as unknown instead of serving plain
+/// host metadata over the uid xattr the chown wrote.
+#[test]
+fn refused_root_marker_stamp_keeps_the_cohort_reading_guest_metadata() {
+    use host::test_copy_up_fault::{self, Step};
+    let upper = tempfile::tempdir().unwrap();
+    let backend = HostFsBackend::attach(upper.path(), std::sync::Arc::default()).unwrap();
+    backend.create_file("/f").unwrap();
+    let sibling = HostFsBackend::attach(upper.path(), backend.coherence.clone()).unwrap();
+    assert!(sibling.serves_plain_metadata(), "fresh upper is plain");
+
+    let uid = NsUid::new(0x8001_2345);
+    test_copy_up_fault::fail_next(Step::MetaRootMarker, libc::EIO);
+    let result = backend.set_owner("/f", Some(uid), None);
+    assert!(
+        !test_copy_up_fault::armed(),
+        "set_owner never reached the root-marker stamp"
+    );
+    test_copy_up_fault::disarm();
+    assert_eq!(result, Ok(()), "the marker is Carrick's, not the guest's");
+    assert!(
+        !sibling.serves_plain_metadata(),
+        "a sibling must not trust the marker the host refused"
+    );
+    assert_eq!(
+        sibling.real_stat("/f", false).unwrap().uid,
+        uid,
+        "the sibling reads the chown back"
+    );
+}

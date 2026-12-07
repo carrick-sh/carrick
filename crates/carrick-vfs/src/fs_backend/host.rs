@@ -2993,8 +2993,14 @@ impl HostFsBackend {
     /// both [`FsBackend::may_have_fifo_nodes`] ([`CARRICK_HAS_FIFO_XATTR`]) and
     /// [`FsBackend::dir_has_overlay_interference`]
     /// ([`CARRICK_HAS_MARKER_NODES_XATTR`]).
-    fn root_marker_xattr(&self, name: &[u8]) -> RootMarker {
+    fn root_marker_xattr(&self, marker: RootMarkerName) -> RootMarker {
         use std::os::fd::AsRawFd;
+        // A marker some process could not stamp proves nothing by its
+        // absence: entries may carry state the marker was meant to announce.
+        if self.coherence.unavailable_root_markers() & marker.bit() != 0 {
+            return RootMarker::Unknown;
+        }
+        let name = marker.xattr();
         let Some(fd) = self.root_meta_fd() else {
             return RootMarker::Unknown;
         };
@@ -3011,7 +3017,14 @@ impl HostFsBackend {
         if n >= 0 {
             return RootMarker::Present;
         }
-        if std::io::Error::last_os_error().raw_os_error() == Some(XATTR_ABSENT_ERRNO) {
+        if std::io::Error::last_os_error().raw_os_error() != Some(XATTR_ABSENT_ERRNO) {
+            return RootMarker::Unknown;
+        }
+        // An absent marker proves "none" only on a root its stamp can reach.
+        // A root this process cannot write (a host `/`, a read-only mount)
+        // refused every earlier stamp too, in any cohort — including a
+        // previous run or a re-attach that never saw the unavailable set.
+        if root_marker_stampable(fd.as_raw_fd()) {
             RootMarker::Absent
         } else {
             RootMarker::Unknown
@@ -3020,29 +3033,35 @@ impl HostFsBackend {
 
     /// Stamp a durable marker xattr on the sandbox root. Called BEFORE the
     /// node that motivates it exists, so no process can ever observe the node
-    /// while the corresponding query still answers "none".
-    fn stamp_root_marker(&self, name: &[u8], seen: &std::sync::atomic::AtomicBool) {
-        let _ = self.try_stamp_root_marker(name, seen);
-    }
-
-    /// [`Self::stamp_root_marker`], answering the host errno when the marker
-    /// could not be written: a guest-metadata write must not proceed past a
-    /// marker that readers would not see.
-    fn try_stamp_root_marker(
+    /// while the corresponding query still answers "none". A refused stamp is
+    /// recorded as unavailable (see [`RootMarkerStamp`]) BEFORE the
+    /// generation bump, so every reader's cached absent reading is re-read
+    /// into [`RootMarker::Unknown`].
+    fn stamp_root_marker(
         &self,
-        name: &[u8],
+        marker: RootMarkerName,
         seen: &std::sync::atomic::AtomicBool,
-    ) -> Result<(), i32> {
+    ) -> RootMarkerStamp {
         use std::os::fd::AsRawFd;
         let result = match self.root_meta_fd() {
-            Some(fd) => try_fset_u32_xattr(Some(&self.coherence), fd.as_raw_fd(), name, 1),
-            None => Ok(()),
+            Some(fd) => {
+                try_fset_u32_xattr(Some(&self.coherence), fd.as_raw_fd(), marker.xattr(), 1)
+            }
+            None => Err(carrick_portable::errno()),
+        };
+        let stamp = match result {
+            Ok(()) => RootMarkerStamp::Durable,
+            Err(host_errno) => {
+                self.coherence.note_root_marker_unavailable(marker.bit());
+                RootMarkerStamp::Unavailable { host_errno }
+            }
         };
         seen.store(true, std::sync::atomic::Ordering::Relaxed);
-        // After the xattr is durable: every process's cached ABSENT reading of
-        // any root marker is now stale (see `current_marker_generation`).
+        // After the xattr is durable (or its unavailability recorded): every
+        // process's cached ABSENT reading of any root marker is now stale (see
+        // `current_marker_generation`).
         self.coherence.bump_marker_generation();
-        result
+        stamp
     }
 
     /// Record that entries under this root MAY carry guest metadata xattrs
@@ -3061,7 +3080,7 @@ impl HostFsBackend {
     /// `create_fifo` BEFORE the node exists, so no process can ever observe a
     /// FIFO while `may_have_fifo_nodes` still answers false.
     fn stamp_fifo_marker(&self) {
-        self.stamp_root_marker(CARRICK_HAS_FIFO_XATTR, &self.fifo_seen);
+        self.stamp_root_marker(RootMarkerName::Fifo, &self.fifo_seen);
     }
 
     /// Stamp the durable marker-node marker (socket/device marker files whose
@@ -3069,7 +3088,7 @@ impl HostFsBackend {
     /// `create_socket`/`create_device` BEFORE the node exists, so no process
     /// can stream a directory while a marker node is observable in it.
     fn stamp_marker_node_marker(&self) {
-        self.stamp_root_marker(CARRICK_HAS_MARKER_NODES_XATTR, &self.marker_seen);
+        self.stamp_root_marker(RootMarkerName::MarkerNodes, &self.marker_seen);
     }
 
     pub(crate) fn has_marker_nodes(&self) -> bool {
@@ -3081,7 +3100,7 @@ impl HostFsBackend {
         if self.marker_absent_gen.load(Relaxed) == now {
             return false;
         }
-        match self.root_marker_xattr(CARRICK_HAS_MARKER_NODES_XATTR) {
+        match self.root_marker_xattr(RootMarkerName::MarkerNodes) {
             RootMarker::Present => {
                 self.marker_seen.store(true, Relaxed);
                 true
@@ -3125,7 +3144,7 @@ impl HostFsBackend {
         if self.whiteout_absent_gen.load(Relaxed) == now {
             return false;
         }
-        match self.root_marker_xattr(CARRICK_HAS_WHITEOUTS_XATTR) {
+        match self.root_marker_xattr(RootMarkerName::Whiteouts) {
             RootMarker::Present => {
                 self.whiteout_seen.store(true, Relaxed);
                 true
@@ -3150,7 +3169,7 @@ impl HostFsBackend {
         if self.symlink_absent_gen.load(Relaxed) == now {
             return false;
         }
-        match self.root_marker_xattr(CARRICK_HAS_SYMLINKS_XATTR) {
+        match self.root_marker_xattr(RootMarkerName::Symlinks) {
             RootMarker::Present => {
                 self.symlink_seen.store(true, Relaxed);
                 true
@@ -3271,7 +3290,7 @@ impl HostFsBackend {
         use std::os::unix::ffi::OsStrExt as _;
         let marker = host_whiteout_sidecar_rel(normalized).ok_or(BackendError::Invalid)?;
         let leaf = normalized.file_name().ok_or(BackendError::Invalid)?;
-        self.stamp_root_marker(CARRICK_HAS_WHITEOUTS_XATTR, &self.whiteout_seen);
+        self.stamp_root_marker(RootMarkerName::Whiteouts, &self.whiteout_seen);
         let parent_fd = self
             .ensure_parent_dirs(&marker)
             .map_err(|_| BackendError::Io)?;
@@ -3746,7 +3765,7 @@ impl HostFsBackend {
             // whether any exist, re-arming the metadata-xattr root marker the
             // scratch-root clone cannot carry.
             if seed.cache_has_mode_xattrs {
-                self.stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen);
+                self.stamp_root_marker(RootMarkerName::MetaXattrs, &self.meta_xattr_seen);
             }
             return Ok(crate::rootfs::ExtractStats::default());
         }
@@ -3755,7 +3774,7 @@ impl HostFsBackend {
         self.coherence.bump_meta_generation();
         let stats = stats?;
         if stats.mode_xattrs > 0 {
-            self.stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen);
+            self.stamp_root_marker(RootMarkerName::MetaXattrs, &self.meta_xattr_seen);
         }
         Ok(stats)
     }
@@ -4150,6 +4169,65 @@ enum RootMarker {
     Present,
     Absent,
     Unknown,
+}
+
+/// Whether a root-marker `fsetxattr` on the directory `fd` can succeed for
+/// this process: the directory is writable to the effective ids (which also
+/// answers a read-only mount) and, when sticky, owned by them. A conservative
+/// reading: `false` only costs the per-entry metadata probe.
+fn root_marker_stampable(fd: std::os::fd::RawFd) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open directory; `st` is a valid out-pointer.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return false;
+    }
+    // SAFETY: `fd` is an open directory and the path is NUL-terminated.
+    if unsafe { libc::faccessat(fd, c".".as_ptr(), libc::W_OK, libc::AT_EACCESS) } != 0 {
+        return false;
+    }
+    let euid = unsafe { libc::geteuid() };
+    (st.st_mode as u32) & (libc::S_ISVTX as u32) == 0 || euid == 0 || st.st_uid == euid
+}
+
+/// The durable sandbox-root markers, one bit each in the cohort's
+/// unavailable-marker set ([`crate::fs_resolve_cache::FsCacheCoherence::unavailable_root_markers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootMarkerName {
+    Fifo,
+    MarkerNodes,
+    MetaXattrs,
+    Whiteouts,
+    Symlinks,
+}
+
+impl RootMarkerName {
+    fn xattr(self) -> &'static [u8] {
+        match self {
+            Self::Fifo => CARRICK_HAS_FIFO_XATTR,
+            Self::MarkerNodes => CARRICK_HAS_MARKER_NODES_XATTR,
+            Self::MetaXattrs => CARRICK_HAS_META_XATTRS_XATTR,
+            Self::Whiteouts => CARRICK_HAS_WHITEOUTS_XATTR,
+            Self::Symlinks => CARRICK_HAS_SYMLINKS_XATTR,
+        }
+    }
+
+    pub(crate) fn bit(self) -> u64 {
+        1 << (self as u32)
+    }
+}
+
+/// What a root-marker stamp achieved. The marker is Carrick's own
+/// bookkeeping, never a guest request, so a refusal is not the guest's
+/// errno: it is recorded as [`RootMarkerStamp::Unavailable`] in the cohort's
+/// shared unavailable-marker set, every reader then reads the marker as
+/// [`RootMarker::Unknown`] and fails closed, and the guest operation that
+/// motivated the stamp answers only its own host call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootMarkerStamp {
+    /// The marker xattr is on the root.
+    Durable,
+    /// The host refused the marker with this host errno; readers fail closed.
+    Unavailable { host_errno: i32 },
 }
 #[allow(dead_code)]
 pub(crate) const CARRICK_UID_XATTR_NAME: &str = "user.carrick.uid";
@@ -5296,7 +5374,7 @@ impl FsBackend for HostFsBackend {
         if self.fifo_absent_gen.load(Relaxed) == now {
             return false;
         }
-        match self.root_marker_xattr(CARRICK_HAS_FIFO_XATTR) {
+        match self.root_marker_xattr(RootMarkerName::Fifo) {
             RootMarker::Present => {
                 self.fifo_seen.store(true, Relaxed);
                 true
@@ -5322,7 +5400,7 @@ impl FsBackend for HostFsBackend {
         }
         let now = self.coherence.current_marker_generation();
         let meta_absent = self.meta_xattr_absent_gen.load(Relaxed) == now
-            || match self.root_marker_xattr(CARRICK_HAS_META_XATTRS_XATTR) {
+            || match self.root_marker_xattr(RootMarkerName::MetaXattrs) {
                 RootMarker::Present => {
                     self.meta_xattr_seen.store(true, Relaxed);
                     return false;
@@ -5337,7 +5415,7 @@ impl FsBackend for HostFsBackend {
     }
 
     fn note_meta_xattr_written(&self) {
-        self.stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen);
+        self.stamp_root_marker(RootMarkerName::MetaXattrs, &self.meta_xattr_seen);
     }
 
     fn dir_has_overlay_interference(&self, dir: &str) -> bool {
@@ -6794,7 +6872,7 @@ impl FsBackend for HostFsBackend {
             .and_then(cstring_from_osstr)
             .ok_or(BackendError::Invalid)?;
         let target_c = std::ffi::CString::new(target).map_err(|_| BackendError::Invalid)?;
-        self.stamp_root_marker(CARRICK_HAS_SYMLINKS_XATTR, &self.symlink_seen);
+        self.stamp_root_marker(RootMarkerName::Symlinks, &self.symlink_seen);
         self.coherence.bump_generation();
         let rc = unsafe {
             libc::symlinkat(target_c.as_ptr(), parent_fd.as_raw_fd(), leaf_name.as_ptr())
@@ -6939,8 +7017,9 @@ impl FsBackend for HostFsBackend {
                 return Ok(());
             }
         }
-        self.try_stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen)
-            .map_err(host_metadata_error)?;
+        // Carrick's own marker: a refused stamp is recorded for readers, never
+        // the guest's errno (see `RootMarkerStamp`).
+        self.stamp_root_marker(RootMarkerName::MetaXattrs, &self.meta_xattr_seen);
         try_fset_u32_xattr(
             Some(&self.coherence),
             fd.as_raw_fd(),
@@ -6957,8 +7036,9 @@ impl FsBackend for HostFsBackend {
         gid: Option<NsGid>,
     ) -> Result<(), BackendError> {
         let _mutation = self.archive_mutation_gate.mutation();
-        self.try_stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen)
-            .map_err(host_metadata_error)?;
+        // Carrick's own marker: a refused stamp is recorded for readers, never
+        // the guest's errno (see `RootMarkerStamp`).
+        self.stamp_root_marker(RootMarkerName::MetaXattrs, &self.meta_xattr_seen);
         let normalized = normalize(path).ok_or(BackendError::Invalid)?;
         let rel = Self::rel_path(&normalized).ok_or(BackendError::Invalid)?;
         let (parent_fd, leaf_c) = self.namei_leaf(rel).ok_or(BackendError::Invalid)?;
@@ -8578,9 +8658,9 @@ impl CopyUpStage {
             .map_err(BackendError::Host)?;
         let needs_meta_xattrs = !owner_ok || metadata.owner.is_some();
         if needs_meta_xattrs {
-            backend
-                .try_stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &backend.meta_xattr_seen)
-                .map_err(host_metadata_error)?;
+            // Carrick's own marker: a refused stamp is recorded for readers,
+            // never this copy-up's errno (see `RootMarkerStamp`).
+            backend.stamp_root_marker(RootMarkerName::MetaXattrs, &backend.meta_xattr_seen);
         }
         if !owner_ok {
             try_fset_u32_xattr(Some(&backend.coherence), fd, CARRICK_MODE_XATTR, mode)
@@ -8755,6 +8835,8 @@ pub mod test_copy_up_fault {
         ModeXattr,
         /// The next host `futimens`.
         Times,
+        /// The next host `fsetxattr` of the metadata-xattrs ROOT marker.
+        MetaRootMarker,
     }
 
     thread_local! {
@@ -8788,6 +8870,8 @@ pub mod test_copy_up_fault {
             take(Step::OwnerXattr)
         } else if name == super::CARRICK_MODE_XATTR {
             take(Step::ModeXattr)
+        } else if name == super::CARRICK_HAS_META_XATTRS_XATTR {
+            take(Step::MetaRootMarker)
         } else {
             None
         }

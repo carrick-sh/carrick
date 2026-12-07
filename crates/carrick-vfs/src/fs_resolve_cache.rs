@@ -40,6 +40,13 @@ const MARKER_GENERATION_SLOT: usize = 2;
 const META_GENERATION_SLOT: usize = 3;
 /// Number of generation words in the shared page.
 const GENERATION_SLOTS: usize = 4;
+/// Index of the UNAVAILABLE sandbox-root marker set within the shared page:
+/// one bit per root marker whose durable stamp the host refused — see
+/// [`FsCacheCoherence::note_root_marker_unavailable`]. Not a generation: it
+/// starts at zero and only ever gains bits.
+const MARKER_UNAVAILABLE_SLOT: usize = GENERATION_SLOTS;
+/// Number of words in the shared page.
+const SHARED_SLOTS: usize = MARKER_UNAVAILABLE_SLOT + 1;
 
 /// Generation authority for one admitted backing-filesystem cohort.
 /// Anonymous MAP_SHARED words survive host fork, but not host self-reexec.
@@ -71,17 +78,20 @@ impl Default for FsCacheCoherence {
         };
         if p == libc::MAP_FAILED || p.is_null() {
             // A private fallback would silently destroy cross-fork coherence.
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::new::<[AtomicU64; GENERATION_SLOTS]>(),
-            );
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<[AtomicU64; SHARED_SLOTS]>());
         }
         // SAFETY: failed and null mappings terminated through the allocation
         // failure handler above; mmap supplies aligned storage for atomics.
         let words = unsafe { std::ptr::NonNull::new_unchecked(p.cast::<AtomicU64>()) };
-        for slot in 0..GENERATION_SLOTS {
-            // SAFETY: four aligned AtomicU64s fit in the owned writable mapping.
+        for slot in 0..SHARED_SLOTS {
+            let initial = if slot == MARKER_UNAVAILABLE_SLOT {
+                0
+            } else {
+                1
+            };
+            // SAFETY: five aligned AtomicU64s fit in the owned writable mapping.
             unsafe {
-                words.as_ptr().add(slot).write(AtomicU64::new(1));
+                words.as_ptr().add(slot).write(AtomicU64::new(initial));
             }
         }
         ensure_atfork_installed();
@@ -104,8 +114,8 @@ impl Drop for FsCacheCoherence {
 
 impl FsCacheCoherence {
     fn generation_word_at(&self, slot: usize) -> &AtomicU64 {
-        debug_assert!(slot < GENERATION_SLOTS);
-        // SAFETY: slot is one of the four module constants; mapping lives as
+        debug_assert!(slot < SHARED_SLOTS);
+        // SAFETY: slot is one of the module slot constants; mapping lives as
         // long as this authority and references cannot outlive it.
         unsafe { &*self.words.as_ptr().add(slot) }
     }
@@ -194,6 +204,23 @@ impl FsCacheCoherence {
     pub fn bump_marker_generation(&self) {
         self.generation_word_at(MARKER_GENERATION_SLOT)
             .fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Record that the durable root markers in `bits` could not be stamped
+    /// (the host refused the root `fsetxattr`, e.g. a non-writable root).
+    /// Every process of this cohort then reads those markers as unknown and
+    /// fails closed, instead of reading the missing xattr as a proof of
+    /// absence. Call BEFORE [`FsCacheCoherence::bump_marker_generation`], so
+    /// a cached absent reading is re-read against the set.
+    pub(crate) fn note_root_marker_unavailable(&self, bits: u64) {
+        self.generation_word_at(MARKER_UNAVAILABLE_SLOT)
+            .fetch_or(bits, Ordering::SeqCst);
+    }
+
+    /// The root markers any process of this cohort failed to stamp.
+    pub(crate) fn unavailable_root_markers(&self) -> u64 {
+        self.generation_word_at(MARKER_UNAVAILABLE_SLOT)
+            .load(Ordering::SeqCst)
     }
 
     /// Current guest-METADATA generation — the one the host backend's stat cache
