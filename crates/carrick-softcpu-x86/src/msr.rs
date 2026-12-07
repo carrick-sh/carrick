@@ -4,11 +4,12 @@
 //! operate over [`MsrFile`]. Unimplemented MSR indices, reserved bits, and non-canonical
 //! linear-address MSR writes fail closed with [`MsrError::GeneralProtection`] (`#GP(0)`).
 
+use std::cell::Cell;
 use std::mem::offset_of;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use crate::apic::{MonotonicTscClock, TscClock};
+use crate::apic::{BLOCK_TSC_FOLD_BLOCKS, MonotonicTscClock, TscClock};
 use crate::cpuid::{CpuidAuthority, DEFAULT_TSC_HZ};
 use crate::mmu::is_canonical_va;
 
@@ -141,6 +142,23 @@ pub struct MsrFile {
     tsc_base: u64,
     tsc_anchor: Option<Instant>,
     clock: Option<Arc<dyn TscClock>>,
+    /// Blocks this vCPU retired and has not yet published to `clock`.
+    unpublished_blocks: UnpublishedBlocks,
+}
+
+/// A vCPU's retired blocks that its clock has not been told about yet (#3703).
+///
+/// A plain cell: only the vCPU's own thread counts and publishes, so the
+/// block loop pays a private add, not a shared write. A copy of an `MsrFile`
+/// holds none: the blocks stay with the vCPU that retired them, and are
+/// published once.
+#[derive(Debug, Default)]
+struct UnpublishedBlocks(Cell<u64>);
+
+impl Clone for UnpublishedBlocks {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl PartialEq for MsrFile {
@@ -193,6 +211,7 @@ impl MsrFile {
             tsc_base: 0,
             tsc_anchor: None,
             clock: None,
+            unpublished_blocks: UnpublishedBlocks(Cell::new(0)),
         }
     }
 
@@ -203,7 +222,10 @@ impl MsrFile {
     }
 
     /// Attaches an injectable [`TscClock`] for deterministic or shared TSC reads and deadline waits.
+    ///
+    /// Blocks this vCPU still holds are published to the clock it leaves.
     pub fn set_clock(&mut self, clock: Arc<dyn TscClock>) {
+        self.publish_blocks();
         self.clock = Some(clock);
     }
 
@@ -282,10 +304,15 @@ impl MsrFile {
         self.tsc_deadline
     }
 
-    /// Sample the guest TSC (`RDTSC` and `RDMSR(IA32_TSC)`) scaled by `tsc_hz`.
+    /// Sample the guest TSC (`RDTSC`, `RDMSR(IA32_TSC)` and local APIC
+    /// register access) scaled by `tsc_hz`.
+    ///
+    /// Publishes this vCPU's unpublished blocks first, so the value includes
+    /// every block the vCPU retired, and no later read on any vCPU is below it.
     #[must_use]
     pub fn read_tsc(&self, tsc_hz: u64) -> u64 {
         if let Some(clock) = self.clock.as_ref() {
+            self.publish_blocks();
             return self.tsc_base.wrapping_add(clock.now_tsc(tsc_hz));
         }
         let anchor = self.tsc_anchor.unwrap_or_else(default_tsc_epoch);
@@ -294,27 +321,44 @@ impl MsrFile {
         self.tsc_base.wrapping_add(delta)
     }
 
-    /// Sample the guest TSC for this vCPU's own timer poll (see [`TscClock::poll_tsc`]).
+    /// Sample the guest TSC for this vCPU's own timer poll: it counts the
+    /// blocks the vCPU has not published, and publishes them only when the
+    /// clock cannot answer otherwise ([`TscClock::peek_tsc`]). The caller
+    /// calls [`Self::publish_blocks`] before it acts on a timer the sample
+    /// expired, so no vCPU reads the counter below a timer that already fired.
     #[must_use]
     pub(crate) fn poll_tsc(&self, tsc_hz: u64) -> u64 {
-        match self.clock.as_ref() {
-            Some(clock) => self.tsc_base.wrapping_add(clock.poll_tsc(tsc_hz)),
-            None => self.read_tsc(tsc_hz),
-        }
+        let Some(clock) = self.clock.as_ref() else {
+            return self.read_tsc(tsc_hz);
+        };
+        let now = clock
+            .peek_tsc(tsc_hz, self.unpublished_blocks.0.get())
+            .unwrap_or_else(|| {
+                self.publish_blocks();
+                clock.now_tsc(tsc_hz)
+            });
+        self.tsc_base.wrapping_add(now)
     }
 
-    /// Account one retired block on this vCPU's clock.
+    /// Count one retired block. The block loop calls this as each block
+    /// retires, inside a chain too; the count reaches the clock in batches of
+    /// [`BLOCK_TSC_FOLD_BLOCKS`], so a running vCPU holds back fewer than that.
     #[inline]
-    pub(crate) fn account_block(&self) {
-        if let Some(clock) = self.clock.as_ref() {
-            clock.account_block();
+    pub(crate) fn retire_block(&self) {
+        let held = self.unpublished_blocks.0.get() + 1;
+        self.unpublished_blocks.0.set(held);
+        if held >= BLOCK_TSC_FOLD_BLOCKS {
+            self.publish_blocks();
         }
     }
 
-    /// Publish the block progress the timer poll's sample counted.
-    pub(crate) fn settle_blocks(&self) {
-        if let Some(clock) = self.clock.as_ref() {
-            clock.settle_blocks();
+    /// Publish the blocks this vCPU retired and still holds to its clock.
+    pub(crate) fn publish_blocks(&self) {
+        let blocks = self.unpublished_blocks.0.replace(0);
+        if blocks != 0
+            && let Some(clock) = self.clock.as_ref()
+        {
+            clock.account_blocks(blocks);
         }
     }
 
@@ -367,6 +411,9 @@ impl MsrFile {
         match index {
             MSR_IA32_TSC => {
                 if let Some(clock) = self.clock.as_ref() {
+                    // The new base is taken against a counter that includes
+                    // every block this vCPU retired before the write.
+                    self.publish_blocks();
                     self.tsc_base = value.wrapping_sub(clock.now_tsc(caps.tsc_hz));
                 } else {
                     self.tsc_base = value;
