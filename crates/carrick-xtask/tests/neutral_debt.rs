@@ -1244,6 +1244,22 @@ fn every_binding_of_a_personality_name_counts() {
         },
         &["backend_item for carrick-neutral: 0 -> 2"],
     );
+    // A name bound from the personality in one file is not the personality
+    // where a foreign path reaches the same name.
+    let fixture = Fixture::new();
+    fixture.append(
+        debtor,
+        "use carrick_personality_linux::Result;\npub mod other;\n",
+    );
+    fixture.write("crates/carrick-debtor/src/other.rs", "pub fn quiet() {}\n");
+    let base = fixture.commit();
+    fixture.write(
+        "crates/carrick-debtor/src/other.rs",
+        "use std::io::Result;\npub fn f() -> std::io::Result<()> { let _: core::result::Result<(), ()> = Ok(()); Ok(()) }\n",
+    );
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(passed, "same name through a foreign path: {output}");
     // A local name that is not a personality binding stays out.
     admitted("an unrelated local of the same name", |fixture| {
         fixture.append(

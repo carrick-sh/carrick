@@ -64,10 +64,10 @@ shared kernel modules still carry it in their names.
 ## What it does not see
 
 - A glob import of a personality path (`use personality::mm::*`) counts once,
-  whatever it brings in (follow-up issue linked on #3736).
+  whatever it brings in (#3756).
 - A macro defined in a backend crate that expands to a backend `cfg` is not
   seen where a neutral crate invokes it; its definition is counted in the
-  backend crate, which is exempt.
+  backend crate, which is exempt (#3757).
 - Name binding is per crate and per file, not per module: a name bound from a
   personality path is counted wherever that file uses it, and a same-named
   unrelated item reached by path in the same crate also counts. This

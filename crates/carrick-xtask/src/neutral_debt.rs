@@ -973,9 +973,7 @@ impl<'a> SourceScan<'a> {
                             self.counts.backend_items += 1;
                         }
                     }
-                    let qualified = index >= 2
-                        && is_punct(tokens.get(index - 1), ':')
-                        && is_punct(tokens.get(index - 2), ':');
+                    let qualified = crate_local_path(&tokens, index);
                     if self.names.roots.contains(&name)
                         || self.names.file.contains(&name)
                         || (qualified && self.names.crate_wide.contains(&name))
@@ -1037,6 +1035,23 @@ impl<'a> SourceScan<'a> {
             }
         }
     }
+}
+
+const LOCAL_ROOTS: [&str; 3] = ["crate", "super", "self"];
+
+/// The name at `index` ends a path that starts in this crate:
+/// `crate::p`, `super::super::p`, `self::p`.
+fn crate_local_path(tokens: &[TokenTree], index: usize) -> bool {
+    let mut start = index;
+    while start >= 3
+        && is_punct(tokens.get(start - 1), ':')
+        && is_punct(tokens.get(start - 2), ':')
+        && matches!(tokens.get(start - 3), Some(TokenTree::Ident(_)))
+    {
+        start -= 3;
+    }
+    start < index
+        && matches!(&tokens[start], TokenTree::Ident(ident) if LOCAL_ROOTS.contains(&unraw(ident).as_str()))
 }
 
 fn tokens_of(file: &Path) -> Result<TokenStream, String> {
@@ -1155,6 +1170,30 @@ fn crate_sources(root: &Path, manifest: &Manifest) -> Result<CrateSources, Strin
     })
 }
 
+/// A `use` leaf imports from the personality: its path starts at a
+/// personality name or one this crate binds from it, reaches a bound name
+/// through `crate::`/`super::`/`self::`, or goes through a dependency's
+/// personality re-export.
+fn personality_path(
+    leaf: &UseLeaf,
+    roots: &BTreeSet<String>,
+    bound: &BTreeSet<String>,
+    exports: &BTreeMap<String, &BTreeSet<String>>,
+) -> bool {
+    let named = |segment: &String| roots.contains(segment) || bound.contains(segment);
+    let Some(first) = leaf.path.first() else {
+        return false;
+    };
+    named(first)
+        || (LOCAL_ROOTS.contains(&first.as_str()) && leaf.path.iter().skip(1).any(named))
+        || exports.get(first).is_some_and(|names| {
+            leaf.path
+                .iter()
+                .skip(1)
+                .any(|segment| names.contains(segment))
+        })
+}
+
 /// Names a crate binds from a personality path, to a fixed point across
 /// all its files (a `use` is order-independent and crate-visible): every
 /// `use ... as`, braced `self as`, plain module or item import, and
@@ -1170,20 +1209,7 @@ fn bound_names(
         let before = bound.len();
         for (_, shape) in sources.files.values() {
             for leaf in &shape.uses {
-                let derived = leaf
-                    .path
-                    .iter()
-                    .any(|segment| roots.contains(segment) || bound.contains(segment))
-                    || leaf
-                        .path
-                        .first()
-                        .and_then(|first| exports.get(first))
-                        .is_some_and(|names| {
-                            leaf.path
-                                .iter()
-                                .skip(1)
-                                .any(|segment| names.contains(segment))
-                        });
+                let derived = personality_path(leaf, roots, &bound, exports);
                 if derived && let Some(binding) = &leaf.binding {
                     bound.insert(binding.clone());
                     if leaf.public {
@@ -1299,14 +1325,15 @@ pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
                 // glob (`use super::*`) brings in.
                 for leaf in &shape.uses {
                     if let Some(binding) = &leaf.binding
-                        && crate_wide.contains(binding)
+                        && personality_path(leaf, &names.roots, crate_wide, &dependency_exports)
                     {
                         names.file.insert(binding.clone());
                     }
                     if leaf.binding.is_none()
-                        && leaf.path.first().is_some_and(|first| {
-                            matches!(first.as_str(), "crate" | "super" | "self")
-                        })
+                        && leaf
+                            .path
+                            .first()
+                            .is_some_and(|first| LOCAL_ROOTS.contains(&first.as_str()))
                     {
                         names.file.extend(crate_wide.iter().cloned());
                     }
