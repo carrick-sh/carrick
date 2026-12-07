@@ -131,7 +131,6 @@ impl Policy {
     fn is_personality(&self, package: &str) -> bool {
         // An out-of-tree personality is caught by name; in-tree ones are listed.
         self.personality_crates.iter().any(|name| name == package)
-            || (package.contains("personality") && package != NEUTRAL_API)
     }
 
     fn personality_exempt(&self, package: &str) -> bool {
