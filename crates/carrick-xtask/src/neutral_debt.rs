@@ -8,17 +8,27 @@
 //! per workspace crate, from source alone:
 //!
 //! - `personality_edge`: declared Cargo dependency edges (normal, dev, build;
-//!   any target table) onto a personality crate;
-//! - `personality_reach`: 1 when the crate reaches a personality crate through
-//!   its own edges of any kind and the normal/build closure behind them;
+//!   either table spelling; any target table) onto a personality crate or a
+//!   binder;
+//! - `personality_reach`: one per declared edge that reaches a personality
+//!   crate directly, through a binder, or through the normal/build closure
+//!   behind it;
 //! - `personality_ref`: source references to a personality crate (one per
-//!   imported `use` leaf, one per other path mention, and each use of a
-//!   file-local `as` alias of the crate or one of its modules), tests
-//!   included. A glob import counts once, whatever it brings in;
-//! - `backend_cfg`: production `cfg` predicates that select on `target_arch`
-//!   or on a backend/ISA-named feature;
+//!   imported `use` leaf, one per other path mention, one per use of every
+//!   name the crate binds from a personality path, and each path through a
+//!   dependency's re-export), tests included. A glob import of a personality
+//!   path counts once, whatever it brings in;
+//! - `backend_cfg`: production backend selectors inside `cfg`, `cfg_attr`
+//!   (applied attributes included) and `cfg!`, plus `target_arch` and backend
+//!   features written anywhere else (macro arguments);
 //! - `backend_item`: production items (`mod`, `fn`, types, constants) whose
-//!   name carries an ISA or backend word.
+//!   name carries an ISA or backend word;
+//! - `external_path`: code compiled from outside `crates/` (a non-member path
+//!   dependency, an escaping `#[path]` or `include!`, a computed `include!`).
+//!
+//! Files are found by following each crate's module tree from its Cargo
+//! target roots, so no file or directory name exempts code, and a file is
+//! counted for the crate that loads it.
 //!
 //! Personality crates and their binders are exempt from the personality
 //! families; ISA and backend crates are exempt from the backend families. The
@@ -152,6 +162,12 @@ impl Policy {
         self
     }
 
+    /// A crate whose name, written in a neutral crate's source, is a
+    /// personality reference: a personality, or a binder that re-exports one.
+    fn named_as_personality(&self, package: &str) -> bool {
+        self.personality_exempt(package)
+    }
+
     fn personality_exempt(&self, package: &str) -> bool {
         self.is_personality(package) || self.personality_binders.iter().any(|name| name == package)
     }
@@ -282,24 +298,16 @@ fn external_path(root: &Path, from: &Path, value: &toml::Value) -> bool {
     })
 }
 
-/// Every Cargo target root, default or declared. A declared path must stay
-/// inside `crates/`.
-fn target_roots(
-    root: &Path,
-    directory: &Path,
-    manifest: &toml::Table,
-) -> Result<Vec<(PathBuf, bool)>, String> {
+/// Every Cargo target root, default or declared. `crate_sources` checks a
+/// declared path where it checks every file: inside `crates/`, no symlink.
+fn target_roots(directory: &Path, manifest: &toml::Table) -> Result<Vec<(PathBuf, bool)>, String> {
     let mut roots = Vec::new();
-    let mut declared = |path: &str, production: bool, what: &str| -> Result<(), String> {
-        roots.push((contained(root, &directory.join(path), what)?, production));
-        Ok(())
-    };
     if let Some(path) = manifest
         .get("lib")
         .and_then(|lib| lib.get("path"))
         .and_then(toml::Value::as_str)
     {
-        declared(path, true, "[lib] path")?;
+        roots.push((directory.join(path), true));
     }
     for (table, production) in [
         ("bin", true),
@@ -314,12 +322,15 @@ fn target_roots(
             .flatten()
         {
             if let Some(path) = target.get("path").and_then(toml::Value::as_str) {
-                declared(path, production, "target path")?;
+                roots.push((directory.join(path), production));
             }
         }
     }
-    match manifest.get("package").and_then(|package| package.get("build")) {
-        Some(toml::Value::String(path)) => declared(path, true, "build script")?,
+    match manifest
+        .get("package")
+        .and_then(|package| package.get("build"))
+    {
+        Some(toml::Value::String(path)) => roots.push((directory.join(path), true)),
         Some(toml::Value::Boolean(false)) => {}
         _ => roots.push((directory.join("build.rs"), true)),
     }
@@ -337,12 +348,13 @@ fn target_roots(
         for entry in entries {
             let path = entry.map_err(|error| error.to_string())?.path();
             roots.push((path.join("main.rs"), production));
-            roots.push((path, production));
+            if path.extension().is_some_and(|extension| extension == "rs") {
+                roots.push((path, production));
+            }
         }
     }
-    roots.retain(|(path, _)| {
-        path.extension().is_some_and(|extension| extension == "rs") && path.is_file()
-    });
+    // A declared root that is missing is Cargo's error, not debt.
+    roots.retain(|(path, _)| path.is_file() || fs::symlink_metadata(path).is_ok());
     Ok(roots)
 }
 
@@ -391,7 +403,7 @@ fn read_manifest(
         .map(rust_name);
     Ok(Some(Manifest {
         package: package.to_owned(),
-        roots: target_roots(root, &directory, &manifest)?,
+        roots: target_roots(&directory, &manifest)?,
         directory,
         lib_name,
         edges,
@@ -478,7 +490,8 @@ fn dependency_counts(manifests: &[Manifest], policy: &Policy, counts: &mut Count
         let before = shipped.len();
         for manifest in manifests {
             if manifest.edges.iter().any(|(_, real, kind)| {
-                *kind != "dev" && (policy.personality_exempt(real) || shipped.contains(real.as_str()))
+                *kind != "dev"
+                    && (policy.personality_exempt(real) || shipped.contains(real.as_str()))
             }) || policy.personality_exempt(&manifest.package)
             {
                 shipped.insert(&manifest.package);
@@ -511,7 +524,9 @@ fn dependency_counts(manifests: &[Manifest], policy: &Policy, counts: &mut Count
         let reaching: BTreeSet<_> = manifest
             .edges
             .iter()
-            .filter(|(_, real, _)| policy.personality_exempt(real) || shipped.contains(real.as_str()))
+            .filter(|(_, real, _)| {
+                policy.personality_exempt(real) || shipped.contains(real.as_str())
+            })
             .map(|(_, real, kind)| (real, kind))
             .collect();
         if !reaching.is_empty() {
@@ -633,7 +648,9 @@ fn attribute_is_test_only(body: &[TokenTree]) -> bool {
 fn path_literals(tokens: &[TokenTree], out: &mut Vec<String>) {
     for (index, token) in tokens.iter().enumerate() {
         match token {
-            TokenTree::Ident(ident) if unraw(ident) == "path" && is_punct(tokens.get(index + 1), '=') => {
+            TokenTree::Ident(ident)
+                if unraw(ident) == "path" && is_punct(tokens.get(index + 1), '=') =>
+            {
                 out.extend(string_value(tokens.get(index + 2)));
             }
             TokenTree::Group(group) => {
@@ -962,9 +979,7 @@ impl<'a> SourceScan<'a> {
                             self.counts.backend_items += 1;
                         }
                     }
-                    let qualified = index >= 2
-                        && is_punct(tokens.get(index - 1), ':')
-                        && is_punct(tokens.get(index - 2), ':');
+                    let qualified = crate_local_path(&tokens, index);
                     if self.names.roots.contains(&name)
                         || self.names.file.contains(&name)
                         || (qualified && self.names.crate_wide.contains(&name))
@@ -978,7 +993,9 @@ impl<'a> SourceScan<'a> {
                         let mut at = index + 1;
                         while is_punct(tokens.get(at), ':') && is_punct(tokens.get(at + 1), ':') {
                             match tokens.get(at + 2) {
-                                Some(TokenTree::Ident(segment)) if exported.contains(&unraw(segment)) => {
+                                Some(TokenTree::Ident(segment))
+                                    if exported.contains(&unraw(segment)) =>
+                                {
                                     index = self.reference(&tokens, at + 3);
                                     break;
                                 }
@@ -1026,8 +1043,26 @@ impl<'a> SourceScan<'a> {
     }
 }
 
+const LOCAL_ROOTS: [&str; 3] = ["crate", "super", "self"];
+
+/// The name at `index` ends a path that starts in this crate:
+/// `crate::p`, `super::super::p`, `self::p`.
+fn crate_local_path(tokens: &[TokenTree], index: usize) -> bool {
+    let mut start = index;
+    while start >= 3
+        && is_punct(tokens.get(start - 1), ':')
+        && is_punct(tokens.get(start - 2), ':')
+        && matches!(tokens.get(start - 3), Some(TokenTree::Ident(_)))
+    {
+        start -= 3;
+    }
+    start < index
+        && matches!(&tokens[start], TokenTree::Ident(ident) if LOCAL_ROOTS.contains(&unraw(ident).as_str()))
+}
+
 fn tokens_of(file: &Path) -> Result<TokenStream, String> {
-    let source = fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let source =
+        fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))?;
     TokenStream::from_str(&source).map_err(|error| format!("{}: {error}", file.display()))
 }
 
@@ -1042,16 +1077,9 @@ fn rust_files(directory: &Path, top: bool, out: &mut Vec<PathBuf>) -> Result<(),
         let path = entry.path();
         let kind = entry.file_type().map_err(|error| error.to_string())?;
         let rust = path.extension().is_some_and(|extension| extension == "rs");
-        if kind.is_symlink() {
-            // A linked directory is reached, if at all, through the module
-            // tree, which refuses to follow it.
-            if rust {
-                return Err(format!(
-                    "neutral debt: {} is a symlink; the census follows none",
-                    path.display()
-                ));
-            }
-        } else if kind.is_dir() {
+        // A symlink is reached, if at all, through the module tree, which
+        // refuses to follow it.
+        if kind.is_dir() {
             if !(top && entry.file_name() == "target") && !path.join("Cargo.toml").exists() {
                 rust_files(&path, false, out)?;
             }
@@ -1148,6 +1176,30 @@ fn crate_sources(root: &Path, manifest: &Manifest) -> Result<CrateSources, Strin
     })
 }
 
+/// A `use` leaf imports from the personality: its path starts at a
+/// personality name or one this crate binds from it, reaches a bound name
+/// through `crate::`/`super::`/`self::`, or goes through a dependency's
+/// personality re-export.
+fn personality_path(
+    leaf: &UseLeaf,
+    roots: &BTreeSet<String>,
+    bound: &BTreeSet<String>,
+    exports: &BTreeMap<String, &BTreeSet<String>>,
+) -> bool {
+    let named = |segment: &String| roots.contains(segment) || bound.contains(segment);
+    let Some(first) = leaf.path.first() else {
+        return false;
+    };
+    named(first)
+        || (LOCAL_ROOTS.contains(&first.as_str()) && leaf.path.iter().skip(1).any(named))
+        || exports.get(first).is_some_and(|names| {
+            leaf.path
+                .iter()
+                .skip(1)
+                .any(|segment| names.contains(segment))
+        })
+}
+
 /// Names a crate binds from a personality path, to a fixed point across
 /// all its files (a `use` is order-independent and crate-visible): every
 /// `use ... as`, braced `self as`, plain module or item import, and
@@ -1163,13 +1215,7 @@ fn bound_names(
         let before = bound.len();
         for (_, shape) in sources.files.values() {
             for leaf in &shape.uses {
-                let derived = leaf
-                    .path
-                    .iter()
-                    .any(|segment| roots.contains(segment) || bound.contains(segment))
-                    || leaf.path.first().and_then(|first| exports.get(first)).is_some_and(
-                        |names| leaf.path.iter().skip(1).any(|segment| names.contains(segment)),
-                    );
+                let derived = personality_path(leaf, roots, &bound, exports);
                 if derived && let Some(binding) = &leaf.binding {
                     bound.insert(binding.clone());
                     if leaf.public {
@@ -1208,29 +1254,22 @@ pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
             counts.insert((Family::ExternalPath, name.to_owned()), external);
         }
     }
-    // Personality crate names as source writes them: package, library name,
-    // and each crate's own renamed keys.
+    // Personality and binder names as source writes them: package and
+    // library name, plus each crate's own keys for its edges onto them.
     let mut personality_names: BTreeSet<String> = BTreeSet::new();
     for manifest in &manifests {
-        if policy.personality_exempt(&manifest.package) {
+        if policy.named_as_personality(&manifest.package) {
             personality_names.insert(rust_name(&manifest.package));
             personality_names.extend(manifest.lib_name.clone());
         }
     }
-    personality_names.extend(
-        policy
-            .personality_crates
-            .iter()
-            .chain(&policy.personality_binders)
-            .map(|name| rust_name(name)),
-    );
     let roots_of = |manifest: &Manifest| -> BTreeSet<String> {
         let mut names = personality_names.clone();
         names.extend(
             manifest
                 .edges
                 .iter()
-                .filter(|(_, real, _)| policy.personality_exempt(real))
+                .filter(|(_, real, _)| policy.named_as_personality(real))
                 .map(|(key, _, _)| rust_name(key)),
         );
         names
@@ -1285,7 +1324,7 @@ pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
                 // glob (`use super::*`) brings in.
                 for leaf in &shape.uses {
                     if let Some(binding) = &leaf.binding
-                        && crate_wide.contains(binding)
+                        && personality_path(leaf, &names.roots, crate_wide, &dependency_exports)
                     {
                         names.file.insert(binding.clone());
                     }
@@ -1293,7 +1332,7 @@ pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
                         && leaf
                             .path
                             .first()
-                            .is_some_and(|first| matches!(first.as_str(), "crate" | "super" | "self"))
+                            .is_some_and(|first| LOCAL_ROOTS.contains(&first.as_str()))
                     {
                         names.file.extend(crate_wide.iter().cloned());
                     }
@@ -1401,9 +1440,12 @@ fn base_policy(root: &Path, base: &str) -> Result<Option<Policy>, String> {
     if listed.stdout.trim().is_empty() {
         return Ok(None);
     }
-    let text =
-        crate::command::run_checked("git", ["show", &format!("{base}:{POLICY_PATH}")], Some(root))
-            .map_err(|error| error.to_string())?;
+    let text = crate::command::run_checked(
+        "git",
+        ["show", &format!("{base}:{POLICY_PATH}")],
+        Some(root),
+    )
+    .map_err(|error| error.to_string())?;
     Policy::parse(&text.stdout).map(Some)
 }
 
@@ -1477,7 +1519,9 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
     let mut listed = BTreeSet::new();
     for admission in &moves.neutral_debt_admissions {
         if !listed.insert(admission_key(admission)?) {
-            return Err(format!("neutral debt admission listed twice: {admission:?}"));
+            return Err(format!(
+                "neutral debt admission listed twice: {admission:?}"
+            ));
         }
     }
     if let Some(base) = base {
