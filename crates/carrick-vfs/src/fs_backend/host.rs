@@ -4219,6 +4219,10 @@ pub(crate) fn fset_u32_xattr(
     val: u32,
 ) {
     let v = val.to_le_bytes();
+    #[cfg(any(test, feature = "test-support"))]
+    if test_copy_up_fault::xattr(name).is_some() {
+        return;
+    }
     // Portable fd-xattr (Linux fsetxattr / macOS f*xattr+position / FreeBSD extattr_set_fd).
     unsafe {
         carrick_portable::fsetxattr(
@@ -6892,8 +6896,6 @@ impl FsBackend for HostFsBackend {
         gid: Option<NsGid>,
     ) -> Result<(), BackendError> {
         let _mutation = self.archive_mutation_gate.mutation();
-        #[cfg(any(test, feature = "test-support"))]
-        test_copy_up_fault::metadata(test_copy_up_fault::Step::Owner)?;
         self.stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen);
         let normalized = normalize(path).ok_or(BackendError::Invalid)?;
         let rel = Self::rel_path(&normalized).ok_or(BackendError::Invalid)?;
@@ -6973,8 +6975,6 @@ impl FsBackend for HostFsBackend {
         nofollow: bool,
     ) -> Result<(), BackendError> {
         let _mutation = self.archive_mutation_gate.mutation();
-        #[cfg(any(test, feature = "test-support"))]
-        test_copy_up_fault::metadata(test_copy_up_fault::Step::Times)?;
         let normalized = normalize(path).ok_or(BackendError::Invalid)?;
         let to_ts = |t: Option<(i64, i64)>| match t {
             Some((sec, nsec)) => libc::timespec {
@@ -7013,7 +7013,7 @@ impl FsBackend for HostFsBackend {
                 return Err(BackendError::Io);
             }
         };
-        let rc = unsafe { libc::futimens(host_fd, times.as_ptr()) };
+        let rc = host_futimens(host_fd, &times);
         let err = if rc < 0 {
             crate::probes::fs_op("set_times:futimens_err", path, 30);
             Err(BackendError::Io)
@@ -8268,6 +8268,8 @@ impl<'a> CopyUpStage<'a> {
         parent_fd: &std::os::fd::OwnedFd,
         leaf: &std::ffi::CStr,
     ) -> Result<(), BackendError> {
+        #[cfg(any(test, feature = "test-support"))]
+        test_copy_up_fault::before_publish();
         // SAFETY: NUL-terminated leaves under two open directories.
         let rc = unsafe {
             libc::renameat(
@@ -8292,6 +8294,18 @@ impl<'a> CopyUpStage<'a> {
             libc::unlinkat(self.backend.root_fd.as_raw_fd(), self.name.as_ptr(), 0);
         }
     }
+}
+
+/// `futimens(2)` on `fd`: the host return code, errno set on failure. The one
+/// host call behind every fd-keyed time update, and the copy-up fault seam.
+fn host_futimens(fd: std::os::fd::RawFd, times: &[libc::timespec; 2]) -> libc::c_int {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(errno) = test_copy_up_fault::take_host(test_copy_up_fault::Step::Times) {
+        carrick_portable::set_errno(errno);
+        return -1;
+    }
+    // SAFETY: `fd` is open and `times` holds two timespecs.
+    unsafe { libc::futimens(fd, times.as_ptr()) }
 }
 
 /// Flush a staging file before publication. Plain `fsync`, not
@@ -8330,14 +8344,48 @@ pub mod test_copy_up_fault {
         Write,
         /// The flush before publication.
         Sync,
-        /// The next `HostFsBackend::set_owner` (the copy-up's `chown`).
-        Owner,
-        /// The next `HostFsBackend::set_times` (the copy-up's `utimensat`).
+        /// The next host `fsetxattr` of the guest-owner uid xattr.
+        OwnerXattr,
+        /// The next host `fsetxattr` of the guest-mode xattr.
+        ModeXattr,
+        /// The next host `futimens`.
         Times,
     }
 
     thread_local! {
         static ARMED: Cell<Option<(Step, i32)>> = const { Cell::new(None) };
+        static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `hook` on this thread when the next copy-up has a complete staged
+    /// copy and is about to publish it: the window in which a second guest
+    /// sharing the upper can publish the same name first. Consumed once.
+    pub fn on_next_publish(hook: impl FnOnce() + 'static) {
+        BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_publish() {
+        let hook = BEFORE_PUBLISH.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The armed host errno for the host call `step`, consumed.
+    pub(super) fn take_host(step: Step) -> Option<i32> {
+        take(step)
+    }
+
+    /// The armed host errno for an `fsetxattr` of `name`, consumed.
+    pub(super) fn xattr(name: &[u8]) -> Option<i32> {
+        if name == super::CARRICK_UID_XATTR {
+            take(Step::OwnerXattr)
+        } else if name == super::CARRICK_MODE_XATTR {
+            take(Step::ModeXattr)
+        } else {
+            None
+        }
     }
 
     /// Fail this thread's next copy-up `step` with host `errno`.
@@ -8375,15 +8423,6 @@ pub mod test_copy_up_fault {
                 (&*file).write_all(&contents[..contents.len() / 2])?;
                 Err(std::io::Error::from_raw_os_error(errno))
             }
-        }
-    }
-
-    /// The armed errno, if `step` (`Owner` or `Times`) is armed: consumed by
-    /// the backend's metadata setter before it touches the entry.
-    pub(super) fn metadata(step: Step) -> Result<(), super::BackendError> {
-        match take(step) {
-            None => Ok(()),
-            Some(errno) => Err(super::BackendError::Host(crate::host_to_linux_errno(errno))),
         }
     }
 
