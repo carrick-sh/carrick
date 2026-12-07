@@ -10916,9 +10916,9 @@ pub fn load_guest_mm<C: Cpl0BootCarrier>(
     let occupied_end = frame_offset
         .checked_add(grant_count * 4096)
         .ok_or_else(|| fail("initial occupied physical extent"))?;
-    let working = anonymous_owner::prepare_table_suffix(extent_len, occupied_end)
+    let license = anonymous_owner::initial_extent_tables(extent_len, occupied_end)
         .ok_or_else(|| fail("initial records/grants overlap Prepare working stock"))?;
-    let reserve = anonymous_owner::initial_table_reserve(occupied_end, working)
+    let reserve = anonymous_owner::initial_table_reserve(license)
         .ok_or_else(|| fail("initial table reserve"))?;
     let (mut inventory, grants) = InitialInventory::stage(
         carrier.custody().rollback_fault(),

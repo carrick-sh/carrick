@@ -262,12 +262,12 @@ fn load(request: &mut X86InitialBootRequest) -> Option<(u64, u64)> {
         return None;
     }
     let occupied_end = first_grant.checked_add(grant_count.checked_mul(PAGE as usize)? as u64)?;
-    let working = carrick_core_abi::X86PrepareTableSpan::derive(
+    // The one derivation the host issues stock and loans from (#3690): the
+    // working suffix holds every lane the image can run.
+    let license = carrick_core_abi::X86ExtentTableLicense::derive(
         GuestLen::new(extent_bytes),
         FrameGpa::new(occupied_end),
-        core::num::NonZeroUsize::new(2)?,
     )?;
-    let reserve = carrick_core_abi::X86TableReserve::derive(FrameGpa::new(occupied_end), working)?;
     let staged_end = first_grant;
     areas.push(area(
         first_grant,
@@ -393,12 +393,7 @@ fn load(request: &mut X86InitialBootRequest) -> Option<(u64, u64)> {
     request.result_table_used = source.tables_taken as u32;
     request.result_data_used = source.data_taken as u32;
     request.result_initial_break = loaded.initial_break.raw();
-    crate::table_span::admit_tables(
-        first_grant,
-        table_end,
-        loaded.address,
-        crate::table_span::ExtentTableLicense { working, reserve },
-    );
+    crate::table_span::admit_tables(first_grant, table_end, loaded.address, license);
     Some((request.entry, loaded.stack_pointer))
 }
 

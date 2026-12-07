@@ -151,28 +151,28 @@ fn kernel_pod_physical(
 pub type PrepareTableSpan = carrick_core_abi::X86PrepareTableSpan;
 
 pub fn prepare_table_working_bytes() -> Option<usize> {
-    let lanes = core::num::NonZeroUsize::new(carrick_x86::cpl0_entry::CPL0_MAX_CPUS)?;
-    usize::try_from(PrepareTableSpan::working_bytes(lanes)?.raw()).ok()
+    usize::try_from(PrepareTableSpan::working_bytes()?.raw()).ok()
 }
 
-pub fn prepare_table_suffix(extent_bytes: usize, occupied_end: usize) -> Option<PrepareTableSpan> {
-    PrepareTableSpan::derive(
+/// The initial extent's table license, as the CPL0 image derives it at boot
+/// (`initial_boot::load`): one derivation for both sides (#3690).
+pub fn initial_extent_tables(
+    extent_bytes: usize,
+    occupied_end: usize,
+) -> Option<carrick_core_abi::X86ExtentTableLicense> {
+    carrick_core_abi::X86ExtentTableLicense::derive(
         carrick_guest_arch::GuestLen::new(u64::try_from(extent_bytes).ok()?),
         FrameGpa::new(INITIAL_EXTENT_GPA.checked_add(u64::try_from(occupied_end).ok()?)?),
-        core::num::NonZeroUsize::new(carrick_x86::cpl0_entry::CPL0_MAX_CPUS)?,
     )
 }
 
 /// The never-issued page-table reserve between the occupied boot records
-/// and grants (`occupied_end`, an extent offset) and the Prepare working
-/// suffix: the span the CPL0 editor licenses as tables at boot
-/// ([`carrick_core_abi::X86TableReserve`]), as the fork stock draws it.
+/// and grants and the Prepare working suffix: the span the CPL0 editor
+/// licenses as tables at boot, as the fork stock draws it.
 pub fn initial_table_reserve(
-    occupied_end: usize,
-    working: PrepareTableSpan,
+    license: carrick_core_abi::X86ExtentTableLicense,
 ) -> Option<carrick_hal::fork_stock::TableReserve> {
-    let occupied_end = INITIAL_EXTENT_GPA.checked_add(u64::try_from(occupied_end).ok()?)?;
-    let span = carrick_core_abi::X86TableReserve::derive(FrameGpa::new(occupied_end), working)?;
+    let span = license.reserve();
     carrick_hal::fork_stock::TableReserve::new(span.start(), span.end())
 }
 
@@ -4735,20 +4735,42 @@ mod custody_tests {
     fn initial_table_reserve_is_the_span_between_grants_and_working_tables() {
         let extent = carrick_core_abi::X86_CPL0_INITIAL_EXTENT_MAX_SIZE as usize;
         let occupied = 0x40_0000;
-        let working = prepare_table_suffix(extent, occupied).unwrap();
-        let reserve = initial_table_reserve(occupied, working).unwrap();
+        let license = initial_extent_tables(extent, occupied).unwrap();
+        let working = license.working();
+        let reserve = initial_table_reserve(license).unwrap();
         let expected = (working.start().raw() - (INITIAL_EXTENT_GPA + occupied as u64)) / 4096;
         assert_eq!(reserve.pages() as u64, expected);
         assert!(
             expected > 100_000,
             "the window, not the image, bounds the tables"
         );
-        assert!(initial_table_reserve(occupied + 1, working).is_none());
+        assert!(initial_extent_tables(extent, occupied + 1).is_none());
         let full = working.start().raw() - INITIAL_EXTENT_GPA;
         assert_eq!(
-            initial_table_reserve(full as usize, working).map(|reserve| reserve.pages()),
+            initial_extent_tables(extent, full as usize)
+                .and_then(initial_table_reserve)
+                .map(|reserve| reserve.pages()),
             Some(0)
         );
+    }
+    /// #3690 P0-2: the extent the host sizes for boot holds a working
+    /// suffix for every CPU the image can run, and the license the host
+    /// issues stock and loans from is the one the image admits.
+    #[test]
+    fn host_sizes_the_working_suffix_for_every_image_lane() {
+        let lanes = carrick_x86::cpl0_entry::CPL0_MAX_CPUS;
+        assert_eq!(lanes, 8);
+        assert_eq!(prepare_table_working_bytes(), Some(6 * lanes * 4096));
+        let occupied = 0x10_000;
+        let extent = occupied + prepare_table_working_bytes().unwrap();
+        let license = initial_extent_tables(extent, occupied).unwrap();
+        assert_eq!(
+            license.working().start().raw(),
+            INITIAL_EXTENT_GPA + occupied as u64
+        );
+        assert_eq!(license.reserve().page_count(), 0);
+        assert!(initial_extent_tables(occupied + 6 * 2 * 4096, occupied).is_none());
+        assert!(initial_extent_tables(extent - 4096, occupied).is_none());
     }
     #[test]
     fn native_backing_editor_exclusion_busy_once_then_success() {
