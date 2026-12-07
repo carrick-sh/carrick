@@ -1693,22 +1693,21 @@ impl<'a> IpcRegion<'a> {
         }
         let mut extent = Extent::default();
         let mut pool_contended = false;
-        let result = self.fd(BorrowedWait(wait)).grow_table_to(
-            table,
-            descriptors,
-            &mut extent,
-            |extent| match self.provision_descriptors(capacity, wait) {
-                Ok(funded) => {
-                    *extent = funded;
-                    Ok(())
-                }
-                Err(fd::storage::StorageError::Contended) => {
-                    pool_contended = true;
-                    Err(fd::Error::Contended)
-                }
-                Err(_) => Err(fd::Error::NoMemory),
-            },
-        );
+        let result =
+            self.fd(BorrowedWait(wait))
+                .grow_table_to(table, descriptors, &mut extent, |extent| {
+                    match self.provision_descriptors(capacity, wait) {
+                        Ok(funded) => {
+                            *extent = funded;
+                            Ok(())
+                        }
+                        Err(fd::storage::StorageError::Contended) => {
+                            pool_contended = true;
+                            Err(fd::Error::Contended)
+                        }
+                        Err(_) => Err(fd::Error::NoMemory),
+                    }
+                });
         self.reclaim_descriptors(&mut extent, &carrick_sched_core::ShortLockSpin)
             .map_err(|_| IpcError::Corrupt)?;
         if pool_contended {
