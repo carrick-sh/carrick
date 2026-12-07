@@ -2582,8 +2582,8 @@ mod forward_execution_tests {
         let successor = predecessor
             .exec_successor(fx.install_child_mm(0x8000, 303, 3, 12, 23))
             .unwrap();
-        fx.cpu
-            .rebind_child_successor(successor, Some(predecessor.context().root), false)
+        fx.children
+            .rebind_successor(successor, Some(predecessor.context().root), false)
             .unwrap();
 
         fx.stop_child_on_peer(successor, issued, 202);
@@ -5701,7 +5701,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut pending_file = None;
         let mut pending_exec = None;
         let mut pending_backing = None;
-        let mut exec_rebind = None;
         let mut take_work = false;
         let (exit, register_child) = self.cpu.with_idle_peer_io(|io| {
             let lease = StoppedCpuLease {
@@ -5727,9 +5726,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 }
                 carrick_el1_abi::NATIVE_EXEC_PORT => {
                     match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::Peer)? {
-                        exec_service::NativeExecCrossing::Settled { successor, predecessor } => {
-                            exec_rebind = Some((successor, predecessor));
-                        }
+                        // The settlement rebound the successor itself.
+                        exec_service::NativeExecCrossing::Settled => {}
                         // The exec owner hands a root settlement on this
                         // lane back before anything changes.
                         exec_service::NativeExecCrossing::RootSettled(_) => {
@@ -5827,13 +5825,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         if let Some((child_binding, entry_task)) = register_child {
             self.cpu
                 .register_child_binding_with_entry_task(child_binding, entry_task)?;
-        }
-        if let Some((successor, predecessor)) = exec_rebind {
-            let root_successor = custody
-                .initial_task
-                .is_some_and(|initial| initial.mm == successor.context().mm);
-            self.cpu
-                .rebind_child_successor(successor, predecessor, root_successor)?;
         }
         if let Some(PhysicalProcessExit::Exited(_) | PhysicalProcessExit::RunFailed(_)) = exit {
             self.cpu.clear_child_bindings()?;
@@ -6200,7 +6191,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut pending_file = None;
         let mut pending_exec = None;
         let mut pending_backing = None;
-        let mut exec_rebind = None;
         let mut root_exec = None;
         let mut take_work = false;
         let (exit, register_child) = self.cpu.with_stopped_io(task, |io| {
@@ -6224,9 +6214,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 }
                 Some(ProductionPort::NativeExec) => {
                     match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::RootCustody)? {
-                        exec_service::NativeExecCrossing::Settled { successor, predecessor } => {
-                            exec_rebind = Some((successor, predecessor));
-                        }
+                        // The settlement rebound the successor itself.
+                        exec_service::NativeExecCrossing::Settled => {}
                         exec_service::NativeExecCrossing::RootSettled(settled) => {
                             root_exec = Some(settled);
                         }
@@ -6322,13 +6311,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         if let Some((child_binding, entry_task)) = register_child {
             self.cpu
                 .register_child_binding_with_entry_task(child_binding, entry_task)?;
-        }
-        if let Some((successor, predecessor)) = exec_rebind {
-            let root_successor = custody
-                .initial_task
-                .is_some_and(|initial| initial.mm == successor.context().mm);
-            self.cpu
-                .rebind_child_successor(successor, predecessor, root_successor)?;
         }
         if let Some(settled) = root_exec {
             // Guest entry on this CPU is refused until the executor consumes
