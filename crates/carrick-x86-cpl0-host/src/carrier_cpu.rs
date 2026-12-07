@@ -819,14 +819,6 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             .remove(&root)
             .map(|(binding, _)| binding))
     }
-    pub fn clear_child_bindings(&mut self) -> Result<(), TrapError> {
-        self.child_bindings
-            .0
-            .lock()
-            .map_err(|_| boundary_error("child binding authority poisoned"))?
-            .clear();
-        Ok(())
-    }
     /// Read-only template, never a task or MM owner capability.
     pub fn neutral_image(&self) -> &X86VcpuSnapshot {
         &self.neutral

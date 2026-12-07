@@ -12,8 +12,8 @@
  *               runs the child's other member, which keeps crossing to
  *               the host (a one-byte stdout write) from the child's root.
  * The run's result is the run failure (exit 125, "carrick: run failed").
- * Exit 91: a syscall failed. 92: the root's wait returned. 94: the members
- * never stood on both CPUs.
+ * Exit 91: a syscall failed. 92: the root reaped the child. 160 + errno:
+ * the root's wait failed. 94: the members never stood on both CPUs.
  */
 #ifndef FAIL_CPU
 #error FAIL_CPU must be 0 or 1
@@ -28,13 +28,22 @@ _start:
     test %eax, %eax
     jz child
     js failure
+    mov %eax, %r12d
     mov %eax, %edi                /* wait4(child, &status, 0, NULL) */
     lea status(%rip), %rsi
     xor %edx, %edx
     xor %r10d, %r10d
     mov $61, %eax
     syscall
-    mov $92, %edi                 /* the run must have failed first */
+    /* The run must have failed first. 92: the child was reaped (its
+       status in `status`); 160 + errno: the wait failed. */
+    cmp %r12d, %eax
+    je reaped
+    neg %eax
+    lea 160(%rax), %edi
+    jmp exit
+reaped:
+    mov $92, %edi
     jmp exit
 child:
     mov $0x50f00, %edi            /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */

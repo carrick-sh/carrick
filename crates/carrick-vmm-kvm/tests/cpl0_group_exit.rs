@@ -306,9 +306,11 @@ fn run_failure_beside_child(test: &str, fail_cpu: &str) {
     let define = format!("-DFAIL_CPU={fail_cpu}");
     let elf = kvm_pool_fixture::assemble_fixture("native_run_failure_beside_child.S", &[&define]);
     let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+    // The member looping on the child's root crosses to the host on every
+    // pass until the run ends, so the exit budget is generous.
     let outcome = kvm_pool_fixture::try_run_instrumented_program_with_dispatcher(
         &program,
-        256,
+        65536,
         kvm_pool_fixture::ROOT_AFFINITY_ANY,
         carrick_kernel::dispatch::SyscallDispatcher::default(),
     )
@@ -318,8 +320,8 @@ fn run_failure_beside_child(test: &str, fail_cpu: &str) {
     assert_eq!(
         outcome.run.exit_code, 125,
         "the injected run failure must be the run's result (91: a syscall \
-         failed, 92: the root's wait returned, 94: the members never stood \
-         on both CPUs): {stderr}"
+         failed, 92: the root reaped the child, 160 + errno: the root's wait \
+         failed, 94: the members never stood on both CPUs): {stderr}"
     );
     assert!(stderr.contains("carrick: run failed"), "{stderr}");
     assert_eq!(

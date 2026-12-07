@@ -938,7 +938,12 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
             }
         };
         lane.loaded_generation = None;
-        if carrick_hal::vcpu_run::current_shutdown_requested() {
+        // At shutdown, or once this lane published the run's result (its
+        // exit ends the run), no image is ever reloaded: the CPU is reset
+        // and the lease keeps its last snapshot. The CPU may stand on any
+        // root then, such as a fork child's whose run failure it crossed
+        // (#3249), so its image is never captured as the lease's own.
+        if carrick_hal::vcpu_run::current_shutdown_requested() || lane.completion_sent {
             if let Err(error) = lane.seat.reset_for_shutdown(task) {
                 return Err(ExecutorSaveError::new(
                     TrapError::Hypervisor(format!("carrier shutdown detach: {error}")),

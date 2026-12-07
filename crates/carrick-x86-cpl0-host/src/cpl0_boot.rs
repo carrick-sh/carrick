@@ -5842,9 +5842,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             self.cpu
                 .register_child_binding_with_entry_task(child_binding, entry_task)?;
         }
-        if let Some(PhysicalProcessExit::Exited(_) | PhysicalProcessExit::RunFailed(_)) = exit {
-            self.cpu.clear_child_bindings()?;
-        }
         let executable = pending_file.as_ref().and_then(|pending| {
             custody.native_file_executable(pending.ticket.request().identity.birth, &pending.record)
         });
@@ -6337,9 +6334,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     "a second root exec settled before the first was consumed",
                 ));
             }
-        }
-        if let Some(PhysicalProcessExit::Exited(_) | PhysicalProcessExit::RunFailed(_)) = exit {
-            self.cpu.clear_child_bindings()?;
         }
         let executable = pending_file.as_ref().and_then(|pending| {
             custody.native_file_executable(pending.ticket.request().identity.birth, &pending.record)
