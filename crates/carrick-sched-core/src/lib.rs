@@ -4525,10 +4525,17 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 Handback::from_raw(rec.raw_handback()),
                 Some(Handback::Signal | Handback::Timeout)
             );
+        let previous_handback = rec.raw_handback();
         if !keep_owner_handback {
             let _ = rec.store_owner_wake(Handback::Resumed, None);
         }
-        self.publish_link_park(record, seq, from, None)
+        if self.publish_link_park(record, seq, from, None) {
+            return true;
+        }
+        // A host request won `OnCpu`: the record goes back to its running
+        // owner exactly as it was, as the sibling parks return it.
+        rec.restore_owner_handback_after_failed_park(previous_handback);
+        false
     }
 
     /// [`Self::publish_object_park`] for a native service's link-only park
