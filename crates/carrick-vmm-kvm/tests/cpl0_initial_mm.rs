@@ -6758,8 +6758,8 @@ fn reschedule_owed_inside_cpl0_preempts_inside_a_crossing_free_user_spin() {
 /// Two off-root boundaries are triggered deterministically through
 /// `KvmOffRootKickProbe` on the exact next actual entry of the same loaded CPU:
 /// - `WORK_PORT` while standing on `maintenance_root`;
-/// - `NATIVE_CHILD_RETIRE_PORT` right after `unregister_child_binding` drops
-///   the retiring child's binding while CR3 still stands on that child's root.
+/// - `NATIVE_CHILD_RETIRE_PORT` while CR3 still stands on the retiring
+///   child's root, whose binding stays registered until its release (#3249).
 fn assert_off_root_kicks(arm_maintenance: bool, arm_retired_child: bool) {
     use carrick_runtime::prepare::{KvmOffRootKickProbe, KvmOffRootKickTarget, KvmPoolTestControl};
 
@@ -6803,7 +6803,14 @@ fn assert_off_root_kicks(arm_maintenance: bool, arm_retired_child: bool) {
             "{target:?} must return state: None: {obs:?}"
         );
         assert_eq!(obs.stopped_root, obs.expected_root, "{target:?}: {obs:?}");
-        assert!(!obs.child_binding_present, "{target:?}: {obs:?}");
+        // The maintenance root never has a child binding; a retiring
+        // child's root keeps its binding until its release proves the root
+        // absent from every CPU (#3249).
+        assert_eq!(
+            obs.child_binding_present,
+            target == KvmOffRootKickTarget::RetiredChildRoot,
+            "{target:?}: {obs:?}"
+        );
         assert!(!obs.can_save_loaded, "{target:?}: {obs:?}");
         assert!(obs.retained_loaded_custody, "{target:?}: {obs:?}");
         obs.stopped_root

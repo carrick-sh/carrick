@@ -736,7 +736,7 @@ pub use crate::vcpu_loop::executor::carrier::InjectedExecutorDeath as KvmInjecte
 pub enum KvmOffRootKickTarget {
     /// Physical `WORK_PORT` crossing while CR3 stands on `maintenance_root`.
     MaintenanceRoot,
-    /// Physical `NATIVE_CHILD_RETIRE_PORT` crossing after child unregistration.
+    /// Physical `NATIVE_CHILD_RETIRE_PORT` crossing on the retiring child's root.
     RetiredChildRoot,
 }
 
