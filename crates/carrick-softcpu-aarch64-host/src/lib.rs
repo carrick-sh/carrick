@@ -20,14 +20,16 @@ pub use facade::{
     soft_carrier_capabilities, stamp_soft_boot_carrier_capabilities,
 };
 pub use memory::SoftMemory;
-#[cfg(any(test, feature = "test-support"))]
-pub use runner::{SoftSignalPublishSite, run_single_process_with_executor_setup_and_signal_publish_hook};
 pub use runner::{
     El1RouteCensus, Hvc2ReplyCensus, SoftCarrierActiveError, SoftFaultTermination, SoftProcessRun,
     SoftRootPublication, SoftSingleProcessConfig, drive_single_process_engine, run_single_process,
     run_single_process_with_executor, run_single_process_with_executor_and_setup,
     sample_el1_counted_enosys, sample_el1_lifecycle_declines, sample_el1_process_entries,
     sample_el1_routes, sample_el1_served, sample_root_publication,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use runner::{
+    SoftSignalPublishSite, run_single_process_with_executor_setup_and_signal_publish_hook,
 };
 
 use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, SpawnExecutor};
