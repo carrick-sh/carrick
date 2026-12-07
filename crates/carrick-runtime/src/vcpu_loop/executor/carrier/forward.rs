@@ -1,0 +1,498 @@
+//! The forward-settlement core every carrier exit service shares (#3631).
+//!
+//! A carrier stops a guest task on a call the ring hands to the host (a
+//! forward). Decoding the stopped register frame into a [`SyscallRequest`] is
+//! ISA mechanics and stays with each [`super::IsaExitService`]. What the host
+//! then decides is not:
+//!
+//! - whose authority the forward runs under ([`ForwardAuthority`]): the
+//!   bound task, a member of its thread group, or an in-zone child;
+//! - how a dispatched outcome settles ([`settle_dispatched`]): it finishes
+//!   now, ends the process, parks on the bound task's own lease, or is a
+//!   typed refusal ([`ForwardAuthorityRefusal`]);
+//! - the frame a parked task keeps while its continuation waits
+//!   ([`RetainedForwardSlot`], [`block_forward`]);
+//! - what a resumed continuation's effects mean ([`route_resume_effects`]);
+//! - the run root binding every executor's idle lane serves ([`RootBinding`]).
+//!
+//! x86 CPL0 (KVM and the soft x86 CPU) is the first client; the soft A64
+//! exit service is the second (#3631 step 3).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use carrick_hal::TrapError;
+use carrick_kernel::dispatch::{DispatchOutcome, SyscallRequest};
+use carrick_kernel::kernel::KernelContext;
+use carrick_kernel::kernel::continuation::{
+    BlockedContinuationRequest, ContinuationResumeEffects, RestartDecision,
+};
+
+use super::block_on_continuation;
+use crate::vcpu_loop::executor::{ExecutorExit, ExecutorSubmissionContext};
+
+#[cfg(test)]
+mod tests;
+
+/// A guest process exit status as the carrier reports it: the low eight bits
+/// of the Linux exit code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GuestExitStatus(u8);
+
+impl GuestExitStatus {
+    pub(crate) const fn from_linux_code(code: i32) -> Self {
+        Self(code as u8)
+    }
+
+    pub(crate) const fn code(self) -> i32 {
+        self.0 as i32
+    }
+}
+
+/// The host's disposition of one Linux call forwarded by the shared guest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ForwardDisposition {
+    Return(i64),
+    Refused(carrick_abi::LinuxErrno),
+    Exit(GuestExitStatus),
+}
+
+/// The crossing policy's class of one forwarded call: served on the host,
+/// or refused with a counted ENOSYS. Each ISA classifies its own numbers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ForwardClass {
+    Host(&'static str),
+    Refuse(&'static str),
+}
+
+impl ForwardClass {
+    pub(crate) const fn family(self) -> &'static str {
+        match self {
+            Self::Host(family) | Self::Refuse(family) => family,
+        }
+    }
+}
+
+/// Which task of the bound process the stopped CPU authenticated: the task
+/// the binding was issued to, or another member of its thread group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StoppedSubject {
+    Leader,
+    Member,
+}
+
+/// Whose authority a stopped forward runs under, from the authenticated task
+/// identity the carrier resolved for the stopping CPU. Only the task whose
+/// binding this executor holds has a host `KernelContext` and (on a loaded
+/// lane) a host execution lease. An in-zone forked child has neither: its fd
+/// table, credentials and waits live in the ring, and the root's context or
+/// lease must never stand in for them. A member of the bound task's own
+/// thread group (#2780) shares the process: the host fd table, credentials
+/// and host-root resources are the process's, so its crossing is served
+/// under the process's context as a [`HostContextCrossing::Member`]. The
+/// execution lease stays the leader's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardAuthority {
+    Task,
+    TaskMember,
+    InZoneChild,
+}
+
+impl ForwardAuthority {
+    /// The authority of the task `stopped` (as `subject` of its process) for
+    /// a binding issued to `bound`.
+    pub(crate) fn of<T: Eq>(stopped: T, bound: T, subject: StoppedSubject) -> Self {
+        if stopped != bound {
+            return Self::InZoneChild;
+        }
+        match subject {
+            StoppedSubject::Leader => Self::Task,
+            StoppedSubject::Member => Self::TaskMember,
+        }
+    }
+
+    /// How a crossing that needs the process's host task context is served
+    /// for this authority; `None` when the stopped task owns no such context.
+    pub(crate) const fn host_context_crossing(
+        self,
+        has_submission: bool,
+    ) -> Option<HostContextCrossing> {
+        match self {
+            Self::Task => Some(HostContextCrossing::Owner {
+                may_park: has_submission,
+            }),
+            Self::TaskMember => Some(HostContextCrossing::Member),
+            Self::InZoneChild => None,
+        }
+    }
+
+    /// Host-root file resources belong to the bound task's process: every
+    /// member of its thread group resolves host files through them.
+    pub(crate) const fn holds_host_root_resources(self) -> bool {
+        matches!(self, Self::Task | Self::TaskMember)
+    }
+}
+
+/// Whose crossing runs under the bound process's host task context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostContextCrossing {
+    /// The bound task itself. A call that must wait parks on the execution
+    /// lease this lane holds, when it holds one.
+    Owner { may_park: bool },
+    /// Another member of the bound task's thread group. The decision stays
+    /// keyed on the member's own task key and generation (the stopped CPU's
+    /// authenticated member subject); only the process-wide host state is
+    /// shared. Its outcome is a [`MemberCrossing`].
+    Member,
+}
+
+/// The outcome of a thread-group member's crossing (#2780). A member has no
+/// execution lease on this lane, so the split between a call that finished
+/// and one that must wait is a type: nothing can park the stopped CPU, or
+/// the leader's lease, on a member's wait.
+#[derive(Debug)]
+pub(crate) enum MemberCrossing {
+    /// The call finished without waiting; the stopped CPU resumes the member
+    /// with this result.
+    NonBlocking(ForwardDisposition),
+    /// The call must wait. It needs a continuation the member owns; the
+    /// carrier builds none yet, so the run fails closed with
+    /// [`ForwardAuthorityRefusal::BlockingWait`].
+    Continuation,
+}
+
+impl MemberCrossing {
+    /// Classify a member's dispatch outcome. A process terminal is never a
+    /// member's crossing: the ring owns thread and group exit.
+    pub(crate) fn of(
+        outcome: &DispatchOutcome,
+        native: u64,
+    ) -> Result<Self, ForwardAuthorityRefusal> {
+        match outcome {
+            DispatchOutcome::Returned { value } => {
+                Ok(Self::NonBlocking(ForwardDisposition::Return(*value)))
+            }
+            DispatchOutcome::Errno { errno } => {
+                Ok(Self::NonBlocking(ForwardDisposition::Refused(*errno)))
+            }
+            DispatchOutcome::Exit { .. } | DispatchOutcome::ThreadExit { .. } => {
+                Err(ForwardAuthorityRefusal::HostTaskContext { native })
+            }
+            _ => Ok(Self::Continuation),
+        }
+    }
+
+    pub(crate) fn settle<H>(self) -> Result<ForwardDecision<H>, ForwardAuthorityRefusal> {
+        match self {
+            Self::NonBlocking(disposition) => Ok(ForwardDecision::Immediate(disposition)),
+            Self::Continuation => Err(ForwardAuthorityRefusal::BlockingWait),
+        }
+    }
+}
+
+/// A forward refused before any forward token is taken, because serving it
+/// would borrow an authority the stopped task does not own. The run fails
+/// closed with this reason; parking for in-zone children is follow-up work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardAuthorityRefusal {
+    /// The call needs a host task context (fd table, offsets, credentials)
+    /// that an in-zone child does not have, or is a process terminal from a
+    /// thread-group member. For a child it is a broken invariant: the ring
+    /// answers a fork child's unstaged crossing in ring with a counted
+    /// ENOSYS (`carrick_el1_linux::dispatch::unclaimed_native_syscall`), so
+    /// none should reach the carrier.
+    HostTaskContext { native: u64 },
+    /// The call must wait, and a wait parks only on the waiting task's own
+    /// execution lease; this executor holds none for the stopped task.
+    BlockingWait,
+}
+
+impl ForwardAuthorityRefusal {
+    pub(crate) const fn family(self) -> &'static str {
+        match self {
+            Self::HostTaskContext { .. } => "authority_host_task_context",
+            Self::BlockingWait => "authority_blocking_wait",
+        }
+    }
+}
+
+impl std::fmt::Display for ForwardAuthorityRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HostTaskContext { native } => write!(
+                formatter,
+                "forward refused: native syscall {native} from an in-zone child, or a process terminal from a thread-group member, reached the carrier (the ring answers it); it needs a host task context it does not own"
+            ),
+            Self::BlockingWait => formatter.write_str(
+                "forward refused: a blocking wait needs the stopped task's own execution lease",
+            ),
+        }
+    }
+}
+
+/// What a parked forward resumes as: a guest syscall to dispatch again, or
+/// an ISA's host readiness request `H` to sample again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ForwardRequest<H> {
+    Syscall(SyscallRequest),
+    HostReadiness(H),
+}
+
+impl<H> ForwardRequest<H> {
+    pub(crate) fn syscall(self) -> Option<SyscallRequest> {
+        match self {
+            Self::Syscall(request) => Some(request),
+            Self::HostReadiness(_) => None,
+        }
+    }
+}
+
+impl<H> From<ForwardRequest<H>> for BlockedContinuationRequest {
+    fn from(request: ForwardRequest<H>) -> Self {
+        match request {
+            ForwardRequest::Syscall(syscall) => Self::Syscall(syscall),
+            ForwardRequest::HostReadiness(_) => Self::HostReadiness,
+        }
+    }
+}
+
+/// What the host decided for one forward.
+pub(crate) enum ForwardDecision<H> {
+    /// A host-file crossing: the record captured from the guest at `address`,
+    /// served once the forward custody is released.
+    HostFile {
+        address: carrick_guest_arch::KernelVa,
+        record: Vec<u8>,
+    },
+    /// The call settled now; the stopped CPU resumes with this disposition.
+    Immediate(ForwardDisposition),
+    /// The call waits on the bound task's own lease.
+    Blocked(ForwardRequest<H>, Box<DispatchOutcome>),
+}
+
+/// Settle the dispatch `outcome` of `request`, served under the bound
+/// process's `host_context`. A member's crossing is a [`MemberCrossing`]; the
+/// owner's finishes now, ends the process, or parks, and parks only when
+/// this lane holds the owner's lease (`may_park`).
+pub(crate) fn settle_dispatched<H>(
+    outcome: DispatchOutcome,
+    host_context: HostContextCrossing,
+    native: u64,
+    request: ForwardRequest<H>,
+) -> Result<ForwardDecision<H>, ForwardAuthorityRefusal> {
+    let HostContextCrossing::Owner { may_park } = host_context else {
+        return MemberCrossing::of(&outcome, native).and_then(MemberCrossing::settle);
+    };
+    match outcome {
+        DispatchOutcome::Returned { value } => Ok(ForwardDecision::Immediate(
+            ForwardDisposition::Return(value),
+        )),
+        DispatchOutcome::Errno { errno } => Ok(ForwardDecision::Immediate(
+            ForwardDisposition::Refused(errno),
+        )),
+        DispatchOutcome::Exit { code } | DispatchOutcome::ThreadExit { code } => {
+            Ok(ForwardDecision::Immediate(ForwardDisposition::Exit(
+                GuestExitStatus::from_linux_code(code),
+            )))
+        }
+        _ if !may_park => Err(ForwardAuthorityRefusal::BlockingWait),
+        other => Ok(ForwardDecision::Blocked(request, Box::new(other))),
+    }
+}
+
+/// A parked forward: the seat's frame token `F` that completes it, and the
+/// request it resumes as.
+pub(crate) struct RetainedForward<F, H> {
+    pub(crate) frame: F,
+    pub(crate) request: ForwardRequest<H>,
+}
+
+/// The one forward a task binding retains while its continuation waits.
+pub(crate) struct RetainedForwardSlot<F, H>(Mutex<Option<RetainedForward<F, H>>>);
+
+impl<F, H> Default for RetainedForwardSlot<F, H> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<F, H> RetainedForwardSlot<F, H> {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<RetainedForward<F, H>>>, TrapError> {
+        self.0
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("retained forward poisoned".into()))
+    }
+
+    /// Retain `retained`. A slot already holding a forward refuses and keeps
+    /// the one it holds: a task parks on one forward at a time.
+    pub(crate) fn retain(&self, retained: RetainedForward<F, H>) -> Result<(), TrapError> {
+        let mut slot = self.lock()?;
+        if slot.is_some() {
+            return Err(TrapError::Hypervisor("forward already retained".into()));
+        }
+        *slot = Some(retained);
+        Ok(())
+    }
+
+    /// Take the retained forward for its task's resume.
+    pub(crate) fn take(&self) -> Result<RetainedForward<F, H>, TrapError> {
+        self.lock()?
+            .take()
+            .ok_or_else(|| TrapError::Hypervisor("blocked task lost its forward frame".into()))
+    }
+
+    pub(crate) fn is_retained(&self) -> Result<bool, TrapError> {
+        Ok(self.lock()?.is_some())
+    }
+}
+
+/// Park the bound task on `outcome`'s continuation, keyed on its own lease in
+/// `submission`, and retain `frame` (when this stop captured one) so the
+/// resume completes the same stopped call.
+pub(crate) fn block_forward<F, H: Copy>(
+    context: &KernelContext,
+    futex: &Arc<carrick_thread::thread::FutexTable>,
+    retained: &RetainedForwardSlot<F, H>,
+    submission: &mut ExecutorSubmissionContext<'_>,
+    request: ForwardRequest<H>,
+    outcome: DispatchOutcome,
+    frame: Option<F>,
+) -> Result<ExecutorExit, TrapError> {
+    let blocked = block_on_continuation(
+        context,
+        submission,
+        BlockedContinuationRequest::from(request),
+        outcome,
+        futex,
+    )?;
+    if let Some(frame) = frame {
+        retained.retain(RetainedForward { frame, request })?;
+    }
+    Ok(blocked)
+}
+
+/// What a resumed continuation's effects ask of the stopped call.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ResumeEffect {
+    Continue(Option<RestartDecision>),
+    Refuse(carrick_abi::LinuxErrno),
+}
+
+pub(crate) fn route_resume_effects(effects: ContinuationResumeEffects) -> ResumeEffect {
+    // The reservation's Drop requeues the exact signal. Until the carrier
+    // delivers signal frames on resume, return an interrupt refusal to this
+    // guest call rather than losing the signal or aborting the carrier.
+    if effects.reserved_signal.is_some() {
+        ResumeEffect::Refuse(carrick_abi::LINUX_EINTR)
+    } else {
+        ResumeEffect::Continue(effects.restart)
+    }
+}
+
+type ForwardCounts = BTreeMap<&'static str, u64>;
+
+/// Forward and refusal counters by family, for the run's census.
+#[derive(Default)]
+pub(crate) struct ForwardStats {
+    host: Mutex<ForwardCounts>,
+    refusal: Mutex<ForwardCounts>,
+    authority_refusals: Mutex<Vec<ForwardAuthorityRefusal>>,
+}
+
+impl ForwardStats {
+    pub(crate) fn record(&self, class: ForwardClass) -> Result<(), TrapError> {
+        let map = match class {
+            ForwardClass::Host(_) => &self.host,
+            ForwardClass::Refuse(_) => &self.refusal,
+        };
+        Self::count(map, class.family())
+    }
+
+    /// Refusals of a forward the stopped task's authority cannot serve are
+    /// counted beside the ENOSYS refusals, so a refused run shows them.
+    pub(crate) fn record_authority_refusal(
+        &self,
+        refusal: ForwardAuthorityRefusal,
+    ) -> Result<(), TrapError> {
+        self.authority_refusals
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("forward counters poisoned".into()))?
+            .push(refusal);
+        Self::count(&self.refusal, refusal.family())
+    }
+
+    fn count(map: &Mutex<ForwardCounts>, family: &'static str) -> Result<(), TrapError> {
+        let mut map = map
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("forward counters poisoned".into()))?;
+        let count = map.entry(family).or_default();
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| TrapError::Hypervisor("forward counter overflow".into()))?;
+        Ok(())
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<(ForwardCounts, ForwardCounts), TrapError> {
+        let host = self
+            .host
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("forward counters poisoned".into()))?
+            .clone();
+        let refusal = self
+            .refusal
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("forward counters poisoned".into()))?
+            .clone();
+        Ok((host, refusal))
+    }
+
+    pub(crate) fn authority_refusals(&self) -> Result<Vec<ForwardAuthorityRefusal>, TrapError> {
+        Ok(self
+            .authority_refusals
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("forward counters poisoned".into()))?
+            .clone())
+    }
+}
+
+/// The run root's current task binding, shared by every executor of one
+/// carrier. The idle lane serves root forwards and host files with it, so a
+/// root `execve` replaces it for all executors at once.
+pub(crate) struct RootBinding<B>(Mutex<Arc<B>>);
+
+impl<B> RootBinding<B> {
+    pub(crate) fn new(root: Arc<B>) -> Self {
+        Self(Mutex::new(root))
+    }
+
+    pub(crate) fn current(&self) -> Result<Arc<B>, TrapError> {
+        self.0
+            .lock()
+            .map(|root| Arc::clone(&root))
+            .map_err(|_| TrapError::Hypervisor("root binding poisoned".into()))
+    }
+
+    /// Replace the exact predecessor root with its exec successor once
+    /// `rebind` has moved the physical root custody. A predecessor that is
+    /// no longer the root is stale: `rebind` does not run and nothing
+    /// changes.
+    pub(crate) fn replace_exec(
+        &self,
+        predecessor: &Arc<B>,
+        successor: Arc<B>,
+        rebind: impl FnOnce() -> Result<(), TrapError>,
+    ) -> Result<(), TrapError> {
+        let mut root = self
+            .0
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("root binding poisoned".into()))?;
+        if !Arc::ptr_eq(&root, predecessor) {
+            return Err(TrapError::Hypervisor(
+                "exec retarget names a stale root binding".into(),
+            ));
+        }
+        rebind()?;
+        *root = successor;
+        Ok(())
+    }
+}

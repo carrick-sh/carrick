@@ -1,6 +1,5 @@
 //! The x86 CPL0 seat, task binding and exit service of the carrier
 //! executor. KVM and the soft x86 CPU run through these implementors.
-use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -53,9 +52,14 @@ use carrick_kernel::kernel::objects::{
 };
 use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, SubmissionAuthority};
 
+use super::carrier::forward::{
+    ForwardAuthority, ForwardAuthorityRefusal, ForwardClass, ForwardDecision, ForwardDisposition,
+    ForwardRequest, ForwardStats, HostContextCrossing, ResumeEffect, RetainedForwardSlot,
+    RootBinding, StoppedSubject, block_forward, route_resume_effects, settle_dispatched,
+};
 use super::carrier::{
     CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
-    Lane, LoadedStop, block_on_continuation, restart_interrupted, resume_blocked_lease,
+    Lane, LoadedStop, restart_interrupted, resume_blocked_lease,
 };
 use crate::vcpu_loop::executor::{
     ExecBindingReplacement, ExecBindingTransition, ExecSuccessorCustody, PersistentTaskBinding,
@@ -73,15 +77,13 @@ use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::{
     DispatchOutcome, FdWaitCompletion, StdioReadiness, SyscallDispatcher, SyscallRequest, WaitFds,
 };
-use carrick_kernel::kernel::continuation::{
-    ContinuationResumeEffects, RestartDecision, fold_continuation_completion,
-};
+use carrick_kernel::kernel::continuation::fold_continuation_completion;
 use carrick_x86::arch_context::X86ArchContext;
 use carrick_x86_cpl0_host::carrier_cpu::{CarrierCpuIo, CarrierRunExit, StoppedTaskExit};
 use carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo;
 use carrick_x86_cpl0_host::cpl0_boot::{
-    ForwardSubject, GuestExitStatus, InitialSyscallDisposition, KernelStackSnapshot,
-    PhysicalProcessExit, ProductionCpuFactory, ProductionCpuLease, ProductionForwardFrame,
+    ForwardSubject, KernelStackSnapshot, PhysicalProcessExit, ProductionCpuFactory,
+    ProductionCpuLease, ProductionForwardFrame,
 };
 
 /// A guest exception is an owned process outcome, separate from carrier failure.
@@ -162,7 +164,7 @@ type Cpl0Lane<M, Mem> = Lane<ProductionCpuLease<M, Mem>, Cpl0TaskBinding>;
 pub(crate) struct Cpl0ServiceShared {
     dispatcher: Arc<Mutex<SyscallDispatcher>>,
     reporter: Arc<CompatReporter>,
-    stats: Arc<Cpl0ForwardStats>,
+    stats: Arc<ForwardStats>,
     root_binding: Arc<RootBinding<Cpl0TaskBinding>>,
     bound_host_fds: Arc<BoundHostFds>,
     #[cfg(feature = "carrier-pool-test-control")]
@@ -173,7 +175,7 @@ impl Cpl0ServiceShared {
     pub(crate) fn new(
         dispatcher: Arc<Mutex<SyscallDispatcher>>,
         reporter: Arc<CompatReporter>,
-        stats: Arc<Cpl0ForwardStats>,
+        stats: Arc<ForwardStats>,
         root_binding: Arc<Cpl0TaskBinding>,
     ) -> Result<Self, TrapError> {
         let bound_host_fds = {
@@ -211,7 +213,7 @@ impl Cpl0ServiceShared {
 pub(crate) struct Cpl0ExitService<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     dispatcher: Arc<Mutex<SyscallDispatcher>>,
     reporter: Arc<CompatReporter>,
-    stats: Arc<Cpl0ForwardStats>,
+    stats: Arc<ForwardStats>,
     root_binding: Arc<RootBinding<Cpl0TaskBinding>>,
     bound_host_fds: Arc<BoundHostFds>,
     #[cfg(feature = "carrier-pool-test-control")]
@@ -251,130 +253,16 @@ fn bind_stdio_readiness(readiness: [Option<StdioReadiness>; 3]) -> Result<BoundH
     }))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Cpl0ResumeEffect {
-    Continue(Option<RestartDecision>),
-    Refuse(carrick_abi::LinuxErrno),
-}
+/// What an x86 forward parks on: a guest syscall, or an x86 host readiness
+/// crossing to sample again.
+type Cpl0ForwardRequest = ForwardRequest<HostReadinessRequest>;
+type Cpl0ForwardDecision = ForwardDecision<HostReadinessRequest>;
 
-fn route_cpl0_resume_effects(effects: ContinuationResumeEffects) -> Cpl0ResumeEffect {
-    // The reservation's Drop requeues the exact signal. Until x86 signal
-    // frames land, return an interrupt refusal to this guest call rather than
-    // losing the signal or aborting the carrier.
-    if effects.reserved_signal.is_some() {
-        Cpl0ResumeEffect::Refuse(carrick_abi::LINUX_EINTR)
-    } else {
-        Cpl0ResumeEffect::Continue(effects.restart)
-    }
-}
-
-#[cfg(test)]
-mod resume_effect_tests {
-    use super::*;
-    use carrick_abi::SigSet;
-    use carrick_kernel::kernel::continuation::test_support::bootstrap;
-    use carrick_kernel::kernel::continuation::{
-        ContinuationResumeEffects, ReservedSignal, RestartDecision,
-    };
-
-    #[test]
-    fn reserved_signal_refuses_guest_call_and_requeues_the_reservation() {
-        let (_kernel, context) = bootstrap(162_911);
-        let authority = context.signal_authority();
-        let signal = carrick_kernel::kernel::LinuxSignal::for_signal_number(10).unwrap();
-        authority.enqueue_thread_standard(signal, None);
-        let dequeued = authority.take_lowest_in(SigSet::EMPTY.with(10)).unwrap();
-        let (generation, action) = authority.action_with_generation(signal);
-        let reserved = ReservedSignal::kernel(
-            authority.clone(),
-            dequeued,
-            generation,
-            action,
-            SigSet::EMPTY,
-        );
-        let effects = ContinuationResumeEffects {
-            restart: Some(RestartDecision::NoRestart),
-            reserved_signal: Some(reserved),
-        };
-        assert_eq!(
-            route_cpl0_resume_effects(effects),
-            Cpl0ResumeEffect::Refuse(carrick_abi::LINUX_EINTR)
-        );
-        assert!(authority.take_lowest_in(SigSet::EMPTY.with(10)).is_some());
-    }
-
-    #[test]
-    fn restart_effect_stays_available_for_kvm_resume() {
-        let effects = ContinuationResumeEffects {
-            restart: Some(RestartDecision::Restart),
-            reserved_signal: None,
-        };
-        assert_eq!(
-            route_cpl0_resume_effects(effects),
-            Cpl0ResumeEffect::Continue(Some(RestartDecision::Restart))
-        );
-    }
-}
-
-type Cpl0ForwardCounts = BTreeMap<&'static str, u64>;
-
-#[derive(Default)]
-pub(crate) struct Cpl0ForwardStats {
-    host: Mutex<Cpl0ForwardCounts>,
-    refusal: Mutex<Cpl0ForwardCounts>,
-    authority_refusals: Mutex<Vec<ForwardAuthorityRefusal>>,
-}
-
-impl Cpl0ForwardStats {
-    fn record(&self, class: crate::prepare::InitialForwardClass) -> Result<(), TrapError> {
-        let map = match class {
-            crate::prepare::InitialForwardClass::Host(_) => &self.host,
-            crate::prepare::InitialForwardClass::Refuse(_) => &self.refusal,
-        };
-        Self::count(map, class.family())
-    }
-
-    /// Refusals of a forward the stopped task's authority cannot serve are
-    /// counted beside the ENOSYS refusals, so a refused run shows them.
-    fn record_authority_refusal(&self, refusal: ForwardAuthorityRefusal) -> Result<(), TrapError> {
-        self.authority_refusals
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("CPL0 forward counters poisoned".into()))?
-            .push(refusal);
-        Self::count(&self.refusal, refusal.family())
-    }
-
-    fn count(map: &Mutex<Cpl0ForwardCounts>, family: &'static str) -> Result<(), TrapError> {
-        let mut map = map
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("CPL0 forward counters poisoned".into()))?;
-        let count = map.entry(family).or_default();
-        *count = count
-            .checked_add(1)
-            .ok_or_else(|| TrapError::Hypervisor("CPL0 forward counter overflow".into()))?;
-        Ok(())
-    }
-
-    pub(crate) fn snapshot(&self) -> Result<(Cpl0ForwardCounts, Cpl0ForwardCounts), TrapError> {
-        let host = self
-            .host
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("CPL0 forward counters poisoned".into()))?
-            .clone();
-        let refusal = self
-            .refusal
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("CPL0 forward counters poisoned".into()))?
-            .clone();
-        Ok((host, refusal))
-    }
-
-    pub(crate) fn authority_refusals(&self) -> Result<Vec<ForwardAuthorityRefusal>, TrapError> {
-        Ok(self
-            .authority_refusals
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("CPL0 forward counters poisoned".into()))?
-            .clone())
+/// The neutral subject of the task the stopped x86 CPU authenticated.
+const fn stopped_subject(subject: ForwardSubject) -> StoppedSubject {
+    match subject {
+        ForwardSubject::Leader => StoppedSubject::Leader,
+        ForwardSubject::Member { .. } => StoppedSubject::Member,
     }
 }
 
@@ -406,184 +294,6 @@ impl OffRootKickTracker {
     }
 }
 
-struct RetainedForward {
-    frame: ProductionForwardFrame,
-    request: ForwardRequest,
-}
-
-#[derive(Clone, Copy)]
-enum ForwardRequest {
-    Syscall(SyscallRequest),
-    HostReadiness(HostReadinessRequest),
-}
-
-impl ForwardRequest {
-    fn syscall(self) -> Option<SyscallRequest> {
-        match self {
-            Self::Syscall(request) => Some(request),
-            Self::HostReadiness(_) => None,
-        }
-    }
-}
-
-impl From<ForwardRequest> for carrick_kernel::kernel::continuation::BlockedContinuationRequest {
-    fn from(request: ForwardRequest) -> Self {
-        match request {
-            ForwardRequest::Syscall(syscall) => Self::Syscall(syscall),
-            ForwardRequest::HostReadiness(_) => Self::HostReadiness,
-        }
-    }
-}
-
-enum ForwardDecision {
-    HostFile {
-        address: carrick_guest_arch::KernelVa,
-        record: Vec<u8>,
-    },
-    Immediate(InitialSyscallDisposition),
-    Blocked(ForwardRequest, Box<DispatchOutcome>),
-}
-
-/// Whose authority a stopped forward runs under, from the CR3-authenticated
-/// task identity the carrier resolved for the stopping CPU. Only the task
-/// whose [`Cpl0TaskBinding`] this executor holds has a host `KernelContext`
-/// and (on a loaded lane) a host execution lease. A CPL0-forked child has
-/// neither: its fd table, credentials and waits live in the ring, and the
-/// root's context or lease must never stand in for them. A member of the
-/// bound task's own thread group (#2780) shares the process: the host fd
-/// table, credentials and host-root resources are the process's, so its
-/// crossing is served under the process's context as a
-/// [`HostContextCrossing::Member`]. The execution lease stays the leader's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ForwardAuthority {
-    Task,
-    TaskMember,
-    InZoneChild,
-}
-
-impl ForwardAuthority {
-    fn of(task: TaskIdentity, binding: &Cpl0TaskBinding, subject: ForwardSubject) -> Self {
-        if task != binding.arch().task() {
-            return Self::InZoneChild;
-        }
-        match subject {
-            ForwardSubject::Leader => Self::Task,
-            ForwardSubject::Member { .. } => Self::TaskMember,
-        }
-    }
-
-    /// How a crossing that needs the process's host task context is served
-    /// for this authority; `None` when the stopped task owns no such context.
-    const fn host_context_crossing(self, has_submission: bool) -> Option<HostContextCrossing> {
-        match self {
-            Self::Task => Some(HostContextCrossing::Owner {
-                may_park: has_submission,
-            }),
-            Self::TaskMember => Some(HostContextCrossing::Member),
-            Self::InZoneChild => None,
-        }
-    }
-
-    /// Host-root file resources belong to the bound task's process: every
-    /// member of its thread group resolves host files through them.
-    const fn holds_host_root_resources(self) -> bool {
-        matches!(self, Self::Task | Self::TaskMember)
-    }
-}
-
-/// Whose crossing runs under the bound process's host task context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HostContextCrossing {
-    /// The bound task itself. A call that must wait parks on the execution
-    /// lease this lane holds, when it holds one.
-    Owner { may_park: bool },
-    /// Another member of the bound task's thread group. The decision stays
-    /// keyed on the member's own task key and generation (the stopped CPU's
-    /// authenticated [`ForwardSubject::Member`]); only the process-wide host
-    /// state is shared. Its outcome is a [`MemberCrossing`].
-    Member,
-}
-
-/// The outcome of a thread-group member's crossing (#2780). A member has no
-/// execution lease on this lane, so the split between a call that finished
-/// and one that must wait is a type: nothing can park the stopped CPU, or
-/// the leader's lease, on a member's wait.
-enum MemberCrossing {
-    /// The call finished without waiting; the stopped CPU resumes the member
-    /// with this result.
-    NonBlocking(InitialSyscallDisposition),
-    /// The call must wait. It needs a continuation the member owns; the
-    /// carrier builds none yet, so the run fails closed with
-    /// [`ForwardAuthorityRefusal::BlockingWait`].
-    Continuation,
-}
-
-impl MemberCrossing {
-    /// Classify a member's dispatch outcome. A process terminal is never a
-    /// member's crossing: the ring owns thread and group exit.
-    fn of(outcome: &DispatchOutcome, native: u64) -> Result<Self, ForwardAuthorityRefusal> {
-        match outcome {
-            DispatchOutcome::Returned { value } => {
-                Ok(Self::NonBlocking(InitialSyscallDisposition::Return(*value)))
-            }
-            DispatchOutcome::Errno { errno } => Ok(Self::NonBlocking(
-                InitialSyscallDisposition::Refused(*errno),
-            )),
-            DispatchOutcome::Exit { .. } | DispatchOutcome::ThreadExit { .. } => {
-                Err(ForwardAuthorityRefusal::HostTaskContext { native })
-            }
-            _ => Ok(Self::Continuation),
-        }
-    }
-
-    fn settle(self) -> Result<ForwardDecision, ForwardAuthorityRefusal> {
-        match self {
-            Self::NonBlocking(disposition) => Ok(ForwardDecision::Immediate(disposition)),
-            Self::Continuation => Err(ForwardAuthorityRefusal::BlockingWait),
-        }
-    }
-}
-
-/// A forward refused before any forward token is taken, because serving it
-/// would borrow an authority the stopped task does not own. The run fails
-/// closed with this reason; parking for in-zone children is follow-up work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForwardAuthorityRefusal {
-    /// The call needs a host task context (fd table, offsets, credentials)
-    /// that an in-zone child does not have, or is a process terminal from a
-    /// thread-group member. For a child it is a broken invariant: the ring
-    /// answers a fork child's unstaged crossing in ring with a counted
-    /// ENOSYS (`carrick_el1_linux::dispatch::unclaimed_native_syscall`), so
-    /// none should reach the carrier.
-    HostTaskContext { native: u64 },
-    /// The call must wait, and a wait parks only on the waiting task's own
-    /// execution lease; this executor holds none for the stopped task.
-    BlockingWait,
-}
-
-impl ForwardAuthorityRefusal {
-    const fn family(self) -> &'static str {
-        match self {
-            Self::HostTaskContext { .. } => "authority_host_task_context",
-            Self::BlockingWait => "authority_blocking_wait",
-        }
-    }
-}
-
-impl std::fmt::Display for ForwardAuthorityRefusal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::HostTaskContext { native } => write!(
-                formatter,
-                "forward refused: x86 syscall {native} from an in-zone child, or a process terminal from a thread-group member, reached the carrier (the ring answers it); it needs a host task context it does not own"
-            ),
-            Self::BlockingWait => formatter.write_str(
-                "forward refused: a blocking wait needs the stopped task's own execution lease",
-            ),
-        }
-    }
-}
-
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
     fn host_readiness_wait(
         request: HostReadinessRequest,
@@ -603,26 +313,19 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
     fn block_forward(
         binding: &Arc<Cpl0TaskBinding>,
         submission: &mut ExecutorSubmissionContext<'_>,
-        request: ForwardRequest,
+        request: Cpl0ForwardRequest,
         outcome: DispatchOutcome,
         frame: Option<ProductionForwardFrame>,
     ) -> Result<ExecutorExit, TrapError> {
-        let context = binding.fresh_context()?;
-        let blocked =
-            block_on_continuation(&context, submission, request, outcome, binding.futex())?;
-        if let Some(frame) = frame {
-            let mut retained = binding
-                .retained
-                .lock()
-                .map_err(|_| TrapError::Hypervisor("CPL0 retained frame poisoned".into()))?;
-            if retained.is_some() {
-                return Err(TrapError::Hypervisor(
-                    "CPL0 forward already retained".into(),
-                ));
-            }
-            *retained = Some(RetainedForward { frame, request });
-        }
-        Ok(blocked)
+        block_forward(
+            &binding.fresh_context()?,
+            binding.futex(),
+            &binding.retained,
+            submission,
+            request,
+            outcome,
+            frame,
+        )
     }
 
     #[cfg(feature = "carrier-pool-test-control")]
@@ -755,7 +458,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         let binding = &binding;
         let has_submission = submission.is_some();
         let stats = &self.stats;
-        let refuse = |refusal: ForwardAuthorityRefusal| -> Result<ForwardDecision, TrapError> {
+        let refuse = |refusal: ForwardAuthorityRefusal| -> Result<Cpl0ForwardDecision, TrapError> {
             stats.record_authority_refusal(refusal)?;
             Err(TrapError::Hypervisor(refusal.to_string()))
         };
@@ -766,19 +469,23 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         let (decision, token) = lane.seat_mut().capture_forward(task, |venue, frame| {
             // The stopped CPU names who asks: the bound task, a member of its
             // thread group, or an in-zone child.
-            let authority = ForwardAuthority::of(task, binding, venue.subject());
+            let authority = ForwardAuthority::of(
+                task,
+                binding.arch().task(),
+                stopped_subject(venue.subject()),
+            );
             // Only the bound task may park, and only on the lease this lane holds.
             let host_context = authority.host_context_crossing(has_submission);
             let can_block = host_context == Some(HostContextCrossing::Owner { may_park: true });
             if frame.rax == carrick_el1_abi::HostFileCrossing::NUMBER {
-                stats.record(crate::prepare::InitialForwardClass::Host("host-file"))?;
+                stats.record(ForwardClass::Host("host-file"))?;
                 if frame.rcx != carrick_el1_abi::HostFileCrossing::FRAME_TAG {
                     return Err(TrapError::Hypervisor("host file crossing tag".into()));
                 }
                 let address = carrick_guest_arch::KernelVa::new(frame.rdi);
                 let len = usize::try_from(frame.rsi)
                     .map_err(|_| TrapError::Hypervisor("host file crossing length".into()))?;
-                return Ok(ForwardDecision::HostFile {
+                return Ok(Cpl0ForwardDecision::HostFile {
                     address,
                     record: venue.capture_host_file(address, len)?,
                 });
@@ -790,9 +497,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 // The carrier's stdio custody accepts only the exact
                 // description it admitted at boot, once (#2820).
                 venue.release_stdio(frame.rdi, frame.rsi, frame.rdx)?;
-                return Ok(ForwardDecision::Immediate(
-                    InitialSyscallDisposition::Return(0),
-                ));
+                return Ok(Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(
+                    0,
+                )));
             }
             if frame.rax == carrick_el1_abi::HostObjectWriteCrossing::NUMBER
                 && frame.rcx == carrick_el1_abi::HostObjectWriteCrossing::FRAME_TAG
@@ -816,11 +523,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                         .map_err(|error| {
                             TrapError::Hypervisor(format!("host object write copy: {error}"))
                         })?;
-                    return Ok(ForwardDecision::Immediate(
-                        InitialSyscallDisposition::Return(
-                            dispatcher.forward_stdio_bytes(stdio_fd, &bytes),
-                        ),
-                    ));
+                    return Ok(Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(
+                        dispatcher.forward_stdio_bytes(stdio_fd, &bytes),
+                    )));
                 }
                 if let Some(host_fd) = object.host_fd() {
                     let fd_arg = u64::try_from(host_fd.raw()).map_err(|_| {
@@ -856,24 +561,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                                 "dispatch x86 host object write: {error}"
                             ))
                         })?;
-                    if host_context == HostContextCrossing::Member {
-                        return MemberCrossing::of(&outcome, raw.native_number.0)
-                            .and_then(MemberCrossing::settle)
-                            .or_else(refuse);
-                    }
-                    return match outcome {
-                        DispatchOutcome::Returned { value } => Ok(ForwardDecision::Immediate(
-                            InitialSyscallDisposition::Return(value),
-                        )),
-                        DispatchOutcome::Errno { errno } => Ok(ForwardDecision::Immediate(
-                            InitialSyscallDisposition::Refused(errno),
-                        )),
-                        _ if !can_block => refuse(ForwardAuthorityRefusal::BlockingWait),
-                        other => Ok(ForwardDecision::Blocked(
-                            ForwardRequest::Syscall(request),
-                            Box::new(other),
-                        )),
-                    };
+                    return settle_dispatched(
+                        outcome,
+                        host_context,
+                        raw.native_number.0,
+                        ForwardRequest::Syscall(request),
+                    )
+                    .or_else(refuse);
                 }
                 return Err(TrapError::Hypervisor(
                     "invalid host object write binding".into(),
@@ -883,29 +577,28 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 match ReadinessCrossing::decode(frame, std::time::Instant::now)? {
                     ReadinessCrossing::Other => None,
                     ReadinessCrossing::Refused(errno) => {
-                        return Ok(ForwardDecision::Immediate(
-                            InitialSyscallDisposition::Refused(errno),
-                        ));
+                        return Ok(Cpl0ForwardDecision::Immediate(ForwardDisposition::Refused(
+                            errno,
+                        )));
                     }
                     ReadinessCrossing::Request(readiness) => Some(readiness),
                 }
             {
-                self.stats
-                    .record(crate::prepare::InitialForwardClass::Host("readiness"))?;
+                self.stats.record(ForwardClass::Host("readiness"))?;
                 return match sample_host_readiness(venue, &readiness, &self.bound_host_fds)? {
-                    HostReadinessStep::Ready(value) => Ok(ForwardDecision::Immediate(
-                        InitialSyscallDisposition::Return(value),
+                    HostReadinessStep::Ready(value) => Ok(Cpl0ForwardDecision::Immediate(
+                        ForwardDisposition::Return(value),
                     )),
                     HostReadinessStep::Wait(fds) => {
                         match Self::host_readiness_wait(readiness, fds) {
                             Some(_) if !can_block => refuse(ForwardAuthorityRefusal::BlockingWait),
-                            Some(outcome) => Ok(ForwardDecision::Blocked(
+                            Some(outcome) => Ok(Cpl0ForwardDecision::Blocked(
                                 ForwardRequest::HostReadiness(readiness),
                                 Box::new(outcome),
                             )),
-                            None => Ok(ForwardDecision::Immediate(
-                                InitialSyscallDisposition::Return(0),
-                            )),
+                            None => Ok(Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(
+                                0,
+                            ))),
                         }
                     }
                 };
@@ -925,15 +618,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     let value = carrick_personality_linux::arch_prctl::service_arch_prctl(
                         venue, code, addr,
                     )?;
-                    return Ok(ForwardDecision::Immediate(
-                        InitialSyscallDisposition::Return(value),
-                    ));
+                    return Ok(Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(
+                        value,
+                    )));
                 }
             };
             let class = crate::prepare::classify_initial_x86_forward(raw.native_number, raw.args);
-            if host_context.is_none()
-                && matches!(class, crate::prepare::InitialForwardClass::Host(_))
-            {
+            if host_context.is_none() && matches!(class, ForwardClass::Host(_)) {
                 // The ring answers a fork child's unstaged crossing in ring
                 // (`unclaimed_native_syscall`); one reaching here is a broken
                 // invariant, never served under the root's authority.
@@ -943,8 +634,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             }
             self.stats.record(class)?;
             match class {
-                crate::prepare::InitialForwardClass::Host(_) => {}
-                refusal @ crate::prepare::InitialForwardClass::Refuse(_) => {
+                ForwardClass::Host(_) => {}
+                refusal @ ForwardClass::Refuse(_) => {
                     self.reporter
                         .record(carrick_kernel::compat::CompatEvent::partial_syscall(
                             raw.number.0,
@@ -952,42 +643,33 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                             carrick_kernel::compat::SyscallArgs::new(raw.args),
                             format!("cpl0_{}_owner_unbound", refusal.family()),
                         ));
-                    return Ok(ForwardDecision::Immediate(
-                        InitialSyscallDisposition::Refused(carrick_abi::LINUX_ENOSYS),
-                    ));
+                    return Ok(Cpl0ForwardDecision::Immediate(ForwardDisposition::Refused(
+                        carrick_abi::LINUX_ENOSYS,
+                    )));
                 }
             }
+            // The refusal above leaves only a crossing the stopped task's
+            // own host context serves.
+            let Some(host_context) = host_context else {
+                return refuse(ForwardAuthorityRefusal::HostTaskContext {
+                    native: raw.native_number.0,
+                });
+            };
             let kernel = binding.fresh_context()?;
             let request = SyscallRequest::from_raw(raw).with_current_guest_sp(Some(frame.rsp));
             let outcome = dispatcher
                 .dispatch(&kernel, request, venue, &self.reporter)
                 .map_err(|error| TrapError::Hypervisor(format!("dispatch x86 syscall: {error}")))?;
-            if host_context == Some(HostContextCrossing::Member) {
-                return MemberCrossing::of(&outcome, raw.native_number.0)
-                    .and_then(MemberCrossing::settle)
-                    .or_else(refuse);
-            }
-            match outcome {
-                DispatchOutcome::Returned { value } => Ok(ForwardDecision::Immediate(
-                    InitialSyscallDisposition::Return(value),
-                )),
-                DispatchOutcome::Errno { errno } => Ok(ForwardDecision::Immediate(
-                    InitialSyscallDisposition::Refused(errno),
-                )),
-                DispatchOutcome::Exit { code } | DispatchOutcome::ThreadExit { code } => {
-                    Ok(ForwardDecision::Immediate(InitialSyscallDisposition::Exit(
-                        GuestExitStatus::from_linux_code(code),
-                    )))
-                }
-                _ if !can_block => refuse(ForwardAuthorityRefusal::BlockingWait),
-                other => Ok(ForwardDecision::Blocked(
-                    ForwardRequest::Syscall(request),
-                    Box::new(other),
-                )),
-            }
+            settle_dispatched(
+                outcome,
+                host_context,
+                raw.native_number.0,
+                ForwardRequest::Syscall(request),
+            )
+            .or_else(refuse)
         })?;
         let decision = match decision {
-            ForwardDecision::HostFile {
+            Cpl0ForwardDecision::HostFile {
                 address,
                 mut record,
             } => {
@@ -996,8 +678,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 let source = if carrick_core_abi::host_file::reply(&record).is_some() {
                     None
                 } else {
-                    let served = if ForwardAuthority::of(task, binding, token.subject())
-                        .holds_host_root_resources()
+                    let served = if ForwardAuthority::of(
+                        task,
+                        binding.arch().task(),
+                        stopped_subject(token.subject()),
+                    )
+                    .holds_host_root_resources()
                     {
                         dispatcher.serve_host_root_file(
                             &binding.host_root_resources,
@@ -1027,28 +713,29 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                             dispatcher.admit_window_inode(fd)
                         })
                     })?;
-                ForwardDecision::Immediate(InitialSyscallDisposition::Return(0))
+                Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(0))
             }
             decision => decision,
         };
         drop(dispatcher);
         match decision {
-            ForwardDecision::HostFile { .. } => {
+            Cpl0ForwardDecision::HostFile { .. } => {
                 return Err(TrapError::Hypervisor("unsettled host file record".into()));
             }
-            ForwardDecision::Blocked(request, outcome) => {
+            Cpl0ForwardDecision::Blocked(request, outcome) => {
                 let submission = submission.ok_or_else(|| {
                     TrapError::Hypervisor(ForwardAuthorityRefusal::BlockingWait.to_string())
                 })?;
                 return Self::block_forward(binding, submission, request, *outcome, Some(token));
             }
-            ForwardDecision::Immediate(InitialSyscallDisposition::Return(value)) => {
+            Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(value)) => {
                 lane.seat_mut().complete_forward(task, token, value)?
             }
-            ForwardDecision::Immediate(InitialSyscallDisposition::Refused(errno)) => lane
-                .seat_mut()
-                .complete_forward(task, token, errno.guest_retval())?,
-            ForwardDecision::Immediate(InitialSyscallDisposition::Exit(status)) => {
+            Cpl0ForwardDecision::Immediate(ForwardDisposition::Refused(errno)) => {
+                lane.seat_mut()
+                    .complete_forward(task, token, errno.guest_retval())?
+            }
+            Cpl0ForwardDecision::Immediate(ForwardDisposition::Exit(status)) => {
                 lane.publish_exit(InitialProcessExit::Exited {
                     code: status.code(),
                     exits: exited,
@@ -1296,17 +983,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         task: TaskIdentity,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
-        let retained = binding
-            .retained
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("KVM retained frame poisoned".into()))?
-            .take()
-            .ok_or_else(|| TrapError::Hypervisor("KVM blocked task lost forward frame".into()))?;
+        let retained = binding.retained.take()?;
         let context = binding.fresh_context()?;
         let mut result = resume_blocked_lease(submission, &context)?;
-        let restart = match route_cpl0_resume_effects(result.take_resume_effects()) {
-            Cpl0ResumeEffect::Continue(restart) => restart,
-            Cpl0ResumeEffect::Refuse(errno) => {
+        let restart = match route_resume_effects(result.take_resume_effects()) {
+            ResumeEffect::Continue(restart) => restart,
+            ResumeEffect::Refuse(errno) => {
                 lane.seat_mut()
                     .complete_forward(task, retained.frame, errno.guest_retval())?;
                 return lane.loaded_syscall_boundary();
@@ -1370,13 +1052,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                 lane.loaded_syscall_boundary()
             }
             other => {
-                let mut slot = binding
-                    .retained
-                    .lock()
-                    .map_err(|_| TrapError::Hypervisor("KVM retained frame poisoned".into()))?;
                 let request = retained.request;
-                *slot = Some(retained);
-                drop(slot);
+                binding.retained.retain(retained)?;
                 Self::block_forward(binding, submission, request, other, None)
             }
         }
@@ -1625,48 +1302,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
     }
 }
 
-/// The run root's current task binding, shared by every executor of one
-/// carrier. The idle lane serves root forwards and host files with it, so a
-/// root `execve` replaces it for all executors at once.
-struct RootBinding<B>(Mutex<Arc<B>>);
-
-impl<B> RootBinding<B> {
-    fn new(root: Arc<B>) -> Self {
-        Self(Mutex::new(root))
-    }
-
-    fn current(&self) -> Result<Arc<B>, TrapError> {
-        self.0
-            .lock()
-            .map(|root| Arc::clone(&root))
-            .map_err(|_| TrapError::Hypervisor("CPL0 root binding poisoned".into()))
-    }
-
-    /// Replace the exact predecessor root with its exec successor once
-    /// `rebind` has moved the physical root custody. A predecessor that is
-    /// no longer the root is stale: `rebind` does not run and nothing
-    /// changes.
-    fn replace_exec(
-        &self,
-        predecessor: &Arc<B>,
-        successor: Arc<B>,
-        rebind: impl FnOnce() -> Result<(), TrapError>,
-    ) -> Result<(), TrapError> {
-        let mut root = self
-            .0
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("CPL0 root binding poisoned".into()))?;
-        if !Arc::ptr_eq(&root, predecessor) {
-            return Err(TrapError::Hypervisor(
-                "CPL0 exec retarget names a stale root binding".into(),
-            ));
-        }
-        rebind()?;
-        *root = successor;
-        Ok(())
-    }
-}
-
 pub(crate) struct Cpl0TaskBinding {
     identity: TaskLoadIdentity,
     arch: GuestArchBinding,
@@ -1680,30 +1315,9 @@ pub(crate) struct Cpl0TaskBinding {
     exec_transferred: AtomicBool,
     kernel_binding: KernelTaskBinding,
     host_root_resources: carrick_kernel::dispatch::resources::HostRootResources,
-    retained: Mutex<Option<RetainedForward>>,
+    retained: RetainedForwardSlot<ProductionForwardFrame, HostReadinessRequest>,
     kernel_stack: Mutex<Option<KernelStackSnapshot>>,
     futex: Arc<carrick_thread::thread::FutexTable>,
-}
-
-#[cfg(test)]
-mod forward_owner_tests {
-    use super::*;
-
-    #[test]
-    fn host_readiness_capture_has_no_guest_syscall_number() {
-        let request = ForwardRequest::HostReadiness(HostReadinessRequest {
-            address: 0x1000,
-            count: 1,
-            deadline: None,
-            sig_mask: carrick_abi::WaitSigMask::NONE,
-        });
-        assert!(request.syscall().is_none());
-        assert_eq!(
-            carrick_kernel::kernel::continuation::BlockedContinuationRequest::from(request)
-                .restart_class(),
-            carrick_kernel::kernel::continuation::RestartClass::Never
-        );
-    }
 }
 
 impl Cpl0TaskBinding {
@@ -1768,7 +1382,7 @@ impl Cpl0TaskBinding {
             host_root_resources: carrick_kernel::dispatch::resources::HostRootResources::capture(
                 context,
             ),
-            retained: Mutex::new(None),
+            retained: RetainedForwardSlot::default(),
             kernel_stack: Mutex::new(None),
             futex: Arc::new(carrick_thread::thread::FutexTable::new()),
         })
@@ -1794,12 +1408,7 @@ impl Cpl0TaskBinding {
                 "CPL0 exec successor names another task or a stale predecessor".to_owned(),
             ));
         }
-        if self
-            .retained
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("CPL0 retained frame poisoned".into()))?
-            .is_some()
-        {
+        if self.retained.is_retained()? {
             return Err(TrapError::Hypervisor(
                 "CPL0 exec predecessor still retains a blocked forward".to_owned(),
             ));
@@ -1957,74 +1566,6 @@ mod tests {
     use carrick_kernel::kernel::objects::ExecutorId;
     use carrick_kernel::kernel::{Kernel, KernelContext, LinuxSignal, RootBootstrap, Scheduler};
     use std::sync::Arc;
-
-    /// Predicate witness only: a behavioural host-fd refusal needs an
-    /// in-zone child that can own a host fd, tracked by #599 and #586.
-    #[test]
-    fn in_zone_child_host_fd_write_predicate_refuses_root_task_context() {
-        assert_eq!(
-            ForwardAuthority::Task.host_context_crossing(true),
-            Some(HostContextCrossing::Owner { may_park: true })
-        );
-        assert_eq!(
-            ForwardAuthority::InZoneChild.host_context_crossing(true),
-            None
-        );
-        assert_eq!(
-            ForwardAuthority::TaskMember.host_context_crossing(true),
-            Some(HostContextCrossing::Member)
-        );
-        assert!(ForwardAuthority::TaskMember.holds_host_root_resources());
-        assert!(!ForwardAuthority::InZoneChild.holds_host_root_resources());
-    }
-
-    /// #2780: a member's finished call resumes it; a call that must wait
-    /// is a `Continuation` and fails closed; a process terminal is refused.
-    #[test]
-    fn member_crossing_splits_finished_from_waiting() {
-        let finished = MemberCrossing::of(&DispatchOutcome::Returned { value: 2 }, 1);
-        assert!(matches!(
-            finished,
-            Ok(MemberCrossing::NonBlocking(
-                InitialSyscallDisposition::Return(2)
-            ))
-        ));
-        assert!(matches!(
-            finished.and_then(MemberCrossing::settle),
-            Ok(ForwardDecision::Immediate(
-                InitialSyscallDisposition::Return(2)
-            ))
-        ));
-        assert!(matches!(
-            MemberCrossing::of(
-                &DispatchOutcome::Errno {
-                    errno: carrick_abi::LINUX_EBADF
-                },
-                1
-            ),
-            Ok(MemberCrossing::NonBlocking(
-                InitialSyscallDisposition::Refused(carrick_abi::LINUX_EBADF)
-            ))
-        ));
-        let waiting = MemberCrossing::of(
-            &DispatchOutcome::WaitOnFds {
-                fds: WaitFds::host_readiness(Vec::new()),
-                timeout: None,
-                sig_mask: carrick_abi::WaitSigMask::NONE,
-                completion: FdWaitCompletion::Fd { on_timeout: 0 },
-            },
-            0,
-        );
-        assert!(matches!(waiting, Ok(MemberCrossing::Continuation)));
-        assert!(matches!(
-            waiting.and_then(MemberCrossing::settle),
-            Err(ForwardAuthorityRefusal::BlockingWait)
-        ));
-        assert!(matches!(
-            MemberCrossing::of(&DispatchOutcome::Exit { code: 0 }, 231),
-            Err(ForwardAuthorityRefusal::HostTaskContext { native: 231 })
-        ));
-    }
 
     #[derive(Default)]
     struct IsolatedHostSignalBridge;

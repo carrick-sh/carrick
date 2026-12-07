@@ -53,26 +53,11 @@ use carrick_vfs::{BindVfs, HostResolverSnapshot, Vfs};
 /// A portal exit is not itself authority to run a host dispatcher operation:
 /// all guest MM, identity, signal, wait, and IPC calls remain with CPL0.
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InitialForwardClass {
-    Host(&'static str),
-    Refuse(&'static str),
-}
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-impl InitialForwardClass {
-    pub(crate) const fn family(self) -> &'static str {
-        match self {
-            Self::Host(family) | Self::Refuse(family) => family,
-        }
-    }
-}
-
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) fn classify_initial_x86_forward(
     native: carrick_abi::NativeNr,
     args: [u64; 6],
-) -> InitialForwardClass {
-    use InitialForwardClass::{Host, Refuse};
+) -> crate::vcpu_loop::executor::carrier::forward::ForwardClass {
+    use crate::vcpu_loop::executor::carrier::forward::ForwardClass::{Host, Refuse};
     use carrick_syscall_abi::syscall_x86_64::{canonical_x86_64, normalize_legacy};
     // Apply crossing policy to the same canonical operation seen by the ring.
     let canonical = normalize_legacy(native, args)
@@ -88,49 +73,41 @@ pub(crate) fn classify_initial_x86_forward(
 
 #[cfg(all(test, feature = "platform-linux", target_arch = "x86_64"))]
 mod initial_x86_forward_tests {
-    use super::{InitialForwardClass, classify_initial_x86_forward};
+    use super::classify_initial_x86_forward;
+    use crate::vcpu_loop::executor::carrier::forward::ForwardClass;
     use carrick_abi::NativeNr;
 
     #[test]
     fn only_explicit_host_crossings_reach_host_semantics() {
         let classify = |nr, fd| classify_initial_x86_forward(NativeNr(nr), [fd, 0, 0, 0, 0, 0]);
-        assert_eq!(classify(1, 1), InitialForwardClass::Host("host_crossing"));
-        assert_eq!(classify(1, 2), InitialForwardClass::Host("host_crossing"));
-        assert_eq!(classify(1, 3), InitialForwardClass::Host("host_crossing"));
-        assert_eq!(classify(9, 0), InitialForwardClass::Refuse("unclassified"));
-        assert_eq!(classify(10, 0), InitialForwardClass::Refuse("unclassified"));
-        assert_eq!(classify(11, 0), InitialForwardClass::Refuse("unclassified"));
-        assert_eq!(classify(39, 0), InitialForwardClass::Refuse("unclassified"));
-        assert_eq!(classify(13, 0), InitialForwardClass::Refuse("unclassified"));
-        assert_eq!(classify(7, 0), InitialForwardClass::Refuse("unclassified"));
+        assert_eq!(classify(1, 1), ForwardClass::Host("host_crossing"));
+        assert_eq!(classify(1, 2), ForwardClass::Host("host_crossing"));
+        assert_eq!(classify(1, 3), ForwardClass::Host("host_crossing"));
+        assert_eq!(classify(9, 0), ForwardClass::Refuse("unclassified"));
+        assert_eq!(classify(10, 0), ForwardClass::Refuse("unclassified"));
+        assert_eq!(classify(11, 0), ForwardClass::Refuse("unclassified"));
+        assert_eq!(classify(39, 0), ForwardClass::Refuse("unclassified"));
+        assert_eq!(classify(13, 0), ForwardClass::Refuse("unclassified"));
+        assert_eq!(classify(7, 0), ForwardClass::Refuse("unclassified"));
         assert_eq!(
             classify_initial_x86_forward(NativeNr(7), [0, 3, 0, 0, 0, 0]),
-            InitialForwardClass::Refuse("unclassified")
+            ForwardClass::Refuse("unclassified")
         );
-        assert_eq!(classify(62, 0), InitialForwardClass::Refuse("unclassified"));
-        assert_eq!(classify(57, 0), InitialForwardClass::Refuse("unclassified"));
+        assert_eq!(classify(62, 0), ForwardClass::Refuse("unclassified"));
+        assert_eq!(classify(57, 0), ForwardClass::Refuse("unclassified"));
         // Legacy paths use the crossing policy of their canonical owners.
         for legacy in [2, 21, 82, 83, 84, 85, 86, 87, 88, 89, 90, 92, 94, 133] {
-            assert_eq!(
-                classify(legacy, 0),
-                InitialForwardClass::Host("host_crossing")
-            );
+            assert_eq!(classify(legacy, 0), ForwardClass::Host("host_crossing"));
         }
-        assert_eq!(
-            classify(160, 0),
-            InitialForwardClass::Refuse("unclassified")
-        );
-        assert_eq!(
-            classify(999, 0),
-            InitialForwardClass::Refuse("unclassified")
-        );
+        assert_eq!(classify(160, 0), ForwardClass::Refuse("unclassified"));
+        assert_eq!(classify(999, 0), ForwardClass::Refuse("unclassified"));
     }
 }
 
 pub struct Runtime;
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-pub use crate::vcpu_loop::executor::cpl0::ForwardAuthorityRefusal;
+pub use crate::vcpu_loop::executor::carrier::forward::ForwardAuthorityRefusal;
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub struct PreparedCpl0PoolOutcome<
@@ -900,7 +877,7 @@ struct Cpl0RootPool<
     vcpu_budget: usize,
     physical: Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>,
     reporter: Arc<carrick_kernel::compat::CompatReporter>,
-    stats: Arc<crate::vcpu_loop::executor::cpl0::Cpl0ForwardStats>,
+    stats: Arc<crate::vcpu_loop::executor::carrier::forward::ForwardStats>,
     dispatcher: Arc<std::sync::Mutex<carrick_kernel::dispatch::SyscallDispatcher>>,
     scheduler: Arc<carrick_kernel::kernel::Scheduler>,
     state: carrick_kernel::kernel::objects::MigratableTaskState,
@@ -939,7 +916,7 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
     let (root_cpu, physical) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
     let physical = Arc::new(physical);
     let reporter = Arc::new(carrick_kernel::compat::CompatReporter::default());
-    let stats = Arc::new(executor::cpl0::Cpl0ForwardStats::default());
+    let stats = Arc::new(executor::carrier::forward::ForwardStats::default());
     let dispatcher = Arc::new(std::sync::Mutex::new(dispatcher));
     root_context
         .thread()
@@ -1033,7 +1010,7 @@ fn settle_cpl0_pool_completion<
     executor_death: Option<carrick_kernel::kernel::ExecutorDeath>,
     exec_drain: Result<usize, carrick_hal::TrapError>,
     authority_refusals: Vec<ForwardAuthorityRefusal>,
-    stats: &crate::vcpu_loop::executor::cpl0::Cpl0ForwardStats,
+    stats: &crate::vcpu_loop::executor::carrier::forward::ForwardStats,
     physical: Option<Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>>,
 ) -> Result<crate::vcpu_loop::executor::cpl0::InitialProcessExit, PreparedCpl0PoolFailure<M, Mem>> {
     let failure_with_drain =
@@ -3123,7 +3100,7 @@ mod tests {
             carrick_vmm_kvm::KvmVm,
         >;
 
-        let stats = crate::vcpu_loop::executor::cpl0::Cpl0ForwardStats::default();
+        let stats = crate::vcpu_loop::executor::carrier::forward::ForwardStats::default();
         let exited = || Ok(Ok(InitialProcessExit::Exited { code: 0, exits: 1 }));
 
         // Success path reports drain failure as before.
