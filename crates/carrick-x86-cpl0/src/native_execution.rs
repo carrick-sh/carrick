@@ -89,10 +89,16 @@ pub fn schedule(slot: SlotId) -> ! {
                 &selected,
                 state.address.mm.raw().get(),
             );
-            // Resuming the MM already installed here needs no detour through
-            // the maintenance root (the context install reloads CR3 once).
+            // Resuming the MM already installed here, with its grant open and
+            // CR3 on its root, needs no detour through the maintenance root
+            // (the context install reloads CR3 once). Anything else leaves
+            // CR3 for the maintenance root before the install publishes the
+            // slot's word: a raised gate's refusal vacates the word, and a
+            // vacated word under a live child root would let the slot's
+            // absence be proven while it still crosses on that root (#3249).
             let mm_raw = state.address.mm.raw().get();
-            if source.zone.installed_space(slot) != mm_raw {
+            let keep = carrick_x86_carrier::native_execution::keeps_installed_space(source, mm_raw);
+            if !keep {
                 leave_space(source);
             }
             // A raised Gate (the host's exclusion of this MM) refuses the
@@ -112,7 +118,7 @@ pub fn schedule(slot: SlotId) -> ! {
                         effects,
                     )
                 },
-                || source.zone.install_space(slot, mm_raw).is_some(),
+                || keep || source.zone.install_space(slot, mm_raw).is_some(),
             ) {
                 GatedSwitchIn::Ready(result) => result,
                 GatedSwitchIn::Parked => {
