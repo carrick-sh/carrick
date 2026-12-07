@@ -626,12 +626,20 @@ impl SoftCarrier {
         self.runner.machine_mut()
     }
 
-    /// Override the soft vCPU's per-block TSC progress floor and future run
-    /// block ceiling before handing slot 0 to worker custody.
+    /// Override the per-block TSC progress floor of this carrier's soft vCPUs
+    /// and slot 0's future run block ceiling, before handing slot 0 to worker
+    /// custody. Every vCPU moves to one new shared counter, each on its own
+    /// lane, so a read on one still includes its siblings' blocks.
     pub fn set_execution_clock(&mut self, ticks_per_block: NonZeroU64, max_blocks: u64) {
-        self.runner
-            .machine_mut()
-            .set_block_tsc_clock(ticks_per_block);
+        let clock = Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
+            0,
+            ticks_per_block.get(),
+        ));
+        if let Some(peer) = self.peer.as_mut() {
+            peer.machine_mut()
+                .set_shared_block_tsc_clock(Arc::clone(&clock));
+        }
+        self.runner.machine_mut().set_shared_block_tsc_clock(clock);
         self.runner.max_blocks = max_blocks;
     }
 

@@ -165,10 +165,17 @@ pub enum WorkMetric {
     SoftcpuBlockEmits,
     /// Page-table walks for the code-only loop fixture.
     SoftcpuCodePageWalks,
+    /// The most retired blocks a running soft x86 vCPU holds back from the
+    /// machine's shared block-floor counter: what a sibling's counter read
+    /// can miss of it (#3703).
+    SoftcpuBlockClockHeldBlocks,
+    /// Writes to the shared block-floor counter by one soft x86 vCPU across
+    /// one full chain quantum of retired blocks (#3703).
+    SoftcpuBlockClockSharedWritesPerQuantum,
 }
 
 impl WorkMetric {
-    pub const COUNT: usize = 64;
+    pub const COUNT: usize = 66;
     pub const ALL: [WorkMetric; Self::COUNT] = [
         Self::KernelDispatches,
         Self::KernelRedispatches,
@@ -234,6 +241,8 @@ impl WorkMetric {
         Self::SoftcpuBlockDecodes,
         Self::SoftcpuBlockEmits,
         Self::SoftcpuCodePageWalks,
+        Self::SoftcpuBlockClockHeldBlocks,
+        Self::SoftcpuBlockClockSharedWritesPerQuantum,
     ];
 }
 

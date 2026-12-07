@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use carrick_softcpu_x86::{
-    ApicCluster, ApicNode, DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
+    ApicCluster, DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
     LAPIC_DEFAULT_PHYS_BASE, LAPIC_DFR_OFFSET, LAPIC_ESR_ILLEGAL_REG_ADDRESS, LAPIC_ESR_OFFSET,
     LAPIC_ESR_RECEIVE_ILLEGAL_VECTOR, LAPIC_ESR_SEND_ILLEGAL_VECTOR, LAPIC_ICR_DELIVERY_FIXED,
     LAPIC_ICR_DEST_MODE_LOGICAL, LAPIC_ICR_HIGH_OFFSET, LAPIC_ICR_LEVEL_ASSERT,
@@ -21,9 +21,9 @@ use carrick_softcpu_x86::{
     LAPIC_MMIO_SIZE, LAPIC_SVR_ENABLE, LAPIC_SVR_OFFSET, LAPIC_TIMER_CCR_OFFSET,
     LAPIC_TIMER_DCR_OFFSET, LAPIC_TIMER_ICR_OFFSET, LAPIC_TPR_OFFSET, LAPIC_VERSION_DEFAULT,
     LinearPlacement, LocalApic, MSR_IA32_APIC_BASE, MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE,
-    ManualTscClock, MmioHoles, MonotonicTscClock, OwnerGeneration, PF_ERR_INSTR, PF_ERR_WRITE,
-    RootGpa, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SoftCpuContext, SoftMachine, SoftMachineExit,
-    SoftMmuMemory, SoftSegment, TscClock, X86Exception, reg,
+    ManualTscClock, MmioHoles, OwnerGeneration, PF_ERR_INSTR, PF_ERR_WRITE, RootGpa,
+    SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SoftCpuContext, SoftMachine, SoftMachineExit,
+    SoftMmuMemory, SoftSegment, X86Exception, reg,
 };
 
 const GEN: OwnerGeneration = OwnerGeneration::FIRST;
@@ -2167,163 +2167,576 @@ fn switching_cr3_past_a_linked_target_faults_at_its_va() {
     );
 }
 
-/// Witness for the per-launch TSC floor publication bound (#3644 P0-2,
-/// Director Ruling 2): `RunningMachine::run_chain` publishes retired blocks to
-/// the shared `MonotonicTscClock` once per launch via `account_blocks`, so the
-/// published floor lags retired blocks by at most one chain budget
-/// (`<= CHAIN_QUANTUM`) during execution, catches up at launch exit, and keeps
-/// `now_tsc` / guest `RDTSC` monotonically non-decreasing.
-#[test]
-fn run_chain_publishes_tsc_floor_within_one_chain_budget() {
-    use std::sync::atomic::{AtomicU64, Ordering};
+// ---------------------------------------------------------------------------
+// #3703: batched per-vCPU block accounting on the shared block-floor TSC.
+// ---------------------------------------------------------------------------
 
-    #[derive(Debug)]
-    struct FloorTrackingClock {
-        inner: MonotonicTscClock,
-        published_blocks: AtomicU64,
-        publications: AtomicU64,
-    }
+/// A floor step so large the host clock never reaches it during a test, so
+/// every counter value below is the block floor's alone.
+const FLOOR_TICKS_PER_BLOCK: u64 = 1 << 40;
 
-    impl TscClock for FloorTrackingClock {
-        fn now_tsc(&self, tsc_hz: u64) -> u64 {
-            self.inner.now_tsc(tsc_hz)
-        }
+const BLOCK_CLOCK_CONTRACT: &str = "x86.softcpu.block-clock";
 
-        fn account_block(&self) {
-            self.account_blocks(1);
-        }
+fn block_clock_registry() -> carrick_conformance_contract::ContractRegistry {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    carrick_conformance_contract::ContractRegistry::load(&root)
+        .expect("the conformance contract registry loads")
+}
 
-        fn account_blocks(&self, blocks: u64) {
-            self.inner.account_blocks(blocks);
-            self.published_blocks.fetch_add(blocks, Ordering::AcqRel);
-            self.publications.fetch_add(1, Ordering::AcqRel);
-        }
+/// The contract's upper bound for `metric`, read from the registry: the
+/// witnesses below hold the block clock to these, not to local constants.
+fn block_clock_budget(metric: carrick_conformance_contract::WorkMetric) -> u64 {
+    block_clock_registry()
+        .require(BLOCK_CLOCK_CONTRACT)
+        .expect("contract x86.softcpu.block-clock")
+        .structural_budgets
+        .iter()
+        .find_map(|budget| match budget.budget {
+            carrick_conformance_contract::Budget::UpperBound { metric: m, maximum }
+                if m == metric =>
+            {
+                Some(maximum)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no upper_bound budget for {metric:?}"))
+}
 
-        fn wait_until(
-            &self,
-            deadline_tsc: Option<u64>,
-            tsc_hz: u64,
-            kick: &ApicNode,
-            max_wait: Duration,
-            ready: &dyn Fn() -> bool,
-        ) -> bool {
-            self.inner
-                .wait_until(deadline_tsc, tsc_hz, kick, max_wait, ready)
-        }
-    }
+/// Registry budget: the most retired blocks a running vCPU holds back from
+/// the shared floor (the per-sibling skew budget, in blocks).
+fn held_blocks_budget() -> u64 {
+    block_clock_budget(carrick_conformance_contract::WorkMetric::SoftcpuBlockClockHeldBlocks)
+}
 
-    const TSC_HZ: u64 = 1_000_000_000;
-    // 10 ms of virtual TSC per block so the block floor dominates host_tsc
-    // regardless of host speed or scheduling load.
-    const TICKS_PER_BLOCK: u64 = 10_000_000;
+/// Registry budget: the most shared-floor writes one full chain quantum makes.
+fn quantum_writes_budget() -> u64 {
+    block_clock_budget(
+        carrick_conformance_contract::WorkMetric::SoftcpuBlockClockSharedWritesPerQuantum,
+    )
+}
 
-    let clock = Arc::new(FloorTrackingClock {
-        inner: MonotonicTscClock::with_block_floor(0, TICKS_PER_BLOCK),
-        published_blocks: AtomicU64::new(0),
-        publications: AtomicU64::new(0),
+/// Evaluate one block-clock observation against the registry's budgets.
+fn evaluate_block_clock(scale: u64, held_blocks: u64, quantum_writes: u64) {
+    use carrick_conformance_contract::{
+        Completeness, ContractId, ContractObservation, ExecutionLayer, SemanticAssertion,
+        WorkMetric, WorkSnapshot, evaluate,
+    };
+    let mut work = WorkSnapshot::new();
+    work.insert(WorkMetric::SoftcpuBlockClockHeldBlocks, held_blocks)
+        .unwrap();
+    work.insert(
+        WorkMetric::SoftcpuBlockClockSharedWritesPerQuantum,
+        quantum_writes,
+    )
+    .unwrap();
+    let registry = block_clock_registry();
+    let contract = registry.require(BLOCK_CLOCK_CONTRACT).unwrap();
+    evaluate(
+        contract,
+        &[ContractObservation {
+            contract_id: ContractId::new(BLOCK_CLOCK_CONTRACT).unwrap(),
+            layer: ExecutionLayer::VmFree,
+            implementation_revision: "softcpu-block-clock-lanes".into(),
+            fixture_identity: contract.fixture.clone(),
+            scale,
+            semantic_assertions: vec![SemanticAssertion::pass(
+                "shared_floor_never_ahead_of_retired_blocks",
+            )],
+            work: Some(work),
+            timing: None,
+            completeness: Completeness::Complete,
+        }],
+    )
+    .unwrap_or_else(|failure| {
+        panic!(
+            "block clock outside its registry budget: {failure:?} \
+             (held {held_blocks} blocks, {quantum_writes} shared writes in a quantum)"
+        )
     });
-    let mut machine = spinning_machine();
-    machine.set_clock(Arc::clone(&clock) as Arc<dyn TscClock>);
+}
 
-    let mut retired_total = 0u64;
-    let mut max_mid_chain_lag = 0u64;
-    let mut prev_tsc = clock.now_tsc(TSC_HZ);
-    for launch_idx in 1..=3u64 {
-        let mut mid_retired = retired_total;
-        let launch = machine
-            .running()
-            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {
-                mid_retired += 1;
-                let published = clock.published_blocks.load(Ordering::Acquire);
-                let lag = mid_retired.saturating_sub(published);
-                assert!(
-                    lag < CHAIN_QUANTUM,
-                    "TSC floor lag {lag} must stay strictly below one chain budget ({CHAIN_QUANTUM}) mid-chain"
-                );
-                max_mid_chain_lag = max_mid_chain_lag.max(lag);
-            })
-            .unwrap();
-        assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
-        retired_total += launch.blocks;
-        assert_eq!(
-            clock.published_blocks.load(Ordering::Acquire),
-            retired_total,
-            "launch {launch_idx} must publish all {retired_total} retired blocks at exit"
-        );
-        assert_eq!(
-            clock.publications.load(Ordering::Acquire),
-            launch_idx,
-            "run_chain must publish once per launch, not per block"
-        );
-        let now = clock.now_tsc(TSC_HZ);
-        let expected_floor = retired_total * TICKS_PER_BLOCK;
-        assert!(
-            now >= prev_tsc && now >= expected_floor,
-            "published TSC floor must advance monotonically to at least {expected_floor}: prev={prev_tsc}, now={now}"
-        );
-        if launch_idx >= 2 {
-            assert!(
-                now >= prev_tsc + CHAIN_QUANTUM * TICKS_PER_BLOCK,
-                "launch {launch_idx} must advance TSC by at least one launch floor: prev={prev_tsc}, now={now}"
-            );
-        }
-        prev_tsc = now;
+fn shared_floor_clock() -> Arc<carrick_softcpu_x86::MonotonicTscClock> {
+    Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
+        0,
+        FLOOR_TICKS_PER_BLOCK,
+    ))
+}
+
+fn published_tsc(clock: &carrick_softcpu_x86::MonotonicTscClock) -> u64 {
+    use carrick_softcpu_x86::TscClock as _;
+    clock.now_tsc(1_000_000_000)
+}
+
+/// `spin` one-jump blocks, then `rdtsc; out 0x80, al` and back to the top.
+fn spin_then_rdtsc_loop(spin: usize) -> Vec<u8> {
+    let mut code = Vec::new();
+    for _ in 0..spin {
+        code.extend_from_slice(&[0xeb, 0x00]); // jmp +0: one block
     }
-    assert_eq!(
-        max_mid_chain_lag,
-        CHAIN_QUANTUM - 1,
-        "mid-chain lag reaches budget-1 before per-launch publication"
-    );
+    code.extend_from_slice(&[0x0f, 0x31, 0xe6, 0x80]); // rdtsc; out 0x80, al
+    let back = -(i32::try_from(code.len()).unwrap() + 5);
+    code.push(0xe9); // jmp top
+    code.extend_from_slice(&back.to_le_bytes());
+    code
+}
 
-    // Part 2: Guest RDTSC across a chained spin loop longer than one chain
-    // budget (300 > CHAIN_QUANTUM = 256) must be strictly monotonic and
-    // observe the first launch's published floor (>= CHAIN_QUANTUM * TICKS_PER_BLOCK)
-    // before the second RDTSC returns, then publish the tail at launch exit.
-    //   rdtsc; shl rdx, 32; or rax, rdx; mov r8, rax
-    //   mov ecx, 300; 1: dec ecx; jnz 1b
-    //   rdtsc; shl rdx, 32; or rax, rdx; mov r9, rax
-    //   out 0x80, al
-    #[rustfmt::skip]
-    let rdtsc_code = [
-        0x0f, 0x31,                         // rdtsc
-        0x48, 0xc1, 0xe2, 0x20,             // shl rdx, 32
-        0x48, 0x09, 0xd0,                   // or rax, rdx
-        0x49, 0x89, 0xc0,                   // mov r8, rax
-        0xb9, 0x2c, 0x01, 0x00, 0x00,       // mov ecx, 300
-        // spin (offset 17):
-        0xff, 0xc9,                         // dec ecx
-        0x75, 0xfc,                         // jnz spin
-        0x0f, 0x31,                         // rdtsc
-        0x48, 0xc1, 0xe2, 0x20,             // shl rdx, 32
-        0x48, 0x09, 0xd0,                   // or rax, rdx
-        0x49, 0x89, 0xc1,                   // mov r9, rax
-        0xe6, 0x80,                         // out 0x80, al
-    ];
-    let (mut rdtsc_machine, _, _) = setup_apic_machine(0, &rdtsc_code);
-    let clock2 = Arc::new(MonotonicTscClock::with_block_floor(0, TICKS_PER_BLOCK));
-    rdtsc_machine.set_clock(Arc::clone(&clock2) as Arc<dyn TscClock>);
-    let mut total_blocks = 0u64;
+/// Run `session` in chained launches of the production quantum, as
+/// `SoftRunner::run` does, to its next `out 0x80`. Returns the guest's `RDTSC`
+/// value and the blocks the launches spent.
+fn guest_rdtsc_counted(
+    session: &mut carrick_softcpu_x86::RunningMachine<'_, ApicTestMemory>,
+) -> (u64, u64) {
+    let mut blocks = 0;
     loop {
-        let launch = rdtsc_machine
-            .running()
+        let launch = session
             .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
             .unwrap();
-        total_blocks += launch.blocks;
+        blocks += launch.blocks;
         match launch.exit {
-            None => assert!(total_blocks < 2_000, "rdtsc loop did not exit"),
+            None => {}
             Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
             Some(other) => panic!("unexpected exit {other:?}"),
         }
     }
-    let t1 = rdtsc_machine.context().gpr[reg::R8];
-    let t2 = rdtsc_machine.context().gpr[reg::R9];
-    let t_after = clock2.now_tsc(TSC_HZ);
-    assert!(
-        t2 >= t1 && t2 >= CHAIN_QUANTUM * TICKS_PER_BLOCK,
-        "guest RDTSC across a 300-block chained loop must advance monotonically past one chain budget's floor: t1={t1}, t2={t2}"
+    let ctx = session.context();
+    (
+        (ctx.gpr[reg::RDX] << 32) | (ctx.gpr[reg::RAX] & 0xffff_ffff),
+        blocks,
+    )
+}
+
+fn guest_rdtsc(session: &mut carrick_softcpu_x86::RunningMachine<'_, ApicTestMemory>) -> u64 {
+    guest_rdtsc_counted(session).0
+}
+
+fn step_blocks(session: &mut carrick_softcpu_x86::RunningMachine<'_, ApicTestMemory>, blocks: u64) {
+    for _ in 0..blocks {
+        assert_eq!(session.step_with_kick(&|| false).unwrap(), None);
+    }
+}
+
+/// The cost half of #3703: a running vCPU does not write the shared floor per
+/// block. It publishes nothing for 63 blocks and all 64 at the 64th, and
+/// leaving the block loop publishes the remainder: no tick is lost.
+#[test]
+fn running_vcpu_folds_block_ticks_into_the_shared_floor_in_batches() {
+    let clock = shared_floor_clock();
+    // The registry's held-blocks budget is one short of a batch.
+    let held = held_blocks_budget();
+    let fold_blocks = held + 1;
+    assert!(150 > 2 * fold_blocks && 150 < 3 * fold_blocks);
+    let (mut machine, _, _) = setup_apic_machine(0, &[0xeb, 0xfe]); // jmp self
+    machine.set_shared_block_tsc_clock(Arc::clone(&clock));
+    {
+        let mut session = machine.running();
+        step_blocks(&mut session, held);
+        assert!(
+            published_tsc(&clock) < FLOOR_TICKS_PER_BLOCK,
+            "a running vCPU wrote the shared floor inside its batch: {:#x}",
+            published_tsc(&clock)
+        );
+        step_blocks(&mut session, 1);
+        assert_eq!(published_tsc(&clock), fold_blocks * FLOOR_TICKS_PER_BLOCK);
+        step_blocks(&mut session, 150 - fold_blocks);
+        assert_eq!(
+            published_tsc(&clock),
+            2 * fold_blocks * FLOOR_TICKS_PER_BLOCK,
+            "150 blocks are two whole batches while the vCPU still runs"
+        );
+    }
+    assert_eq!(
+        published_tsc(&clock),
+        150 * FLOOR_TICKS_PER_BLOCK,
+        "leaving the block loop must publish the blocks still held"
     );
+}
+
+/// The contract's monotonic half, from two live vCPUs on two host threads:
+/// a guest `RDTSC` on either vCPU is never below one the other vCPU already
+/// returned. The vCPUs retire different block counts per read, so a read that
+/// counted blocks its sibling can't see would run ahead of the sibling's next.
+#[test]
+fn guest_tsc_reads_stay_monotonic_across_two_running_vcpus() {
+    let clock = shared_floor_clock();
+    // (last value any vCPU read, the vCPU that read it, reads so far)
+    let last = Arc::new(std::sync::Mutex::new((0u64, usize::MAX, 0u32)));
+    let handles: Vec<_> = [(0u8, 21usize), (1u8, 2usize)]
+        .into_iter()
+        .map(|(apic_id, spin)| {
+            let clock = Arc::clone(&clock);
+            let last = Arc::clone(&last);
+            thread::spawn(move || {
+                let (mut machine, _, _) = setup_apic_machine(apic_id, &spin_then_rdtsc_loop(spin));
+                machine.set_shared_block_tsc_clock(clock);
+                let mut session = machine.running();
+                let me = usize::from(apic_id);
+                let mut crossings = 0u32;
+                for _ in 0..400 {
+                    // The lock orders the two vCPUs' reads; each read is one
+                    // real guest RDTSC on this thread's running vCPU.
+                    let mut last = last.lock().unwrap();
+                    let now = guest_rdtsc(&mut session);
+                    assert!(
+                        now >= last.0,
+                        "vCPU {me} read {now:#x} after vCPU {} read {:#x} (read {})",
+                        last.1,
+                        last.0,
+                        last.2
+                    );
+                    crossings += u32::from(last.1 != me && last.1 != usize::MAX);
+                    *last = (now, me, last.2 + 1);
+                    drop(last);
+                    thread::yield_now();
+                }
+                crossings
+            })
+        })
+        .collect();
+    let crossings: u32 = handles.into_iter().map(|h| h.join().unwrap()).sum();
     assert!(
-        t_after >= t2 && t_after >= total_blocks * TICKS_PER_BLOCK,
-        "post-exit TSC floor must include all {total_blocks} retired blocks: t2={t2}, t_after={t_after}"
+        crossings >= 2,
+        "the two vCPUs never read after each other ({crossings} crossings)"
+    );
+}
+
+/// The cost and skew bounds on the chained production launch, held to the
+/// registry's structural budgets (`x86.softcpu.block-clock`). A vCPU runs
+/// three full chain quanta, as `SoftRunner::run` launches it; the shared
+/// floor is sampled after every block the chain retires. One quantum writes
+/// the shared floor at most `softcpu_block_clock_shared_writes_per_quantum`
+/// times, and the floor never trails the vCPU's retired blocks by more than
+/// `softcpu_block_clock_held_blocks`, nor runs ahead of them.
+#[test]
+fn chained_launch_keeps_the_shared_floor_inside_the_registry_budgets() {
+    let clock = shared_floor_clock();
+    let mut machine = spinning_machine();
+    machine.set_shared_block_tsc_clock(Arc::clone(&clock));
+    let mut session = machine.running();
+
+    let mut retired = 0u64;
+    let mut floor = 0u64;
+    let mut max_held = 0u64;
+    let mut max_writes = 0u64;
+    for launch_idx in 1..=3u64 {
+        let mut writes = 0u64;
+        let mut sample = |retired: u64| {
+            // Host time is far below one floor step, so this is the floor.
+            let published = published_tsc(&clock) / FLOOR_TICKS_PER_BLOCK;
+            assert!(
+                published <= retired,
+                "the shared floor ({published} blocks) is ahead of the {retired} retired"
+            );
+            writes += u64::from(published != floor);
+            floor = published;
+            max_held = max_held.max(retired - published);
+        };
+        let mut mid = retired;
+        let launch = session
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {
+                mid += 1;
+                sample(mid);
+            })
+            .unwrap();
+        assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
+        retired += launch.blocks;
+        // The launch's last block has no successor callback.
+        sample(retired);
+        assert!(
+            writes >= 1,
+            "launch {launch_idx} of {CHAIN_QUANTUM} blocks never reached the shared floor"
+        );
+        max_writes = max_writes.max(writes);
+    }
+    println!(
+        "block-clock chained launch: held at most {max_held} blocks, \
+         {max_writes} shared writes in a quantum"
+    );
+    evaluate_block_clock(CHAIN_QUANTUM, max_held, max_writes);
+    // The evaluator and the directly read budgets agree, and the lane's
+    // published skew budget is the registry's.
+    assert!(max_held <= held_blocks_budget());
+    assert!(max_writes <= quantum_writes_budget());
+    assert_eq!(
+        clock.lane_skew_budget_ticks(),
+        held_blocks_budget() * FLOOR_TICKS_PER_BLOCK
+    );
+}
+
+/// A counter read inside a chain includes every block the chain retired
+/// before it. The guest reads `RDTSC`, spins `spin` plain blocks, and reads
+/// again, in chained launches of the production quantum: 40 blocks stay inside
+/// one chain, 300 cross a quantum boundary. The second read is at least
+/// `spin` blocks past the first and never ahead of the blocks retired.
+#[test]
+fn counter_read_inside_a_chain_includes_the_blocks_the_chain_retired() {
+    for spin in [40u32, 300] {
+        //   rdtsc; shl rdx, 32; or rax, rdx; mov r8, rax
+        //   mov ecx, spin; 1: dec ecx; jnz 1b
+        //   rdtsc; shl rdx, 32; or rax, rdx; mov r9, rax
+        //   out 0x80, al
+        #[rustfmt::skip]
+        let mut code = vec![
+            0x0f, 0x31,                         // rdtsc
+            0x48, 0xc1, 0xe2, 0x20,             // shl rdx, 32
+            0x48, 0x09, 0xd0,                   // or rax, rdx
+            0x49, 0x89, 0xc0,                   // mov r8, rax
+            0xb9,                               // mov ecx, spin
+        ];
+        code.extend_from_slice(&spin.to_le_bytes());
+        #[rustfmt::skip]
+        code.extend_from_slice(&[
+            0xff, 0xc9,                         // 1: dec ecx
+            0x75, 0xfc,                         // jnz 1b
+            0x0f, 0x31,                         // rdtsc
+            0x48, 0xc1, 0xe2, 0x20,             // shl rdx, 32
+            0x48, 0x09, 0xd0,                   // or rax, rdx
+            0x49, 0x89, 0xc1,                   // mov r9, rax
+            0xe6, 0x80,                         // out 0x80, al
+        ]);
+        let clock = shared_floor_clock();
+        let (mut machine, _, _) = setup_apic_machine(0, &code);
+        machine.set_shared_block_tsc_clock(Arc::clone(&clock));
+        let mut session = machine.running();
+        let mut total = 0u64;
+        let mut launches = 0u64;
+        loop {
+            let launch = session
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            total += launch.blocks;
+            launches += 1;
+            match launch.exit {
+                None => assert!(total < 2_000, "the loop did not exit"),
+                Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+                Some(other) => panic!("unexpected exit {other:?}"),
+            }
+        }
+        assert!(
+            launches < total / 8,
+            "the {total} blocks did not chain ({launches} launches)"
+        );
+        let t1 = session.context().gpr[reg::R8];
+        let t2 = session.context().gpr[reg::R9];
+        let spin = u64::from(spin);
+        assert!(
+            t2 >= t1 + spin * FLOOR_TICKS_PER_BLOCK,
+            "spin {spin}: the second read {t2:#x} misses blocks its own chain retired \
+             after the first read {t1:#x}"
+        );
+        assert!(
+            t2 <= total * FLOOR_TICKS_PER_BLOCK,
+            "spin {spin}: the read {t2:#x} is ahead of the {total} blocks retired"
+        );
+    }
+}
+
+/// The contract's skew half, with the sibling in the middle of a chain: a
+/// read on one vCPU includes a running sibling's retired blocks less at most
+/// the registry's `softcpu_block_clock_held_blocks`, and all of its own. The
+/// runner is inside one chained launch of the production quantum; after every
+/// block it retires, the reader (its own live vCPU, also launched in chains)
+/// reads the counter.
+#[test]
+fn sibling_read_trails_a_vcpu_mid_chain_by_at_most_the_skew_budget() {
+    let clock = shared_floor_clock();
+    let budget = held_blocks_budget();
+    let mut runner = spinning_machine();
+    runner.set_shared_block_tsc_clock(Arc::clone(&clock));
+    let (mut reader, _, _) = setup_apic_machine(1, &spin_then_rdtsc_loop(3));
+    reader.set_shared_block_tsc_clock(Arc::clone(&clock));
+
+    let mut running = runner.running();
+    let mut reading = reader.running();
+    let mut retired = 0u64;
+    let mut own = 0u64;
+    let mut max_trail = 0u64;
+    for _ in 0..2 {
+        let launch = running
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {
+                retired += 1;
+                let (read, spent) = guest_rdtsc_counted(&mut reading);
+                // The reader's launches end on the `out` after the `RDTSC`:
+                // all but those two blocks retired before the read.
+                let own_before = own + spent - 2;
+                own += spent;
+                let all = (retired + own) * FLOOR_TICKS_PER_BLOCK;
+                assert!(
+                    read <= all,
+                    "read {read:#x} is ahead of every retired block ({all:#x})"
+                );
+                assert!(
+                    read >= own_before * FLOOR_TICKS_PER_BLOCK,
+                    "the read {read:#x} lost the vCPU's own {own_before} blocks"
+                );
+                let floor = (retired + own_before) * FLOOR_TICKS_PER_BLOCK;
+                assert!(
+                    read + budget * FLOOR_TICKS_PER_BLOCK >= floor,
+                    "after {retired} sibling blocks the read {read:#x} trails {floor:#x} by more than the budget"
+                );
+                max_trail = max_trail.max(floor.saturating_sub(read) / FLOOR_TICKS_PER_BLOCK);
+            })
+            .unwrap();
+        assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
+        retired += 1;
+    }
+    // The bound is reached, so the witness would see one block more.
+    assert_eq!(
+        max_trail, budget,
+        "the sibling never held its whole budget back mid-chain"
+    );
+    evaluate_block_clock(CHAIN_QUANTUM, max_trail, quantum_writes_budget());
+}
+
+/// A vCPU's own timer runs on every block it retired, published or not: a
+/// deadline ten blocks out fires at the tenth block, inside one batch. The
+/// firing publishes that progress, so no sibling reads below a fired timer.
+#[test]
+fn timer_fires_on_unpublished_blocks_and_publishes_the_deadline() {
+    let clock = shared_floor_clock();
+    let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &[0xeb, 0xfe]); // jmp self
+    machine.mem_mut().write_gpa(isr_frame.raw(), &[0xe6, 0x81]); // out 0x81, al
+    machine.mem_mut().write_gpa(
+        data_frame.raw() + 0x100 + 0xef * 16,
+        &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+    );
+    machine.set_shared_block_tsc_clock(Arc::clone(&clock));
+    let ctx = machine.context_mut();
+    ctx.rflags |= 1 << 9;
+    ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &0x1ffu32.to_le_bytes());
+    ctx.lapic_mmio_write(
+        LAPIC_LVT_TIMER_OFFSET,
+        &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
+    );
+    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+        &GuestCpuidView::default()
+            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+    );
+    let deadline = 10 * FLOOR_TICKS_PER_BLOCK;
+    ctx.write_msr(MSR_IA32_TSC_DEADLINE, deadline, caps)
+        .unwrap();
+
+    let mut session = machine.running();
+    step_blocks(&mut session, 9);
+    assert_eq!(session.context().lapic().timer_fire_count(), 0);
+    assert!(
+        published_tsc(&clock) < FLOOR_TICKS_PER_BLOCK,
+        "polling an unexpired timer published the batch"
+    );
+    // The tenth block retires; the next step's poll sees the deadline and the
+    // handler's first block runs.
+    step_blocks(&mut session, 1);
+    assert_eq!(session.context().lapic().timer_fire_count(), 0);
+    assert!(matches!(
+        session.step_with_kick(&|| false).unwrap(),
+        Some(SoftMachineExit::IoOut { port: 0x81, .. })
+    ));
+    assert_eq!(session.context().lapic().timer_fire_count(), 1);
+    assert!(
+        published_tsc(&clock) >= deadline,
+        "the timer fired at {deadline:#x} but a sibling still reads {:#x}",
+        published_tsc(&clock)
+    );
+}
+
+/// A vCPU that parks in `HLT` holds no blocks back: the five jump blocks and
+/// the `HLT` block are in the shared floor while the vCPU is still parked in
+/// its block loop.
+#[test]
+fn parking_in_hlt_publishes_the_blocks_the_vcpu_holds() {
+    let clock = shared_floor_clock();
+    let code = [
+        0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xf4,
+    ];
+    let (mut machine, _, _) = setup_apic_machine(0, &code); // 5 x jmp +0; hlt
+    machine.set_shared_block_tsc_clock(Arc::clone(&clock));
+    machine.set_hlt_wait_timeout(Some(Duration::from_millis(1)));
+    let mut session = machine.running();
+    // One chained launch of the production quantum runs the five jumps into
+    // the `HLT` block and parks there.
+    let mut followed = 0u64;
+    let launch = session
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {
+            followed += 1;
+            assert!(
+                published_tsc(&clock) < FLOOR_TICKS_PER_BLOCK,
+                "a block before the park wrote the shared floor"
+            );
+        })
+        .unwrap();
+    assert_eq!((launch.blocks, followed), (6, 5));
+    assert!(matches!(launch.exit, Some(SoftMachineExit::Hlt { .. })));
+    assert_eq!(
+        published_tsc(&clock),
+        6 * FLOOR_TICKS_PER_BLOCK,
+        "the parked vCPU still holds blocks its siblings cannot see"
+    );
+}
+
+/// #3703 measurement: blocks per second on one shared block-floor clock.
+/// `CARRICK_BLOCK_CLOCK_BENCH="<vcpus> <millis> [<launch budget>]"`; every vCPU spins one-jump
+/// blocks with a TSC-deadline timer armed far out, as the production tick is.
+#[test]
+#[ignore = "measurement: prints blocks per second"]
+fn block_clock_throughput_report() {
+    let spec = std::env::var("CARRICK_BLOCK_CLOCK_BENCH").unwrap_or_else(|_| "1 1000".into());
+    let mut parts = spec.split_whitespace().map(|p| p.parse::<u64>().unwrap());
+    let (vcpus, millis) = (parts.next().unwrap(), parts.next().unwrap());
+    // Blocks per launch: the production quantum unless a third field says
+    // otherwise (1 is the unchained launch a step observer gets).
+    let budget = parts.next().unwrap_or(CHAIN_QUANTUM);
+    // The production floor: 100 ns a block at 2 GHz.
+    let clock = Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
+        0, 200,
+    ));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start = Arc::new(std::sync::Barrier::new(usize::try_from(vcpus).unwrap() + 1));
+    let handles: Vec<_> = (0..vcpus)
+        .map(|id| {
+            let (clock, stop, start) = (Arc::clone(&clock), Arc::clone(&stop), Arc::clone(&start));
+            thread::spawn(move || {
+                let (mut machine, _, _) =
+                    setup_apic_machine(u8::try_from(id).unwrap(), &[0xeb, 0xfe]);
+                machine.set_shared_block_tsc_clock(clock);
+                let ctx = machine.context_mut();
+                ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &0x1ffu32.to_le_bytes());
+                ctx.lapic_mmio_write(
+                    LAPIC_LVT_TIMER_OFFSET,
+                    &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
+                );
+                let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+                    &GuestCpuidView::default()
+                        .with_tsc(carrick_x86::TscCrystalRatio::from_hz(2_000_000_000u64)),
+                );
+                ctx.write_msr(MSR_IA32_TSC_DEADLINE, u64::MAX / 2, caps)
+                    .unwrap();
+                let mut session = machine.running();
+                start.wait();
+                let mut blocks = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut left = 1024u64;
+                    while left != 0 {
+                        let launch = session
+                            .run_chain(budget.min(left), &|| false, |_, _| {})
+                            .unwrap();
+                        assert_eq!(launch.exit, None);
+                        left -= launch.blocks;
+                    }
+                    blocks += 1024;
+                }
+                blocks
+            })
+        })
+        .collect();
+    start.wait();
+    let began = std::time::Instant::now();
+    thread::sleep(Duration::from_millis(millis));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let per_vcpu: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let secs = began.elapsed().as_secs_f64();
+    let total: u64 = per_vcpu.iter().sum();
+    println!(
+        "block-clock-bench vcpus={vcpus} budget={budget} blocks_per_sec_per_vcpu={:.0} ns_per_block={:.1} total_blocks={total}",
+        total as f64 / secs / vcpus as f64,
+        secs * 1e9 * vcpus as f64 / total as f64,
     );
 }

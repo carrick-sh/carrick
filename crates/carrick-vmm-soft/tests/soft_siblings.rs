@@ -204,6 +204,100 @@ fn two_views_one_host_write_retranslates_both() {
     }
 }
 
+/// #3703 through the production block loop, `SoftRunner::run`, on both of a
+/// carrier's soft vCPUs. Each vCPU runs 40 plain jump blocks and then `RDTSC`
+/// inside one chained launch. The counter's floor step is 2^40 ticks a block,
+/// so every value read is the block floor's alone:
+///
+/// - a read includes the blocks its own chain retired before it;
+/// - a read on one vCPU includes every block the other retired before it
+///   stopped, and is never below the other's last read.
+#[test]
+fn soft_runner_counter_reads_include_chained_and_sibling_blocks() {
+    const SPIN: u64 = 40;
+    const TICKS: u64 = 1 << 40;
+    let mut program = Vec::new();
+    for _ in 0..SPIN {
+        program.extend_from_slice(&[0xeb, 0x00]); // jmp +0: one block
+    }
+    // rdtsc; out 0x80, eax; mov eax, edx; out 0x80, eax
+    program.extend_from_slice(&[0x0f, 0x31, 0xe7, 0x80, 0x89, 0xd0, 0xe7, 0x80]);
+    let back = -(i32::try_from(program.len()).unwrap() + 5);
+    program.push(0xe9); // jmp top
+    program.extend_from_slice(&back.to_le_bytes());
+
+    let mut carrier = SoftCarrier::boot(
+        inventory(),
+        SoftBootImage {
+            elf: FIXTURE,
+            programs: [&program, EXIT_SEVEN],
+            initial_extent_bytes: None,
+            fixture_image: true,
+            ipc: None,
+        },
+        FIXTURE_MAX_BLOCKS,
+    )
+    .expect("soft fixture boot");
+    carrier.set_execution_clock(
+        std::num::NonZeroU64::new(TICKS).unwrap(),
+        FIXTURE_MAX_BLOCKS,
+    );
+    for cpu in [0, 1] {
+        carrier
+            .enter_kernel(
+                cpu,
+                KernelEntry {
+                    rip: USER_CODE,
+                    rdi: 0,
+                    rsp: 0,
+                    gs_base: 0,
+                },
+            )
+            .expect("enter fixture code at CPL0");
+    }
+    let read = |carrier: &mut SoftCarrier, cpu: usize| -> u64 {
+        let mut halves = [0u64; 2];
+        for half in &mut halves {
+            match carrier.run_cpu(cpu).expect("cpu exit") {
+                VcpuExit::IoOut { port: 0x80, data } => {
+                    *half = u64::from(u32::from_le_bytes(
+                        data.as_slice().try_into().expect("a 32-bit out"),
+                    ));
+                }
+                _ => panic!("cpu {cpu}: an exit other than the 32-bit out on port 0x80"),
+            }
+        }
+        let value = (halves[1] << 32) | halves[0];
+        assert_eq!(value % TICKS, 0, "cpu {cpu} read host time, not the floor");
+        value
+    };
+
+    let first = read(&mut carrier, 0);
+    assert!(
+        first >= SPIN * TICKS,
+        "cpu 0 read {first:#x}: the read misses the {SPIN} blocks its own chain retired"
+    );
+    let trace = carrier.trace();
+    assert!(
+        trace.blocks > SPIN && trace.launches * 8 <= trace.blocks,
+        "cpu 0 did not run chained: {} blocks in {} launches",
+        trace.blocks,
+        trace.launches
+    );
+    // Between two reads the reading vCPU retires its own 40 jumps, and the
+    // other retired at least the block after its read before it stopped.
+    let mut last = first;
+    for (round, cpu) in [(1, 1usize), (2, 0), (3, 1), (4, 0)] {
+        let now = read(&mut carrier, cpu);
+        assert!(
+            now >= last + (SPIN + 1) * TICKS,
+            "round {round}: cpu {cpu} read {now:#x} after its sibling read {last:#x}: \
+             the read misses blocks the sibling or its own chain retired"
+        );
+        last = now;
+    }
+}
+
 #[test]
 fn per_seat_apic_id_and_per_seat_kick() {
     if run_with_two_exposed_cpus("per_seat_apic_id_and_per_seat_kick") {
