@@ -11,7 +11,9 @@ use carrick_hal::{VcpuExit, VcpuKick as _};
 use carrick_kernel::dispatch::{DispatchOutcome, StdioReadiness, SyscallDispatcher};
 use carrick_kernel::kernel::KernelContext;
 use carrick_vmm_soft::carrier::soft_cpuid_for;
-use carrick_vmm_soft::{SoftBootImage, SoftCarrier, SoftKick, publish_worker_backings};
+use carrick_vmm_soft::{
+    FirstUserBlock, SoftBootImage, SoftCarrier, SoftKick, publish_worker_backings,
+};
 use carrick_x86_cpl0_host::carrier_cpu::CarrierRunExit;
 use carrick_x86_cpl0_host::cpl0_boot::{
     Cpl0BootCarrier, InitialReservationLimits, KernelEntry, PhysicalProcessExit, USER_CODE,
@@ -39,16 +41,16 @@ const EXIT_SEVEN: &[u8] = &[
     0xbf, 7, 0, 0, 0, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b,
 ];
 
-fn run_with_two_exposed_cpus(test: &str) -> bool {
+fn run_with_exposed_cpus(test: &str, cpus: &str) -> bool {
     if std::env::var("CARRICK_TWO_CPU_FIXTURE_TEST").as_deref() == Ok(test) {
         return false;
     }
     let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", test, "--nocapture"])
-        .env("CARRICK_EXPOSED_CPUS", "2")
+        .env("CARRICK_EXPOSED_CPUS", cpus)
         .env("CARRICK_TWO_CPU_FIXTURE_TEST", test)
         .output()
-        .expect("run two-CPU fixture in a fresh process");
+        .expect("run CPU-count fixture in a fresh process");
     assert!(
         output.status.success(),
         "stdout: {}\nstderr: {}",
@@ -56,6 +58,10 @@ fn run_with_two_exposed_cpus(test: &str) -> bool {
         String::from_utf8_lossy(&output.stderr)
     );
     true
+}
+
+fn run_with_two_exposed_cpus(test: &str) -> bool {
+    run_with_exposed_cpus(test, "2")
 }
 
 #[test]
@@ -330,9 +336,47 @@ fn two_threads_execute_in_parallel_on_soft_x86() {
     if run_with_two_exposed_cpus("two_threads_execute_in_parallel_on_soft_x86") {
         return;
     }
-    let (exit_code, stdout) = run_production_c_fixture("tests/fixtures/soft_two_threads.c");
-    assert_eq!(exit_code, Some(7));
-    assert_eq!(stdout, b"ok");
+    let run = run_production_c_fixture_diag("tests/fixtures/soft_two_threads.c", &["-nostdlib"]);
+    assert_eq!(run.exit_code, Some(7), "{}", run.summary());
+    assert_eq!(run.stdout, b"ok", "{}", run.summary());
+    let mut apic_mask = 0u32;
+    for entry in &run.first_user_blocks {
+        apic_mask |= 1u32 << entry.apic_id();
+    }
+    assert_eq!(
+        apic_mask,
+        0b11,
+        "both vCPUs must run at least one thread's first user block; {}",
+        run.summary()
+    );
+}
+
+/// Negative witness (#3746): with only one exposed soft vCPU, the rendezvous
+/// in `soft_two_threads.c` still terminates via timer preemption and exits 93
+/// (`apic_mask == 1 != 3`), and the first-user-block diagnostic reports both
+/// threads on vCPU 0.
+#[test]
+fn two_threads_on_one_exposed_cpu_fail_with_single_apic_and_one_vcpu() {
+    if run_with_exposed_cpus(
+        "two_threads_on_one_exposed_cpu_fail_with_single_apic_and_one_vcpu",
+        "1",
+    ) {
+        return;
+    }
+    let run = run_production_c_fixture_diag("tests/fixtures/soft_two_threads.c", &["-nostdlib"]);
+    assert_eq!(run.exit_code, Some(93), "{}", run.summary());
+    assert!(
+        run.first_user_blocks.len() >= 2,
+        "expected both parent and child user stacks recorded; {}",
+        run.summary()
+    );
+    assert!(
+        run.first_user_blocks
+            .iter()
+            .all(|entry| entry.apic_id() == 0),
+        "single-CPU run must record every thread's first user block on vCPU 0; {}",
+        run.summary()
+    );
 }
 
 /// Two live threads on two soft vCPUs read `CLOCK_MONOTONIC` in a loop through
@@ -417,11 +461,54 @@ fn guest_simd_state_crosses_every_boundary_in_one_process() {
     run_simd_boundary(0);
 }
 
+struct ZoneSchedSummary {
+    parks: u64,
+    wakes: u64,
+    switches: u64,
+    steals: u64,
+    misplaced: u64,
+}
+
+struct FixtureRun {
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    first_user_blocks: Vec<FirstUserBlock>,
+    cpu_blocks: [u64; 2],
+    cpu_irqs: [u64; 2],
+    zone: ZoneSchedSummary,
+}
+
+impl FixtureRun {
+    fn summary(&self) -> String {
+        format!(
+            "exit={:?} cpu0(blocks={}, irqs={}) cpu1(blocks={}, irqs={}) \
+             zone(parks={}, wakes={}, switches={}, steals={}, misplaced={}) \
+             first_user_blocks={:?}",
+            self.exit_code,
+            self.cpu_blocks[0],
+            self.cpu_irqs[0],
+            self.cpu_blocks[1],
+            self.cpu_irqs[1],
+            self.zone.parks,
+            self.zone.wakes,
+            self.zone.switches,
+            self.zone.steals,
+            self.zone.misplaced,
+            self.first_user_blocks,
+        )
+    }
+}
+
 fn run_production_c_fixture(rel_source: &str) -> (Option<i32>, Vec<u8>) {
     run_production_c_fixture_with(rel_source, &["-nostdlib"])
 }
 
 fn run_production_c_fixture_with(rel_source: &str, flags: &[&str]) -> (Option<i32>, Vec<u8>) {
+    let run = run_production_c_fixture_diag(rel_source, flags);
+    (run.exit_code, run.stdout)
+}
+
+fn run_production_c_fixture_diag(rel_source: &str, flags: &[&str]) -> FixtureRun {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_source);
     // The flags are part of the name: tests of one source run in parallel.
     let output = std::path::Path::new(env!("OUT_DIR")).join(format!(
@@ -437,50 +524,57 @@ fn run_production_c_fixture_with(rel_source: &str, flags: &[&str]) -> (Option<i3
     let mut dispatcher = SyscallDispatcher::default();
     let reporter = carrick_kernel::compat::CompatReporter::default();
     let root = dispatcher.capture_one_task_context().expect("issued root");
-    let carrier = boot_initial_mm(&elf, &dispatcher, &root).expect("initial MM");
+    let mut carrier = boot_initial_mm(&elf, &dispatcher, &root).expect("initial MM");
+    let ram = Arc::clone(carrier.custody().ram());
+    let first_block_log = carrier.record_first_user_blocks();
+    let cpu_count = Cpl0BootCarrier::cpu_count(&carrier);
     let parts = carrier.into_worker_parts().expect("worker hand-off");
     let (root_state, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
     let factory = Arc::new(factory);
 
-    let mut peer = factory.claim(1).expect("peer CPU claim");
-    let peer_kick = SoftKick::default();
-    let peer_armed = peer.arm_idle_kick(&peer_kick).expect("arm peer kick");
     let done = Arc::new(AtomicBool::new(false));
-    let done_peer = Arc::clone(&done);
-    let factory_peer = Arc::clone(&factory);
-    let kernel_peer = root.kernel();
+    let peer_kick = SoftKick::default();
     let mut exit_code = None;
     std::thread::scope(|scope| {
-        let peer_handle = scope.spawn(move || -> Result<(), String> {
-            while !done_peer.load(Ordering::Acquire) {
-                match peer
-                    .run_idle_peer(&peer_armed)
-                    .map_err(|error| format!("peer run: {error}"))?
-                {
-                    CarrierRunExit::Kick => continue,
-                    exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
-                        let _ = peer
-                            .service_idle_peer_doorbell_with_host_file(
-                                &exit,
-                                |served, doorbell| {
-                                    carrick_kernel::el1_delegation::settle_host_work_boundary(
-                                        kernel_peer,
-                                        served,
-                                        doorbell,
-                                    );
-                                },
-                                &mut |_, _| Err(carrick_hal::fork_stock::NativeHostFileRefused),
-                                &mut |_, _| Err(carrick_abi::LINUX_ENOSYS),
-                            )
-                            .map_err(|error| format!("peer doorbell: {error}"))?;
-                        publish_worker_backings(&factory_peer)
-                            .map_err(|error| format!("peer slot publication: {error}"))?;
+        let peer_handle = if cpu_count > 1 {
+            let mut peer = factory.claim(1).expect("peer CPU claim");
+            let peer_armed = peer.arm_idle_kick(&peer_kick).expect("arm peer kick");
+            let done_peer = Arc::clone(&done);
+            let factory_peer = Arc::clone(&factory);
+            let kernel_peer = root.kernel();
+            Some(scope.spawn(move || -> Result<(), String> {
+                while !done_peer.load(Ordering::Acquire) {
+                    match peer
+                        .run_idle_peer(&peer_armed)
+                        .map_err(|error| format!("peer run: {error}"))?
+                    {
+                        CarrierRunExit::Kick => continue,
+                        exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                            let _ = peer
+                                .service_idle_peer_doorbell_with_host_file(
+                                    &exit,
+                                    |served, doorbell| {
+                                        carrick_kernel::el1_delegation::settle_host_work_boundary(
+                                            kernel_peer,
+                                            served,
+                                            doorbell,
+                                        );
+                                    },
+                                    &mut |_, _| Err(carrick_hal::fork_stock::NativeHostFileRefused),
+                                    &mut |_, _| Err(carrick_abi::LINUX_ENOSYS),
+                                )
+                                .map_err(|error| format!("peer doorbell: {error}"))?;
+                            publish_worker_backings(&factory_peer)
+                                .map_err(|error| format!("peer slot publication: {error}"))?;
+                        }
+                        other => return Err(format!("unexpected peer exit {other:?}")),
                     }
-                    other => return Err(format!("unexpected peer exit {other:?}")),
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            }))
+        } else {
+            None
+        };
 
         let mut lease = factory.claim(0).expect("root CPU claim");
         let task = root_state.binding().task();
@@ -631,9 +725,50 @@ fn run_production_c_fixture_with(rel_source: &str, flags: &[&str]) -> (Option<i3
         }
         done.store(true, Ordering::Release);
         peer_kick.kick();
-        peer_handle.join().expect("peer thread").expect("peer ok");
+        if let Some(peer_handle) = peer_handle {
+            peer_handle.join().expect("peer thread").expect("peer ok");
+        }
     });
-    (exit_code, dispatcher.stdout().to_vec())
+    let zone = {
+        use carrick_sched_core::{ParkedContextWords, ZoneTables};
+        use carrick_x86_cpl0_host::cpl0_boot::PRODUCTION_METADATA_GPA;
+        type SoftCpl0Zone = ZoneTables<ParkedContextWords>;
+        let zone_bytes = std::mem::size_of::<SoftCpl0Zone>();
+        let zone_pages = zone_bytes.next_multiple_of(4096);
+        let (_, _, window_len) = ram
+            .slot_windows()
+            .into_iter()
+            .find(|(base, _, _)| *base == PRODUCTION_METADATA_GPA)
+            .expect("production metadata window");
+        let zone_gpa = PRODUCTION_METADATA_GPA + (window_len - zone_pages) as u64;
+        let zone_ptr = ram
+            .host_ptr(zone_gpa, zone_bytes)
+            .expect("production CPL0 zone backing")
+            .cast::<SoftCpl0Zone>();
+        // SAFETY: `ram` retains the boot-initialized zone and both vCPU threads
+        // have joined before reading these atomic counters.
+        let zone = unsafe { &*zone_ptr };
+        let c = &zone.counters;
+        ZoneSchedSummary {
+            parks: c.el1_parks.load(Ordering::Acquire),
+            wakes: c.el1_wakes.load(Ordering::Acquire),
+            switches: c.el1_switches.load(Ordering::Acquire),
+            steals: c.el1_steals.load(Ordering::Acquire),
+            misplaced: c.el1_misplaced.load(Ordering::Acquire),
+        }
+    };
+    let run = FixtureRun {
+        exit_code,
+        stdout: dispatcher.stdout().to_vec(),
+        first_user_blocks: first_block_log.snapshot(),
+        cpu_blocks: [first_block_log.cpu_blocks(0), first_block_log.cpu_blocks(1)],
+        cpu_irqs: [first_block_log.cpu_irqs(0), first_block_log.cpu_irqs(1)],
+        zone,
+    };
+    if std::env::var_os("CARRICK_SOFT_SIBLING_DIAG").is_some() {
+        eprintln!("[soft_siblings diag] {}", run.summary());
+    }
+    run
 }
 
 /// S3a (#3592) `carrick_hal::CarrierCpu` contract, soft x86: a kick delivered

@@ -7,8 +7,8 @@
 //! M1 is single-vCPU (#2397): only physical slot 0 exists.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use carrick_hal::{PhysicalFrameInventory, TrapError, VcpuExit};
 use carrick_softcpu_x86::{
@@ -148,6 +148,95 @@ pub type SoftStepObserver = Box<dyn FnMut(u8, u8, Option<u8>) + Send>;
 /// the next soft block executes (for deterministic IRQ-boundary witnesses).
 pub type SoftStepIrqInjector = Box<dyn FnMut(u8, u8, Option<u8>) -> Option<u8> + Send>;
 
+/// First CPL3 basic block retired on a soft vCPU for a given user stack page
+/// (#3746).
+///
+/// External callers observe recorded entries through [`FirstUserBlockLog`] and
+/// cannot forge entries:
+/// ```compile_fail,E0451
+/// use carrick_vmm_soft::FirstUserBlock;
+/// let _ = FirstUserBlock { apic_id: 0, stack_page: 0, first_rip: 0, first_rsp: 0, at_block: 0 };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstUserBlock {
+    apic_id: u8,
+    stack_page: u64,
+    first_rip: u64,
+    first_rsp: u64,
+    at_block: u64,
+}
+
+impl FirstUserBlock {
+    pub fn apic_id(&self) -> u8 {
+        self.apic_id
+    }
+
+    pub fn stack_page(&self) -> u64 {
+        self.stack_page
+    }
+
+    pub fn first_rip(&self) -> u64 {
+        self.first_rip
+    }
+
+    pub fn first_rsp(&self) -> u64 {
+        self.first_rsp
+    }
+
+    pub fn at_block(&self) -> u64 {
+        self.at_block
+    }
+}
+
+#[derive(Default)]
+struct FirstUserBlockLogInner {
+    entries: Mutex<Vec<FirstUserBlock>>,
+    cpu_blocks: [AtomicU64; 2],
+    cpu_irqs: [AtomicU64; 2],
+}
+
+/// Read-only handle to per-vCPU first-user-block placement diagnostics
+/// attached to a [`SoftCarrier`] via [`SoftCarrier::record_first_user_blocks`]
+/// (#3746).
+///
+/// External callers cannot construct a log directly:
+/// ```compile_fail,E0451
+/// use carrick_vmm_soft::FirstUserBlockLog;
+/// let _ = FirstUserBlockLog(todo!());
+/// ```
+#[derive(Clone)]
+pub struct FirstUserBlockLog(Arc<FirstUserBlockLogInner>);
+
+impl FirstUserBlockLog {
+    /// Recorded `(vCPU, user stack page)` first-block entries in execution
+    /// order.
+    pub fn snapshot(&self) -> Vec<FirstUserBlock> {
+        self.0
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Total soft blocks retired on vCPU `slot` (0 or 1).
+    pub fn cpu_blocks(&self, slot: usize) -> u64 {
+        self.0
+            .cpu_blocks
+            .get(slot)
+            .map_or(0, |counter| counter.load(Ordering::Acquire))
+    }
+
+    /// External interrupt deliveries observed on vCPU `slot` (0 or 1).
+    pub fn cpu_irqs(&self, slot: usize) -> u64 {
+        self.0
+            .cpu_irqs
+            .get(slot)
+            .map_or(0, |counter| counter.load(Ordering::Acquire))
+    }
+}
+
+const MAX_SEEN_USER_STACKS: usize = 8;
+
 /// One soft CPU's block loop: runs its [`SoftMachine`] to the next carrier
 /// exit under a block budget and an optional kick, and records the
 /// [`SoftRunTrace`]. The stopped carrier and the worker backend share it.
@@ -159,6 +248,9 @@ pub struct SoftRunner {
     trace: SoftRunTrace,
     step_observer: Option<SoftStepObserver>,
     step_irq_injector: Option<SoftStepIrqInjector>,
+    first_user_blocks: Option<Arc<FirstUserBlockLogInner>>,
+    seen_user_stacks: [u64; MAX_SEEN_USER_STACKS],
+    seen_user_stacks_len: usize,
 }
 
 impl SoftRunner {
@@ -174,6 +266,9 @@ impl SoftRunner {
             trace: SoftRunTrace::default(),
             step_observer: None,
             step_irq_injector: None,
+            first_user_blocks: None,
+            seen_user_stacks: [0; MAX_SEEN_USER_STACKS],
+            seen_user_stacks_len: 0,
         }
     }
 
@@ -235,7 +330,11 @@ impl SoftRunner {
             }
             let head = session.context().rip;
             let before_cpl = session.context().cpl;
+            let before_rsp = session.context().gpr[carrick_softcpu_x86::reg::RSP];
+            let before_isr = session.context().lapic().highest_isr_vector();
+            let apic_id = session.context().lapic().apic_id();
             let cr3 = session.context().cr3;
+            let blocks_before = self.trace.blocks;
             let (recent, deliveries) = (&mut self.trace.recent, &mut self.trace.deliveries);
             let mut started = |rip: u64| {
                 if recent.len() == RECENT_BLOCKS {
@@ -275,6 +374,38 @@ impl SoftRunner {
                     (head, Err(error))
                 }
             };
+            if let Some(log) = self.first_user_blocks.as_ref() {
+                let slot = usize::from(apic_id);
+                if let Some(counter) = log.cpu_blocks.get(slot) {
+                    counter.store(self.trace.blocks, Ordering::Release);
+                }
+                let after_isr = session.context().lapic().highest_isr_vector();
+                if after_isr != before_isr
+                    && after_isr.is_some()
+                    && let Some(counter) = log.cpu_irqs.get(slot)
+                {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                if before_cpl == 3 {
+                    let stack_page = before_rsp.saturating_sub(1) & !(PAGE_SIZE_4K - 1);
+                    if !self.seen_user_stacks[..self.seen_user_stacks_len].contains(&stack_page)
+                        && self.seen_user_stacks_len < MAX_SEEN_USER_STACKS
+                    {
+                        self.seen_user_stacks[self.seen_user_stacks_len] = stack_page;
+                        self.seen_user_stacks_len += 1;
+                        log.entries
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(FirstUserBlock {
+                                apic_id,
+                                stack_page,
+                                first_rip: head,
+                                first_rsp: before_rsp,
+                                at_block: blocks_before,
+                            });
+                    }
+                }
+            }
             let exit = match step {
                 Err(error) => {
                     self.trace.stop = Some(SoftStop::Emit {
@@ -645,6 +776,17 @@ impl SoftCarrier {
     /// vector before the next block executes.
     pub fn set_step_irq_injector(&mut self, injector: SoftStepIrqInjector) {
         self.runner.step_irq_injector = Some(injector);
+    }
+
+    /// Record the first CPL3 basic block each thread stack executes on each
+    /// live soft vCPU without disabling block chaining (#3746).
+    pub fn record_first_user_blocks(&mut self) -> FirstUserBlockLog {
+        let log = Arc::new(FirstUserBlockLogInner::default());
+        self.runner.first_user_blocks = Some(Arc::clone(&log));
+        if let Some(peer) = self.peer.as_mut() {
+            peer.first_user_blocks = Some(Arc::clone(&log));
+        }
+        FirstUserBlockLog(log)
     }
 
     /// Read `dst.len()` bytes at guest `va` through slot 0's translation in
