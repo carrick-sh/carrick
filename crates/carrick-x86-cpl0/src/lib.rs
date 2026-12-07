@@ -227,6 +227,11 @@ mod test_support {
     /// The hold's state: 0 unarmed, 1 armed, 2 held on the root, 3 released
     /// by the sibling's retirement, 4 given up with the root unretired.
     pub const INJECT_SETTLE_PAST_RETIRE_STATE: u64 = 0xffff_ffff_ffff_fe76;
+    /// End the run from the calling member with a native run failure
+    /// (`NativeQuarantined`), crossed through the production
+    /// `complete_native_run_failure` port from wherever its CPU stands: a
+    /// fork child's member crosses it on the child's root (#3249 P0-2).
+    pub const INJECT_RUN_FAILURE: u64 = 0xffff_ffff_ffff_fe78;
     const RETIRE_HOLD_ARMED: u8 = 1;
     const RETIRE_HOLD_HELD: u8 = 2;
     const RETIRE_HOLD_RELEASED: u8 = 3;
@@ -2137,6 +2142,15 @@ mod test_support {
                     RETIRE_HOLD_STATE.store(RETIRE_HOLD_ARMED, Ordering::Release);
                     0
                 }))
+            }
+            INJECT_RUN_FAILURE => {
+                // SAFETY: dispatch runs on the CPU that owns this task binding.
+                let task =
+                    unsafe { &*(binding.task_address as *const carrick_el1_abi::CurrentTask) };
+                crate::linux_personality::complete_run_failure(
+                    task,
+                    carrick_core_abi::NativeRunFailureReason::NativeQuarantined.at_caller(),
+                )
             }
             INJECT_SETTLE_PAST_RETIRE_STATE => {
                 Some(u64::from(RETIRE_HOLD_STATE.load(Ordering::Acquire)))
