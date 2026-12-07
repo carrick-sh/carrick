@@ -768,6 +768,28 @@ fn a_corrupt_policy_or_an_empty_tree_fails_closed() {
         &["the census is vacuous"],
     );
     refused(
+        "a workspace member outside crates/",
+        |fixture| {
+            let workspace = std::fs::read_to_string(fixture.file("Cargo.toml")).unwrap();
+            fixture.write(
+                "Cargo.toml",
+                &workspace.replace("[\"crates/*\"]", "[\"crates/*\", \"kernel/*\"]"),
+            );
+            fixture.write(
+                "kernel/carrick-hidden/Cargo.toml",
+                &manifest(
+                    "carrick-hidden",
+                    &format!("[dependencies]\ncarrick-personality-linux = {LINUX}\n"),
+                ),
+            );
+            fixture.write(
+                "kernel/carrick-hidden/src/lib.rs",
+                "pub use carrick_personality_linux::A;\n",
+            );
+        },
+        &["workspace members must be exactly"],
+    );
+    refused(
         "corrupt policy",
         |fixture| fixture.write("scripts/migrate/neutral-debt-policy.json", "{"),
         &["neutral-debt-policy.json"],
