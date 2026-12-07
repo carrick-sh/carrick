@@ -665,11 +665,11 @@ _test-xtask-shards:
 
 [private]
 _test-xtask-domain-unit:
-    {{_cargo}} test --locked -p carrick-xtask --all-features --lib -- terminal_custody copyout_debt guest_copy_debt fixture_leaf_closure trusted_steps retired_gate
+    {{_cargo}} test --locked -p carrick-xtask --all-features --lib -- terminal_custody copyout_debt guest_copy_debt fixture_leaf_closure trusted_steps retired_gate neutral_debt
 
 [private]
 _test-xtask-domain-integration:
-    {{_cargo}} test --locked -p carrick-xtask --all-features --test probe_coverage --test authority_debt --test trusted_steps --test retired_gate
+    {{_cargo}} test --locked -p carrick-xtask --all-features --test probe_coverage --test authority_debt --test trusted_steps --test retired_gate --test neutral_debt
 
 # The fallback fixture makes sccache unavailable itself, independently of CI setup.
 check-build-cache:

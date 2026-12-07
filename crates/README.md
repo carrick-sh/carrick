@@ -25,6 +25,9 @@ fault and memory modules), `carrick-el1-linux` and `carrick-el1-abi` still
 depend directly on `carrick-personality-linux`
 (`cargo tree -e normal -p carrick-el1-abi --prefix none | grep carrick-`
 lists it). Do not read the crate map as a completed neutral/Linux layering.
+`just xtask neutral-debt` keeps every crate's personality edges, personality
+references and backend-specific arms from growing meanwhile
+([`docs/neutral-debt.md`](../docs/neutral-debt.md)).
 
 ## Product and Runtime
 

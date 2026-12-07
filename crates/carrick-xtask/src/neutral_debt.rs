@@ -114,10 +114,14 @@ impl Policy {
                 return Err("neutral debt policy lists a crate twice or an empty name".to_owned());
             }
         }
-        if policy.personality_crates.iter().any(|name| {
-            policy.personality_binders.contains(name) || name == NEUTRAL_API
-        }) {
-            return Err("a personality crate cannot also be a binder or the neutral API".to_owned());
+        if policy
+            .personality_crates
+            .iter()
+            .any(|name| policy.personality_binders.contains(name) || name == NEUTRAL_API)
+        {
+            return Err(
+                "a personality crate cannot also be a binder or the neutral API".to_owned(),
+            );
         }
         Ok(policy)
     }
@@ -139,7 +143,11 @@ impl Policy {
     /// The exemption lists as counters, so membership is ratcheted as well.
     fn membership(&self) -> Counts {
         let mut counts = Counts::new();
-        for name in self.personality_crates.iter().chain(&self.personality_binders) {
+        for name in self
+            .personality_crates
+            .iter()
+            .chain(&self.personality_binders)
+        {
             counts.insert((Family::PersonalitySide, name.clone()), 1);
         }
         for name in &self.backend_crates {
@@ -160,9 +168,7 @@ struct Manifest {
     edges: BTreeSet<(String, String, &'static str)>,
 }
 
-fn dependency_tables<'a>(
-    manifest: &'a toml::Table,
-) -> Vec<(&'static str, &'a toml::Table)> {
+fn dependency_tables<'a>(manifest: &'a toml::Table) -> Vec<(&'static str, &'a toml::Table)> {
     const KINDS: [(&str, &str); 3] = [
         ("dependencies", "normal"),
         ("dev-dependencies", "dev"),
@@ -185,10 +191,7 @@ fn dependency_tables<'a>(
     tables
 }
 
-fn read_manifest(
-    path: &Path,
-    workspace: Option<&toml::Table>,
-) -> Result<Option<Manifest>, String> {
+fn read_manifest(path: &Path, workspace: Option<&toml::Table>) -> Result<Option<Manifest>, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let manifest: toml::Table =
         toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -238,7 +241,10 @@ fn manifests(root: &Path) -> Result<Vec<Manifest>, String> {
     let crates = root.join("crates");
     let mut manifests = Vec::new();
     for entry in fs::read_dir(&crates).map_err(|error| format!("{}: {error}", crates.display()))? {
-        let path = entry.map_err(|error| error.to_string())?.path().join("Cargo.toml");
+        let path = entry
+            .map_err(|error| error.to_string())?
+            .path()
+            .join("Cargo.toml");
         if path.exists()
             && let Some(manifest) = read_manifest(&path, workspace)?
         {
@@ -598,8 +604,8 @@ pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
         let mut total = SourceCounts::default();
         for file in files {
             let relative = file.strip_prefix(&manifest.directory).unwrap_or(&file);
-            let source =
-                fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+            let source = fs::read_to_string(&file)
+                .map_err(|error| format!("{}: {error}", file.display()))?;
             let counted = scan_source(&source, &names, backend && is_production_file(relative))
                 .map_err(|error| format!("{}: {error}", file.display()))?;
             total.personality_refs += counted.personality_refs;
@@ -647,7 +653,9 @@ pub fn ratchet(
     for admission in admissions {
         let key = admission_key(admission)?;
         if !listed.insert(key.clone()) {
-            return Err(format!("neutral debt admission listed twice: {admission:?}"));
+            return Err(format!(
+                "neutral debt admission listed twice: {admission:?}"
+            ));
         }
         if inherited.contains(admission) {
             continue;
@@ -682,7 +690,9 @@ pub fn ratchet(
 
 fn head_policy(root: &Path) -> Result<Policy, String> {
     let path = root.join(POLICY_PATH);
-    Policy::parse(&fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?)
+    Policy::parse(
+        &fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?,
+    )
 }
 
 /// Count the base from its own sources, with the head's scanner. The base's
@@ -702,8 +712,9 @@ fn base_counts(root: &Path, base: &str, policy: &Policy) -> Result<Counts, Strin
         .unpack(temporary.path())
         .map_err(|error| error.to_string())?;
     let mut counts = census(temporary.path(), policy)?;
-    let listed = crate::command::run_checked("git", ["ls-tree", base, "--", POLICY_PATH], Some(root))
-        .map_err(|error| error.to_string())?;
+    let listed =
+        crate::command::run_checked("git", ["ls-tree", base, "--", POLICY_PATH], Some(root))
+            .map_err(|error| error.to_string())?;
     if !listed.stdout.trim().is_empty() {
         let text = crate::command::run_checked(
             "git",
@@ -727,7 +738,9 @@ fn totals(counts: &Counts) -> String {
             let (crates, total) = counts
                 .iter()
                 .filter(|((counted, _), _)| *counted == family)
-                .fold((0, 0), |(crates, total), (_, count)| (crates + 1, total + count));
+                .fold((0, 0), |(crates, total), (_, count)| {
+                    (crates + 1, total + count)
+                });
             format!("{} {total} in {crates} crate(s)", family.name())
         })
         .collect::<Vec<_>>()
