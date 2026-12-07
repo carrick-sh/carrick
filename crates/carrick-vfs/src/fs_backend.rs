@@ -243,6 +243,38 @@ pub struct HostFsReexecAuthority {
     pub sparse_upper_fast_miss: bool,
 }
 
+/// The lower's metadata a regular-file copy-up publishes together with its
+/// bytes (#3615): see [`FsBackend::create_file_from_rootfs`].
+#[derive(
+    ::core::fmt::Debug,
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
+pub struct CopyUpMetadata {
+    /// Permission bits (low 0o7777).
+    pub mode: u32,
+    /// The lower's guest owner, when it is not root:root.
+    pub owner: Option<(NsUid, NsGid)>,
+    /// The lower's access and modification times; `None` for a truncating
+    /// copy-up, whose truncation sets fresh times.
+    pub times: Option<CopyUpTimes>,
+}
+
+/// A copy-up's lower access and modification times, each `(sec, nsec)`.
+#[derive(
+    ::core::fmt::Debug,
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
+pub struct CopyUpTimes {
+    pub atime: (i64, i64),
+    pub mtime: (i64, i64),
+}
+
 /// Real on-disk stat values for a path, read straight from the backing
 /// filesystem. Carries the bits a synthesized [`RootFsMetadata`] can't
 /// represent faithfully: the true file *type* (so a symlink reports as
@@ -721,17 +753,34 @@ pub trait FsBackend: Send + Sync {
     /// when the file did not previously exist.
     fn create_file(&self, path: &str) -> Result<(), BackendError>;
 
-    /// Materialise a writable overlay entry backed by immutable rootfs bytes.
-    /// The default preserves the historical full-copy behavior; in-memory
-    /// backends can override this with a copy-on-write entry that stores only
-    /// dirty ranges.
+    /// Materialise a writable overlay entry backed by immutable rootfs bytes,
+    /// carrying the lower's `metadata` (mode, owner, times). This is the one
+    /// copy-up publication step for a regular file: "lower, or a complete
+    /// upper" (#3615) means the guest name is bound only once the bytes AND
+    /// the metadata are in place, and a failure leaves the name unbound. The
+    /// host backend stages all of it in a private file and publishes it with
+    /// one rename; the in-memory backend inserts one whole entry.
+    ///
+    /// The default (for backends without a staging primitive) writes the
+    /// bytes, then applies the owner and times, as the historical full copy
+    /// did.
     fn create_file_from_rootfs(
         &self,
         path: &str,
         contents: Arc<[u8]>,
-        _mode: u32,
+        metadata: CopyUpMetadata,
     ) -> Result<(), BackendError> {
-        self.set_file_contents(path, contents.as_ref().to_vec())
+        self.set_file_contents(path, contents.as_ref().to_vec())?;
+        if let Some((uid, gid)) = metadata.owner {
+            match self.set_owner(path, Some(uid), Some(gid)) {
+                Ok(()) | Err(BackendError::Unsupported) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(times) = metadata.times {
+            let _ = self.set_times(path, Some(times.atime), Some(times.mtime), false);
+        }
+        Ok(())
     }
 
     /// Create a named pipe (FIFO) at `path` with permission bits `mode`

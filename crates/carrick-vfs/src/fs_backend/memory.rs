@@ -363,15 +363,19 @@ impl FsBackend for MemoryBackend {
         &self,
         path: &str,
         contents: Arc<[u8]>,
-        mode: u32,
+        metadata: crate::fs_backend::CopyUpMetadata,
     ) -> Result<(), BackendError> {
+        // One whole entry, inserted under the write lock: the name is never
+        // bound to a partial copy. This backend keeps no owner or times
+        // (`set_owner` is a no-op, `set_times` unsupported), so the mode is
+        // the only metadata it carries.
         let _mutation = self.archive_mutation_gate.mutation();
         let normalized = normalize(path).ok_or(BackendError::Invalid)?;
         let mut inner = self.inner.write();
         inner.deletions.remove(&normalized);
         inner
             .files
-            .insert(normalized, SharedFileObject::new(contents, mode));
+            .insert(normalized, SharedFileObject::new(contents, metadata.mode));
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -754,7 +758,15 @@ mod retained_object_tests {
     fn retained_object_reads_sparse_dirty_prefix_without_materializing_tail() {
         let backend = MemoryBackend::new();
         backend
-            .create_file_from_rootfs("/image", Arc::from(&b"abcdefgh"[..]), 0o755)
+            .create_file_from_rootfs(
+                "/image",
+                Arc::from(&b"abcdefgh"[..]),
+                crate::fs_backend::CopyUpMetadata {
+                    mode: 0o755,
+                    owner: None,
+                    times: None,
+                },
+            )
             .unwrap();
         backend.write_file_range("/image", 2, b"XY", 12).unwrap();
         backend.write_file_range("/image", 10, b"Z", 12).unwrap();

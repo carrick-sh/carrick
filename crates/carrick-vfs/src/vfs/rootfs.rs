@@ -2059,6 +2059,20 @@ impl RootFsVfs {
             BackendError::Namespace(errno) | BackendError::Host(errno) => errno,
             _ => LINUX_EINVAL,
         };
+        // The lower's owner and times travel with the copy (#3615): a regular
+        // file's are applied to the staged copy before its name is bound.
+        let owner = lower_real
+            .as_ref()
+            .filter(|st| st.uid != carrick_abi::NsUid::ROOT || st.gid != carrick_abi::NsGid::ROOT)
+            .map(|st| (st.uid, st.gid));
+        let times =
+            lower_real
+                .as_ref()
+                .filter(|_| !truncate)
+                .map(|st| crate::fs_backend::CopyUpTimes {
+                    atime: st.atime,
+                    mtime: st.mtime,
+                });
         let contents = match metadata.kind {
             RootFsEntryKind::Directory => return Err(LINUX_EISDIR),
             RootFsEntryKind::Symlink => {
@@ -2068,6 +2082,17 @@ impl RootFsVfs {
                 self.overlay
                     .symlink(&target, path)
                     .map_err(map_backend_err)?;
+                if let Some((uid, gid)) = owner {
+                    match self.overlay.set_owner(path, Some(uid), Some(gid)) {
+                        Ok(()) | Err(BackendError::Unsupported) => {}
+                        Err(err) => return Err(map_backend_err(err)),
+                    }
+                }
+                if let Some(times) = times {
+                    let _ =
+                        self.overlay
+                            .set_times(path, Some(times.atime), Some(times.mtime), true);
+                }
                 None
             }
             RootFsEntryKind::File
@@ -2086,27 +2111,15 @@ impl RootFsVfs {
                         .map_err(crate::vfs::errno::rootfs_errno)?
                 };
                 self.overlay
-                    .create_file_from_rootfs(path, Arc::clone(&data), mode)
+                    .create_file_from_rootfs(
+                        path,
+                        Arc::clone(&data),
+                        crate::fs_backend::CopyUpMetadata { mode, owner, times },
+                    )
                     .map_err(map_backend_err)?;
                 Some(data)
             }
         };
-        if let Some(ref st) = lower_real
-            && (st.uid != carrick_abi::NsUid::ROOT || st.gid != carrick_abi::NsGid::ROOT)
-        {
-            match self.overlay.set_owner(path, Some(st.uid), Some(st.gid)) {
-                Ok(()) | Err(BackendError::Unsupported) => {}
-                Err(err) => return Err(map_backend_err(err)),
-            }
-        }
-        if !truncate && let Some(ref st) = lower_real {
-            let _ = self.overlay.set_times(
-                path,
-                Some(st.atime),
-                Some(st.mtime),
-                metadata.kind == RootFsEntryKind::Symlink,
-            );
-        }
         self.dentry_cache.entry_created(path, None);
         let upper_inode = self.path_inode_identity(path);
         if let (Some(upper_id), Some(lower_st)) = (upper_inode, lower_real.as_ref()) {

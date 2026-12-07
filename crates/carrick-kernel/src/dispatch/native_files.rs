@@ -2180,7 +2180,11 @@ mod tests {
     }
 
     fn writable_fixture(upper: Upper) -> Fixture {
-        let lower = rootfs();
+        writable_fixture_over(upper, rootfs())
+    }
+
+    /// [`writable_fixture`] over a caller-built immutable `lower`.
+    fn writable_fixture_over(upper: Upper, lower: tempfile::TempDir) -> Fixture {
         let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path()).unwrap();
         let mut dispatcher = SyscallDispatcher::with_rootfs(rootfs);
         let scratch = match upper {
@@ -3188,7 +3192,12 @@ mod tests {
     }
 
     fn mutation_child(upper: Upper) -> Fixture {
-        let mut fixture = writable_fixture(upper);
+        mutation_child_over(upper, rootfs())
+    }
+
+    /// [`mutation_child`] over a caller-built immutable `lower`.
+    fn mutation_child_over(upper: Upper, lower: tempfile::TempDir) -> Fixture {
+        let mut fixture = writable_fixture_over(upper, lower);
         fixture
             .dispatcher
             .kernel_binding
@@ -4116,8 +4125,29 @@ mod tests {
         const LOWER: &[u8] = b"\x7fELF-libc-bytes";
         const SRC: &[u8] = b"/usr/lib/libc.so.6";
         const DST: &[u8] = b"/tmp/libc.so.6";
+        // A lower owned by a non-root guest user, with a distinctive mtime:
+        // a copy-up must publish both with its bytes.
+        const LOWER_UID: u32 = 0x8001_2345;
+        const LOWER_GID: u32 = 0x4003_6789;
+        const LOWER_MTIME: (i64, i64) = (1_234_567_891, 987_654_321);
+        let lower = rootfs();
         {
-            let fixture = mutation_child(Upper::Host);
+            use carrick_vfs::fs_backend::FsBackend as _;
+            let lower_backend =
+                carrick_vfs::fs_backend::HostFsBackend::from_path(lower.path()).unwrap();
+            lower_backend
+                .set_owner(
+                    "/usr/lib/libc.so.6",
+                    Some(carrick_abi::NsUid::new(LOWER_UID)),
+                    Some(carrick_abi::NsGid::new(LOWER_GID)),
+                )
+                .unwrap();
+            lower_backend
+                .set_times("/usr/lib/libc.so.6", None, Some(LOWER_MTIME), false)
+                .unwrap();
+        }
+        {
+            let fixture = mutation_child_over(Upper::Host, lower);
             let authority = authority_of(&fixture.dispatcher).in_cwd("/");
             let stat = |path: &[u8]| -> carrick_abi::LinuxStat {
                 let (rc, bytes) = fixture.result(
@@ -4192,6 +4222,17 @@ mod tests {
 
             let lower_ino = stat_ino(SRC);
             let lower_mode = stat(SRC).st_mode;
+            // (uid, gid, mtime sec, mtime nsec) as the guest stats them.
+            let owner_and_mtime = |path: &[u8]| {
+                let st = stat(path);
+                (st.st_uid, st.st_gid, st.st_mtime, st.st_mtime_nsec)
+            };
+            let lower_meta = owner_and_mtime(SRC);
+            assert_eq!(
+                lower_meta,
+                (LOWER_UID, LOWER_GID, LOWER_MTIME.0, LOWER_MTIME.1 as u64),
+                "the lower fixture carries its owner and mtime"
+            );
             test_copy_up_fault::fail_next(step, errno);
             let failed = call();
             let consumed = !test_copy_up_fault::armed();
@@ -4207,6 +4248,12 @@ mod tests {
             );
             assert_eq!(failed, -i64::from(errno), "{trigger:?} x86={x86}: {step:?}");
             assert_eq!(stat_ino(SRC), lower_ino, "{trigger:?} x86={x86}");
+            assert_eq!(
+                owner_and_mtime(SRC),
+                lower_meta,
+                "{trigger:?} x86={x86} {step:?}: a failed copy-up published an upper \
+                 without the lower owner and mtime"
+            );
             assert_eq!(
                 fixture.venue_open(&authority, DST, carrick_abi::LINUX_O_RDONLY, 0),
                 -2,
@@ -4229,6 +4276,11 @@ mod tests {
                 { stat(published).st_mode },
                 lower_mode,
                 "{trigger:?} x86={x86}: the copy-up lost the lower mode"
+            );
+            assert_eq!(
+                owner_and_mtime(published),
+                lower_meta,
+                "{trigger:?} x86={x86}: the copy-up lost the lower owner or mtime"
             );
             assert_eq!(staging_residue(), Vec::<std::path::PathBuf>::new());
         }
@@ -4306,6 +4358,64 @@ mod tests {
             Step::Sync,
             libc::EIO,
         );
+    }
+
+    /// #3615: the lower owner is applied to the staged copy before
+    /// publication. A failed `chown` (`EIO`) publishes nothing, for each
+    /// trigger from an aarch64 fork child.
+    #[test]
+    fn native_copy_up_owner_failure_keeps_complete_lower() {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::Step;
+        for trigger in [
+            CopyUpTrigger::WritableOpen,
+            CopyUpTrigger::HardLink,
+            CopyUpTrigger::Rename,
+        ] {
+            copy_up_failure_keeps_complete_lower(trigger, false, Step::Owner, libc::EIO);
+        }
+    }
+
+    /// [`native_copy_up_owner_failure_keeps_complete_lower`] from an x86_64
+    /// fork child.
+    #[test]
+    fn native_x86_copy_up_owner_failure_keeps_complete_lower() {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::Step;
+        for trigger in [
+            CopyUpTrigger::WritableOpen,
+            CopyUpTrigger::HardLink,
+            CopyUpTrigger::Rename,
+        ] {
+            copy_up_failure_keeps_complete_lower(trigger, true, Step::Owner, libc::EIO);
+        }
+    }
+
+    /// #3615: the lower times are applied to the staged copy before
+    /// publication. A failed `utimensat` (`EIO`) publishes nothing, for each
+    /// trigger from an aarch64 fork child.
+    #[test]
+    fn native_copy_up_times_failure_keeps_complete_lower() {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::Step;
+        for trigger in [
+            CopyUpTrigger::WritableOpen,
+            CopyUpTrigger::HardLink,
+            CopyUpTrigger::Rename,
+        ] {
+            copy_up_failure_keeps_complete_lower(trigger, false, Step::Times, libc::EIO);
+        }
+    }
+
+    /// [`native_copy_up_times_failure_keeps_complete_lower`] from an x86_64
+    /// fork child.
+    #[test]
+    fn native_x86_copy_up_times_failure_keeps_complete_lower() {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::Step;
+        for trigger in [
+            CopyUpTrigger::WritableOpen,
+            CopyUpTrigger::HardLink,
+            CopyUpTrigger::Rename,
+        ] {
+            copy_up_failure_keeps_complete_lower(trigger, true, Step::Times, libc::EIO);
+        }
     }
 
     /// #3590 (P0 1): an open file description for a copied-up lower file must
