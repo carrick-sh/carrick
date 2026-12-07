@@ -16,6 +16,7 @@ trap 'git checkout HEAD -- crates/' EXIT
 
 BATCH=running_vcpu_folds_block_ticks_into_the_shared_floor_in_batches
 MONO=guest_tsc_reads_stay_monotonic_across_two_running_vcpus
+ORDER=a_counter_read_is_never_below_a_siblings_earlier_read
 SKEW=sibling_read_trails_a_vcpu_mid_chain_by_at_most_the_skew_budget
 CHAIN=chained_launch_keeps_the_shared_floor_inside_the_registry_budgets
 INCHAIN=counter_read_inside_a_chain_includes_the_blocks_the_chain_retired
@@ -33,7 +34,7 @@ witness() {
     fi
 }
 
-for t in "$BATCH" "$MONO" "$SKEW" "$CHAIN" "$INCHAIN" "$TIMER" "$PARK" "$LANELESS" "$RUNNER"; do
+for t in "$BATCH" "$MONO" "$ORDER" "$SKEW" "$CHAIN" "$INCHAIN" "$TIMER" "$PARK" "$LANELESS" "$RUNNER"; do
     log="$LOG_DIR/baseline-$t.log"
     witness "$t" > "$log" 2>&1 || {
         echo "BASELINE-FAILED $t (log: $log)" >&2
@@ -65,7 +66,7 @@ run_mutant() {
 
 run_mutant M1-fold-every-block "$BATCH" "a running vCPU wrote the shared floor inside its batch"
 run_mutant M1-fold-every-block "$CHAIN" "metric: SoftcpuBlockClockSharedWritesPerQuantum"
-run_mutant M2-read-unpublished "$MONO" "after vCPU"
+run_mutant M2-read-unpublished "$ORDER" "vCPU read"
 run_mutant M3-double-batch "$SKEW" "by more than the budget"
 run_mutant M3-double-batch "$CHAIN" "metric: SoftcpuBlockClockHeldBlocks"
 run_mutant M4-poll-ignores-own-blocks "$TIMER" "assertion failed: matches!"
