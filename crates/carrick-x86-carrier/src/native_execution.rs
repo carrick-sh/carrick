@@ -88,9 +88,10 @@ pub fn publish_root_exit(
     halt();
 }
 
-/// The root CR3 names on this CPU now: the one read both the maintenance
-/// park and the switch-in keep decision take.
-fn live_root() -> Option<carrick_guest_arch::RootGpa> {
+/// The root CR3 names on this CPU now: the one read the maintenance park,
+/// the switch-in keep decision and the test image's switch-in observation
+/// take.
+pub fn live_root() -> Option<carrick_guest_arch::RootGpa> {
     x86::hardware_live_root().ok()
 }
 

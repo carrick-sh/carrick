@@ -964,7 +964,7 @@ mod test_support {
         root: carrick_guest_arch::RootGpa,
     ) {
         if source.zone.installed_space(source.slot) == 0
-            && carrick_el1::isa::x86::hardware_live_root().ok() == Some(root)
+            && carrick_x86_carrier::native_execution::live_root() == Some(root)
         {
             GATE_VACANT_UNDER_ROOT.fetch_add(1, Ordering::AcqRel);
         }
