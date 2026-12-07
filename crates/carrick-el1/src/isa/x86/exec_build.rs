@@ -270,7 +270,7 @@ fn lay_out<'a>(
         } else {
             0
         },
-        layout_hash: carrick_el1_abi::EL1_ABI_LAYOUT_HASH,
+        layout_hash: crate::isa::x86_cpl0_layout::X86_CPL0_LAYOUT_HASH,
         ..Default::default()
     };
     let layout = ExtentLayout::of(&header, base.raw(), string_bytes).ok_or(invalid)?;
@@ -504,7 +504,7 @@ impl ExecBuildPlan {
         if header.magic != X86_EXEC_BUILD_MAGIC
             || header.version != X86_INITIAL_BOOT_VERSION
             || header.image_features & !carrick_core_abi::X86_INITIAL_HAS_VDSO != 0
-            || header.layout_hash != carrick_el1_abi::EL1_ABI_LAYOUT_HASH
+            || header.layout_hash != crate::isa::x86_cpl0_layout::X86_CPL0_LAYOUT_HASH
             || header.result_status != X86_INITIAL_BOOT_PENDING
             || header.publication_count != 0
             || header.mm_key != mm.get()

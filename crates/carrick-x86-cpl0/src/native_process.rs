@@ -79,7 +79,7 @@ fn drain_retired_spaces(owner: &Portal, worker: u32) -> Result<(), NativeProcess
         .drain_portal_crossing(
             owner,
             zone,
-            carrick_el1::isa::x86::context::native::CPL0_CPU_COUNT,
+            carrick_el1::isa::x86::context::native::CPL0_MAX_CPUS,
             worker,
             &mut SpaceRetiredPort,
         )
@@ -535,7 +535,7 @@ impl Service {
             retired: &RETIRED_SPACES,
             carrier: owner.carrier,
             slot: self.slot,
-            cpus: carrick_el1::isa::x86::context::native::CPL0_CPU_COUNT,
+            cpus: carrick_el1::isa::x86::context::native::CPL0_MAX_CPUS,
             machine: ServiceExecMachine { slot: self.slot },
             marker: PhantomData,
         })

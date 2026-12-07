@@ -151,7 +151,7 @@ fn kernel_pod_physical(
 pub type PrepareTableSpan = carrick_core_abi::X86PrepareTableSpan;
 
 pub fn prepare_table_working_bytes() -> Option<usize> {
-    let lanes = core::num::NonZeroUsize::new(carrick_x86::cpl0_entry::CPL0_CPU_COUNT)?;
+    let lanes = core::num::NonZeroUsize::new(carrick_x86::cpl0_entry::CPL0_MAX_CPUS)?;
     usize::try_from(PrepareTableSpan::working_bytes(lanes)?.raw()).ok()
 }
 
@@ -159,7 +159,7 @@ pub fn prepare_table_suffix(extent_bytes: usize, occupied_end: usize) -> Option<
     PrepareTableSpan::derive(
         carrick_guest_arch::GuestLen::new(u64::try_from(extent_bytes).ok()?),
         FrameGpa::new(INITIAL_EXTENT_GPA.checked_add(u64::try_from(occupied_end).ok()?)?),
-        core::num::NonZeroUsize::new(carrick_x86::cpl0_entry::CPL0_CPU_COUNT)?,
+        core::num::NonZeroUsize::new(carrick_x86::cpl0_entry::CPL0_MAX_CPUS)?,
     )
 }
 
@@ -1533,11 +1533,11 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         venue: carrick_hal::fork_stock::ReclaimExecution,
     ) -> Result<(), TrapError> {
         let zone = retained_cow_zone(&self.ram)?;
-        // `CPL0_CPU_COUNT` has one definition (`cpl0_entry.rs`), compiled
+        // `CPL0_MAX_CPUS` has one definition (`cpl0_entry.rs`), compiled
         // into the guest by `#[path]`; the guest drain scans the same slots.
         const _: () =
-            assert!(carrick_x86::cpl0_entry::CPL0_CPU_COUNT <= carrick_sched_core::ZONE_SLOTS);
-        let installed: Vec<u64> = (0..carrick_x86::cpl0_entry::CPL0_CPU_COUNT)
+            assert!(carrick_x86::cpl0_entry::CPL0_MAX_CPUS <= carrick_sched_core::ZONE_SLOTS);
+        let installed: Vec<u64> = (0..carrick_x86::cpl0_entry::CPL0_MAX_CPUS)
             .filter_map(|slot| u8::try_from(slot).ok())
             .map(|slot| zone.installed_space(SlotId::new(slot)))
             .collect();
@@ -3238,7 +3238,6 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         exclusion: Option<&CowPause<'_>>,
     ) -> Result<bool, TrapError> {
         use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome;
-        let index = pending.execution.cpu.raw() as usize;
         let (receipt, trace) = reply
             .take_receipt_with_trace(pending.window, &pending.txn)
             .map_or((None, None), |(receipt, trace)| (Some(receipt), trace));
@@ -3346,7 +3345,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     txn: &pending.txn,
                     publication,
                     custody,
-                    peer: pending.peer.close(&self.actual_run[1 - index]),
+                    peer: pending.peer.close(&self.actual_run),
                 },
             )?;
         }
@@ -4071,7 +4070,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // custody through carrier teardown rather than rolling inventory back.
         backing.submitted();
         Ok(Ok(BackingPreparation::Prepared(Box::new(PendingPrepare {
-            peer: crate::cpl0_private_witness::PeerRunWindow::open(&self.actual_run[1 - index]),
+            peer: crate::cpl0_private_witness::PeerRunWindow::open(&self.actual_run, index),
             window,
             txn,
             backing,
@@ -4617,11 +4616,12 @@ impl<I: CarrierCpuIo, M: CarrierMemoryIo> super::ProductionCpuLease<I, M> {
                     custody.file_supply_request(&StoppedCpuLease { cpu, io })
                 })?
             } else {
+                // The idle peer stopped here is this lease's own CPU, any
+                // non-boot CPU of the topology (#3680): its task, binding
+                // and grant lane are read beside its own CR3, never CPU 1's.
+                let cpu = self.idle_peer_cpu()?;
                 self.cpu.with_idle_peer_io(|io| {
-                    custody.file_supply_request(&StoppedCpuLease {
-                        cpu: carrick_guest_arch::CpuId::new(1),
-                        io,
-                    })
+                    custody.file_supply_request(&StoppedCpuLease { cpu, io })
                 })?
             }
         };

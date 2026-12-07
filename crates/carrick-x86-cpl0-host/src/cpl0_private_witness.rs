@@ -20,18 +20,34 @@ pub(crate) struct SettledPrivateGrant<'a, M: crate::carrier_memory::CarrierMemor
 /// Whether the peer CPU executed guest code while one grant was in flight.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PeerActivity(bool);
-/// The peer CPU's guest-run lane, read when a grant is prepared. The grant
-/// overlaps the peer when the peer was in the guest at that reading, at any
+/// Every peer CPU's guest-run lane, read when a grant is prepared. The grant
+/// overlaps a peer when that peer was in the guest at that reading, at any
 /// point until the grant settles, or at its settlement (#3638): two instant
-/// samples at the ends miss a peer that ran only between them.
+/// samples at the ends miss a peer that ran only between them. A carrier has
+/// as many peers as its topology, never one fixed partner (#3680).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PeerRunWindow(crate::guest_run_lane::GuestRunReading);
+pub(crate) struct PeerRunWindow(
+    [Option<crate::guest_run_lane::GuestRunReading>; carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
+);
 impl PeerRunWindow {
-    pub(crate) fn open(peer: &crate::guest_run_lane::GuestRunLane) -> Self {
-        Self(peer.read())
+    pub(crate) fn open(
+        lanes: &[crate::guest_run_lane::GuestRunLane; carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
+        own: usize,
+    ) -> Self {
+        Self(core::array::from_fn(|lane| {
+            (lane != own).then(|| lanes[lane].read())
+        }))
     }
-    pub(crate) fn close(self, peer: &crate::guest_run_lane::GuestRunLane) -> PeerActivity {
-        PeerActivity(peer.ran_since(self.0))
+    pub(crate) fn close(
+        self,
+        lanes: &[crate::guest_run_lane::GuestRunLane; carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
+    ) -> PeerActivity {
+        PeerActivity(
+            self.0
+                .iter()
+                .zip(lanes.iter())
+                .any(|(reading, lane)| reading.is_some_and(|reading| lane.ran_since(reading))),
+        )
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
