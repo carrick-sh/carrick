@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "personality_crates": [
+    "carrick-personality-linux",
+    "carrick-el1-linux",
+    "carrick-signal-linux"
+  ],
+  "personality_binders": [
+    "carrick-cli",
+    "carrick-conformance-contract",
+    "carrick-kernel-example",
+    "carrick-xtask"
+  ],
+  "backend_crates": [
+    "carrick-aarch64",
+    "carrick-guest-arch",
+    "carrick-host-jit",
+    "carrick-softcpu-aarch64",
+    "carrick-softcpu-aarch64-host",
+    "carrick-softcpu-x86",
+    "carrick-softmmu",
+    "carrick-vmm-bhyve",
+    "carrick-vmm-hvf",
+    "carrick-vmm-kvm",
+    "carrick-vmm-nvmm",
+    "carrick-vmm-soft",
+    "carrick-x86",
+    "carrick-x86-carrier",
+    "carrick-x86-cpl0",
+    "carrick-x86-cpl0-host"
+  ]
+}

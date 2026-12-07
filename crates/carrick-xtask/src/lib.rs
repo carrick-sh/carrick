@@ -31,6 +31,7 @@ pub mod lease_supervisor;
 pub mod ledger_merge;
 mod lock_file;
 pub mod loom_run;
+pub mod neutral_debt;
 pub mod probe_coverage;
 pub mod probe_emitters;
 pub mod probe_inventory;
