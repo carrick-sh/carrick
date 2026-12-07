@@ -4099,6 +4099,19 @@ mod tests {
     /// is left in the upper. Rerunning the same call without the fault then
     /// copies up and succeeds.
     fn copy_up_write_failure_keeps_complete_lower(trigger: CopyUpTrigger, x86: bool) {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::Step;
+        copy_up_failure_keeps_complete_lower(trigger, x86, Step::Write, libc::ENOSPC);
+    }
+
+    /// [`copy_up_write_failure_keeps_complete_lower`] with the fault on the
+    /// given host step: `step` fails with host `errno`, and the guest call
+    /// answers that errno.
+    fn copy_up_failure_keeps_complete_lower(
+        trigger: CopyUpTrigger,
+        x86: bool,
+        step: carrick_vfs::fs_backend::host::test_copy_up_fault::Step,
+        errno: i32,
+    ) {
         use carrick_vfs::fs_backend::host::test_copy_up_fault;
         const LOWER: &[u8] = b"\x7fELF-libc-bytes";
         const SRC: &[u8] = b"/usr/lib/libc.so.6";
@@ -4179,17 +4192,20 @@ mod tests {
             };
 
             let lower_ino = stat_ino(SRC);
-            test_copy_up_fault::fail_next_write(libc::ENOSPC);
+            test_copy_up_fault::fail_next(step, errno);
             let failed = call();
             let consumed = !test_copy_up_fault::armed();
             test_copy_up_fault::disarm();
-            assert!(consumed, "{trigger:?} x86={x86}: the copy-up never wrote");
+            assert!(
+                consumed,
+                "{trigger:?} x86={x86}: the copy-up never reached {step:?}"
+            );
             assert_eq!(
                 fixture.venue_contents(&authority, SRC),
                 LOWER,
-                "{trigger:?} x86={x86}: a failed copy-up published partial contents"
+                "{trigger:?} x86={x86} {step:?}: a failed copy-up published partial contents"
             );
-            assert_eq!(failed, -28, "{trigger:?} x86={x86}: ENOSPC");
+            assert_eq!(failed, -i64::from(errno), "{trigger:?} x86={x86}: {step:?}");
             assert_eq!(stat_ino(SRC), lower_ino, "{trigger:?} x86={x86}");
             assert_eq!(
                 fixture.venue_open(&authority, DST, carrick_abi::LINUX_O_RDONLY, 0),
@@ -4257,6 +4273,32 @@ mod tests {
     #[test]
     fn native_x86_rename_copy_up_write_failure_keeps_complete_lower() {
         copy_up_write_failure_keeps_complete_lower(CopyUpTrigger::Rename, true);
+    }
+
+    /// #3615: the staging file is flushed before it is published. A failed
+    /// flush (`EIO`) on an aarch64 writable open publishes nothing.
+    #[test]
+    fn native_writable_open_copy_up_sync_failure_keeps_complete_lower() {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::Step;
+        copy_up_failure_keeps_complete_lower(
+            CopyUpTrigger::WritableOpen,
+            false,
+            Step::Sync,
+            libc::EIO,
+        );
+    }
+
+    /// [`native_writable_open_copy_up_sync_failure_keeps_complete_lower`]
+    /// from an x86_64 fork child.
+    #[test]
+    fn native_x86_writable_open_copy_up_sync_failure_keeps_complete_lower() {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::Step;
+        copy_up_failure_keeps_complete_lower(
+            CopyUpTrigger::WritableOpen,
+            true,
+            Step::Sync,
+            libc::EIO,
+        );
     }
 
     /// #3590 (P0 1): an open file description for a copied-up lower file must

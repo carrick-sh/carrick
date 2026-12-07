@@ -5735,9 +5735,6 @@ impl FsBackend for HostFsBackend {
         crate::host_size::write_admitted(std::os::fd::AsFd::as_fd(&file), |_| {
             #[cfg(any(test, feature = "test-support"))]
             crate::host_size::test_resize_hook::pause_before_write_all();
-            #[cfg(any(test, feature = "test-support"))]
-            return test_copy_up_fault::write_all(&file, &contents);
-            #[cfg(not(any(test, feature = "test-support")))]
             (&file).write_all(&contents)
         })
         .map_err(|_| BackendError::Io)?;
@@ -5753,8 +5750,33 @@ impl FsBackend for HostFsBackend {
         mode: u32,
     ) -> Result<(), BackendError> {
         let _mutation = self.archive_mutation_gate.mutation();
-        self.set_file_contents(path, contents.as_ref().to_vec())?;
-        self.set_mode(path, mode)
+        let normalized = normalize(path).ok_or(BackendError::Invalid)?;
+        let rel = Self::rel_path(&normalized).ok_or(BackendError::Invalid)?;
+        let leaf_c = rel
+            .file_name()
+            .and_then(cstring_from_osstr)
+            .ok_or(BackendError::Invalid)?;
+        let parent_fd = match self.namei_leaf(rel) {
+            Some((parent_fd, _)) => parent_fd,
+            None => self.ensure_parent_dirs(rel).map_err(|_| BackendError::Io)?,
+        };
+        // Lower, or a complete upper (#3615): the bytes and mode go into a
+        // private staging file in the upper root, which one `renameat`
+        // publishes under the guest name. A failure before that rename
+        // leaves the guest name unbound, so the lower stays visible.
+        let stage = CopyUpStage::create(self)?;
+        let staged = (|| {
+            stage.write_contents(&contents)?;
+            self.set_mode(&stage.guest_path, mode)
+        })();
+        if let Err(err) = staged {
+            stage.discard();
+            return Err(err);
+        }
+        stage.publish(&parent_fd, &leaf_c)?;
+        self.clear_whiteout_normalized(&normalized);
+        self.coherence.bump_generation();
+        Ok(())
     }
 
     fn write_file_range(
@@ -8157,24 +8179,146 @@ fn joined(base: &str, name: &str) -> String {
     }
 }
 
-/// Fault injection for the copy-up content write (#3615). Armed per thread,
-/// consumed by the next copy-up write: it writes the first half of the bytes
-/// for real and then fails with the armed host errno, as a mid-copy `ENOSPC`
-/// does. Test-only; production never arms it.
+/// Monotonic suffix for copy-up staging names (#3615).
+static COPY_UP_STAGE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Prefix of a copy-up staging file in the upper root. A staging file holds
+/// a copy-up's bytes until one `renameat` publishes it at the guest name; it
+/// is never bound to a guest name before its contents are complete.
+pub(crate) const COPY_UP_STAGE_PREFIX: &str = ".carrick-copyup.";
+
+/// One copy-up's private staging file in the upper root. Owned by
+/// `HostFsBackend::create_file_from_rootfs`: it is either published with
+/// [`Self::publish`] or removed with [`Self::discard`].
+struct CopyUpStage<'a> {
+    backend: &'a HostFsBackend,
+    file: std::fs::File,
+    name: std::ffi::CString,
+    /// The staging file's backend path, for the path-keyed metadata setters.
+    guest_path: String,
+}
+
+impl<'a> CopyUpStage<'a> {
+    fn create(backend: &'a HostFsBackend) -> Result<Self, BackendError> {
+        let pid = unsafe { libc::getpid() } as u64;
+        let seq = COPY_UP_STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let leaf = format!("{COPY_UP_STAGE_PREFIX}{pid}.{seq}");
+        let name = std::ffi::CString::new(leaf.clone()).map_err(|_| BackendError::Invalid)?;
+        // SAFETY: a NUL-terminated leaf under the open upper root.
+        let fd = unsafe {
+            host_openat!(
+                backend.root_fd.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(copy_up_host_error(&std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            backend,
+            // SAFETY: a fresh descriptor the open returned.
+            file: unsafe { std::fs::File::from_raw_fd(fd) },
+            name,
+            guest_path: format!("/{leaf}"),
+        })
+    }
+
+    /// Write every byte and flush it to the host before publication.
+    fn write_contents(&self, contents: &[u8]) -> Result<(), BackendError> {
+        crate::host_size::write_admitted(std::os::fd::AsFd::as_fd(&self.file), |_| {
+            #[cfg(any(test, feature = "test-support"))]
+            return test_copy_up_fault::write_all(&self.file, contents);
+            #[cfg(not(any(test, feature = "test-support")))]
+            (&self.file).write_all(contents)
+        })
+        .map_err(|err| copy_up_host_error(&err))?;
+        #[cfg(any(test, feature = "test-support"))]
+        test_copy_up_fault::sync(&self.file).map_err(|err| copy_up_host_error(&err))?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        copy_up_sync(&self.file).map_err(|err| copy_up_host_error(&err))?;
+        Ok(())
+    }
+
+    /// Bind the complete staging file to `leaf` under `parent_fd`.
+    fn publish(
+        self,
+        parent_fd: &std::os::fd::OwnedFd,
+        leaf: &std::ffi::CStr,
+    ) -> Result<(), BackendError> {
+        // SAFETY: NUL-terminated leaves under two open directories.
+        let rc = unsafe {
+            libc::renameat(
+                self.backend.root_fd.as_raw_fd(),
+                self.name.as_ptr(),
+                parent_fd.as_raw_fd(),
+                leaf.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let err = copy_up_host_error(&std::io::Error::last_os_error());
+            self.discard();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Remove an unpublished staging file.
+    fn discard(self) {
+        // SAFETY: a NUL-terminated leaf under the open upper root.
+        unsafe {
+            libc::unlinkat(self.backend.root_fd.as_raw_fd(), self.name.as_ptr(), 0);
+        }
+    }
+}
+
+/// Flush a staging file before publication. Plain `fsync`, not
+/// `File::sync_data`: std maps that to `F_FULLFSYNC` on macOS, a drive-cache
+/// flush per copy-up.
+fn copy_up_sync(file: &std::fs::File) -> std::io::Result<()> {
+    // SAFETY: `file` is open.
+    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A copy-up host failure as the guest sees it: an entitled refusal (no
+/// space, quota, `EIO`) keeps its errno; anything else is a backend `Io`.
+fn copy_up_host_error(err: &std::io::Error) -> BackendError {
+    match io_open_refusal(err) {
+        Some(errno) => BackendError::Host(errno),
+        None => BackendError::Io,
+    }
+}
+
+/// Fault injection for the copy-up content write and flush (#3615). Armed
+/// per thread and consumed by the next copy-up. A write fault writes the
+/// first half of the bytes for real and then fails with the armed host
+/// errno, as a mid-copy `ENOSPC` does; a sync fault fails the flush.
+/// Test-only; production never arms it.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_copy_up_fault {
     use std::cell::Cell;
 
+    /// Which copy-up host step fails.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Step {
+        Write,
+        Sync,
+    }
+
     thread_local! {
-        static ARMED: Cell<Option<i32>> = const { Cell::new(None) };
+        static ARMED: Cell<Option<(Step, i32)>> = const { Cell::new(None) };
     }
 
-    /// Fail this thread's next copy-up content write with host `errno`.
-    pub fn fail_next_write(errno: i32) {
-        ARMED.with(|slot| slot.set(Some(errno)));
+    /// Fail this thread's next copy-up `step` with host `errno`.
+    pub fn fail_next(step: Step, errno: i32) {
+        ARMED.with(|slot| slot.set(Some((step, errno))));
     }
 
-    /// Whether an armed fault is still waiting for a copy-up write.
+    /// Whether an armed fault is still waiting for its copy-up step.
     pub fn armed() -> bool {
         ARMED.with(|slot| slot.get().is_some())
     }
@@ -8184,16 +8328,34 @@ pub mod test_copy_up_fault {
         ARMED.with(|slot| slot.set(None));
     }
 
-    /// `write_all`, unless a fault is armed: then half the bytes, then the
-    /// armed errno.
+    fn take(step: Step) -> Option<i32> {
+        ARMED.with(|slot| match slot.get() {
+            Some((armed, errno)) if armed == step => {
+                slot.set(None);
+                Some(errno)
+            }
+            _ => None,
+        })
+    }
+
+    /// `write_all`, unless a write fault is armed: then half the bytes, then
+    /// the armed errno.
     pub(super) fn write_all(file: &std::fs::File, contents: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
-        match ARMED.with(|slot| slot.take()) {
+        match take(Step::Write) {
             None => (&*file).write_all(contents),
             Some(errno) => {
                 (&*file).write_all(&contents[..contents.len() / 2])?;
                 Err(std::io::Error::from_raw_os_error(errno))
             }
+        }
+    }
+
+    /// The production flush, unless a sync fault is armed.
+    pub(super) fn sync(file: &std::fs::File) -> std::io::Result<()> {
+        match take(Step::Sync) {
+            None => super::copy_up_sync(file),
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
         }
     }
 }
