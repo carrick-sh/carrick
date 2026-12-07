@@ -5448,6 +5448,7 @@ fn an_exec_whose_owed_abort_meets_the_held_closed_child_root_enrols_and_adopts_s
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // VM-free peer lane holding the closed child.
+#[allow(clippy::borrowed_box)] // The owed slot stores the service's `Box<Prepared>`.
 fn exec_with_an_owed_fork_abort_enrols_on_the_holders_release(hold: OwedAbortHold) {
     use carrick_core_abi::service::{
         ExecAdoptionReceipt, ExecSuccessorBacking, ExecSuccessorEntry, ExecSuccessorManifest,
