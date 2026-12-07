@@ -1813,6 +1813,18 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         owed.parent = parent(root);
     }
 
+    /// #3708 witness: read the root's owed prepared child as `P` in place.
+    pub(crate) fn with_root_owed_fork_abort_for_test<P: Send + 'static, R>(
+        &self,
+        read: impl FnOnce(&P) -> R,
+    ) -> Option<R> {
+        let mut graph = self.graph.lock();
+        let root = graph.root_key;
+        let row = graph.owner.task_mut(root).ok()?;
+        let owed = row.native_mut().resources_mut().owed_fork_abort.as_ref()?;
+        owed.peek_as::<P>(root).map(read)
+    }
+
     /// #3250 witness: whether the root process owes a fork abort.
     pub(crate) fn root_owes_fork_abort_for_test(&self) -> bool {
         let mut graph = self.graph.lock();
