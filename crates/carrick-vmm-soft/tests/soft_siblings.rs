@@ -401,8 +401,19 @@ fn peer_code_write_invalidates_cached_instruction_and_executes_new_bytes() {
     ) {
         return;
     }
-    let (exit_code, _) = run_production_c_fixture("tests/fixtures/soft_code_gen_race.c");
-    assert_eq!(exit_code, Some(7));
+    let run = run_production_c_fixture_diag("tests/fixtures/soft_code_gen_race.c", &["-nostdlib"]);
+    assert_eq!(run.exit_code, Some(7), "{}", run.summary());
+    assert_eq!(run.stdout, b"ok", "{}", run.summary());
+    let mut apic_mask = 0u32;
+    for entry in &run.first_user_blocks {
+        apic_mask |= 1u32 << entry.apic_id();
+    }
+    assert_eq!(
+        apic_mask,
+        0b11,
+        "both vCPUs must run at least one thread's first user block; {}",
+        run.summary()
+    );
 }
 
 /// A COW break moves the writer's VA to a new frame without any code write
