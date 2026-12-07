@@ -357,6 +357,78 @@ fn check_chain_differential(
     }
 }
 
+/// The code-arena contract on the arm64 host (#3710), through the production
+/// dispatcher and `HostBlockRunner`: publishing a translated block edits no
+/// host mapping. The only mapping calls a run makes are one `mmap` per arena
+/// region and one `munmap` per released one, at 1,024, 4,096 and 20,000
+/// distinct blocks (the last is past the block budget, so evicted code goes
+/// back too); no protection ever changes, every region is one `r-x` shared
+/// mapping with no writable alias, and what is mapped stays within one
+/// region of the live code.
+#[test]
+fn translating_blocks_makes_no_mapping_call_per_block() {
+    use carrick_host_jit::REGION_BYTES;
+    const PC: u64 = 0x4000;
+    let arena_mappings = || -> Vec<String> {
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("memfd:carrick-jit"))
+            .map(|line| line.split_whitespace().nth(1).unwrap().to_string())
+            .collect()
+    };
+    let mut census = Vec::new();
+    for blocks in [1024u64, 4096, 20_000] {
+        let mut memory = Pages::default();
+        // `b .+4` per block, then hvc #2.
+        for index in 0..blocks {
+            memory.load(PC + 4 * index, &0x1400_0001_u32.to_le_bytes());
+        }
+        memory.load(PC + 4 * blocks, &0xd400_0042_u32.to_le_bytes());
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = ExceptionLevel::El1;
+        cpu.pstate.sp = StackSelect::El1;
+        cpu.pc = ProgramCounter(PC);
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let before = carrick_host_jit::mapping_calls();
+        let report = probe(&mut cpu, &mut memory, &mut runner, blocks + 2);
+        let calls = carrick_host_jit::mapping_calls().since(before);
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert_eq!(report.pc, ProgramCounter(PC + 4 * blocks + 4));
+        assert_eq!(report.work.emitted_blocks, blocks + 1);
+        let publication = runner.publication_work();
+        assert_eq!(
+            (publication.publications, publication.mprotect_calls),
+            (blocks + 1, 0)
+        );
+        let arena = runner.code_arena();
+        let maps = arena_mappings();
+        assert_eq!(maps.len(), arena.regions, "{maps:?}");
+        assert!(maps.iter().all(|perms| perms == "r-xs"), "{maps:?}");
+        assert!(
+            arena.peak_mapped_bytes
+                <= arena.live_bytes.next_multiple_of(REGION_BYTES) + 2 * REGION_BYTES,
+            "{arena:?}"
+        );
+        census.push((blocks, calls, arena));
+    }
+    assert!(
+        census.iter().all(|(_, calls, arena)| {
+            calls.mprotect == 0
+                && calls.mmap == arena.regions_created
+                && calls.munmap == arena.regions_released
+                && arena.regions_created <= 2 * (arena.peak_mapped_bytes / REGION_BYTES) as u64
+        }),
+        "the arm64 host runner edits host mappings per translated block: {census:?}"
+    );
+}
+
 #[test]
 fn resident_loop_translates_only_two_blocks() {
     const PC: u64 = 0x4000;
@@ -402,7 +474,8 @@ fn resident_loop_translates_only_two_blocks() {
             publication.icache_syncs,
         ));
     }
-    assert_eq!(counts, [(2, 2, 2, 2, 2); 3]);
+    // The code arena (#3710) publishes without changing any protection.
+    assert_eq!(counts, [(2, 2, 2, 0, 2); 3]);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! `carrick-softcpu-aarch64-host` — the arm64 host launch for the aarch64
 //! copy-through engine (#1236, docs/design/soft-aarch64-translator.md, "Host
 //! adapter"). [`HostBlockRunner`] publishes a translated block through
-//! `carrick_host_jit::JitCodeBuffer` and calls it with host SP on an engine
+//! the shared `carrick_host_jit::CodeArena` and calls it with host SP on an engine
 //! frame at the top of a dedicated region, implementing the dispatcher's
 //! `ExecuteBlock`. Native execution exists only on Linux arm64; every other
 //! host gets [`HostError::UnsupportedHost`] from [`HostBlockRunner::new`].
@@ -64,7 +64,7 @@ pub const FRAME_REGION_BYTES: usize = 64 * 1024;
 /// dispatcher entry, so no later publication can change these instructions.
 pub struct HostCode {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    _mapping: carrick_host_jit::JitCodeBuffer,
+    _mapping: carrick_host_jit::ArenaCode,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     entry: usize,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -78,7 +78,7 @@ pub struct HostCode {
 impl carrick_softmmu::block_cache::CodeFootprint for HostCode {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn code_bytes(&self) -> carrick_softmmu::block_cache::CodeBytes {
-        carrick_softmmu::block_cache::CodeBytes::new(self._mapping.mapped_bytes())
+        carrick_softmmu::block_cache::CodeBytes::new(self._mapping.slot_bytes())
     }
 
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
@@ -159,6 +159,10 @@ impl LinkBank {
 pub struct HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     publication: carrick_host_jit::PublicationWork,
+    /// Executable memory for this runner's blocks (#3710). A block's
+    /// [`HostCode`] keeps its slot, and the arena, alive on its own.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    arena: carrick_host_jit::CodeArena,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     retain_blocks: bool,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -185,11 +189,18 @@ impl HostBlockRunner {
         self.publication
     }
 
+    /// What this runner's code arena holds of the host now (#3710).
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub fn code_arena(&self) -> carrick_host_jit::ArenaCensus {
+        self.arena.census()
+    }
+
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     pub fn new() -> Result<Self, HostError> {
         let frames = FRAME_REGION_BYTES / core::mem::size_of::<BlockFrame>();
         Ok(Self {
             publication: carrick_host_jit::PublicationWork::default(),
+            arena: carrick_host_jit::CodeArena::new(),
             retain_blocks: std::env::var_os("CARRICK_SOFT_AARCH64_CACHE").as_deref()
                 != Some(std::ffi::OsStr::new("0")),
             retain_stage1: std::env::var_os("CARRICK_SOFT_AARCH64_TLB").as_deref()
@@ -319,14 +330,17 @@ impl ExecuteBlock for HostBlockRunner {
         let little_endian: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         #[cfg(target_endian = "big")]
         let bytes = little_endian.as_slice();
-        let mut mapping =
-            carrick_host_jit::JitCodeBuffer::new(bytes.len()).ok_or(HostError::Allocate)?;
-        let entry = mapping.publish(bytes);
-        let work = mapping.publication_work();
-        self.publication.publications += work.publications;
-        self.publication.mprotect_calls += work.mprotect_calls;
-        self.publication.icache_syncs += work.icache_syncs;
-        let entry = entry.ok_or(HostError::Publish)? as usize;
+        // One `pwrite` into a shared region and the cache maintenance for
+        // these bytes: no mapping is created or re-protected per block.
+        let mapping = self.arena.publish(bytes).map_err(|refused| match refused {
+            carrick_host_jit::ArenaError::Publish => HostError::Publish,
+            carrick_host_jit::ArenaError::Size | carrick_host_jit::ArenaError::Allocate => {
+                HostError::Allocate
+            }
+        })?;
+        self.publication.publications += 1;
+        self.publication.icache_syncs += 1;
+        let entry = mapping.entry() as usize;
         Ok(HostCode {
             _mapping: mapping,
             entry,

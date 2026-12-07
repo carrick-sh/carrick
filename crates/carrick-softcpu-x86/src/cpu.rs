@@ -59,8 +59,11 @@ pub use carrick_host_jit::JitCodeBuffer;
 type BlockKey = (u64, (usize, usize, bool));
 
 /// The x86 soft CPU's resident code budget (#2717): use-aware eviction
-/// within the same bound as the AArch64 soft CPU. Each block owns one
-/// page-rounded executable mapping.
+/// within the same bound as the AArch64 soft CPU. Each block owns one slot of
+/// the CPU's shared code arena (#3710), and `CodeBytes` counts that slot: the
+/// block's code rounded up to a host cache line, no longer a whole page. The
+/// byte bound is unchanged, so it now binds on real code rather than on page
+/// rounding; the block bound is what a working set of small blocks reaches.
 pub const X86_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
     ResidentBlocks::new(core::num::NonZeroUsize::new(16 * 1024).unwrap()),
     CodeBytes::new(64 << 20),
@@ -69,7 +72,7 @@ pub const X86_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
 struct CachedBlock {
     plan: PlannedBlock,
     prepared: crate::context::PreparedBlock,
-    _code: JitCodeBuffer,
+    _code: carrick_host_jit::ArenaCode,
     entry: crate::mmu::HostVa,
     validated_epoch: core::cell::Cell<u64>,
     /// The blocks that last followed this one (#3644): a conditional branch's
@@ -119,6 +122,9 @@ pub struct SoftCpu {
     emissions: u64,
     preparations: u64,
     blocks: BlockCache<BlockKey, CachedBlock>,
+    /// Executable memory for `blocks`. Declared after it: the cache's blocks
+    /// return their slots before the arena's last handle goes.
+    arena: carrick_host_jit::CodeArena,
     /// The block that just ran, when it ended in plain control flow, and the
     /// RIP it flowed to: the next entry looks its successor up through it.
     chain_pred: BlockLink,
@@ -338,6 +344,7 @@ impl SoftCpu {
             emissions: 0,
             preparations: 0,
             blocks: BlockCache::new(ResidencyBudget::for_owner(X86_RESIDENCY)),
+            arena: carrick_host_jit::CodeArena::new(),
             chain_pred: BlockLink::NONE,
             chain_next_rip: 0,
             chain_links: true,
@@ -478,6 +485,16 @@ impl SoftCpu {
     }
 
     /// Resident translated code now, and its high-water mark.
+    /// What this CPU's code arena holds of the host now (#3710).
+    pub fn code_arena(&self) -> carrick_host_jit::ArenaCensus {
+        self.arena.census()
+    }
+
+    /// The host address ranges this CPU's translated blocks are mapped at.
+    pub fn code_arena_spans(&self) -> Vec<(usize, usize)> {
+        self.arena.region_spans()
+    }
+
     pub fn code_residency(&self) -> ResidencyCensus {
         self.blocks.census()
     }
@@ -671,20 +688,14 @@ impl SoftCpu {
                 }
                 self.preparations += 1;
                 let prepared = self.ctx.prepare_block(&plan)?;
-                let mut code = JitCodeBuffer::new(emitted.code.len()).ok_or_else(|| {
+                let code = self.arena.publish(&emitted.code).map_err(|refused| {
                     EmitError::EncodeFailed {
                         va: rip,
-                        detail: "translation cache allocation failed".to_string(),
+                        detail: format!("translation cache publication failed: {refused:?}"),
                     }
                 })?;
-                let entry = code
-                    .publish(&emitted.code)
-                    .ok_or_else(|| EmitError::EncodeFailed {
-                        va: rip,
-                        detail: "translation cache publication failed".to_string(),
-                    })?;
-                let entry = crate::mmu::HostVa::new(entry as usize);
-                let bytes = CodeBytes::new(code.mapped_bytes());
+                let entry = crate::mmu::HostVa::new(code.entry() as usize);
+                let bytes = CodeBytes::new(code.slot_bytes());
                 this_link = self.blocks.insert_link(
                     key,
                     CachedBlock {

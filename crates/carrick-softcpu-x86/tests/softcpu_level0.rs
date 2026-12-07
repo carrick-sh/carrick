@@ -6358,6 +6358,144 @@ fn translating_blocks_makes_no_mapping_call_per_block() {
     );
 }
 
+/// W^X for translated code, read from the host's own mapping table (#3710):
+/// after `SoftCpu::step_block` has translated, evicted and replaced blocks,
+/// each region of the CPU's code arena is one `r-x` shared mapping, and no
+/// mapping of any arena object in the process is writable (no writable
+/// alias, at any address). A page that is writable and executable through
+/// one mapping, or writable through a second one, fails here.
+#[cfg(target_os = "linux")]
+#[test]
+fn translated_code_is_never_mapped_writable() {
+    let arena_mappings = || -> Vec<(usize, usize, String)> {
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("memfd:carrick-jit"))
+            .map(|line| {
+                let mut fields = line.split_whitespace();
+                let (start, end) = fields.next().unwrap().split_once('-').unwrap();
+                (
+                    usize::from_str_radix(start, 16).unwrap(),
+                    usize::from_str_radix(end, 16).unwrap(),
+                    fields.next().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let blocks = carrick_softcpu_x86::X86_RESIDENCY.blocks.get() + 4096;
+    let (mut cpu, mut mem, _) = setup_working_set(blocks);
+    for step in 0..blocks {
+        assert!(matches!(
+            cpu.step_block(&mut mem).unwrap(),
+            SoftCpuExit::Continue { .. }
+        ));
+        if step % 2048 == 0 || step + 1 == blocks {
+            let spans = cpu.code_arena_spans();
+            assert!(!spans.is_empty());
+            let maps = arena_mappings();
+            for &(start, end) in &spans {
+                let over: Vec<_> = maps
+                    .iter()
+                    .filter(|&&(s, e, _)| s < end && e > start)
+                    .collect();
+                assert_eq!(over, [&(start, end, "r-xs".to_string())], "step {step}");
+            }
+            assert!(
+                maps.iter().all(|(_, _, perms)| perms == "r-xs"),
+                "step {step}: an arena object is mapped other than read-execute: {maps:?}"
+            );
+        }
+    }
+    assert_eq!(cpu.code_residency().evictions, 4096);
+}
+
+/// Eviction returns arena memory (#3710). 40,000 one-shot blocks through the
+/// 16,384-block budget: every evicted block's slot goes back, so the arena
+/// holds exactly the resident blocks, `CodeBytes` counts exactly their
+/// slots, and what is mapped never passes the resident bytes by more than
+/// one region. A second 40,000-block pass reuses the freed slots: it maps
+/// no further region.
+#[test]
+fn eviction_returns_code_arena_memory() {
+    use carrick_host_jit::REGION_BYTES;
+    let blocks = 40_000usize;
+    let (mut cpu, mut mem, va) = setup_working_set(blocks);
+    let mut peak_live = 0;
+    for _ in 0..blocks {
+        assert!(matches!(
+            cpu.step_block(&mut mem).unwrap(),
+            SoftCpuExit::Continue { .. }
+        ));
+        peak_live = peak_live.max(cpu.code_arena().live_bytes);
+    }
+    let (arena, residency) = (cpu.code_arena(), cpu.code_residency());
+    assert_eq!(
+        residency.evictions,
+        (blocks - carrick_softcpu_x86::X86_RESIDENCY.blocks.get()) as u64
+    );
+    assert_eq!(arena.live_blocks, residency.blocks);
+    assert_eq!(arena.live_bytes, residency.code_bytes.get());
+    assert_eq!(peak_live, residency.peak_code_bytes.get());
+    assert!(
+        arena.peak_mapped_bytes <= peak_live.next_multiple_of(REGION_BYTES) + REGION_BYTES,
+        "evicted blocks kept their memory: {arena:?}, peak live {peak_live}"
+    );
+    assert_eq!(
+        arena.regions_created,
+        (arena.peak_mapped_bytes / REGION_BYTES) as u64
+    );
+
+    cpu.step_block(&mut mem).unwrap();
+    assert_eq!(cpu.context().rip, va);
+    for _ in 0..blocks {
+        assert!(matches!(
+            cpu.step_block(&mut mem).unwrap(),
+            SoftCpuExit::Continue { .. }
+        ));
+    }
+    let again = cpu.code_arena();
+    assert_eq!(again.live_blocks, cpu.code_residency().blocks);
+    assert_eq!(again.peak_mapped_bytes, arena.peak_mapped_bytes);
+    assert_eq!(again.regions_created, arena.regions_created);
+}
+
+/// Chaining across evicted and reused code (#3709 on the arena, #3710): a
+/// 20,000-block ring through the 16,384-block budget, three times round.
+/// Every block's recorded successor link outlives its target, whose arena
+/// slot now holds another block's code. Each step must still land on its
+/// own block's successor.
+#[test]
+fn a_link_into_an_evicted_block_never_runs_the_slot_s_new_code() {
+    let blocks = 20_000usize;
+    let (mut cpu, mut mem, va) = setup_working_set(blocks);
+    for pass in 0..3 {
+        for block in 0..blocks {
+            assert!(matches!(
+                cpu.step_block(&mut mem).unwrap(),
+                SoftCpuExit::Continue { .. }
+            ));
+            assert_eq!(
+                cpu.context().rip,
+                va + 2 * (block as u64 + 1),
+                "pass {pass}, block {block}"
+            );
+        }
+        assert!(matches!(
+            cpu.step_block(&mut mem).unwrap(),
+            SoftCpuExit::Continue { .. }
+        ));
+        assert_eq!(cpu.context().rip, va);
+    }
+    assert_eq!(cpu.translation_count(), 3 * (blocks as u64 + 1));
+    let arena = cpu.code_arena();
+    assert_eq!(arena.live_blocks, cpu.code_residency().blocks);
+    assert_eq!(
+        arena.regions_created,
+        (arena.peak_mapped_bytes / carrick_host_jit::REGION_BYTES) as u64
+    );
+}
+
 /// A 16-block hot loop interleaved with cold one-shot blocks well past any
 /// resident budget: the cold scan may evict only cold code.
 #[test]
