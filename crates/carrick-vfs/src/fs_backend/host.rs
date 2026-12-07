@@ -5747,7 +5747,7 @@ impl FsBackend for HostFsBackend {
         &self,
         path: &str,
         contents: Arc<[u8]>,
-        mode: u32,
+        metadata: crate::fs_backend::CopyUpMetadata,
     ) -> Result<(), BackendError> {
         let _mutation = self.archive_mutation_gate.mutation();
         let normalized = normalize(path).ok_or(BackendError::Invalid)?;
@@ -5760,14 +5760,27 @@ impl FsBackend for HostFsBackend {
             Some((parent_fd, _)) => parent_fd,
             None => self.ensure_parent_dirs(rel).map_err(|_| BackendError::Io)?,
         };
-        // Lower, or a complete upper (#3615): the bytes and mode go into a
-        // private staging file in the upper root, which one `renameat`
-        // publishes under the guest name. A failure before that rename
-        // leaves the guest name unbound, so the lower stays visible.
+        // Lower, or a complete upper (#3615): the bytes, mode, owner and
+        // times go into a private staging file in the upper root, which is
+        // flushed and then published under the guest name by one `renameat`.
+        // A failure before that rename leaves the guest name unbound, so the
+        // lower stays visible.
         let stage = CopyUpStage::create(self)?;
         let staged = (|| {
             stage.write_contents(&contents)?;
-            self.set_mode(&stage.guest_path, mode)
+            self.set_mode(&stage.guest_path, metadata.mode)?;
+            if let Some((uid, gid)) = metadata.owner {
+                self.set_owner(&stage.guest_path, Some(uid), Some(gid))?;
+            }
+            if let Some(times) = metadata.times {
+                self.set_times(
+                    &stage.guest_path,
+                    Some(times.atime),
+                    Some(times.mtime),
+                    false,
+                )?;
+            }
+            stage.sync()
         })();
         if let Err(err) = staged {
             stage.discard();
@@ -6879,6 +6892,8 @@ impl FsBackend for HostFsBackend {
         gid: Option<NsGid>,
     ) -> Result<(), BackendError> {
         let _mutation = self.archive_mutation_gate.mutation();
+        #[cfg(any(test, feature = "test-support"))]
+        test_copy_up_fault::metadata(test_copy_up_fault::Step::Owner)?;
         self.stamp_root_marker(CARRICK_HAS_META_XATTRS_XATTR, &self.meta_xattr_seen);
         let normalized = normalize(path).ok_or(BackendError::Invalid)?;
         let rel = Self::rel_path(&normalized).ok_or(BackendError::Invalid)?;
@@ -6958,6 +6973,8 @@ impl FsBackend for HostFsBackend {
         nofollow: bool,
     ) -> Result<(), BackendError> {
         let _mutation = self.archive_mutation_gate.mutation();
+        #[cfg(any(test, feature = "test-support"))]
+        test_copy_up_fault::metadata(test_copy_up_fault::Step::Times)?;
         let normalized = normalize(path).ok_or(BackendError::Invalid)?;
         let to_ts = |t: Option<(i64, i64)>| match t {
             Some((sec, nsec)) => libc::timespec {
@@ -8225,7 +8242,7 @@ impl<'a> CopyUpStage<'a> {
         })
     }
 
-    /// Write every byte and flush it to the host before publication.
+    /// Write every byte of the copy.
     fn write_contents(&self, contents: &[u8]) -> Result<(), BackendError> {
         crate::host_size::write_admitted(std::os::fd::AsFd::as_fd(&self.file), |_| {
             #[cfg(any(test, feature = "test-support"))]
@@ -8233,12 +8250,16 @@ impl<'a> CopyUpStage<'a> {
             #[cfg(not(any(test, feature = "test-support")))]
             (&self.file).write_all(contents)
         })
-        .map_err(|err| copy_up_host_error(&err))?;
+        .map_err(|err| copy_up_host_error(&err))
+    }
+
+    /// Flush the complete staging file (bytes and metadata) to the host
+    /// before publication.
+    fn sync(&self) -> Result<(), BackendError> {
         #[cfg(any(test, feature = "test-support"))]
-        test_copy_up_fault::sync(&self.file).map_err(|err| copy_up_host_error(&err))?;
+        return test_copy_up_fault::sync(&self.file).map_err(|err| copy_up_host_error(&err));
         #[cfg(not(any(test, feature = "test-support")))]
-        copy_up_sync(&self.file).map_err(|err| copy_up_host_error(&err))?;
-        Ok(())
+        copy_up_sync(&self.file).map_err(|err| copy_up_host_error(&err))
     }
 
     /// Bind the complete staging file to `leaf` under `parent_fd`.
@@ -8305,8 +8326,14 @@ pub mod test_copy_up_fault {
     /// Which copy-up host step fails.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Step {
+        /// The content write: half the bytes, then the errno.
         Write,
+        /// The flush before publication.
         Sync,
+        /// The next `HostFsBackend::set_owner` (the copy-up's `chown`).
+        Owner,
+        /// The next `HostFsBackend::set_times` (the copy-up's `utimensat`).
+        Times,
     }
 
     thread_local! {
@@ -8348,6 +8375,15 @@ pub mod test_copy_up_fault {
                 (&*file).write_all(&contents[..contents.len() / 2])?;
                 Err(std::io::Error::from_raw_os_error(errno))
             }
+        }
+    }
+
+    /// The armed errno, if `step` (`Owner` or `Times`) is armed: consumed by
+    /// the backend's metadata setter before it touches the entry.
+    pub(super) fn metadata(step: Step) -> Result<(), super::BackendError> {
+        match take(step) {
+            None => Ok(()),
+            Some(errno) => Err(super::BackendError::Host(crate::host_to_linux_errno(errno))),
         }
     }
 

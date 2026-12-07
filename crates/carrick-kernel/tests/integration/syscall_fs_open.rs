@@ -149,9 +149,9 @@ impl FsBackend for CountingMemoryBackend {
         &self,
         path: &str,
         contents: std::sync::Arc<[u8]>,
-        mode: u32,
+        metadata: carrick_vfs::fs_backend::CopyUpMetadata,
     ) -> Result<(), BackendError> {
-        self.inner.create_file_from_rootfs(path, contents, mode)
+        self.inner.create_file_from_rootfs(path, contents, metadata)
     }
 
     fn set_file_contents(&self, path: &str, contents: Vec<u8>) -> Result<(), BackendError> {
