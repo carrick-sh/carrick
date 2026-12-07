@@ -162,6 +162,12 @@ impl Policy {
         self
     }
 
+    /// A crate whose name, written in a neutral crate's source, is a
+    /// personality reference: a personality, or a binder that re-exports one.
+    fn named_as_personality(&self, package: &str) -> bool {
+        self.personality_exempt(package)
+    }
+
     fn personality_exempt(&self, package: &str) -> bool {
         self.is_personality(package) || self.personality_binders.iter().any(|name| name == package)
     }
@@ -1248,29 +1254,22 @@ pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
             counts.insert((Family::ExternalPath, name.to_owned()), external);
         }
     }
-    // Personality crate names as source writes them: package, library name,
-    // and each crate's own renamed keys.
+    // Personality and binder names as source writes them: package and
+    // library name, plus each crate's own keys for its edges onto them.
     let mut personality_names: BTreeSet<String> = BTreeSet::new();
     for manifest in &manifests {
-        if policy.personality_exempt(&manifest.package) {
+        if policy.named_as_personality(&manifest.package) {
             personality_names.insert(rust_name(&manifest.package));
             personality_names.extend(manifest.lib_name.clone());
         }
     }
-    personality_names.extend(
-        policy
-            .personality_crates
-            .iter()
-            .chain(&policy.personality_binders)
-            .map(|name| rust_name(name)),
-    );
     let roots_of = |manifest: &Manifest| -> BTreeSet<String> {
         let mut names = personality_names.clone();
         names.extend(
             manifest
                 .edges
                 .iter()
-                .filter(|(_, real, _)| policy.personality_exempt(real))
+                .filter(|(_, real, _)| policy.named_as_personality(real))
                 .map(|(key, _, _)| rust_name(key)),
         );
         names
