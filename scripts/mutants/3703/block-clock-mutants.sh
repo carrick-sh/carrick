@@ -79,6 +79,7 @@ run_mutant M13-laneless-clock-counts-nothing "$LANELESS" "attached without a lan
 run_mutant M9-account-at-chain-exit "$INCHAIN" "misses blocks its own chain retired"
 run_mutant M9-account-at-chain-exit "$SKEW" "lost the vCPU's own"
 run_mutant M9-account-at-chain-exit "$CHAIN" "metric: SoftcpuBlockClockHeldBlocks"
-run_mutant M9-account-at-chain-exit "$RUNNER" "the read misses the 40 blocks its own chain retired"
+# The floor has none of the chain's blocks, so the read is host time.
+run_mutant M9-account-at-chain-exit "$RUNNER" "cpu 0 read host time, not the floor"
 run_mutant M10-never-fold-on-batch "$CHAIN" "never reached the shared floor"
-run_mutant M11-peer-off-the-shared-clock "$RUNNER" "read host time, not the floor"
+run_mutant M11-peer-off-the-shared-clock "$RUNNER" "cpu 1 read host time, not the floor"
