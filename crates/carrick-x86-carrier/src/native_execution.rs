@@ -109,6 +109,39 @@ pub fn park_on_maintenance_root(source: BornInZoneSource<'static, ParkedContextW
     maintenance != 0
 }
 
+/// Whether a switch-in of `mm` on `source`'s slot may keep the installed
+/// space with no install: the shared [`carrick_sched_core::switch_in_root`]
+/// (#1100, #1405) on the slot's word, the live CR3 and `mm`'s open grant.
+/// `false` sends the switch-in through [`leave_space`] and then the
+/// installer protocol, so a refused install never publishes vacancy while
+/// CR3 still stands on `mm`'s root (#3249: the slot's absence is the proof
+/// the host retires a child root's binding on). CPL0 installs only
+/// published spaces, so an unpublished word is refused, never kept.
+pub fn keeps_installed_space(
+    source: BornInZoneSource<'static, ParkedContextWords>,
+    mm: u64,
+) -> bool {
+    const ROOT_BASE: u64 = !0xfff;
+    let authority = match source.zone.spaces.kept_authority(mm) {
+        carrick_sched_core::KeptAuthority::Open(grant) => {
+            carrick_sched_core::KeptAuthority::Open(carrick_sched_core::KeptGrant {
+                root: grant.root & ROOT_BASE,
+                ..grant
+            })
+        }
+        _ => carrick_sched_core::KeptAuthority::Refused,
+    };
+    carrick_sched_core::switch_in_root(
+        source.zone.installed_space(source.slot),
+        mm,
+        x86::hardware_live_root()
+            .ok()
+            .map(|root| root.address().raw()),
+        authority,
+        source.zone.spaces.idle_ttbr() & ROOT_BASE,
+    ) == carrick_sched_core::SwitchInRoot::Keep
+}
+
 /// Leave the installed process root for the carrier's maintenance root, then
 /// publish the slot's absence. `None` when the carrier published no
 /// maintenance root (the slot is still released); otherwise what left the
