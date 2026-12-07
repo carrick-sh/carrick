@@ -157,7 +157,7 @@ impl FunctionSites {
 
 /// Only a proven false cfg may exempt code. Features and negation can be
 /// enabled in production, even when their spelling contains `test`.
-fn absent_in_production(meta: &syn::Meta) -> bool {
+pub(crate) fn absent_in_production(meta: &syn::Meta) -> bool {
     match meta {
         syn::Meta::Path(path) => path.is_ident("test"),
         syn::Meta::List(list) if list.path.is_ident("all") || list.path.is_ident("any") => {
