@@ -810,7 +810,7 @@ impl SoftCarrier {
             0,
             ticks_per_block.get(),
         ));
-        if let Some(peer) = self.peer.as_mut() {
+        for peer in &mut self.peers {
             peer.machine_mut()
                 .set_shared_block_tsc_clock(Arc::clone(&clock));
         }
