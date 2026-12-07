@@ -193,7 +193,7 @@ impl<B: OwnerForkMmu> UnpublishedEl1Child<B> {
         // holder of its editor or root releases there, so its refusals name
         // that wait, observed before each probe, rather than a bare `Busy`
         // nothing could enrol on.
-        let child_handle = portal.closed_child_handle(child)?;
+        let child_handle = portal.closed_child_handle(child, worker)?;
         let child_editor_wait = child_handle
             .map(|handle| portal.observe_wait(handle, carrick_core_abi::PortalWaitCause::Editor))
             .transpose()?

@@ -227,38 +227,29 @@ impl<
         self.root_any(mm, worker)
     }
 
-    /// The handle naming the release source of `mm`, a closed fork child
-    /// that was never published (#3708). Its fork copy admitted the child
-    /// root's notifications, so a holder of the child's editor or root
-    /// releases on that source; this handle lets a refused child-side edit
-    /// name the wait to enrol on rather than a bare `Busy`. The child is not
-    /// admitted: [`Self::root_for`], [`Self::begin`] and every other root
-    /// operation refuse this handle as [`MmError::Stale`]. A child whose gate
-    /// opened, or whose source retired, is stale. `None` only for a
-    /// source-free model fixture, which has no source to wait on.
+    /// The handle of `mm`, a closed fork child that was published but never
+    /// opened (#3708). Fork publication admitted the child root and its
+    /// release source, so a holder of the child's editor or root releases
+    /// there; this handle lets a refused child-side edit name the wait to
+    /// enrol on rather than a bare `Busy`. A child whose gate opened is not
+    /// this closed child: stale. `None` only for a source-free model
+    /// fixture, which has no source to wait on.
     pub fn closed_child_handle(
         &self,
         mm: carrick_core_abi::ReservationMm,
+        slot: u32,
     ) -> Result<Option<El1MmHandle>, MmError> {
-        let Some(zone) = self.zone else {
+        if self.zone.is_none() {
             #[cfg(any(test, feature = "host-test"))]
             return Ok(None);
             #[cfg(not(any(test, feature = "host-test")))]
             return Err(MmError::Stale);
-        };
+        }
         let index = self.spaces.find(mm.raw()).ok_or(MmError::Stale)?;
         if self.spaces.gate(index) & carrick_sched_core::spaces::GATE_CLOSED == 0 {
             return Err(MmError::Stale);
         }
-        let entry = zone
-            .space_entry(NonZeroU64::new(mm.raw()).ok_or(MmError::Stale)?)
-            .ok_or(MmError::Stale)?;
-        let source = entry.live_notifications().map_err(|_| MmError::Stale)?;
-        // SAFETY: the live release source of this exact closed child is
-        // borrowed here; the handle names only its waits (see above).
-        Ok(Some(unsafe {
-            El1MmHandle::from_admitted_owner(self.carrier, mm, source.identity().incarnation)
-        }))
+        self.admitted_handle(mm, slot).map(Some)
     }
 
     /// The root of the closed fork child `mm`, observing its `Reservations`
