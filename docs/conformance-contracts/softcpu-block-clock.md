@@ -19,22 +19,30 @@ launch. That removed most of the writes, but a vCPU could hold a whole chain
 quantum (256 blocks) back from its siblings, and a counter read inside a chain
 missed the blocks the chain had already retired.
 
-Now each vCPU owns a `BlockTscLane` on the shared `MonotonicTscClock`.
-`RunningMachine::run_chain` accounts every block on the lane as it retires,
-before the chain follows its successor, so a read in a later block of the same
-chain includes it. The lane has one owner, so the count is a plain load and
-store on its own cache line. The lane folds its blocks into the shared floor:
+Now each vCPU counts the blocks it retires privately, in a plain cell of its
+own `MsrFile` (`MsrFile::retire_block`). `RunningMachine::run_chain` counts
+each block as it retires, before the chain follows its successor, so a read in
+a later block of the same chain includes it. The count costs a private add and
+compare per block: no call on the shared clock and no atomic. The vCPU
+publishes the count to the shared `MonotonicTscClock` (`TscClock::account_blocks`,
+one add of the exact tick total, flush-before-read):
 
 - when 64 blocks have gathered (`BLOCK_TSC_FOLD_BLOCKS`), in the middle of a
   chain if that is where the 64th retires;
 - before every counter value it hands the guest (`RDTSC`, `IA32_TSC` reads
-  and writes, local APIC register access);
+  and writes, local APIC register access, which is also where a timer's
+  initial count is turned into a deadline);
 - when its timer fires, before the guest runs another block;
-- before the vCPU parks in `HLT`; and
+- when the vCPU halts, whether it then parks in `HLT` or not; and
 - when the vCPU leaves its block loop (`RunningMachine` drops).
 
-The end of a chained launch is not a fold: a vCPU that keeps running carries
-at most 63 blocks from one launch into the next.
+The end of a chained launch is not a publication: a vCPU that keeps running
+carries at most 63 blocks from one launch into the next.
+
+An earlier round of #3703 kept the count on a per-vCPU `BlockTscLane` behind
+the `dyn TscClock` call. With chaining on main that measured about 5% slower
+than main on the default chained path at 4 vCPUs, so it was replaced by this
+design (director ruling on #3718).
 
 ## The two guarantees
 
@@ -45,7 +53,7 @@ never lower than an earlier one.
 
 **Bounded skew.** A read includes all of the reading vCPU's own blocks, and
 each running sibling's blocks less at most `BLOCK_TSC_FOLD_BLOCKS - 1 = 63`.
-`MonotonicTscClock::lane_skew_budget_ticks` returns that budget in ticks: at
+`MonotonicTscClock::block_skew_budget_ticks` returns that budget in ticks: at
 the production floor of 200 ticks a block at 2 GHz it is 12,600 ticks, or
 6.3 µs, for each running sibling. The skew only delays the floor; a read is
 never ahead of the blocks actually retired. The bound holds wherever the
@@ -53,8 +61,9 @@ sibling is in its chain. A sibling that is parked or stopped holds nothing
 back. When host time is ahead of the floor, which is
 the usual case on one vCPU, the skew is zero.
 
-A vCPU's own timer is exact. The per-step timer poll counts the vCPU's
-unpublished blocks without publishing them, so an unexpired timer costs no
+A vCPU's own timer is exact. The per-launch timer poll counts the vCPU's
+unpublished blocks without publishing them (`TscClock::peek_tsc`); a clock
+that cannot peek is published to first, so an unexpired timer costs no
 shared write. A poll that fires the timer folds before the guest runs again, so no sibling
 can read the counter below a timer the guest has seen fire.
 
@@ -91,6 +100,11 @@ clock cannot mask the floor.
 | `running_vcpu_folds_block_ticks_into_the_shared_floor_in_batches` | Stepped one block a launch: nothing is published through the budget's 63 blocks; 64 at block 64; 128 at block 150; all 150 once the loop is left. |
 | `parking_in_hlt_publishes_the_blocks_the_vcpu_holds` | One chained launch of five blocks and a `HLT`: all six are in the shared floor while the vCPU is parked. |
 | `timer_fires_on_unpublished_blocks_and_publishes_the_deadline` | A deadline ten blocks out fires at the tenth block with nothing published before, and the deadline published after. |
+| `ia32_tsc_msr_read_inside_a_chain_includes_the_blocks_the_chain_retired` | The `RDMSR(IA32_TSC)` path of the in-chain read claim. |
+| `lapic_timer_count_read_inside_a_chain_includes_the_blocks_the_chain_retired` | The local APIC register path: the timer's current count, read in a later block of a chain, has counted every block the chain retired since the earlier read. |
+| `timer_armed_on_unpublished_blocks_expires_a_full_count_later` | A one-shot timer armed after 40 unpublished blocks fires a full count after the write, not after the last publication: the deadline includes the blocks the vCPU holds. |
+| `ia32_tsc_write_does_not_gain_the_blocks_retired_before_it` | A `WRMSR(IA32_TSC)` after 40 unpublished blocks reads back the written value plus only the blocks retired after it. |
+| `timer_poll_publishes_to_a_clock_that_cannot_count_unpublished_blocks` | On a clock without `peek_tsc`, the poll publishes first, so a deadline ten blocks out still fires at the tenth block. |
 
 `carrick-vmm-soft::soft_siblings::soft_runner_counter_reads_include_chained_and_sibling_blocks`
 runs both of a soft carrier's vCPUs through `SoftRunner::run` in turn: a read
