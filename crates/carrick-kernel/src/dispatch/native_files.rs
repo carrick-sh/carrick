@@ -5730,6 +5730,55 @@ mod tests {
         assert_eq!(fixture.venue_write(fd, b"discarded"), 9);
     }
 
+    /// #3695 through the production venue entry: the threads of one native
+    /// process `open("/dev/null")` at once (Go's `go build` does, from as
+    /// many threads as it has CPUs), so several meet `NeedsBacking` on their
+    /// one shared ring table together. Every open gets its own descriptor
+    /// and none answers ENOMEM: a thread that loses the growth race finds
+    /// its demand already met and reruns its install. Red with the host's
+    /// pre-fix second grower restored: the loser's extent was refused and
+    /// the open answered -12. The lost-race arm of the shared grower is
+    /// witnessed deterministically by
+    /// `el1_ipc::tests::serial_host_el1_ipc_lost_growth_race_is_not_enomem`.
+    #[test]
+    fn native_concurrent_opens_of_one_process_never_answer_enomem() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 48;
+        const ROUNDS: usize = 16;
+        for round in 0..ROUNDS {
+            let fixture = writable_fixture(Upper::Memory);
+            let authority = authority_of(&fixture.dispatcher);
+            let start = std::sync::Barrier::new(THREADS);
+            let opened: Vec<i64> = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            (0..PER_THREAD)
+                                .map(|_| fixture.venue_open(&authority, b"/dev/null", 0, 0))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .flat_map(|worker| worker.join().unwrap())
+                    .collect()
+            });
+            assert!(
+                !opened.contains(&-12),
+                "round {round}: a concurrent open answered ENOMEM: {opened:?}"
+            );
+            let mut numbers = opened.clone();
+            numbers.sort_unstable();
+            numbers.dedup();
+            assert!(
+                numbers.len() == THREADS * PER_THREAD && numbers[0] >= 0,
+                "round {round}: every open gets its own descriptor: {opened:?}"
+            );
+        }
+    }
+
     /// `>>`: `O_APPEND` writes land at the end, whatever the offset.
     #[test]
     fn native_append_appends() {
