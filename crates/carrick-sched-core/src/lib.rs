@@ -6181,11 +6181,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             return false;
         }
         // Terminal, like `release_current_with`: the host lane's thread never
-        // replays an unlinked anonymous-edit call it still holds (#3653).
-        let replay = owned.take_terminal_anonymous_operation();
+        // replays an unlinked anonymous-edit call (#3653) or metadata receipt
+        // (#3759) it still holds.
+        let replay = owned.take_terminal_replay_operation();
         if owned.holds_custody() || !finish.commit() {
             if let Some(index) = replay {
-                owned.restore_terminal_anonymous_operation(index);
+                owned.restore_terminal_replay_operation(index);
             }
             return false;
         }
@@ -6974,8 +6975,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// A refused commit retains the current record and its membership.
     ///
     /// The thread never returns to user mode, so this release is the last
-    /// owner of an unlinked anonymous-edit replay token its record still
-    /// holds (#3653): it retires that token with the commit instead of
+    /// owner of an unlinked replay receipt its record still holds, an
+    /// anonymous-edit token (#3653) or a metadata receipt such as the x86
+    /// contended-fault park's (#3759): it retires that receipt with the commit instead of
     /// requeueing the record as a pending operation. Every terminal path
     /// (process close, fatal signal, raw exit, a losing close member, a run
     /// failure) releases through here or [`Self::release_host_home_with`];
@@ -7011,7 +7013,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             rec.retire_terminal_metadata_operation();
         }
         let replay = match end {
-            ReleaseEnd::Terminal if owned => rec.take_terminal_anonymous_operation(),
+            ReleaseEnd::Terminal if owned => rec.take_terminal_replay_operation(),
             ReleaseEnd::Terminal | ReleaseEnd::HostBoundary => None,
         };
         if owned
@@ -7022,7 +7024,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         }
         if owned && !finish.commit() {
             if let Some(index) = replay {
-                rec.restore_terminal_anonymous_operation(index);
+                rec.restore_terminal_replay_operation(index);
             }
             return None;
         }
