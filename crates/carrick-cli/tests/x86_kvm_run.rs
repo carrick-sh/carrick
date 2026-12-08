@@ -2407,6 +2407,43 @@ fn mounted_static_x86_root_and_its_thread_sleep_in_ring() {
     );
 }
 
+/// #2876: the interval-timer family is served in ring. `alarm` (x86 37),
+/// `setitimer`/`getitimer` (ITIMER_REAL) and `pause` (x86 34) answer as on
+/// native Linux for the run root, its fork child, its exec image and two
+/// live threads (one blocks SIGALRM, the other takes it in `pause`). On main
+/// every one of these calls was a counted ENOSYS (-38).
+#[test]
+fn mounted_static_x86_itimer_alarm_pause_match_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("itimer-alarm-pause");
+    compile_assembly_with_flags(
+        "x86_itimer_alarm_pause.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(30))
+        .output()
+        .expect("run native itimer-alarm-pause oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+
+    let guest = run_mounted_binary(&elf, "itimer-alarm-pause", false);
+    assert_eq!(
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&native.stdout),
+        "guest lines differ from native. Stderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(guest.status.code(), native.status.code(), "exit status");
+}
+
 /// #3703: `clock_gettime(CLOCK_MONOTONIC)` never steps back between two live
 /// threads taking strict turns, whichever vCPU each read runs on. The soft
 /// carrier's vCPUs share one block-floor counter and publish their blocks to
