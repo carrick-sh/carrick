@@ -64,6 +64,10 @@ not additions to this allowlist. All steps run even after an earlier step fails.
 Authority checks use operation/owner/lane ceilings and fresh compiler discovery.
 Moving unrelated source lines needs no inventory maintenance or remote capture.
 Run `just lint-domains` with the actual PR base in `CARRICK_AUTHORITY_BASE`.
+When `CARRICK_AUTHORITY_BASE` or `CARRICK_PROBE_COVERAGE_BASE` is unset,
+`lint-domains-source` derives it as `git merge-base origin/main HEAD`, as CI
+does, and fails closed when it can't. `CARRICK_LINT_NO_BASE=1` skips the range
+checks deliberately and prints SKIPPED (#3770).
 
 Cargo `custom-build` targets form a separate BuildTime authority boundary.
 The census follows their exact module and literal Rust inclusion edges, applies
