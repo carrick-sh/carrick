@@ -51,7 +51,7 @@ impl VforkLifecycleKind {
     }
 }
 
-const PENDING: u64 = 0;
+// Status 0 is a pending (unanswered) record.
 const ANSWERED: u64 = 1;
 const REFUSED: u64 = 2;
 
