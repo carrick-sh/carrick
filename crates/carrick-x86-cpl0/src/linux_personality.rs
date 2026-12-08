@@ -103,6 +103,27 @@ pub struct HostFileVenue<'a> {
     pub origin: carrick_core_abi::service::ServiceOrigin,
 }
 
+/// Stage `call` against its retained host-file venue. Staging is
+/// effect-free, so a call whose supplied access let it continue stages again
+/// through this same body in its entry (#3275).
+fn stage_host_file(
+    call: &CanonicalCall,
+    venue: HostFileVenue<'_>,
+    files: &FileTables<'_>,
+    file_table: u64,
+) -> Option<carrick_personality_linux::native_host_file::HostFileStage> {
+    // The carrier's file table delegates the run's stdio streams to host
+    // objects; their transfers keep that route.
+    let delegated = |fd: i32| {
+        fd_map_lookup(files.fd_map(), file_table, fd)
+            .and_then(|(handle, _)| handle.checked_sub(1))
+            .and_then(|index| files.opens().get(index as usize))
+            .and_then(DelegatedOpenFile::host_object)
+            .is_some()
+    };
+    crate::native_host_file::stage(call, venue.task, venue.cpu_slot, venue.origin, delegated)
+}
+
 impl SyscallFrame for NativeDispatch<'_> {
     fn canonical_ordinal(&self) -> CanonicalNr {
         self.call.canonical
@@ -235,23 +256,7 @@ impl GuestDispatchFrame for NativeDispatch<'_> {
         let Some(venue) = self.host_file else {
             return false;
         };
-        let (files, file_table) = (self.files, self.file_table);
-        // The carrier's file table delegates the run's stdio streams to host
-        // objects; their transfers keep that route.
-        let delegated = |fd: i32| {
-            fd_map_lookup(files.fd_map(), file_table, fd)
-                .and_then(|(handle, _)| handle.checked_sub(1))
-                .and_then(|index| files.opens().get(index as usize))
-                .and_then(DelegatedOpenFile::host_object)
-                .is_some()
-        };
-        self.staged = crate::native_host_file::stage(
-            &self.call,
-            venue.task,
-            venue.cpu_slot,
-            venue.origin,
-            delegated,
-        );
+        self.staged = stage_host_file(&self.call, venue, self.files, self.file_table);
         self.staged.is_some()
     }
 
@@ -2055,9 +2060,60 @@ impl Personality for LinuxPersonality {
                 let mut retry = false;
                 let mut parked = false;
                 let mut crosses = false;
-                let stage = match stage.fault() {
-                    Some((address, access)) => {
-                        match supply_syscall_fault(binding, task, counters, slot, address, access) {
+                // Supply each fresh page the stage names and stage again in
+                // this entry (#3275), through the neutral continuation ARM's
+                // SVC exit uses too; only an access its owner must settle
+                // leaves with the stage that named it.
+                let restage = || {
+                    if socket_epoll {
+                        ipc.as_ref()
+                            .and_then(|venue| carrick_el1_linux::ipc::native_table(venue, task))
+                            .map(|table| {
+                                carrick_el1_linux::dispatch::stage_native_socket_epoll(
+                                    task,
+                                    &carrick_el1_linux::file::HardwareValidator,
+                                    table,
+                                    call.args,
+                                    carrick_abi::LinuxGuestAbi::X86_64,
+                                )
+                            })
+                    } else {
+                        stage_host_file(
+                            &call,
+                            HostFileVenue {
+                                task,
+                                cpu_slot: binding.cpu_slot,
+                                origin,
+                            },
+                            &files,
+                            file_table,
+                        )
+                    }
+                };
+                let supplied = carrick_el1_linux::dispatch::supply_host_file_stage(
+                    stage,
+                    restage,
+                    |address, access| match supply_syscall_fault(
+                        binding, task, counters, slot, address, access,
+                    ) {
+                        UserFaultSupply::Served => {
+                            carrick_el1_linux::dispatch::StageAccessSupply::Supplied
+                        }
+                        unserved => {
+                            carrick_el1_linux::dispatch::StageAccessSupply::Settle(unserved)
+                        }
+                    },
+                );
+                let stage = match supplied {
+                    carrick_el1_linux::dispatch::SuppliedHostFileStage::Staged(stage) => {
+                        Some(stage)
+                    }
+                    carrick_el1_linux::dispatch::SuppliedHostFileStage::Rerun => {
+                        retry = true;
+                        None
+                    }
+                    carrick_el1_linux::dispatch::SuppliedHostFileStage::Settle(stage, supply) => {
+                        match supply {
                             UserFaultSupply::Served => {
                                 retry = true;
                                 None
@@ -2094,7 +2150,6 @@ impl Personality for LinuxPersonality {
                             }
                         }
                     }
-                    None => Some(stage),
                 };
                 let result = match stage {
                     None => None,
