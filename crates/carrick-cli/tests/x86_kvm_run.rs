@@ -3097,9 +3097,10 @@ fn exit_group_beside_host_file_readers_answers_its_status() {
 /// the syscall: its forwards (the host read and each destination supply),
 /// host services and continuation redispatches.
 fn host_file_pread_into_fresh_maps_crosses_a_bounded_number_of_times(threads: u32) {
-    // Per call: the host read itself, plus at most a few destination supply
-    // windows. Never one per destination page (about 130 here).
-    const CROSSINGS_PER_PREAD: u64 = 8;
+    // Per host read (one `HOST_FILE_CHUNK_BYTES` call): the read itself,
+    // plus a "not now" rerun when a destination supply meets another
+    // thread's MM editor. Never one per destination page (16 per call here).
+    const CROSSINGS_PER_CALL: u64 = 4;
     // `x86_pread_fresh_map.c`'s ITERATIONS.
     const FRESH_MAP_READS_PER_THREAD: u64 = 8;
     if skip_without_kvm() {
@@ -3169,14 +3170,25 @@ fn host_file_pread_into_fresh_maps_crosses_a_bounded_number_of_times(threads: u3
          warm read), {crossings} crossings: {row}"
     );
     // Each image read (the fixture's ITERATIONS per thread, plus the root's
-    // warm read of the image) may take several calls when the kernel answers
-    // short; the bound is per image read, so short answers cannot hide a
-    // per-page cost.
+    // warm read of the image) takes one call per host-file chunk, plus the
+    // one that reads EOF. The bound is per image read, so shorter answers
+    // (more calls) cannot hide a per-page cost.
+    let image_len = std::fs::metadata(&elf).unwrap().len();
+    let chunk = carrick_core_abi::host_file::HOST_FILE_CHUNK_BYTES as u64;
+    let calls_per_image_read = image_len.div_ceil(chunk) + 1;
     let image_reads = u64::from(threads) * FRESH_MAP_READS_PER_THREAD + 1;
     assert!(
-        crossings <= CROSSINGS_PER_PREAD * image_reads,
+        preads <= calls_per_image_read * (image_reads - 1),
+        "{preads} pread64 calls for {} image reads of {image_len} bytes: answers shorter \
+         than a {chunk}-byte chunk",
+        image_reads - 1
+    );
+    let bound = CROSSINGS_PER_CALL * calls_per_image_read * image_reads;
+    assert!(
+        crossings <= bound,
         "host-file pread64s into fresh maps crossed {crossings} times for {image_reads} \
-         image reads ({preads} calls), over {CROSSINGS_PER_PREAD} per read (#3275): {row}"
+         image reads ({preads} calls), over {CROSSINGS_PER_CALL} per {chunk}-byte call \
+         ({bound}; #3275): {row}"
     );
 }
 
