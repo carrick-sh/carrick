@@ -1072,6 +1072,23 @@ fn child_thread_admission(count: u32, rounds: u32, case: ChildStockCase) {
             assert!(!dontfork(guard + 0x1000));
             assert_eq!(call(233, [guard, 0x1000, 11, 0, 0, 0]), 0, "DOFORK");
             assert!(!dontfork(guard));
+            // #3811: V8's wasm code space. A PROT_NONE MAP_NORESERVE range at
+            // a free high hint lands at the hint, outside the layout; made
+            // RWX, it takes DONTFORK, DOFORK and DONTNEED as Linux answers
+            // them, 0, never a refusal.
+            const HINT: u64 = 0x2a6f_f65d_d000;
+            assert_eq!(
+                call(222, [HINT, 0x8000, 0, 0x4022, u64::MAX, 0]),
+                HINT as i64,
+                "a free external hint is placed at the hint"
+            );
+            assert_eq!(call(226, [HINT, 0x8000, 7, 0, 0, 0]), 0, "external RWX");
+            assert_eq!(call(233, [HINT, 0x8000, 10, 0, 0, 0]), 0, "external DONTFORK");
+            assert!(dontfork(HINT));
+            assert_eq!(call(233, [HINT, 0x8000, 11, 0, 0, 0]), 0, "external DOFORK");
+            assert!(!dontfork(HINT));
+            assert_eq!(call(233, [HINT, 0x8000, 4, 0, 0, 0]), 0, "external DONTNEED");
+            assert_eq!(call(215, [HINT, 0x8000, 0, 0, 0, 0]), 0, "external munmap");
             assert_eq!(counters.refused[233].load(Ordering::Relaxed), 0);
             let mut protections = Vec::new();
             portal
