@@ -374,6 +374,11 @@ pub struct RunWork {
     pub stage1_walks: u64,
     /// Exits into a scalar, pair, atomic or cache-zero memory handler.
     pub memory_exits: u64,
+    /// Whole-cache discards of resident code: an `IC IALLU`/`IC IALLUIS`
+    /// event, or a call that found its resident code under another context.
+    pub code_flushes: u64,
+    /// Stage-1 TLB invalidations taken (`TLBI` events).
+    pub tlb_invalidations: u64,
 }
 
 impl RunWork {
@@ -387,6 +392,8 @@ impl RunWork {
             emitted_blocks,
             stage1_walks,
             memory_exits,
+            code_flushes,
+            tlb_invalidations,
         } = other;
         self.retired_instructions = self
             .retired_instructions
@@ -397,6 +404,8 @@ impl RunWork {
         self.emitted_blocks = self.emitted_blocks.saturating_add(emitted_blocks);
         self.stage1_walks = self.stage1_walks.saturating_add(stage1_walks);
         self.memory_exits = self.memory_exits.saturating_add(memory_exits);
+        self.code_flushes = self.code_flushes.saturating_add(code_flushes);
+        self.tlb_invalidations = self.tlb_invalidations.saturating_add(tlb_invalidations);
     }
 }
 
@@ -808,6 +817,9 @@ fn run_inner<X: ExecuteBlock>(
         None
     };
     if context.is_none() || residency.context != context {
+        if residency.blocks.census().blocks > 0 {
+            work.code_flushes += 1;
+        }
         residency.blocks.clear();
     }
     residency.context = context;
@@ -1065,6 +1077,7 @@ fn run_inner<X: ExecuteBlock>(
                     Outcome::Event(event) => {
                         match event {
                             Event::Ic(_) => {
+                                work.code_flushes += 1;
                                 cache.clear();
                                 if chaining {
                                     executor.unlink(None);
@@ -1072,6 +1085,7 @@ fn run_inner<X: ExecuteBlock>(
                             }
                             Event::IcFrame(frame) if chaining => executor.unlink(Some(frame)),
                             Event::Tlbi(_) => {
+                                work.tlb_invalidations += 1;
                                 if chaining {
                                     executor.unlink(None);
                                 }
@@ -1321,6 +1335,8 @@ mod tests {
                 emitted_blocks: 1,
                 stage1_walks: 0,
                 memory_exits: 1,
+                code_flushes: 0,
+                tlb_invalidations: 0,
             }
         );
 

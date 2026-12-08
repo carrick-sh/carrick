@@ -92,3 +92,149 @@ fn soft_run_refuses_a_missing_command_with_127() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// The soft CPU work counters of one `--summary-out` record.
+#[derive(Debug, Clone, Copy)]
+struct SoftCpuWork {
+    retired_instructions: u64,
+    dispatches: u64,
+    executed_blocks: u64,
+    decoded_blocks: u64,
+    emitted_blocks: u64,
+    stage1_walks: u64,
+    code_flushes: u64,
+    tlb_invalidations: u64,
+}
+
+/// Run the static `a64_first_touch.S` fixture with `mode` (`bss`, `anon`,
+/// `half` or `none`) and return its soft CPU work and wall time.
+fn first_touch_work(rootfs: &Path, mode: &str) -> (SoftCpuWork, Duration) {
+    let started = std::time::Instant::now();
+    let summary = rootfs.join(format!("summary-{mode}.json"));
+    let out = Command::cargo_bin("carrick")
+        .unwrap()
+        .timeout(Duration::from_secs(120))
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs)
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .args(["--", "/touch", mode])
+        .output()
+        .expect("run carrick debug soft-run");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "carrick debug soft-run /touch {mode}; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&summary).unwrap()).unwrap();
+    let work = &record["soft_cpu"];
+    let field = |name: &str| {
+        work[name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("summary soft_cpu.{name} in {record}"))
+    };
+    let work = SoftCpuWork {
+        retired_instructions: field("retired_instructions"),
+        dispatches: field("dispatches"),
+        executed_blocks: field("executed_blocks"),
+        decoded_blocks: field("decoded_blocks"),
+        emitted_blocks: field("emitted_blocks"),
+        stage1_walks: field("stage1_walks"),
+        code_flushes: field("code_flushes"),
+        tlb_invalidations: field("tlb_invalidations"),
+    };
+    (work, elapsed)
+}
+
+/// A rootfs holding the static `a64_first_touch.S` fixture at `/touch`.
+fn first_touch_rootfs() -> tempfile::TempDir {
+    let rootfs = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/a64_first_touch.S");
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args(["-nostdlib", "-static", "-no-pie", "-o"])
+        .arg(rootfs.path().join("touch"))
+        .arg(&source)
+        .output()
+        .expect("run cc");
+    assert!(
+        compile.status.success(),
+        "compile a64_first_touch.S: {}; stderr: {}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    rootfs
+}
+
+/// Pages `a64_first_touch.S` touches in `anon` mode; `half` touches half.
+const FIRST_TOUCH_PAGES: u64 = 64;
+
+/// The soft CPU work one EL0 first touch of a fresh anonymous page may cost
+/// (#3787), counted, never timed: `anon` minus `half` is the work of
+/// `FIRST_TOUCH_PAGES / 2` first touches alone, with boot, the mmap and every
+/// one-time translation cancelled out.
+///
+/// A first touch is a stage-1 translation fault served by the EL1 image's
+/// frame-grant path: it must translate no code (the fault path is resident
+/// after the first one), discard no resident code and take no TLB-wide
+/// invalidation, and its EL1 work stays inside the per-fault dispatch budget.
+/// BSS pages are populated at exec, so `bss` shows the same stores with no
+/// fault at all.
+#[test]
+fn soft_run_anonymous_first_touch_costs_a_bounded_count_per_fault() {
+    let rootfs = first_touch_rootfs();
+    let runs: Vec<(&str, SoftCpuWork, Duration)> = ["none", "bss", "half", "anon"]
+        .into_iter()
+        .map(|mode| {
+            let (work, elapsed) = first_touch_work(rootfs.path(), mode);
+            (mode, work, elapsed)
+        })
+        .collect();
+    for (mode, work, elapsed) in &runs {
+        println!("first-touch {mode}: {elapsed:?} {work:?}");
+    }
+    let work = |mode: &str| runs.iter().find(|(m, ..)| *m == mode).unwrap().1;
+    let (half, anon) = (work("half"), work("anon"));
+    let faults = FIRST_TOUCH_PAGES / 2;
+    let per_fault =
+        |f: fn(&SoftCpuWork) -> u64| (f(&anon).saturating_sub(f(&half))) as f64 / faults as f64;
+    println!(
+        "first-touch per fault: retired={:.1} dispatches={:.1} executed={:.1} decoded={:.2} \
+         emitted={:.2} walks={:.1} code_flushes={:.2} tlbi={:.2}",
+        per_fault(|w| w.retired_instructions),
+        per_fault(|w| w.dispatches),
+        per_fault(|w| w.executed_blocks),
+        per_fault(|w| w.decoded_blocks),
+        per_fault(|w| w.emitted_blocks),
+        per_fault(|w| w.stage1_walks),
+        per_fault(|w| w.code_flushes),
+        per_fault(|w| w.tlb_invalidations),
+    );
+    assert_eq!(
+        (anon.code_flushes, anon.tlb_invalidations),
+        (half.code_flushes, half.tlb_invalidations),
+        "a first touch discarded resident code or invalidated the whole TLB: half {half:?}, anon {anon:?}"
+    );
+    assert!(
+        anon.emitted_blocks.saturating_sub(half.emitted_blocks)
+            <= FIRST_TOUCH_PAGES_TRANSLATION_SLACK,
+        "first touches translated code per fault: half {half:?}, anon {anon:?}"
+    );
+    assert!(
+        per_fault(|w| w.dispatches) <= FIRST_TOUCH_DISPATCH_BUDGET as f64,
+        "a first touch dispatched more than {FIRST_TOUCH_DISPATCH_BUDGET} blocks: half {half:?}, anon {anon:?}"
+    );
+}
+
+/// Blocks `anon` may translate beyond `half`: its last touches and read-back
+/// iterations reach no new code, so only a block split at a different loop
+/// exit may differ.
+const FIRST_TOUCH_PAGES_TRANSLATION_SLACK: u64 = 8;
+
+/// Host launches one first touch may take.
+const FIRST_TOUCH_DISPATCH_BUDGET: u64 = 4096;

@@ -60,6 +60,52 @@ struct SoftRunSummary {
     /// `(aarch64 nr, name, count)` answered with a counted ENOSYS.
     counted_enosys: Vec<(u64, String, u64)>,
     census_published: bool,
+    /// The root vCPU's soft-CPU work across the whole run; absent when the
+    /// carrier failed.
+    soft_cpu: Option<SoftCpuWork>,
+}
+
+/// The soft CPU's own cost counters for the root vCPU
+/// (`carrick_softcpu_aarch64::dispatch::RunWork`), so a cost contract can
+/// count translation work instead of timing it (#3787).
+#[derive(Debug, serde::Serialize)]
+struct SoftCpuWork {
+    retired_instructions: u64,
+    dispatches: u64,
+    executed_blocks: u64,
+    decoded_blocks: u64,
+    emitted_blocks: u64,
+    stage1_walks: u64,
+    memory_exits: u64,
+    code_flushes: u64,
+    tlb_invalidations: u64,
+}
+
+impl From<carrick_softcpu_aarch64::dispatch::RunWork> for SoftCpuWork {
+    fn from(work: carrick_softcpu_aarch64::dispatch::RunWork) -> Self {
+        let carrick_softcpu_aarch64::dispatch::RunWork {
+            retired_instructions,
+            dispatches,
+            executed_blocks,
+            decoded_blocks,
+            emitted_blocks,
+            stage1_walks,
+            memory_exits,
+            code_flushes,
+            tlb_invalidations,
+        } = work;
+        Self {
+            retired_instructions,
+            dispatches,
+            executed_blocks,
+            decoded_blocks,
+            emitted_blocks,
+            stage1_walks,
+            memory_exits,
+            code_flushes,
+            tlb_invalidations,
+        }
+    }
 }
 
 /// Run `carrick debug soft-run` and exit with the guest's status.
@@ -141,6 +187,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         runner_refused: 0,
         counted_enosys: Vec::new(),
         census_published: false,
+        soft_cpu: None,
     };
     let status = match carrick_softcpu_aarch64_host::run_single_process(&config) {
         Ok(run) => {
@@ -158,6 +205,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                 .map(|&(nr, name, count)| (nr, name.to_owned(), count))
                 .collect();
             summary.census_published = publish_census(&run)?;
+            summary.soft_cpu = Some(run.engine.vcpu().run_work().into());
             match run.terminating_fault {
                 Some(fault) => {
                     summary.signal = Some(fault.signum);
