@@ -599,6 +599,27 @@
       "ceiling": 2791,
       "reason": "#1790: step 2 moves Linux splice(2) and tee(2) argument validation out of carrick-kernel into carrick-personality-linux::splice so the ring and host venues share one validator instead of duplicating Linux rules. The rise is transfer.rs calling those shared validator items; it retires when host-side splice/tee dispatch leaves carrick-kernel under #1790 / #3734.",
       "issue": 1790
+    },
+    {
+      "family": "personality_reach",
+      "crate_name": "carrick-runtime",
+      "ceiling": 34,
+      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631)",
+      "issue": 3816
+    },
+    {
+      "family": "backend_cfg",
+      "crate_name": "carrick-runtime",
+      "ceiling": 317,
+      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631)",
+      "issue": 3816
+    },
+    {
+      "family": "backend_item",
+      "crate_name": "carrick-runtime",
+      "ceiling": 109,
+      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631)",
+      "issue": 3816
     }
   ]
 }
