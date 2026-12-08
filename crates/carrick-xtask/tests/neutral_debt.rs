@@ -151,7 +151,11 @@ impl Fixture {
 
     /// Run the ratchet against `base`; the verdict and everything printed.
     fn check_from(&self, base: &str) -> (bool, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        self.check_with(base, Command::new(env!("CARGO_BIN_EXE_carrick-xtask")))
+    }
+
+    fn check_with(&self, base: &str, mut command: Command) -> (bool, String) {
+        let output = command
             .arg("--root")
             .arg(self.path())
             .args(["neutral-debt", "--base", base])
@@ -2129,19 +2133,27 @@ fn git_and_transitive_local_packages_are_counted() {
     git(remote.path(), &["add", "."]);
     git(remote.path(), &["commit", "-q", "-m", "helper"]);
     let url = format!("file://{}", remote.path().display());
-    refused(
-        "git dependency",
-        |fixture| {
-            fixture.append(
-                NEUTRAL_MANIFEST,
-                &format!("[dependencies]\ngit-helper = {{ git = \"{url}\" }}\n"),
-            );
-        },
-        &[
-            "external_crate for carrick-neutral: 0 -> 1",
-            "new: git-helper (normal, *)",
-        ],
+    let fixture = Fixture::new();
+    fixture.append(
+        NEUTRAL_MANIFEST,
+        &format!("[dependencies]\ngit-helper = {{ git = \"{url}\" }}\n"),
     );
+    fixture.commit();
+    // The gate's own runs are offline; the only remote here is a local
+    // `file://` repository, which Cargo still refuses to check out offline.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"));
+    command.env("CARGO_NET_OFFLINE", "false");
+    let (passed, output) = fixture.check_with(&fixture.base, command);
+    assert!(!passed, "git dependency: must be refused\n{output}");
+    for line in [
+        "external_crate for carrick-neutral: 0 -> 1",
+        "new: git-helper (normal, *)",
+    ] {
+        assert!(
+            output.contains(line),
+            "git dependency: missing `{line}`\n{output}"
+        );
+    }
     // Behind a non-member the base already depends on.
     let fixture = Fixture::new();
     exclude(&fixture, "ext");
