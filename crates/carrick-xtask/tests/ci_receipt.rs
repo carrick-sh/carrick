@@ -1786,7 +1786,11 @@ fn retirement_macro_fallback_matches_whole_identifier_tokens_only() {
     let base = dir.path().join("base");
     let cand = dir.path().join("cand");
     write_source(&base, "crates/example/src/lib.rs", generator);
-    write_source(&base, "crates/example/tests/suite.rs", "#[test] fn foo() {}");
+    write_source(
+        &base,
+        "crates/example/tests/suite.rs",
+        "#[test] fn foo() {}",
+    );
 
     // Surviving `foo_on_kvm` must not block retiring `foo` even when the crate
     // has an opaque item-macro generator (#3802).
