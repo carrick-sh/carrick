@@ -1804,6 +1804,7 @@ impl<'a> FsView<'a> {
             }
         };
         let ctx = carrick_vfs::OpenContext {
+            guest_cpus: Some(context.kernel().guest_cpus()),
             timerslack_ns,
             guest_arch,
             native_guest_va,

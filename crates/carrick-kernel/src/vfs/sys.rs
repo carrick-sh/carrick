@@ -29,12 +29,19 @@ use crate::network::model::LinuxNetworkLink;
 use carrick_abi::LINUX_IFF_RUNNING;
 use carrick_vfs::{EntryKind, Metadata, OpenContext, OpenFlags, Vfs, VfsError, VfsHandle};
 
-pub(crate) fn synthetic_file(path: &str) -> Option<Vec<u8>> {
+/// `guest_cpus` is the serving carrier's count (#3635); `None` renders the
+/// default policy's count, for a caller with no carrier or one that only asks
+/// whether `path` exists.
+pub(crate) fn synthetic_file(
+    path: &str,
+    guest_cpus: Option<carrick_hal::GuestCpuCount>,
+) -> Option<Vec<u8>> {
+    let ncpu = crate::kernel::scheduler::carried_guest_cpu_count(guest_cpus);
     match path {
-        "/sys/devices/system/cpu/online" => Some(synthetic_sys_cpu_online()),
-        "/sys/devices/system/cpu/possible" => Some(synthetic_sys_cpu_possible()),
-        "/sys/devices/system/cpu/present" => Some(synthetic_sys_cpu_present()),
-        "/sys/devices/system/cpu/kernel_max" => Some(synthetic_sys_cpu_kernel_max()),
+        "/sys/devices/system/cpu/online" => Some(synthetic_sys_cpu_online(ncpu)),
+        "/sys/devices/system/cpu/possible" => Some(synthetic_sys_cpu_possible(ncpu)),
+        "/sys/devices/system/cpu/present" => Some(synthetic_sys_cpu_present(ncpu)),
+        "/sys/devices/system/cpu/kernel_max" => Some(synthetic_sys_cpu_kernel_max(ncpu)),
         "/sys/devices/system/cpu/cpu0/online" => Some(synthetic_sys_cpu0_online().to_vec()),
         "/sys/devices/system/cpu/cpu0/topology/physical_package_id" => {
             Some(synthetic_sys_cpu0_physical_package_id().to_vec())
@@ -212,7 +219,7 @@ impl Vfs for SysVfs {
                 mtime_nanos: 0,
             });
         }
-        if synthetic_file(path).is_some() {
+        if synthetic_file(path, None).is_some() {
             return Ok(Metadata {
                 kind: EntryKind::File,
                 mode: 0o444,
@@ -306,9 +313,11 @@ impl Vfs for SysVfs {
         &self,
         path: &str,
         flags: OpenFlags,
-        _ctx: &OpenContext<'_>,
+        ctx: &OpenContext<'_>,
     ) -> Result<VfsHandle, VfsError> {
-        let Some(contents) = synthetic_file(path).or_else(|| self.synthetic_net_file(path)) else {
+        let Some(contents) =
+            synthetic_file(path, ctx.guest_cpus).or_else(|| self.synthetic_net_file(path))
+        else {
             return Err(crate::linux_abi::LINUX_ENOSYS);
         };
         if flags.write {
@@ -339,8 +348,7 @@ impl Vfs for SysVfs {
 /// `"0\n"` for a uniprocessor — the format the kernel uses and that `nproc`,
 /// `lscpu`, and `sysconf(_SC_NPROCESSORS_*)` parse. Derived from the
 /// Linux-visible CPU count so it agrees with `sched_getaffinity`/`/proc/cpuinfo`.
-fn cpu_range_list() -> Vec<u8> {
-    let ncpu = crate::kernel::scheduler::guest_cpu_count();
+fn cpu_range_list(ncpu: usize) -> Vec<u8> {
     if ncpu <= 1 {
         b"0\n".to_vec()
     } else {
@@ -348,25 +356,21 @@ fn cpu_range_list() -> Vec<u8> {
     }
 }
 
-fn synthetic_sys_cpu_online() -> Vec<u8> {
-    cpu_range_list()
+fn synthetic_sys_cpu_online(ncpu: usize) -> Vec<u8> {
+    cpu_range_list(ncpu)
 }
 
-fn synthetic_sys_cpu_possible() -> Vec<u8> {
-    cpu_range_list()
+fn synthetic_sys_cpu_possible(ncpu: usize) -> Vec<u8> {
+    cpu_range_list(ncpu)
 }
 
-fn synthetic_sys_cpu_present() -> Vec<u8> {
-    cpu_range_list()
+fn synthetic_sys_cpu_present(ncpu: usize) -> Vec<u8> {
+    cpu_range_list(ncpu)
 }
 
-fn synthetic_sys_cpu_kernel_max() -> Vec<u8> {
+fn synthetic_sys_cpu_kernel_max(ncpu: usize) -> Vec<u8> {
     // Highest CPU index the kernel could ever support (CONFIG_NR_CPUS-1).
-    format!(
-        "{}\n",
-        crate::kernel::scheduler::guest_cpu_count().max(1) - 1
-    )
-    .into_bytes()
+    format!("{}\n", ncpu.max(1) - 1).into_bytes()
 }
 
 fn synthetic_sys_cpu0_online() -> &'static [u8] {
@@ -613,7 +617,7 @@ mod tests {
 
     #[test]
     fn sys_registry_renders_kernel_random_files() {
-        let boot_id = synthetic_file("/sys/kernel/random/boot_id").unwrap();
+        let boot_id = synthetic_file("/sys/kernel/random/boot_id", None).unwrap();
         assert_eq!(
             String::from_utf8(boot_id).unwrap(),
             "00000000-0000-4000-8000-000000000000\n"

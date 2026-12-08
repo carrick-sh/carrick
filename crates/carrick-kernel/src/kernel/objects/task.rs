@@ -2102,8 +2102,9 @@ impl Task {
         key: ThreadKey,
         registry_id: ThreadId,
         resources: Arc<ThreadResources>,
+        affinity: carrick_hal::CpuAffinity,
     ) -> ThreadRef {
-        Thread::prepare(self, key, registry_id, resources)
+        Thread::prepare(self, key, registry_id, resources, affinity)
     }
 
     pub(in crate::kernel) fn prepare_clone_thread(
@@ -2192,8 +2193,9 @@ impl Task {
         key: ThreadKey,
         registry_id: ThreadId,
         resources: Arc<ThreadResources>,
+        affinity: carrick_hal::CpuAffinity,
     ) -> Result<ThreadRef, ObjectGraphError> {
-        let thread = self.prepare_thread(key, registry_id, resources);
+        let thread = self.prepare_thread(key, registry_id, resources, affinity);
         self.publish_thread(Arc::clone(&thread))?;
         Ok(thread)
     }
@@ -2535,6 +2537,9 @@ mod tests {
                     },
                     ThreadId::synthetic_for_tests(100),
                     resources,
+                    carrick_hal::CpuAffinity::all(
+                        crate::kernel::scheduler::default_guest_cpu_count(),
+                    ),
                 )
                 .expect("leader thread");
             Self { ids, task, leader }

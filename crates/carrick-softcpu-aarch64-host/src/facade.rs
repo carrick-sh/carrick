@@ -3668,11 +3668,10 @@ where
             ),
         )
         .map_err(|error| TrapError::Hypervisor(format!("soft capability stamp: {error:?}")))?;
-        let capabilities = slot
-            .read()
+        // The guest-visible count is the carrier KERNEL's (#3635): the soft
+        // runner publishes it there. The engine publishes only its own zone.
+        slot.read()
             .ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))?;
-        let count = usize::from(capabilities.cpu_count().get().get());
-        carrick_kernel::kernel::scheduler::publish_guest_cpu_count(count);
         if let Some(zone) = zone {
             // SAFETY: this stopped engine retains the zone and has not entered EL1.
             unsafe { &*zone }

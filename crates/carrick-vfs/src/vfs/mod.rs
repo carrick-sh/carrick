@@ -884,6 +884,13 @@ pub enum SyntheticProcRecord {
 /// are held lazily behind [`LazyField`] providers.
 #[derive(Default)]
 pub struct OpenContext<'a> {
+    /// The guest CPU count of the carrier this open serves (`nproc`,
+    /// `/proc/cpuinfo`, `/proc/stat`, `/sys/devices/system/cpu/*`). `None`
+    /// only for a context with no carrier, such as a native caller; the
+    /// renderer then uses the default policy's count. Each carrier's kernel
+    /// owns its own count (#3635), so this is carried, never read from a
+    /// process-global.
+    pub guest_cpus: Option<carrick_hal::GuestCpuCount>,
     pub timerslack_ns: u64,
     pub guest_arch: GuestReportedArch,
     pub native_guest_va: bool,

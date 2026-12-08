@@ -23,7 +23,8 @@ pub use sys::SysVfs;
 /// rather than below the kernel-view split.
 pub(crate) fn is_synthetic_virtual_file(path: &str, ctx: &SyntheticProcContext) -> bool {
     may_be_synthetic_virtual_path(path)
-        && (proc::synthetic_file(path, ctx).is_some() || sys::synthetic_file(path).is_some())
+        && (proc::synthetic_file(path, ctx).is_some()
+            || sys::synthetic_file(path, ctx.guest_cpus).is_some())
 }
 
 /// Whether `path` can name a synthetic `/proc` or `/sys` object at all. Every

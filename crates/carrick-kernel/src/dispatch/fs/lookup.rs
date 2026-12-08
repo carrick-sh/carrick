@@ -710,7 +710,10 @@ impl<'a> FsView<'a> {
                         });
                     }
                 }
-                if let Some(contents) = crate::vfs::sys::synthetic_file(&resolved) {
+                if let Some(contents) = crate::vfs::sys::synthetic_file(
+                    &resolved,
+                    context.map(|context| context.kernel().guest_cpus()),
+                ) {
                     return Ok(PathLookup {
                         resolved_path: resolved.clone(),
                         fast_path: FastPathKind::None,

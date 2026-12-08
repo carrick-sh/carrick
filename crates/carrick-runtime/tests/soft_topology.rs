@@ -126,3 +126,110 @@ fn soft_guest_keeps_topology_allocated_before_exposure_changes() {
     assert_eq!(result.exit_code, 0, "guest stderr: {:?}", result.stderr);
     assert_eq!(result.stdout, b"1\n");
 }
+
+/// Two carriers run one after the other in ONE host process, the first with
+/// one exposed CPU and the second with two, and each guest's
+/// `sched_getaffinity` reports its own carrier's count (#3635). The count is
+/// owned by each carrier's kernel; on a process-global count the second
+/// carrier's publication aborts the process (`conflicting guest cpu count
+/// published`) or its guest reads the first carrier's count.
+#[test]
+fn soft_sequential_carriers_each_expose_their_own_cpu_count() {
+    const CHILD: &str = "CARRICK_SOFT_SEQUENTIAL_TOPOLOGY_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let current = std::thread::current();
+        let name = current.name().expect("named test thread");
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .env("RUST_TEST_THREADS", "1")
+                .env("CARRICK_EXPOSED_CPUS", "1")
+                .env("CARRICK_RUN_ID", "3635-soft-sequential-topology")
+                .spawn()
+                .expect("isolated sequential soft topology witness");
+        let status = child
+            .wait_timeout(std::time::Duration::from_secs(120))
+            .expect("wait for sequential soft topology witness")
+            .unwrap_or_else(|| {
+                let _ = child.kill();
+                panic!("sequential soft topology witness exceeded 120 seconds")
+            });
+        assert!(
+            status.success(),
+            "sequential soft topology witness: {status}"
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let elf = compile_affinity_count_fixture(dir.path());
+    let run = |carrier: &CarrierRuntime| {
+        let mut spec = hvpatch_soft_run_spec();
+        spec.mounts.mounts.push(carrick_spec::Mount {
+            source: Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+                .expect("UTF-8 fixture directory"),
+            target: Utf8PathBuf::from("/fixture"),
+            readonly: true,
+        });
+        spec.process.executable = format!("/fixture/{elf}");
+        spec.process.argv = vec![spec.process.executable.clone()];
+        spec.process.stdio = StdioMode::Captured;
+        spec.process.pid = PidMode::Private;
+        let launch =
+            LaunchContext::from_process_env().expect("a foreground launch context needs no env");
+        let result = Runtime::execute_on(carrier, &spec, launch)
+            .expect("run guest through production soft carrier");
+        assert_eq!(result.exit_code, 0, "guest stderr: {:?}", result.stderr);
+        String::from_utf8(result.stdout).expect("UTF-8 guest output")
+    };
+
+    let first = CarrierRuntime::new_explicit().expect("allocate the one-CPU carrier");
+    assert_eq!(first.guest_cpu_count(), 1);
+    assert_eq!(
+        run(&first),
+        "cpus=1\n",
+        "the first carrier's guest sees one CPU"
+    );
+    first.shutdown_wait().expect("retire the first carrier");
+    drop(first);
+
+    // SAFETY: this exact-test child has one libtest worker; the compiler
+    // child has exited and the first carrier has been shut down.
+    unsafe { std::env::set_var("CARRICK_EXPOSED_CPUS", "2") };
+    let second = CarrierRuntime::new_explicit().expect("allocate the two-CPU carrier");
+    assert_eq!(
+        second.guest_cpu_count(),
+        2,
+        "the witness needs a host with at least two CPUs"
+    );
+    assert_eq!(
+        run(&second),
+        "cpus=2\n",
+        "the second carrier's guest sees its own two CPUs, not the first carrier's one"
+    );
+    second.shutdown_wait().expect("retire the second carrier");
+}
+
+/// A static guest that prints how many CPUs `sched_getaffinity` allows.
+fn compile_affinity_count_fixture(dir: &std::path::Path) -> &'static str {
+    const NAME: &str = "affinity-count";
+    let source = dir.join("affinity-count.c");
+    std::fs::write(
+        &source,
+        "#define _GNU_SOURCE\n#include <sys/syscall.h>\n#include <unistd.h>\nint main(void) { unsigned long mask = 0; if (syscall(SYS_sched_getaffinity, 0, sizeof mask, &mask) < 0) return 80; char out[7] = {'c','p','u','s','=','0','\\n'}; out[5] = (char)('0' + __builtin_popcountl(mask)); return write(1, out, 7) == 7 ? 0 : 81; }\n",
+    )
+    .expect("write fixture");
+    let compile = std::process::Command::new("cc")
+        .args(["-static", "-O2", "-o"])
+        .arg(dir.join(NAME))
+        .arg(&source)
+        .output()
+        .expect("compile static fixture");
+    assert!(
+        compile.status.success(),
+        "fixture compiler: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    NAME
+}

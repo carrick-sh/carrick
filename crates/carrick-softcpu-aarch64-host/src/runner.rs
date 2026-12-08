@@ -1045,12 +1045,7 @@ where
 {
     let carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
     let topology = carrick_hal::carrier::carrier_topology(&crate::facade::SoftArmCarrier);
-    // Publish the soft carrier's CPU count before creating the root thread so
-    // Thread::new, /proc/cpuinfo, /sys/devices/system/cpu, and EL1's
-    // ZoneTables::carrier_cpu_count() all agree on one topology truth (#3627, #3657).
-    carrick_kernel::kernel::scheduler::publish_guest_cpu_count(usize::from(
-        topology.cpu_count().get().get(),
-    ));
+    let cpu_count = usize::from(topology.cpu_count().get().get());
     // The root boots in its own PID namespace, as a `carrick run` root does
     // by default (`PidMode::Private`), so it is PID 1 there (#3339).
     let container = Arc::new(carrick_kernel::kernel::Container::new(
@@ -1116,6 +1111,18 @@ where
     let root_ctx = dispatcher
         .capture_one_task_context()
         .map_err(|e| format!("capture root KernelContext: {e}"))?;
+    // Publish the soft carrier's CPU count on ITS kernel before the guest
+    // runs, so the root's affinity, /proc/cpuinfo, /sys/devices/system/cpu and
+    // EL1's ZoneTables::carrier_cpu_count() all agree on one topology truth
+    // (#3627, #3657). The kernel owns it, so another carrier in this process
+    // may publish a different count (#3635). The root was born before its
+    // kernel had a count, so it takes the published one here.
+    root_ctx.kernel().publish_guest_cpu_count(cpu_count);
+    root_ctx
+        .thread()
+        .set_affinity(carrick_kernel::kernel::scheduler::CpuAffinity::all(
+            root_ctx.kernel().guest_cpu_count(),
+        ));
     dispatcher
         .publish_initial_image_state(
             proc_maps_from_address_space(&image),

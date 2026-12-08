@@ -3351,6 +3351,7 @@ impl Thread {
         key: ThreadKey,
         registry_id: ThreadId,
         resources: Arc<ThreadResources>,
+        affinity: CpuAffinity,
     ) -> ThreadRef {
         Arc::new(Thread {
             key,
@@ -3359,12 +3360,7 @@ impl Thread {
             task: Arc::downgrade(task),
             resources: ArcSwap::new(resources),
             signal_state: Mutex::new(ThreadSignalState::default()),
-            control: Self::new_control(
-                task,
-                key,
-                &ThreadSignalState::default(),
-                CpuAffinity::all(crate::kernel::scheduler::guest_cpu_count()),
-            ),
+            control: Self::new_control(task, key, &ThreadSignalState::default(), affinity),
             retained_native_pending_mirror: AtomicU64::new(0),
             revision: ObjectRevision::new(),
             runner_gate: Arc::new(RunnerGate::new(key)),
@@ -3386,12 +3382,13 @@ impl Thread {
         task: &Task,
         key: ThreadKey,
         blocked: SigSet,
+        affinity: CpuAffinity,
     ) -> super::ThreadControlLease {
         Self::new_control(
             task,
             key,
             &ThreadSignalState::for_clone_thread(blocked),
-            CpuAffinity::all(crate::kernel::scheduler::guest_cpu_count()),
+            affinity,
         )
     }
 
@@ -3602,6 +3599,9 @@ mod tests {
                     },
                     ThreadId::synthetic_for_tests(100),
                     resources,
+                    carrick_hal::CpuAffinity::all(
+                        crate::kernel::scheduler::default_guest_cpu_count(),
+                    ),
                 )
                 .expect("leader thread");
             Self {

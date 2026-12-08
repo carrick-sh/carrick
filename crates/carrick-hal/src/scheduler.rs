@@ -426,6 +426,38 @@ pub struct CpuQueueView<'a> {
     pub queued: &'a [SchedThreadId],
 }
 
+/// The number of guest CPUs one carrier exposes to its guest: `nproc`,
+/// `sched_getaffinity`, `/proc/cpuinfo`, `/proc/stat`,
+/// `/sys/devices/system/cpu/*` and `perf_event_open`'s CPU range.
+///
+/// Always in `1..=MAX_GUEST_CPUS`. It is a per-carrier value: each carrier's
+/// kernel owns its own (#3635), so two carriers in one host process can
+/// differ.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct GuestCpuCount(core::num::NonZeroUsize);
+
+impl GuestCpuCount {
+    /// `ncpu` clamped to `1..=MAX_GUEST_CPUS`, the range the run queue has
+    /// lanes for.
+    pub const fn clamped(ncpu: usize) -> Self {
+        let ncpu = if ncpu == 0 {
+            1
+        } else if ncpu > MAX_GUEST_CPUS {
+            MAX_GUEST_CPUS
+        } else {
+            ncpu
+        };
+        match core::num::NonZeroUsize::new(ncpu) {
+            Some(ncpu) => Self(ncpu),
+            None => Self(core::num::NonZeroUsize::MIN),
+        }
+    }
+
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
 /// Pluggable scheduling policy: "which guest CPU, which task next".
 ///
 /// An embedder installs one with `ContainerBuilder::scheduler`. Every method

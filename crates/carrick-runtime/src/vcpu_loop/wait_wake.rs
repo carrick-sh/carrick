@@ -1024,7 +1024,7 @@ impl HvpatchRuntimeDirectory {
         kernel: &Arc<carrick_kernel::kernel::Kernel>,
     ) -> Arc<carrick_kernel::kernel::scheduler::Scheduler> {
         let policy = self.scheduling_policy();
-        carrick_kernel::kernel::scheduler::publish_guest_cpu_count(policy.cpu_count());
+        kernel.publish_guest_cpu_count(policy.cpu_count());
         Arc::new(carrick_kernel::kernel::Scheduler::new_with_policy(
             Arc::clone(kernel),
             policy,
@@ -1852,6 +1852,50 @@ mod tests {
                 .expect("wait service"),
             &retry.wait_service,
         ));
+    }
+
+    /// Two carriers in ONE host process publish different guest CPU counts
+    /// through the production scheduler build
+    /// (`prepare_persistent_services`), first one after the other and then
+    /// while both are alive, and each carrier's kernel keeps its own count
+    /// (#3635). On a process-global count the second publication aborts the
+    /// process with `conflicting guest cpu count published`, so the witness
+    /// runs in its own process and the parent asserts it exited cleanly.
+    #[test]
+    fn carriers_in_one_process_each_publish_their_own_guest_cpu_count() {
+        if crate::carrier::tests::isolated_fixture_process(&[]) {
+            return;
+        }
+        let carrier = |pid: i32, ncpu: usize| {
+            let context = alias_context(pid);
+            let directory = HvpatchRuntimeDirectory::with_scheduling_policy(Some(Arc::new(
+                carrick_hal::GuestCpuPolicy::new(ncpu),
+            )));
+            let services = directory.prepare_persistent_services(context.kernel());
+            (context, directory, services)
+        };
+
+        // Sequential: the one-CPU carrier publishes, then retires.
+        {
+            let (one, _directory, services) = carrier(67_310, 1);
+            assert_eq!(one.kernel().guest_cpu_count(), 1);
+            assert_eq!(services.scheduler.cpu_count(), 1);
+        }
+        // A later carrier with a different count publishes its own.
+        let (three, _three_directory, three_services) = carrier(67_311, 3);
+        assert_eq!(three.kernel().guest_cpu_count(), 3);
+        assert_eq!(three_services.scheduler.cpu_count(), 3);
+
+        // Concurrent: a two-CPU carrier publishes while the three-CPU one is
+        // live, and neither reads the other's count.
+        let (two, _two_directory, two_services) = carrier(67_312, 2);
+        assert_eq!(two.kernel().guest_cpu_count(), 2);
+        assert_eq!(two_services.scheduler.cpu_count(), 2);
+        assert_eq!(
+            three.kernel().guest_cpu_count(),
+            3,
+            "a later carrier's publication must not change a live carrier's count"
+        );
     }
 
     #[test]

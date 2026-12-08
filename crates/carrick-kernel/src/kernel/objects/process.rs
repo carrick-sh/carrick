@@ -675,6 +675,9 @@ mod tests {
                     },
                     ThreadId::synthetic_for_tests(100),
                     resources,
+                    carrick_hal::CpuAffinity::all(
+                        crate::kernel::scheduler::default_guest_cpu_count(),
+                    ),
                 )
                 .expect("leader thread");
             Self {

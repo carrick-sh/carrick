@@ -2035,7 +2035,6 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
     assert_eq!(capabilities.cpu_count(), topology.cpu_count());
     assert_eq!(capabilities.vcpu_budget(), topology.vcpu_budget());
     assert_eq!(zone.carrier_cpu_count(), Some(1));
-    assert_eq!(carrick_kernel::kernel::scheduler::guest_cpu_count(), 1);
     {
         use carrick_guest_arch::carrier_capabilities::{
             CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,
