@@ -19,6 +19,8 @@
 #       the seat's save fails.
 #   M8 finalize_soft_root_image skips the EL1 vectors (VBAR_EL1 unseeded),
 #      so a production-seeded seat no longer passes that check.
+#   M9 the seat serves a memory-model edit for a task it does not hold.
+#   M9b the same deletion, with no task loaded at all.
 #
 # Runs on Linux arm64 only (the soft-a64-dispatch workflow's host). Refuses a
 # dirty tree and restores the mutated files on exit.
@@ -64,9 +66,11 @@ T5=soft_a64_seat_refuses_a_forward_frame_that_is_not_pending
 T5b=soft_a64_seat_refuses_a_retained_forward_that_is_not_pending
 T6=soft_a64_seat_factory_claims_slot_zero_once
 T7=soft_a64_binding_refuses_a_destination_without_el1_controls
+T8=soft_a64_seat_serves_the_memory_model_only_for_the_task_it_holds
+T8b=soft_a64_seat_refuses_the_memory_model_with_no_task_loaded
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
-for t in "$T1" "$T2" "$T3" "$T4" "$T5" "$T5b" "$T6" "$T7"; do
+for t in "$T1" "$T2" "$T3" "$T4" "$T5" "$T5b" "$T6" "$T7" "$T8" "$T8b"; do
     log="$logs/baseline-$t.log"
     if ! witness "$t" > "$log" 2>&1; then
         echo "BASELINE-FAILED $t (log: $log)"; tail -40 "$log"; exit 1
@@ -133,6 +137,12 @@ mutant M10 "$T2" "persistent executor mailbox attach" "$vmm" \
 mutant M11 "$T3" "a binding over a stale ASID generation was issued" "$seat" \
     '        if state.cpu.task_identity() != (identity.mm.raw(), identity.asid_generation) {' \
     '        if false {'
+mutant M9 "$T8" "a foreign task's memory-model edit was served" "$seat" \
+    '        self.holding(task, "a memory-model edit")?;' \
+    '        let _ = task;'
+mutant M9b "$T8b" "a memory-model edit with no task loaded was served" "$seat" \
+    '        self.holding(task, "a memory-model edit")?;' \
+    '        let _ = task;'
 mutant M12 "$T2" "persistent executor mailbox detach" "$vmm" \
     '            None => Ok(None),' \
     '            None => Err(TrapError::Hypervisor("aarch64 backend does not support persistent executor mailbox detach".to_owned())),'
