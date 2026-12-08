@@ -1149,8 +1149,22 @@ pub fn tree_has_test(tree_root: &Path, bin: &str, test_path: &str) -> Result<boo
 
 /// Fallback literal-mention check shared by `tree_has_test` and
 /// `tree_has_macro_tests` when a crate contains an opaque item macro generator.
+/// Matches `fn_name` only as a whole identifier token: neither the character
+/// before nor the character after may be `[A-Za-z0-9_]`.
 fn macro_name_mentioned(source: &str, fn_name: &str) -> bool {
-    source.contains(fn_name)
+    if fn_name.is_empty() {
+        return false;
+    }
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    source.match_indices(fn_name).any(|(start, matched)| {
+        let before_ok = source[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident(c));
+        let end = start + matched.len();
+        let after_ok = source[end..].chars().next().is_none_or(|c| !is_ident(c));
+        before_ok && after_ok
+    })
 }
 
 /// Batch fallback for macro-generated tests: returns the subset of `(bin, test_path)`
