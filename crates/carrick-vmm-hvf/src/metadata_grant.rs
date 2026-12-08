@@ -2106,15 +2106,18 @@ fn serve_vfork_lifecycle(
         return false;
     };
     let mut stock = custody.fork_stock.lock();
-    match record.kind() {
-        Some(VforkLifecycleKind::Lend) => {
+    // A served request always names an issued borrower: `kind` refuses a
+    // record without one.
+    match (record.kind(), record.borrower()) {
+        (Some(VforkLifecycleKind::Lend), Some(borrower)) => {
             if stock.ensure_control_capacity(custody).is_err() {
                 record.refuse(ForkStockRefusal::Capacity(
                     carrick_el1_abi::ForkCapacityResource::Control,
                 ));
                 return false;
             }
-            match stock.lend_lifecycle(execution, |life| lifecycle_window(custody, life)) {
+            match stock.lend_lifecycle(execution, borrower, |life| lifecycle_window(custody, life))
+            {
                 Ok(grant) => record.grant(grant.id.raw(), grant.lifecycle, grant.control_base),
                 Err(refusal) => {
                     report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
@@ -2123,7 +2126,7 @@ fn serve_vfork_lifecycle(
                 }
             }
         }
-        Some(VforkLifecycleKind::Return) => {
+        (Some(VforkLifecycleKind::Return), Some(borrower)) => {
             let returned = record
                 .returned_id()
                 .and_then(|raw| stock.owner.lent_lifecycle_id(raw))
@@ -2131,7 +2134,7 @@ fn serve_vfork_lifecycle(
                 .and_then(|id| {
                     stock
                         .owner
-                        .return_lent_lifecycle(id, execution, |life| {
+                        .return_lent_lifecycle(id, execution, borrower, |life| {
                             lifecycle_window(custody, life).is_some_and(|window| window.clear(life))
                         })
                         .map_err(|error| match error {
@@ -2149,7 +2152,7 @@ fn serve_vfork_lifecycle(
                 }
             }
         }
-        None => false,
+        _ => false,
     }
 }
 

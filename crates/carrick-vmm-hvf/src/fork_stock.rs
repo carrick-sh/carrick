@@ -417,17 +417,20 @@ impl ForkStockHostCustody {
     pub(crate) fn lend_lifecycle(
         &mut self,
         execution: GrantExecution,
+        borrower: carrick_el1_abi::VforkBorrower,
         resolve: impl FnOnce(
             carrick_el1_abi::ForkLifecycleLoan,
         ) -> Option<carrick_hal::fork_stock::LifecycleWindow>,
     ) -> Result<carrick_hal::fork_stock::LentLifecycleGrant, carrick_el1_abi::ForkStockRefusal>
     {
         let mut prepared = None;
-        let grant = self.owner.lend_lifecycle(execution, |lifecycle| {
-            prepared =
-                resolve(lifecycle).and_then(|window| window.prepare_affinity_aliases(lifecycle));
-            prepared.is_some()
-        })?;
+        let grant = self
+            .owner
+            .lend_lifecycle(execution, borrower, |lifecycle| {
+                prepared = resolve(lifecycle)
+                    .and_then(|window| window.prepare_affinity_aliases(lifecycle));
+                prepared.is_some()
+            })?;
         // An accepted loan consumed the successful qualification above.
         match prepared {
             Some(prepared) => {

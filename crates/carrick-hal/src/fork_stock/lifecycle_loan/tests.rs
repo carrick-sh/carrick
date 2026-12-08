@@ -723,6 +723,7 @@ fn a_refused_borrowed_exec_commit_releases_the_successor_tag() {
     let lender_mm = parent().context.mm.raw().get();
     let refused = stock.replace_borrowed_for_exec_with_tag(
         grant.id,
+        child(),
         borrower(),
         admitted(lender_mm),
         page(0xb0_0000),
