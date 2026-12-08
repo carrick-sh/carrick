@@ -194,6 +194,8 @@ mod fault_selection_custody;
 #[cfg(test)]
 mod fork_intent_handoff;
 #[cfg(test)]
+mod fork_stock_crossing;
+#[cfg(test)]
 mod host_signal_blocked_root;
 #[cfg(test)]
 mod itimer_real_deadline;
