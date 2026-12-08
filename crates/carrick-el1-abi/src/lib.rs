@@ -1236,6 +1236,8 @@ const fn image_layout_hash(ipc_layout_hash: u64) -> u64 {
         core::mem::align_of::<FrameGrantMailbox>() as u64,
         core::mem::size_of::<FrameGrantMailboxes>() as u64,
         core::mem::align_of::<FrameGrantMailboxes>() as u64,
+        FrameGrantMailboxes::PENDING_OFFSET as u64,
+        FRAME_GRANT_PENDING_WORDS as u64,
         FrameGrantMailbox::STATE_OFFSET as u64,
         FrameGrantMailbox::STATUS_OFFSET as u64,
         FrameGrantMailbox::MM_KEY_OFFSET as u64,
@@ -4455,7 +4457,7 @@ pub fn metadata_mailbox_host() -> Option<&'static MetadataGrantMailbox> {
 
 /// Host view of one slot's anonymous-frame mailbox, if an EL1 region is
 /// installed and `slot` names a persistent vCPU slot.
-pub fn frame_grant_mailbox_host_for_slot(slot: usize) -> Option<&'static FrameGrantMailbox> {
+pub fn frame_grant_mailbox_host_for_slot(slot: usize) -> Option<FrameGrantSlot<'static>> {
     let ptr = get_el1_region_host_ptr();
     if ptr == 0 {
         return None;
@@ -4466,7 +4468,7 @@ pub fn frame_grant_mailbox_host_for_slot(slot: usize) -> Option<&'static FrameGr
     let mailboxes = unsafe {
         &*((ptr + EL1_FRAME_GRANT_MAILBOX_OFFSET as usize) as *const FrameGrantMailboxes)
     };
-    mailboxes.slot(slot)
+    mailboxes.housed(slot)
 }
 
 pub fn frame_grant_residency_host() -> Option<&'static FrameGrantResidencyTable> {
@@ -7120,7 +7122,11 @@ mod tests {
     fn frame_grant_publication_failure_keeps_arming_and_refuses_without_commit() {
         use core::cell::Cell;
         for publication in [Ok(false), Err(())] {
-            let mailbox = FrameGrantMailbox::new();
+            let frame_grant_arena = {
+                extern crate std;
+                std::boxed::Box::new(FrameGrantMailboxes::new())
+            };
+            let mailbox = frame_grant_arena.housed(0).unwrap();
             let request = FrameGrantRequest {
                 mm_key: 41,
                 reservation_incarnation: ReservationIncarnation::new(1).unwrap(),
@@ -7274,17 +7280,21 @@ mod tests {
             requested_len: EL1_FRAME_GRANT_TARGET_SIZE,
             access: 2,
         };
-        let refused = FrameGrantMailbox::new();
+        let frame_grant_arena = {
+            extern crate std;
+            std::boxed::Box::new(FrameGrantMailboxes::new())
+        };
+        let refused = frame_grant_arena.housed(0).unwrap();
         assert!(refused.try_publish_request(request(71, 1)));
         assert!(refused.claim_request().is_some());
         assert!(refused.publish_refusal(FRAME_GRANT_ERR_DENIED));
-        let requested = FrameGrantMailbox::new();
+        let requested = frame_grant_arena.housed(1).unwrap();
         assert!(requested.try_publish_request(request(71, 2)));
-        let other = FrameGrantMailbox::new();
+        let other = frame_grant_arena.housed(2).unwrap();
         assert!(other.try_publish_request(request(72, 3)));
         assert!(other.claim_request().is_some());
         assert!(other.publish_refusal(FRAME_GRANT_ERR_DENIED));
-        let working = FrameGrantMailbox::new();
+        let working = frame_grant_arena.housed(3).unwrap();
         assert!(working.try_publish_request(request(71, 4)));
         assert!(working.claim_request().is_some());
 
@@ -7315,9 +7325,13 @@ mod tests {
             requested_len: 4096,
             access: 2,
         };
-        let stale = FrameGrantMailbox::new();
-        let neighbor = FrameGrantMailbox::new();
-        let other_mm = FrameGrantMailbox::new();
+        let frame_grant_arena = {
+            extern crate std;
+            std::boxed::Box::new(FrameGrantMailboxes::new())
+        };
+        let stale = frame_grant_arena.housed(0).unwrap();
+        let neighbor = frame_grant_arena.housed(1).unwrap();
+        let other_mm = frame_grant_arena.housed(2).unwrap();
         for (mailbox, value) in [
             (&stale, request(71, 0x4000_3000, 1)),
             (&neighbor, request(71, 0x4000_4000, 2)),
@@ -7382,7 +7396,11 @@ mod tests {
 
     #[test]
     fn frame_grant_mailbox_rejects_mismatched_or_unauthenticated_ready_data() {
-        let mailbox = FrameGrantMailbox::new();
+        let frame_grant_arena = {
+            extern crate std;
+            std::boxed::Box::new(FrameGrantMailboxes::new())
+        };
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         let request = FrameGrantRequest {
             mm_key: 51,
             reservation_incarnation: ReservationIncarnation::new(1).unwrap(),
@@ -7473,7 +7491,11 @@ mod tests {
 
     #[test]
     fn frame_grant_guest_claims_only_the_exact_fault_response() {
-        let mailbox = FrameGrantMailbox::new();
+        let frame_grant_arena = {
+            extern crate std;
+            std::boxed::Box::new(FrameGrantMailboxes::new())
+        };
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         let request = FrameGrantRequest {
             mm_key: 501,
             reservation_incarnation: ReservationIncarnation::new(1).unwrap(),

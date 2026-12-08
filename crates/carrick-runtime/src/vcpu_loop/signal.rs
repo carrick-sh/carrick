@@ -338,7 +338,7 @@ pub(super) fn resolve_owner_file_fault(
         mailbox.state.load(std::sync::atomic::Ordering::Acquire),
         1,
     );
-    let request = match claim_frame_grant_request(mailbox, mm_key, address, access) {
+    let request = match claim_frame_grant_request(&mailbox, mm_key, address, access) {
         FrameGrantClaim::Accepted(request) if request.request_generation == generation => request,
         _ => {
             return Err(TrapError::Hypervisor(
@@ -416,7 +416,7 @@ impl From<u64> for FrameGrantResponse<()> {
 }
 
 fn publish_frame_grant_refusal<T>(
-    mailbox: &carrick_el1_abi::FrameGrantMailbox,
+    mailbox: carrick_el1_abi::FrameGrantSlot<'_>,
     request: carrick_el1_abi::FrameGrantRequest,
     response: impl Into<FrameGrantResponse<T>>,
 ) -> T {
@@ -439,7 +439,7 @@ fn publish_frame_grant_refusal<T>(
 /// Funnel an uncertain prepared grant into the same fail-stop authority as
 /// mailbox refusal failure. Its response never returns to the fault handler.
 fn fail_frame_grant_publication<T>(
-    mailbox: &carrick_el1_abi::FrameGrantMailbox,
+    mailbox: carrick_el1_abi::FrameGrantSlot<'_>,
     request: carrick_el1_abi::FrameGrantRequest,
     error: impl std::fmt::Display,
 ) -> T {
@@ -671,7 +671,7 @@ pub(super) fn resolve_mutating_fault<E: ThreadedEngine>(
             .mailbox_slot()
             .and_then(carrick_el1_abi::frame_grant_mailbox_host_for_slot)
     {
-        let claim = claim_frame_grant_request(mailbox, mm_key, address, access);
+        let claim = claim_frame_grant_request(&mailbox, mm_key, address, access);
         let (outcome, generation) = match claim {
             FrameGrantClaim::None => (FrameGrantClaimOutcome::None, 0),
             FrameGrantClaim::ResponsePending => (FrameGrantClaimOutcome::ResponsePending, 0),
@@ -2599,11 +2599,12 @@ mod first_touch_access_tests {
             requested_len: 4096,
             access: crate::linux_abi::LINUX_PROT_WRITE,
         };
-        let mailbox = carrick_el1_abi::FrameGrantMailbox::new();
+        let frame_grant_arena = Box::new(carrick_el1_abi::FrameGrantMailboxes::new());
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         assert!(mailbox.try_publish_request(request));
         assert_eq!(mailbox.claim_request(), Some(request));
         assert!(!frame_grant_root_matches(request, Some(current)));
-        publish_frame_grant_refusal(&mailbox, request, carrick_el1_abi::FRAME_GRANT_ERR_STALE);
+        publish_frame_grant_refusal(mailbox, request, carrick_el1_abi::FRAME_GRANT_ERR_STALE);
         assert_eq!(
             mailbox.claim_response(71, 9).unwrap().status,
             carrick_el1_abi::FRAME_GRANT_ERR_STALE
@@ -2660,7 +2661,8 @@ mod first_touch_access_tests {
             fault_va: 0x4000_3123,
             access: crate::linux_abi::LINUX_PROT_WRITE,
         };
-        let mailbox = carrick_el1_abi::FrameGrantMailbox::new();
+        let frame_grant_arena = std::boxed::Box::new(carrick_el1_abi::FrameGrantMailboxes::new());
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         assert!(mailbox.try_publish_request(request));
         let FrameGrantClaim::Accepted(claimed) = claim_frame_grant_request(
             &mailbox,

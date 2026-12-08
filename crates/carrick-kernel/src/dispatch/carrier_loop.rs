@@ -445,7 +445,7 @@ pub enum DeclinedFrameGrantFatal {
 pub fn settle_declined_frame_grant<'permit>(
     dispatcher: &SyscallDispatcher,
     permit: &HostAliasPermit<'_>,
-    mailbox: &carrick_el1_abi::FrameGrantMailbox,
+    mailbox: carrick_el1_abi::FrameGrantSlot<'_>,
     request: carrick_el1_abi::FrameGrantRequest,
     completion: PublicationCompletion,
     selected: SelectedBackingPlan,
