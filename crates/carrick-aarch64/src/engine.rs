@@ -2560,7 +2560,14 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         }
     }
 
-    fn run_to_next_syscall(&mut self) -> Result<Option<RawSyscall>, TrapError> {
+    /// Run the guest to its next syscall, entering the vCPU through `enter`
+    /// for every guest entry: the bare [`Aarch64Vcpu::run`] for an engine
+    /// that drives itself, or one armed carrier entry
+    /// ([`Self::next_syscall_armed`]).
+    fn run_to_next_syscall(
+        &mut self,
+        enter: &mut dyn FnMut(&mut V::Vcpu) -> Result<Aarch64Exit, TrapError>,
+    ) -> Result<Option<RawSyscall>, TrapError> {
         // A newly loaded root reaches EL0 through a bare `eret` trampoline.
         // Refuse an unstamped EL1 carrier before that first instruction; the
         // guest-side entry check also verifies the physical counter on traps.
@@ -2608,7 +2615,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             // run) into this thread's guest_cpu slot so getrusage(RUSAGE_SELF) /
             // times / `/proc` see it. Done ONCE here, so every aarch64 backend on
             // this shared engine gets it for free (mirrors carrick-x86).
-            let run = carrick_host::guest_cpu::timed_run(|| self.vcpu.get_mut().run());
+            let run = carrick_host::guest_cpu::timed_run(|| enter(self.vcpu.get_mut()));
             self.pending_guest_run_receipt_ns = self
                 .pending_guest_run_receipt_ns
                 .saturating_add(run.elapsed_ns);
@@ -5119,6 +5126,46 @@ impl<V: Aarch64Vmm> carrick_hal::RegAccess for Aarch64EngineCore<V> {
 
 // ─── SyscallTrap ─────────────────────────────────────────────────────────────
 
+impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
+    /// One run to the next syscall, with `enter` as every guest entry, and
+    /// the owed resume invalidation settled around it.
+    fn next_syscall_entering(
+        &mut self,
+        enter: &mut dyn FnMut(&mut V::Vcpu) -> Result<Aarch64Exit, TrapError>,
+    ) -> Result<Option<RawSyscall>, TrapError> {
+        let armed = self.arm_resume_invalidation()?;
+        let result = self.run_to_next_syscall(enter);
+        if let Some(owed) = armed {
+            // Kicks inside the entry are absorbed and re-run, so any surfaced
+            // exit lies past it: the invalidation completed. Stopped inside it
+            // (a failed run) the debt stays owed.
+            let layout = carrick_mem::memory::mailbox_resume_layout();
+            match self.vcpu.get_mut().get_reg(Reg::Pc) {
+                Ok(pc) if !(layout.entry..layout.end).contains(&pc) => owed.complete_on_return(),
+                _ => self.owed_resume_invalidation = Some(owed),
+            }
+        }
+        result
+    }
+}
+
+impl<V: Aarch64Vmm> Aarch64EngineCore<V>
+where
+    V::Vcpu: carrick_hal::CarrierCpu<Exit = Aarch64Exit>,
+{
+    /// [`SyscallTrap::next_syscall`] as one carrier executor's armed entry
+    /// (#3631): every guest entry of the run goes through `armed`, which
+    /// refuses a CPU it did not arm. The executor armed the kick before its
+    /// last check, so a kick that lands between the arm and the entry stops
+    /// the entry instead of being lost (s3b-plan 2.1).
+    pub fn next_syscall_armed(
+        &mut self,
+        armed: &carrick_hal::ArmedKick<V::Vcpu>,
+    ) -> Result<Option<RawSyscall>, TrapError> {
+        self.next_syscall_entering(&mut |vcpu| armed.run(vcpu))
+    }
+}
+
 impl<V: Aarch64Vmm> SyscallTrap for Aarch64EngineCore<V> {
     fn frame_inventory_extent_count(&self) -> usize {
         self.vm.frame_inventory_extent_count()
@@ -5167,19 +5214,7 @@ impl<V: Aarch64Vmm> SyscallTrap for Aarch64EngineCore<V> {
     }
 
     fn next_syscall(&mut self) -> Result<Option<RawSyscall>, TrapError> {
-        let armed = self.arm_resume_invalidation()?;
-        let result = self.run_to_next_syscall();
-        if let Some(owed) = armed {
-            // Kicks inside the entry are absorbed and re-run, so any surfaced
-            // exit lies past it: the invalidation completed. Stopped inside it
-            // (a failed run) the debt stays owed.
-            let layout = carrick_mem::memory::mailbox_resume_layout();
-            match self.vcpu.get_mut().get_reg(Reg::Pc) {
-                Ok(pc) if !(layout.entry..layout.end).contains(&pc) => owed.complete_on_return(),
-                _ => self.owed_resume_invalidation = Some(owed),
-            }
-        }
-        result
+        self.next_syscall_entering(&mut |vcpu| vcpu.run())
     }
 
     fn last_syscall_nr(&self) -> Option<u64> {

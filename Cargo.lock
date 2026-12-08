@@ -1019,6 +1019,7 @@ dependencies = [
  "carrick-sched-core",
  "carrick-signal-core",
  "carrick-signal-linux",
+ "carrick-softcpu-aarch64-host",
  "carrick-spec",
  "carrick-syscall-abi",
  "carrick-test-support",
