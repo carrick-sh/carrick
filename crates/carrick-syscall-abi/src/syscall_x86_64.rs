@@ -211,8 +211,15 @@ pub fn normalize_legacy(
         ),
         21 => normalize_access(args),
         22 => (CanonicalNr(59), [first, 0, 0, 0, 0, 0]), // pipe2
+        // pause(2) and alarm(2) have no asm-generic number; their private
+        // ordinals reach the ring's signal and interval-timer owner (#2876).
+        34 => (CanonicalNr(crate::CARRICK_PRIVATE_X86_PAUSE), [0; 6]),
+        37 => (
+            CanonicalNr(crate::CARRICK_PRIVATE_X86_ALARM),
+            [first, 0, 0, 0, 0, 0],
+        ),
         82 => (CanonicalNr(38), [at, first, at, second, 0, 0]), // renameat
-        83 => (CanonicalNr(34), [at, first, second, 0, 0, 0]), // mkdirat
+        83 => (CanonicalNr(34), [at, first, second, 0, 0, 0]),  // mkdirat
         84 => (CanonicalNr(35), [at, first, LINUX_AT_REMOVEDIR, 0, 0, 0]), // unlinkat
         85 => (OPENAT, [at, first, CREAT_OPEN_FLAGS, second, 0, 0]),
         86 => (CanonicalNr(37), [at, first, at, second, 0, 0]), // linkat without following symlinks
@@ -314,15 +321,15 @@ pub static X86_64_SYSCALLS: &[X8664Syscall] = &[
     // x86_64=33 dup2: LEGACY (asm-generic has dup3=24). dup2(old,new) vs
     // dup3(old,new,flags) — and dup2(fd,fd) is a no-op-success where dup3 EINVALs
     // → LEFT OUT. (see deferred block)
-    // x86_64=34 pause: LEGACY x86_64-only, NO asm-generic pause. Shimmed in
-    // x8664_arch::normalize_syscall to canonical ppoll(NULL,0,NULL) (block until
-    // a signal) — the form aarch64 libc emits for pause(). NOT a table entry.
+    // x86_64=34 pause: LEGACY x86_64-only, NO asm-generic pause. The ring
+    // lowers it to CARRICK_PRIVATE_X86_PAUSE in normalize_legacy (#2876).
+    // NOT a table entry.
     // x86_64=35 nanosleep → canonical nanosleep=101 (SAME name+shape)
     direct(35, "nanosleep", 101),
     // x86_64=36 getitimer → canonical getitimer=102 (SAME name+shape)
     direct(36, "getitimer", 102),
-    // x86_64=37 alarm: LEGACY x86_64-only, NO asm-generic equivalent → Unknown
-    // (libc on asm-generic implements alarm via setitimer/timer_*).
+    // x86_64=37 alarm: LEGACY x86_64-only, NO asm-generic equivalent: lowered
+    // to CARRICK_PRIVATE_X86_ALARM in normalize_legacy (#2876).
     // x86_64=38 setitimer → canonical setitimer=103 (SAME name+shape)
     direct(38, "setitimer", 103),
     // x86_64=39 getpid → canonical getpid=172 (SAME name+shape)

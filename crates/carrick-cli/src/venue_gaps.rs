@@ -234,6 +234,8 @@ const X86_LEGACY_NAMES: &[(u64, &str)] = &[
     (21, "access"),
     (22, "pipe"),
     (33, "dup2"),
+    (34, "pause"),
+    (37, "alarm"),
     (57, "fork"),
     (58, "vfork"),
     (82, "rename"),

@@ -234,6 +234,10 @@ pub enum SignalCall {
     RtSigreturn,
     RtTgsigqueueinfo,
     PidfdSendSignal,
+    /// x86 `pause(2)`: `rt_sigsuspend` with the caller's current mask.
+    Pause,
+    /// The per-process interval timer (#2876).
+    Itimer(crate::itimer::ItimerCall),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,6 +468,17 @@ pub trait ProcessSignals {
     ) -> Result<SignalOutcome, carrick_syscall_abi::LinuxErrno> {
         let _ = request;
         Err(carrick_syscall_abi::LINUX_ENOSYS)
+    }
+
+    /// Swap (`Some`) or read (`None`) this process's `ITIMER_REAL`,
+    /// answering the value it held before. `None` means this owner keeps no
+    /// ring interval timer: the call stays a counted refusal.
+    fn real_timer(
+        &mut self,
+        new: Option<crate::itimer::TimerValue>,
+    ) -> Option<Result<crate::itimer::TimerValue, carrick_syscall_abi::LinuxErrno>> {
+        let _ = new;
+        None
     }
 
     /// true means this entry transferred its owned continuation to the scheduler.
@@ -908,6 +923,22 @@ pub fn invoke(call: SignalCall, native: &mut dyn SignalNative<'_>) -> Option<Sig
                 }
             }
         }
+        SignalCall::Pause => {
+            // pause(2) is a suspend under the mask the caller already has:
+            // the same owned park, the same EINTR after the handler ran.
+            native.process_signals()?;
+            let current = native.current_blocked();
+            let signals = native.process_signals()?;
+            match signals.rt_sigsuspend(current, current) {
+                Ok(true) => Some(SignalOutcome::Transferred {
+                    progress: carrick_core_abi::Served::Idle,
+                    result: crate::abi::entry::SyscallResult::new(LINUX_EINTR.guest_retval()),
+                }),
+                Ok(false) => returned(LINUX_EINTR.guest_retval(), false),
+                Err(e) => returned(e.guest_retval(), false),
+            }
+        }
+        SignalCall::Itimer(call) => crate::itimer::invoke(call, native),
         SignalCall::RtSigtimedwait => {
             let [uthese_ptr, uinfo_ptr, uts_ptr, size, _, _] = args;
             if size != RT_SIGSET_SIZE {
