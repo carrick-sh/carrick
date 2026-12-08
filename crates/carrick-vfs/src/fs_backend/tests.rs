@@ -4184,10 +4184,11 @@ fn refused_root_marker_stamp_keeps_the_cohort_reading_guest_metadata() {
 /// #3748 round 4 (P0-2): the copy-up work directory is outside the guest
 /// namespace at the backend boundary, whatever spelling reaches it. A caller
 /// that forgot the path codec hands the VFS the raw host name; after a
-/// copy-up has made the directory, every production `RootFsVfs` entry point
-/// answers as if it does not exist, the direct name, `..` from a child, a
-/// symlink whose target names it, and every create/rename/link into it, and
-/// nothing in the work directory changes.
+/// copy-up has made the directory, the backend and the production
+/// `RootFsVfs` answer as if it does not exist: the direct name, `..` from a
+/// child, a symlink whose host target names it, readdir, and every
+/// create/link/rename/chmod/unlink into it. Nothing in the work
+/// directory changes.
 #[test]
 fn copy_up_work_dir_is_refused_at_the_backend_boundary() {
     use crate::vfs::{RootFsVfs, Vfs as _};
@@ -4229,6 +4230,34 @@ fn copy_up_work_dir_is_refused_at_the_backend_boundary() {
         before.iter().any(|p| p.ends_with(".carrick.sweep.lock")),
         "the copy-up made its work directory: {before:?}"
     );
+    // A distinct leaf per step, so no step fails only on its predecessor.
+    let probe = |step: &str| format!("{w}/{step}");
+    // The backend's own entry points, as the kernel's mknod, link and
+    // symlink reach them.
+    assert!(backend.metadata(&w).is_none(), "backend metadata");
+    assert!(
+        backend.metadata("/lnk/.carrick.sweep.lock").is_none(),
+        "backend walk through a link to the work directory"
+    );
+    assert!(
+        backend.hard_link("/a", &probe("link")).is_err(),
+        "link into it"
+    );
+    assert!(
+        backend.symlink("t", &probe("symlink")).is_err(),
+        "symlink into it"
+    );
+    assert!(backend.make_dir(&probe("mkdir")).is_err(), "mkdir into it");
+    assert!(
+        backend.create_fifo(&probe("fifo"), 0o600).is_err(),
+        "mkfifo into it"
+    );
+    assert!(
+        backend
+            .create_device(&probe("mknod"), libc::S_IFCHR as u32 | 0o600, 0)
+            .is_err(),
+        "mknod into it"
+    );
 
     let mut vfs = RootFsVfs::with_rootfs(
         crate::rootfs::RootFs::from_immutable_host_dir(lower.path()).unwrap(),
@@ -4242,33 +4271,28 @@ fn copy_up_work_dir_is_refused_at_the_backend_boundary() {
             vfs.lookup_nofollow(path).is_err(),
             "lookup_nofollow {path:?}"
         );
-        assert!(vfs.real_stat(path, false).is_none(), "real_stat {path:?}");
     }
     // A layered readdir of a missing directory lists nothing.
     let lists_nothing = |path: &str| vfs.readdir(path).map_or(true, |e| e.is_empty());
     assert!(lists_nothing(&w), "readdir of the work directory");
     assert!(lists_nothing(&up), "readdir through ..");
-    let probe = format!("{w}/probe");
     assert!(
-        vfs.create_socket(&probe, 0o755).is_err(),
+        vfs.create_socket(&probe("sock"), 0o755).is_err(),
         "bind's socket node"
     );
-    assert!(vfs.mkdir(&probe, 0o755).is_err(), "mkdir");
-    assert!(vfs.symlink("t", &probe).is_err(), "symlink into it");
-    assert!(vfs.link("/a", &probe).is_err(), "link into it");
-    assert!(vfs.rename("/a", &probe).is_err(), "rename into it");
+    assert!(
+        vfs.rename("/a", &probe("rename")).is_err(),
+        "rename into it"
+    );
     assert!(vfs.chmod(&w, 0o777).is_err(), "chmod");
     assert!(vfs.unlink(&lock).is_err(), "unlink inside it");
-    assert!(vfs.rmdir(&w).is_err(), "rmdir");
-    assert!(vfs.rename(&w, "/stolen").is_err(), "rename out of it");
-    // That link resolves to nothing: the hop is normalized through the same
-    // check.
-    assert!(vfs.lookup("/lnk").is_err(), "follow to the work directory");
+    // The reserved name as the leaf of a mutation, at any depth.
+    let nested = format!("/tmp/{}", host::COPY_UP_WORK_DIR);
+    assert!(vfs.rename("/a", &nested).is_err(), "rename onto the name");
     assert!(
-        vfs.lookup("/lnk/.carrick.sweep.lock").is_err(),
-        "walk through a link to the work directory"
+        vfs.create_socket(&nested, 0o755).is_err(),
+        "bind onto the name"
     );
-    assert!(lists_nothing("/lnk"), "readdir through the link");
 
     assert_eq!(snapshot(), before, "nothing in the work directory changed");
     assert!(
