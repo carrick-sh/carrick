@@ -3973,7 +3973,8 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                     break;
                 }
             }
-            let Some(member) = chosen.or(fallback) else {
+            let _ = chosen;
+            let Some(member) = fallback else {
                 continue;
             };
             let mut graph = member.runtime.graph.lock();
