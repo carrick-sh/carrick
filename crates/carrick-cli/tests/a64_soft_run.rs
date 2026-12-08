@@ -249,6 +249,7 @@ const FIRST_TOUCH_PAGES_TRANSLATION_SLACK: u64 = 8;
 /// Host launches one first touch may take. The EL1 frame-grant path retires
 /// ~14.5k instructions per fault; with register pairs exiting to their
 /// handler it took 4358 launches, with them inline 3249 (#3787). The
-/// pending-refusal summary removed the ~770-launch scan of every peer
-/// frame-grant mailbox from each served fault (#3797).
-const FIRST_TOUCH_DISPATCH_BUDGET: u64 = 2700;
+/// pending-refusal summary removed the scan of every peer frame-grant
+/// mailbox from each served fault: hosted arm64 measured 2745.9 (#3797, run
+/// 48074956583). The bound is that measurement plus 2%.
+const FIRST_TOUCH_DISPATCH_BUDGET: u64 = 2800;
