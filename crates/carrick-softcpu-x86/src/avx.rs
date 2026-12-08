@@ -390,8 +390,6 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
         Mnemonic::Vmovntps
             | Mnemonic::Vmovntpd
             | Mnemonic::Vmovntdq
-            | Mnemonic::Movntps
-            | Mnemonic::Movntpd
             | Mnemonic::Movntdq
             | Mnemonic::Movnti
     ) {
