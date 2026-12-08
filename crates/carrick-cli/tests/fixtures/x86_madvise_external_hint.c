@@ -5,9 +5,12 @@
 // each call 0; Carrick answered the madvise calls ENOSYS, and V8 aborts on
 // a failed MADV_DONTNEED ("Check failed: 0 == ret").
 //
-// The root runs the sequence, then a fork child runs it at another hint.
-// Exit 7 means every row matched Linux. A root failure exits with its row's
-// code (80..86); a child failure exits with the child's code plus 10.
+// The root runs the sequence, then marks a second external mapping
+// MADV_DONTFORK and forks. The child runs the sequence at another hint, and
+// its hinted map of the DONTFORK range must land at the hint: Linux never
+// copies a DONTFORK mapping into the child. Exit 7 means every row matched
+// Linux. A root failure exits with its row's code (78..90); a child failure
+// exits with the child's code plus 10 (77: the DONTFORK range was inherited).
 //
 // No libc and no startup code.
 static long sc(long n, long a, long b, long c, long d, long e, long f) {
@@ -39,11 +42,18 @@ static long run(long hint) {
     if (sc(11, mapped, LEN, 0, 0, 0, 0) != 0) return 87;
     return 0;
 }
+#define WITHHELD 0x2a6ff6600000L
 void _start(void) {
     long code = run(0x2a6ff65dd000L);
     if (code) leave(code);
+    if (sc(9, WITHHELD, LEN, 3, 0x4022, -1, 0) != WITHHELD) leave(78);
+    if (sc(28, WITHHELD, LEN, 10, 0, 0, 0) != 0) leave(79);
     long child = sc(57, 0, 0, 0, 0, 0, 0);
-    if (child == 0) leave(run(0x3a6ff65dd000L));
+    if (child == 0) {
+        // A free hint lands at the hint; an inherited range would move it.
+        if (sc(9, WITHHELD, LEN, 3, 0x22, -1, 0) != WITHHELD) leave(67);
+        leave(run(0x3a6ff65dd000L));
+    }
     if (child < 0) leave(88);
     int status = 0;
     if (sc(61, child, (long)&status, 0, 0, 0, 0) != child) leave(89);
