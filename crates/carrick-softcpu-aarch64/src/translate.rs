@@ -14,7 +14,7 @@ use crate::state::{
 use crate::{
     AddressBase, Barrier, BarrierKind, Branch, Decoded, ExceptionKind, GUEST_CPU_PROFILE, Gpr,
     Hint, Instruction, LogicalOperand, MemoryAddress, MemoryIndex, MemoryOperation, MemoryRegister,
-    OperandRegister, RegisterBranch, ScalarMemory, decode_instruction,
+    OperandRegister, PairMemory, RegisterBranch, ScalarMemory, decode_instruction,
 };
 use alloc::vec::Vec;
 
@@ -246,7 +246,7 @@ impl GuestBlock {
             .last()
             .filter(|i| i.class.terminates() && self.inline_op(i).is_none())
     }
-    fn inline_op(&self, i: &GuestInstruction) -> Option<ScalarMemory> {
+    fn inline_op(&self, i: &GuestInstruction) -> Option<InlineMemory> {
         self.inline_memory.then(|| inline_op(i)).flatten()
     }
 
@@ -305,9 +305,22 @@ pub(crate) fn split_block_for_run(
     }
 }
 
-// Admit only ordinary unsigned-offset integer loads and stores. Keep
-// atomics, SIMD, signed loads and addressing with writeback on the handler.
-fn inline_op(i: &GuestInstruction) -> Option<ScalarMemory> {
+/// A guest memory access the emitter runs inline against the borrowed
+/// read or write page, falling back to its handler on any miss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineMemory {
+    Scalar(ScalarMemory),
+    Pair(PairMemory),
+}
+
+// Admit ordinary unsigned-offset integer loads and stores, and integer
+// register pairs (LDP/STP, C6.2.130 and C6.2.277) at a signed offset or with
+// pre- or post-index writeback: the frame saves, restores and struct moves
+// that dominate compiled EL1 code (#3787). Keep atomics, SIMD, signed loads
+// (LDPSW), non-temporal pairs, scalar writeback, and the CONSTRAINED
+// UNPREDICTABLE pairs (a load into one register twice, or writeback into a
+// transfer register) on the handler.
+fn inline_op(i: &GuestInstruction) -> Option<InlineMemory> {
     match i.instruction {
         Instruction::ScalarMemory(
             op @ ScalarMemory {
@@ -321,7 +334,31 @@ fn inline_op(i: &GuestInstruction) -> Option<ScalarMemory> {
                     },
                 ..
             },
-        ) => Some(op),
+        ) => Some(InlineMemory::Scalar(op)),
+        Instruction::PairMemory(
+            op @ PairMemory {
+                operation: MemoryOperation::Load | MemoryOperation::Store,
+                first:
+                    MemoryRegister::Integer {
+                        register: first, ..
+                    },
+                second:
+                    MemoryRegister::Integer {
+                        register: second, ..
+                    },
+                index,
+                non_temporal: false,
+                base,
+                ..
+            },
+        ) if (op.operation == MemoryOperation::Store || first != second)
+            && (index == MemoryIndex::Offset
+                || (gpr_number(base) != gpr_number(first)
+                    && gpr_number(base) != gpr_number(second))
+                || gpr_number(base).is_none()) =>
+        {
+            Some(InlineMemory::Pair(op))
+        }
         _ => None,
     }
 }
@@ -981,18 +1018,54 @@ impl Emitter {
     fn inline_memory(
         &mut self,
         i: &GuestInstruction,
-        op: ScalarMemory,
+        op: InlineMemory,
     ) -> Result<(), TranslateError> {
-        let MemoryAddress::Immediate { base, offset, .. } = op.address else {
-            return Err(TranslateError::Encoding(i.word));
+        // Base, byte offset from it, element size, and the registers the
+        // guest word names besides the base (never a scratch).
+        let (base, offset, element, span, rt2, writeback) = match op {
+            InlineMemory::Scalar(op) => {
+                let MemoryAddress::Immediate { base, offset, .. } = op.address else {
+                    return Err(TranslateError::Encoding(i.word));
+                };
+                let bytes = op.size.bytes() as i64;
+                (base, offset.bytes(), bytes, bytes, None, None)
+            }
+            InlineMemory::Pair(op) => {
+                let bytes = op.size.bytes() as i64;
+                let delta = op.offset.bytes();
+                let (offset, writeback) = match op.index {
+                    MemoryIndex::Offset => (delta, None),
+                    MemoryIndex::Pre => (delta, Some(delta)),
+                    MemoryIndex::Post => (0, Some(delta)),
+                };
+                (
+                    op.base,
+                    offset,
+                    bytes,
+                    2 * bytes,
+                    Some((i.word >> 10) & 31),
+                    writeback,
+                )
+            }
         };
         let rn = gpr_number(base).unwrap_or(SP);
         let rt = i.word & 31;
-        let mut scratches = [9, 10, 11, 12].into_iter().filter(|r| *r != rn && *r != rt);
+        let mut scratches = [9, 10, 11, 12, 13]
+            .into_iter()
+            .filter(|r| *r != rn && *r != rt && Some(*r) != rt2);
         let (Some(address), Some(temp)) = (scratches.next(), scratches.next()) else {
             return Err(TranslateError::Encoding(i.word));
         };
-        let store = op.operation == MemoryOperation::Store;
+        let store = matches!(
+            op,
+            InlineMemory::Scalar(ScalarMemory {
+                operation: MemoryOperation::Store,
+                ..
+            }) | InlineMemory::Pair(PairMemory {
+                operation: MemoryOperation::Store,
+                ..
+            })
+        );
         let (page_slot, ptr_slot) = if store {
             (frame::INLINE_WRITE_VA, frame::INLINE_WRITE_PTR)
         } else {
@@ -1006,28 +1079,47 @@ impl Emitter {
         } else {
             rn
         };
-        let bytes = offset.bytes() as u32;
-        let base_reg = if bytes >= 4096 {
-            w.push(encode::add_imm(address, base_reg, bytes >> 12) | (1 << 22));
+        let magnitude = offset.unsigned_abs();
+        if magnitude >= 1 << 24 {
+            return Err(TranslateError::Encoding(i.word));
+        }
+        let magnitude = magnitude as u32;
+        let step_by = |negative: bool, rd, rn, imm12| {
+            if negative {
+                encode::sub_imm(rd, rn, imm12)
+            } else {
+                encode::add_imm(rd, rn, imm12)
+            }
+        };
+        let step = |rd, rn, imm12| step_by(offset < 0, rd, rn, imm12);
+        let base_reg = if magnitude >= 4096 {
+            w.push(step(address, base_reg, magnitude >> 12) | (1 << 22));
             address
         } else {
             base_reg
         };
-        w.push(encode::add_imm(address, base_reg, bytes & 4095));
+        w.push(step(address, base_reg, magnitude & 4095));
         // Compare the whole virtual page tag, preserving guest NZCV.
         w.push(encode::ldr(temp, SP, page_slot));
         w.push(encode::eor(temp, address, temp));
         w.push(encode::ubfx(temp, temp, 12, 52));
         let tag_miss = w.len();
         w.push(0);
-        // Natural alignment also proves the access fits in the borrowed page.
-        let alignment_miss = if op.size.bytes() > 1 {
-            w.push(encode::ubfx(
-                temp,
-                address,
-                0,
-                op.size.bytes().trailing_zeros(),
-            ));
+        // Natural element alignment; for a single element it also proves the
+        // access fits in the borrowed page.
+        let alignment_miss = if element > 1 {
+            w.push(encode::ubfx(temp, address, 0, element.trailing_zeros()));
+            let site = w.len();
+            w.push(0);
+            Some(site)
+        } else {
+            None
+        };
+        // A pair spans two elements: its last byte must stay on the page.
+        let span_miss = if span > element {
+            w.push(encode::ubfx(temp, address, 0, 12));
+            w.push(encode::add_imm(temp, temp, (span - 1) as u32));
+            w.push(encode::ubfx(temp, temp, 12, 1));
             let site = w.len();
             w.push(0);
             Some(site)
@@ -1039,15 +1131,37 @@ impl Emitter {
         w.push(0);
         w.push(encode::ubfx(address, address, 0, 12));
         w.push(encode::add(address, temp, address));
-        // Reuse the admitted unsigned-offset opcode with the translated base
-        // and immediate zero. Width and Rt (including ZR) remain unchanged.
-        w.push((i.word & !0x003f_ffe0) | (address << 5));
+        // Reuse the admitted opcode with the translated base and immediate
+        // zero. Width, Rt and Rt2 (including ZR) remain unchanged.
+        // A pair's writeback forms keep their opcode in bits 24:23; the host
+        // runs the signed-offset form (`0b10`) and writes the base back below.
+        w.push(match op {
+            InlineMemory::Scalar(_) => (i.word & !0x003f_ffe0) | (address << 5),
+            InlineMemory::Pair(_) => (i.word & !0x01bf_83e0) | (0b10 << 23) | (address << 5),
+        });
+        // Writeback happens only once the access completed: the base is the
+        // guest's own register (never a scratch or a transfer register), or
+        // the guest SP in the frame.
+        if let Some(delta) = writeback {
+            let negative = delta < 0;
+            let delta = delta.unsigned_abs();
+            if delta >= 4096 {
+                return Err(TranslateError::Encoding(i.word));
+            }
+            if rn == SP {
+                w.push(encode::ldr(temp, SP, frame::GUEST_SP));
+                w.push(step_by(negative, temp, temp, delta));
+                w.push(encode::str(temp, SP, frame::GUEST_SP));
+            } else {
+                w.push(step_by(negative, rn, rn, delta));
+            }
+        }
         w.push(encode::ldp(address, temp, SP, frame::SCRATCH as i32));
         let skip = w.len();
         w.push(0);
         let slow = w.len();
         w[tag_miss] = encode::cbz(temp, true, slow - tag_miss);
-        if let Some(site) = alignment_miss {
+        for site in [alignment_miss, span_miss].into_iter().flatten() {
             w[site] = encode::cbz(temp, true, slow - site);
         }
         w[ptr_miss] = encode::cbz(temp, false, slow - ptr_miss);
@@ -1179,4 +1293,86 @@ pub(crate) fn emit_block_for_run(
         linked_entry,
         simd,
     })
+}
+
+#[cfg(test)]
+mod inline_pair_tests {
+    //! Which register pairs run inline (#3787). Everything refused here
+    //! stays on the pair handler, which implements every architectural case.
+    use super::*;
+
+    fn admitted(word: u32) -> bool {
+        inline_op(&GuestInstruction::decode_at_level(
+            ProgramCounter(0x1000),
+            word,
+            ExceptionLevel::El1,
+        ))
+        .is_some()
+    }
+
+    #[test]
+    fn integer_pairs_at_an_offset_or_with_writeback_run_inline() {
+        for (word, text) in [
+            (0xa9bf_7bfd, "stp x29, x30, [sp, #-16]!"),
+            (0xa8c1_7bfd, "ldp x29, x30, [sp], #16"),
+            (0xa941_0801, "ldp x1, x2, [x0, #16]"),
+            (0xa941_0400, "ldp x0, x1, [x0, #16]"),
+            (0x293f_10a3, "stp w3, w4, [x5, #-8]"),
+            (0xa900_0020, "stp x0, x0, [x1]"),
+        ] {
+            assert!(admitted(word), "{text} ({word:#010x}) must run inline");
+        }
+    }
+
+    #[test]
+    fn signed_vector_non_temporal_and_unpredictable_pairs_stay_on_the_handler() {
+        for (word, text) in [
+            (0xa940_0401, "ldp x1, x1, [x0]: one register loaded twice"),
+            (
+                0xa8c1_0400,
+                "ldp x0, x1, [x0], #16: writeback into a transfer register",
+            ),
+            (0x6940_0801, "ldpsw x1, x2, [x0]: sign-extending"),
+            (0xa840_0801, "ldnp x1, x2, [x0]: non-temporal"),
+            (0xad40_0400, "ldp q0, q1, [x0]: SIMD"),
+        ] {
+            assert!(
+                !admitted(word),
+                "{text} ({word:#010x}) must stay on the handler"
+            );
+        }
+    }
+
+    /// The host runs the signed-offset form at the translated base with
+    /// immediate zero, whatever the guest's index mode, and writes a
+    /// pre-index SP back through the frame only after the access.
+    #[test]
+    fn a_pre_index_sp_pair_runs_as_an_offset_pair_and_writes_sp_back() {
+        let block = split_block_for_run(
+            ProgramCounter(0x1000),
+            BlockLimits::default(),
+            ExceptionLevel::El1,
+            true,
+            |pc| (pc.0 == 0x1000).then_some(0xa9bf_7bfd),
+        );
+        assert_eq!(block.instructions().len(), 1);
+        let translated = emit_block_for_run(&block, false).unwrap();
+        let words = translated.words();
+        let pair = words
+            .iter()
+            .position(|w| w & 0xffc0_7c1f == 0xa900_781d)
+            .expect("host stp x29, x30, [xN]");
+        assert_eq!(words[pair] & 0x003f_8000, 0, "immediate zero");
+        let sp_stores: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| *w & !0x1f == encode::str(0, SP, frame::GUEST_SP))
+            .map(|(k, _)| k)
+            .collect();
+        assert!(!sp_stores.is_empty(), "SP is written back");
+        assert!(
+            sp_stores.iter().all(|&k| k > pair),
+            "SP is written back only after the access: {sp_stores:?} vs {pair}"
+        );
+    }
 }

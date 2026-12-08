@@ -236,5 +236,7 @@ fn soft_run_anonymous_first_touch_costs_a_bounded_count_per_fault() {
 /// exit may differ.
 const FIRST_TOUCH_PAGES_TRANSLATION_SLACK: u64 = 8;
 
-/// Host launches one first touch may take.
-const FIRST_TOUCH_DISPATCH_BUDGET: u64 = 4096;
+/// Host launches one first touch may take. The EL1 frame-grant path retires
+/// ~14.5k instructions per fault; with register pairs exiting to their
+/// handler it took 4358 launches, with them inline 3249 (#3787).
+const FIRST_TOUCH_DISPATCH_BUDGET: u64 = 3500;
