@@ -2977,6 +2977,28 @@ impl<'a, M: Clone, C: ProcessContext> Clone for NativeOwnerMember<'a, M, C> {
     }
 }
 
+/// One signal admitted to a registered member (#3821 shares this with
+/// external ingress).
+struct MemberSignal {
+    signal: carrick_signal_core::policy::Signal,
+    info: Option<carrick_syscall_abi::LinuxSiginfo>,
+    /// Thread-directed rather than process-directed.
+    thread_scope: bool,
+    /// The observing member claimed the wait this signal interrupts.
+    claimed_by_member: bool,
+    /// A host fault is never init-protected.
+    host_fault: bool,
+}
+
+/// The wake work an admitted signal owes once the guards are dropped.
+struct AdmittedSignal<'a, M: Clone, C: ProcessContext> {
+    runtime: Arc<NativeProcessRuntime<'a, M, C>>,
+    record: RecordRef,
+    interrupt: bool,
+    ipc_channels: Vec<Arc<WaitChannel>>,
+    channel: Option<Arc<WaitChannel>>,
+}
+
 struct NativeRegistryState<'a, M: Clone, C: ProcessContext> {
     members: BTreeMap<NativeExecutionKey, NativeOwnerMember<'a, M, C>>,
     groups: BTreeMap<NativeGroupKey, (Arc<NativeProcessRuntime<'a, M, C>>, TaskKey)>,
@@ -3769,10 +3791,6 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         if !resources.page.gate().serves_ring() || resources.address != member.address {
             return Ok(false);
         }
-        let signals = resources.signals().clone();
-        let channel = resources.channel.clone();
-        let wake_record = member.record;
-        let service_runtime = member.runtime.clone();
         let info = match event.source() {
             carrick_el1_abi::ExternalSignalSource::IntervalTimer => Some(
                 carrick_syscall_abi::LinuxSiginfo::kernel(event.signal().number()),
@@ -3790,33 +3808,65 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             | carrick_el1_abi::ExternalSignalSource::HostFault
             | carrick_el1_abi::ExternalSignalSource::InZoneIpc => None,
         };
+        let Some(admitted) = Self::enqueue_member_signal(
+            &graph,
+            member,
+            MemberSignal {
+                signal: event.signal(),
+                info,
+                thread_scope: event.scope() == carrick_el1_abi::ExternalSignalScope::Thread,
+                claimed_by_member,
+                host_fault: event.source() == carrick_el1_abi::ExternalSignalSource::HostFault,
+            },
+        )?
+        else {
+            return Ok(false);
+        };
+        drop(graph);
+        drop(state);
+        Self::publish_admitted_signal(admitted, zone, publishing_slot, service)?;
+        Ok(true)
+    }
+
+    /// Enqueue one signal for `member`'s process (or thread), under the
+    /// registry and graph guards the caller holds, so a recycled member can
+    /// never receive it. `None`: the init process's default action protects
+    /// it. The wake work the enqueue owes is returned for
+    /// [`Self::publish_admitted_signal`] once both guards are dropped.
+    fn enqueue_member_signal(
+        graph: &Graph<'a, M, C>,
+        member: &NativeOwnerMember<'a, M, C>,
+        admitted: MemberSignal,
+    ) -> Result<Option<AdmittedSignal<'a, M, C>>, NativeProcessError> {
+        let row = graph
+            .owner
+            .task(member.process)
+            .map_err(|_| NativeProcessError::Stale)?;
+        let resources = row.native().resources();
+        let signals = resources.signals().clone();
+        let channel = resources.channel.clone();
+        let signal = admitted.signal;
         let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
             carrick_signal_core::SignalSet::from_bits(member.control.blocked().0),
         );
-        let action = signals.action(event.signal());
+        let action = signals.action(signal);
         if row.metadata().namespace_pid == 1
-            && !blocked.contains(event.signal())
+            && !blocked.contains(signal)
             && action.disposition == carrick_signal_core::policy::Disposition::Default
-            && event.source() != carrick_el1_abi::ExternalSignalSource::HostFault
-            && carrick_signal_core::policy::is_init_protected_default_signal(
-                event.signal().number(),
-            )
+            && !admitted.host_fault
+            && carrick_signal_core::policy::is_init_protected_default_signal(signal.number())
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let reserve_for_claimed_member = claimed_by_member
-            && !blocked.contains(event.signal())
-            && carrick_signal_core::policy::action_interrupts_wait(event.signal(), action);
-        match event.scope() {
-            carrick_el1_abi::ExternalSignalScope::Process if !reserve_for_claimed_member => {
-                signals
-                    .enqueue(member.process, event.signal(), info)
-                    .map_err(|_| NativeProcessError::Stale)?;
-            }
-            carrick_el1_abi::ExternalSignalScope::Process
-            | carrick_el1_abi::ExternalSignalScope::Thread => {
-                signals.enqueue_thread(member.record, event.signal(), info);
-            }
+        let reserve_for_claimed_member = admitted.claimed_by_member
+            && !blocked.contains(signal)
+            && carrick_signal_core::policy::action_interrupts_wait(signal, action);
+        if admitted.thread_scope || reserve_for_claimed_member {
+            signals.enqueue_thread(member.record, signal, admitted.info);
+        } else {
+            signals
+                .enqueue(member.process, signal, admitted.info)
+                .map_err(|_| NativeProcessError::Stale)?;
         }
         let interrupt = signals.has_deliverable_with_init(
             member.record,
@@ -3828,9 +3878,24 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         } else {
             Vec::new()
         };
-        drop(graph);
-        drop(state);
-        for channel in ipc_channels {
+        Ok(Some(AdmittedSignal {
+            runtime: member.runtime.clone(),
+            record: member.record,
+            interrupt,
+            ipc_channels,
+            channel,
+        }))
+    }
+
+    /// The wake work of one admitted signal, with no registry or graph guard
+    /// held: its IPC waits, the chosen member's wait, the process channel.
+    fn publish_admitted_signal<S: NativeProcessService<'a, C, Mm = M>>(
+        admitted: AdmittedSignal<'a, M, C>,
+        zone: &'a ZoneTables<C>,
+        publishing_slot: SlotId,
+        service: &mut S,
+    ) -> Result<(), NativeProcessError> {
+        for channel in admitted.ipc_channels {
             publish_signal_channel(
                 zone,
                 publishing_slot,
@@ -3840,18 +3905,18 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 None,
             )?;
         }
-        if interrupt {
+        if admitted.interrupt {
             interrupt_member_wait(
-                &service_runtime,
+                &admitted.runtime,
                 zone,
                 publishing_slot,
                 service,
-                wake_record,
+                admitted.record,
                 #[cfg(test)]
                 None,
             )?;
         }
-        if let Some(channel) = channel {
+        if let Some(channel) = admitted.channel {
             publish_signal_channel(
                 zone,
                 publishing_slot,
@@ -3861,7 +3926,97 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 None,
             )?;
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Raise SIGALRM for every process on `zone` whose in-ring `ITIMER_REAL`
+    /// is due, once a timer expiry claimed the carrier's process alarm
+    /// (#3821). This is what delivers the alarm on time to a process whose
+    /// members all run user code or wait outside a signal wait (`read`,
+    /// `futex`, `epoll_wait`, `wait4`, ...): the vCPU whose timer fired drains
+    /// it here, at its next ingress drain. Each expiry and reload commits
+    /// under the process graph's lock, as a member's own signal-wait
+    /// decision commits it, so one due point raises one SIGALRM. Every timer
+    /// still armed is republished, so the zone word stays the earliest.
+    /// The signal is process-directed and goes to a member that does not
+    /// block it, as an external interval-timer event does.
+    pub fn serve_process_alarms<S: NativeProcessService<'a, C, Mm = M>>(
+        &self,
+        zone: &'a ZoneTables<C>,
+        publishing_slot: SlotId,
+        service: &mut S,
+    ) -> Result<usize, NativeProcessError> {
+        if !zone.take_process_alarm() {
+            return Ok(0);
+        }
+        let now = service
+            .signal_now()
+            .map_err(|_| NativeProcessError::Stale)?
+            .raw();
+        let alarm = carrick_signal_core::policy::Signal::ALRM;
+        let carrier = core::ptr::from_ref(zone).addr();
+        let mut owed = Vec::new();
+        let state = self.state.lock();
+        for (&(member_carrier, process), (_, keys)) in &state.by_process {
+            if member_carrier != carrier {
+                continue;
+            }
+            let mut fallback = None;
+            let mut chosen = None;
+            for member in keys.iter().filter_map(|key| state.members.get(key)) {
+                fallback.get_or_insert(member);
+                let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
+                    carrick_signal_core::SignalSet::from_bits(member.control.blocked().0),
+                );
+                if !blocked.contains(alarm) {
+                    chosen = Some(member);
+                    break;
+                }
+            }
+            let Some(member) = chosen.or(fallback) else {
+                continue;
+            };
+            let mut graph = member.runtime.graph.lock();
+            let Ok(row) = graph.owner.task_mut(process) else {
+                continue;
+            };
+            let resources = row.native_mut().resources_mut();
+            let Some(timer) = resources.real_timer else {
+                continue;
+            };
+            if now < timer.due {
+                zone.publish_process_alarm(timer.due);
+                continue;
+            }
+            if !resources.page.gate().serves_ring() || resources.address != member.address {
+                // Not served in ring at this address now: its next ring
+                // entry's own decision raises it.
+                continue;
+            }
+            resources.real_timer = timer.after_expiry(now);
+            if let Some(next) = resources.real_timer {
+                zone.publish_process_alarm(next.due);
+            }
+            if let Some(admitted) = Self::enqueue_member_signal(
+                &graph,
+                member,
+                MemberSignal {
+                    signal: alarm,
+                    info: Some(carrick_syscall_abi::LinuxSiginfo::kernel(alarm.number())),
+                    thread_scope: false,
+                    claimed_by_member: false,
+                    host_fault: false,
+                },
+            )? {
+                owed.push(admitted);
+            }
+        }
+        drop(state);
+        let raised = owed.len();
+        for admitted in owed {
+            Self::publish_admitted_signal(admitted, zone, publishing_slot, service)?;
+        }
+        Ok(raised)
     }
 
     /// Drain the one shared transport at a guest boundary. Every published
@@ -3888,6 +4043,8 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         if drained && queue.backpressure_waiting() {
             service.request_ingress_producer_boundary();
         }
+        // A claimed process alarm is ingress the carrier raised itself.
+        admitted += self.serve_process_alarms(zone, publishing_slot, service)?;
         Ok(admitted)
     }
 
@@ -7705,6 +7862,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(false);
             }
             resources.real_timer = timer.after_expiry(now);
+            if let Some(next) = resources.real_timer {
+                self.source.zone.publish_process_alarm(next.due);
+            }
             pid
         };
         let alarm = carrick_signal_core::policy::Signal::ALRM.number();
@@ -7734,7 +7894,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         self.fire_due_real_timer()?;
         let now = self.service.signal_now()?.raw();
         let frequency = self.service.signal_frequency()?.raw().get();
-        let (old, channel) = {
+        let (old, channel, due) = {
             let mut graph = self.runtime.graph.lock();
             let resources = graph
                 .owner
@@ -7756,9 +7916,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 interval_ticks: nanos_to_ticks(new.interval_ns, frequency),
                 interval_ns: new.interval_ns,
             });
-            let armed = resources.real_timer.is_some();
-            (old, armed.then(|| resources.channel.clone()).flatten())
+            let due = resources.real_timer.map(|timer| timer.due);
+            (old, due.and(resources.channel.clone()), due)
         };
+        if let Some(due) = due {
+            // #3821: the due point is a real deadline. The zone word puts it
+            // in every vCPU's next hardware arm; this vCPU arms it now, so a
+            // member that keeps running here is preempted at it.
+            self.source.zone.publish_process_alarm(due);
+            self.service
+                .arm_signal_timer(carrick_guest_arch::Deadline(
+                    carrick_guest_arch::CounterTick::new(due),
+                ))?;
+        }
         if let Some(channel) = channel {
             self.publish_channel(&channel)?;
         }
