@@ -218,6 +218,8 @@ mod soft_pool;
 mod soft_smp;
 #[cfg(test)]
 mod toy;
+#[cfg(test)]
+mod vfork_loan;
 
 /// How one step of a protocol ended.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
