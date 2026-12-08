@@ -363,15 +363,13 @@ fn lint_source_reports_later_checks_after_a_ratchet_failure() {
     assert!(!failed.status.success());
     let stdout = String::from_utf8_lossy(&failed.stdout);
     assert!(
-        stdout.contains("lint-source: SKIPPED: CARRICK_AUTHORITY_BASE, CARRICK_PROBE_COVERAGE_BASE unset"),
+        stdout.contains(
+            "lint-source: SKIPPED: CARRICK_AUTHORITY_BASE, CARRICK_PROBE_COVERAGE_BASE unset"
+        ),
         "stdout: {stdout}"
     );
-    let verdicts: Vec<_> = stdout
-        .lines()
-        .filter(|line| line.starts_with("lint-source: "))
-        .collect();
     assert_eq!(
-        verdicts,
+        lint_verdicts(&stdout),
         [
             "lint-source: workflow-patches: ok",
             "lint-source: terminal-custody: FAIL",
