@@ -53,13 +53,14 @@ use carrick_kernel::kernel::objects::{
 use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, SubmissionAuthority};
 
 use super::carrier::forward::{
-    ForwardAuthority, ForwardAuthorityRefusal, ForwardClass, ForwardDecision, ForwardDisposition,
-    ForwardRequest, ForwardStats, HostContextCrossing, ResumeEffect, RetainedForwardSlot,
-    RootBinding, StoppedSubject, block_forward, route_resume_effects, settle_dispatched,
+    ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding, ForwardClass, ForwardDecision,
+    ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats,
+    HostContextCrossing, RetainedForwardSlot, RootBinding, StoppedSubject, block_bound_forward,
+    resume_retained_forward, settle_dispatched,
 };
 use super::carrier::{
     CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
-    Lane, LoadedStop, restart_interrupted, resume_blocked_lease,
+    Lane, LoadedStop,
 };
 use crate::vcpu_loop::executor::{
     ExecBindingReplacement, ExecBindingTransition, ExecSuccessorCustody, PersistentTaskBinding,
@@ -77,12 +78,11 @@ use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::{
     DispatchOutcome, FdWaitCompletion, StdioReadiness, SyscallDispatcher, SyscallRequest, WaitFds,
 };
-use carrick_kernel::kernel::continuation::fold_continuation_completion;
 use carrick_x86::arch_context::X86ArchContext;
 use carrick_x86_cpl0_host::carrier_cpu::{CarrierCpuIo, CarrierRunExit, StoppedTaskExit};
 use carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo;
 use carrick_x86_cpl0_host::cpl0_boot::{
-    ForwardSubject, KernelStackSnapshot, PhysicalProcessExit, ProductionCpuFactory,
+    ForwardSubject, ForwardVenue, KernelStackSnapshot, PhysicalProcessExit, ProductionCpuFactory,
     ProductionCpuLease, ProductionForwardFrame,
 };
 
@@ -308,24 +308,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             sig_mask: request.sig_mask,
             completion: FdWaitCompletion::Fd { on_timeout: 0 },
         })
-    }
-
-    fn block_forward(
-        binding: &Arc<Cpl0TaskBinding>,
-        submission: &mut ExecutorSubmissionContext<'_>,
-        request: Cpl0ForwardRequest,
-        outcome: DispatchOutcome,
-        frame: Option<ProductionForwardFrame>,
-    ) -> Result<ExecutorExit, TrapError> {
-        block_forward(
-            &binding.fresh_context()?,
-            binding.futex(),
-            &binding.retained,
-            submission,
-            request,
-            outcome,
-            frame,
-        )
     }
 
     #[cfg(feature = "carrier-pool-test-control")]
@@ -728,7 +710,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 let submission = submission.ok_or_else(|| {
                     TrapError::Hypervisor(ForwardAuthorityRefusal::BlockingWait.to_string())
                 })?;
-                return Self::block_forward(binding, submission, request, *outcome, Some(token));
+                return block_bound_forward::<ProductionCpuLease<M, Mem>, _>(
+                    binding.as_ref(),
+                    submission,
+                    request,
+                    *outcome,
+                    Some(token),
+                );
             }
             Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(value)) => {
                 lane.seat_mut().complete_forward(task, token, value)?
@@ -905,6 +893,47 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> IsaTaskBinding<ProductionCpuLease<M,
     }
 }
 
+impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ForwardSeat for ProductionCpuLease<M, Mem> {
+    type Frame = ProductionForwardFrame;
+    type Venue<'a> = ForwardVenue<'a, M, Mem>;
+
+    fn complete_forward(
+        &mut self,
+        task: TaskIdentity,
+        frame: ProductionForwardFrame,
+        value: i64,
+    ) -> Result<(), TrapError> {
+        ProductionCpuLease::complete_forward(self, task, frame, value)
+    }
+
+    fn with_retained_forward<R>(
+        &mut self,
+        task: TaskIdentity,
+        frame: &ProductionForwardFrame,
+        service: impl FnOnce(&mut ForwardVenue<'_, M, Mem>) -> Result<R, TrapError>,
+    ) -> Result<R, TrapError> {
+        ProductionCpuLease::with_retained_forward(self, task, frame, service)
+    }
+}
+
+impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ForwardBinding<ProductionCpuLease<M, Mem>>
+    for Cpl0TaskBinding
+{
+    type Readiness = HostReadinessRequest;
+
+    fn retained(&self) -> &RetainedForwardSlot<ProductionForwardFrame, HostReadinessRequest> {
+        &self.retained
+    }
+
+    fn futex(&self) -> &Arc<carrick_thread::thread::FutexTable> {
+        Cpl0TaskBinding::futex(self)
+    }
+
+    fn fresh_context(&self) -> Result<KernelContext, TrapError> {
+        Cpl0TaskBinding::fresh_context(self)
+    }
+}
+
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
     IsaExitService<ProductionCpuLease<M, Mem>, Cpl0TaskBinding> for Cpl0ExitService<M, Mem>
 {
@@ -985,80 +1014,25 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         task: TaskIdentity,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
-        let retained = binding.retained.take()?;
-        let context = binding.fresh_context()?;
-        let mut result = resume_blocked_lease(submission, &context)?;
-        let restart = match route_resume_effects(result.take_resume_effects()) {
-            ResumeEffect::Continue(restart) => restart,
-            ResumeEffect::Refuse(errno) => {
-                lane.seat_mut()
-                    .complete_forward(task, retained.frame, errno.guest_retval())?;
-                return lane.loaded_syscall_boundary();
-            }
+        let host = ForwardHost {
+            dispatcher: &self.dispatcher,
+            reporter: &self.reporter,
         };
-        restart_interrupted(&mut result.completion, restart);
-        let mut dispatcher = self
-            .dispatcher
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("KVM dispatcher poisoned".into()))?;
-        let current_mm = submission
-            .execution_lease_mut()?
-            .task_state_authority()
-            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-        let outcome = lane
-            .seat_mut()
-            .with_retained_forward(task, &retained.frame, |venue| {
-                let folded = fold_continuation_completion(
-                    result.completion,
-                    &dispatcher,
-                    &context,
-                    venue,
-                    current_mm,
-                )
-                .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-                match folded {
-                    Some(outcome) => Ok(outcome),
-                    None if let ForwardRequest::HostReadiness(readiness) = retained.request => {
-                        match sample_host_readiness(venue, &readiness, &self.bound_host_fds)? {
-                            HostReadinessStep::Ready(value) => {
-                                Ok(DispatchOutcome::Returned { value })
-                            }
-                            HostReadinessStep::Wait(fds) => {
-                                Ok(Self::host_readiness_wait(readiness, fds)
-                                    .unwrap_or(DispatchOutcome::Returned { value: 0 }))
-                            }
-                        }
-                    }
-                    None => dispatcher
-                        .dispatch(
-                            &context,
-                            retained.request.syscall().ok_or_else(|| {
-                                TrapError::Hypervisor("readiness request lacks its owner".into())
-                            })?,
-                            venue,
-                            &self.reporter,
-                        )
-                        .map_err(|error| TrapError::Hypervisor(error.to_string())),
-                }
-            })?;
-        drop(dispatcher);
-        match outcome {
-            DispatchOutcome::Returned { value } => {
-                lane.seat_mut()
-                    .complete_forward(task, retained.frame, value)?;
-                lane.loaded_syscall_boundary()
-            }
-            DispatchOutcome::Errno { errno } => {
-                lane.seat_mut()
-                    .complete_forward(task, retained.frame, errno.guest_retval())?;
-                lane.loaded_syscall_boundary()
-            }
-            other => {
-                let request = retained.request;
-                binding.retained.retain(retained)?;
-                Self::block_forward(binding, submission, request, other, None)
-            }
-        }
+        let bound_host_fds = &self.bound_host_fds;
+        // The x86 readiness hook: a host readiness crossing whose fold left
+        // it open is sampled again against the run's bound host fds.
+        resume_retained_forward(
+            lane,
+            binding.as_ref(),
+            task,
+            host,
+            submission,
+            |venue, readiness| match sample_host_readiness(venue, &readiness, bound_host_fds)? {
+                HostReadinessStep::Ready(value) => Ok(DispatchOutcome::Returned { value }),
+                HostReadinessStep::Wait(fds) => Ok(Self::host_readiness_wait(readiness, fds)
+                    .unwrap_or(DispatchOutcome::Returned { value: 0 })),
+            },
+        )
     }
 
     fn signal_pending_at_entry(&self, _lane: &Cpl0Lane<M, Mem>, ingress: &Cpl0Ingress) -> bool {
@@ -1549,6 +1523,7 @@ impl TaskBindingResolver<Cpl0TaskBinding> for Cpl0TaskBindingDirectory {
 mod tests {
     use super::*;
     use crate::vcpu_loop::executor::binding::ExecutionLeaseAuthoritySlot;
+    use crate::vcpu_loop::executor::carrier::forward::block_forward;
     use carrick_abi::{SigSet, WaitSigMask};
     use carrick_hal::ThreadId;
     use carrick_hal::guest_arch_binding::{
@@ -1750,10 +1725,10 @@ mod tests {
         };
         let request = ForwardRequest::Syscall(SyscallRequest::new(72, SyscallArgs::new([0; 6])));
 
-        let exit = Cpl0ExitService::<
-            carrick_vmm_kvm::carrier_cpu::KvmCpuIo,
-            carrick_vmm_kvm::KvmVm,
-        >::block_forward(&binding, &mut submission, request, outcome, None)
+        let exit = block_bound_forward::<
+            ProductionCpuLease<carrick_vmm_kvm::carrier_cpu::KvmCpuIo, carrick_vmm_kvm::KvmVm>,
+            _,
+        >(binding.as_ref(), &mut submission, request, outcome, None)
         .expect("block_forward");
 
         let ExecutorExit::BlockedContinuation { continuation, .. } = exit else {
@@ -1937,10 +1912,10 @@ mod tests {
             sig_mask: WaitSigMask::Replace(sigmask),
         });
 
-        let exit = Cpl0ExitService::<
-            carrick_vmm_kvm::carrier_cpu::KvmCpuIo,
-            carrick_vmm_kvm::KvmVm,
-        >::block_forward(&binding, &mut submission, request, outcome, None)
+        let exit = block_bound_forward::<
+            ProductionCpuLease<carrick_vmm_kvm::carrier_cpu::KvmCpuIo, carrick_vmm_kvm::KvmVm>,
+            _,
+        >(binding.as_ref(), &mut submission, request, outcome, None)
         .expect("block_forward");
 
         let ExecutorExit::BlockedContinuation { continuation, .. } = exit else {

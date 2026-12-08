@@ -11,7 +11,9 @@
 //!   now, ends the process, parks on the bound task's own lease, or is a
 //!   typed refusal ([`ForwardAuthorityRefusal`]);
 //! - the frame a parked task keeps while its continuation waits
-//!   ([`RetainedForwardSlot`], [`block_forward`]);
+//!   ([`RetainedForwardSlot`], [`block_forward`]), and how that task's
+//!   resume completes, re-dispatches or parks it again
+//!   ([`resume_retained_forward`], over a [`ForwardSeat`]);
 //! - what a resumed continuation's effects mean ([`route_resume_effects`]);
 //! - the run root binding every executor's idle lane serves ([`RootBinding`]).
 //!
@@ -21,14 +23,20 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use carrick_guest_mem::CurrentMmMemory;
 use carrick_hal::TrapError;
-use carrick_kernel::dispatch::{DispatchOutcome, SyscallRequest};
+use carrick_kernel::compat::CompatReporter;
+use carrick_kernel::dispatch::{DispatchOutcome, SyscallDispatcher, SyscallRequest};
 use carrick_kernel::kernel::KernelContext;
 use carrick_kernel::kernel::continuation::{
     BlockedContinuationRequest, ContinuationResumeEffects, RestartDecision,
+    fold_continuation_completion,
 };
 
-use super::block_on_continuation;
+use super::{
+    CarrierSeat, IsaTaskBinding, Lane, block_on_continuation, restart_interrupted,
+    resume_blocked_lease,
+};
 use crate::vcpu_loop::executor::{ExecutorExit, ExecutorSubmissionContext};
 
 #[cfg(test)]
@@ -369,6 +377,155 @@ pub(crate) fn block_forward<F, H: Copy>(
         retained.retain(RetainedForward { frame, request })?;
     }
     Ok(blocked)
+}
+
+/// A seat that keeps a stopped task's forward frame while its continuation
+/// waits (#3631 step 2b). The frame token and the venue it opens are seat
+/// mechanics; what a resumed forward does with them is
+/// [`resume_retained_forward`].
+pub(crate) trait ForwardSeat: CarrierSeat {
+    /// The token of one stopped forward: x86 the CPL0 forward frame.
+    type Frame;
+    /// The stopped task's memory while its retained forward is served.
+    type Venue<'a>: CurrentMmMemory;
+
+    /// Complete the forward `frame` of `task` with `value`; the token is
+    /// consumed and the task resumes from it at its next entry.
+    fn complete_forward(
+        &mut self,
+        task: Self::TaskId,
+        frame: Self::Frame,
+        value: i64,
+    ) -> Result<(), TrapError>;
+
+    /// Serve `task`'s retained `frame` in its venue once the task holds a
+    /// CPU again. The frame stays the task's until [`Self::complete_forward`].
+    fn with_retained_forward<R>(
+        &mut self,
+        task: Self::TaskId,
+        frame: &Self::Frame,
+        service: impl FnOnce(&mut Self::Venue<'_>) -> Result<R, TrapError>,
+    ) -> Result<R, TrapError>;
+}
+
+/// A task binding whose forwards park on its own lease: the slot that keeps
+/// the parked frame, the task's futex table and its kernel context.
+pub(crate) trait ForwardBinding<S: ForwardSeat>: IsaTaskBinding<S> {
+    /// The ISA's host readiness request a parked forward may resume as.
+    type Readiness: Copy;
+
+    fn retained(&self) -> &RetainedForwardSlot<S::Frame, Self::Readiness>;
+
+    fn futex(&self) -> &Arc<carrick_thread::thread::FutexTable>;
+
+    /// The task's kernel context, captured now from its binding.
+    fn fresh_context(&self) -> Result<KernelContext, TrapError>;
+}
+
+/// The host side a forward is dispatched against.
+#[derive(Clone, Copy)]
+pub(crate) struct ForwardHost<'a> {
+    pub(crate) dispatcher: &'a Mutex<SyscallDispatcher>,
+    pub(crate) reporter: &'a CompatReporter,
+}
+
+/// Park `binding`'s task on `outcome`, keyed on its own lease in
+/// `submission`; see [`block_forward`].
+pub(crate) fn block_bound_forward<S: ForwardSeat, B: ForwardBinding<S>>(
+    binding: &B,
+    submission: &mut ExecutorSubmissionContext<'_>,
+    request: ForwardRequest<B::Readiness>,
+    outcome: DispatchOutcome,
+    frame: Option<S::Frame>,
+) -> Result<ExecutorExit, TrapError> {
+    block_forward(
+        &binding.fresh_context()?,
+        binding.futex(),
+        binding.retained(),
+        submission,
+        request,
+        outcome,
+        frame,
+    )
+}
+
+/// Resume the loaded `task`'s parked forward on its ready continuation.
+///
+/// The continuation's effects either refuse the call or let it continue (an
+/// interrupted call its signal restarts is dispatched again). The completion
+/// folds under the retained frame's venue; a fold that leaves the call open
+/// re-dispatches its syscall, or hands a host readiness request to the ISA's
+/// `readiness` hook to sample again. A result completes the stopped frame;
+/// anything else parks the task again on the same retained frame.
+pub(crate) fn resume_retained_forward<S, B>(
+    lane: &mut Lane<S, B>,
+    binding: &B,
+    task: S::TaskId,
+    host: ForwardHost<'_>,
+    submission: &mut ExecutorSubmissionContext<'_>,
+    readiness: impl FnOnce(&mut S::Venue<'_>, B::Readiness) -> Result<DispatchOutcome, TrapError>,
+) -> Result<ExecutorExit, TrapError>
+where
+    S: ForwardSeat,
+    B: ForwardBinding<S>,
+{
+    let retained = binding.retained().take()?;
+    let context = binding.fresh_context()?;
+    let mut result = resume_blocked_lease(submission, &context)?;
+    let restart = match route_resume_effects(result.take_resume_effects()) {
+        ResumeEffect::Continue(restart) => restart,
+        ResumeEffect::Refuse(errno) => {
+            lane.seat_mut()
+                .complete_forward(task, retained.frame, errno.guest_retval())?;
+            return lane.loaded_syscall_boundary();
+        }
+    };
+    restart_interrupted(&mut result.completion, restart);
+    let mut dispatcher = host
+        .dispatcher
+        .lock()
+        .map_err(|_| TrapError::Hypervisor("carrier dispatcher poisoned".into()))?;
+    let current_mm = submission
+        .execution_lease_mut()?
+        .task_state_authority()
+        .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+    let request = retained.request;
+    let outcome = lane
+        .seat_mut()
+        .with_retained_forward(task, &retained.frame, |venue| {
+            let folded = fold_continuation_completion(
+                result.completion,
+                &dispatcher,
+                &context,
+                venue,
+                current_mm,
+            )
+            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+            match (folded, request) {
+                (Some(outcome), _) => Ok(outcome),
+                (None, ForwardRequest::HostReadiness(request)) => readiness(venue, request),
+                (None, ForwardRequest::Syscall(request)) => dispatcher
+                    .dispatch(&context, request, venue, host.reporter)
+                    .map_err(|error| TrapError::Hypervisor(error.to_string())),
+            }
+        })?;
+    drop(dispatcher);
+    match outcome {
+        DispatchOutcome::Returned { value } => {
+            lane.seat_mut()
+                .complete_forward(task, retained.frame, value)?;
+            lane.loaded_syscall_boundary()
+        }
+        DispatchOutcome::Errno { errno } => {
+            lane.seat_mut()
+                .complete_forward(task, retained.frame, errno.guest_retval())?;
+            lane.loaded_syscall_boundary()
+        }
+        other => {
+            binding.retained().retain(retained)?;
+            block_bound_forward::<S, B>(binding, submission, request, other, None)
+        }
+    }
 }
 
 /// What a resumed continuation's effects ask of the stopped call.
