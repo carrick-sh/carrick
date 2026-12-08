@@ -603,6 +603,7 @@ dependencies = [
  "carrick-sched-core",
  "carrick-signal-core",
  "carrick-signal-linux",
+ "carrick-softcpu-aarch64-host",
  "carrick-spec",
  "carrick-syscall-abi",
  "carrick-thread",
@@ -661,6 +662,39 @@ dependencies = [
  "carrick-signal-core",
  "libc",
  "tempfile",
+]
+
+[[package]]
+name = "carrick-softcpu-aarch64"
+version = "0.1.0"
+dependencies = [
+ "carrick-abi",
+ "carrick-guest-arch",
+ "carrick-mmu-core",
+ "carrick-softmmu",
+]
+
+[[package]]
+name = "carrick-softcpu-aarch64-host"
+version = "0.1.0"
+dependencies = [
+ "carrick-aarch64",
+ "carrick-abi",
+ "carrick-core",
+ "carrick-el1-abi",
+ "carrick-fatal",
+ "carrick-guest-arch",
+ "carrick-guest-mem",
+ "carrick-hal",
+ "carrick-host-jit",
+ "carrick-kernel",
+ "carrick-mem",
+ "carrick-mmu-core",
+ "carrick-signal-linux",
+ "carrick-softcpu-aarch64",
+ "carrick-softmmu",
+ "carrick-vfs",
+ "libc",
 ]
 
 [[package]]

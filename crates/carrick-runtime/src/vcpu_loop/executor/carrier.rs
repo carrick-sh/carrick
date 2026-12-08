@@ -46,6 +46,12 @@ use super::{
 
 pub(crate) mod aarch64;
 pub(crate) mod forward;
+#[cfg(all(
+    feature = "platform-linux",
+    target_os = "linux",
+    target_arch = "aarch64"
+))]
+pub(crate) mod soft_a64;
 #[cfg(test)]
 mod tests;
 

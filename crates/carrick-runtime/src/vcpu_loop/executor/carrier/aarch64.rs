@@ -30,6 +30,17 @@ impl Aarch64LoadIdentity {
         }
     }
 
+    /// The identity of a task on a carrier whose engine owns the stage-1
+    /// tables (the soft A64 seat): there is no HVPatch stage-1 lease to
+    /// hold, so loads check the MM, its ASID generation and the image ABI,
+    /// and nothing here can begin an ASID load or publish a space.
+    pub(crate) const fn engine_owned_stage1(identity: TaskLoadIdentity) -> Self {
+        Self {
+            identity,
+            stage1_mm: None,
+        }
+    }
+
     pub(crate) fn with_stage1_mm(
         identity: TaskLoadIdentity,
         stage1_mm: Arc<Stage1MmLease>,

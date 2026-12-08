@@ -49,7 +49,9 @@ carrier-pool-test-control = []
 # The `dep:` syntax keeps the optional crates from auto-becoming implicit
 # features, so the only way to pull in carrick-vmm-hvf is via `platform-macos`.
 platform-macos = ["dep:carrick-vmm-hvf", "dep:carrick-host-bsd"]
-platform-linux = ["dep:carrick-vmm-kvm", "dep:carrick-vmm-soft", "dep:carrick-x86", "dep:carrick-x86-cpl0-host"]
+# On Linux arm64 `dep:carrick-softcpu-aarch64-host` is the soft A64 carrier
+# seat (#3631); its arch-scoped table below keeps it off x86_64 builds.
+platform-linux = ["dep:carrick-vmm-kvm", "dep:carrick-vmm-soft", "dep:carrick-x86", "dep:carrick-x86-cpl0-host", "dep:carrick-softcpu-aarch64-host"]
 # FreeBSD/bhyve backend (scaffolding; aarch64 FreeBSD host needed for L2).
 # Mirrors platform-linux.
 # Pulls in carrick-host-bsd for the FreeBSD kqueue EventMultiplexer (shared with macOS).
@@ -146,6 +148,11 @@ carrick-vfs = { path = "../carrick-vfs" }
 # nothing), this comment is the only signal — keep it.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 carrick-vmm-soft = { path = "../carrick-vmm-soft", optional = true }
+
+# The soft A64 CPU runs only on an arm64 host (its block runner executes
+# translated guest code natively), so its carrier seat is Linux-arm64 only.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+carrick-softcpu-aarch64-host = { path = "../carrick-softcpu-aarch64-host", optional = true }
 
 [target.'cfg(all(target_os = "freebsd", target_arch = "x86_64"))'.dependencies]
 carrick-vmm-bhyve = { path = "../carrick-vmm-bhyve", optional = true }
