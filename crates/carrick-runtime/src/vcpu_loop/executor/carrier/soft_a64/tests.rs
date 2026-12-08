@@ -365,8 +365,9 @@ fn soft_a64_seat_refuses_an_entry_armed_on_another_cpu() {
     );
 }
 
-/// A forward completes only as the engine's pending syscall: a frame for
-/// another call, or for a task the seat does not hold, is refused.
+/// A forward completes only as the engine's pending syscall: the seat itself
+/// refuses a frame when the engine owes no return, before the engine is
+/// asked to complete anything, and the refusal writes no X0.
 #[test]
 fn soft_a64_seat_refuses_a_forward_frame_that_is_not_pending() {
     let Bound {
@@ -388,17 +389,43 @@ fn soft_a64_seat_refuses_a_forward_frame_that_is_not_pending() {
         .expect_err("a frame with no pending syscall completed");
     assert!(
         refused.to_string().contains("not the engine's pending"),
-        "{refused}"
-    );
-    let frame = SoftA64ForwardFrame { number: 0xdd };
-    assert!(
-        seat.with_retained_forward(task, &frame, |_| Ok(()))
-            .is_err(),
-        "a retained forward was served for a frame that is not pending"
+        "the seat did not refuse a frame with no pending syscall: {refused}"
     );
     assert_eq!(
         Aarch64Vcpu::get_reg(seat.engine.vcpu_mut(), Reg::X(0)).expect("x0"),
         x0,
         "a refused completion wrote X0"
+    );
+}
+
+/// A retained forward is served only for the engine's pending syscall: the
+/// seat refuses to hand its engine to the service of a frame the engine does
+/// not owe, so the service never runs.
+#[test]
+fn soft_a64_seat_refuses_a_retained_forward_that_is_not_pending() {
+    let Bound {
+        mut seat,
+        lease,
+        state,
+        binding,
+        ..
+    } = bound(3637);
+    binding
+        .load_image(&mut seat, &lease, &state)
+        .expect("load the task");
+    let task = binding.task();
+    assert_eq!(seat.engine.last_syscall_nr(), None);
+    let frame = SoftA64ForwardFrame { number: 0xdd };
+    let mut served = false;
+    let refused = seat
+        .with_retained_forward(task, &frame, |_| {
+            served = true;
+            Ok(())
+        })
+        .expect_err("a retained forward was served for a frame that is not pending");
+    assert!(!served, "the refused retained forward ran its service");
+    assert!(
+        refused.to_string().contains("not the engine's pending"),
+        "the seat did not refuse a retained frame with no pending syscall: {refused}"
     );
 }

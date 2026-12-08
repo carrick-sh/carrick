@@ -8,7 +8,9 @@
 #   M2 load_image never writes the image onto the engine.
 #   M3 load_image skips the binding's MM/ASID generation check.
 #   M4 the seat's task-custody check accepts any task.
-#   M5 a forward frame is accepted without being the engine's pending call.
+#   M5 a forward frame is accepted without being the engine's pending call:
+#      the completion witness sees the engine's own refusal, not the seat's.
+#   M5b the same mutant, through a retained forward: its service runs.
 #   M6 the factory hands out any slot.
 #   M7 restore_aarch64_task_state skips the destination EL1-control check.
 #   M10 a non-mailbox backend refuses to install an absent continuation.
@@ -59,11 +61,12 @@ T2=soft_a64_binding_loads_and_saves_its_image_through_the_engine
 T3=soft_a64_binding_refuses_a_stale_generation_and_leaves_the_seat_empty
 T4=soft_a64_seat_refuses_a_task_it_does_not_hold
 T5=soft_a64_seat_refuses_a_forward_frame_that_is_not_pending
+T5b=soft_a64_seat_refuses_a_retained_forward_that_is_not_pending
 T6=soft_a64_seat_factory_claims_slot_zero_once
 T7=soft_a64_binding_refuses_a_destination_without_el1_controls
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
-for t in "$T1" "$T2" "$T3" "$T4" "$T5" "$T6" "$T7"; do
+for t in "$T1" "$T2" "$T3" "$T4" "$T5" "$T5b" "$T6" "$T7"; do
     log="$logs/baseline-$t.log"
     if ! witness "$t" > "$log" 2>&1; then
         echo "BASELINE-FAILED $t (log: $log)"; tail -40 "$log"; exit 1
@@ -105,7 +108,10 @@ mutant M3 "$T3" "a stale image loaded" "$seat" \
 mutant M4 "$T4" "an arm with no task loaded" "$seat" \
     '        if self.loaded == Some(task) {' \
     '        if self.loaded == Some(task) || task == task {'
-mutant M5 "$T5" "a frame with no pending syscall completed" "$seat" \
+mutant M5 "$T5" "the seat did not refuse a frame with no pending syscall" "$seat" \
+    '        if owed && pending == Some(self.number) {' \
+    '        if owed || pending.is_none() || pending == Some(self.number) {'
+mutant M5b "$T5b" "a retained forward was served for a frame that is not pending" "$seat" \
     '        if owed && pending == Some(self.number) {' \
     '        if owed || pending.is_none() || pending == Some(self.number) {'
 mutant M6 "$T6" "slot 1 is refused" "$seat" \
