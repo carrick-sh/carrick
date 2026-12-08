@@ -516,3 +516,267 @@ test = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_answ
 reason = "#3759 (PR #3776): renamed the KVM exit_group-beside-readers row with an `_on_kvm` suffix so its name is not a prefix of its `_on_soft_x86` twin and `just test-soft-x86` can `--skip` it without `--exact`."
 replaced_by = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status_on_kvm"
 pr = 3776
+
+[[retired]]
+test = "carrick_personality_linux::abi::entry::host_work_tests::native_signal_wake_cause_survives_ordinary_publication"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::entry` down into `carrick_el1_abi::entry_state` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::entry_state::host_work_tests::native_signal_wake_cause_survives_ordinary_publication"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::entry::host_work_tests::terminal_source_survives_signal_and_ordinary_work_until_consumed"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::entry` down into `carrick_el1_abi::entry_state` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::entry_state::host_work_tests::terminal_source_survives_signal_and_ordinary_work_until_consumed"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::entry::layout_manifest::linux_task_metadata"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::entry` down into `carrick_el1_abi::entry_state` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::entry_state::layout_manifest::linux_task_metadata"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::entry::layout_manifest::linux_task_state"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::entry` down into `carrick_el1_abi::entry_state` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::entry_state::layout_manifest::linux_task_state"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::affinity_seed_tests::quiescent_affinity_seed_refuses_live_residency_without_panicking"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::affinity_seed_tests::quiescent_affinity_seed_refuses_live_residency_without_panicking"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::layout_manifest::native_signal_owner_requires_explicit_graph_admission"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::layout_manifest::native_signal_owner_requires_explicit_graph_admission"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::layout_manifest::pool_entry"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::layout_manifest::pool_entry"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::layout_manifest::thread_control_slot"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::layout_manifest::thread_control_slot"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::layout_manifest::thread_lifecycle_page"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::layout_manifest::thread_lifecycle_page"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::altstack_seqlock_never_tears"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::altstack_seqlock_never_tears"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::birth_resets_the_slot_and_names_the_entry"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::birth_resets_the_slot_and_names_the_entry"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::born_may_exit_before_settle"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::born_may_exit_before_settle"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::carrier_queue_cleanup_cannot_clear_native_pending_custody"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::carrier_queue_cleanup_cannot_clear_native_pending_custody"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::claim_any_takes_a_reserved_entry_and_unclaim_returns_it"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::claim_any_takes_a_reserved_entry_and_unclaim_returns_it"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::claim_vs_revoke_has_one_winner"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::claim_vs_revoke_has_one_winner"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::clear_child_tid_codec_round_trips_and_never_tags_a_user_address"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::clear_child_tid_codec_round_trips_and_never_tags_a_user_address"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::closed_admission_refuses_exit_without_closing_a_peer"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::closed_admission_refuses_exit_without_closing_a_peer"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::closing_verdict_renders_the_owners_last_not_ready_observation"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::closing_verdict_renders_the_owners_last_not_ready_observation"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::control_pending_is_owned_by_the_exact_thread_slot"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::control_pending_is_owned_by_the_exact_thread_slot"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::dekker_pair_loses_no_pending_observation"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::dekker_pair_loses_no_pending_observation"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::exec_promotion_requires_the_exact_predecessor_tid"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::exec_promotion_requires_the_exact_predecessor_tid"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::exit_admission_drains_and_rolls_back_across_birth_publication"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::exit_admission_drains_and_rolls_back_across_birth_publication"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::gate_backs_out_claims"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::gate_backs_out_claims"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::graph_owned_control_rejects_reset_until_unregister"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::graph_owned_control_rejects_reset_until_unregister"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::hatches_read_each_variable_once_and_only_zero_disables"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::hatches_read_each_variable_once_and_only_zero_disables"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::host_birth_adoption_and_closing_have_one_slot_winner"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::host_birth_adoption_and_closing_have_one_slot_winner"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::host_birth_capacity_refuses_without_leaking_a_claim"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::host_birth_capacity_refuses_without_leaking_a_claim"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::host_retirement_publication_keeps_exact_control_and_slot_receipt"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::host_retirement_publication_keeps_exact_control_and_slot_receipt"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::illegal_transitions_are_refused"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::illegal_transitions_are_refused"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::in_place_lifecycle_page_initializes_poisoned_aligned_storage"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::in_place_lifecycle_page_initializes_poisoned_aligned_storage"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::in_zone_standard_signals_merge_and_reset_with_exact_thread_control"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::in_zone_standard_signals_merge_and_reset_with_exact_thread_control"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::legal_path_and_payload"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::legal_path_and_payload"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::lifecycle_hatches_require_an_exact_zero"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::lifecycle_hatches_require_an_exact_zero"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::many_claimers_one_winner"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::many_claimers_one_winner"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::native_pending_writer_admission_is_exclusive_until_drop"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::native_pending_writer_admission_is_exclusive_until_drop"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::rebinding_a_different_record_is_never_masked_as_idempotent"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::rebinding_a_different_record_is_never_masked_as_idempotent"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::rebinding_same_zone_record_does_not_open_an_odd_seqlock_window"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::rebinding_same_zone_record_does_not_open_an_odd_seqlock_window"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::rejected_recycled_control_retain_does_not_publish_unregister"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::rejected_recycled_control_retain_does_not_publish_unregister"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::revoked_unpublished_control_publishes_its_release_receipt"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::revoked_unpublished_control_publishes_its_release_receipt"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::robust_list_roundtrip"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::robust_list_roundtrip"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::try_exit_concurrent_never_reaches_zero"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::try_exit_concurrent_never_reaches_zero"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::try_exit_refuses_at_one"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::try_exit_refuses_at_one"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::visible_tid_belongs_to_each_live_slot_and_survives_birth"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::visible_tid_belongs_to_each_live_slot_and_survives_birth"
+pr = 3798
+
+[[retired]]
+test = "carrick_personality_linux::abi::thread::tests::zone_record_binding_is_bounded_and_reset_with_its_control_incarnation"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::tests::zone_record_binding_is_bounded_and_reset_with_its_control_incarnation"
+pr = 3798
