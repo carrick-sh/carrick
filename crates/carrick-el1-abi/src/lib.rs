@@ -23,6 +23,7 @@
 //! byte pool; the [`ipc_tables::IpcTableMap`] lives in this region.
 
 #![no_std]
+extern crate alloc;
 
 pub use carrick_guest_arch::ContextGeneration;
 
@@ -59,10 +60,8 @@ pub use carrick_core_abi::{
     PinnedMetadataExtent, entry, lifecycle, mm, wait,
 };
 pub use carrick_core_abi::{entry::*, lifecycle::*, mm::*, wait::*};
-pub use carrick_personality_linux::abi::entry::{
-    HostWorkDoorbell, LinuxTaskMetadata, LinuxTaskState, SERVED_COMMIT_OWED, SERVED_FORWARD_WORK,
-    SERVED_WAKES_OWED, ServedBoundary,
-};
+pub mod entry_state;
+pub use entry_state::*;
 pub use mm_portal::*;
 pub use mm_portal_fork::*;
 pub use mm_portal_grant::*;
@@ -71,7 +70,7 @@ mod reservations;
 pub use reservations::*;
 mod signal_ingress;
 pub use signal_ingress::*;
-mod thread_lifecycle;
+pub mod thread_lifecycle;
 pub use thread_lifecycle::*;
 mod fd_ceiling;
 mod service_copy;
@@ -1265,7 +1264,7 @@ const fn image_layout_hash(ipc_layout_hash: u64) -> u64 {
         core::mem::size_of::<carrick_sched_core::AffinitySource>() as u64,
         core::mem::align_of::<carrick_sched_core::AffinitySource>() as u64,
         carrick_sched_core::HOST_REQUEST_PROTOCOL,
-        carrick_personality_linux::abi::entry::HOST_WORK_PROTOCOL,
+        HOST_WORK_PROTOCOL,
         carrick_sched_core::TIMER_INDEX_PROTOCOL,
         carrick_sched_core::process::identity_allocator::SERIAL_ISSUER_PROTOCOL,
         carrick_sched_core::process::identity_allocator::NAMESPACE_TABLE_PROTOCOL,
@@ -1557,7 +1556,7 @@ pub struct TrapFrame {
     /// load) sets it with the PC.
     pub syscall_position: carrick_guest_arch::SavedSyscallPcWord,
 }
-impl carrick_personality_linux::dispatch::SyscallFrame for TrapFrame {
+impl carrick_personality_api::SyscallFrame for TrapFrame {
     fn canonical_ordinal(&self) -> carrick_syscall_abi::CanonicalNr {
         carrick_syscall_abi::CanonicalNr::new(self.x[8])
     }

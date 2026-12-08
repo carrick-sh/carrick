@@ -17,9 +17,9 @@ pub use carrick_guest_arch::{
 
 // 3. Hardware boundary, errors, and typed keys from carrick-guest-arch
 pub use carrick_guest_arch::{
-    AddressSpaceRegister, Asid, CpuId, EntryArch, EntryDecodeError, EntryEvent, FaultInfo,
-    FrameGpa, GuestIsa, KernelVa, NativeAbi, ReturnKind, RootGpa, ServiceError, SlotId,
-    ThreadContext, UserReturn, UserVa,
+    AddressSpaceRegister, Asid, CanonicalNr, CpuId, EntryArch, EntryDecodeError, EntryEvent,
+    FaultInfo, FrameGpa, GuestIsa, KernelVa, NativeAbi, NativeReturnWord, ReturnKind, RootGpa,
+    ServiceError, SlotId, ThreadContext, UserReturn, UserVa,
 };
 
 // 4. Neutral process identity and termination from core
@@ -33,3 +33,20 @@ pub use carrick_core_abi::{
 
 // 6. Capability-based neutral file service
 pub use carrick_core::file;
+
+// 7. Neutral syscall register frame implemented directly by native trap frames
+/// Registers needed by shared syscall families. Native frames implement this
+/// directly; no ISA-shaped substitute frame is constructed.
+pub trait SyscallFrame {
+    fn canonical_ordinal(&self) -> CanonicalNr;
+    fn argument(&self, index: usize) -> Option<u64>;
+    fn result(&self) -> NativeReturnWord;
+    fn set_result(&mut self, result: NativeReturnWord);
+    fn slot(&self) -> Option<SlotId>;
+    /// Index within the supplied task slice. A projected one-task slice uses
+    /// index zero while retaining its real CPU slot in `slot()`.
+    fn task_index(&self) -> usize {
+        self.slot().map_or(usize::MAX, SlotId::index)
+    }
+    fn user_sp(&self) -> Option<UserVa>;
+}

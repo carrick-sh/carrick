@@ -162,6 +162,7 @@ pub use syscall_x86_64::SyscallRemap;
 // links there resolve in that module's own scope.
 pub mod bpf;
 pub mod keyring;
+pub mod mm;
 
 /// What `sched_rr_get_interval(2)` reports for a SCHED_OTHER task.
 ///

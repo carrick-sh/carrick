@@ -609,7 +609,7 @@ const AARCH64_VECTOR_CUR_EL_SPX_IRQ_OFFSET: usize = 0x280;
 const AARCH64_VECTOR_CUR_EL_SP0_SYNC_OFFSET: usize = 0x000;
 const AARCH64_VECTOR_CUR_EL_SPX_SYNC_OFFSET: usize = 0x200;
 
-pub use carrick_personality_linux::mm::{
+pub use carrick_abi::mm::{
     LINUX_HEAP_BASE, LINUX_HEAP_SIZE, LINUX_HIGH_VA_THRESHOLD, LINUX_MMAP_BASE, LINUX_MMAP_SIZE,
     LINUX_MMAP_SIZE_MAX, LINUX_ROSETTA_VA_BASE, LINUX_ROSETTA_WINDOW_SIZE, LINUX_SHARED_FILE_BASE,
     LINUX_SHARED_FILE_SIZE, LINUX_STACK_SIZE, LINUX_STACK_TOP,
@@ -10543,7 +10543,7 @@ mod layout_manifest {
 }
 
 // The ring venue offers an external anonymous hint only at or above
-// `LINUX_HIGH_VA_THRESHOLD` (`carrick_personality_linux::mm`), on both
+// `LINUX_HIGH_VA_THRESHOLD` (`carrick_abi::mm`), on both
 // ISAs: every carrier window, on AArch64 and x86 CPL0 alike, must end at
 // or below it (Rosetta, the one window above, is refused by name).
 const _: () = {

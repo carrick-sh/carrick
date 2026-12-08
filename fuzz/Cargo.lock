@@ -263,13 +263,14 @@ dependencies = [
 name = "carrick-el1-abi"
 version = "0.1.0"
 dependencies = [
+ "carrick-core",
  "carrick-core-abi",
  "carrick-el1-control-abi",
  "carrick-fd-core",
  "carrick-guest-arch",
  "carrick-inotify-core",
  "carrick-mmu-core",
- "carrick-personality-linux",
+ "carrick-personality-api",
  "carrick-pipe-core",
  "carrick-sched-core",
  "carrick-signal-core",
@@ -496,7 +497,6 @@ dependencies = [
  "carrick-fatal",
  "carrick-guest-mem",
  "carrick-mmu-core",
- "carrick-personality-linux",
  "carrick-syscall-abi",
  "goblin",
  "libc",
@@ -546,8 +546,10 @@ dependencies = [
 name = "carrick-personality-linux"
 version = "0.1.0"
 dependencies = [
+ "carrick-abi",
  "carrick-core",
  "carrick-core-abi",
+ "carrick-el1-abi",
  "carrick-fd-core",
  "carrick-guest-arch",
  "carrick-personality-api",

@@ -97,7 +97,7 @@ vm_free = [
   "carrick-el1-linux::native_process_runtime::tests::{caught_signal_interrupts_an_already_parked_owned_child_wait,reapable_child_wins_over_its_caught_sigchld,child_signal_exit_preserves_status_across_birth_claim_settlement,exit_group_holds_terminal_custody_until_pre_live_claim_settles,delayed_child_exit_notifies_adopter_when_selected_parent_exits_on_peer,delayed_child_exit_uses_adopter_interest_when_old_parent_ignored_default,delayed_child_exit_does_not_inherit_departed_parents_signal_interest}",
   "carrick-el1-linux::native_process_signals::tests::child_policy_reads_default_explicit_ignore_no_child_wait_and_blocked_caught",
   "carrick-kernel::kernel::continuation::ipc::tests::el1_ipc_sigpipe_after_partial_write_completes_exactly_once",
-  "carrick-personality-linux::abi::thread::tests::in_zone_standard_signals_merge_and_reset_with_exact_thread_control",
+  "carrick-el1-abi::thread_lifecycle::tests::in_zone_standard_signals_merge_and_reset_with_exact_thread_control",
   "carrick-kernel::signal_ingress_producer::tests::full_ingress_merges_two_exact_thread_sigpipes_without_aborting",
   "carrick-runtime::vcpu_loop::zone::ipc_tests::native_ipc_epipe_admits_sigpipe_before_returning_errno_32",
   "carrick-sched-core::tests::unplaceable_parent_host_handback_consumes_one_park",
