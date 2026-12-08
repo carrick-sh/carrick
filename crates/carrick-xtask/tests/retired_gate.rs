@@ -294,6 +294,8 @@ fn an_unrelated_follow_on_pr_after_a_declared_retirement_passes_with_warning() {
         .arg("lint-source")
         .env("CARRICK_AUTHORITY_BASE", &r1)
         .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+        // No probe range in this fixture; the opt-out names that deliberately.
+        .env("CARRICK_LINT_NO_BASE", "1")
         .output()
         .unwrap();
     let lint_stdout = String::from_utf8_lossy(&lint_out.stdout);
@@ -462,6 +464,8 @@ fn lint_source_runs_retired_tests_with_authority_base() {
             .arg("lint-source")
             .env("CARRICK_AUTHORITY_BASE", base_rev)
             .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+            // No probe range in this fixture; the opt-out names that deliberately.
+            .env("CARRICK_LINT_NO_BASE", "1")
             .output()
             .unwrap()
     };

@@ -687,6 +687,10 @@ fn workflow_patches_require_application_in_the_same_tree() {
             .arg("--root")
             .arg(fixture.path())
             .arg("lint-source")
+            // No origin/main here: this exercises workflow-patches, not a range.
+            .env_remove("CARRICK_AUTHORITY_BASE")
+            .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+            .env("CARRICK_LINT_NO_BASE", "1")
             .output()
             .unwrap()
     };
@@ -727,6 +731,10 @@ fn workflow_patches_reject_patches_without_workflow_files() {
             .arg("--root")
             .arg(fixture.path())
             .arg(command)
+            // No origin/main here: this exercises workflow-patches, not a range.
+            .env_remove("CARRICK_AUTHORITY_BASE")
+            .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+            .env("CARRICK_LINT_NO_BASE", "1")
             .output()
             .unwrap();
         assert!(
