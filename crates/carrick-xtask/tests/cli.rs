@@ -521,6 +521,20 @@ fn lint_source_without_a_derivable_base_fails_closed_unless_opted_out() {
         assert!(stderr.contains(needle), "{needle} missing: {stderr}");
     }
 
+    // Only the exact `=1` opts out; any other value still fails closed.
+    let out = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .arg("--root")
+        .arg(root)
+        .arg("lint-source")
+        .env_remove("CARRICK_AUTHORITY_BASE")
+        .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+        .env("CARRICK_LINT_NO_BASE", "0")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(lint_verdicts(&String::from_utf8_lossy(&out.stdout)).is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no change-range base"));
+
     // The opt-out runs the checks without a base and says so loudly.
     let out = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
         .arg("--root")
