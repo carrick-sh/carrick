@@ -14,6 +14,10 @@
 //!   ([`RetainedForwardSlot`], [`block_forward`]), and how that task's
 //!   resume completes, re-dispatches or parks it again
 //!   ([`resume_retained_forward`], over a [`ForwardSeat`]);
+//! - which dispatch outcomes are neutral and settle the same on every ISA
+//!   ([`serve_neutral`]): a result, an exit, a signal death, a scheduler
+//!   yield and a zone futex wake; and which only the stopped CPU's seat can
+//!   apply ([`SeatForward`], [`serve_seat_forward`]);
 //! - what a resumed continuation's effects mean ([`route_resume_effects`]);
 //! - the run root binding every executor's idle lane serves ([`RootBinding`]).
 //!
@@ -26,7 +30,9 @@ use std::sync::{Arc, Mutex};
 use carrick_guest_mem::CurrentMmMemory;
 use carrick_hal::TrapError;
 use carrick_kernel::compat::CompatReporter;
-use carrick_kernel::dispatch::{DispatchOutcome, SyscallDispatcher, SyscallRequest};
+use carrick_kernel::dispatch::{
+    DispatchOutcome, HostAliasBacking, HostAliasTransaction, SyscallDispatcher, SyscallRequest,
+};
 use carrick_kernel::kernel::KernelContext;
 use carrick_kernel::kernel::continuation::{
     BlockedContinuationRequest, ContinuationResumeEffects, RestartDecision,
@@ -57,12 +63,192 @@ impl GuestExitStatus {
     }
 }
 
+/// The signal that ended a guest process: a Linux signal number, 1 to 64.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GuestDeathSignal(u8);
+
+impl GuestDeathSignal {
+    /// The death signal `signum`; a number outside Linux's signal range is a
+    /// broken dispatcher invariant, never a guest status.
+    pub(crate) fn from_linux(signum: i32) -> Result<Self, TrapError> {
+        u8::try_from(signum)
+            .ok()
+            .filter(|signum| (1..=64).contains(signum))
+            .map(Self)
+            .ok_or_else(|| {
+                TrapError::Hypervisor(format!("signal death names no Linux signal: {signum}"))
+            })
+    }
+
+    pub(crate) const fn signum(self) -> u8 {
+        self.0
+    }
+
+    /// The shell status of a death by this signal (`128 + signum`).
+    pub(crate) const fn shell_status(self) -> i32 {
+        128 + self.0 as i32
+    }
+}
+
 /// The host's disposition of one Linux call forwarded by the shared guest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ForwardDisposition {
     Return(i64),
     Refused(carrick_abi::LinuxErrno),
     Exit(GuestExitStatus),
+    /// The call ended the process with a signal (a seccomp or launch-policy
+    /// kill): a waiting parent sees `WIFSIGNALED`, never an exit code.
+    Signaled(GuestDeathSignal),
+}
+
+/// A mapping of host memory into the stopped task's address space
+/// (`DispatchOutcome::MapHostAlias`): the dispatcher's reserved alias
+/// transaction and the backing it installs. Only the stopped CPU's seat owns
+/// the stage-2 and stage-1 tables that install it.
+pub(crate) struct HostAliasForward {
+    pub(crate) transaction: HostAliasTransaction,
+    pub(crate) va: carrick_guest_mem::GuestVa,
+    pub(crate) ipa: carrick_guest_mem::Gpa,
+    pub(crate) len: u64,
+    pub(crate) success_retval: i64,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) backing: HostAliasBacking,
+    pub(crate) prot: u64,
+    pub(crate) prot_none: bool,
+}
+
+/// A dispatch outcome only the stopped CPU's seat can apply: it edits that
+/// CPU's registers or its translation tables (#3631 L2b).
+pub(crate) enum SeatForward {
+    /// `prctl(PR_SET_MEM_MODEL)`: the vCPU's memory-ordering model.
+    MemoryModel {
+        tso: bool,
+    },
+    HostAlias(HostAliasForward),
+}
+
+impl SeatForward {
+    pub(crate) const fn kind(&self) -> SeatForwardKind {
+        match self {
+            Self::MemoryModel { .. } => SeatForwardKind::MemoryModel,
+            Self::HostAlias(_) => SeatForwardKind::HostAlias,
+        }
+    }
+}
+
+/// Which seat-applied outcome a seat served or refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeatForwardKind {
+    MemoryModel,
+    HostAlias,
+}
+
+/// A seat's answer to a [`SeatForward`]: the guest's return value, or a
+/// typed refusal when this seat has no such mechanism (x86 has no
+/// memory-model register and no host-alias install yet; #3631 seam).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SeatServed {
+    Return(i64),
+    Unserved(SeatForwardKind),
+}
+
+/// What [`serve_neutral`] made of a dispatch outcome.
+pub(crate) enum NeutralOutcome {
+    /// The call settled the same on every ISA.
+    Settled(ForwardDisposition),
+    /// Only the stopped CPU's seat can apply it.
+    Seat(SeatForward),
+    /// A wait or an ISA-owned outcome the caller decides.
+    Other(DispatchOutcome),
+}
+
+/// Serve the dispatch outcomes that mean the same on every ISA, once, for
+/// every carrier (#3631 L2b). A zone futex wake hands its woken waiters back
+/// to their continuations before its count returns; a scheduler yield
+/// returns 0 to the caller; a signal death ends the process with that
+/// signal. `prctl(PR_SET_MEM_MODEL)` and a host alias mapping go to the
+/// seat. Everything else is the caller's.
+pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, TrapError> {
+    let settled = match outcome {
+        DispatchOutcome::Returned { value } => ForwardDisposition::Return(value),
+        DispatchOutcome::Errno { errno } => ForwardDisposition::Refused(errno),
+        DispatchOutcome::Exit { code } | DispatchOutcome::ThreadExit { code } => {
+            ForwardDisposition::Exit(GuestExitStatus::from_linux_code(code))
+        }
+        DispatchOutcome::SignalDeath { signum } => {
+            ForwardDisposition::Signaled(GuestDeathSignal::from_linux(signum)?)
+        }
+        DispatchOutcome::SchedulerYield => {
+            std::thread::yield_now();
+            ForwardDisposition::Return(0)
+        }
+        DispatchOutcome::ZoneFutexWoken { value, woken } => {
+            // The wake made these waiters host-owned: hand them back to their
+            // continuations before the waker sees its count.
+            carrick_kernel::el1_zone::hand_back(&woken);
+            ForwardDisposition::Return(value)
+        }
+        DispatchOutcome::SetMemoryModel { tso } => {
+            return Ok(NeutralOutcome::Seat(SeatForward::MemoryModel { tso }));
+        }
+        DispatchOutcome::MapHostAlias {
+            transaction,
+            va,
+            ipa,
+            len,
+            success_retval,
+            payload,
+            backing,
+            prot,
+            prot_none,
+        } => {
+            return Ok(NeutralOutcome::Seat(SeatForward::HostAlias(
+                HostAliasForward {
+                    transaction,
+                    va,
+                    ipa,
+                    len,
+                    success_retval,
+                    payload,
+                    backing,
+                    prot,
+                    prot_none,
+                },
+            )));
+        }
+        other => return Ok(NeutralOutcome::Other(other)),
+    };
+    Ok(NeutralOutcome::Settled(settled))
+}
+
+/// The host side a seat-applied forward edits under.
+pub(crate) struct SeatForwardHost<'a> {
+    pub(crate) dispatcher: &'a mut SyscallDispatcher,
+    pub(crate) context: &'a KernelContext,
+}
+
+/// Apply `forward` on `seat` for its loaded `task`. A seat without the
+/// mechanism answers [`SeatServed::Unserved`]; that refusal is counted and
+/// the run fails closed with it.
+pub(crate) fn serve_seat_forward<S: ForwardSeat>(
+    seat: &mut S,
+    task: S::TaskId,
+    host: SeatForwardHost<'_>,
+    forward: SeatForward,
+    stats: &ForwardStats,
+) -> Result<ForwardDisposition, TrapError> {
+    let served = match forward {
+        SeatForward::MemoryModel { tso } => seat.set_memory_model(task, tso)?,
+        SeatForward::HostAlias(alias) => seat.map_host_alias(task, host, alias)?,
+    };
+    match served {
+        SeatServed::Return(value) => Ok(ForwardDisposition::Return(value)),
+        SeatServed::Unserved(kind) => {
+            let refusal = ForwardAuthorityRefusal::SeatUnserved(kind);
+            stats.record_authority_refusal(refusal)?;
+            Err(TrapError::Hypervisor(refusal.to_string()))
+        }
+    }
 }
 
 /// The crossing policy's class of one forwarded call: served on the host,
@@ -170,23 +356,19 @@ pub(crate) enum MemberCrossing {
 }
 
 impl MemberCrossing {
-    /// Classify a member's dispatch outcome. A process terminal is never a
-    /// member's crossing: the ring owns thread and group exit.
+    /// Classify a member's dispatch outcome, served by [`serve_neutral`]. A
+    /// process terminal (an exit or a signal death) is never a member's
+    /// crossing: the ring owns thread and group exit.
     pub(crate) fn of(
-        outcome: &DispatchOutcome,
+        neutral: NeutralOutcome,
         native: u64,
     ) -> Result<Self, ForwardAuthorityRefusal> {
-        match outcome {
-            DispatchOutcome::Returned { value } => {
-                Ok(Self::NonBlocking(ForwardDisposition::Return(*value)))
-            }
-            DispatchOutcome::Errno { errno } => {
-                Ok(Self::NonBlocking(ForwardDisposition::Refused(*errno)))
-            }
-            DispatchOutcome::Exit { .. } | DispatchOutcome::ThreadExit { .. } => {
-                Err(ForwardAuthorityRefusal::HostTaskContext { native })
-            }
-            _ => Ok(Self::Continuation),
+        match neutral {
+            NeutralOutcome::Settled(
+                ForwardDisposition::Exit(_) | ForwardDisposition::Signaled(_),
+            ) => Err(ForwardAuthorityRefusal::HostTaskContext { native }),
+            NeutralOutcome::Settled(disposition) => Ok(Self::NonBlocking(disposition)),
+            NeutralOutcome::Seat(_) | NeutralOutcome::Other(_) => Ok(Self::Continuation),
         }
     }
 
@@ -213,6 +395,9 @@ pub enum ForwardAuthorityRefusal {
     /// The call must wait, and a wait parks only on the waiting task's own
     /// execution lease; this executor holds none for the stopped task.
     BlockingWait,
+    /// The outcome edits the stopped CPU (its memory model or its
+    /// translation tables) and this seat has no such mechanism.
+    SeatUnserved(SeatForwardKind),
 }
 
 impl ForwardAuthorityRefusal {
@@ -220,6 +405,8 @@ impl ForwardAuthorityRefusal {
         match self {
             Self::HostTaskContext { .. } => "authority_host_task_context",
             Self::BlockingWait => "authority_blocking_wait",
+            Self::SeatUnserved(SeatForwardKind::MemoryModel) => "seat_unserved_memory_model",
+            Self::SeatUnserved(SeatForwardKind::HostAlias) => "seat_unserved_host_alias",
         }
     }
 }
@@ -233,6 +420,10 @@ impl std::fmt::Display for ForwardAuthorityRefusal {
             ),
             Self::BlockingWait => formatter.write_str(
                 "forward refused: a blocking wait needs the stopped task's own execution lease",
+            ),
+            Self::SeatUnserved(kind) => write!(
+                formatter,
+                "forward refused: this seat cannot apply a {kind:?} outcome to the stopped CPU"
             ),
         }
     }
@@ -274,6 +465,9 @@ pub(crate) enum ForwardDecision<H> {
     },
     /// The call settled now; the stopped CPU resumes with this disposition.
     Immediate(ForwardDisposition),
+    /// Only the stopped CPU's seat can apply the outcome
+    /// ([`serve_seat_forward`]), once the forward's venue is released.
+    Seat(SeatForward),
     /// The call waits on the bound task's own lease.
     Blocked(ForwardRequest<H>, Box<DispatchOutcome>),
 }
@@ -281,31 +475,24 @@ pub(crate) enum ForwardDecision<H> {
 /// Settle the dispatch `outcome` of `request`, served under the bound
 /// process's `host_context`. A member's crossing is a [`MemberCrossing`]; the
 /// owner's finishes now, ends the process, or parks, and parks only when
-/// this lane holds the owner's lease (`may_park`).
+/// this lane holds the owner's lease (`may_park`). The outer error is a
+/// broken invariant ([`serve_neutral`]); the inner one a typed refusal.
 pub(crate) fn settle_dispatched<H>(
     outcome: DispatchOutcome,
     host_context: HostContextCrossing,
     native: u64,
     request: ForwardRequest<H>,
-) -> Result<ForwardDecision<H>, ForwardAuthorityRefusal> {
+) -> Result<Result<ForwardDecision<H>, ForwardAuthorityRefusal>, TrapError> {
+    let neutral = serve_neutral(outcome)?;
     let HostContextCrossing::Owner { may_park } = host_context else {
-        return MemberCrossing::of(&outcome, native).and_then(MemberCrossing::settle);
+        return Ok(MemberCrossing::of(neutral, native).and_then(MemberCrossing::settle));
     };
-    match outcome {
-        DispatchOutcome::Returned { value } => Ok(ForwardDecision::Immediate(
-            ForwardDisposition::Return(value),
-        )),
-        DispatchOutcome::Errno { errno } => Ok(ForwardDecision::Immediate(
-            ForwardDisposition::Refused(errno),
-        )),
-        DispatchOutcome::Exit { code } | DispatchOutcome::ThreadExit { code } => {
-            Ok(ForwardDecision::Immediate(ForwardDisposition::Exit(
-                GuestExitStatus::from_linux_code(code),
-            )))
-        }
-        _ if !may_park => Err(ForwardAuthorityRefusal::BlockingWait),
-        other => Ok(ForwardDecision::Blocked(request, Box::new(other))),
-    }
+    Ok(match neutral {
+        NeutralOutcome::Settled(disposition) => Ok(ForwardDecision::Immediate(disposition)),
+        NeutralOutcome::Seat(forward) => Ok(ForwardDecision::Seat(forward)),
+        NeutralOutcome::Other(_) if !may_park => Err(ForwardAuthorityRefusal::BlockingWait),
+        NeutralOutcome::Other(other) => Ok(ForwardDecision::Blocked(request, Box::new(other))),
+    })
 }
 
 /// A parked forward: the seat's frame token `F` that completes it, and the
@@ -406,6 +593,22 @@ pub(crate) trait ForwardSeat: CarrierSeat {
         frame: &Self::Frame,
         service: impl FnOnce(&mut Self::Venue<'_>) -> Result<R, TrapError>,
     ) -> Result<R, TrapError>;
+
+    /// Set the loaded `task`'s CPU memory-ordering model
+    /// (`prctl(PR_SET_MEM_MODEL)`); [`SeatServed::Unserved`] when this seat
+    /// has no such register.
+    fn set_memory_model(&mut self, task: Self::TaskId, tso: bool) -> Result<SeatServed, TrapError>;
+
+    /// Install `alias` in the loaded `task`'s address space under the
+    /// dispatcher's alias transaction; [`SeatServed::Unserved`] when this
+    /// seat cannot install host memory. An unserved alias drops its
+    /// backing unclaimed: no backend mutation started.
+    fn map_host_alias(
+        &mut self,
+        task: Self::TaskId,
+        host: SeatForwardHost<'_>,
+        alias: HostAliasForward,
+    ) -> Result<SeatServed, TrapError>;
 }
 
 /// A task binding whose forwards park on its own lease: the slot that keeps
@@ -427,6 +630,7 @@ pub(crate) trait ForwardBinding<S: ForwardSeat>: IsaTaskBinding<S> {
 pub(crate) struct ForwardHost<'a> {
     pub(crate) dispatcher: &'a Mutex<SyscallDispatcher>,
     pub(crate) reporter: &'a CompatReporter,
+    pub(crate) stats: &'a ForwardStats,
 }
 
 /// Park `binding`'s task on `outcome`, keyed on its own lease in
@@ -509,23 +713,39 @@ where
                     .map_err(|error| TrapError::Hypervisor(error.to_string())),
             }
         })?;
-    drop(dispatcher);
-    match outcome {
-        DispatchOutcome::Returned { value } => {
-            lane.seat_mut()
-                .complete_forward(task, retained.frame, value)?;
-            lane.loaded_syscall_boundary()
-        }
-        DispatchOutcome::Errno { errno } => {
-            lane.seat_mut()
-                .complete_forward(task, retained.frame, errno.guest_retval())?;
-            lane.loaded_syscall_boundary()
-        }
-        other => {
+    let disposition = match serve_neutral(outcome)? {
+        NeutralOutcome::Settled(disposition) => disposition,
+        NeutralOutcome::Seat(forward) => serve_seat_forward(
+            lane.seat_mut(),
+            task,
+            SeatForwardHost {
+                dispatcher: &mut dispatcher,
+                context: &context,
+            },
+            forward,
+            host.stats,
+        )?,
+        NeutralOutcome::Other(other) => {
+            drop(dispatcher);
             binding.retained().retain(retained)?;
-            block_bound_forward::<S, B>(binding, submission, request, other, None)
+            return block_bound_forward::<S, B>(binding, submission, request, other, None);
         }
-    }
+    };
+    drop(dispatcher);
+    let value = match disposition {
+        ForwardDisposition::Return(value) => value,
+        ForwardDisposition::Refused(errno) => errno.guest_retval(),
+        terminal @ (ForwardDisposition::Exit(_) | ForwardDisposition::Signaled(_)) => {
+            // A terminal settles on the stop that dispatched it; a resumed
+            // wait that ends the process has no exit path here yet.
+            return Err(TrapError::Hypervisor(format!(
+                "a resumed forward settled as a process terminal ({terminal:?})"
+            )));
+        }
+    };
+    lane.seat_mut()
+        .complete_forward(task, retained.frame, value)?;
+    lane.loaded_syscall_boundary()
 }
 
 /// What a resumed continuation's effects ask of the stopped call.

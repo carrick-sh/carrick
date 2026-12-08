@@ -20,6 +20,24 @@ fn syscall_request() -> ForwardRequest<()> {
     ))
 }
 
+/// A member's crossing of `outcome`, served by the neutral core first.
+fn member(
+    outcome: DispatchOutcome,
+    native: u64,
+) -> Result<MemberCrossing, ForwardAuthorityRefusal> {
+    MemberCrossing::of(serve_neutral(outcome).expect("no broken invariant"), native)
+}
+
+/// [`settle_dispatched`] of an outcome that breaks no invariant.
+fn settle(
+    outcome: DispatchOutcome,
+    host_context: HostContextCrossing,
+    native: u64,
+    request: ForwardRequest<()>,
+) -> Result<ForwardDecision<()>, ForwardAuthorityRefusal> {
+    settle_dispatched(outcome, host_context, native, request).expect("no broken invariant")
+}
+
 /// Predicate witness only: a behavioural host-fd refusal needs an
 /// in-zone child that can own a host fd, tracked by #599 and #586.
 #[test]
@@ -66,7 +84,7 @@ fn authority_of_a_foreign_task_is_an_in_zone_child() {
 /// is a `Continuation` and fails closed; a process terminal is refused.
 #[test]
 fn member_crossing_splits_finished_from_waiting() {
-    let finished = MemberCrossing::of(&DispatchOutcome::Returned { value: 2 }, 1);
+    let finished = member(DispatchOutcome::Returned { value: 2 }, 1);
     assert!(matches!(
         finished,
         Ok(MemberCrossing::NonBlocking(ForwardDisposition::Return(2)))
@@ -76,8 +94,8 @@ fn member_crossing_splits_finished_from_waiting() {
         Ok(ForwardDecision::Immediate(ForwardDisposition::Return(2)))
     ));
     assert!(matches!(
-        MemberCrossing::of(
-            &DispatchOutcome::Errno {
+        member(
+            DispatchOutcome::Errno {
                 errno: carrick_abi::LINUX_EBADF
             },
             1
@@ -86,14 +104,14 @@ fn member_crossing_splits_finished_from_waiting() {
             carrick_abi::LINUX_EBADF
         )))
     ));
-    let waiting = MemberCrossing::of(&fd_wait(), 0);
+    let waiting = member(fd_wait(), 0);
     assert!(matches!(waiting, Ok(MemberCrossing::Continuation)));
     assert!(matches!(
         waiting.and_then(MemberCrossing::settle::<()>),
         Err(ForwardAuthorityRefusal::BlockingWait)
     ));
     assert!(matches!(
-        MemberCrossing::of(&DispatchOutcome::Exit { code: 0 }, 231),
+        member(DispatchOutcome::Exit { code: 0 }, 231),
         Err(ForwardAuthorityRefusal::HostTaskContext { native: 231 })
     ));
 }
@@ -106,7 +124,7 @@ fn settle_dispatched_parks_only_the_owner_on_its_own_lease() {
     let owner = HostContextCrossing::Owner { may_park: true };
     let value = -0x7fff_fff3_i64;
     assert!(matches!(
-        settle_dispatched(
+        settle(
             DispatchOutcome::Returned { value },
             owner,
             1,
@@ -115,7 +133,7 @@ fn settle_dispatched_parks_only_the_owner_on_its_own_lease() {
         Ok(ForwardDecision::Immediate(ForwardDisposition::Return(v))) if v == value
     ));
     assert!(matches!(
-        settle_dispatched(
+        settle(
             DispatchOutcome::Errno {
                 errno: carrick_abi::LINUX_EBADF
             },
@@ -132,14 +150,14 @@ fn settle_dispatched_parks_only_the_owner_on_its_own_lease() {
         DispatchOutcome::ThreadExit { code: 0x1_2d },
     ] {
         let Ok(ForwardDecision::Immediate(ForwardDisposition::Exit(status))) =
-            settle_dispatched(terminal, owner, 60, syscall_request())
+            settle(terminal, owner, 60, syscall_request())
         else {
             panic!("an owner's terminal settles as its exit");
         };
         assert_eq!(status.code(), 0x2d);
     }
     let Ok(ForwardDecision::Blocked(ForwardRequest::Syscall(request), outcome)) =
-        settle_dispatched(fd_wait(), owner, 7, syscall_request())
+        settle(fd_wait(), owner, 7, syscall_request())
     else {
         panic!("the owner's wait parks on its own lease");
     };
@@ -149,7 +167,7 @@ fn settle_dispatched_parks_only_the_owner_on_its_own_lease() {
     );
     assert!(matches!(*outcome, DispatchOutcome::WaitOnFds { .. }));
     assert!(matches!(
-        settle_dispatched(
+        settle(
             fd_wait(),
             HostContextCrossing::Owner { may_park: false },
             7,
@@ -158,11 +176,11 @@ fn settle_dispatched_parks_only_the_owner_on_its_own_lease() {
         Err(ForwardAuthorityRefusal::BlockingWait)
     ));
     assert!(matches!(
-        settle_dispatched(fd_wait(), HostContextCrossing::Member, 7, syscall_request()),
+        settle(fd_wait(), HostContextCrossing::Member, 7, syscall_request()),
         Err(ForwardAuthorityRefusal::BlockingWait)
     ));
     assert!(matches!(
-        settle_dispatched(
+        settle(
             DispatchOutcome::Exit { code: 0 },
             HostContextCrossing::Member,
             231,

@@ -1189,12 +1189,46 @@ where
                 complete_single_threaded_syscall(runtime, &mut completion, &reporter, value)?;
                 last_syscall_retval = Some(value);
             }
-            DispatchOutcome::ZoneFutexWoken { value, woken } => {
-                // The wake made these waiters host-owned: hand them back to
-                // their continuations, as the threaded loop does.
-                carrick_kernel::el1_zone::hand_back(&woken);
-                complete_single_threaded_syscall(runtime, &mut completion, &reporter, value)?;
-                last_syscall_retval = Some(value);
+            // The neutral outcomes settle in the shared forward core, the
+            // same on every carrier (#3631 L2b).
+            neutral @ (DispatchOutcome::ZoneFutexWoken { .. }
+            | DispatchOutcome::SchedulerYield
+            | DispatchOutcome::SignalDeath { .. }) => {
+                use crate::vcpu_loop::executor::carrier::forward::{
+                    ForwardDisposition, NeutralOutcome, serve_neutral,
+                };
+                match serve_neutral(neutral)? {
+                    NeutralOutcome::Settled(ForwardDisposition::Return(value)) => {
+                        complete_single_threaded_syscall(
+                            runtime,
+                            &mut completion,
+                            &reporter,
+                            value,
+                        )?;
+                        last_syscall_retval = Some(value);
+                    }
+                    NeutralOutcome::Settled(ForwardDisposition::Signaled(signal)) => {
+                        retire_single_threaded_syscall(&mut completion)?;
+                        dispatcher.cleanup_sysv_ipc_on_process_exit();
+                        return Ok(RunResult {
+                            exit_code: signal.shell_status(),
+                            terminating_signal: Some(i32::from(signal.signum())),
+                            stdout: dispatcher.stdout().to_vec(),
+                            stderr: dispatcher.stderr().to_vec(),
+                            traps,
+                            report: reporter.finish(),
+                            trap_limit_hit: false,
+                            terminal_reason: None,
+                        });
+                    }
+                    _ => {
+                        return Err(TrapError::Hypervisor(
+                            "a neutral outcome settled as neither a result nor a signal death"
+                                .into(),
+                        )
+                        .into());
+                    }
+                }
             }
             DispatchOutcome::Exit { code } => {
                 retire_single_threaded_syscall(&mut completion)?;
@@ -1211,28 +1245,9 @@ where
                     terminal_reason: None,
                 });
             }
-            DispatchOutcome::SignalDeath { signum } => {
-                retire_single_threaded_syscall(&mut completion)?;
-                dispatcher.cleanup_sysv_ipc_on_process_exit();
-                return Ok(RunResult {
-                    exit_code: 128 + signum,
-                    terminating_signal: Some(signum),
-                    stdout: dispatcher.stdout().to_vec(),
-                    stderr: dispatcher.stderr().to_vec(),
-                    traps,
-                    report: reporter.finish(),
-                    trap_limit_hit: false,
-                    terminal_reason: None,
-                });
-            }
             DispatchOutcome::Returned { value } => {
                 complete_single_threaded_syscall(runtime, &mut completion, &reporter, value)?;
                 last_syscall_retval = Some(value);
-            }
-            DispatchOutcome::SchedulerYield => {
-                std::thread::yield_now();
-                complete_single_threaded_syscall(runtime, &mut completion, &reporter, 0)?;
-                last_syscall_retval = Some(0);
             }
             DispatchOutcome::Errno { errno } => {
                 let value = errno.guest_retval();
