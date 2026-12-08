@@ -4173,7 +4173,7 @@ enum RootMarker {
 
 /// Whether a root-marker `fsetxattr` on the directory `fd` can succeed for
 /// this process: the directory is writable to the effective ids (which also
-/// answers a read-only mount) and, when sticky, owned by them. A conservative
+/// answers a read-only mount) and is not sticky. A conservative
 /// reading: `false` only costs the per-entry metadata probe.
 fn root_marker_stampable(fd: std::os::fd::RawFd) -> bool {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -4185,8 +4185,10 @@ fn root_marker_stampable(fd: std::os::fd::RawFd) -> bool {
     if unsafe { libc::faccessat(fd, c".".as_ptr(), libc::W_OK, libc::AT_EACCESS) } != 0 {
         return false;
     }
-    let euid = unsafe { libc::geteuid() };
-    (st.st_mode as u32) & (libc::S_ISVTX as u32) == 0 || euid == 0 || st.st_uid == euid
+    // A sticky directory restricts xattr writes to its owner. Carrick reads
+    // no ambient host identity to decide whether that is us, so a sticky
+    // root fails closed (#3748 round 4): the per-entry probe stays on.
+    (st.st_mode as u32) & (libc::S_ISVTX as u32) == 0
 }
 
 /// The durable sandbox-root markers, one bit each in the cohort's
