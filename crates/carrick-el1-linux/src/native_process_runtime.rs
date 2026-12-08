@@ -7924,10 +7924,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // in every vCPU's next hardware arm; this vCPU arms it now, so a
             // member that keeps running here is preempted at it.
             self.source.zone.publish_process_alarm(due);
-            self.service
-                .arm_signal_timer(carrick_guest_arch::Deadline(
-                    carrick_guest_arch::CounterTick::new(due),
-                ))?;
+            self.service.arm_signal_timer(carrick_guest_arch::Deadline(
+                carrick_guest_arch::CounterTick::new(due),
+            ))?;
         }
         if let Some(channel) = channel {
             self.publish_channel(&channel)?;

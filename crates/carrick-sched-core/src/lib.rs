@@ -8707,7 +8707,10 @@ mod layout_manifest {
     fn process_alarm_word() {
         use process_alarm::{PROCESS_ALARM_WORD_LAYOUT_FACTS, ProcessAlarmWord};
         assert_eq!(
-            (size_of::<ProcessAlarmWord>(), align_of::<ProcessAlarmWord>()),
+            (
+                size_of::<ProcessAlarmWord>(),
+                align_of::<ProcessAlarmWord>()
+            ),
             (16, 8)
         );
         assert_eq!(PROCESS_ALARM_WORD_LAYOUT_FACTS, [16, 8, 0, 8]);
