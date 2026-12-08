@@ -7684,6 +7684,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// then a kick to each member that does not block it. `true` when it
     /// raised one.
     fn fire_due_real_timer(&mut self) -> Result<bool, NativeFailure> {
+        // A process with no timer pays no clock read on its waits.
+        if self.real_timer_due()?.is_none() {
+            return Ok(false);
+        }
         let now = self.service.signal_now()?.raw();
         let pid = {
             let mut graph = self.runtime.graph.lock();
