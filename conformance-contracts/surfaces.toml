@@ -319,6 +319,7 @@ surfaces = [
   { path = "crates/carrick-el1-abi/src/thread_lifecycle.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-el1-abi/src/thread_lifecycle.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-el1-abi/src/thread_lifecycle.rs", contract = "kernel.scheduler.runnable-progress" },
+  { path = "crates/carrick-el1-abi/src/vfork_lifecycle.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-el1-control-abi/src/lib.rs", contract = "kernel.el1.metadata-allocation" },
   # The host build inspects the actual release ARM image's retained entry frames.
   { path = "crates/carrick-el1-image/frame_budget.rs", contract = "kernel.el1.anonymous-reservations" },
@@ -729,6 +730,8 @@ surfaces = [
   { path = "crates/carrick-hal/src/fork_stock.rs", contract = "kernel.scheduler.runnable-progress" },
   { path = "crates/carrick-hal/src/fork_stock.rs", contract = "process.exec.native-exe-link" },
   { path = "crates/carrick-hal/src/fork_stock.rs", contract = "process.native.arm-admission" },
+  { path = "crates/carrick-hal/src/fork_stock/lifecycle_loan.rs", contract = "kernel.el1.fork-cow" },
+  { path = "crates/carrick-hal/src/fork_stock/lifecycle_loan/tests.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-hal/src/fork_stock/tests.rs", contract = "kernel.el1.anonymous-reservations" },
   { path = "crates/carrick-hal/src/fork_stock/tests.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-hal/src/fork_stock/tests.rs", contract = "kernel.el1.mm-exclusive-owner" },
