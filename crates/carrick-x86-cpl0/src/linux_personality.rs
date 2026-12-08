@@ -14,7 +14,10 @@ use carrick_el1_linux::crossing_operand::{
     CrossingOperand, classify_fd_operand, resolve_crossing_operand,
 };
 use carrick_el1_linux::dispatch::GuestDispatchFrame;
-use carrick_el1_linux::dispatch::{PollSignalMask, PollTimeoutKind, dispatch_syscall_with_native};
+use carrick_el1_linux::dispatch::{
+    PollSignalMask, PollTimeoutKind, StageAccessSupply, SuppliedHostFileStage,
+    dispatch_syscall_with_native, supply_host_file_stage,
+};
 use carrick_el1_linux::lifecycle::LifecycleVenue;
 use carrick_el1_linux::thread_setup::GuestLifecycleVenue;
 use carrick_guest_arch::{LayoutBackend, NativeReturnWord, SlotId, UserVa};
@@ -1952,7 +1955,9 @@ impl Personality for LinuxPersonality {
             );
             let socket_epoll = route == CompletionRoute::NativeService
                 && call.canonical.raw() == carrick_personality_linux::crossing::nr::EPOLL_CTL.raw();
-            let staged = if socket_epoll {
+            // Staging is effect-free: a supplied access stages again
+            // through this same body (#3275).
+            let stage_socket_epoll = || {
                 ipc.as_ref()
                     .and_then(|venue| carrick_el1_linux::ipc::native_table(venue, task))
                     .map(|table| {
@@ -1964,6 +1969,9 @@ impl Personality for LinuxPersonality {
                             carrick_abi::LinuxGuestAbi::X86_64,
                         )
                     })
+            };
+            let staged = if socket_epoll {
+                stage_socket_epoll()
             } else {
                 native.staged.take()
             };
@@ -2066,17 +2074,7 @@ impl Personality for LinuxPersonality {
                 // leaves with the stage that named it.
                 let restage = || {
                     if socket_epoll {
-                        ipc.as_ref()
-                            .and_then(|venue| carrick_el1_linux::ipc::native_table(venue, task))
-                            .map(|table| {
-                                carrick_el1_linux::dispatch::stage_native_socket_epoll(
-                                    task,
-                                    &carrick_el1_linux::file::HardwareValidator,
-                                    table,
-                                    call.args,
-                                    carrick_abi::LinuxGuestAbi::X86_64,
-                                )
-                            })
+                        stage_socket_epoll()
                     } else {
                         stage_host_file(
                             &call,
@@ -2090,29 +2088,19 @@ impl Personality for LinuxPersonality {
                         )
                     }
                 };
-                let supplied = carrick_el1_linux::dispatch::supply_host_file_stage(
-                    stage,
-                    restage,
-                    |address, access| match supply_syscall_fault(
-                        binding, task, counters, slot, address, access,
-                    ) {
-                        UserFaultSupply::Served => {
-                            carrick_el1_linux::dispatch::StageAccessSupply::Supplied
-                        }
-                        unserved => {
-                            carrick_el1_linux::dispatch::StageAccessSupply::Settle(unserved)
-                        }
-                    },
-                );
-                let stage = match supplied {
-                    carrick_el1_linux::dispatch::SuppliedHostFileStage::Staged(stage) => {
-                        Some(stage)
+                let supplied = supply_host_file_stage(stage, restage, |address, access| {
+                    match supply_syscall_fault(binding, task, counters, slot, address, access) {
+                        UserFaultSupply::Served => StageAccessSupply::Supplied,
+                        unserved => StageAccessSupply::Settle(unserved),
                     }
-                    carrick_el1_linux::dispatch::SuppliedHostFileStage::Rerun => {
+                });
+                let stage = match supplied {
+                    SuppliedHostFileStage::Staged(stage) => Some(stage),
+                    SuppliedHostFileStage::Rerun => {
                         retry = true;
                         None
                     }
-                    carrick_el1_linux::dispatch::SuppliedHostFileStage::Settle(stage, supply) => {
+                    SuppliedHostFileStage::Settle(stage, supply) => {
                         match supply {
                             UserFaultSupply::Served => {
                                 retry = true;

@@ -109,6 +109,7 @@ fn begin_prefix_write<X: ForkStockCrossing>(
                 &mut |_| panic!("a write releases no mapping sources"),
             )
         },
+        |frame, exit| crate::cow_resolver::dispatch_fault(frame, counters, exit),
     );
     let begin = match decision {
         super::super::dispatch::NativeServiceDecision::Begin(begin) => begin,
