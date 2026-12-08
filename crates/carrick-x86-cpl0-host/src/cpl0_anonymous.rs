@@ -1784,24 +1784,26 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             self.read_stack_record::<VforkLifecycleExchange, I>(lease, execution.context, address)
         }?;
         let window = self.lifecycle_window();
-        let answered = match record.kind() {
-            Some(VforkLifecycleKind::Lend) => {
+        // A served request always names an issued borrower: `kind` refuses
+        // a record without one.
+        let answered = match (record.kind(), record.borrower()) {
+            (Some(VforkLifecycleKind::Lend), Some(borrower)) => {
                 match self
                     .fork_stock
-                    .lend_lifecycle(execution, |lifecycle| window.is_zero(lifecycle))
+                    .lend_lifecycle(execution, borrower, |lifecycle| window.is_zero(lifecycle))
                 {
                     Ok(grant) => record.grant(grant.id.raw(), grant.lifecycle, grant.control_base),
                     Err(refusal) => record.refuse(refusal),
                 }
             }
-            Some(VforkLifecycleKind::Return) => {
+            (Some(VforkLifecycleKind::Return), Some(borrower)) => {
                 let returned = record
                     .returned_id()
                     .and_then(|raw| self.fork_stock.lent_lifecycle_id(raw))
                     .ok_or(ForkStockRefusal::Stale)
                     .and_then(|id| {
                         self.fork_stock
-                            .return_lent_lifecycle(id, execution, |lifecycle| {
+                            .return_lent_lifecycle(id, execution, borrower, |lifecycle| {
                                 window.clear(lifecycle)
                             })
                             .map_err(|error| match error {
@@ -1816,7 +1818,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     Err(refusal) => record.refuse(refusal),
                 }
             }
-            None => false,
+            _ => false,
         };
         if !answered {
             return Err(fail("physical fork stock malformed vfork lifecycle record"));
