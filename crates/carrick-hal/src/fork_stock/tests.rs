@@ -678,7 +678,7 @@ fn mm(raw: u64) -> ReservationMm {
     ReservationMm::new(raw).unwrap()
 }
 
-fn execution(task: u64, cpu: u32, mm: u64, root: u64) -> GrantExecution {
+pub(super) fn execution(task: u64, cpu: u32, mm: u64, root: u64) -> GrantExecution {
     GrantExecution::new(
         CpuId::new(cpu),
         ExecutionBinding {
@@ -695,7 +695,7 @@ fn execution(task: u64, cpu: u32, mm: u64, root: u64) -> GrantExecution {
     )
 }
 
-fn parent() -> GrantExecution {
+pub(super) fn parent() -> GrantExecution {
     execution(41, 0, PARENT_MM, 0x1000)
 }
 
@@ -738,7 +738,7 @@ fn lifecycles(count: u64) -> Vec<ForkLifecycleLoan> {
         .collect()
 }
 
-fn stock<T: ChildAddressTags>(tags: T, pages: u64, records: u64) -> ForkStock<T> {
+pub(super) fn stock<T: ChildAddressTags>(tags: T, pages: u64, records: u64) -> ForkStock<T> {
     let mut stock = ForkStock::new(CARRIER, ForkControlCapacity::exclusive(0x1_0000_0000), tags);
     if records != 0 {
         stock
@@ -759,7 +759,7 @@ fn stock<T: ChildAddressTags>(tags: T, pages: u64, records: u64) -> ForkStock<T>
     stock
 }
 
-fn loan<T: ChildAddressTags>(
+pub(super) fn loan<T: ChildAddressTags>(
     stock: &mut ForkStock<T>,
     exec: GrantExecution,
     child_mm: u64,

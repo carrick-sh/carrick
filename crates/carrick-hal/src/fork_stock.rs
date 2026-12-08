@@ -1120,6 +1120,11 @@ pub struct ForkStockCounters {
     /// Never-issued lifecycle records the stock drew from its
     /// [`LifecycleReserve`] (#3012).
     pub reserve_lifecycles_drawn: u64,
+    /// Lifecycle-only loans granted to borrowing vfork children (#3799).
+    /// A vfork costs one of these and no [`Self::loans`].
+    pub lifecycle_loans: u64,
+    /// Lifecycle-only loans returned cleared to the stock.
+    pub lifecycle_loan_returns: u64,
     /// The residency table at fork admission (#3231): the last check and
     /// the most rows any one fork asked for. `None` where the carrier
     /// checks no residency (the ARM carriers today).
@@ -1186,6 +1191,8 @@ impl ForkStockCounters {
             ("reserve_table_drawn", self.reserve_tables_drawn),
             ("fork_loan_table_drawn", self.fork_loan_tables_drawn),
             ("reserve_lifecycle_drawn", self.reserve_lifecycles_drawn),
+            ("lifecycle_loan", self.lifecycle_loans),
+            ("lifecycle_loan_return", self.lifecycle_loan_returns),
         ]
         .into_iter()
         .chain(ForkCapacityResource::ALL.into_iter().map(|resource| {
@@ -1733,6 +1740,8 @@ pub struct ForkStock<T: ChildAddressTags, C = ()> {
     /// Outstanding loans, one per borrowing execution (by its binding),
     /// never per CPU (#3250).
     pending: Vec<PendingForkLoan<T::Tag, C>>,
+    /// Lifecycle-only loans to borrowing vfork children (#3799), by id.
+    lent_lifecycles: BTreeMap<lifecycle_loan::LifecycleLoanId, lifecycle_loan::LentLifecycle>,
     next_loan: NonZeroU64,
     next_exec_predecessor: NonZeroU64,
     children: BTreeMap<MmKey, CommittedChild<T::Tag, C>>,
@@ -1770,6 +1779,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             lifecycles: Vec::new(),
             lifecycle_reserve: LifecycleReserve::EMPTY,
             pending: Vec::new(),
+            lent_lifecycles: BTreeMap::new(),
             next_loan: NonZeroU64::MIN,
             next_exec_predecessor: NonZeroU64::MIN,
             children: BTreeMap::new(),
@@ -3170,6 +3180,13 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         exchange: &mut ForkStockExchange,
         refusal: ForkStockRefusal,
     ) -> Result<ForkStockLoan, ForkStockRefusal> {
+        self.count_refusal(refusal);
+        exchange.refuse(refusal);
+        Err(refusal)
+    }
+
+    /// Count one refusal under its typed family, for every stock request.
+    fn count_refusal(&mut self, refusal: ForkStockRefusal) {
         let counter = match refusal {
             ForkStockRefusal::Capacity(resource) => {
                 self.counters.capacity_by_resource.count(resource);
@@ -3182,8 +3199,6 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             ForkStockRefusal::NoMemory => &mut self.counters.no_memory_refusals,
         };
         *counter = counter.saturating_add(1);
-        exchange.refuse(refusal);
-        Err(refusal)
     }
 
     fn refuse_settlement(
@@ -3191,18 +3206,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         settlement: &mut ForkStockSettlement,
         refusal: ForkStockRefusal,
     ) -> ForkStockRefusal {
-        let counter = match refusal {
-            ForkStockRefusal::Capacity(resource) => {
-                self.counters.capacity_by_resource.count(resource);
-                &mut self.counters.capacity_refusals
-            }
-            ForkStockRefusal::Stale => &mut self.counters.stale_refusals,
-            ForkStockRefusal::Invalid => &mut self.counters.invalid_refusals,
-            ForkStockRefusal::Inventory => &mut self.counters.inventory_refusals,
-            ForkStockRefusal::Residency => &mut self.counters.residency_refusals,
-            ForkStockRefusal::NoMemory => &mut self.counters.no_memory_refusals,
-        };
-        *counter = counter.saturating_add(1);
+        self.count_refusal(refusal);
         settlement.refuse(refusal);
         refusal
     }
@@ -3964,6 +3968,9 @@ impl<T> ReservedLoan<T> {
         child.chain(parent)
     }
 }
+
+mod lifecycle_loan;
+pub use lifecycle_loan::{LentLifecycleGrant, LifecycleLoanId};
 
 #[cfg(test)]
 mod tests;
