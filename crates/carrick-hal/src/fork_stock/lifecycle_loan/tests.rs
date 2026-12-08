@@ -165,3 +165,16 @@ fn a_dirty_record_is_withdrawn_and_the_vfork_refused_as_inventory() {
     assert_eq!(counters.inventory_refusals, 1);
     assert_eq!(counters.lifecycle_loans, 0);
 }
+
+#[test]
+fn a_wire_id_names_only_a_live_loan() {
+    let mut stock = stock(UntaggedRoots, 8, 1);
+    let grant = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    assert_eq!(stock.lent_lifecycle_id(grant.id.raw()), Some(grant.id));
+    let unknown = grant.id.raw().checked_add(1).unwrap();
+    assert_eq!(stock.lent_lifecycle_id(unknown), None);
+    stock
+        .return_lent_lifecycle(grant.id, borrower(), |_| true)
+        .unwrap();
+    assert_eq!(stock.lent_lifecycle_id(grant.id.raw()), None, "returned");
+}

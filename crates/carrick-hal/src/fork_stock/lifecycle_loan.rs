@@ -26,7 +26,12 @@ use super::{
 };
 
 /// One lifecycle-only loan's identity. Only [`ForkStock::lend_lifecycle`]
-/// issues one; no other crate can construct it.
+/// issues one, and [`ForkStock::lent_lifecycle_id`] finds a live one; no
+/// other crate can construct it:
+///
+/// ```compile_fail,E0423
+/// let _ = carrick_hal::fork_stock::LifecycleLoanId(core::num::NonZeroU64::MIN);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct LifecycleLoanId(NonZeroU64);
 
@@ -161,6 +166,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         self.counters.lifecycle_loan_returns =
             self.counters.lifecycle_loan_returns.saturating_add(1);
         Ok(())
+    }
+
+    /// The live loan a guest's wire id names, if any. The id alone is never
+    /// authority: [`Self::return_lent_lifecycle`] still binds it to the
+    /// lender's MM.
+    pub fn lent_lifecycle_id(&self, raw: NonZeroU64) -> Option<LifecycleLoanId> {
+        let id = LifecycleLoanId(raw);
+        self.lent_lifecycles.contains_key(&id).then_some(id)
     }
 
     /// Lifecycle-only loans still live.
