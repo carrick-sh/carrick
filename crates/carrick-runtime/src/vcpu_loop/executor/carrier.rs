@@ -394,6 +394,106 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutorFactory<S, B> {
     }
 }
 
+/// A carrier's root task, published dormant under its scheduler and binding
+/// directory, with the executor factory that will run it. Every carrier
+/// backend assembles its root pool through [`assemble_carrier_root_pool`].
+pub(crate) struct CarrierRootPool<S: CarrierSeat, B: IsaTaskBinding<S>> {
+    pub(crate) scheduler: Arc<Scheduler>,
+    pub(crate) generation: ExecutionGeneration,
+    pub(crate) binding: Arc<B>,
+    pub(crate) directory: Arc<super::binding::TaskBindingDirectory<B>>,
+    pub(crate) dormant: super::PreparedTaskSubmission<B>,
+    pub(crate) factory: Arc<CarrierExecutorFactory<S, B>>,
+    pub(crate) completed: mpsc::Receiver<RunCompletion<S, B>>,
+}
+
+/// What one backend hands [`assemble_carrier_root_pool`]: its seats, its
+/// guest CPU count, the root's first image and the lanes' exit budgets.
+pub(crate) struct CarrierRootPoolConfig<S: CarrierSeat> {
+    pub(crate) seats: Arc<S::Factory>,
+    pub(crate) cpu_count: usize,
+    pub(crate) state: MigratableTaskState,
+    pub(crate) max_loaded_exits: usize,
+    pub(crate) max_idle_exits: usize,
+    #[cfg(feature = "carrier-pool-test-control")]
+    pub(crate) loaded_pre_entry_hook: Option<LoadedPreEntryHook<KickOf<S>>>,
+    #[cfg(feature = "carrier-pool-test-control")]
+    pub(crate) injected_death: Option<InjectedExecutorDeath>,
+}
+
+/// Publish `root_context`'s first image under a new scheduler over
+/// `config.cpu_count` guest CPUs, issue its binding (`bind`) and its dormant
+/// root submission, and build the executor factory over `config.seats` with
+/// the exit service `service` makes for that binding. The run's completion
+/// also answers the scheduler's executor-death verdict: a dead worker ends
+/// the run, never parks it (#2420).
+///
+/// The neutral half of every carrier's root pool (#3631 L2b): a backend
+/// brings its own seats, image, binding and service; the scheduler, the
+/// publication order and the factory are the same for each.
+pub(crate) fn assemble_carrier_root_pool<S, B>(
+    root_context: &KernelContext,
+    config: CarrierRootPoolConfig<S>,
+    bind: impl FnOnce(&MigratableTaskState, ExecutionGeneration) -> Result<B, TrapError>,
+    service: impl FnOnce(
+        &Arc<B>,
+    ) -> Result<<ServiceOf<S, B> as IsaExitService<S, B>>::Shared, TrapError>,
+) -> Result<CarrierRootPool<S, B>, carrick_kernel::run_result::RuntimeError>
+where
+    S: CarrierSeat,
+    B: IsaTaskBinding<S>,
+{
+    use carrick_kernel::kernel::scheduler::{CpuAffinity, GuestCpuId, GuestCpuPolicy};
+    use carrick_kernel::run_result::RuntimeError;
+    root_context
+        .thread()
+        .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+    let scheduler = Arc::new(Scheduler::new_with_policy(
+        Arc::clone(root_context.kernel()),
+        Arc::new(GuestCpuPolicy::new(config.cpu_count)),
+    ));
+    root_context
+        .kernel()
+        .publish_guest_cpu_count(config.cpu_count);
+    let generation = scheduler
+        .publish_initial_task_state_gated(root_context.thread(), config.state.clone())
+        .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+    let binding = Arc::new(bind(&config.state, generation)?);
+    let directory = Arc::new(super::binding::TaskBindingDirectory::default());
+    let dormant = directory.prepare_submission(
+        &scheduler,
+        super::TaskSubmissionShape::Root,
+        None,
+        Arc::clone(root_context.thread()),
+        generation,
+        Arc::clone(&binding),
+    )?;
+    let (completed_tx, completed) = mpsc::channel();
+    scheduler.observe_executor_death(Arc::new(ExecutorDeathCompletion::new(completed_tx.clone())));
+    let service = service(&binding)?;
+    let factory = Arc::new(CarrierExecutorFactory::new(CarrierExecutorConfig {
+        seats: config.seats,
+        completed: completed_tx,
+        max_loaded_exits: config.max_loaded_exits,
+        max_idle_exits: config.max_idle_exits,
+        scheduler: Arc::clone(&scheduler),
+        service,
+        #[cfg(feature = "carrier-pool-test-control")]
+        loaded_pre_entry_hook: config.loaded_pre_entry_hook,
+        #[cfg(feature = "carrier-pool-test-control")]
+        injected_death: config.injected_death,
+    }));
+    Ok(CarrierRootPool {
+        scheduler,
+        generation,
+        binding,
+        directory,
+        dormant,
+        factory,
+        completed,
+    })
+}
+
 impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutorFactory
     for CarrierExecutorFactory<S, B>
 {
