@@ -8122,3 +8122,49 @@ fn an_idle_pass_takes_queued_work_polls_or_leaves_before_sleeping() {
     assert_eq!(venue.log, ["drain", "stop:after_drain", "leaves_for_host"]);
     assert_eq!(zone.slot(SLOT).state(), SlotState::Running);
 }
+
+/// #3821: a process alarm's due tick is folded into every slot's hardware
+/// deadline, only ever moves earlier until claimed, and the first timer
+/// expiry at or after it (on any slot) claims it exactly once and leaves it
+/// pending for one drain. A slot's own timed park keeps its deadline.
+#[test]
+fn a_process_alarm_rides_the_hardware_deadline_and_is_claimed_once() {
+    let zone = zone();
+    let other = SlotId::new(1);
+    enter(&zone, SLOT, 0);
+    let _park = el1_park(&zone, SLOT, 1, 0x1000, 900);
+    assert_eq!(zone.hardware_deadline(SLOT), Some(900));
+    assert_eq!(zone.hardware_deadline(other), None);
+    zone.publish_process_alarm(700);
+    // A later due tick never raises the published one.
+    zone.publish_process_alarm(800);
+    assert_eq!(zone.hardware_deadline(SLOT), Some(700));
+    assert_eq!(zone.hardware_deadline(other), Some(700));
+    assert_eq!(zone.timer_deadline(SLOT), Some(900), "the park keeps its own");
+    let expire = |slot, now| {
+        zone.expire_timer(
+            slot,
+            now,
+            0xdead_beef,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+            &OwedPasses::new(),
+            &mut WakeEffects::default(),
+        )
+    };
+    // Before the due tick: nothing is claimed.
+    assert_eq!(expire(other, 699), Ok(false));
+    assert!(!zone.process_alarm_pending());
+    // The first expiry at the due tick claims it; a second vCPU's does not.
+    assert_eq!(expire(other, 700), Ok(false));
+    assert!(zone.process_alarm_pending());
+    assert_eq!(zone.hardware_deadline(other), None, "claimed: off the deadline");
+    assert_eq!(zone.hardware_deadline(SLOT), Some(900));
+    assert_eq!(expire(SLOT, 750), Ok(false));
+    assert!(zone.take_process_alarm(), "one drain takes it");
+    assert!(!zone.take_process_alarm(), "exactly once");
+    // The drain republishes a timer still armed; tick 0 is never a due tick.
+    zone.publish_process_alarm(0);
+    assert_eq!(zone.hardware_deadline(other), Some(1));
+}
