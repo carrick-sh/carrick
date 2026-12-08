@@ -26,7 +26,9 @@
 // The root prints `ok=8` and exits 7. 91: the child's store was not visible
 // when the clone returned; 92: the exec variant's post-failure store was not
 // visible; 88: pipe2 failed; 89: the exec variant's pipe byte was not there;
-// 93: a wrong wait status (printed); 94: a failed clone (errno
+// 87: the -DORDER_ONLY parent returned only after the exec'd image (which
+// lingers 100 ms) exited, so the exec did not release it; 93: a wrong wait
+// status (printed); 94: a failed clone (errno
 // printed); 95: the sibling never ran during a vfork; 96: the sibling thread
 // did not start.
 //
@@ -148,10 +150,19 @@ static void fail(int code, unsigned long value) {
 void start_c(long *sp) {
     long argc = sp[0];
     char **argv = (char **)(sp + 1);
-    if (argc > 1) sc(231, 0, 0, 0, 0, 0, 0);
+    if (argc > 1) {
+        // The exec'd image: "s" outlives its parent's release by 100 ms.
+        long linger[2] = {0, 100000000};
+        if (argv[1][0] == 's') sc(35, (long)linger, 0, 0, 0, 0, 0);
+        sc(231, 0, 0, 0, 0, 0, 0);
+    }
     exec_path = argv[0];
     exec_args[0] = argv[0];
+#ifdef ORDER_ONLY
+    exec_args[1] = "s";
+#else
     exec_args[1] = "c";
+#endif
     exec_args[2] = 0;
     exec_envp = argv + argc + 1;
     if (sc(293, (long)order_pipe, 04000 | 02000000, 0, 0, 0, 0) != 0) fail(88, 0); // pipe2(O_NONBLOCK|O_CLOEXEC)
@@ -175,6 +186,13 @@ void start_c(long *sp) {
         char byte = 0;
         long got = sc(0, order_pipe[0], (long)&byte, 1, 0, 0, 0);
         if (got != 1 || byte != 'x') fail(89, (unsigned long)got);
+#endif
+#ifdef ORDER_ONLY
+        // Released by the exec commit, not the exit: the exec'd image is
+        // still lingering, so a non-blocking wait4 finds no exit yet.
+        int early = -1;
+        long reaped = sc(61, pid, (long)&early, 1, 0, 0, 0); // WNOHANG
+        if (reaped != 0) fail(87, (unsigned long)reaped);
 #endif
 #ifndef ORDER_ONLY
         // The parent was suspended until the child left: its store is here.

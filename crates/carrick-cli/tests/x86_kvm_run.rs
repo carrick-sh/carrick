@@ -2811,7 +2811,8 @@ fn vfork_shares_mm_matches_native(flags: &[&str], run_id: &str) {
     assert_eq!(
         (guest.status.code(), guest.stdout.as_slice()),
         (native.status.code(), native.stdout.as_slice()),
-        "89 the parent returned before the child's post-failed-exec pipe \
+        "87 the parent was released by the exec'd image's exit, not its exec \
+         commit, 89 the parent returned before the child's post-failed-exec pipe \
          byte, 91 the child's store was not visible when the clone returned (a \
          copy-on-write child), 92 the store after a failed exec was not \
          visible (the parent ran before the child left), 93 a wrong wait \
@@ -2843,7 +2844,10 @@ fn mounted_static_x86_vfork_parent_stays_suspended_across_a_failed_exec() {
 /// shared under a copy-on-write child too, so this row holds the release
 /// point on its own (`-DORDER_ONLY` skips the shared-memory checks). On
 /// main the parent was released when the failed exec's arguments were
-/// staged and returned before the byte was written (exit 89).
+/// staged and returned before the byte was written (exit 89). The exec'd
+/// image lingers 100 ms, and the parent's `wait4(WNOHANG)` must find it
+/// still running: a parent released only by the child's exit, not its exec
+/// commit, exits 87.
 #[test]
 fn mounted_static_x86_vfork_parent_is_released_by_the_exec_commit_not_a_failed_exec() {
     vfork_shares_mm_matches_native(&["-DEXEC", "-DORDER_ONLY"], "vfork-release-order");
