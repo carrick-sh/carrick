@@ -4125,6 +4125,7 @@ impl<T> ReservedLoan<T> {
     }
 }
 
+pub mod crossing;
 mod lifecycle_loan;
 pub use lifecycle_loan::{LentLifecycleGrant, LifecycleLoanId};
 
