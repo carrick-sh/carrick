@@ -1961,22 +1961,13 @@ where
         }
 
         let nr = raw.number.raw();
-        if let Some(refusal) = carrick_kernel::dispatch::classify_capability_refusal(
-            &self.capabilities,
-            raw.number,
-            &raw.args,
-            |addr| {
-                let bytes = engine.read_bytes(addr, 8).ok()?;
-                let word = <[u8; 8]>::try_from(bytes.as_slice()).ok()?;
-                Some(u64::from_le_bytes(word))
-            },
-        ) {
+        if let Some(errno) = soft_capability_refusal(&self.capabilities, &raw, engine) {
             self.syscalls_dispatched += 1;
             self.reply_census.runner_refused += 1;
             *self.refused_by_runner.entry(nr).or_default() += 1;
             engine
-                .complete_syscall(refusal.errno().guest_retval())
-                .map_err(|e| format!("complete_syscall({nr} refused {refusal:?}): {e}"))?;
+                .complete_syscall(errno.guest_retval())
+                .map_err(|e| format!("complete_syscall({nr} refused {errno:?}): {e}"))?;
             return Ok(SoftLaneTurn::Continue);
         }
 
@@ -2128,6 +2119,33 @@ where
         }
         Ok(SoftLaneTurn::Continue)
     }
+}
+
+/// The errno the soft carrier's capability profile refuses the stopped
+/// syscall `raw` with (a refused fork or exec, a refused handler), its
+/// arguments read from `engine`'s guest memory; `None` when the profile
+/// admits it. The one capability check every soft A64 stop takes: the soft
+/// root lane's and the shared executor's soft exit service.
+pub fn soft_capability_refusal<X>(
+    capabilities: &carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
+    raw: &carrick_hal::RawSyscall,
+    engine: &SoftAarch64Engine<X>,
+) -> Option<carrick_abi::LinuxErrno>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    carrick_kernel::dispatch::classify_capability_refusal(
+        capabilities,
+        raw.number,
+        &raw.args,
+        |addr| {
+            let bytes = engine.read_bytes(addr, 8).ok()?;
+            let word = <[u8; 8]>::try_from(bytes.as_slice()).ok()?;
+            Some(u64::from_le_bytes(word))
+        },
+    )
+    .map(|refusal| refusal.errno())
 }
 
 /// Take the Linux default action of a kernel signal left deliverable at the

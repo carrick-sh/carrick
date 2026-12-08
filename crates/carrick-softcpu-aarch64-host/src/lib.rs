@@ -26,7 +26,7 @@ pub use runner::{
     finalize_soft_root_image, run_single_process, run_single_process_with_executor,
     run_single_process_with_executor_and_setup, sample_el1_counted_enosys,
     sample_el1_lifecycle_declines, sample_el1_process_entries, sample_el1_routes,
-    sample_el1_served, sample_root_publication,
+    sample_el1_served, sample_root_publication, soft_capability_refusal,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use runner::{
