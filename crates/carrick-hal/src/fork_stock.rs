@@ -1044,10 +1044,76 @@ enum ExecPredecessorPhysical<C> {
 /// run root's earlier exec successor), whose lifecycle and control rows and
 /// tables move with it, or the carrier root's boot-built MM, which has none
 /// and leaves no stock tables behind.
+///
+/// A borrowing vfork child's exec (#3799) is [`Self::Borrowed`]: its
+/// predecessor is the lender's MM, which the lender still owns and runs on.
+/// That commit moves only the child's lent lifecycle record and control
+/// window to the successor, leaves every row of the lender's MM untouched
+/// and owes no predecessor settlement ([`ExecCommit::Borrowed`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecPredecessorForm {
     Child,
     Root,
+    /// The borrowing child's loan, and the borrower it was lent to.
+    Borrowed(LifecycleLoanId, carrick_el1_abi::VforkBorrower),
+}
+
+/// What an exec commit leaves the venue: a predecessor it must settle once
+/// no slot has it installed, or (for a borrowing vfork child) nothing to
+/// settle, because the predecessor is still the lender's live MM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecCommit<T> {
+    Replaced(ExecPredecessorReceipt<T>),
+    Borrowed(BorrowedExecCommit<T>),
+}
+
+impl<T: Copy> ExecCommit<T> {
+    /// The successor MM the exec committed to.
+    pub const fn successor(self) -> ReservationMm {
+        match self {
+            Self::Replaced(receipt) => receipt.successor,
+            Self::Borrowed(commit) => commit.successor,
+        }
+    }
+
+    /// The successor's address-space tag.
+    pub const fn successor_tag(self) -> T {
+        match self {
+            Self::Replaced(receipt) => receipt.successor_tag,
+            Self::Borrowed(commit) => commit.successor_tag,
+        }
+    }
+
+    /// The predecessor settlement this commit owes, if any.
+    pub const fn owed_settlement(self) -> Option<ExecPredecessorReceipt<T>> {
+        match self {
+            Self::Replaced(receipt) => Some(receipt),
+            Self::Borrowed(_) => None,
+        }
+    }
+}
+
+/// A borrowing vfork child's exec commit (#3799): the lent lifecycle moved
+/// to the successor, and the lender's MM was left as it was.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BorrowedExecCommit<T> {
+    lender: ReservationMm,
+    successor: ReservationMm,
+    successor_tag: T,
+}
+
+impl<T: Copy> BorrowedExecCommit<T> {
+    pub const fn lender(self) -> ReservationMm {
+        self.lender
+    }
+
+    pub const fn successor(self) -> ReservationMm {
+        self.successor
+    }
+
+    pub const fn successor_tag(self) -> T {
+        self.successor_tag
+    }
 }
 
 /// One-shot identity for settling an exec predecessor after the ring has
@@ -1125,6 +1191,9 @@ pub struct ForkStockCounters {
     pub lifecycle_loans: u64,
     /// Lifecycle-only loans returned cleared to the stock.
     pub lifecycle_loan_returns: u64,
+    /// Lifecycle-only loans an exec commit moved to the borrowing child's
+    /// successor MM (#3799). A vfork that execs costs one of these.
+    pub lifecycle_loan_exec_commits: u64,
     /// Reclaim drains that left a quarantined MM in place because a live
     /// lifecycle-only loan still names it as the lender (#3799): the
     /// borrowing child still runs on it.
@@ -2663,9 +2732,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             successor_root,
             successor_tag,
             successor_physical,
-            false,
+            ExecPredecessorForm::Child,
             Vec::new(),
         )
+        .map(Self::replaced)
     }
 
     /// Move one exact live fork child, or the authenticated carrier root
@@ -2681,7 +2751,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         successor_root: RootGpa,
         successor_physical: C,
         tables: Vec<RootGpa>,
-    ) -> Result<ExecPredecessorReceipt<T::Tag>, (ForkStockServiceError, C)> {
+    ) -> Result<ExecCommit<T::Tag>, (ForkStockServiceError, C)> {
         let Some(successor_tag) = self.tags.allocate() else {
             return Err((
                 ForkStockServiceError::Asid(AsidError::Exhausted),
@@ -2694,9 +2764,40 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             successor_root,
             successor_tag,
             successor_physical,
-            predecessor == ExecPredecessorForm::Root,
+            predecessor,
             tables,
         )
+    }
+
+    /// Commit a borrowing vfork child's exec (#3799) with the address-space
+    /// tag its successor preparation authenticated (AArch64). `id` is the
+    /// child's lifecycle loan, lent to `borrower`; `execution` must run on
+    /// its lender's exact address context.
+    /// Consumes the tag on every path, as
+    /// [`Self::replace_child_for_exec_with_tag`] does.
+    pub fn replace_borrowed_for_exec_with_tag(
+        &mut self,
+        id: LifecycleLoanId,
+        borrower: carrick_el1_abi::VforkBorrower,
+        execution: GrantExecution,
+        successor: carrick_el1_abi::El1MmHandle,
+        successor_root: RootGpa,
+        successor_tag: T::Tag,
+        successor_physical: C,
+    ) -> Result<BorrowedExecCommit<T::Tag>, (ForkStockServiceError, C)> {
+        match self.replace_for_exec_with_tag(
+            execution,
+            successor,
+            successor_root,
+            successor_tag,
+            successor_physical,
+            ExecPredecessorForm::Borrowed(id, borrower),
+            Vec::new(),
+        )? {
+            ExecCommit::Borrowed(commit) => Ok(commit),
+            // The borrowed form never records a predecessor.
+            ExecCommit::Replaced(_) => unreachable!("a borrowed exec commit replaced its lender"),
+        }
     }
 
     /// Move the authenticated carrier root to an exec successor. The root has
@@ -2716,9 +2817,18 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             successor_root,
             successor_tag,
             successor_physical,
-            true,
+            ExecPredecessorForm::Root,
             Vec::new(),
         )
+        .map(Self::replaced)
+    }
+
+    /// The receipt of a child or root form, which always replaces.
+    fn replaced(commit: ExecCommit<T::Tag>) -> ExecPredecessorReceipt<T::Tag> {
+        match commit {
+            ExecCommit::Replaced(receipt) => receipt,
+            ExecCommit::Borrowed(_) => unreachable!("a child or root exec borrowed"),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2729,9 +2839,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         successor_root: RootGpa,
         successor_tag: T::Tag,
         successor_physical: C,
-        root_predecessor: bool,
+        form: ExecPredecessorForm,
         successor_tables: Vec<RootGpa>,
-    ) -> Result<ExecPredecessorReceipt<T::Tag>, (ForkStockServiceError, C)> {
+    ) -> Result<ExecCommit<T::Tag>, (ForkStockServiceError, C)> {
+        let root_predecessor = form == ExecPredecessorForm::Root;
         let refuse = |tags: &mut T, error, physical| {
             let released = tags.release_unpublished(successor_tag);
             Err((released.err().unwrap_or(error), physical))
@@ -2758,6 +2869,19 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 successor_physical,
             );
         };
+        if let ExecPredecessorForm::Borrowed(id, borrower) = form {
+            return self.commit_borrowed_exec(
+                id,
+                borrower,
+                execution,
+                predecessor_mm,
+                successor,
+                successor_root,
+                successor_tag,
+                successor_physical,
+                successor_tables,
+            );
+        }
         let exact_predecessor = match self.children.get(&predecessor_key) {
             Some(child) if !root_predecessor => {
                 child.owner.carrier() == self.carrier
@@ -2859,12 +2983,12 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let replaced = self.exec_predecessors.insert(sequence, pending);
         debug_assert!(replaced.is_none());
         self.next_exec_predecessor = next;
-        Ok(ExecPredecessorReceipt {
+        Ok(ExecCommit::Replaced(ExecPredecessorReceipt {
             sequence,
             predecessor: predecessor_mm,
             successor: successor_mm,
             successor_tag,
-        })
+        }))
     }
 
     /// Consume an exact exec predecessor receipt after translation switch.
