@@ -178,3 +178,20 @@ fn a_wire_id_names_only_a_live_loan() {
         .unwrap();
     assert_eq!(stock.lent_lifecycle_id(grant.id.raw()), None, "returned");
 }
+
+/// The ARM carriers' stock tags every fork child with an ASID: a vfork
+/// child runs under its lender's ASID and must take none.
+#[test]
+fn an_asid_tagged_vfork_loan_takes_no_address_tag() {
+    use crate::asid::AsidAllocator;
+    let asids = AsidAllocator::with_limit_for_tests(1);
+    let mut stock = stock(asids.clone(), 8, 2);
+    let grant = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    // The one ASID is still free for a real fork.
+    loan(&mut stock, parent(), 302, 2, 1).unwrap();
+    assert!(stock.tags().allocate().is_err(), "the fork took the only ASID");
+    stock
+        .return_lent_lifecycle(grant.id, borrower(), |_| true)
+        .unwrap();
+    assert_eq!(stock.counters().lifecycle_loan_returns, 1);
+}
