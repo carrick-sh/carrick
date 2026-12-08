@@ -13,20 +13,26 @@
 //! The soft carrier has one seat (s3b-plan 2.4): slot 0. Its stage 1 is the
 //! engine's own, so the identity carries no HVPatch stage-1 lease.
 //!
-//! What a stop means (the exit service) is L2b. Until then
-//! [`SoftA64ExitService`] serves no stop and no pool assembles this seat: a
-//! soft A64 run still goes through `run_single_process`.
+//! - [`SoftA64ExitService`] is what a stop means: a forwarded syscall
+//!   settles through the shared forward core, and a blocking one parks the
+//!   task on its owned continuation and releases the seat (#3631 L3).
+//!
+//! No production pool assembles this seat yet (#3631 L2b-2): a soft A64 run
+//! still goes through `run_single_process`.
 #![allow(
     dead_code,
-    reason = "the seat's pool assembly and exit service land in #3631 L2b"
+    reason = "the soft root's production pool driver lands in #3631 L2b-2"
 )]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use carrick_guest_arch::CpuId;
+use carrick_guest_arch::carrier_capabilities::CarrierCapabilities;
+use carrick_hal::ThreadedEngine;
 use carrick_hal::threaded::GuestCpuState;
 use carrick_hal::{ArmedKick, RawSyscall, SyscallTrap, TrapError};
+use carrick_kernel::dispatch::SyscallRequest;
 use carrick_kernel::kernel::objects::{
     ExecutionGeneration, MigratableTaskState, ThreadExecutionLease, ThreadKey,
 };
@@ -35,14 +41,23 @@ use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftA64Kick, SoftAarch64Engi
 
 use super::aarch64::Aarch64LoadIdentity;
 use super::forward::{
-    ForwardBinding, ForwardSeat, HostAliasForward, RetainedForwardSlot, SeatForwardHost, SeatServed,
+    ForwardBinding, ForwardDecision, ForwardDisposition, ForwardRequest, ForwardSeat,
+    GuestExitStatus, GuestTerminal, HostAliasForward, HostContextCrossing, RetainedForwardSlot,
+    SeatForwardHost, SeatServed, SharedForwardHost, block_bound_forward, resume_retained_forward,
+    serve_seat_forward, settle_dispatched,
 };
 use super::{
-    CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane, LoadedStop,
+    CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane,
+    LoadedHostIngress, LoadedStop,
 };
 use crate::vcpu_loop::executor::{
     ExecutorExit, ExecutorSubmissionContext, PersistentTaskBinding, TaskLoadIdentity,
 };
+use crate::vcpu_loop::executor::{TaskBindingDirectory, TaskBindingResolver};
+use crate::vcpu_loop::signal_ingress_producer::{
+    HostIngressTarget, HostSignalEntryAction, HostSignalIngressProducer,
+};
+use carrick_kernel::kernel::{Scheduler, SubmissionAuthority};
 
 /// The soft carrier's one seat (s3b-plan 2.4).
 pub(crate) const SOFT_A64_SEAT_SLOT: usize = 0;
@@ -460,10 +475,21 @@ impl ForwardBinding<SoftA64Seat> for SoftA64TaskBinding {
     }
 }
 
-/// What a soft A64 stop means. L2b makes it the soft root lane's
-/// `service_stop` over the neutral forward settlement; until then it serves
-/// nothing, and no pool is assembled with it.
-pub(crate) struct SoftA64ExitService;
+/// What a soft A64 stop means (#3631 L2b-1 and L3). A forwarded syscall is
+/// dispatched once under the loaded task's own context and settled through
+/// the shared forward core, as on KVM x86 and soft x86: it returns, ends the
+/// run, edits the seat, or parks the task on its owned continuation
+/// ([`block_bound_forward`]), which releases the seat. The parked task's
+/// resume is the shared [`resume_retained_forward`].
+///
+/// Still refused, typed, until the soft root's driver joins the pool
+/// (#3631 L2b-2): EL0 faults and exec retargets. No
+/// production pool assembles this service yet.
+pub(crate) struct SoftA64ExitService {
+    host: SharedForwardHost,
+    capabilities: CarrierCapabilities,
+    external_signals: HostSignalIngressProducer,
+}
 
 impl SoftA64ExitService {
     fn unserved(what: &str) -> TrapError {
@@ -471,57 +497,286 @@ impl SoftA64ExitService {
             "the soft A64 exit service does not serve {what} yet (#3631 L2b)"
         ))
     }
+
+    /// End the run with `disposition`'s terminal, or complete the stopped
+    /// `frame` with its value.
+    fn settle_immediate(
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        task: SoftA64Task,
+        frame: SoftA64ForwardFrame,
+        disposition: ForwardDisposition,
+    ) -> Result<ExecutorExit, TrapError> {
+        let value = match disposition {
+            ForwardDisposition::Return(value) => value,
+            ForwardDisposition::Refused(errno) => errno.guest_retval(),
+            ForwardDisposition::Exit(status) => {
+                lane.publish_exit(GuestTerminal::Exited(status))?;
+                return Ok(ExecutorExit::Exited);
+            }
+            ForwardDisposition::Signaled(signal) => {
+                lane.publish_exit(GuestTerminal::Signaled(signal))?;
+                return Ok(ExecutorExit::Exited);
+            }
+        };
+        lane.seat_mut().complete_forward(task, frame, value)?;
+        lane.loaded_syscall_boundary()
+    }
+
+    /// Serve the loaded task's stopped syscall `raw`.
+    fn service_syscall(
+        &mut self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        task: SoftA64Task,
+        mut raw: RawSyscall,
+        submission: &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<ExecutorExit, TrapError> {
+        let mut dispatcher = self
+            .host
+            .dispatcher
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+        // EL1 served the call in ring, or hands back its original first
+        // argument for the host to serve.
+        match carrick_kernel::el1_delegation::settle_el1_boundary_for(
+            SOFT_A64_SEAT_SLOT,
+            &dispatcher,
+        ) {
+            Some(carrick_el1_abi::ServedBoundary::Completed) => {
+                drop(dispatcher);
+                let frame = SoftA64ForwardFrame::of(&raw);
+                let value = raw.args[0] as i64;
+                lane.seat_mut().complete_forward(task, frame, value)?;
+                return lane.loaded_syscall_boundary();
+            }
+            Some(
+                carrick_el1_abi::ServedBoundary::ReplayOriginal { x0 }
+                | carrick_el1_abi::ServedBoundary::ForwardOriginal { x0 },
+            ) => {
+                let orig = carrick_el1_abi::get_orig_arg0(SOFT_A64_SEAT_SLOT);
+                raw.args[0] = if orig != 0 { orig } else { x0 };
+            }
+            None => {}
+        }
+        let frame = SoftA64ForwardFrame::of(&raw);
+        let refusal = lane
+            .seat_mut()
+            .with_retained_forward(task, &frame, |engine| {
+                Ok(carrick_softcpu_aarch64_host::soft_capability_refusal(
+                    &self.capabilities,
+                    &raw,
+                    engine,
+                ))
+            })?;
+        if let Some(errno) = refusal {
+            drop(dispatcher);
+            self.host
+                .reporter
+                .record(carrick_kernel::compat::CompatEvent::partial_syscall(
+                    raw.number.0,
+                    format!("aarch64_native_{}", raw.native_number.0),
+                    carrick_kernel::compat::SyscallArgs::new(raw.args),
+                    "soft_a64_capability_refused",
+                ));
+            return Self::settle_immediate(lane, task, frame, ForwardDisposition::Refused(errno));
+        }
+        let context = binding.fresh_context()?;
+        let request = SyscallRequest::from_raw(raw);
+        let reporter = &self.host.reporter;
+        let outcome = lane
+            .seat_mut()
+            .with_retained_forward(task, &frame, |engine| {
+                dispatcher
+                    .dispatch(&context, request, engine, reporter)
+                    .map_err(|error| {
+                        TrapError::Hypervisor(format!("dispatch soft A64 syscall: {error}"))
+                    })
+            })?;
+        // The soft seat runs only the bound root, on the lease this lane
+        // holds: it is the owner, and it may park.
+        let decision = match settle_dispatched(
+            outcome,
+            HostContextCrossing::Owner { may_park: true },
+            raw.native_number.0,
+            ForwardRequest::Syscall(request),
+        )? {
+            Ok(decision) => decision,
+            Err(refusal) => {
+                self.host.stats.record_authority_refusal(refusal)?;
+                return Err(TrapError::Hypervisor(refusal.to_string()));
+            }
+        };
+        let disposition = match decision {
+            ForwardDecision::Immediate(disposition) => disposition,
+            ForwardDecision::Seat(forward) => serve_seat_forward(
+                lane.seat_mut(),
+                task,
+                SeatForwardHost {
+                    dispatcher: &mut dispatcher,
+                    context: &context,
+                },
+                forward,
+                &self.host.stats,
+            )?,
+            ForwardDecision::Blocked(request, outcome) => {
+                drop(dispatcher);
+                // The task parks on its own lease with the stopped call
+                // retained; the worker saves it and the seat is free.
+                return block_bound_forward::<SoftA64Seat, _>(
+                    binding.as_ref(),
+                    submission,
+                    request,
+                    *outcome,
+                    Some(frame),
+                );
+            }
+            ForwardDecision::HostFile { .. } => {
+                return Err(TrapError::Hypervisor(
+                    "a soft A64 syscall settled as a host-file record".into(),
+                ));
+            }
+        };
+        drop(dispatcher);
+        Self::settle_immediate(lane, task, frame, disposition)
+    }
 }
 
 impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
-    type Shared = ();
-    type RunExit = i32;
-    type Ingress = ();
+    /// The run's forward host, and the carrier capability profile the soft
+    /// root lane refuses calls against.
+    type Shared = (SharedForwardHost, CarrierCapabilities);
+    type RunExit = GuestTerminal;
+    type Ingress = LoadedHostIngress;
 
-    fn create((): &()) -> Self {
-        Self
+    fn create((host, capabilities): &(SharedForwardHost, CarrierCapabilities)) -> Self {
+        Self {
+            host: host.clone(),
+            capabilities: *capabilities,
+            external_signals: HostSignalIngressProducer::new(),
+        }
     }
 
+    /// The boundary before an entry, as the soft root lane takes it: settle
+    /// the host-work doorbell EL1 or an owed kick rang (EL1 stopped
+    /// mid-operation re-enters first), then publish one host signal to the
+    /// loaded task through the shared ingress producer, as x86 CPL0 does.
     fn publish_ingress(
         &mut self,
-        _lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
-        _binding: &Arc<SoftA64TaskBinding>,
-        _task: SoftA64Task,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        task: SoftA64Task,
         _generation: ExecutionGeneration,
-    ) -> Result<(), TrapError> {
-        Err(Self::unserved("host ingress"))
+    ) -> Result<LoadedHostIngress, TrapError> {
+        lane.seat().holding(task, "a host ingress")?;
+        let context = binding.fresh_context()?;
+        let host_signal = {
+            let dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+            let engine = &lane.seat().engine;
+            if !engine.el1_operation_suspended()
+                && let Some(slot) = engine.mailbox_slot()
+            {
+                carrick_kernel::el1_delegation::settle_pending_host_work_for(slot, &dispatcher);
+            }
+            Arc::clone(&dispatcher.host_signal)
+        };
+        let target = HostIngressTarget::from_context(&context);
+        if let Some(queue) = carrick_el1_abi::signal_ingress_host() {
+            self.external_signals
+                .publish(queue, target, |tid| host_signal.take_pending_event_for(tid))
+                .map_err(|error| {
+                    TrapError::Hypervisor(format!("soft A64 host signal ingress: {error:?}"))
+                })?;
+        }
+        Ok(LoadedHostIngress {
+            context,
+            target,
+            host_signal,
+        })
     }
 
+    /// The parked task holds a CPU again: its continuation's completion
+    /// folds under the retained frame and completes the stopped call, or
+    /// parks it again (the shared [`resume_retained_forward`]). Soft A64
+    /// has no host readiness request to sample.
     fn resume_blocked(
         &mut self,
-        _lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
-        _binding: &Arc<SoftA64TaskBinding>,
-        _task: SoftA64Task,
-        _submission: &mut ExecutorSubmissionContext<'_>,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        task: SoftA64Task,
+        submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
-        Err(Self::unserved("a blocked continuation"))
+        let host = self.host.host();
+        resume_retained_forward(
+            lane,
+            binding.as_ref(),
+            task,
+            host,
+            submission,
+            |_, readiness| match readiness {},
+        )
     }
 
     fn signal_pending_at_entry(
         &self,
         _lane: &Lane<SoftA64Seat, SoftA64TaskBinding>,
-        (): &(),
+        ingress: &LoadedHostIngress,
     ) -> bool {
-        false
+        ingress.entry_action(&self.external_signals) == HostSignalEntryAction::RepublishBeforeEntry
+    }
+
+    /// A host signal the ingress could not publish yet is owed to EL1's next
+    /// boundary: the pending host-work bit makes the entry leave there.
+    fn entering_loaded(
+        &mut self,
+        _lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        ingress: &mut LoadedHostIngress,
+    ) -> Result<(), TrapError> {
+        if ingress.entry_action(&self.external_signals)
+            == HostSignalEntryAction::MarkPendingHostWorkAndEnter
+        {
+            carrick_el1_abi::mark_pending_host_work(SOFT_A64_SEAT_SLOT);
+        }
+        Ok(())
     }
 
     fn service_loaded_stop(
         &mut self,
-        _lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
-        _binding: &Arc<SoftA64TaskBinding>,
-        _task: SoftA64Task,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        task: SoftA64Task,
         _generation: ExecutionGeneration,
-        (): (),
-        _stopped: SoftA64Stop,
+        _ingress: LoadedHostIngress,
+        stopped: SoftA64Stop,
         _exited: usize,
-        _submission: &mut ExecutorSubmissionContext<'_>,
+        submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<LoadedStop, TrapError> {
-        Err(Self::unserved("a loaded stop"))
+        let raw = match stopped.next {
+            Ok(Some(raw)) => raw,
+            // The entry returned on its kick, or at a boundary that owes
+            // the guest nothing: the lane's reschedule rule decides.
+            Ok(None) => return Ok(LoadedStop::Kick),
+            // The in-ring root owner retired the process: its terminal
+            // status is the run's result.
+            Err(TrapError::NativeRootExit { status }) => {
+                let (code, _) = carrick_kernel::run_result::native_terminal_exit(status)
+                    .ok_or_else(|| {
+                        TrapError::Hypervisor(format!(
+                            "soft A64 root exit status {status:?} exceeds the result domain"
+                        ))
+                    })?;
+                lane.publish_exit(GuestTerminal::Exited(GuestExitStatus::from_linux_code(
+                    code,
+                )))?;
+                return Ok(LoadedStop::Settled(ExecutorExit::Exited));
+            }
+            Err(error) => return Err(Self::unserved(&format!("the stop {error}"))),
+        };
+        self.service_syscall(lane, binding, task, raw, submission)
+            .map(LoadedStop::Settled)
     }
 
     fn service_idle_stop(
@@ -539,6 +794,42 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
         _successor: &Arc<SoftA64TaskBinding>,
     ) -> Result<(), TrapError> {
         Err(Self::unserved("an exec retarget"))
+    }
+}
+
+/// The soft A64 pool's binding directory: the neutral directory's lookups.
+/// Soft A64 has no exec yet, so an exec replacement is the resolver's
+/// default typed refusal.
+impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64TaskBinding> {
+    fn install_scheduler(self: &Arc<Self>, scheduler: &Arc<Scheduler>) -> Result<(), TrapError> {
+        TaskBindingDirectory::install_scheduler(self, scheduler)
+    }
+
+    fn resolve(
+        &self,
+        thread: ThreadKey,
+        generation: ExecutionGeneration,
+    ) -> Result<Arc<SoftA64TaskBinding>, TrapError> {
+        self.resolve_active(thread, generation)
+    }
+
+    fn take_submission_authority(
+        &self,
+        thread: ThreadKey,
+        generation: ExecutionGeneration,
+    ) -> Option<SubmissionAuthority> {
+        self.take_authority(thread, generation)
+    }
+
+    fn restore_submission_authority(
+        &self,
+        authority: SubmissionAuthority,
+    ) -> Result<(), SubmissionAuthority> {
+        self.restore_authority(authority)
+    }
+
+    fn retire(&self, thread: ThreadKey, generation: ExecutionGeneration) {
+        TaskBindingDirectory::retire(self, thread, generation);
     }
 }
 

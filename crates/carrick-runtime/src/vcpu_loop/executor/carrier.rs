@@ -222,6 +222,30 @@ pub(crate) enum IdleStop {
     RootExit(IdleRootExit),
 }
 
+/// One loaded boundary's host signal ingress, from its publication to the
+/// armed entry: the context it was published under, the ring owner it named
+/// (`None`: no owner to publish to), and the host bridge a signal arriving
+/// after the publication is read from.
+pub(crate) struct LoadedHostIngress {
+    pub(crate) context: KernelContext,
+    pub(crate) target: Option<crate::vcpu_loop::signal_ingress_producer::HostIngressTarget>,
+    pub(crate) host_signal: Arc<dyn carrick_hal::HostSignalBridge>,
+}
+
+impl LoadedHostIngress {
+    /// What `producer` asks of the entry this ingress was published for.
+    pub(crate) fn entry_action(
+        &self,
+        producer: &crate::vcpu_loop::signal_ingress_producer::HostSignalIngressProducer,
+    ) -> crate::vcpu_loop::signal_ingress_producer::HostSignalEntryAction {
+        producer.entry_action(
+            self.target,
+            self.context.thread().registry_id(),
+            self.host_signal.as_ref(),
+        )
+    }
+}
+
 /// What a stopped guest entry means on one ISA, and the host work it needs.
 pub(crate) trait IsaExitService<S: CarrierSeat, B: IsaTaskBinding<S, Service = Self>>:
     Sized + 'static
