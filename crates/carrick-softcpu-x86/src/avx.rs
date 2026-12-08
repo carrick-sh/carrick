@@ -67,6 +67,47 @@ pub(crate) fn baseline_sse(insn: &Instruction) -> bool {
                 | Mnemonic::Pextrw
                 | Mnemonic::Movntdq
                 | Mnemonic::Movnti
+                // #3818: the rest of the x86-64 baseline (SSE/SSE2) XMM set.
+                // glibc's ld.so uses PSLLDQ before main.
+                | Mnemonic::Pslldq
+                | Mnemonic::Psllq
+                | Mnemonic::Psraw
+                | Mnemonic::Psrad
+                | Mnemonic::Packsswb
+                | Mnemonic::Packssdw
+                | Mnemonic::Paddsb
+                | Mnemonic::Paddsw
+                | Mnemonic::Paddusb
+                | Mnemonic::Paddusw
+                | Mnemonic::Psubsb
+                | Mnemonic::Psubsw
+                | Mnemonic::Psubusw
+                | Mnemonic::Pcmpgtw
+                | Mnemonic::Pmulhw
+                | Mnemonic::Pmulhuw
+                | Mnemonic::Pminsw
+                | Mnemonic::Pmaxsw
+                | Mnemonic::Pavgw
+                | Mnemonic::Comiss
+                | Mnemonic::Cvtdq2pd
+                | Mnemonic::Cvtpd2dq
+                | Mnemonic::Cvttpd2dq
+                | Mnemonic::Cvtpd2ps
+                | Mnemonic::Cvtps2dq
+                | Mnemonic::Cvttps2dq
+                | Mnemonic::Cvtps2pd
+                | Mnemonic::Cvtsd2si
+                | Mnemonic::Cvtsd2ss
+                | Mnemonic::Cvtss2si
+                | Mnemonic::Cvttss2si
+                | Mnemonic::Movmskpd
+                | Mnemonic::Rcpss
+                | Mnemonic::Rsqrtps
+                | Mnemonic::Rsqrtss
+                | Mnemonic::Unpckhps
+                | Mnemonic::Unpcklpd
+                | Mnemonic::Movntps
+                | Mnemonic::Movntpd
         )
 }
 
@@ -349,6 +390,8 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
         Mnemonic::Vmovntps
             | Mnemonic::Vmovntpd
             | Mnemonic::Vmovntdq
+            | Mnemonic::Movntps
+            | Mnemonic::Movntpd
             | Mnemonic::Movntdq
             | Mnemonic::Movnti
     ) {
