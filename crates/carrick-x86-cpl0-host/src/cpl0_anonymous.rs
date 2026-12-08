@@ -1685,42 +1685,31 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         self.exec_owner.census()
     }
 
+    /// Serve the fork-stock crossing through the shared protocol
+    /// (`carrick_hal::fork_stock::crossing`, #3675 slice 2a). This carrier
+    /// authenticates every crossing itself: an unauthenticated or unrouted
+    /// record is a broken carrier invariant here, never a guest answer.
     pub fn service_fork_stock<I: CarrierCpuIo>(
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
     ) -> Result<Option<(GuestArchBinding, carrick_el1_abi::EntryTaskKey)>, TrapError> {
+        let mut crossing = X86ForkStockCrossing {
+            custody: self,
+            lease,
+            execution: None,
+            address: 0,
+        };
+        carrick_hal::fork_stock::crossing::serve_fork_stock_crossing(&mut crossing)
+            .map(|served| served.child)
+    }
+
+    fn loan_fork_stock<I: CarrierCpuIo>(
+        &mut self,
+        lease: &StoppedCpuLease<'_, I>,
+        execution: GrantExecution,
+        address: u64,
+    ) -> Result<(), TrapError> {
         use carrick_el1_abi::ForkStockExchange;
-        let execution = self.physical_execution(lease)?;
-        self.drain_fork_quarantine(execution)?;
-        let address = lease.io.get_reg(X86Reg::Rax)?;
-        let (_, tag) =
-            unsafe { self.read_stack_record::<u64, I>(lease, execution.context, address) }?;
-        match carrick_el1_abi::ForkStockKind::decode(tag) {
-            Some(carrick_el1_abi::ForkStockKind::Loan) => {}
-            Some(carrick_el1_abi::ForkStockKind::Descriptor) => {
-                self.settle_native_descriptor_reply(lease, execution, address)?;
-                return Ok(None);
-            }
-            Some(carrick_el1_abi::ForkStockKind::Reserve) => {
-                self.reserve_fork_stock(lease, execution, address)?;
-                return Ok(None);
-            }
-            Some(
-                carrick_el1_abi::ForkStockKind::Commit | carrick_el1_abi::ForkStockKind::Abort,
-            ) => {
-                return self.settle_fork_stock(lease, execution, address);
-            }
-            // A borrowing vfork child's lifecycle-only loan (#3799) shares
-            // the venue under its own tags, which `ForkStockKind` never
-            // decodes.
-            None if carrick_el1_abi::VforkLifecycleKind::decode(tag).is_some() => {
-                self.serve_vfork_lifecycle(lease, execution, address)?;
-                return Ok(None);
-            }
-            None => {
-                return Err(fail("physical fork stock unknown record tag"));
-            }
-        }
         let physical =
             self.stack_record_physical::<ForkStockExchange, I>(lease, execution.context, address)?;
         let bytes = self
@@ -1761,7 +1750,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         self._vm
             .write(physical, bytes)
             .map_err(|error| fail(error.to_string()))?;
-        Ok(None)
+        Ok(())
     }
 
     /// Serve a borrowing vfork child's lifecycle-only loan (#3799) on the
@@ -2368,7 +2357,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         lease: &StoppedCpuLease<'_, I>,
         execution: GrantExecution,
         address: u64,
-    ) -> Result<Option<(GuestArchBinding, carrick_el1_abi::EntryTaskKey)>, TrapError> {
+    ) -> Result<X86ForkStockServed, TrapError> {
         use carrick_el1_abi::ForkStockSettlement;
         let loan = self
             .fork_stock
@@ -2459,24 +2448,37 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         } else {
             None
         };
-        // The loan no longer names the parent (or its committed child): a
-        // settlement doorbell refused `ForkLoanPending` waits for exactly
-        // this `PendingEdit` release (#1369 slice 3, L1).
+        // The settlement's release is the shared crossing's step, published
+        // after this custody step (`X86ForkStockCrossing::publish_settled`).
+        Ok(X86ForkStockServed {
+            child: child_binding,
+            committed: committed_child,
+        })
+    }
+
+    /// The loan no longer names the parent (or its committed child): a
+    /// settlement doorbell refused `ForkLoanPending` waits for exactly this
+    /// `PendingEdit` release (#1369 slice 3, L1).
+    fn publish_fork_settlement(
+        &mut self,
+        execution: GrantExecution,
+        committed: Option<AddressContext<RootGpa>>,
+    ) -> Result<(), TrapError> {
         let parent = carrick_el1_abi::ReservationMm::new(execution.context.mm.raw().get())
             .ok_or_else(|| fail("physical fork parent MM"))?;
         self.publish_space_release(
             parent,
             carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit,
         )?;
-        if let Some(child) = committed_child
-            .and_then(|child| carrick_el1_abi::ReservationMm::new(child.mm.raw().get()))
+        if let Some(child) =
+            committed.and_then(|child| carrick_el1_abi::ReservationMm::new(child.mm.raw().get()))
         {
             self.publish_space_release(
                 child,
                 carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit,
             )?;
         }
-        Ok(child_binding)
+        Ok(())
     }
 
     fn cow_pool(&self) -> Result<&carrick_el1_abi::CowGrantPool, TrapError> {
@@ -5676,3 +5678,129 @@ use return_settlement::CowPause;
 pub use return_settlement::ReturnSettlementCounters;
 #[cfg(feature = "test-support")]
 pub use return_settlement::{OwedReturnHolderHold, OwedReturnHolderRelease};
+
+/// What one x86 fork-stock crossing yields: the committed child to run, and
+/// the committed child's context its settlement release names.
+pub(super) struct X86ForkStockServed {
+    child: Option<(GuestArchBinding, carrick_el1_abi::EntryTaskKey)>,
+    committed: Option<AddressContext<RootGpa>>,
+}
+
+impl X86ForkStockServed {
+    const ANSWERED: Self = Self {
+        child: None,
+        committed: None,
+    };
+}
+
+impl carrick_hal::fork_stock::crossing::ForkStockServed for X86ForkStockServed {
+    /// Every settlement this carrier returns settled: a refused one is a
+    /// broken carrier invariant (`Err`), never an answer.
+    fn settled(&self) -> bool {
+        true
+    }
+}
+
+/// The x86 carrier's memory mechanics for the shared fork-stock crossing
+/// (#3675 slice 2a): records are copied in and out through the stopped
+/// root's translation of its kernel stack.
+struct X86ForkStockCrossing<'c, 'l, 'io, M: CarrierMemoryIo, I: CarrierCpuIo> {
+    custody: &'c mut Cpl0HostCustody<M>,
+    lease: &'l StoppedCpuLease<'io, I>,
+    execution: Option<GrantExecution>,
+    address: u64,
+}
+
+impl<M: CarrierMemoryIo, I: CarrierCpuIo> X86ForkStockCrossing<'_, '_, '_, M, I> {
+    fn context(&self) -> Result<AddressContext<RootGpa>, TrapError> {
+        self.execution
+            .map(|execution| execution.context)
+            .ok_or_else(|| fail("physical fork stock unauthenticated"))
+    }
+}
+
+impl<M: CarrierMemoryIo, I: CarrierCpuIo> carrick_hal::fork_stock::crossing::ForkStockCrossing
+    for X86ForkStockCrossing<'_, '_, '_, M, I>
+{
+    type Error = TrapError;
+    type Served = X86ForkStockServed;
+
+    /// This carrier authenticates the stopped CPU itself, and drains its
+    /// fork quarantine before any record is read.
+    fn execution(&mut self) -> Result<Option<GrantExecution>, TrapError> {
+        let execution = self.custody.physical_execution(self.lease)?;
+        self.custody.drain_fork_quarantine(execution)?;
+        self.execution = Some(execution);
+        Ok(Some(execution))
+    }
+
+    fn tag(&mut self) -> Result<Option<u64>, TrapError> {
+        self.address = self.lease.io.get_reg(X86Reg::Rax)?;
+        let context = self.context()?;
+        // SAFETY: a tag word is a plain initialized u64.
+        let (_, tag) = unsafe {
+            self.custody
+                .read_stack_record::<u64, I>(self.lease, context, self.address)
+        }?;
+        Ok(Some(tag))
+    }
+
+    fn unrouted(&mut self, _: Option<u64>) -> Result<X86ForkStockServed, TrapError> {
+        Err(fail("physical fork stock unknown record tag"))
+    }
+
+    fn unauthenticated(
+        &mut self,
+        _: carrick_hal::fork_stock::crossing::ForkStockRoute,
+    ) -> Result<X86ForkStockServed, TrapError> {
+        Err(fail("physical fork stock unauthenticated"))
+    }
+
+    fn loan(&mut self, execution: GrantExecution) -> Result<X86ForkStockServed, TrapError> {
+        self.custody
+            .loan_fork_stock(self.lease, execution, self.address)?;
+        Ok(X86ForkStockServed::ANSWERED)
+    }
+
+    fn descriptor(&mut self, execution: GrantExecution) -> Result<X86ForkStockServed, TrapError> {
+        self.custody
+            .settle_native_descriptor_reply(self.lease, execution, self.address)?;
+        Ok(X86ForkStockServed::ANSWERED)
+    }
+
+    fn reserve(&mut self, execution: GrantExecution) -> Result<X86ForkStockServed, TrapError> {
+        self.custody
+            .reserve_fork_stock(self.lease, execution, self.address)?;
+        Ok(X86ForkStockServed::ANSWERED)
+    }
+
+    /// The record itself names commit or abort (`abort_matches`); the
+    /// route's kind decoded the same tag word.
+    fn settle(
+        &mut self,
+        execution: GrantExecution,
+        _: carrick_hal::fork_stock::crossing::SettlementKind,
+    ) -> Result<X86ForkStockServed, TrapError> {
+        self.custody
+            .settle_fork_stock(self.lease, execution, self.address)
+    }
+
+    fn vfork_lifecycle(
+        &mut self,
+        execution: GrantExecution,
+        _: carrick_el1_abi::VforkLifecycleKind,
+    ) -> Result<X86ForkStockServed, TrapError> {
+        self.custody
+            .serve_vfork_lifecycle(self.lease, execution, self.address)?;
+        Ok(X86ForkStockServed::ANSWERED)
+    }
+
+    fn publish_settled(
+        &mut self,
+        execution: GrantExecution,
+        served: &X86ForkStockServed,
+    ) -> Result<(), TrapError> {
+        self.custody
+            .publish_fork_settlement(execution, served.committed)
+    }
+}
