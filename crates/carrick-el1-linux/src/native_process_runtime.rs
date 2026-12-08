@@ -1643,6 +1643,48 @@ impl MapStash {
     }
 }
 
+/// #2876: a process's armed `ITIMER_REAL`, on the guest signal counter.
+/// Per process, never per thread: a fork child starts without one (its
+/// resources are fresh) and an exec survivor keeps its resources, so the
+/// timer survives exec as setitimer(2) requires.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RealTimer {
+    /// The counter tick of the next expiry.
+    due: u64,
+    /// The reload, in ticks; zero is a one-shot timer.
+    interval_ticks: u64,
+    /// The reload as set, so `getitimer` reads back the exact interval.
+    interval_ns: u64,
+}
+
+impl RealTimer {
+    /// The timer after an expiry observed at `now`: a one-shot timer ends,
+    /// an interval timer moves to its first due point after `now` (missed
+    /// periods coalesce into the one pending SIGALRM).
+    fn after_expiry(self, now: u64) -> Option<Self> {
+        if self.interval_ticks == 0 {
+            return None;
+        }
+        let missed = now.saturating_sub(self.due) / self.interval_ticks;
+        Some(Self {
+            due: self
+                .due
+                .saturating_add(self.interval_ticks.saturating_mul(missed.saturating_add(1))),
+            ..self
+        })
+    }
+}
+
+fn nanos_to_ticks(nanos: u64, frequency: u64) -> u64 {
+    u64::try_from((u128::from(nanos) * u128::from(frequency)).div_ceil(1_000_000_000))
+        .unwrap_or(u64::MAX)
+}
+
+fn ticks_to_nanos(ticks: u64, frequency: u64) -> u64 {
+    u64::try_from((u128::from(ticks) * 1_000_000_000).div_ceil(u128::from(frequency)))
+        .unwrap_or(u64::MAX)
+}
+
 #[derive(Default)]
 struct ProcessCpuState {
     retired_ticks: carrick_sched_core::CpuTickPair,
@@ -1679,6 +1721,8 @@ pub struct NativeResources<'a, M, C: ProcessContext> {
     /// owes its abort: the next fork of any of its threads runs it first,
     /// exactly once, and its exit runs it before the MM retires.
     owed_fork_abort: Option<OwedForkAbort>,
+    /// This process's `ITIMER_REAL` (#2876).
+    real_timer: Option<RealTimer>,
 }
 
 /// Refusal from [`NativeProcessService::prepare_mm`].
@@ -5359,6 +5403,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             file_table,
             execution_generation: binding.generation,
             owed_fork_abort: None,
+            real_timer: None,
         };
         let mut owner = Owner::new();
         let mut initial = GuestTask::new(
@@ -7437,6 +7482,23 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if self.runtime.graph.lock().has_member_wait(&self.record) {
             return Err(NativeFailure::Quarantined);
         }
+        // #2876: a signal wait is where the process's ITIMER_REAL comes due.
+        // One already due raises SIGALRM now (publishing the channel), and
+        // the decision reruns to see it; otherwise the park's timer lease
+        // also covers the itimer's due point, and the woken member's rerun
+        // raises it. The wait keeps its own deadline for its own answer.
+        if self.fire_due_real_timer()? {
+            return Ok(SignalPark::Rerun);
+        }
+        let lease_deadline = match (deadline, self.real_timer_due()?) {
+            (Some(own), Some(due)) => Some(carrick_guest_arch::Deadline(
+                carrick_guest_arch::CounterTick::new(own.0.raw().min(due)),
+            )),
+            (None, Some(due)) => Some(carrick_guest_arch::Deadline(
+                carrick_guest_arch::CounterTick::new(due),
+            )),
+            (own, None) => own,
+        };
         let zone = self.source.zone;
         let record = zone
             .slot(self.source.slot)
@@ -7466,7 +7528,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return Ok(SignalPark::Rerun);
         }
         let sequence = zone.next_seq(record);
-        self.arm_park_timer(record, sequence, deadline)?;
+        self.arm_park_timer(record, sequence, lease_deadline)?;
         zone.enqueue(&guard, record, sequence, channel.mm, address, u32::MAX, 0)
             .map_err(|_| {
                 zone.cancel_timer_admission(self.record);
@@ -7605,6 +7667,97 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
             }
         }
+    }
+    /// The counter tick this process's `ITIMER_REAL` next comes due, if armed.
+    fn real_timer_due(&self) -> Result<Option<u64>, NativeFailure> {
+        let graph = self.runtime.graph.lock();
+        let row = graph
+            .owner
+            .task(self.key)
+            .map_err(|_| NativeFailure::Stale)?;
+        Ok(row.native().resources().real_timer.map(|timer| timer.due))
+    }
+    /// Raise SIGALRM for this process if its `ITIMER_REAL` is due (#2876).
+    /// The expiry and its reload commit under the graph lock, so of two
+    /// members that observe one due point only one raises it. The signal
+    /// goes through the process-directed `kill` path: the process inbox,
+    /// then a kick to each member that does not block it. `true` when it
+    /// raised one.
+    fn fire_due_real_timer(&mut self) -> Result<bool, NativeFailure> {
+        let now = self.service.signal_now()?.raw();
+        let pid = {
+            let mut graph = self.runtime.graph.lock();
+            let row = graph
+                .owner
+                .task_mut(self.key)
+                .map_err(|_| NativeFailure::Stale)?;
+            let pid = row.metadata().namespace_pid;
+            let resources = row.native_mut().resources_mut();
+            let Some(timer) = resources.real_timer else {
+                return Ok(false);
+            };
+            if now < timer.due {
+                return Ok(false);
+            }
+            resources.real_timer = timer.after_expiry(now);
+            pid
+        };
+        let alarm = carrick_signal_core::policy::Signal::ALRM.number();
+        let request = carrick_personality_linux::signal::SignalRequest::from_abi(alarm as u64)
+            .map_err(|_| NativeFailure::Invalid)?;
+        carrick_personality_linux::signal::ProcessSignals::kill(
+            self,
+            carrick_personality_linux::signal::SignalProcessSelector::from_abi(u64::from(pid)),
+            request,
+            carrick_personality_linux::signal::SignalInfo::Generated(Some(
+                carrick_personality_linux::abi::signal::LinuxSiginfo::kernel(alarm),
+            )),
+        )
+        .map_err(|_| NativeFailure::Stale)?;
+        Ok(true)
+    }
+    /// Swap (`Some`) or read (`None`) this process's `ITIMER_REAL`. A due
+    /// timer fires first, so the old value is never an overdue one. Arming
+    /// publishes the process's signal channel: a member already parked in a
+    /// signal wait re-decides and re-parks with a lease that covers the new
+    /// due point.
+    fn swap_real_timer(
+        &mut self,
+        new: Option<carrick_personality_linux::itimer::TimerValue>,
+    ) -> Result<carrick_personality_linux::itimer::TimerValue, NativeFailure> {
+        use carrick_personality_linux::itimer::TimerValue;
+        self.fire_due_real_timer()?;
+        let now = self.service.signal_now()?.raw();
+        let frequency = self.service.signal_frequency()?.raw().get();
+        let (old, channel) = {
+            let mut graph = self.runtime.graph.lock();
+            let resources = graph
+                .owner
+                .task_mut(self.key)
+                .map_err(|_| NativeFailure::Stale)?
+                .native_mut()
+                .resources_mut();
+            let old = resources
+                .real_timer
+                .map_or(TimerValue::DISARMED, |timer| TimerValue {
+                    value_ns: ticks_to_nanos(timer.due.saturating_sub(now).max(1), frequency),
+                    interval_ns: timer.interval_ns,
+                });
+            let Some(new) = new else {
+                return Ok(old);
+            };
+            resources.real_timer = (new.value_ns != 0).then(|| RealTimer {
+                due: now.saturating_add(nanos_to_ticks(new.value_ns, frequency)),
+                interval_ticks: nanos_to_ticks(new.interval_ns, frequency),
+                interval_ns: new.interval_ns,
+            });
+            let armed = resources.real_timer.is_some();
+            (old, armed.then(|| resources.channel.clone()).flatten())
+        };
+        if let Some(channel) = channel {
+            self.publish_channel(&channel)?;
+        }
+        Ok(old)
     }
     /// One complete nanosleep/clock_nanosleep decision, shared by the entry
     /// and every resume of the same sleep. In order: a passed deadline returns
@@ -11132,6 +11285,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             file_table: child_file_table,
             execution_generation: carrick_core_abi::SnapshotGeneration::INITIAL,
             owed_fork_abort: None,
+            real_timer: None,
         };
         let mut child = GuestTask::new(
             GuestTaskMetadata {
@@ -14049,6 +14203,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
             }
         }
+    }
+    fn real_timer(
+        &mut self,
+        new: Option<carrick_personality_linux::itimer::TimerValue>,
+    ) -> Option<
+        Result<carrick_personality_linux::itimer::TimerValue, carrick_syscall_abi::LinuxErrno>,
+    > {
+        Some(
+            self.swap_real_timer(new)
+                .map_err(|failure| carrick_syscall_abi::LinuxErrno::new(-failure.errno() as i32)),
+        )
     }
     fn sleeps_in_ring(&self) -> bool {
         // The run root keeps its host continuation; every other process in
