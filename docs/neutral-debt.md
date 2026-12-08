@@ -58,8 +58,9 @@ the compiler no longer needs is refused as stale, so it cannot pre-admit a
 load. The check compiles in `<target>/neutral-debt/<checkout key>`: Cargo
 names a member's units relative to the workspace root, so two checkouts
 sharing a `CARGO_TARGET_DIR` would otherwise read each other's dep-info.
-`CARRICK_NEUTRAL_DEBT_LOADS=0` skips the compile; only the test that drives
-the counters on a copy of the real tree sets it.
+`CARRICK_NEUTRAL_DEBT_LOADS=0` skips the compile; only the two tests that
+run on a copy of the real tree set it (the counter witness, and the
+lint-source reporting-order witness in `tests/cli.rs`).
 
 **Layer 2 is a trend counter.** The source census still counts, per crate:
 

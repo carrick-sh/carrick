@@ -346,6 +346,10 @@ fn lint_source_reports_later_checks_after_a_ratchet_failure() {
         .arg("lint-source")
         .env_remove("CARRICK_AUTHORITY_BASE")
         .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+        // This witnesses lint-source's reporting order, not compiler loads:
+        // reading them would compile a cold copy of the whole workspace.
+        // `lint_source_runs_the_ratchet` drives loads through lint-source.
+        .env("CARRICK_NEUTRAL_DEBT_LOADS", "0")
         .output()
         .unwrap();
     assert!(!failed.status.success());
