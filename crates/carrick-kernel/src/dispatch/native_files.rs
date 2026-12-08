@@ -4702,6 +4702,260 @@ mod tests {
         copy_up_work_dir_outside_guest_namespace(true);
     }
 
+    /// #3748 round 4 (P0-2): an `AF_UNIX` `sun_path` is a guest path like
+    /// any other, so it goes through the path codec. After a copy-up has
+    /// made the work directory, a guest `bind` or `connect` to the work
+    /// directory's UTF-8 spelling answers `ENOENT` and creates nothing in it;
+    /// a guest directory of that spelling is the guest's own and takes the
+    /// socket node. Driven through the dispatcher's `socket`/`bind`/`connect`
+    /// with each ISA's syscall decode.
+    fn unix_socket_path_stays_in_the_guest_namespace(x86: bool) {
+        use carrick_abi::syscall::nr;
+        const SRC: &[u8] = b"/usr/lib/libc.so.6";
+        let upper = tempfile::tempdir().unwrap();
+        let mut fixture = attached_mutation_child(upper.path());
+        let auth = authority_of(&fixture.dispatcher).in_cwd("/");
+        let open = [FDCWD as u64, 0, carrick_abi::LINUX_O_RDWR, 0, 0, 0];
+        let copied = if x86 {
+            fixture.child_call_x86(&auth, 257, open, &[(1, SRC)])
+        } else {
+            fixture.child_call(&auth, 56, open, &[(1, SRC)])
+        };
+        assert!(copied >= 0, "copy-up: {copied}");
+        let work = upper.path().join(COPY_UP_WORK_DIR);
+        let snapshot = || {
+            let mut seen = Vec::new();
+            let mut dirs = vec![work.clone()];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        dirs.push(path.clone());
+                    }
+                    seen.push(path);
+                }
+            }
+            seen.sort();
+            seen
+        };
+        let before = snapshot();
+        assert!(!before.is_empty(), "the copy-up made its work directory");
+
+        // (x86 native, canonical) numbers; each call is decoded as its ISA.
+        let socket = (41, nr::SOCKET.raw() as u64);
+        let bind = (49, nr::BIND.raw() as u64);
+        let connect = (42, nr::CONNECT.raw() as u64);
+        let call = |dispatcher: &mut SyscallDispatcher,
+                    nrs: (u64, u64),
+                    args: [u64; 6],
+                    path: &[u8]| {
+            const BASE: u64 = 0x4_0000;
+            let mut memory = super::super::outcome::LinearMemory::new(BASE, vec![0u8; 0x1000]);
+            memory.bytes[..2].copy_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
+            memory.bytes[2..2 + path.len()].copy_from_slice(path);
+            let args = args.map(|arg| if arg == u64::MAX { BASE } else { arg });
+            let (ordinal, args) = if x86 {
+                let call = carrick_personality_linux::entry::decode_x86_64(nrs.0, args, 0);
+                (call.canonical.0, call.args)
+            } else {
+                (nrs.1, args)
+            };
+            let context = dispatcher.capture_one_task_context().unwrap();
+            match dispatcher
+                .dispatch(
+                    &context,
+                    super::super::SyscallRequest::new(ordinal, crate::compat::SyscallArgs(args)),
+                    &mut memory,
+                    &crate::compat::CompatReporter::default(),
+                )
+                .unwrap()
+            {
+                DispatchOutcome::Returned { value } => value,
+                DispatchOutcome::Errno { errno } => errno.guest_retval(),
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        };
+        let stream = [libc::AF_UNIX as u64, 1, 0, 0, 0, 0];
+        let len = |path: &[u8]| 2 + path.len() as u64 + 1;
+        let probe = format!("/{COPY_UP_WORK_DIR}/probe.sock");
+        let lock = format!("/{COPY_UP_WORK_DIR}/.carrick.sweep.lock");
+        for (name, target) in [("bind", &probe), ("bind", &lock), ("connect", &lock)] {
+            let fd = call(&mut fixture.dispatcher, socket, stream, b"");
+            assert!(fd >= 0, "x86={x86}: socket: {fd}");
+            let path = target.as_bytes();
+            let nrs = if name == "bind" { bind } else { connect };
+            let rc = call(
+                &mut fixture.dispatcher,
+                nrs,
+                [fd as u64, u64::MAX, len(path), 0, 0, 0],
+                path,
+            );
+            assert_eq!(rc, -2, "x86={x86}: {name} {target:?} answers ENOENT");
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "x86={x86}: nothing in the work directory"
+        );
+
+        // The guest's own directory of that spelling takes the node.
+        let dir = format!("/{COPY_UP_WORK_DIR}");
+        let mkdir = [FDCWD as u64, 0, 0o755, 0, 0, 0];
+        let made = if x86 {
+            fixture.child_call_x86(&auth, 258, mkdir, &[(1, dir.as_bytes())])
+        } else {
+            fixture.child_call(&auth, 34, mkdir, &[(1, dir.as_bytes())])
+        };
+        assert_eq!(made, 0, "x86={x86}: the guest's lookalike directory");
+        // The host node is a hash of `sun_path` in a process-wide directory:
+        // one name per ISA, so the two witnesses can run at once.
+        let own = format!("{dir}/probe-x86-{x86}.sock");
+        let fd = call(&mut fixture.dispatcher, socket, stream, b"");
+        let rc = call(
+            &mut fixture.dispatcher,
+            bind,
+            [fd as u64, u64::MAX, len(own.as_bytes()), 0, 0, 0],
+            own.as_bytes(),
+        );
+        assert_eq!(rc, 0, "x86={x86}: bind in the guest's own directory");
+        let guest_dir = carrick_vfs::pathcodec::encode_bytes(COPY_UP_WORK_DIR.as_bytes());
+        assert!(
+            upper
+                .path()
+                .join(guest_dir)
+                .join(format!("probe-x86-{x86}.sock"))
+                .exists(),
+            "x86={x86}: the node is in the guest's directory"
+        );
+        assert_eq!(
+            snapshot(),
+            before,
+            "x86={x86}: and not in the work directory"
+        );
+    }
+
+    /// #3748 round 4 (P0-2): after a copy-up has made the work directory,
+    /// and with no guest lookalike, every guest path call that could name it
+    /// answers `ENOENT`, through each ISA's production decode and venue:
+    /// `openat` of it, of an entry in it, and via `..` from a child;
+    /// `renameat2`, `linkat` and `symlinkat` into it. The listing of `/`
+    /// omits it and nothing in it changes. The path codec answers first; the
+    /// backend guard answers if a codec site is lost. (`mknodat` is not a
+    /// venue call; its backend entry, `create_device`/`create_fifo`, is
+    /// witnessed in `carrick-vfs`.)
+    fn work_dir_unreachable_after_copy_up(x86: bool) {
+        const SRC: &[u8] = b"/usr/lib/libc.so.6";
+        let upper = tempfile::tempdir().unwrap();
+        let fixture = attached_mutation_child(upper.path());
+        let auth = authority_of(&fixture.dispatcher).in_cwd("/");
+        // (aarch64 = canonical, x86_64 native) numbers.
+        let call = |nrs: (u64, u64), args: [u64; 6], inputs: &[(usize, &[u8])]| {
+            if x86 {
+                fixture.child_call_x86(&auth, nrs.1, args, inputs)
+            } else {
+                fixture.child_call(&auth, nrs.0, args, inputs)
+            }
+        };
+        let at = FDCWD as u64;
+        let copied = call(
+            (56, 257),
+            [at, 0, carrick_abi::LINUX_O_RDWR, 0, 0, 0],
+            &[(1, SRC)],
+        );
+        assert!(copied >= 0, "x86={x86}: copy-up: {copied}");
+        let work = upper.path().join(COPY_UP_WORK_DIR);
+        let snapshot = || {
+            let mut seen = Vec::new();
+            let mut dirs = vec![work.clone()];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        dirs.push(path.clone());
+                    }
+                    seen.push(path);
+                }
+            }
+            seen.sort();
+            seen
+        };
+        let before = snapshot();
+        assert!(
+            !before.is_empty(),
+            "x86={x86}: the copy-up made its work directory"
+        );
+
+        let w = format!("/{COPY_UP_WORK_DIR}");
+        let inside = |leaf: &str| format!("{w}/{leaf}");
+        let dir_flags = carrick_abi::LINUX_O_RDONLY | carrick_abi::LINUX_O_DIRECTORY;
+        let rd = carrick_abi::LINUX_O_RDONLY;
+        for (path, flags) in [
+            (w.clone(), dir_flags),
+            (inside(".carrick.sweep.lock"), rd),
+            (format!("/tmp/..{w}"), dir_flags),
+            (format!("/tmp/..{w}/.carrick.sweep.lock"), rd),
+        ] {
+            let rc = call((56, 257), [at, 0, flags, 0, 0, 0], &[(1, path.as_bytes())]);
+            assert_eq!(rc, -2, "x86={x86}: openat {path:?}");
+        }
+        let renamed = inside("renamed");
+        let rc = call(
+            (276, 316),
+            [at, 0, at, 0, 0, 0],
+            &[(1, SRC), (3, renamed.as_bytes())],
+        );
+        assert_eq!(rc, -2, "x86={x86}: renameat2 into it");
+        let linked = inside("linked");
+        let rc = call(
+            (37, 265),
+            [at, 0, at, 0, 0, 0],
+            &[(1, SRC), (3, linked.as_bytes())],
+        );
+        assert_eq!(rc, -2, "x86={x86}: linkat into it");
+        let symlinked = inside("symlinked");
+        let rc = call(
+            (36, 266),
+            [0, at, 0, 0, 0, 0],
+            &[(0, b"target"), (2, symlinked.as_bytes())],
+        );
+        assert_eq!(rc, -2, "x86={x86}: symlinkat into it");
+
+        let listed: Vec<Vec<u8>> = fixture
+            .venue_list(&auth, b"/")
+            .into_iter()
+            .filter(|name| name.windows(7).any(|w| w == b"carrick"))
+            .collect();
+        assert!(
+            listed.is_empty(),
+            "x86={x86}: getdents of / lists {listed:?}"
+        );
+        assert_eq!(
+            snapshot(),
+            before,
+            "x86={x86}: nothing in the work directory"
+        );
+    }
+
+    #[test]
+    fn native_work_dir_unreachable_after_copy_up() {
+        work_dir_unreachable_after_copy_up(false);
+    }
+
+    #[test]
+    fn native_x86_work_dir_unreachable_after_copy_up() {
+        work_dir_unreachable_after_copy_up(true);
+    }
+
+    #[test]
+    fn native_unix_socket_path_stays_in_the_guest_namespace() {
+        unix_socket_path_stays_in_the_guest_namespace(false);
+    }
+
+    #[test]
+    fn native_x86_unix_socket_path_stays_in_the_guest_namespace() {
+        unix_socket_path_stays_in_the_guest_namespace(true);
+    }
+
     /// #3615 (round 2, P0-1): a mode without owner read-write is published
     /// through the guest-mode xattr. A failed `fsetxattr` of it (`ENOSPC`)
     /// publishes nothing and answers `ENOSPC`, for each trigger and ISA.

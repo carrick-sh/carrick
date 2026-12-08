@@ -249,9 +249,10 @@ fn guest_unix_pathname(memory: &impl CurrentMmMemory, addr: u64, addrlen: u32) -
                     .position(|&b| b == 0)
                     .map(|p| 2 + p)
                     .unwrap_or(raw.len());
-                std::str::from_utf8(&raw[2..nul])
-                    .ok()
-                    .map(|s| s.to_string())
+                // The same path codec as every other guest path: a raw
+                // U+EE00..U+EEFF scalar is escaped, so `sun_path` names only
+                // guest entries (#3748 round 4).
+                Some(carrick_vfs::pathcodec::encode_bytes(&raw[2..nul]))
             } else {
                 None
             }
