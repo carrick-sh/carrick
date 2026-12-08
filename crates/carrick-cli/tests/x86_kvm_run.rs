@@ -5291,6 +5291,83 @@ fn mounted_static_x86_glibc_hello_matches_native() {
     compare_mounted_binary_with_native(&elf, b"hello, x86_64 world\n", 0, "glibc-hello");
 }
 
+/// #3818: a glibc-dynamic guest loads through the host's own `ld.so` and
+/// `libc.so.6` (packed into the image) and matches the native run. Debian's
+/// `ld.so` executes SSE2 forms such as PSLLDQ before `main`; the soft x86 CPU
+/// must run every one of them (`CARRICK_VCPU=soft` under `just test-soft-x86`).
+#[test]
+fn mounted_dynamic_x86_glibc_hello_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("glibc-dynamic-hello");
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/x86_glibc_hello.c");
+    let build = std::process::Command::new("timeout")
+        .args(["15", "cc", "-O2", "-Wl,--build-id=none"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&elf)
+        .output()
+        .expect("compile dynamic glibc fixture");
+    assert!(
+        build.status.success(),
+        "compile {}: {}",
+        source.display(),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let interp = "/lib64/ld-linux-x86-64.so.2";
+    let libc_so = "/lib/x86_64-linux-gnu/libc.so.6";
+    let mut layer = Vec::new();
+    {
+        let mut tar = tar::Builder::new(&mut layer);
+        for directory in ["lib", "lib64", "lib/x86_64-linux-gnu"] {
+            tar.append_dir(directory, "/").unwrap();
+        }
+        for path in [interp, libc_so] {
+            let real = std::fs::canonicalize(path).unwrap();
+            tar.append_path_with_name(&real, path.trim_start_matches('/'))
+                .unwrap();
+        }
+        tar.finish().unwrap();
+    }
+    let config = br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["/hello"]}}"#;
+    let manifest =
+        br#"[{"Config":"config.json","RepoTags":["x86-kvm-hello:latest"],"Layers":["layer.tar"]}]"#;
+    let mut archive = Vec::new();
+    {
+        let mut tar = tar::Builder::new(&mut archive);
+        append_tar(&mut tar, "manifest.json", manifest);
+        append_tar(&mut tar, "config.json", config);
+        append_tar(&mut tar, "layer.tar", &layer);
+        tar.finish().unwrap();
+    }
+
+    let native = output_with_null_stdin(
+        clean_std_command(&elf),
+        Duration::from_secs(5),
+        "native dynamic glibc hello",
+    );
+    assert_eq!(native.stdout, b"hello, x86_64 world\n");
+    assert_eq!(native.status.code(), Some(0));
+
+    let (run, _) = run_mounted_binary_in_archive(&elf, "issue-3818-glibc-dynamic", false, &archive);
+    assert_eq!(
+        run.status.code(),
+        native.status.code(),
+        "Carrick status: {:?}; stderr: {}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(run.stdout, native.stdout);
+    assert!(
+        run.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 /// Root Prepare must borrow more than twelve linked tables from shared stock
 /// through the real container entry point.
 #[test]
