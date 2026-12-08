@@ -1822,7 +1822,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let replaced = self
             .fork_stock
             .replace_for_exec_with_tables(form, execution, handle, backing.root, sources, used)
-            .map_err(|(error, _)| fail(format!("exec successor stock custody: {error:?}")))?;
+            .map_err(|(error, _)| fail(format!("exec successor stock custody: {error:?}")))?
+            .owed_settlement()
+            // A child or root form always replaces its predecessor.
+            .ok_or_else(|| fail("exec successor stock custody: no predecessor owed"))?;
         self.exec_predecessors.adopt(receipt, replaced);
         // The data extent is now the successor's: its frames are published.
         drop(data);
