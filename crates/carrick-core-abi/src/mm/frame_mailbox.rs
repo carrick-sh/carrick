@@ -19,7 +19,7 @@ pub const FRAME_GRANT_ERR_STALE: u64 = 3;
 
 /// Included in the image ABI fingerprint: a host-published grant must never
 /// be paired with an EL1 image that still owns successful leaf publication.
-pub const FRAME_GRANT_PROTOCOL_VERSION: u64 = 4;
+pub const FRAME_GRANT_PROTOCOL_VERSION: u64 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameGrantRequest {
@@ -356,7 +356,10 @@ impl FrameGrantMailbox {
         Ok(FrameGrantCompletion::Published)
     }
 
-    pub fn publish_refusal(&self, status: u64) -> bool {
+    /// Move HOST_WORKING -> RESPONSE. Crate-private: a housed mailbox must
+    /// also mark its pending bit, so the only public publication is
+    /// [`FrameGrantSlot::publish_refusal`] (#3797).
+    pub(crate) fn publish_refusal(&self, status: u64) -> bool {
         if status == FRAME_GRANT_SUCCESS
             || !matches!(
                 status,
@@ -614,31 +617,242 @@ impl Default for FrameGrantMailbox {
     }
 }
 
+/// Words in the pending-refusal summary: one bit per persistent vCPU slot.
+pub const FRAME_GRANT_PENDING_WORDS: usize = carrick_sched_core::ZONE_SLOTS.div_ceil(64);
+
+/// One word of the pending-refusal summary, generic so the loom model drives
+/// the production publish and scan bodies with modelled atomics.
+pub trait PendingSummaryWord {
+    fn load(&self, order: Ordering) -> u64;
+    fn fetch_or(&self, bits: u64, order: Ordering) -> u64;
+    fn fetch_and(&self, bits: u64, order: Ordering) -> u64;
+}
+
+impl PendingSummaryWord for AtomicU64 {
+    #[inline]
+    fn load(&self, order: Ordering) -> u64 {
+        AtomicU64::load(self, order)
+    }
+
+    #[inline]
+    fn fetch_or(&self, bits: u64, order: Ordering) -> u64 {
+        AtomicU64::fetch_or(self, bits, order)
+    }
+
+    #[inline]
+    fn fetch_and(&self, bits: u64, order: Ordering) -> u64 {
+        AtomicU64::fetch_and(self, bits, order)
+    }
+}
+
+/// States from which a slot can reach RESPONSE without a fresh
+/// [`publish_refusal`](FrameGrantSlot::publish_refusal): RESPONSE itself, and
+/// the claims that restore it (`claim_response`, `withdraw_*` move RESPONSE
+/// to GUEST_CONSUMING or HOST_WORKING and may store RESPONSE back).
+/// HOST_WORKING is also where a refusal is published from; retaining its bit
+/// is harmless.
+pub const fn pending_state_retains_bit(state: u32) -> bool {
+    matches!(
+        state,
+        FRAME_GRANT_MAILBOX_RESPONSE
+            | FRAME_GRANT_MAILBOX_HOST_WORKING
+            | FRAME_GRANT_MAILBOX_GUEST_CONSUMING
+    )
+}
+
+/// Publisher half of the pending-refusal summary (#3797).
+///
+/// Protocol. Invariant: whenever a slot's state is RESPONSE, a scan that
+/// starts after that RESPONSE became visible finds the slot's bit set.
+///
+/// - **Publish:** store `state = RESPONSE` (Release), *then* `fetch_or` the
+///   slot's bit (AcqRel). Only this sets a bit.
+/// - **Scan** ([`visit_pending`]): `load` each word (Acquire); for every set
+///   bit, `fetch_and` it clear (AcqRel), *then* load the slot state
+///   (Acquire). If [`pending_state_retains_bit`], `fetch_or` the bit back
+///   (AcqRel), and visit the slot when it is RESPONSE.
+///
+/// Why no publication is lost: all bit updates are RMWs on one word, so they
+/// are totally ordered. If a publisher's `fetch_or` precedes a scanner's
+/// clearing `fetch_and`, the clear reads from that release sequence and
+/// synchronizes with it, so the scanner's state load sees RESPONSE or a later
+/// state; a retaining state re-sets the bit, and a non-retaining one (IDLE,
+/// GUEST_WRITING, REQUESTED) can reach RESPONSE again only through a fresh
+/// publish, whose `fetch_or` follows. If the `fetch_or` follows the clear, the
+/// bit ends set. A restore to RESPONSE without a publish starts from
+/// GUEST_CONSUMING or HOST_WORKING, which the scanner retains. A stale bit
+/// (its RESPONSE already consumed) costs one visit, then the scan clears it.
+/// A publish concurrent with a scan may be missed by that scan, exactly as
+/// the full O(slots) scan missed a slot it had already passed.
+///
+/// Returns false for a slot outside the summary.
+#[inline]
+pub fn mark_pending<W: PendingSummaryWord>(words: &[W], slot: usize) -> bool {
+    let Some(word) = words.get(slot / 64) else {
+        return false;
+    };
+    word.fetch_or(1 << (slot % 64), Ordering::AcqRel);
+    true
+}
+
+/// Scanner half of the pending-refusal summary; see [`mark_pending`].
+/// `state` loads a slot's mailbox state with Acquire. `visit` sees each slot
+/// observed in RESPONSE and returns `Some` to stop the scan; bits not yet
+/// reached stay set.
+#[inline]
+pub fn visit_pending<W: PendingSummaryWord, T>(
+    words: &[W],
+    mut state: impl FnMut(usize) -> u32,
+    mut visit: impl FnMut(usize) -> Option<T>,
+) -> Option<T> {
+    for (index, word) in words.iter().enumerate() {
+        let mut bits = word.load(Ordering::Acquire);
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let mask = 1u64 << bit;
+            word.fetch_and(!mask, Ordering::AcqRel);
+            let slot = index * 64 + bit;
+            let observed = state(slot);
+            if !pending_state_retains_bit(observed) {
+                continue;
+            }
+            word.fetch_or(mask, Ordering::AcqRel);
+            if observed == FRAME_GRANT_MAILBOX_RESPONSE
+                && let Some(found) = visit(slot)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// One bit per persistent vCPU slot: set when that slot's mailbox may hold a
+/// refusal (RESPONSE). See [`mark_pending`] for the protocol.
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct FrameGrantPending {
+    words: [AtomicU64; FRAME_GRANT_PENDING_WORDS],
+}
+
+impl FrameGrantPending {
+    pub const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; FRAME_GRANT_PENDING_WORDS],
+        }
+    }
+
+    /// Snapshot of the summary, for diagnostics and witnesses only.
+    pub fn snapshot(&self) -> [u64; FRAME_GRANT_PENDING_WORDS] {
+        core::array::from_fn(|index| self.words[index].load(Ordering::Acquire))
+    }
+}
+
+impl Default for FrameGrantPending {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// One independent frame-grant transaction for every persistent vCPU slot.
 ///
 /// A carrier-wide single-flight mailbox makes an unrelated runnable slot fall
 /// back to page-granular host service while the owner of the outstanding
 /// response is waiting to run. Slot-local mailboxes preserve the exact request
 /// authentication while allowing independent address spaces to make progress.
+/// `pending` summarizes which slots may hold a refusal, so a fault visits
+/// O(outstanding refusals) mailboxes rather than every slot (#3797).
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub struct FrameGrantMailboxes {
     slots: [FrameGrantMailbox; carrick_sched_core::ZONE_SLOTS],
+    pending: FrameGrantPending,
 }
 
 impl FrameGrantMailboxes {
+    pub const PENDING_OFFSET: usize = core::mem::offset_of!(Self, pending);
+
     pub const fn new() -> Self {
         Self {
             slots: [const { FrameGrantMailbox::new() }; carrick_sched_core::ZONE_SLOTS],
+            pending: FrameGrantPending::new(),
         }
     }
 
+    /// One slot's mailbox, for requests, claims and consumption. Publishing a
+    /// refusal needs [`Self::housed`].
     pub fn slot(&self, slot: usize) -> Option<&FrameGrantMailbox> {
         self.slots.get(slot)
     }
 
+    /// One slot's mailbox with the authority to publish a refusal, which
+    /// marks the slot in the pending summary.
+    pub fn housed(&self, slot: usize) -> Option<FrameGrantSlot<'_>> {
+        let mailbox = self.slots.get(slot)?;
+        Some(FrameGrantSlot {
+            mailboxes: self,
+            mailbox,
+            slot,
+        })
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &FrameGrantMailbox> {
         self.slots.iter()
+    }
+
+    pub fn pending(&self) -> &FrameGrantPending {
+        &self.pending
+    }
+
+    /// Visit every mailbox the summary says may hold a refusal, in slot
+    /// order, until `visit` returns `Some`. O(set bits), not O(slots).
+    pub fn find_pending_response<'s, T>(
+        &'s self,
+        mut visit: impl FnMut(&'s FrameGrantMailbox) -> Option<T>,
+    ) -> Option<T> {
+        visit_pending(
+            &self.pending.words,
+            |slot| self.slots[slot].state.load(Ordering::Acquire),
+            |slot| visit(&self.slots[slot]),
+        )
+    }
+}
+
+/// A mailbox inside a [`FrameGrantMailboxes`] arena, carrying its slot so a
+/// refusal publication marks the pending summary. Derefs to the mailbox for
+/// every other operation.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameGrantSlot<'a> {
+    mailboxes: &'a FrameGrantMailboxes,
+    mailbox: &'a FrameGrantMailbox,
+    slot: usize,
+}
+
+impl<'a> FrameGrantSlot<'a> {
+    pub fn index(&self) -> usize {
+        self.slot
+    }
+
+    pub fn mailbox(&self) -> &'a FrameGrantMailbox {
+        self.mailbox
+    }
+
+    /// Host: refuse the claimed request (HOST_WORKING -> RESPONSE), then mark
+    /// the slot pending, in that order (see [`mark_pending`]).
+    pub fn publish_refusal(&self, status: u64) -> bool {
+        if !self.mailbox.publish_refusal(status) {
+            return false;
+        }
+        mark_pending(&self.mailboxes.pending.words, self.slot)
+    }
+}
+
+impl core::ops::Deref for FrameGrantSlot<'_> {
+    type Target = FrameGrantMailbox;
+
+    fn deref(&self) -> &FrameGrantMailbox {
+        self.mailbox
     }
 }
 
@@ -753,10 +967,13 @@ mod layout_manifest {
                 size_of::<FrameGrantMailboxes>(),
                 align_of::<FrameGrantMailboxes>()
             ),
-            (32768, 64)
+            (32832, 64)
         );
         // Exhaustive pattern makes newly added fields require a manifest entry.
-        let _ = |FrameGrantMailboxes { slots: _ }: FrameGrantMailboxes| {};
+        let _ = |FrameGrantMailboxes {
+                     slots: _,
+                     pending: _,
+                 }: FrameGrantMailboxes| {};
         field!(
             FrameGrantMailboxes,
             slots,
@@ -765,6 +982,18 @@ mod layout_manifest {
             32768,
             64
         );
+        field!(
+            FrameGrantMailboxes,
+            pending,
+            FrameGrantPending,
+            32768,
+            64,
+            64
+        );
+        assert_eq!(FrameGrantMailboxes::PENDING_OFFSET, 32768);
+        assert_eq!(FRAME_GRANT_PENDING_WORDS, 4);
+        let _ = |FrameGrantPending { words: _ }: FrameGrantPending| {};
+        field!(FrameGrantPending, words, [AtomicU64; 4], 0, 32, 8);
     }
 }
 
@@ -858,5 +1087,86 @@ mod completion_tests {
         );
         assert!(mailbox.release_declined_publication(request));
         assert!(!mailbox.has_guest_work());
+    }
+}
+
+#[cfg(test)]
+mod pending_summary_tests {
+    extern crate std;
+    use super::*;
+    use std::boxed::Box;
+
+    fn refuse(boxes: &FrameGrantMailboxes, slot: usize, generation: u64) {
+        let housed = boxes.housed(slot).unwrap();
+        assert!(housed.try_publish_request(FrameGrantRequest {
+            mm_key: 0x8000_0000_0000_0041,
+            reservation_incarnation: ReservationIncarnation::new(1).unwrap(),
+            request_generation: generation,
+            fault_va: 0xffff_0000_4000_5000,
+            requested_len: 4096,
+            access: 2,
+        }));
+        assert!(housed.claim_request().is_some());
+        assert!(housed.publish_refusal(FRAME_GRANT_ERR_DENIED));
+    }
+
+    fn visits(boxes: &FrameGrantMailboxes) -> std::vec::Vec<usize> {
+        let base = boxes.slots.as_ptr() as usize;
+        let mut seen = std::vec::Vec::new();
+        boxes.find_pending_response(|mailbox| {
+            seen.push((mailbox as *const FrameGrantMailbox as usize - base) / 128);
+            None::<()>
+        });
+        seen
+    }
+
+    /// #3797: a scan visits only slots with an outstanding refusal, never all
+    /// `ZONE_SLOTS`; a consumed refusal costs one stale visit, then none.
+    #[test]
+    fn a_scan_visits_only_outstanding_refusals() {
+        let boxes = Box::new(FrameGrantMailboxes::new());
+        assert_eq!(visits(&boxes), [], "no refusal outstanding, no visit");
+        refuse(&boxes, 0xc5, 0x8000_0000_0000_0007);
+        refuse(&boxes, 0x3a, 0x8000_0000_0000_0009);
+        assert_eq!(boxes.pending().snapshot(), [1 << 0x3a, 0, 0, 1 << 5]);
+        assert_eq!(visits(&boxes), [0x3a, 0xc5]);
+        assert_eq!(visits(&boxes), [0x3a, 0xc5], "unconsumed refusals stay");
+
+        let slot = boxes.slot(0xc5).unwrap();
+        let response = slot
+            .claim_response(0x8000_0000_0000_0041, 0x8000_0000_0000_0007)
+            .unwrap();
+        assert!(slot.finish_response(0x8000_0000_0000_0041, response.request.request_generation));
+        assert_eq!(visits(&boxes), [0x3a], "the consumed slot's bit is retired");
+        assert_eq!(boxes.pending().snapshot(), [1 << 0x3a, 0, 0, 0]);
+    }
+
+    /// A refusal restored to RESPONSE by a claim that lost its identity check
+    /// keeps its bit across a concurrent scan: the scan saw GUEST_CONSUMING.
+    #[test]
+    fn a_scan_during_a_claim_retains_the_bit_for_its_restore() {
+        let boxes = Box::new(FrameGrantMailboxes::new());
+        refuse(&boxes, 0x81, 0x8000_0000_0000_0003);
+        let slot = boxes.slot(0x81).unwrap();
+        slot.state
+            .store(FRAME_GRANT_MAILBOX_GUEST_CONSUMING, Ordering::Release);
+        assert_eq!(visits(&boxes), [], "only RESPONSE is visited");
+        assert_eq!(boxes.pending().snapshot(), [0, 0, 1 << 1, 0]);
+        slot.state
+            .store(FRAME_GRANT_MAILBOX_RESPONSE, Ordering::Release);
+        assert_eq!(visits(&boxes), [0x81]);
+    }
+
+    /// Only a housed publication marks the summary; an out-of-range slot is
+    /// refused and leaves it unchanged.
+    #[test]
+    fn mark_pending_refuses_a_slot_outside_the_summary() {
+        let boxes = Box::new(FrameGrantMailboxes::new());
+        assert!(!mark_pending(
+            &boxes.pending.words,
+            carrick_sched_core::ZONE_SLOTS
+        ));
+        assert!(boxes.housed(carrick_sched_core::ZONE_SLOTS).is_none());
+        assert_eq!(boxes.pending().snapshot(), [0; FRAME_GRANT_PENDING_WORDS]);
     }
 }

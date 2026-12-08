@@ -1774,7 +1774,7 @@ fn consume_refusal(
         .response_for_fault(mm_key, far, access)
         .map(|response| (mailboxes.own, response))
         .or_else(|| {
-            mailboxes.peers?.iter().find_map(|peer| {
+            mailboxes.peers?.find_pending_response(|peer| {
                 peer.response_covering_fault(mm_key, far, access)
                     .map(|response| (peer, response))
             })
@@ -1794,7 +1794,8 @@ fn consume_refusal(
 /// consumed here; the page is resident, so none of them still answers a
 /// fault. Left in RESPONSE, a mailbox could never carry another request, and
 /// every later first touch on that vCPU slot, in any MM, would fall back to
-/// page-granular host service.
+/// page-granular host service. Peers are visited through the pending summary,
+/// so the cost is O(outstanding refusals), not O(slots) (#3797).
 fn consume_served_refusals(mailboxes: GrantMailboxes<'_>, mm_key: u64, far: u64, access: u64) {
     let release = |source: &FrameGrantMailbox| {
         if let Some(response) = source.response_covering_fault(mm_key, far, access) {
@@ -1803,7 +1804,10 @@ fn consume_served_refusals(mailboxes: GrantMailboxes<'_>, mm_key: u64, far: u64,
     };
     release(mailboxes.own);
     if let Some(peers) = mailboxes.peers {
-        peers.iter().for_each(release);
+        peers.find_pending_response(|peer| {
+            release(peer);
+            None::<()>
+        });
     }
 }
 
@@ -3841,7 +3845,8 @@ mod tests {
         let spaces = published_space(mm, (32_u64 << 48) | 0x8900_0000_0000);
         let roots = admitted_root(&spaces, mm, &[(0x5000_0000, 0x20_0000, 3)]);
         let residency = carrick_el1_abi::FrameGrantResidencyTable::new();
-        let mailbox = FrameGrantMailbox::new();
+        let frame_grant_arena = std::boxed::Box::new(FrameGrantMailboxes::new());
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         let counters = Counters::default();
         let mut cow_resolver = NoopCowResolver;
         let mut frame = write_translation_fault(0, 0x5000_1000);
@@ -3905,7 +3910,8 @@ mod tests {
         let task = CurrentTask::new();
         task.mm.key.store(mm, Ordering::Release);
         let tasks = [task];
-        let mailbox = FrameGrantMailbox::new();
+        let frame_grant_arena = std::boxed::Box::new(FrameGrantMailboxes::new());
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         let mut fault = write_translation_fault(0, va);
         let dispatch = |frame: &mut TrapFrame| {
             dispatch_fault_with_prepared(
@@ -3994,7 +4000,8 @@ mod tests {
         let task = CurrentTask::new();
         task.mm.key.store(mm, Ordering::Release);
         let tasks = [task];
-        let mailbox = FrameGrantMailbox::new();
+        let frame_grant_arena = std::boxed::Box::new(FrameGrantMailboxes::new());
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         let mut fault = write_translation_fault(0, va);
         let dispatch = |frame: &mut TrapFrame| {
             dispatch_fault_with_prepared(
@@ -4136,7 +4143,12 @@ mod tests {
                     inventory_revision: 14,
                 })
                 .unwrap();
-            assert!(origin.publish_refusal(FRAME_GRANT_ERR_DENIED));
+            assert!(
+                boxes
+                    .housed(0)
+                    .unwrap()
+                    .publish_refusal(FRAME_GRANT_ERR_DENIED)
+            );
 
             let retry_slot = u64::from(migrated);
             let mut retry = write_translation_fault(retry_slot, va);
@@ -4192,6 +4204,131 @@ mod tests {
                 "migrated={migrated}: the next first touch could not request a grant"
             );
         }
+    }
+
+    /// #3797, two live threads: vCPU 1 keeps taking served first touches on
+    /// resident pages while the host publishes a refusal on vCPU 0's mailbox
+    /// for the page vCPU 1 is about to retry. Each publication races scans
+    /// of the previous page (which clear and re-set its summary bit), so a
+    /// lost bit leaves the refusal in RESPONSE after a fault that should have
+    /// consumed it, and vCPU 0's slot can never request again.
+    #[test]
+    fn a_refusal_published_while_a_peer_faults_is_consumed_by_its_retry() {
+        use std::sync::atomic::AtomicU64;
+        const ROUNDS: u64 = 64;
+        const UNSET: u64 = u64::MAX;
+        let mm = 0x8000_0000_0000_0053;
+        let base = 0x4000_0000;
+        let page = |round: u64| base + round * 4096;
+        let task = CurrentTask::new();
+        task.mm.key.store(mm, Ordering::Release);
+        let tasks = [task, CurrentTask::new()];
+        tasks[1].mm.key.store(mm, Ordering::Release);
+        let spaces = published_space(mm, 0x8800_0000);
+        let roots = admitted_root(&spaces, mm, &[(base, 0x40_0000, 3)]);
+        let boxes = Box::new(FrameGrantMailboxes::new());
+        let counters = Counters::default();
+        let table = carrick_el1_abi::FrameGrantResidencyTable::new();
+        table
+            .publish(carrick_el1_abi::FrameGrantResidencyIdentity {
+                mm_key: mm,
+                semantic_base: base,
+                physical_ipa: 0x9000_0000,
+                len: ROUNDS * 4096,
+                mapping_id: 11,
+                frame_id: 12,
+                owner_generation: 13,
+                inventory_revision: 14,
+            })
+            .unwrap();
+        let round = AtomicU64::new(UNSET);
+        let finished_round = AtomicU64::new(UNSET);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let faulter_exited = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                struct Exited<'a>(&'a std::sync::atomic::AtomicBool);
+                impl Drop for Exited<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _exited = Exited(&faulter_exited);
+                let own = boxes.slot(1).unwrap();
+                while !done.load(Ordering::Acquire) {
+                    let current = round.load(Ordering::Acquire);
+                    if current == UNSET {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let mut retry = write_translation_fault(1, page(current));
+                    assert_eq!(
+                        dispatch_fault_with_prepared(
+                            &mut retry,
+                            &counters,
+                            &tasks,
+                            carrick_sched_core::spaces::notification::SpaceAccess::source_free(
+                                &spaces
+                            ),
+                            GrantMailboxes {
+                                own,
+                                peers: Some(&boxes),
+                            },
+                            Some(PreparedFaultPath::<_> {
+                                residency: &table,
+                                resolver: &mut RecordingPreparedResolver::default(),
+                                roots: Some(&roots),
+                                file_slots: None,
+                            }),
+                            &mut NoopCowResolver,
+                        ),
+                        Action::Served
+                    );
+                    finished_round.store(current, Ordering::Release);
+                }
+            });
+            let origin = boxes.housed(0).unwrap();
+            for current in 0..ROUNDS {
+                let generation = 0x8000_0000_0000_0100 + current;
+                assert!(
+                    origin.try_publish_request(carrick_el1_abi::FrameGrantRequest {
+                        mm_key: mm,
+                        reservation_incarnation: ReservationIncarnation::new(1).unwrap(),
+                        request_generation: generation,
+                        fault_va: page(current) + 0x18,
+                        requested_len: 4096,
+                        access: 2,
+                    })
+                );
+                assert!(origin.claim_request().is_some());
+                // Published while vCPU 1 may be mid-scan of the last page.
+                assert!(origin.publish_refusal(FRAME_GRANT_ERR_DENIED));
+                round.store(current, Ordering::Release);
+                // A fault on this round's page that began after the store
+                // has finished once `finished_round` names it.
+                while finished_round.load(Ordering::Acquire) != current {
+                    assert!(
+                        !faulter_exited.load(Ordering::Acquire),
+                        "round {current}: the faulting vCPU stopped"
+                    );
+                    std::thread::yield_now();
+                }
+                let state = origin.state.load(Ordering::Acquire);
+                if state != carrick_el1_abi::FRAME_GRANT_MAILBOX_IDLE {
+                    done.store(true, Ordering::Release);
+                    panic!(
+                        "round {current}: the refusal outlived a fault on its page (state {state}, \
+                         summary {:x?})",
+                        boxes.pending().snapshot()
+                    );
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+        assert!(
+            boxes.iter().all(|mailbox| !mailbox.has_guest_work()),
+            "a refusal outlived the fault it answered"
+        );
     }
 
     #[test]

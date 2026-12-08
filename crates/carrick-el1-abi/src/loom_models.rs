@@ -207,3 +207,118 @@ fn loom_concurrent_insert_and_invalidate_release_the_entry_and_stay_linearizable
         assert!(matches!(final_lookup, None | Some(11)));
     });
 }
+
+/// #3797: the frame-grant pending-refusal summary. The production
+/// [`carrick_core_abi::mark_pending`] and [`carrick_core_abi::visit_pending`]
+/// bodies run over loom atomics; the mailbox states follow the production
+/// transitions (publish HOST_WORKING -> RESPONSE, a withdraw that restores
+/// RESPONSE through HOST_WORKING, and a consumer that retires a refusal).
+mod frame_grant_pending {
+    use super::*;
+    use carrick_core_abi::{
+        FRAME_GRANT_MAILBOX_GUEST_CONSUMING, FRAME_GRANT_MAILBOX_HOST_WORKING,
+        FRAME_GRANT_MAILBOX_IDLE, FRAME_GRANT_MAILBOX_RESPONSE, PendingSummaryWord, mark_pending,
+        visit_pending,
+    };
+    use loom::sync::atomic::AtomicU32;
+    use std::vec::Vec;
+
+    #[derive(Debug, Default)]
+    struct Word(AtomicU64);
+
+    impl PendingSummaryWord for Word {
+        fn load(&self, order: Ordering) -> u64 {
+            self.0.load(order)
+        }
+        fn fetch_or(&self, bits: u64, order: Ordering) -> u64 {
+            self.0.fetch_or(bits, order)
+        }
+        fn fetch_and(&self, bits: u64, order: Ordering) -> u64 {
+            self.0.fetch_and(bits, order)
+        }
+    }
+
+    struct Arena {
+        words: [Word; 1],
+        states: [AtomicU32; 3],
+    }
+
+    impl Arena {
+        fn scan(&self) -> Vec<usize> {
+            let mut seen = Vec::new();
+            visit_pending(
+                &self.words,
+                |slot| self.states[slot].load(Ordering::Acquire),
+                |slot| {
+                    seen.push(slot);
+                    None::<()>
+                },
+            );
+            seen
+        }
+    }
+
+    /// Slot 0: a refusal published concurrently with two scans. Slot 1: an
+    /// outstanding refusal a withdraw claims and restores during the scans.
+    /// Slot 2: an outstanding refusal a consumer retires. After every actor
+    /// joins, one scan must find slots 0 and 1 (no lost publication or
+    /// restore) and not slot 2.
+    #[test]
+    fn loom_frame_grant_pending_summary_loses_no_refusal() {
+        check_with_preemptions(3, || {
+            let arena = Arc::new(Arena {
+                words: [Word(AtomicU64::new(0b110))],
+                states: [
+                    AtomicU32::new(FRAME_GRANT_MAILBOX_HOST_WORKING),
+                    AtomicU32::new(FRAME_GRANT_MAILBOX_RESPONSE),
+                    AtomicU32::new(FRAME_GRANT_MAILBOX_RESPONSE),
+                ],
+            });
+            let publisher = {
+                let arena = arena.clone();
+                thread::spawn(move || {
+                    arena.states[0].store(FRAME_GRANT_MAILBOX_RESPONSE, Ordering::Release);
+                    assert!(mark_pending(&arena.words, 0));
+                })
+            };
+            let withdraw = {
+                let arena = arena.clone();
+                thread::spawn(move || {
+                    assert!(
+                        arena.states[1]
+                            .compare_exchange(
+                                FRAME_GRANT_MAILBOX_RESPONSE,
+                                FRAME_GRANT_MAILBOX_HOST_WORKING,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                    );
+                    arena.states[1].store(FRAME_GRANT_MAILBOX_RESPONSE, Ordering::Release);
+                    assert!(
+                        arena.states[2]
+                            .compare_exchange(
+                                FRAME_GRANT_MAILBOX_RESPONSE,
+                                FRAME_GRANT_MAILBOX_GUEST_CONSUMING,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                    );
+                    arena.states[2].store(FRAME_GRANT_MAILBOX_IDLE, Ordering::Release);
+                })
+            };
+            let scanner = {
+                let arena = arena.clone();
+                thread::spawn(move || {
+                    let _ = arena.scan();
+                })
+            };
+            let _ = arena.scan();
+            publisher.join().unwrap();
+            withdraw.join().unwrap();
+            scanner.join().unwrap();
+            assert_eq!(arena.scan(), [0, 1], "a refusal was lost from the summary");
+        });
+    }
+}
