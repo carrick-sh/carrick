@@ -4677,7 +4677,9 @@ mod forward_execution_tests {
                 Vec::new(),
             )
             .map_err(|(error, _)| error)
-            .expect("adopt root exec predecessor");
+            .expect("adopt root exec predecessor")
+            .owed_settlement()
+            .expect("a root exec owes its predecessor");
         assert_eq!(stock_receipt.predecessor(), predecessor);
         assert_eq!(stock_receipt.successor(), successor);
         fixture
@@ -4816,6 +4818,8 @@ mod forward_execution_tests {
             )
             .map_err(|(error, _)| error)
             .expect("exec replacement")
+            .owed_settlement()
+            .expect("a child or root exec owes its predecessor")
     }
 
     /// #3132: give `mm` (rooted in `context`) the carrier state a run gives
