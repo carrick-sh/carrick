@@ -1125,6 +1125,10 @@ pub struct ForkStockCounters {
     pub lifecycle_loans: u64,
     /// Lifecycle-only loans returned cleared to the stock.
     pub lifecycle_loan_returns: u64,
+    /// Reclaim drains that left a quarantined MM in place because a live
+    /// lifecycle-only loan still names it as the lender (#3799): the
+    /// borrowing child still runs on it.
+    pub lender_reclaim_deferrals: u64,
     /// The residency table at fork admission (#3231): the last check and
     /// the most rows any one fork asked for. `None` where the carrier
     /// checks no residency (the ARM carriers today).
@@ -2002,6 +2006,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             || !self.pending_cow_tables.is_empty()
             || self.reserved_successor_tables != 0
             || !self.pending.is_empty()
+            || !self.lent_lifecycles.is_empty()
         {
             return Err(ForkStockServiceError::InvalidRecord);
         }
@@ -2785,6 +2790,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 .exec_predecessors
                 .values()
                 .any(|pending| pending.predecessor == predecessor_mm)
+            // A borrowing vfork child still runs on the predecessor (#3799).
+            || self.lends(predecessor_key)
         {
             return refuse(
                 &mut self.tags,
@@ -3079,6 +3086,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             || !self.pending_cow_tables.is_empty()
             || self.reserved_successor_tables != 0
             || !self.pending.is_empty()
+            || !self.lent_lifecycles.is_empty()
         {
             return Err(ForkStockServiceError::InvalidRecord);
         }
@@ -3097,6 +3105,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     ) -> Result<(), ForkStockServiceError> {
         if self.lifecycle_reserve.slots() != 0
             || self.counters.loans != 0
+            // A lifecycle-only loan is a loan too: once one was issued, the
+            // stock's records are no longer all at rest (#3799).
+            || self.counters.lifecycle_loans != 0
             || !self.pending.is_empty()
             || self
                 .lifecycles
@@ -3787,11 +3798,23 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         mut release: impl FnMut(&SlotAbsence) -> ReleaseOutcome,
     ) -> Result<usize, ForkStockServiceError> {
         let active = execution.into().active.and_then(MmKey::of);
+        let lent_lenders = self.lent_lenders();
+        let mut deferred_lenders = 0u64;
+        let lender_deferrals = &mut deferred_lenders;
         let candidates: Vec<(MmKey, SlotAbsence)> = self
             .quarantine
             .iter_mut()
             .filter_map(|(key, state)| {
                 if state.supply_indeterminate {
+                    return None;
+                }
+                // A borrowing vfork child still runs on a lender's MM, on a
+                // slot or parked off one: the lender's teardown waits for
+                // the loan's end (its return, or its exec commit, #3799).
+                if lent_lenders.contains(key) {
+                    // Diagnostics read this flag: a lent MM is never absent.
+                    state.absent = false;
+                    *lender_deferrals += 1;
                     return None;
                 }
                 let absence = (Some(*key) != active)
@@ -3802,6 +3825,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 absence.map(|absence| (*key, absence))
             })
             .collect();
+        self.counters.lender_reclaim_deferrals = self
+            .counters
+            .lender_reclaim_deferrals
+            .saturating_add(deferred_lenders);
         let mut reclaimed = 0;
         for (key, absence) in candidates {
             let mm = key.mm().ok_or(ForkStockServiceError::InvalidRecord)?;
@@ -3938,6 +3965,10 @@ impl<C> ForkStock<AsidAllocator, C> {
                 .children
                 .values()
                 .any(|child| child.control == Some(control))
+            || self
+                .lent_lifecycles
+                .values()
+                .any(|lent| lent.control == control)
         {
             return Err(ForkStockServiceError::InvalidRecord);
         }

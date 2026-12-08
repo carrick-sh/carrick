@@ -5,9 +5,27 @@
 //! besides them. Each "only" and "refuses" claim has a negative witness
 //! here that leaves the stock unchanged.
 
-use super::super::tests::{execution, loan, parent, stock};
+use std::cell::RefCell;
+
+use carrick_el1_abi::El1MmHandle;
+use carrick_guest_arch::ContextGeneration;
+
+use super::super::tests::{
+    CARRIER, child_of, commit, execution, loan, mm, page, parent, reclaim, retire, stock,
+};
 use super::*;
-use crate::fork_stock::UntaggedRoots;
+use crate::fork_stock::{ExecPredecessorForm, UntaggedRoots};
+
+/// The borrowing child's task word: task 0x7fff_fff1, serial 0x8000_0003,
+/// high bits in both halves.
+fn child() -> VforkBorrower {
+    VforkBorrower::from_wire(0x8000_0003_7fff_fff1).unwrap()
+}
+
+/// Another vfork child (a sibling thread's), or another incarnation.
+fn other_child() -> VforkBorrower {
+    VforkBorrower::from_wire(0x8000_0004_7fff_fff1).unwrap()
+}
 
 /// A child running on the parent's MM: another task and CPU, same MM.
 fn borrower() -> GrantExecution {
@@ -24,7 +42,7 @@ fn foreign() -> GrantExecution {
 fn a_vfork_lifecycle_loan_draws_no_tables_and_no_fork_loan() {
     let mut stock = stock(UntaggedRoots, 8, 2);
     let tables = stock.table_stock().len();
-    let grant = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     let counters = stock.counters();
     assert_eq!(counters.lifecycle_loans, 1);
     assert_eq!(counters.loans, 0, "a vfork must not take a fork loan");
@@ -44,11 +62,11 @@ fn a_vfork_lifecycle_loan_draws_no_tables_and_no_fork_loan() {
 #[test]
 fn the_borrowing_child_returns_its_cleared_record_once() {
     let mut stock = stock(UntaggedRoots, 8, 1);
-    let grant = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     assert!(stock.lifecycle_stock().is_empty());
     let mut cleared = None;
     stock
-        .return_lent_lifecycle(grant.id, borrower(), |record| {
+        .return_lent_lifecycle(grant.id, borrower(), child(), |record| {
             cleared = Some(record);
             true
         })
@@ -59,13 +77,13 @@ fn the_borrowing_child_returns_its_cleared_record_once() {
     assert_eq!(stock.counters().lifecycle_loan_returns, 1);
     // A second return of the same loan is refused and changes nothing.
     assert_eq!(
-        stock.return_lent_lifecycle(grant.id, borrower(), |_| true),
+        stock.return_lent_lifecycle(grant.id, borrower(), child(), |_| true),
         Err(ForkStockServiceError::LoanMismatch)
     );
     assert_eq!(stock.lifecycle_stock(), &[grant.lifecycle]);
     assert_eq!(stock.counters().lifecycle_loan_returns, 1);
     // The returned record and window are reissued.
-    let again = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    let again = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     assert_eq!(again.lifecycle, grant.lifecycle);
     assert_eq!(again.control_base, grant.control_base);
     assert_ne!(again.id, grant.id);
@@ -74,10 +92,10 @@ fn the_borrowing_child_returns_its_cleared_record_once() {
 #[test]
 fn only_an_execution_on_the_lenders_mm_returns_the_loan() {
     let mut stock = stock(UntaggedRoots, 8, 1);
-    let grant = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     let mut cleared = false;
     assert_eq!(
-        stock.return_lent_lifecycle(grant.id, foreign(), |_| {
+        stock.return_lent_lifecycle(grant.id, foreign(), child(), |_| {
             cleared = true;
             true
         }),
@@ -89,7 +107,7 @@ fn only_an_execution_on_the_lenders_mm_returns_the_loan() {
     assert_eq!(stock.counters().lifecycle_loan_returns, 0);
     // The lender itself (aborting an unpublished child) may return it.
     stock
-        .return_lent_lifecycle(grant.id, parent(), |_| true)
+        .return_lent_lifecycle(grant.id, parent(), child(), |_| true)
         .unwrap();
     assert_eq!(stock.lent_lifecycles(), 0);
 }
@@ -97,10 +115,10 @@ fn only_an_execution_on_the_lenders_mm_returns_the_loan() {
 #[test]
 fn an_unknown_loan_id_is_refused_without_change() {
     let mut stock = stock(UntaggedRoots, 8, 2);
-    let grant = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     let unknown = LifecycleLoanId(grant.id.raw().checked_add(17).unwrap());
     assert_eq!(
-        stock.return_lent_lifecycle(unknown, borrower(), |_| true),
+        stock.return_lent_lifecycle(unknown, borrower(), child(), |_| true),
         Err(ForkStockServiceError::LoanMismatch)
     );
     assert_eq!(stock.lent_lifecycles(), 1);
@@ -110,9 +128,9 @@ fn an_unknown_loan_id_is_refused_without_change() {
 #[test]
 fn a_record_that_cannot_be_cleared_stays_lent() {
     let mut stock = stock(UntaggedRoots, 8, 1);
-    let grant = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     assert_eq!(
-        stock.return_lent_lifecycle(grant.id, borrower(), |_| false),
+        stock.return_lent_lifecycle(grant.id, borrower(), child(), |_| false),
         Err(ForkStockServiceError::ExposedDirtyTable)
     );
     assert_eq!(stock.lent_lifecycles(), 1);
@@ -121,7 +139,7 @@ fn a_record_that_cannot_be_cleared_stays_lent() {
         "a dirty record is never reissued"
     );
     stock
-        .return_lent_lifecycle(grant.id, borrower(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
         .unwrap();
     assert_eq!(stock.lifecycle_stock(), &[grant.lifecycle]);
 }
@@ -129,9 +147,9 @@ fn a_record_that_cannot_be_cleared_stays_lent() {
 #[test]
 fn exhausted_lifecycle_records_refuse_a_vfork_as_counted_capacity() {
     let mut stock = stock(UntaggedRoots, 8, 1);
-    stock.lend_lifecycle(parent(), |_| true).unwrap();
+    stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     assert_eq!(
-        stock.lend_lifecycle(parent(), |_| true),
+        stock.lend_lifecycle(parent(), other_child(), |_| true),
         Err(ForkStockRefusal::Capacity(ForkCapacityResource::Lifecycle))
     );
     let counters = stock.counters();
@@ -150,7 +168,7 @@ fn a_dirty_record_is_withdrawn_and_the_vfork_refused_as_inventory() {
     let mut stock = stock(UntaggedRoots, 8, 2);
     let controls = stock.controls.len();
     assert_eq!(
-        stock.lend_lifecycle(parent(), |_| false),
+        stock.lend_lifecycle(parent(), child(), |_| false),
         Err(ForkStockRefusal::Inventory)
     );
     assert_eq!(
@@ -169,12 +187,12 @@ fn a_dirty_record_is_withdrawn_and_the_vfork_refused_as_inventory() {
 #[test]
 fn a_wire_id_names_only_a_live_loan() {
     let mut stock = stock(UntaggedRoots, 8, 1);
-    let grant = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     assert_eq!(stock.lent_lifecycle_id(grant.id.raw()), Some(grant.id));
     let unknown = grant.id.raw().checked_add(1).unwrap();
     assert_eq!(stock.lent_lifecycle_id(unknown), None);
     stock
-        .return_lent_lifecycle(grant.id, borrower(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
         .unwrap();
     assert_eq!(stock.lent_lifecycle_id(grant.id.raw()), None, "returned");
 }
@@ -186,12 +204,365 @@ fn an_asid_tagged_vfork_loan_takes_no_address_tag() {
     use crate::asid::AsidAllocator;
     let asids = AsidAllocator::with_limit_for_tests(1);
     let mut stock = stock(asids.clone(), 8, 2);
-    let grant = stock.lend_lifecycle(parent(), |_| true).unwrap();
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     // The one ASID is still free for a real fork.
     loan(&mut stock, parent(), 302, 2, 1).unwrap();
-    assert!(stock.tags().allocate().is_err(), "the fork took the only ASID");
+    assert!(
+        stock.tags().allocate().is_err(),
+        "the fork took the only ASID"
+    );
     stock
-        .return_lent_lifecycle(grant.id, borrower(), |_| true)
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
         .unwrap();
     assert_eq!(stock.counters().lifecycle_loan_returns, 1);
+}
+
+// --- #3804 review P0-1: the loan binds the lender's exact context and the
+// borrower, never a numeric MM alone ---
+
+/// `exec` on the same numeric MM under another root incarnation: a later
+/// owner that reused the number.
+fn reincarnated(exec: GrantExecution) -> GrantExecution {
+    let mut context = exec.context;
+    context.generation = ContextGeneration::new(NonZeroU64::new(0x8000_0000_0000_0002).unwrap());
+    GrantExecution::new(exec.cpu, exec.binding, context)
+}
+
+/// `exec` on the same numeric MM but another root.
+fn rerooted(exec: GrantExecution) -> GrantExecution {
+    let mut context = exec.context;
+    context.root = page(0x8000_0000_0010_0000);
+    GrantExecution::new(exec.cpu, exec.binding, context)
+}
+
+/// `exec` with an unissued binding (no task), or one issued for another MM.
+fn unbound(exec: GrantExecution) -> GrantExecution {
+    let mut binding = exec.binding;
+    binding.task = carrick_el1_abi::EntryTaskKey::from_raw(0);
+    GrantExecution::new(exec.cpu, binding, exec.context)
+}
+
+fn misbound(exec: GrantExecution) -> GrantExecution {
+    let mut binding = exec.binding;
+    binding.mm = carrick_el1_abi::EntryMmKey::from_raw(0x8000_0000_0000_0999);
+    GrantExecution::new(exec.cpu, binding, exec.context)
+}
+
+#[test]
+fn only_the_lenders_exact_context_and_borrower_return_the_loan() {
+    let mut stock = stock(UntaggedRoots, 8, 1);
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
+    let before = stock.counters();
+    for (why, on, named) in [
+        (
+            "another root incarnation",
+            reincarnated(borrower()),
+            child(),
+        ),
+        ("another root", rerooted(borrower()), child()),
+        ("an unissued binding", unbound(borrower()), child()),
+        ("a binding of another MM", misbound(borrower()), child()),
+        ("another borrower", borrower(), other_child()),
+    ] {
+        let mut cleared = false;
+        assert_eq!(
+            stock.return_lent_lifecycle(grant.id, on, named, |_| {
+                cleared = true;
+                true
+            }),
+            Err(ForkStockServiceError::LoanMismatch),
+            "{why}"
+        );
+        assert!(!cleared, "{why}: the record was touched");
+        assert_eq!(stock.lent_lifecycles(), 1, "{why}");
+        assert!(stock.lifecycle_stock().is_empty(), "{why}");
+        assert_eq!(stock.counters(), before, "{why}");
+    }
+    stock
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .unwrap();
+    assert_eq!(stock.lent_lifecycles(), 0);
+}
+
+#[test]
+fn a_lend_from_an_unbound_or_mismatched_execution_is_refused_stale() {
+    let mut stock = stock(UntaggedRoots, 8, 2);
+    let tables = stock.table_stock().len();
+    for (why, on) in [
+        ("an unissued binding", unbound(parent())),
+        ("a binding of another MM", misbound(parent())),
+    ] {
+        assert_eq!(
+            stock.lend_lifecycle(on, child(), |_| true),
+            Err(ForkStockRefusal::Stale),
+            "{why}"
+        );
+    }
+    assert_eq!(stock.lent_lifecycles(), 0);
+    assert_eq!(stock.lifecycle_stock().len(), 2, "no record left the stock");
+    assert_eq!(stock.table_stock().len(), tables);
+    assert_eq!(stock.counters().lifecycle_loans, 0);
+    stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
+}
+
+#[test]
+fn one_borrower_holds_at_most_one_loan() {
+    let mut stock = stock(UntaggedRoots, 8, 3);
+    stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
+    assert_eq!(
+        stock.lend_lifecycle(parent(), child(), |_| true),
+        Err(ForkStockRefusal::Stale)
+    );
+    assert_eq!(stock.lent_lifecycles(), 1);
+    assert_eq!(stock.lifecycle_stock().len(), 2);
+    // Two sibling threads' vfork children each hold their own.
+    stock
+        .lend_lifecycle(parent(), other_child(), |_| true)
+        .unwrap();
+    assert_eq!(stock.lent_lifecycles(), 2);
+}
+
+const LENDER_MM: u64 = 302;
+
+fn admitted(raw: u64) -> El1MmHandle {
+    // SAFETY: this fixture owns the closed successor incarnation.
+    unsafe { El1MmHandle::from_admitted_owner(CARRIER, mm(raw), NonZeroU64::MIN) }
+}
+
+/// A stock whose lender is a committed fork child with its own tables, as
+/// a forked process that later vforks is, and the borrowing child's
+/// execution: another task and CPU on the lender's MM and root.
+fn lender_stock() -> (ForkStock<UntaggedRoots>, GrantExecution, GrantExecution) {
+    let mut stock = stock(UntaggedRoots, 12, 3);
+    let granted = loan(&mut stock, parent(), LENDER_MM, 2, 1).unwrap();
+    commit(&mut stock, parent(), granted, 2, 1).unwrap();
+    let lender = child_of(granted, 43);
+    let borrower = execution(44, 2, LENDER_MM, lender.context.root.address().raw());
+    (stock, lender, borrower)
+}
+
+#[test]
+fn a_child_lender_must_match_its_stock_row() {
+    let (mut stock, lender, _) = lender_stock();
+    for (why, on) in [
+        ("another root incarnation", reincarnated(lender)),
+        ("another root", rerooted(lender)),
+    ] {
+        assert_eq!(
+            stock.lend_lifecycle(on, child(), |_| true),
+            Err(ForkStockRefusal::Stale),
+            "{why}"
+        );
+    }
+    assert_eq!(stock.lent_lifecycles(), 0);
+    stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+}
+
+#[test]
+fn a_retired_or_exec_replaced_mm_lends_nothing() {
+    // Retired: quarantined, waiting for reclaim.
+    let (mut stock, lender, _) = lender_stock();
+    retire(&mut stock, lender).unwrap();
+    let records = stock.lifecycle_stock().len();
+    assert_eq!(
+        stock.lend_lifecycle(lender, child(), |_| true),
+        Err(ForkStockRefusal::Stale)
+    );
+    assert_eq!(stock.lent_lifecycles(), 0);
+    assert_eq!(stock.lifecycle_stock().len(), records);
+    // Replaced by an exec whose predecessor is still unsettled.
+    let (mut stock, lender, _) = lender_stock();
+    stock
+        .replace_for_exec_with_tables(
+            ExecPredecessorForm::Child,
+            lender,
+            admitted(0x5_0000_0501),
+            page(0xb0_0000),
+            (),
+            Vec::new(),
+        )
+        .map_err(|(error, ())| error)
+        .unwrap();
+    assert_eq!(
+        stock.lend_lifecycle(lender, child(), |_| true),
+        Err(ForkStockRefusal::Stale)
+    );
+    assert_eq!(stock.lent_lifecycles(), 0);
+}
+
+// --- #3804 review P0-2: a live loan pins its lender's MM ---
+
+/// A lender that retires while its vfork child still borrows its MM (a
+/// fatal signal, a sibling's exit_group) keeps its MM until the loan ends,
+/// even with no slot holding it installed: the child is parked off CPU,
+/// not gone. The borrower's return (its exit before exec) still lands on
+/// the retired lender, and the next drain then reclaims it.
+#[test]
+fn a_lenders_reclaim_waits_for_its_borrowers_return() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    retire(&mut stock, lender).unwrap();
+    let cleared = RefCell::new(Vec::new());
+    assert_eq!(
+        reclaim(&mut stock, |_| true, &cleared),
+        0,
+        "the borrower still runs on it"
+    );
+    assert!(stock.is_quarantined(mm(LENDER_MM)));
+    assert!(cleared.borrow().is_empty(), "no lender table was cleared");
+    assert!(stock.child_owner(mm(LENDER_MM)).is_some());
+    assert_eq!(stock.counters().lender_reclaim_deferrals, 1);
+    stock
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .unwrap();
+    assert!(!stock.is_lent_lender(mm(LENDER_MM)));
+    assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
+    assert!(!stock.is_quarantined(mm(LENDER_MM)));
+    assert!(
+        !cleared.borrow().is_empty(),
+        "the lender's tables were cleared"
+    );
+    assert!(stock.lifecycle_stock().contains(&grant.lifecycle));
+    assert_eq!(stock.counters().lender_reclaim_deferrals, 1);
+}
+
+/// A sibling thread of the lender execs while the vfork child still runs
+/// on the lender's MM: the exec may not replace (and schedule teardown of)
+/// that MM. It is refused with nothing moved; once the loan ends the same
+/// exec commits.
+#[test]
+fn an_exec_cannot_replace_a_lent_child_mm() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let owner = stock.child_owner(mm(LENDER_MM));
+    let exec = |stock: &mut ForkStock<UntaggedRoots>| {
+        stock
+            .replace_for_exec_with_tables(
+                ExecPredecessorForm::Child,
+                lender,
+                admitted(0x5_0000_0501),
+                page(0xb0_0000),
+                (),
+                Vec::new(),
+            )
+            .map(|_| ())
+            .map_err(|(error, ())| error)
+    };
+    assert_eq!(exec(&mut stock), Err(ForkStockServiceError::StaleExecution));
+    assert_eq!(stock.child_owner(mm(LENDER_MM)), owner, "the lender stays");
+    assert_eq!(stock.child_owner(mm(0x5_0000_0501)), None);
+    stock
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .unwrap();
+    exec(&mut stock).unwrap();
+}
+
+/// The same for a run root lender (the carrier's boot-built MM).
+#[test]
+fn an_exec_cannot_replace_a_lent_root_mm() {
+    let mut stock = stock(UntaggedRoots, 8, 2);
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
+    let exec = |stock: &mut ForkStock<UntaggedRoots>| {
+        stock
+            .replace_for_exec_with_tables(
+                ExecPredecessorForm::Root,
+                parent(),
+                admitted(0x5_0000_0601),
+                page(0xc0_0000),
+                (),
+                Vec::new(),
+            )
+            .map(|_| ())
+            .map_err(|(error, ())| error)
+    };
+    assert_eq!(exec(&mut stock), Err(ForkStockServiceError::StaleExecution));
+    assert_eq!(stock.child_owner(mm(0x5_0000_0601)), None);
+    stock
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .unwrap();
+    exec(&mut stock).unwrap();
+}
+
+// --- #3804 review P0-3: a lent control window and record stay accounted ---
+
+#[test]
+fn a_lent_control_window_is_never_admitted_again() {
+    use crate::asid::AsidAllocator;
+    let mut stock = stock(AsidAllocator::with_limit_for_tests(4), 8, 1);
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
+    let controls = stock.controls.len();
+    assert_eq!(
+        stock.provide_arm_control_capacity(grant.control_base),
+        Err(ForkStockServiceError::InvalidRecord)
+    );
+    assert_eq!(stock.controls.len(), controls, "no duplicate window");
+    stock
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .unwrap();
+    // Returned, it is stock again: still never admitted twice.
+    assert_eq!(
+        stock.provide_arm_control_capacity(grant.control_base),
+        Err(ForkStockServiceError::InvalidRecord)
+    );
+    // A fresh window is admitted.
+    stock
+        .provide_arm_control_capacity(grant.control_base + 0x40_0000)
+        .unwrap();
+}
+
+#[test]
+fn no_stock_is_installed_under_a_live_lifecycle_loan() {
+    let reserve = || {
+        crate::fork_stock::LifecycleReserve::new(
+            carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
+            carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE + 0x10_0000,
+            1,
+        )
+        .unwrap()
+    };
+    let windows = || vec![ForkControlCapacity::exclusive(0x2_0000_0000).unwrap()];
+    // Control: each install is accepted on a stock that never lent.
+    let mut fresh: ForkStock<UntaggedRoots> = ForkStock::new(
+        CARRIER,
+        ForkControlCapacity::exclusive(0x1_0000_0000),
+        UntaggedRoots,
+    );
+    fresh.install_control_capacity(windows()).unwrap();
+    fresh
+        .install(
+            Vec::new(),
+            crate::fork_stock::TableReserve::EMPTY,
+            Vec::new(),
+        )
+        .unwrap();
+    fresh.install_lifecycle_reserve(reserve()).unwrap();
+
+    let mut stock = stock(UntaggedRoots, 0, 1);
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
+    assert!(stock.lifecycle_stock().is_empty());
+    assert_eq!(
+        stock.install_control_capacity(windows()),
+        Err(ForkStockServiceError::InvalidRecord)
+    );
+    assert_eq!(
+        stock.install(
+            Vec::new(),
+            crate::fork_stock::TableReserve::EMPTY,
+            Vec::new()
+        ),
+        Err(ForkStockServiceError::InvalidRecord)
+    );
+    assert_eq!(
+        stock.install_lifecycle_reserve(reserve()),
+        Err(ForkStockServiceError::InvalidRecord)
+    );
+    assert_eq!(stock.lent_lifecycles(), 1);
+    // Even once returned, a stock that has lent takes no late reserve.
+    stock
+        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
+        .unwrap();
+    assert_eq!(
+        stock.install_lifecycle_reserve(reserve()),
+        Err(ForkStockServiceError::InvalidRecord)
+    );
 }
