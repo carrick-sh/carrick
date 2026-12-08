@@ -8343,14 +8343,7 @@ fn joined(base: &str, name: &str) -> String {
     }
 }
 
-/// The Carrick work directory in an upper root: copy-up staging lives here,
-/// on the upper's own filesystem (so publication is one rename) but outside
-/// the guest namespace. Its name starts with U+EE00, the path codec's escape
-/// of the byte 0x00 (`crate::pathcodec`). A Linux path never contains NUL, so
-/// no guest path encodes to this name: a guest can neither reach it nor
-/// create a colliding entry. Directory enumeration also hides it
-/// ([`is_internal_sidecar_name`]).
-pub(crate) const COPY_UP_WORK_DIR: &str = "\u{EE00}carrick-work";
+pub(crate) use crate::fs_backend::path::COPY_UP_WORK_DIR;
 
 /// Serialises sweeping the work directory against making a mount directory
 /// in it, so a sweep never sees a mount directory before its lock is held.

@@ -2215,6 +2215,12 @@ impl DentryCache {
         };
         let rel_full = full_path.trim_start_matches('/');
 
+        // Carrick's own entry is outside the guest namespace, whatever
+        // spelling reached this walk (#3748 round 4).
+        if crate::fs_backend::path::is_reserved_host_name(std::ffi::OsStr::new(name)) {
+            return Err(LINUX_ENOENT);
+        }
+
         let is_whiteout = match upper_parent_fd {
             Some(pfd) => backend.has_whiteout_in_dir(pfd.as_raw_fd(), name),
             None => false,

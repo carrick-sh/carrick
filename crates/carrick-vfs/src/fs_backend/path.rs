@@ -31,6 +31,10 @@ pub fn normalize(path: &str) -> Option<PathBuf> {
 /// canonical on-disk form (the VFS escape encoding, or plain UTF-8). Used for a
 /// path that must NOT be re-encoded (e.g. a symlink target read back from the
 /// host, which is already in the encoded form).
+///
+/// Returns `None` for a path that escapes the root or that has a component
+/// naming Carrick's reserved entry ([`is_reserved_host_name`]): neither is in
+/// the guest namespace.
 pub fn normalize_raw(raw: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for component in raw.components() {
@@ -43,10 +47,32 @@ pub fn normalize_raw(raw: &Path) -> Option<PathBuf> {
                     return None;
                 }
             }
+            Component::Normal(name) if is_reserved_host_name(name) => return None,
             Component::Normal(name) => out.push(name),
         }
     }
     Some(out)
+}
+
+/// The Carrick work directory in an upper root: copy-up staging lives here,
+/// on the upper's own filesystem (so publication is one rename) but outside
+/// the guest namespace. Its name starts with U+EE00, the path codec's escape
+/// of the byte 0x00 (`crate::pathcodec`). A Linux path never contains NUL, so
+/// no guest path encodes to this name: a guest can neither reach it nor
+/// create a colliding entry. Directory enumeration also hides it
+/// (`host::is_internal_sidecar_name`).
+pub(crate) const COPY_UP_WORK_DIR: &str = "\u{EE00}carrick-work";
+
+/// Whether the host name `name` is Carrick's own and outside the guest
+/// namespace. The path codec escapes U+EE00 in every guest component, so no
+/// guest name at any depth equals it, and the check needs no parent. This is
+/// the one check every resolver applies at the backend boundary
+/// ([`normalize_raw`] for the backend's sandbox paths, the dentry walk's
+/// per-component fill, and the leaf of every resolved mutation parent), so a
+/// caller that forgot the path codec still cannot reach the work directory
+/// (#3748 round 4).
+pub(crate) fn is_reserved_host_name(name: &std::ffi::OsStr) -> bool {
+    name == COPY_UP_WORK_DIR
 }
 
 /// A path that is already normalized relative to the sandbox/rootfs root (no
