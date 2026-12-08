@@ -299,6 +299,8 @@ pub enum CliError {
     LoomRun { message: String, code: i32 },
     #[error("lint-source: {0} check(s) failed")]
     LintSource(usize),
+    #[error("lint-source: no change-range base: {0}")]
+    LintSourceBase(String),
     #[error("{0}")]
     WorkflowPatches(String),
     #[error("claims: {0}")]
@@ -920,30 +922,119 @@ where
     }
 }
 
+/// The ref whose merge base with `HEAD` is the local range base, as CI's
+/// PR base is the merge base of the PR with `main`.
+pub const LINT_BASE_REF: &str = "origin/main";
+/// Deliberate opt-out for a run with no git context: the range checks run
+/// without a base, print SKIPPED, and the opt-out is the only way to pass so.
+pub const LINT_NO_BASE_ENV: &str = "CARRICK_LINT_NO_BASE";
+const AUTHORITY_BASE_ENV: &str = "CARRICK_AUTHORITY_BASE";
+const PROBE_COVERAGE_BASE_ENV: &str = "CARRICK_PROBE_COVERAGE_BASE";
+
+/// Which environment variable names a range check's change base.
+#[derive(Clone, Copy)]
+enum RangeBase {
+    None,
+    Authority,
+    ProbeCoverage,
+}
+
+impl RangeBase {
+    fn env(self) -> Option<&'static str> {
+        match self {
+            RangeBase::None => None,
+            RangeBase::Authority => Some(AUTHORITY_BASE_ENV),
+            RangeBase::ProbeCoverage => Some(PROBE_COVERAGE_BASE_ENV),
+        }
+    }
+}
+
+fn env_is_set(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+}
+
+/// The base a local run compares against: the merge base with
+/// [`LINT_BASE_REF`], or its first parent when `HEAD` is that merge base (a
+/// run on main itself compares the tip commit, as CI's push base does).
+fn derive_lint_base(root: Option<&Path>) -> Result<String, String> {
+    let root = resolve_repo_info(root)
+        .map_err(|error| error.to_string())?
+        .repository_root;
+    let rev = |args: &[&str]| {
+        command::run_checked("git", args, Some(&root))
+            .map(|out| out.stdout.trim().to_string())
+            .map_err(|error| format!("git {}: {error}", args.join(" ")))
+    };
+    let head = rev(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let base = rev(&["merge-base", LINT_BASE_REF, "HEAD"])?;
+    if base != head {
+        return Ok(base);
+    }
+    rev(&["rev-parse", "--verify", "HEAD^1^{commit}"])
+}
+
 fn run_lint_source<W: Write>(root: Option<PathBuf>, writer: &mut W) -> Result<(), CliError> {
-    let checks: [&[&str]; 10] = [
-        &["workflow-patches"],
-        &["terminal-custody"],
-        &["neutral-debt"],
-        &["copyout-debt"],
-        &["guest-copy-debt"],
-        &["test-lanes", "check"],
-        &["probe-coverage"],
-        &["probe-emitters", "check"],
-        &["authority-debt", "--source-only"],
-        &["retired-tests"],
+    let checks: [(&[&str], RangeBase); 10] = [
+        (&["workflow-patches"], RangeBase::None),
+        (&["terminal-custody"], RangeBase::Authority),
+        (&["neutral-debt"], RangeBase::Authority),
+        (&["copyout-debt"], RangeBase::Authority),
+        (&["guest-copy-debt"], RangeBase::Authority),
+        (&["test-lanes", "check"], RangeBase::None),
+        (&["probe-coverage"], RangeBase::ProbeCoverage),
+        (&["probe-emitters", "check"], RangeBase::None),
+        (&["authority-debt", "--source-only"], RangeBase::Authority),
+        (&["retired-tests"], RangeBase::Authority),
     ];
     let io = |source| CliError::Io {
         path: PathBuf::from("stdout"),
         source,
     };
+    // A range check with no base passes vacuously, so a local run would pass
+    // where CI fails (#3770). Derive the base CI would use, or fail closed.
+    let unset: Vec<&str> = [AUTHORITY_BASE_ENV, PROBE_COVERAGE_BASE_ENV]
+        .into_iter()
+        .filter(|name| !env_is_set(name))
+        .collect();
+    let opted_out = std::env::var(LINT_NO_BASE_ENV).is_ok_and(|value| value == "1");
+    let derived = if unset.is_empty() {
+        None
+    } else if opted_out {
+        let message = format!(
+            "lint-source: SKIPPED: {} unset and {LINT_NO_BASE_ENV}=1; range checks run without a base and their delta ratchets did NOT run",
+            unset.join(", ")
+        );
+        eprintln!("{message}");
+        writeln!(writer, "{message}").map_err(io)?;
+        None
+    } else {
+        let base = derive_lint_base(root.as_deref()).map_err(|reason| {
+            CliError::LintSourceBase(format!(
+                "{} unset and no base could be derived from `git merge-base {LINT_BASE_REF} HEAD` ({reason}); fetch {LINT_BASE_REF}, set {} to the change-range base, or set {LINT_NO_BASE_ENV}=1 to skip the range checks deliberately",
+                unset.join(", "),
+                unset.join(" and "),
+            ))
+        })?;
+        writeln!(
+            writer,
+            "lint-source: {} unset; derived range base {base} (git merge-base {LINT_BASE_REF} HEAD)",
+            unset.join(", ")
+        )
+        .map_err(io)?;
+        Some(base)
+    };
     let mut failed = 0;
-    for args in checks {
+    for (args, range) in checks {
         let mut argv = vec![OsString::from("carrick-xtask")];
         if let Some(root) = &root {
             argv.extend([OsString::from("--root"), root.as_os_str().to_owned()]);
         }
         argv.extend(args.iter().map(OsString::from));
+        if let (Some(base), Some(name)) = (&derived, range.env())
+            && unset.contains(&name)
+        {
+            argv.extend([OsString::from("--base"), OsString::from(base)]);
+        }
         // Reuse the standalone parser and dispatch in-process, so defaults and
         // environment-base validation have exactly one implementation.
         let verdict = match run_with_writer(argv, writer) {

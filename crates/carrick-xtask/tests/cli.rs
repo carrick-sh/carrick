@@ -313,10 +313,8 @@ fn subcommand_help_exits_zero_on_stdout() {
     assert!(String::from_utf8_lossy(&out).contains("--ref"));
 }
 
-#[test]
-fn lint_source_reports_later_checks_after_a_ratchet_failure() {
-    // Exercise the real entry points against a complete source fixture, without
-    // compiling a second xtask or changing the developer's checkout or env.
+/// A copy of every tracked source file, outside any git repository.
+fn full_source_fixture() -> tempfile::TempDir {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixture = tempfile::tempdir().unwrap();
     let files = command::run_checked("git", ["ls-files", "-z"], Some(&root)).unwrap();
@@ -334,6 +332,14 @@ fn lint_source_reports_later_checks_after_a_ratchet_failure() {
             std::fs::copy(source, target).unwrap();
         }
     }
+    fixture
+}
+
+#[test]
+fn lint_source_reports_later_checks_after_a_ratchet_failure() {
+    // Exercise the real entry points against a complete source fixture, without
+    // compiling a second xtask or changing the developer's checkout or env.
+    let fixture = full_source_fixture();
     init_git_repo(fixture.path());
     let policy_path = fixture
         .path()
@@ -350,10 +356,16 @@ fn lint_source_reports_later_checks_after_a_ratchet_failure() {
         // reading them would compile a cold copy of the whole workspace.
         // `lint_source_runs_the_ratchet` drives loads through lint-source.
         .env("CARRICK_NEUTRAL_DEBT_LOADS", "0")
+        // This fixture has no origin/main; the opt-out keeps it base-less.
+        .env("CARRICK_LINT_NO_BASE", "1")
         .output()
         .unwrap();
     assert!(!failed.status.success());
     let stdout = String::from_utf8_lossy(&failed.stdout);
+    assert!(
+        stdout.contains("lint-source: SKIPPED: CARRICK_AUTHORITY_BASE, CARRICK_PROBE_COVERAGE_BASE unset"),
+        "stdout: {stdout}"
+    );
     let verdicts: Vec<_> = stdout
         .lines()
         .filter(|line| line.starts_with("lint-source: "))
@@ -378,6 +390,186 @@ fn lint_source_reports_later_checks_after_a_ratchet_failure() {
     assert!(
         stdout.contains("expected value"),
         "ratchet diagnostic: {stdout}"
+    );
+}
+
+fn fixture_git(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn fixture_commit(root: &Path, message: &str) -> String {
+    fixture_git(root, &["add", "."]);
+    fixture_git(root, &["commit", "-q", "--allow-empty", "-m", message]);
+    fixture_git(root, &["rev-parse", "HEAD"])
+}
+
+/// `lint-source` as a developer runs it: no base variables, no opt-out.
+fn lint_source_without_env(root: &Path) -> (bool, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .arg("--root")
+        .arg(root)
+        .arg("lint-source")
+        .env_remove("CARRICK_AUTHORITY_BASE")
+        .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+        .env_remove("CARRICK_LINT_NO_BASE")
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn lint_verdicts(stdout: &str) -> Vec<&str> {
+    stdout
+        .lines()
+        .filter(|line| line.starts_with("lint-source: ") && !line.contains(" unset"))
+        .collect()
+}
+
+#[test]
+fn lint_source_without_a_base_derives_the_ci_range_and_fails_dropped_tests() {
+    // #3770: with no base variable set, the range checks printed "not
+    // applicable" and passed, so a local `just lint-domains-source` passed a
+    // PR that CI's base-set run failed. The branch drops a kvm-lane test with
+    // no `[[retired]]` entry and removes a probe with no reviewed retirement:
+    // each range check must see it through the base derived from origin/main.
+    let fixture = full_source_fixture();
+    let root = fixture.path();
+    fixture_git(root, &["init", "-q"]);
+    let base = fixture_commit(root, "main");
+    fixture_git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+
+    let kvm = root.join("crates/carrick-cli/tests/x86_kvm_run.rs");
+    let source = std::fs::read_to_string(&kvm).unwrap();
+    let old = "fn image_path_and_shebang_entrypoints_use_the_shared_resolver()";
+    assert!(source.contains(old), "fixture test moved; pick another");
+    std::fs::write(
+        &kvm,
+        source.replace(old, "fn image_paths_and_shebangs_share_one_resolver()"),
+    )
+    .unwrap();
+    let inventory_path = root.join("conformance-probes/probe-inventory.json");
+    let mut inventory: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&inventory_path).unwrap()).unwrap();
+    assert!(inventory.remove("abortdeath").is_some());
+    std::fs::write(
+        &inventory_path,
+        serde_json::to_string_pretty(&inventory).unwrap() + "\n",
+    )
+    .unwrap();
+    std::fs::remove_file(root.join("conformance-probes/src/bin/abortdeath.rs")).unwrap();
+    fixture_commit(root, "branch drops a test and a probe");
+
+    let (ok, stdout, stderr) = lint_source_without_env(root);
+    assert!(!ok, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "lint-source: CARRICK_AUTHORITY_BASE, CARRICK_PROBE_COVERAGE_BASE unset; derived range base {base} (git merge-base origin/main HEAD)"
+        )),
+        "stdout: {stdout}"
+    );
+    assert_eq!(
+        lint_verdicts(&stdout),
+        [
+            "lint-source: workflow-patches: ok",
+            "lint-source: terminal-custody: ok",
+            "lint-source: copyout-debt: ok",
+            "lint-source: guest-copy-debt: ok",
+            "lint-source: test-lanes check: ok",
+            "lint-source: probe-coverage: FAIL",
+            "lint-source: probe-emitters check: ok",
+            "lint-source: authority-debt --source-only: ok",
+            "lint-source: retired-tests: FAIL",
+        ],
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("image_path_and_shebang_entrypoints_use_the_shared_resolver"),
+        "retired-tests names the dropped test: {stdout}"
+    );
+    assert!(
+        stdout.contains("abortdeath"),
+        "probe-coverage names the removed probe: {stdout}"
+    );
+}
+
+#[test]
+fn lint_source_without_a_derivable_base_fails_closed_unless_opted_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fixture_git(root, &["init", "-q"]);
+    fixture_commit(root, "only");
+
+    // No origin/main: refuse before any check runs, naming the variables.
+    let (ok, stdout, stderr) = lint_source_without_env(root);
+    assert!(!ok);
+    assert!(lint_verdicts(&stdout).is_empty(), "nothing ran: {stdout}");
+    for needle in [
+        "lint-source: no change-range base",
+        "CARRICK_AUTHORITY_BASE",
+        "CARRICK_PROBE_COVERAGE_BASE",
+        "git merge-base origin/main HEAD",
+        "CARRICK_LINT_NO_BASE=1",
+    ] {
+        assert!(stderr.contains(needle), "{needle} missing: {stderr}");
+    }
+
+    // The opt-out runs the checks without a base and says so loudly.
+    let out = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .arg("--root")
+        .arg(root)
+        .arg("lint-source")
+        .env_remove("CARRICK_AUTHORITY_BASE")
+        .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+        .env("CARRICK_LINT_NO_BASE", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let skipped = "lint-source: SKIPPED: CARRICK_AUTHORITY_BASE, CARRICK_PROBE_COVERAGE_BASE unset and CARRICK_LINT_NO_BASE=1";
+    assert!(stdout.contains(skipped), "stdout: {stdout}");
+    assert!(stderr.contains(skipped), "stderr: {stderr}");
+    assert_eq!(lint_verdicts(&stdout).len(), 9, "every check ran: {stdout}");
+    assert!(!stderr.contains("no change-range base"), "stderr: {stderr}");
+}
+
+#[test]
+fn lint_source_on_main_itself_compares_the_tip_commit() {
+    // HEAD at origin/main is its own merge base; CI's push run compares the
+    // previous tip, so the derived base is HEAD's first parent. A base that is
+    // set stays authoritative: only the unset variable is derived.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fixture_git(root, &["init", "-q"]);
+    let parent = fixture_commit(root, "parent");
+    let tip = fixture_commit(root, "tip");
+    fixture_git(root, &["update-ref", "refs/remotes/origin/main", &tip]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .arg("--root")
+        .arg(root)
+        .arg("lint-source")
+        .env("CARRICK_AUTHORITY_BASE", &parent)
+        .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+        .env_remove("CARRICK_LINT_NO_BASE")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "lint-source: CARRICK_PROBE_COVERAGE_BASE unset; derived range base {parent} (git merge-base origin/main HEAD)"
+        )),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
