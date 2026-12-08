@@ -523,10 +523,8 @@ const SLEEP_THEN_EXIT: [u32; 11] = [
 ];
 
 /// The sleep: 0 s and 3 ms.
-fn sleep_timespec() -> [u8; 16] {
-    let mut ts = [0u8; 16];
-    ts[8..16].copy_from_slice(&3_000_000u64.to_le_bytes());
-    ts
+fn sleep_timespec() -> Vec<u8> {
+    zerocopy::IntoBytes::as_bytes(&carrick_abi::LinuxTimespec::new(0, 3_000_000)).to_vec()
 }
 
 /// What a soft A64 root pool's run settled as.
