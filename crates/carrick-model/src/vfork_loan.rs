@@ -42,6 +42,19 @@
 //!   terminal lender owed: `retired-at-last-release`.
 //! - `ExitSkipsWake`: the child's exit ends the loan without publishing its
 //!   release, so the suspended parent is never woken: I1.
+//! - `ReturnRecordAtExecCommit`: the exec commit returns the child's
+//!   lifecycle record to the stock, as if it belonged to the lent MM. The
+//!   record is process custody and follows the successor MM:
+//!   `record-held-while-child-lives`.
+//! - `ExitLeaksRecord`: the child's exit before exec ends the MM loan but
+//!   never returns its lifecycle-only loan: `record-returned-at-exit`.
+//!
+//! The child's own lifecycle record comes from a lifecycle-only stock loan
+//! (`carrick-hal`'s `ForkStock::lend_lifecycle`, the director's option (A)),
+//! never from a fork loan with tables. It is lent with the clone, moves to
+//! the successor MM's custody at the exec commit, and is returned cleared
+//! (`ForkStock::return_lent_lifecycle`) at an exit before exec, exactly
+//! once (`record-returned-once`).
 
 use std::vec::Vec;
 
@@ -56,12 +69,16 @@ pub(super) enum Mutant {
     RetireAtLenderExit,
     OwedRetireDropped,
     ExitSkipsWake,
+    ReturnRecordAtExecCommit,
+    ExitLeaksRecord,
 }
 crate::mutants!(Mutant {
     ReleaseAtStaging,
     RetireAtLenderExit,
     OwedRetireDropped,
     ExitSkipsWake,
+    ReturnRecordAtExecCommit,
+    ExitLeaksRecord,
 });
 use crate::Mutant as _;
 
@@ -100,8 +117,22 @@ pub(super) enum Parent {
     Terminal,
 }
 
+/// The child's lifecycle record, from its lifecycle-only loan.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Record {
+    /// Lent with the clone; the stock holds it as a lifecycle-only loan.
+    Lent,
+    /// Moved to the successor MM's custody at the exec commit.
+    Successor,
+    /// Returned cleared to the reusable stock.
+    Returned,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct World {
+    record: Record,
+    /// Returns of the lifecycle-only loan to the stock.
+    record_returns: u8,
     child: Child,
     parent: Parent,
     /// The release row (`Graph::vfork_parents`): set while the loan is live.
@@ -131,6 +162,9 @@ pub(super) enum Violation {
     RetiredTwice,
     RetirementLost,
     RevisionOverflow,
+    RecordReturnedUnderChild,
+    RecordReturnedTwice,
+    RecordLeaked,
 }
 
 pub(super) struct VforkLoan;
@@ -171,6 +205,8 @@ impl Protocol for VforkLoan {
 
     fn init(&self) -> World {
         World {
+            record: Record::Lent,
+            record_returns: 0,
             child: Child::OnLoan,
             parent: Parent::Suspended,
             loan: true,
@@ -254,11 +290,21 @@ impl Protocol for VforkLoan {
             }
             Op::ExecCommit => {
                 s.child = Child::Execd;
+                if mutant::is(Mutant::ReturnRecordAtExecCommit) {
+                    s.record = Record::Returned;
+                    s.record_returns += 1;
+                } else {
+                    s.record = Record::Successor;
+                }
                 Self::end_loan(s, ledger, true)?;
                 Class::Done
             }
             Op::Exit => {
                 s.child = Child::Exited;
+                if !mutant::is(Mutant::ExitLeaksRecord) {
+                    s.record = Record::Returned;
+                    s.record_returns += 1;
+                }
                 Self::end_loan(s, ledger, !mutant::is(Mutant::ExitSkipsWake))?;
                 Class::Done
             }
@@ -294,6 +340,15 @@ impl Protocol for VforkLoan {
         if s.parent == Parent::Terminal && !s.loan && s.retired == 0 {
             return Err(Violation::RetirementLost);
         }
+        if s.record == Record::Returned && s.child != Child::Exited {
+            return Err(Violation::RecordReturnedUnderChild);
+        }
+        if s.record_returns > 1 {
+            return Err(Violation::RecordReturnedTwice);
+        }
+        if s.child == Child::Exited && s.record == Record::Lent {
+            return Err(Violation::RecordLeaked);
+        }
         Ok(())
     }
 
@@ -304,6 +359,9 @@ impl Protocol for VforkLoan {
             Violation::RetiredTwice => "retired-once",
             Violation::RetirementLost => "retired-at-last-release",
             Violation::RevisionOverflow => "revision-overflow",
+            Violation::RecordReturnedUnderChild => "record-held-while-child-lives",
+            Violation::RecordReturnedTwice => "record-returned-once",
+            Violation::RecordLeaked => "record-returned-at-exit",
         }
     }
 
@@ -380,6 +438,16 @@ fn each_vfork_loan_mutant_dies_on_its_invariant() {
             Mutant::ExitSkipsWake,
             Mutant::ExitSkipsWake.name(),
             InvariantId::I1,
+        ),
+        (
+            Mutant::ReturnRecordAtExecCommit,
+            Mutant::ReturnRecordAtExecCommit.name(),
+            InvariantId::Protocol("record-held-while-child-lives"),
+        ),
+        (
+            Mutant::ExitLeaksRecord,
+            Mutant::ExitLeaksRecord.name(),
+            InvariantId::Protocol("record-returned-at-exit"),
         ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
