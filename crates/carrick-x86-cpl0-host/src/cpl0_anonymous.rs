@@ -1710,6 +1710,13 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             ) => {
                 return self.settle_fork_stock(lease, execution, address);
             }
+            // A borrowing vfork child's lifecycle-only loan (#3799) shares
+            // the venue under its own tags, which `ForkStockKind` never
+            // decodes.
+            None if carrick_el1_abi::VforkLifecycleKind::decode(tag).is_some() => {
+                self.serve_vfork_lifecycle(lease, execution, address)?;
+                return Ok(None);
+            }
             None => {
                 return Err(fail("physical fork stock unknown record tag"));
             }
@@ -1755,6 +1762,75 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .write(physical, bytes)
             .map_err(|error| fail(error.to_string()))?;
         Ok(None)
+    }
+
+    /// Serve a borrowing vfork child's lifecycle-only loan (#3799) on the
+    /// stopped `execution` the carrier authenticated itself. A lend draws
+    /// one cold record and one control window, and nothing else; a return
+    /// clears the record, and only an execution on the lender's MM may
+    /// return it. Each answer is typed in the record: a refused lend is a
+    /// counted capacity or inventory refusal, and a refused return (a
+    /// foreign or spent loan, or a record that won't clear) leaves the loan
+    /// as it was.
+    fn serve_vfork_lifecycle<I: CarrierCpuIo>(
+        &mut self,
+        lease: &StoppedCpuLease<'_, I>,
+        execution: GrantExecution,
+        address: u64,
+    ) -> Result<(), TrapError> {
+        use carrick_el1_abi::{ForkStockRefusal, VforkLifecycleExchange, VforkLifecycleKind};
+        // SAFETY: the wire record consists entirely of initialized u64 words.
+        let (physical, mut record) = unsafe {
+            self.read_stack_record::<VforkLifecycleExchange, I>(lease, execution.context, address)
+        }?;
+        let window = self.lifecycle_window();
+        let answered = match record.kind() {
+            Some(VforkLifecycleKind::Lend) => {
+                match self
+                    .fork_stock
+                    .lend_lifecycle(execution, |lifecycle| window.is_zero(lifecycle))
+                {
+                    Ok(grant) => record.grant(grant.id.raw(), grant.lifecycle, grant.control_base),
+                    Err(refusal) => record.refuse(refusal),
+                }
+            }
+            Some(VforkLifecycleKind::Return) => {
+                let returned = record
+                    .returned_id()
+                    .and_then(|raw| self.fork_stock.lent_lifecycle_id(raw))
+                    .ok_or(ForkStockRefusal::Stale)
+                    .and_then(|id| {
+                        self.fork_stock
+                            .return_lent_lifecycle(id, execution, |lifecycle| {
+                                window.clear(lifecycle)
+                            })
+                            .map_err(|error| match error {
+                                ForkStockServiceError::ExposedDirtyTable => {
+                                    ForkStockRefusal::Inventory
+                                }
+                                _ => ForkStockRefusal::Stale,
+                            })
+                    });
+                match returned {
+                    Ok(()) => record.accept_return(),
+                    Err(refusal) => record.refuse(refusal),
+                }
+            }
+            None => false,
+        };
+        if !answered {
+            return Err(fail("physical fork stock malformed vfork lifecycle record"));
+        }
+        // SAFETY: the record is a fully initialized array of eight u64 words.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const record).cast::<u8>(),
+                size_of::<VforkLifecycleExchange>(),
+            )
+        };
+        self._vm
+            .write(physical, bytes)
+            .map_err(|error| fail(error.to_string()))
     }
 
     /// Settle native table stock by the same exact reply receipt as HVF.
