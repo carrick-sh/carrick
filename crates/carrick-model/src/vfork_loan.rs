@@ -33,8 +33,16 @@
 //!   lender, the drain defers it; the loan's end (its return or its exec
 //!   commit) re-arms the drain.
 //! - **`LenderExec`** (`ForkStock::replace_for_exec_with_tag`): another
-//!   thread of the lender's process execs while the loan is live. The
-//!   stock refuses to replace (and so schedule the teardown of) a lent MM.
+//!   thread of the lender's process execs while the loan is live. On Linux
+//!   that exec succeeds (director ruling on #3799, option (a)): the lender's
+//!   process moves to its successor MM, its other threads (the suspended
+//!   parent among them) are retired, and the lent MM's predecessor
+//!   settlement is owed to the loan's end.
+//! - **`Settle`** (the venue's settle queue, `ExecPredecessorCustody`): the
+//!   owed predecessor settlement of a lender exec. Under a live loan it
+//!   enrols on the loan's end and is "not now"; the loan's end (its return
+//!   or its exec commit) publishes that wake, and the settlement then tears
+//!   the predecessor down exactly once.
 //!
 //! The invariants: the parent never runs on its MM while the child still
 //! does (`lender-suspended`); the MM is never retired while the child runs
@@ -66,8 +74,11 @@
 //!   quarantined lender that a live loan names, because no slot has it
 //!   installed (the borrower is parked): `no-teardown-under-borrower`.
 //! - `ExecReplacesLender` (#3804 review P0-2): a sibling thread's exec
-//!   replaces the lent MM and its predecessor settlement tears it down:
-//!   `no-teardown-under-borrower`.
+//!   replaces the lent MM and its predecessor settlement tears it down
+//!   without waiting for the loan: `no-teardown-under-borrower`.
+//! - `LoanEndSkipsSettleWake`: the loan's end forgets to publish the
+//!   deferred settlement's wake, so the lender exec's predecessor is never
+//!   settled: I1.
 //!
 //! The child's own lifecycle record comes from a lifecycle-only stock loan
 //! (`carrick-hal`'s `ForkStock::lend_lifecycle`, the director's option (A)),
@@ -93,6 +104,7 @@ pub(super) enum Mutant {
     ExitLeaksRecord,
     ReclaimIgnoresLoan,
     ExecReplacesLender,
+    LoanEndSkipsSettleWake,
 }
 crate::mutants!(Mutant {
     ReleaseAtStaging,
@@ -103,6 +115,7 @@ crate::mutants!(Mutant {
     ExitLeaksRecord,
     ReclaimIgnoresLoan,
     ExecReplacesLender,
+    LoanEndSkipsSettleWake,
 });
 use crate::Mutant as _;
 
@@ -113,6 +126,11 @@ const CHILD: usize = 1;
 const SIBLING: usize = 2;
 /// The fork stock's reclaim drain.
 const STOCK: usize = 3;
+/// A lender exec's deferred predecessor settlement: the venue's settle
+/// queue enrols on the loan's end.
+const SETTLE: WaitId = WaitId::software(2);
+/// The venue's settle queue.
+const SETTLER: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Child {
@@ -176,8 +194,10 @@ pub(super) struct World {
     reclaim_deferred: bool,
     /// The stock cleared the lender MM's tables.
     torn_down: bool,
-    /// A sibling thread's exec was refused while the loan was live.
-    lender_exec_refused: bool,
+    /// A sibling thread of the lender exec'd: its process left the lent MM.
+    lender_execd: bool,
+    /// That exec's predecessor settlement is owed and not yet run.
+    settle_owed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -190,6 +210,7 @@ pub(super) enum Op {
     GroupExit,
     Reclaim,
     LenderExec,
+    Settle,
 }
 
 #[derive(Debug)]
@@ -208,6 +229,16 @@ pub(super) enum Violation {
 pub(super) struct VforkLoan;
 
 impl VforkLoan {
+    /// The waits a loan's end publishes: the parent's release and a lender
+    /// exec's deferred settlement.
+    fn loan_end() -> Effects {
+        if mutant::is(Mutant::LoanEndSkipsSettleWake) {
+            Effects::publish(LOAN)
+        } else {
+            Effects::from([crate::Effect::Publish(LOAN), crate::Effect::Publish(SETTLE)])
+        }
+    }
+
     /// End the loan: publish its release and run any owed retirement.
     fn end_loan(s: &mut World, ledger: &mut WaitLedger, wake: bool) -> Result<(), Violation> {
         if !s.loan {
@@ -224,6 +255,11 @@ impl VforkLoan {
             s.revision = next;
             ledger.advance_to(LOAN, next);
             ledger.wake(LOAN);
+            // The same end re-arms a lender exec's deferred settlement.
+            if !mutant::is(Mutant::LoanEndSkipsSettleWake) {
+                ledger.advance_to(SETTLE, next);
+                ledger.wake(SETTLE);
+            }
         }
         if s.retire_owed && !mutant::is(Mutant::OwedRetireDropped) {
             s.retire_owed = false;
@@ -257,7 +293,8 @@ impl Protocol for VforkLoan {
             quarantined: false,
             reclaim_deferred: false,
             torn_down: false,
-            lender_exec_refused: false,
+            lender_execd: false,
+            settle_owed: false,
         }
     }
 
@@ -281,12 +318,13 @@ impl Protocol for VforkLoan {
         // lends. A group exit after the loan ended is an ordinary exit.
         if s.parent != Parent::Terminal && s.loan {
             out.push(Op::GroupExit);
-            if !s.lender_exec_refused && !s.torn_down {
-                out.push(Op::LenderExec);
-            }
+            out.push(Op::LenderExec);
         }
         if s.quarantined && !s.torn_down && !s.reclaim_deferred {
             out.push(Op::Reclaim);
+        }
+        if s.settle_owed {
+            out.push(Op::Settle);
         }
     }
 
@@ -296,21 +334,23 @@ impl Protocol for VforkLoan {
             Op::StageExec | Op::ExecFails | Op::ExecCommit | Op::Exit => CHILD,
             Op::GroupExit | Op::LenderExec => SIBLING,
             Op::Reclaim => STOCK,
+            Op::Settle => SETTLER,
         }
     }
 
     fn kind(&self, op: Op) -> OpKind {
         match op {
             Op::StageExec if mutant::is(Mutant::ReleaseAtStaging) => {
-                OpKind::Finish(Effects::publish(LOAN))
+                OpKind::Finish(Self::loan_end())
             }
-            Op::Wait | Op::StageExec | Op::ExecFails => OpKind::Begin,
-            // The terminal group cancels the suspended parent's continuation.
-            Op::GroupExit => OpKind::Finish(Effects::publish(LOAN)),
-            Op::ExecCommit => OpKind::Finish(Effects::publish(LOAN)),
+            Op::Wait | Op::StageExec | Op::ExecFails | Op::Settle => OpKind::Begin,
+            // The terminal group (or the lender's exec, which retires its
+            // other threads) cancels the suspended parent's continuation.
+            Op::GroupExit | Op::LenderExec => OpKind::Finish(Effects::publish(LOAN)),
+            Op::ExecCommit => OpKind::Finish(Self::loan_end()),
             Op::Exit if mutant::is(Mutant::ExitSkipsWake) => OpKind::Finish(Effects::NONE),
-            Op::Exit => OpKind::Finish(Effects::publish(LOAN)),
-            Op::Reclaim | Op::LenderExec => OpKind::Finish(Effects::NONE),
+            Op::Exit => OpKind::Finish(Self::loan_end()),
+            Op::Reclaim => OpKind::Finish(Effects::NONE),
         }
     }
 
@@ -391,17 +431,43 @@ impl Protocol for VforkLoan {
                 Class::Done
             }
             Op::LenderExec => {
-                if s.record == Record::Lent && !mutant::is(Mutant::ExecReplacesLender) {
-                    s.lender_exec_refused = true;
-                } else {
-                    s.torn_down = true;
-                }
+                // The exec commits: the lender's process runs on its
+                // successor, and the suspended parent thread is retired with
+                // the process's other threads. The lent MM is the exec's
+                // predecessor, owed to the settle queue.
+                s.parent = Parent::Terminal;
+                s.lender_execd = true;
+                let next = s
+                    .revision
+                    .checked_add(1)
+                    .ok_or(Violation::RevisionOverflow)?;
+                s.revision = next;
+                ledger.advance_to(LOAN, next);
+                ledger.wake(LOAN);
+                s.settle_owed = true;
                 Class::Done
+            }
+            Op::Settle => {
+                let observed = ledger.epoch(SETTLE);
+                // The stock's loan record names the lender until the loan
+                // ends: the settlement is "not now" until then.
+                if s.record == Record::Lent && !mutant::is(Mutant::ExecReplacesLender) {
+                    Class::NotNow(SETTLE.at(observed))
+                } else {
+                    s.settle_owed = false;
+                    s.torn_down = true;
+                    s.retired += 1;
+                    Class::Done
+                }
             }
         })
     }
 
     fn check(&self, s: &World) -> Result<(), Violation> {
+        // A teardown names its cause before the retirement it implies.
+        if s.torn_down && s.child.on_lent_mm() {
+            return Err(Violation::TornDownUnderBorrower);
+        }
         if s.parent == Parent::Running && s.child.on_lent_mm() {
             return Err(Violation::LenderRanOnLoan);
         }
@@ -411,7 +477,7 @@ impl Protocol for VforkLoan {
         if s.retired > 1 {
             return Err(Violation::RetiredTwice);
         }
-        if s.parent == Parent::Terminal && !s.loan && s.retired == 0 {
+        if s.parent == Parent::Terminal && !s.loan && s.retired == 0 && !s.settle_owed {
             return Err(Violation::RetirementLost);
         }
         if s.record == Record::Returned && s.child != Child::Exited {
@@ -422,9 +488,6 @@ impl Protocol for VforkLoan {
         }
         if s.child == Child::Exited && s.record == Record::Lent {
             return Err(Violation::RecordLeaked);
-        }
-        if s.torn_down && s.child.on_lent_mm() {
-            return Err(Violation::TornDownUnderBorrower);
         }
         Ok(())
     }
@@ -466,22 +529,29 @@ impl Protocol for VforkLoan {
         if s.torn_down && s.parent == Parent::Terminal && !s.child.on_lent_mm() {
             coverage.note("lender torn down after the loan ended");
         }
-        if s.lender_exec_refused && s.child.on_lent_mm() {
-            coverage.note("lender exec refused under the loan");
+        if s.lender_execd && s.settle_owed && s.child.on_lent_mm() {
+            coverage.note("lender exec settlement deferred under the loan");
+        }
+        if s.lender_execd && s.retired == 1 && s.torn_down && !s.child.on_lent_mm() {
+            coverage.note("lender exec predecessor settled after the loan ended");
         }
     }
 }
 
-/// Past the longest trace (wait, stage, fail, stage, lender exec refused,
-/// group exit, reclaim deferred, commit, reclaim, wait).
+/// Past the longest trace (wait, stage, fail, stage, lender exec, settle
+/// deferred, wait, commit, settle).
 const DEPTH: usize = 22;
 
 /// The correct protocol's distinct states, closed. A pin: a change that
 /// moves it must say why. First run: 27 states, 53 transitions, 4
 /// quiescent (released by exec or exit, with or without a terminal lender).
 /// The stock's reclaim drain and a lender sibling's exec (#3804 review
-/// P0-2) took it to 84 states, 198 transitions, 8 quiescent.
-const STATES: usize = 84;
+/// P0-2) took it to 84 states, 198 transitions, 8 quiescent. The
+/// director's ruling that a lender sibling's exec commits, with its
+/// predecessor settlement deferred to the loan's end, replaced the refused
+/// exec: 78 states, 183 transitions, 6 quiescent (the exec retires the
+/// suspended parent, so the lender-exec branch has no released parent).
+const STATES: usize = 78;
 
 #[test]
 fn the_vfork_loan_protocol_is_live_and_covers_every_release() {
@@ -501,7 +571,8 @@ fn the_vfork_loan_protocol_is_live_and_covers_every_release() {
         "terminal lender retired at the exit",
         "lender reclaim deferred under the loan",
         "lender torn down after the loan ended",
-        "lender exec refused under the loan",
+        "lender exec settlement deferred under the loan",
+        "lender exec predecessor settled after the loan ended",
     ] {
         assert!(report.coverage.has(shape), "missing coverage: {shape}");
     }
@@ -550,6 +621,11 @@ fn each_vfork_loan_mutant_dies_on_its_invariant() {
             Mutant::ExecReplacesLender,
             Mutant::ExecReplacesLender.name(),
             InvariantId::Protocol("no-teardown-under-borrower"),
+        ),
+        (
+            Mutant::LoanEndSkipsSettleWake,
+            Mutant::LoanEndSkipsSettleWake.name(),
+            InvariantId::I1,
         ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
