@@ -1339,8 +1339,9 @@ fn mounted_static_x86_madvise_over_an_external_hint_matches_native() {
         Some(7),
         concat!(
             "80 mmap not at the hint, 81 mprotect, 82 DONTFORK, 83 DOFORK, ",
-            "85 DONTNEED, 86 discarded byte survived, 87 munmap; a fork ",
-            "child's row is +10. Stderr: {}"
+            "85 DONTNEED, 86 discarded byte survived, 87 munmap, 78/79 the ",
+            "DONTFORK mapping; a fork child's row is +10, and 77 means it ",
+            "inherited the DONTFORK mapping. Stderr: {}"
         ),
         String::from_utf8_lossy(&guest.stderr)
     );
