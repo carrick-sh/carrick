@@ -417,6 +417,7 @@ fn lint_source_without_env(root: &Path) -> (bool, String, String) {
         .env_remove("CARRICK_AUTHORITY_BASE")
         .env_remove("CARRICK_PROBE_COVERAGE_BASE")
         .env_remove("CARRICK_LINT_NO_BASE")
+        .env("CARRICK_NEUTRAL_DEBT_LOADS", "0")
         .output()
         .unwrap();
     (
@@ -480,6 +481,7 @@ fn lint_source_without_a_base_derives_the_ci_range_and_fails_dropped_tests() {
         [
             "lint-source: workflow-patches: ok",
             "lint-source: terminal-custody: ok",
+            "lint-source: neutral-debt: ok",
             "lint-source: copyout-debt: ok",
             "lint-source: guest-copy-debt: ok",
             "lint-source: test-lanes check: ok",
@@ -529,6 +531,7 @@ fn lint_source_without_a_derivable_base_fails_closed_unless_opted_out() {
         .env_remove("CARRICK_AUTHORITY_BASE")
         .env_remove("CARRICK_PROBE_COVERAGE_BASE")
         .env("CARRICK_LINT_NO_BASE", "0")
+        .env("CARRICK_NEUTRAL_DEBT_LOADS", "0")
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -543,6 +546,7 @@ fn lint_source_without_a_derivable_base_fails_closed_unless_opted_out() {
         .env_remove("CARRICK_AUTHORITY_BASE")
         .env_remove("CARRICK_PROBE_COVERAGE_BASE")
         .env("CARRICK_LINT_NO_BASE", "1")
+        .env("CARRICK_NEUTRAL_DEBT_LOADS", "0")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -550,7 +554,11 @@ fn lint_source_without_a_derivable_base_fails_closed_unless_opted_out() {
     let skipped = "lint-source: SKIPPED: CARRICK_AUTHORITY_BASE, CARRICK_PROBE_COVERAGE_BASE unset and CARRICK_LINT_NO_BASE=1";
     assert!(stdout.contains(skipped), "stdout: {stdout}");
     assert!(stderr.contains(skipped), "stderr: {stderr}");
-    assert_eq!(lint_verdicts(&stdout).len(), 9, "every check ran: {stdout}");
+    assert_eq!(
+        lint_verdicts(&stdout).len(),
+        10,
+        "every check ran: {stdout}"
+    );
     assert!(!stderr.contains("no change-range base"), "stderr: {stderr}");
 }
 
@@ -573,6 +581,7 @@ fn lint_source_on_main_itself_compares_the_tip_commit() {
         .env("CARRICK_AUTHORITY_BASE", &parent)
         .env_remove("CARRICK_PROBE_COVERAGE_BASE")
         .env_remove("CARRICK_LINT_NO_BASE")
+        .env("CARRICK_NEUTRAL_DEBT_LOADS", "0")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -631,6 +640,7 @@ fn lint_source_keeps_a_set_base_and_derives_only_the_unset_one() {
         .env("CARRICK_AUTHORITY_BASE", &mid)
         .env("CARRICK_PROBE_COVERAGE_BASE", "")
         .env_remove("CARRICK_LINT_NO_BASE")
+        .env("CARRICK_NEUTRAL_DEBT_LOADS", "0")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -647,6 +657,7 @@ fn lint_source_keeps_a_set_base_and_derives_only_the_unset_one() {
         [
             "lint-source: workflow-patches: ok",
             "lint-source: terminal-custody: ok",
+            "lint-source: neutral-debt: ok",
             "lint-source: copyout-debt: ok",
             "lint-source: guest-copy-debt: ok",
             "lint-source: test-lanes check: ok",

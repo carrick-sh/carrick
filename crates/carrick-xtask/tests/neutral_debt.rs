@@ -982,7 +982,8 @@ fn lint_source_runs_the_ratchet() {
             .arg(fixture.path())
             .arg("lint-source")
             .env("CARRICK_AUTHORITY_BASE", &fixture.base)
-            .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+            // Both bases set: the fixture has no origin/main to derive from.
+            .env("CARRICK_PROBE_COVERAGE_BASE", &fixture.base)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
