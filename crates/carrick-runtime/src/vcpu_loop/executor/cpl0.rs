@@ -54,9 +54,10 @@ use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, Submis
 
 use super::carrier::forward::{
     ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding, ForwardClass, ForwardDecision,
-    ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats,
-    HostContextCrossing, RetainedForwardSlot, RootBinding, StoppedSubject, block_bound_forward,
-    resume_retained_forward, settle_dispatched,
+    ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats, HostAliasForward,
+    HostContextCrossing, RetainedForwardSlot, RootBinding, SeatForwardHost, SeatForwardKind,
+    SeatServed, StoppedSubject, block_bound_forward, resume_retained_forward, serve_seat_forward,
+    settle_dispatched,
 };
 use super::carrier::{
     CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
@@ -550,7 +551,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                         host_context,
                         raw.native_number.0,
                         ForwardRequest::Syscall(request),
-                    )
+                    )?
                     .or_else(refuse);
                 }
                 return Err(TrapError::Hypervisor(
@@ -649,7 +650,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 host_context,
                 raw.native_number.0,
                 ForwardRequest::Syscall(request),
-            )
+            )?
             .or_else(refuse)
         })?;
         let decision = match decision {
@@ -699,12 +700,30 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     })?;
                 Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(0))
             }
+            // A memory-model or host-alias outcome edits the stopped CPU:
+            // the seat applies it, or refuses it typed (x86 has neither yet).
+            Cpl0ForwardDecision::Seat(forward) => {
+                let context = binding.fresh_context()?;
+                Cpl0ForwardDecision::Immediate(serve_seat_forward(
+                    lane.seat_mut(),
+                    task,
+                    SeatForwardHost {
+                        dispatcher: &mut dispatcher,
+                        context: &context,
+                    },
+                    forward,
+                    &self.stats,
+                )?)
+            }
             decision => decision,
         };
         drop(dispatcher);
         match decision {
             Cpl0ForwardDecision::HostFile { .. } => {
                 return Err(TrapError::Hypervisor("unsettled host file record".into()));
+            }
+            Cpl0ForwardDecision::Seat(_) => {
+                return Err(TrapError::Hypervisor("unsettled seat forward".into()));
             }
             Cpl0ForwardDecision::Blocked(request, outcome) => {
                 let submission = submission.ok_or_else(|| {
@@ -728,6 +747,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             Cpl0ForwardDecision::Immediate(ForwardDisposition::Exit(status)) => {
                 lane.publish_exit(InitialProcessExit::Exited {
                     code: status.code(),
+                    exits: exited,
+                })?;
+                return Ok(ExecutorExit::Exited);
+            }
+            Cpl0ForwardDecision::Immediate(ForwardDisposition::Signaled(signal)) => {
+                lane.publish_exit(InitialProcessExit::OwnedExit {
+                    status: carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(
+                        signal.signum(),
+                        false,
+                    ),
                     exits: exited,
                 })?;
                 return Ok(ExecutorExit::Exited);
@@ -914,6 +943,28 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ForwardSeat for ProductionCpuLease<M
     ) -> Result<R, TrapError> {
         ProductionCpuLease::with_retained_forward(self, task, frame, service)
     }
+
+    /// x86 has no memory-ordering register to switch: `PR_SET_MEM_MODEL` is
+    /// Rosetta's AArch64 TSO toggle. A typed refusal until x86 needs it
+    /// (#3631 seam).
+    fn set_memory_model(
+        &mut self,
+        _task: TaskIdentity,
+        _tso: bool,
+    ) -> Result<SeatServed, TrapError> {
+        Ok(SeatServed::Unserved(SeatForwardKind::MemoryModel))
+    }
+
+    /// The CPL0 seat has no host-alias install yet; the alias drops its
+    /// backing unclaimed (#3631 seam).
+    fn map_host_alias(
+        &mut self,
+        _task: TaskIdentity,
+        _host: SeatForwardHost<'_>,
+        _alias: HostAliasForward,
+    ) -> Result<SeatServed, TrapError> {
+        Ok(SeatServed::Unserved(SeatForwardKind::HostAlias))
+    }
 }
 
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ForwardBinding<ProductionCpuLease<M, Mem>>
@@ -1023,6 +1074,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         let host = ForwardHost {
             dispatcher: &self.dispatcher,
             reporter: &self.reporter,
+            stats: &self.stats,
         };
         let bound_host_fds = &self.bound_host_fds;
         // The x86 readiness hook: a host readiness crossing whose fold left

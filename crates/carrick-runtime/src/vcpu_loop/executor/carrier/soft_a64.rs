@@ -34,7 +34,9 @@ use carrick_kernel::kernel::{KernelContext, KernelTaskBinding};
 use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftA64Kick, SoftAarch64Engine};
 
 use super::aarch64::Aarch64LoadIdentity;
-use super::forward::{ForwardBinding, ForwardSeat, RetainedForwardSlot};
+use super::forward::{
+    ForwardBinding, ForwardSeat, HostAliasForward, RetainedForwardSlot, SeatForwardHost, SeatServed,
+};
 use super::{
     CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane, LoadedStop,
 };
@@ -259,6 +261,54 @@ impl ForwardSeat for SoftA64Seat {
         self.holding(task, "a retained forward")?;
         frame.check_pending(self)?;
         service(&mut self.engine)
+    }
+    /// `prctl(PR_SET_MEM_MODEL)` on the soft vCPU, as `SoftRootLane` serves
+    /// it today.
+    fn set_memory_model(&mut self, task: SoftA64Task, tso: bool) -> Result<SeatServed, TrapError> {
+        self.holding(task, "a memory-model edit")?;
+        self.engine.set_memory_model(tso)?;
+        Ok(SeatServed::Return(0))
+    }
+
+    /// Install the alias in the engine's stage 2 and stage 1 through the
+    /// neutral carrier installer `SoftRootLane` uses. The seat has no zone
+    /// participation of its own yet (L2b-2), so the installer takes the
+    /// dispatcher's mutation directly.
+    fn map_host_alias(
+        &mut self,
+        task: SoftA64Task,
+        host: SeatForwardHost<'_>,
+        alias: HostAliasForward,
+    ) -> Result<SeatServed, TrapError> {
+        self.holding(task, "a host alias")?;
+        let HostAliasForward {
+            transaction,
+            va,
+            ipa,
+            len,
+            success_retval,
+            payload,
+            backing,
+            prot,
+            prot_none,
+        } = alias;
+        carrick_kernel::dispatch::carrier_loop::install_host_alias_with_inventory(
+            &mut self.engine,
+            host.dispatcher,
+            None,
+            host.context,
+            transaction,
+            va,
+            ipa,
+            len,
+            &payload,
+            backing,
+            prot,
+            prot_none,
+            success_retval,
+        )
+        .map(SeatServed::Return)
+        .map_err(TrapError::Hypervisor)
     }
 }
 
