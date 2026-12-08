@@ -104,9 +104,9 @@ static void child_body(long round) {
 #ifdef SIBLING
     // Bounded: the sibling must advance while this parent is suspended.
     long seen = sibling_count;
-    for (long spin = 0; spin < 20000000L && sibling_count == seen; spin++) {
-        if ((spin & 1023) == 0) sc(24, 0, 0, 0, 0, 0, 0); // sched_yield
-    }
+    // At most about a second: 1 ms naps, so a slow (soft) CPU ends too.
+    long tick[2] = {0, 1000000};
+    for (int tries = 0; tries < 1000 && sibling_count == seen; tries++) sc(35, (long)tick, 0, 0, 0, 0, 0);
 #endif
 #if defined(EXEC)
     sc(59, (long)"/nonexistent/vfork-shares-mm", (long)exec_args, (long)exec_envp, 0, 0, 0);
