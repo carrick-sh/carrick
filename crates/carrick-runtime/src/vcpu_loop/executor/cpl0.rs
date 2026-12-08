@@ -108,6 +108,21 @@ pub(crate) enum InitialProcessExit {
     },
 }
 
+impl InitialProcessExit {
+    /// The owned exit of a process a signal ended: the one place an x86
+    /// exit service builds a signaled wait status (a forward's signal death
+    /// and an exec killed past its point of no return).
+    fn signaled(signal: u8, core_dumped: bool, exits: usize) -> Self {
+        Self::OwnedExit {
+            status: carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(
+                signal,
+                core_dumped,
+            ),
+            exits,
+        }
+    }
+}
+
 pub(crate) fn initial_process_exit(exit: PhysicalProcessExit, exits: usize) -> InitialProcessExit {
     match exit {
         PhysicalProcessExit::Exited(status) => {
@@ -752,13 +767,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 return Ok(ExecutorExit::Exited);
             }
             Cpl0ForwardDecision::Immediate(ForwardDisposition::Signaled(signal)) => {
-                lane.publish_exit(InitialProcessExit::OwnedExit {
-                    status: carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(
-                        signal.signum(),
-                        false,
-                    ),
-                    exits: exited,
-                })?;
+                lane.publish_exit(InitialProcessExit::signaled(signal.signum(), false, exited))?;
                 return Ok(ExecutorExit::Exited);
             }
         }
@@ -1198,14 +1207,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                                 "x86 root exec failed past its point of no return"
                             );
                             let signal = carrick_signal_core::policy::ExecPastNoReturn::SIGNAL;
-                            lane.publish_exit(InitialProcessExit::OwnedExit {
-                                status:
-                                    carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(
-                                        signal.number() as u8,
-                                        true,
-                                    ),
-                                exits: exited,
-                            })?;
+                            lane.publish_exit(InitialProcessExit::signaled(
+                                signal.number() as u8,
+                                true,
+                                exited,
+                            ))?;
                             ExecutorExit::Exited
                         }
                     }
