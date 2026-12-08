@@ -1937,7 +1937,7 @@ mod forward_execution_tests {
             0x9000 + ((stack_va >> 12) & 0x1ff) * 8,
             stack_gpa | PRESENT | WRITE,
         );
-        let mut serve = |fixture: &mut ForwardVenueFixture, record: VforkLifecycleExchange| {
+        let serve = |fixture: &mut ForwardVenueFixture, record: VforkLifecycleExchange| {
             // SAFETY: the stack page is private test RAM this test owns.
             unsafe {
                 ram.host_ptr(stack_gpa, size_of::<VforkLifecycleExchange>())
