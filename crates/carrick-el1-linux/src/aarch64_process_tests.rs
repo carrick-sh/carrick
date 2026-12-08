@@ -2767,6 +2767,54 @@ fn native_fork_child_realtime_clocks_reach_time_handler() {
 /// #2618: the syscall realtime clock is the carrier's zone calibration on
 /// the ring counter. No vvar is mapped at the guest address here, so a value
 /// derived from user memory could not produce this exact result.
+/// #2876: a native ARM fork child's `setitimer`/`getitimer` reach the ring's
+/// interval-timer owner through the production trap-frame dispatch. On main
+/// both were a counted ENOSYS. `ITIMER_REAL` is served; an unknown `which`
+/// is EINVAL before any user access; the CPU-time timers this slice does not
+/// measure stay a counted refusal rather than an accepted timer that never
+/// fires.
+#[test]
+fn native_fork_child_itimer_real_is_served_in_ring() {
+    use carrick_guest_arch::CounterFrequency;
+    let calibrated = |fixture: &Fixture| {
+        fixture
+            .zone
+            .publish_counter_frequency(CounterFrequency::new(
+                NonZeroU64::new(1_000_000_000).unwrap(),
+            ));
+    };
+    let setitimer = carrick_abi::syscall::nr::SETITIMER;
+    let getitimer = carrick_abi::syscall::nr::GETITIMER;
+    // it_interval {0, 300000}, it_value {2, 500000}.
+    let armed = carrick_test_support::GuestUserValue::new([0u64, 300_000, 2, 500_000]);
+    assert_eq!(
+        native_fork_child_time_result_with(setitimer, 0, armed.arg(), calibrated),
+        (0, 0),
+        "setitimer(ITIMER_REAL) in ring"
+    );
+    let read = carrick_test_support::GuestUserValue::new([u64::MAX; 4]);
+    assert_eq!(
+        native_fork_child_time_result_with(getitimer, 0, read.arg(), calibrated),
+        (0, 0),
+        "getitimer(ITIMER_REAL) in ring"
+    );
+    // A fresh process holds no timer: every word is written, all zero.
+    assert_eq!(read.get(), [0; 4]);
+    let invalid = carrick_test_support::GuestUserValue::new([0u64; 4]);
+    assert_eq!(
+        native_fork_child_time_result_with(getitimer, 3, invalid.arg(), calibrated),
+        (-22, 0),
+        "an unknown which is EINVAL"
+    );
+    for which in [1, 2] {
+        assert_eq!(
+            native_fork_child_time_result_with(setitimer, which, armed.arg(), calibrated),
+            (-38, 1),
+            "CPU-time itimer {which} stays a counted refusal"
+        );
+    }
+}
+
 #[test]
 fn native_fork_child_realtime_reads_the_zone_calibration() {
     use carrick_guest_arch::{CounterFrequency, CounterTick};
