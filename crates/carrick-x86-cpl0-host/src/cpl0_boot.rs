@@ -1901,8 +1901,13 @@ mod forward_execution_tests {
     /// carrier failed.
     #[test]
     fn fork_stock_port_answers_vfork_lifecycle_records_in_place() {
-        use carrick_el1_abi::{ForkCapacityResource, ForkStockRefusal, VforkLifecycleExchange};
+        use carrick_el1_abi::{
+            ForkCapacityResource, ForkStockRefusal, VforkBorrower, VforkLifecycleExchange,
+        };
         use carrick_mmu_core::x86::descriptor_txn::{PRESENT, WRITE};
+        // The borrowing child's task word, and another task's.
+        let child = VforkBorrower::from_wire(0x8000_0003_7fff_fff1).unwrap();
+        let other = VforkBorrower::from_wire(0x8000_0004_7fff_fff1).unwrap();
         let mut fixture = ForwardVenueFixture::with_pod();
         let cpu_id = carrick_guest_arch::CpuId::new(0);
         let stack_gpa = 0xa000_u64;
@@ -1969,7 +1974,7 @@ mod forward_execution_tests {
         // This carrier holds no lifecycle record: the lend is a counted
         // capacity refusal, answered in the record, and the carrier lives.
         let before = fixture.custody.0.fork_stock.counters();
-        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::lend());
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::lend(child));
         assert!(matches!(served, Ok(true)), "lend crossing: {served:?}");
         assert_eq!(
             answer.take_lend(),
@@ -1983,7 +1988,7 @@ mod forward_execution_tests {
         assert_eq!(after.loans, before.loans, "a vfork takes no fork loan");
         // A return names no live loan: refused as stale, nothing returned.
         let id = NonZeroU64::new(0x5eed_0000_0000_0003).unwrap();
-        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id));
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id, child));
         assert!(matches!(served, Ok(true)), "return crossing: {served:?}");
         assert_eq!(answer.take_return(id), Some(Err(ForkStockRefusal::Stale)));
         assert_eq!(
@@ -2014,7 +2019,7 @@ mod forward_execution_tests {
                 records.clone(),
             )
             .unwrap();
-        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::lend());
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::lend(child));
         assert!(matches!(served, Ok(true)), "lend crossing: {served:?}");
         let Some(Ok((id, lifecycle, control))) = answer.take_lend() else {
             panic!("a stocked lend is granted: {answer:?}");
@@ -2025,7 +2030,12 @@ mod forward_execution_tests {
         assert_eq!(stock.lent_lifecycles(), 1);
         assert_eq!(stock.lifecycle_stock().len(), records.len() - 1);
         assert_eq!(stock.counters().loans, before.loans, "no fork loan");
-        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id));
+        // A return naming another borrower is refused, and the loan stays.
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id, other));
+        assert!(matches!(served, Ok(true)), "return crossing: {served:?}");
+        assert_eq!(answer.take_return(id), Some(Err(ForkStockRefusal::Stale)));
+        assert_eq!(fixture.custody.0.fork_stock.lent_lifecycles(), 1);
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id, child));
         assert!(matches!(served, Ok(true)), "return crossing: {served:?}");
         assert_eq!(answer.take_return(id), Some(Ok(())));
         let stock = &fixture.custody.0.fork_stock;
@@ -2033,7 +2043,7 @@ mod forward_execution_tests {
         assert_eq!(stock.lifecycle_stock().len(), records.len());
         assert_eq!(stock.counters().lifecycle_loan_returns, 1);
         // The spent loan can't be returned twice.
-        let (_, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id));
+        let (_, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id, child));
         assert_eq!(answer.take_return(id), Some(Err(ForkStockRefusal::Stale)));
     }
 
