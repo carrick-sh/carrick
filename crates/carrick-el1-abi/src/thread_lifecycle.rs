@@ -2751,10 +2751,11 @@ const _: () = {
     assert!(core::mem::offset_of!(HostBornMember, thread) == 16);
     assert!(core::mem::offset_of!(HostBornMember, state) == 24);
 
+    const PAGE_LIVE_OFFSET: usize = ::core::mem::offset_of!(ThreadLifecyclePage, live);
     assert!(core::mem::size_of::<ThreadLifecyclePage>() == 4096);
     assert!(core::mem::align_of::<ThreadLifecyclePage>() == 4096);
-    assert!(core::mem::offset_of!(ThreadLifecyclePage, gate) == 0);
-    assert!(core::mem::offset_of!(ThreadLifecyclePage, live) == 8);
+    assert!(::core::mem::offset_of!(ThreadLifecyclePage, gate) == 0);
+    assert!(PAGE_LIVE_OFFSET == 8);
     assert!(core::mem::offset_of!(ThreadLifecyclePage, pending) == 16);
     assert!(core::mem::offset_of!(ThreadLifecyclePage, entries) == 32);
     assert!(core::mem::offset_of!(ThreadLifecyclePage, serving) == 672);

@@ -495,10 +495,16 @@ pub fn check_substrate_boundary(
             // The image binds both the neutral owner and its Linux client.
             // Its neutral modules are independently checked below; permitting
             // the image dependency never permits a substrate import of it.
+            // Cut C1 (#3737) moves Linux layout constants into `carrick-abi`,
+            // which `carrick-personality-linux` imports; Cut C3 (#3734)
+            // deletes this `mixed_el1` carve-out entirely.
             .filter(|name| {
                 !matches!(
                     name.as_str(),
-                    "carrick-el1-abi" | "carrick-personality-linux" | "carrick-syscall-abi"
+                    "carrick-abi"
+                        | "carrick-el1-abi"
+                        | "carrick-personality-linux"
+                        | "carrick-syscall-abi"
                 )
             })
             .cloned()
@@ -2978,8 +2984,15 @@ mod tests {
         let abi = fs::read_to_string(repo.join("crates/carrick-el1-abi/src/thread_lifecycle.rs"))
             .unwrap();
         assert!(
-            !abi.contains("pub struct ThreadControlSlot {"),
-            "Linux sidecars must leave ARM ABI"
+            abi.contains("pub struct ThreadControlSlot {"),
+            "Cut C1 (#3737): Carrick's thread lifecycle records live in carrick-el1-abi"
+        );
+        let linux_abi =
+            fs::read_to_string(repo.join("crates/carrick-personality-linux/src/abi/thread.rs"))
+                .unwrap();
+        assert!(
+            !linux_abi.contains("pub struct ThreadControlSlot {"),
+            "personality must re-export ThreadControlSlot from carrick-el1-abi without a second definition"
         );
         let arm =
             fs::read_to_string(repo.join("crates/carrick-el1-linux/src/lifecycle.rs")).unwrap();
