@@ -1420,13 +1420,20 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
 
     /// Remove task-owned mailbox continuation state at an executor switch
     /// without releasing or replacing the executor's live mailbox slot/vCPU.
+    ///
+    /// A non-mailbox backend exports no continuation payload
+    /// ([`Self::task_continuation`]), so detaching one takes nothing (the
+    /// soft A64 seat's save, #3631); a payload it cannot detach is refused.
     fn take_task_continuation_for_executor_switch(
         &mut self,
-        _vcpu: &mut Self::Vcpu,
+        vcpu: &mut Self::Vcpu,
     ) -> Result<Option<carrick_hal::threaded::Aarch64SyscallContinuationV1>, TrapError> {
-        Err(TrapError::Hypervisor(
-            "aarch64 backend does not support persistent executor mailbox detach".to_owned(),
-        ))
+        match self.task_continuation(vcpu)? {
+            None => Ok(None),
+            Some(_) => Err(TrapError::Hypervisor(
+                "aarch64 backend does not support persistent executor mailbox detach".to_owned(),
+            )),
+        }
     }
 
     /// Install task-owned continuation state into the already-live executor

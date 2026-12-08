@@ -13,6 +13,8 @@
 #   M7 restore_aarch64_task_state skips the destination EL1-control check.
 #   M10 a non-mailbox backend refuses to install an absent continuation.
 #   M11 a soft binding derives its generation from the state alone.
+#   M12 a non-mailbox backend refuses to detach an absent continuation, so
+#       the seat's save fails.
 #   M8 finalize_soft_root_image skips the EL1 vectors (VBAR_EL1 unseeded),
 #      so a production-seeded seat no longer passes that check.
 #
@@ -125,4 +127,7 @@ mutant M10 "$T2" "persistent executor mailbox attach" "$vmm" \
 mutant M11 "$T3" "a binding over a stale ASID generation was issued" "$seat" \
     '        if state.cpu.task_identity() != (identity.mm.raw(), identity.asid_generation) {' \
     '        if false {'
+mutant M12 "$T2" "persistent executor mailbox detach" "$vmm" \
+    '            None => Ok(None),' \
+    '            None => Err(TrapError::Hypervisor("aarch64 backend does not support persistent executor mailbox detach".to_owned())),'
 exit "$failed"
