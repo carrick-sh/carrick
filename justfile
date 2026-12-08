@@ -645,7 +645,7 @@ test-xtask *ARGS:
 
 [private]
 _test-xtask *ARGS:
-    {{_cargo}} test --locked -p carrick-xtask --all-features --lib --bins --test build_cache --test host_lease --test fixtures --test test_batch --test loom_run --test ci_cache --test ci_changes --test ci_receipt --test signed_receipt --test signed_gate_fixtures --test smoke_signed --test ci_scaler --test ci_scaler_hook --test ci_scaler_mac --test commit_trailers --test cli --test claims --test workorder {{ARGS}}
+    {{_cargo}} test --locked -p carrick-xtask --all-features --lib --bins --test build_cache --test host_lease --test fixtures --test test_batch --test loom_run --test ci_cache --test ci_changes --test ci_receipt --test signed_receipt --test signed_gate_fixtures --test smoke_signed --test ci_scaler --test ci_scaler_hook --test ci_scaler_mac --test commit_trailers --test cli --test claims --test workorder --test neutral_debt {{ARGS}}
 
 # Fail on missing, duplicate or changed selections or per-binary features, plus missing workflow jobs.
 check-test-shards:
@@ -669,7 +669,7 @@ _test-xtask-domain-unit:
 
 [private]
 _test-xtask-domain-integration:
-    {{_cargo}} test --locked -p carrick-xtask --all-features --test probe_coverage --test authority_debt --test trusted_steps --test retired_gate --test neutral_debt
+    {{_cargo}} test --locked -p carrick-xtask --all-features --test probe_coverage --test authority_debt --test trusted_steps --test retired_gate
 
 # The fallback fixture makes sccache unavailable itself, independently of CI setup.
 check-build-cache:
