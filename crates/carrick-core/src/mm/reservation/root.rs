@@ -2322,7 +2322,24 @@ impl<
                 | ReservationOperation::Retire
                 | ReservationOperation::Decommit
         ) && self.image_cover(range);
-        if !external_placement && !image_edit && !external_prepare && !self.in_layout(range) {
+        // `madvise` over an anonymous mapping the root placed at a free
+        // external hint: Linux discards (`MADV_DONTNEED`) or edits fork
+        // inheritance (`MADV_DONTFORK`/`DOFORK`) there exactly as inside
+        // the layout. The placement already proved the aperture; these edit
+        // no extent, only residency or a carried attribute (#3811).
+        let external_advice = matches!(
+            operation,
+            ReservationOperation::Discard
+                | ReservationOperation::SetAttributes
+                | ReservationOperation::ClearAttributes
+        ) && self
+            .outside_authority_cover(range, ReservationNodeFlags::PLACED_OUTSIDE_LAYOUT);
+        if !external_placement
+            && !image_edit
+            && !external_prepare
+            && !external_advice
+            && !self.in_layout(range)
+        {
             return Err(Refusal::ForeignMapping);
         }
         // A retired resident extent's frames are unreusable until the
@@ -8006,6 +8023,70 @@ mod tests {
                 .prepare_external_anonymous(own, ReservationProtection::READ_WRITE)
                 .is_ok()
         );
+    }
+
+    /// `madvise` over an anonymous mapping placed at a free external hint
+    /// (V8's wasm code space, #3811): the root discards it and edits its
+    /// fork inheritance as inside the layout. A range that leaves the
+    /// external mapping still refuses (`ForeignMapping`) with no proposal
+    /// and the node unchanged.
+    #[test]
+    fn external_hint_mapping_takes_discard_and_fork_attribute_edits() {
+        let table = table();
+        let mut g = admitted(&table, 0, 89);
+        let hint = 0x2a6f_f65d_d000;
+        let mapped = range(hint, hint + 0x8000);
+        let token = g
+            .external_anonymous_hint(
+                Placement::Hint(hint),
+                mapped.len(),
+                u64::MAX,
+                AnonymousHintVenue::Ring,
+            )
+            .expect("a free high hint");
+        let prepare = g
+            .prepare_external_anonymous(token, ReservationProtection::NONE)
+            .unwrap();
+        complete(&mut g, prepare);
+        let protect = g
+            .mprotect(mapped, ReservationProtection::READ_WRITE_EXECUTE)
+            .unwrap();
+        complete(&mut g, protect);
+
+        let straddle = range(hint + 0x7000, hint + 0x9000);
+        let before = nodes(&mut g);
+        assert_eq!(g.discard_range(straddle), Err(Refusal::ForeignMapping));
+        assert_eq!(
+            g.change_attributes(straddle, ReservationNodeFlags::DONTFORK, true),
+            Err(Refusal::ForeignMapping)
+        );
+        assert!(g.pending().is_none());
+        assert_eq!(nodes(&mut g), before);
+
+        let dontfork = g
+            .change_attributes(mapped, ReservationNodeFlags::DONTFORK, true)
+            .unwrap();
+        complete(&mut g, dontfork);
+        let node = g.mapping(hint).unwrap();
+        assert!(node.flags.contains(ReservationNodeFlags::DONTFORK));
+        assert!(
+            node.flags
+                .contains(ReservationNodeFlags::PLACED_OUTSIDE_LAYOUT)
+        );
+        let dofork = g
+            .change_attributes(mapped, ReservationNodeFlags::DONTFORK, false)
+            .unwrap();
+        complete(&mut g, dofork);
+        assert!(
+            !g.mapping(hint)
+                .unwrap()
+                .flags
+                .contains(ReservationNodeFlags::DONTFORK)
+        );
+        let before = nodes(&mut g);
+        let discard = g.discard_range(mapped).unwrap();
+        complete(&mut g, discard);
+        assert_eq!(nodes(&mut g), before, "a discard keeps every node");
     }
 
     #[test]
