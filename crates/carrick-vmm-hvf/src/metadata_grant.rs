@@ -344,7 +344,13 @@ fn settle_native_exec_predecessor(
 
 /// What one exec predecessor settlement did.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
 enum PredecessorSettle {
     Settled,
     /// A live vfork loan still names the predecessor as its lender
