@@ -1083,11 +1083,19 @@ fn child_thread_admission(count: u32, rounds: u32, case: ChildStockCase) {
                 "a free external hint is placed at the hint"
             );
             assert_eq!(call(226, [HINT, 0x8000, 7, 0, 0, 0]), 0, "external RWX");
-            assert_eq!(call(233, [HINT, 0x8000, 10, 0, 0, 0]), 0, "external DONTFORK");
+            assert_eq!(
+                call(233, [HINT, 0x8000, 10, 0, 0, 0]),
+                0,
+                "external DONTFORK"
+            );
             assert!(dontfork(HINT));
             assert_eq!(call(233, [HINT, 0x8000, 11, 0, 0, 0]), 0, "external DOFORK");
             assert!(!dontfork(HINT));
-            assert_eq!(call(233, [HINT, 0x8000, 4, 0, 0, 0]), 0, "external DONTNEED");
+            assert_eq!(
+                call(233, [HINT, 0x8000, 4, 0, 0, 0]),
+                0,
+                "external DONTNEED"
+            );
             assert_eq!(call(215, [HINT, 0x8000, 0, 0, 0, 0]), 0, "external munmap");
             assert_eq!(counters.refused[233].load(Ordering::Relaxed), 0);
             let mut protections = Vec::new();
