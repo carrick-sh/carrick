@@ -24,11 +24,25 @@
 //!   becomes terminal. Its MM is retired now if no loan is live, or owed to
 //!   the loan's end otherwise.
 //!
+//! Two ops model the fork stock's own custody of the lender's MM
+//! (`carrick-hal`'s `ForkStock`), which must hold even when a lender's
+//! stock row retires before the loan ends:
+//!
+//! - **`Reclaim`** (`ForkStock::reclaim`): the stock's drain of a retired
+//!   (quarantined) MM. While a lifecycle-only loan names the MM as its
+//!   lender, the drain defers it; the loan's end (its return or its exec
+//!   commit) re-arms the drain.
+//! - **`LenderExec`** (`ForkStock::replace_for_exec_with_tag`): another
+//!   thread of the lender's process execs while the loan is live. The
+//!   stock refuses to replace (and so schedule the teardown of) a lent MM.
+//!
 //! The invariants: the parent never runs on its MM while the child still
 //! does (`lender-suspended`); the MM is never retired while the child runs
 //! on it (`no-retire-under-borrower`); it is retired exactly once
 //! (`retired-once`), and once the lender is terminal and the loan ended
-//! (`retired-at-last-release`). Every loan end wakes the parent (I1).
+//! (`retired-at-last-release`). Every loan end wakes the parent (I1). The
+//! stock never tears the MM down while the child runs on it
+//! (`no-teardown-under-borrower`).
 //!
 //! Known bad constructions, each a seeded mutant that must die:
 //!
@@ -48,6 +62,12 @@
 //!   `record-held-while-child-lives`.
 //! - `ExitLeaksRecord`: the child's exit before exec ends the MM loan but
 //!   never returns its lifecycle-only loan: `record-returned-at-exit`.
+//! - `ReclaimIgnoresLoan` (#3804 review P0-2): the stock's drain reclaims a
+//!   quarantined lender that a live loan names, because no slot has it
+//!   installed (the borrower is parked): `no-teardown-under-borrower`.
+//! - `ExecReplacesLender` (#3804 review P0-2): a sibling thread's exec
+//!   replaces the lent MM and its predecessor settlement tears it down:
+//!   `no-teardown-under-borrower`.
 //!
 //! The child's own lifecycle record comes from a lifecycle-only stock loan
 //! (`carrick-hal`'s `ForkStock::lend_lifecycle`, the director's option (A)),
@@ -71,6 +91,8 @@ pub(super) enum Mutant {
     ExitSkipsWake,
     ReturnRecordAtExecCommit,
     ExitLeaksRecord,
+    ReclaimIgnoresLoan,
+    ExecReplacesLender,
 }
 crate::mutants!(Mutant {
     ReleaseAtStaging,
@@ -79,6 +101,8 @@ crate::mutants!(Mutant {
     ExitSkipsWake,
     ReturnRecordAtExecCommit,
     ExitLeaksRecord,
+    ReclaimIgnoresLoan,
+    ExecReplacesLender,
 });
 use crate::Mutant as _;
 
@@ -87,6 +111,8 @@ const LOAN: WaitId = WaitId::software(1);
 const PARENT: usize = 0;
 const CHILD: usize = 1;
 const SIBLING: usize = 2;
+/// The fork stock's reclaim drain.
+const STOCK: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Child {
@@ -143,6 +169,15 @@ pub(super) struct World {
     revision: u64,
     /// The terminal parent's suspended continuation was retired.
     cancelled: bool,
+    /// The lender's stock row retired (quarantined) with its process.
+    quarantined: bool,
+    /// The stock's drain deferred the quarantined MM under a live loan; the
+    /// loan's end re-arms it.
+    reclaim_deferred: bool,
+    /// The stock cleared the lender MM's tables.
+    torn_down: bool,
+    /// A sibling thread's exec was refused while the loan was live.
+    lender_exec_refused: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -153,6 +188,8 @@ pub(super) enum Op {
     ExecCommit,
     Exit,
     GroupExit,
+    Reclaim,
+    LenderExec,
 }
 
 #[derive(Debug)]
@@ -165,6 +202,7 @@ pub(super) enum Violation {
     RecordReturnedUnderChild,
     RecordReturnedTwice,
     RecordLeaked,
+    TornDownUnderBorrower,
 }
 
 pub(super) struct VforkLoan;
@@ -176,6 +214,8 @@ impl VforkLoan {
             return Ok(());
         }
         s.loan = false;
+        // The loan's end re-arms the stock's drain of its lender.
+        s.reclaim_deferred = false;
         if wake {
             let next = s
                 .revision
@@ -214,6 +254,10 @@ impl Protocol for VforkLoan {
             retired: 0,
             revision: 0,
             cancelled: false,
+            quarantined: false,
+            reclaim_deferred: false,
+            torn_down: false,
+            lender_exec_refused: false,
         }
     }
 
@@ -237,6 +281,12 @@ impl Protocol for VforkLoan {
         // lends. A group exit after the loan ended is an ordinary exit.
         if s.parent != Parent::Terminal && s.loan {
             out.push(Op::GroupExit);
+            if !s.lender_exec_refused && !s.torn_down {
+                out.push(Op::LenderExec);
+            }
+        }
+        if s.quarantined && !s.torn_down && !s.reclaim_deferred {
+            out.push(Op::Reclaim);
         }
     }
 
@@ -244,7 +294,8 @@ impl Protocol for VforkLoan {
         match op {
             Op::Wait => PARENT,
             Op::StageExec | Op::ExecFails | Op::ExecCommit | Op::Exit => CHILD,
-            Op::GroupExit => SIBLING,
+            Op::GroupExit | Op::LenderExec => SIBLING,
+            Op::Reclaim => STOCK,
         }
     }
 
@@ -259,6 +310,7 @@ impl Protocol for VforkLoan {
             Op::ExecCommit => OpKind::Finish(Effects::publish(LOAN)),
             Op::Exit if mutant::is(Mutant::ExitSkipsWake) => OpKind::Finish(Effects::NONE),
             Op::Exit => OpKind::Finish(Effects::publish(LOAN)),
+            Op::Reclaim | Op::LenderExec => OpKind::Finish(Effects::NONE),
         }
     }
 
@@ -322,6 +374,28 @@ impl Protocol for VforkLoan {
                 } else {
                     s.retired += 1;
                 }
+                // The lender's stock row retires with its process, loan or
+                // not: the stock itself must hold a lent MM.
+                s.quarantined = true;
+                Class::Done
+            }
+            Op::Reclaim => {
+                // The stock's loan record, not the runtime's release row:
+                // `lent_lifecycles` names the lender until the record is
+                // returned or moves to the successor.
+                if s.record == Record::Lent && !mutant::is(Mutant::ReclaimIgnoresLoan) {
+                    s.reclaim_deferred = true;
+                } else {
+                    s.torn_down = true;
+                }
+                Class::Done
+            }
+            Op::LenderExec => {
+                if s.record == Record::Lent && !mutant::is(Mutant::ExecReplacesLender) {
+                    s.lender_exec_refused = true;
+                } else {
+                    s.torn_down = true;
+                }
                 Class::Done
             }
         })
@@ -349,6 +423,9 @@ impl Protocol for VforkLoan {
         if s.child == Child::Exited && s.record == Record::Lent {
             return Err(Violation::RecordLeaked);
         }
+        if s.torn_down && s.child.on_lent_mm() {
+            return Err(Violation::TornDownUnderBorrower);
+        }
         Ok(())
     }
 
@@ -362,6 +439,7 @@ impl Protocol for VforkLoan {
             Violation::RecordReturnedUnderChild => "record-held-while-child-lives",
             Violation::RecordReturnedTwice => "record-returned-once",
             Violation::RecordLeaked => "record-returned-at-exit",
+            Violation::TornDownUnderBorrower => "no-teardown-under-borrower",
         }
     }
 
@@ -382,17 +460,28 @@ impl Protocol for VforkLoan {
         if s.parent == Parent::Terminal && s.retired == 1 && s.child == Child::Exited {
             coverage.note("terminal lender retired at the exit");
         }
+        if s.reclaim_deferred && s.child.on_lent_mm() {
+            coverage.note("lender reclaim deferred under the loan");
+        }
+        if s.torn_down && s.parent == Parent::Terminal && !s.child.on_lent_mm() {
+            coverage.note("lender torn down after the loan ended");
+        }
+        if s.lender_exec_refused && s.child.on_lent_mm() {
+            coverage.note("lender exec refused under the loan");
+        }
     }
 }
 
-/// Past the longest trace (wait, stage, fail, stage, group exit, commit,
-/// wait).
-const DEPTH: usize = 16;
+/// Past the longest trace (wait, stage, fail, stage, lender exec refused,
+/// group exit, reclaim deferred, commit, reclaim, wait).
+const DEPTH: usize = 22;
 
 /// The correct protocol's distinct states, closed. A pin: a change that
 /// moves it must say why. First run: 27 states, 53 transitions, 4
 /// quiescent (released by exec or exit, with or without a terminal lender).
-const STATES: usize = 27;
+/// The stock's reclaim drain and a lender sibling's exec (#3804 review
+/// P0-2) took it to 84 states, 198 transitions, 8 quiescent.
+const STATES: usize = 84;
 
 #[test]
 fn the_vfork_loan_protocol_is_live_and_covers_every_release() {
@@ -410,6 +499,9 @@ fn the_vfork_loan_protocol_is_live_and_covers_every_release() {
         "released by the exit",
         "terminal lender retired at the exec commit",
         "terminal lender retired at the exit",
+        "lender reclaim deferred under the loan",
+        "lender torn down after the loan ended",
+        "lender exec refused under the loan",
     ] {
         assert!(report.coverage.has(shape), "missing coverage: {shape}");
     }
@@ -448,6 +540,16 @@ fn each_vfork_loan_mutant_dies_on_its_invariant() {
             Mutant::ExitLeaksRecord,
             Mutant::ExitLeaksRecord.name(),
             InvariantId::Protocol("record-returned-at-exit"),
+        ),
+        (
+            Mutant::ReclaimIgnoresLoan,
+            Mutant::ReclaimIgnoresLoan.name(),
+            InvariantId::Protocol("no-teardown-under-borrower"),
+        ),
+        (
+            Mutant::ExecReplacesLender,
+            Mutant::ExecReplacesLender.name(),
+            InvariantId::Protocol("no-teardown-under-borrower"),
         ),
     ];
     assert_eq!(cases.len(), Mutant::ALL.len());
