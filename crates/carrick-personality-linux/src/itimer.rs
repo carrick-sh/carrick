@@ -42,8 +42,11 @@ impl TimerValue {
     /// a negative or out-of-range `tv_usec` and a negative `tv_sec` with
     /// EINVAL (setitimer(2)).
     pub fn from_itimerval(bytes: [u8; ITIMERVAL_BYTES]) -> Result<Self, LinuxErrno> {
-        let word =
-            |at: usize| i64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"));
+        let word = |at: usize| {
+            let mut word = [0; 8];
+            word.copy_from_slice(&bytes[at..at + 8]);
+            i64::from_le_bytes(word)
+        };
         let interval_ns = timeval_nanos(word(0), word(8))?;
         let value_ns = timeval_nanos(word(16), word(24))?;
         Ok(Self {
