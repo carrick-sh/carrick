@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "personality_crates": [
     "carrick-personality-linux",
     "carrick-el1-linux",
@@ -256,6 +256,22 @@
       "file": "$OUT_DIR/carrick-x86-cpl0"
     },
     {
+      "crate_name": "carrick-vmm-kvm",
+      "file": "$OUT_DIR/carrick-x86-cpl0-fixture"
+    },
+    {
+      "crate_name": "carrick-vmm-kvm",
+      "file": "$OUT_DIR/carrick-x86-cpl0-test"
+    },
+    {
+      "crate_name": "carrick-vmm-kvm",
+      "file": "crates/carrick-el1-image/image_budget.rs"
+    },
+    {
+      "crate_name": "carrick-vmm-kvm",
+      "file": "crates/carrick-vmm-bhyve/fixtures/hello-x86_64/oracle.expected"
+    },
+    {
       "crate_name": "carrick-vmm-soft",
       "file": "$OUT_DIR/carrick-x86-cpl0"
     },
@@ -266,6 +282,22 @@
     {
       "crate_name": "carrick-vmm-soft",
       "file": "crates/carrick-cli/tests/fixtures/x86_process_entry.rs"
+    },
+    {
+      "crate_name": "carrick-vmm-soft",
+      "file": "crates/carrick-el1-image/image_budget.rs"
+    },
+    {
+      "crate_name": "carrick-vmm-soft",
+      "file": "crates/carrick-vmm-kvm/cpl0_budget.rs"
+    },
+    {
+      "crate_name": "carrick-vmm-soft",
+      "file": "crates/carrick-vmm-kvm/cpl0_build.rs"
+    },
+    {
+      "crate_name": "carrick-vmm-soft",
+      "file": "crates/carrick-vmm-kvm/cpl0_inputs.rs"
     },
     {
       "crate_name": "carrick-x86-cpl0-host",
@@ -365,7 +397,16 @@
     }
   ],
   "gate_host_unbuilt": [
-    "carrick-vmm-hvf"
+    {
+      "crate_name": "carrick-embed",
+      "reason": "tests/el1_sched.rs calls macOS-only carrick_runtime::trap items and does not compile on the Linux gate host, so that unit's dep-info is unread here",
+      "issue": 3775
+    },
+    {
+      "crate_name": "carrick-vmm-hvf",
+      "reason": "Hypervisor.framework bindings compile only for macOS; the Linux gate host cannot build the crate, so its dep-info is unread here",
+      "issue": 3775
+    }
   ],
   "gate_host_features": [
     "syscall-shim",

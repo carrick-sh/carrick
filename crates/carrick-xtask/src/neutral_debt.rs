@@ -1,46 +1,26 @@
 //! Base-relative ratchet for personality and backend debt in neutral crates
-//! (#3734).
+//! (#3734). The design is in `docs/neutral-debt.md`.
 //!
-//! The shared kernel is meant to be personality-neutral and single-lane, but
-//! the split is unfinished: neutral crates still depend on and name the Linux
-//! personality, and still carry ISA- and backend-selected arms. This check
-//! stops each of those counts from growing while the cuts land. It counts,
-//! per workspace crate, from source alone:
+//! The check has two layers with different authority:
 //!
-//! - `personality_edge`: declared Cargo dependency edges (normal, dev, build;
-//!   either table spelling; any target table) onto a personality crate or a
-//!   binder;
-//! - `personality_reach`: one per declared edge that reaches a personality
-//!   crate directly, through a binder, or through the normal/build closure
-//!   behind it;
-//! - `personality_ref`: source references to a personality crate (one per
-//!   imported `use` leaf, one per other path mention, one per use of every
-//!   name the crate binds from a personality path, and each path through a
-//!   dependency's re-export), tests included. A glob import of a personality
-//!   path counts once, whatever it brings in;
-//! - `backend_cfg`: production backend selectors inside `cfg`, `cfg_attr`
-//!   (applied attributes included) and `cfg!`, plus `target_arch` and backend
-//!   features written anywhere else (macro arguments);
-//! - `backend_item`: production items (`mod`, `fn`, types, constants) whose
-//!   name carries an ISA or backend word;
-//! - `external_path`: code compiled from outside `crates/` (a non-member path
-//!   dependency, an escaping `#[path]` or `include!`, a computed `include!`).
+//! - Layer 1, the hard boundary (`neutral_debt/graph.rs`): what Cargo resolves
+//!   (`personality_edge`, `personality_reach`, `codegen_edge`,
+//!   `external_crate`, as sets of edges keyed by dependency, kind and
+//!   target) and what rustc read (`external_load`, `gate_host_unbuilt`, as
+//!   sets of exact paths and crates checked against every unit's dep-info).
+//! - Layer 2, trend counters from the source census (`personality_ref`,
+//!   `backend_cfg`, `backend_item`, `external_path`).
 //!
-//! Files are found by following each crate's module tree from its Cargo
-//! target roots, so no file or directory name exempts code, and a file is
-//! counted for the crate that loads it.
-//!
-//! Personality crates and their binders are exempt from the personality
-//! families; ISA and backend crates are exempt from the backend families. The
-//! exemption lists live in [`POLICY_PATH`] and are ratcheted too
-//! (`personality_side`, `backend_side`), so a crate cannot leave the census
-//! by being reclassified.
+//! Membership (`scripts/migrate/neutral-debt-policy.json`) puts every member
+//! on one side, keyed by package identity (its directory and its name), and
+//! a change of side is admitted, never counted.
 //!
 //! There is no ceilings file: the base is counted from its own sources with
-//! the head's scanner and policy, so retired debt leaves no room to add it
-//! back. A count rises only through a `neutral_debt_admissions` entry in
-//! `scripts/migrate/authority-moves.json` that this change adds, naming the
-//! family, the crate, the admitted ceiling, a reason and the retiring issue.
+//! the head's scanner and the head's sides, so retired debt leaves no room to
+//! add it back. A rise, or a layer-1 item the base lacks, needs a
+//! `neutral_debt_admissions` entry in `scripts/migrate/authority-moves.json`
+//! that this change adds, naming the family, the crate, the admitted
+//! ceiling, a reason and the retiring issue.
 
 use crate::debt_moves::{DebtMoves, NeutralDebtAdmission};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -131,6 +111,114 @@ impl Family {
 
 pub type Counts = BTreeMap<(Family, String), u64>;
 
+/// One layer-1 debt item, by identity: what an edge reaches, through which
+/// direct dependency, with which kind (normal, dev or build) and target; or
+/// the exact file a load reads. A layer-1 counter is the number of its
+/// items, and an item the base lacks is a rise even when the count holds
+/// (one edge or load swapped for another, a dev edge promoted to normal).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Item {
+    /// The package an edge reaches, the file a load reads, or the crate
+    /// the gate host cannot build.
+    subject: String,
+    /// The direct dependency a transitive item is reached through.
+    via: Option<String>,
+    /// `normal`, `dev` or `build` for an edge; `load` or `unbuilt`.
+    kind: String,
+    /// An edge's platform (`*` for all of them); empty otherwise.
+    target: String,
+}
+
+impl Item {
+    fn edge(subject: &str, via: Option<&str>, kind: Option<&str>, target: Option<&str>) -> Self {
+        Self {
+            subject: subject.to_owned(),
+            via: via.map(str::to_owned),
+            kind: kind.unwrap_or("normal").to_owned(),
+            target: target.unwrap_or("*").to_owned(),
+        }
+    }
+
+    fn listed(subject: &str, kind: &str) -> Self {
+        Self {
+            subject: subject.to_owned(),
+            via: None,
+            kind: kind.to_owned(),
+            target: String::new(),
+        }
+    }
+
+    /// The same item with base package names carried to the head's.
+    fn renamed(&self, rename: &impl Fn(&str) -> String) -> Self {
+        if self.kind == "load" {
+            return self.clone();
+        }
+        Self {
+            subject: rename(&self.subject),
+            via: self.via.as_deref().map(rename),
+            ..self.clone()
+        }
+    }
+}
+
+impl std::fmt::Display for Item {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind.as_str() {
+            "load" | "unbuilt" => write!(formatter, "{}", self.subject),
+            kind => {
+                write!(formatter, "{}", self.subject)?;
+                if let Some(via) = &self.via {
+                    write!(formatter, " via {via}")?;
+                }
+                write!(formatter, " ({kind}, {})", self.target)
+            }
+        }
+    }
+}
+
+pub type Items = BTreeMap<(Family, String), BTreeSet<Item>>;
+
+/// Every counter of a tree, with the items behind each layer-1 one.
+#[derive(Debug, Default, Clone)]
+pub struct Tally {
+    counts: Counts,
+    items: Items,
+}
+
+impl Tally {
+    /// Add items; their counters become their sizes.
+    fn add_items(&mut self, items: Items) {
+        for (key, set) in items {
+            let merged = self.items.entry(key.clone()).or_default();
+            merged.extend(set);
+            self.counts.insert(key, merged.len() as u64);
+        }
+    }
+
+    /// The same tally with base crate names carried to the head's, so a
+    /// renamed crate keeps its debt and its edges.
+    fn renamed(&self, rename: &impl Fn(&str) -> String) -> Self {
+        let mut tally = Self::default();
+        for ((family, name), count) in &self.counts {
+            if !self.items.contains_key(&(*family, name.clone())) {
+                *tally.counts.entry((*family, rename(name))).or_default() += count;
+            }
+        }
+        tally.add_items(
+            self.items
+                .iter()
+                .map(|((family, name), set)| {
+                    (
+                        (*family, rename(name)),
+                        set.iter().map(|item| item.renamed(rename)).collect(),
+                    )
+                })
+                .collect(),
+        );
+        tally
+    }
+}
+
 /// The side of the boundary a workspace crate is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -166,6 +254,16 @@ struct ExternalLoad {
     file: String,
 }
 
+/// A member the gate host cannot compile, so its loads go unread. The
+/// entry is itself an admission: it says why, and which issue retires it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Unbuilt {
+    crate_name: String,
+    reason: String,
+    issue: u32,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -182,7 +280,7 @@ pub struct Policy {
     /// Every file a crate's units read from outside its own directory.
     external_loads: Vec<ExternalLoad>,
     /// Members the gate host cannot compile, so their loads go unread.
-    gate_host_unbuilt: Vec<String>,
+    gate_host_unbuilt: Vec<Unbuilt>,
     /// Features for a second pass over members whose default features do
     /// not build on the gate host (`--no-default-features --features ...`).
     gate_host_features: Vec<String>,
@@ -192,7 +290,7 @@ impl Policy {
     fn parse(text: &str) -> Result<Self, String> {
         let policy: Self =
             serde_json::from_str(text).map_err(|error| format!("{POLICY_PATH}: {error}"))?;
-        if policy.schema != 2 {
+        if policy.schema != 3 {
             return Err("unknown neutral debt policy schema".to_owned());
         }
         let mut seen = BTreeSet::new();
@@ -204,11 +302,25 @@ impl Policy {
             }
         }
         let loads: BTreeSet<_> = policy.external_loads.iter().collect();
-        let unbuilt: BTreeSet<_> = policy.gate_host_unbuilt.iter().collect();
+        let unbuilt: BTreeSet<_> = policy
+            .gate_host_unbuilt
+            .iter()
+            .map(|unbuilt| &unbuilt.crate_name)
+            .collect();
         if loads.len() != policy.external_loads.len()
             || unbuilt.len() != policy.gate_host_unbuilt.len()
         {
             return Err("neutral debt policy lists a load or an unbuilt crate twice".to_owned());
+        }
+        if let Some(unbuilt) = policy
+            .gate_host_unbuilt
+            .iter()
+            .find(|unbuilt| unbuilt.issue == 0 || unbuilt.reason.trim().len() < 16)
+        {
+            return Err(format!(
+                "neutral debt policy: the `gate_host_unbuilt` entry for {} needs a reason and a retiring issue",
+                unbuilt.crate_name
+            ));
         }
         if policy
             .personality_crates
@@ -281,6 +393,7 @@ impl Policy {
         for name in self
             .gate_host_unbuilt
             .iter()
+            .map(|unbuilt| &unbuilt.crate_name)
             .filter(|name| !members.contains(*name))
         {
             problems.push(format!(
@@ -296,19 +409,106 @@ impl Policy {
         ))
     }
 
-    /// The policy's own lists as counters, so adding a load or an unbuilt
-    /// crate is a rise like any other.
-    fn listed_counts(&self) -> Counts {
-        let mut counts = Counts::new();
+    /// The policy's own lists as items, by exact path: adding a load or an
+    /// unbuilt crate, or swapping one listed file for another, is a rise.
+    fn listed_items(&self) -> Items {
+        let mut items = Items::new();
         for load in &self.external_loads {
-            *counts
+            items
                 .entry((Family::ExternalLoad, load.crate_name.clone()))
-                .or_default() += 1;
+                .or_default()
+                .insert(Item::listed(&load.file, "load"));
         }
-        for name in &self.gate_host_unbuilt {
-            counts.insert((Family::GateHostUnbuilt, name.clone()), 1);
+        for unbuilt in &self.gate_host_unbuilt {
+            items
+                .entry((Family::GateHostUnbuilt, unbuilt.crate_name.clone()))
+                .or_default()
+                .insert(Item::listed(&unbuilt.crate_name, "unbuilt"));
         }
-        counts
+        items
+    }
+
+    fn is_unbuilt(&self, name: &str) -> bool {
+        self.gate_host_unbuilt
+            .iter()
+            .any(|unbuilt| unbuilt.crate_name == name)
+    }
+
+    /// The head's sides, written in the base's package names, so the base
+    /// is counted with the head's policy whatever its crates were called.
+    /// A base crate the head no longer has keeps the base's side.
+    fn view(&self, identity: &Identity, base: Option<&Self>) -> Self {
+        let mut view = Self {
+            personality_crates: Vec::new(),
+            personality_binders: Vec::new(),
+            backend_crates: Vec::new(),
+            neutral_crates: Vec::new(),
+            ..self.clone()
+        };
+        for name in identity.base.keys() {
+            let side = match identity.counterpart(name) {
+                Some(head) => self.side(head),
+                None => base.and_then(|base| base.side(name)),
+            };
+            let list = match side {
+                Some(Side::Personality) => &mut view.personality_crates,
+                Some(Side::Binder) => &mut view.personality_binders,
+                Some(Side::Backend) => &mut view.backend_crates,
+                Some(Side::Neutral) => &mut view.neutral_crates,
+                None => continue,
+            };
+            list.push(name.clone());
+        }
+        view
+    }
+}
+
+/// Package identity across a change: each member's directory, which a
+/// rename of the package cannot move, and its name, which a move of the
+/// directory keeps.
+struct Identity {
+    /// Base member name to its directory.
+    base: BTreeMap<String, String>,
+    /// Head member name to its directory.
+    head: BTreeMap<String, String>,
+}
+
+impl Identity {
+    /// The head members a base member is: the one in its directory and the
+    /// one with its name (one crate, unless the change swapped them).
+    fn counterparts(&self, base_name: &str) -> BTreeSet<&str> {
+        let mut found = BTreeSet::new();
+        if let Some(directory) = self.base.get(base_name) {
+            found.extend(
+                self.head
+                    .iter()
+                    .filter(|(_, head)| *head == directory)
+                    .map(|(name, _)| name.as_str()),
+            );
+        }
+        if let Some((name, _)) = self.head.get_key_value(base_name) {
+            found.insert(name.as_str());
+        }
+        found
+    }
+
+    /// The head member a base member's counters carry to: the one in its
+    /// directory first, else the one with its name.
+    fn counterpart(&self, base_name: &str) -> Option<&str> {
+        let directory = self.base.get(base_name);
+        self.head
+            .iter()
+            .find(|(_, head)| Some(*head) == directory)
+            .map(|(name, _)| name.as_str())
+            .or_else(|| {
+                self.head
+                    .get_key_value(base_name)
+                    .map(|(name, _)| name.as_str())
+            })
+    }
+
+    fn rename(&self, base_name: &str) -> String {
+        self.counterpart(base_name).unwrap_or(base_name).to_owned()
     }
 }
 
@@ -1252,9 +1452,13 @@ fn bound_names(
 /// Both layers' counters for the tree at `root`: layer 1 from the resolved
 /// graph, layer 2 from the source census. The policy's own lists are
 /// counted by the caller, from the policy of the side being counted.
-pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
+pub fn census(root: &Path, policy: &Policy) -> Result<Tally, String> {
+    census_of(root, &graph::Graph::of(root)?, policy)
+}
+
+fn census_of(root: &Path, graph: &graph::Graph, policy: &Policy) -> Result<Tally, String> {
     let root = &fs::canonicalize(root).map_err(|error| format!("{}: {error}", root.display()))?;
-    let mut counts = graph::Graph::of(root)?.counts(policy);
+    let mut counts = Counts::new();
     let manifests = manifests(root)?;
     let mut sources = BTreeMap::new();
     for manifest in &manifests {
@@ -1369,7 +1573,12 @@ pub fn census(root: &Path, policy: &Policy) -> Result<Counts, String> {
             }
         }
     }
-    Ok(counts)
+    let mut tally = Tally {
+        counts,
+        items: Items::new(),
+    };
+    tally.add_items(graph.items(policy));
+    Ok(tally)
 }
 
 fn admission_key(admission: &NeutralDebtAdmission) -> Result<(Family, String), String> {
@@ -1387,14 +1596,24 @@ fn admission_key(admission: &NeutralDebtAdmission) -> Result<(Family, String), S
     Ok((family, admission.crate_name.clone()))
 }
 
-/// Every count may only fall. A rise needs an admission this change adds:
-/// one inherited from the base's file has already been spent.
+/// Every count may only fall, and no layer-1 item may appear that the base
+/// lacks. A rise needs an admission this change adds: one inherited from
+/// the base's file has already been spent.
 pub fn ratchet(
-    base: &Counts,
-    head: &Counts,
+    base: &Tally,
+    head: &Tally,
     admissions: &[NeutralDebtAdmission],
     inherited: &[NeutralDebtAdmission],
 ) -> Result<(), String> {
+    let none = BTreeSet::new();
+    let fresh = |key: &(Family, String)| -> Vec<&Item> {
+        let old = base.items.get(key).unwrap_or(&none);
+        head.items
+            .get(key)
+            .unwrap_or(&none)
+            .difference(old)
+            .collect()
+    };
     let mut admitted: BTreeMap<(Family, String), u64> = BTreeMap::new();
     let mut listed = BTreeSet::new();
     for admission in admissions {
@@ -1407,21 +1626,26 @@ pub fn ratchet(
         if inherited.contains(admission) || key.0.is_membership() {
             continue;
         }
-        let old = base.get(&key).copied().unwrap_or(0);
-        let new = head.get(&key).copied().unwrap_or(0);
-        if new <= old || new > admission.ceiling {
+        let old = base.counts.get(&key).copied().unwrap_or(0);
+        let new = head.counts.get(&key).copied().unwrap_or(0);
+        if (new <= old && fresh(&key).is_empty()) || new > admission.ceiling {
             return Err(format!(
-                "stale neutral debt admission: {} for {} admits up to {}, but the count goes {old} -> {new}",
+                "stale neutral debt admission: {} for {} admits up to {}, but the count goes {old} -> {new} \
+                 with no new item",
                 admission.family, admission.crate_name, admission.ceiling
             ));
         }
         admitted.insert(key, admission.ceiling);
     }
     let mut grown = Vec::new();
-    for (key, new) in head {
-        let old = base.get(key).copied().unwrap_or(0);
-        if *new > old && admitted.get(key).is_none_or(|ceiling| new > ceiling) {
+    for (key, new) in &head.counts {
+        let old = base.counts.get(key).copied().unwrap_or(0);
+        let items = fresh(key);
+        if (*new > old || !items.is_empty())
+            && admitted.get(key).is_none_or(|ceiling| new > ceiling)
+        {
             grown.push(format!("  {} for {}: {old} -> {new}", key.0.name(), key.1));
+            grown.extend(items.iter().map(|item| format!("    new: {item}")));
         }
     }
     if grown.is_empty() {
@@ -1435,15 +1659,17 @@ pub fn ratchet(
     ))
 }
 
-/// Membership is ratcheted by change, not by count: a crate that changes
-/// side (onto any list, off any list, or between lists) needs an admission
-/// this change adds, naming the side it moves to (`personality_side`,
-/// `binder_side`, `backend_side` or `neutral_side`). A crate the base did not
-/// list may join `neutral_crates` freely: that exempts nothing. A delisting
-/// is a change like any other, so a personality cannot quietly become
-/// neutral (round 2, P0-1).
+/// Membership is ratcheted by change, not by count, and keyed on package
+/// identity: a crate is the member in its base directory and the member
+/// with its base name, so renaming or moving a crate keeps its side. A crate
+/// that changes side (onto any list, off any list, or between lists) needs
+/// an admission this change adds, naming the side it moves to
+/// (`personality_side`, `binder_side`, `backend_side` or `neutral_side`). A
+/// personality crate or binder that leaves the workspace needs a
+/// `neutral_side` admission under its base name. A crate the base did not
+/// have may join `neutral_crates` freely: that exempts nothing.
 fn membership(
-    members: &BTreeSet<String>,
+    identity: &Identity,
     head: &Policy,
     base: &Policy,
     admissions: &[NeutralDebtAdmission],
@@ -1456,23 +1682,65 @@ fn membership(
         .filter(|admission| !inherited.contains(admission))
         .map(admission_key)
         .collect::<Result<_, _>>()?;
-    for member in members {
-        let (old, new) = (base.side(member), head.side(member));
-        if old == new || (old.is_none() && new == Some(Side::Neutral)) {
-            continue;
-        }
-        let Some(new) = new else {
-            continue; // `classify` already refused a member on no list.
-        };
-        let key = (new.family(), member.clone());
+    let mut change = |shown: String, old: Option<Side>, new: &str, key: (Family, String)| {
         if !fresh.contains(&key) {
             unadmitted.push(format!(
-                "  {member}: {} -> {}",
+                "  {shown}: {} -> {new}",
                 old.map_or("unlisted", |side| side.family().name()),
-                new.family().name()
             ));
         }
         moved.insert(key);
+    };
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for name in identity.base.keys() {
+        let old = base.side(name);
+        let counterparts = identity.counterparts(name);
+        if counterparts.is_empty() {
+            if matches!(old, Some(Side::Personality | Side::Binder)) {
+                change(
+                    format!("{name} (removed)"),
+                    old,
+                    "removed",
+                    (Family::NeutralSide, name.clone()),
+                );
+            }
+            continue;
+        }
+        for head_name in counterparts {
+            seen.insert(head_name);
+            let Some(new) = head.side(head_name) else {
+                continue; // `classify` already refused a member on no list.
+            };
+            if old == Some(new) || (old.is_none() && new == Side::Neutral) {
+                continue;
+            }
+            let shown = if head_name == name {
+                name.clone()
+            } else {
+                format!("{head_name} (was {name})")
+            };
+            change(
+                shown,
+                old,
+                new.family().name(),
+                (new.family(), head_name.to_owned()),
+            );
+        }
+    }
+    for name in identity
+        .head
+        .keys()
+        .filter(|name| !seen.contains(name.as_str()))
+    {
+        match head.side(name) {
+            None | Some(Side::Neutral) => {}
+            Some(new) => change(
+                name.clone(),
+                None,
+                new.family().name(),
+                (new.family(), name.clone()),
+            ),
+        }
     }
     for key in fresh.iter().filter(|key| key.0.is_membership()) {
         if !moved.contains(key) {
@@ -1509,9 +1777,15 @@ fn check_loads(loads: &graph::Loads, policy: &Policy) -> Result<(), String> {
         .collect();
     problems.extend(
         loads
+            .unread
+            .iter()
+            .map(|unit| format!("  {unit}, so its loads are unread")),
+    );
+    problems.extend(
+        loads
             .unbuilt
             .iter()
-            .filter(|name| !policy.gate_host_unbuilt.contains(name))
+            .filter(|name| !policy.is_unbuilt(name))
             .map(|name| {
                 format!("  {name} did not build on the gate host, so its loads are unread")
             }),
@@ -1530,6 +1804,7 @@ fn check_loads(loads: &graph::Loads, policy: &Policy) -> Result<(), String> {
         policy
             .gate_host_unbuilt
             .iter()
+            .map(|unbuilt| &unbuilt.crate_name)
             .filter(|name| !loads.unbuilt.contains(*name))
             .map(|name| {
                 format!("  stale `gate_host_unbuilt` entry: {name} builds on the gate host")
@@ -1632,9 +1907,10 @@ fn totals(counts: &Counts) -> String {
 /// One `family crate count` line per nonzero counter.
 pub fn list(root: &Path) -> Result<Vec<String>, String> {
     let policy = head_policy(root)?;
-    let mut counts = census(root, &policy)?;
-    counts.extend(policy.listed_counts());
-    Ok(counts
+    let mut tally = census(root, &policy)?;
+    tally.add_items(policy.listed_items());
+    Ok(tally
+        .counts
         .into_iter()
         .map(|((family, name), count)| format!("{} {name} {count}", family.name()))
         .collect())
@@ -1666,9 +1942,9 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
     // trips a source counter, or that the source census refuses to read,
     // still gets the compiler's verdict on its loads.
     let mut failures = Vec::new();
-    let head = census(root, &policy)
+    let head = census_of(root, &graph, &policy)
         .map(|mut head| {
-            head.extend(policy.listed_counts());
+            head.add_items(policy.listed_items());
             head
         })
         .map_err(|failure| failures.push(failure))
@@ -1678,9 +1954,15 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
         // A base from before the policy existed is the first admission: its
         // lists and membership are this change's to set.
         let base_policy = base_policy(root, base)?;
+        let tree = base_tree(root, base)?;
+        let base_graph = graph::Graph::of(tree.path())?;
+        let identity = Identity {
+            base: base_graph.member_identities(),
+            head: graph.member_identities(),
+        };
         if let Some(base_policy) = &base_policy
             && let Err(failure) = membership(
-                &graph.members(),
+                &identity,
                 &policy,
                 base_policy,
                 &moves.neutral_debt_admissions,
@@ -1689,15 +1971,20 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
         {
             failures.push(failure);
         }
-        // The base is counted with the head's policy, so a change of side
-        // moves no counter; the change itself is admitted above.
-        let tree = base_tree(root, base)?;
-        let mut old = census(tree.path(), &policy)?;
-        old.extend(
-            base_policy
-                .as_ref()
-                .map_or_else(|| policy.listed_counts(), Policy::listed_counts),
-        );
+        // The base is counted with the head's sides, written in the base's
+        // names, and its counters carried to the head's names, so a change
+        // of side or a rename moves no counter; a change of side itself is
+        // admitted above.
+        let view = policy.view(&identity, base_policy.as_ref());
+        let rename = |name: &str| identity.rename(name);
+        let mut old = census_of(tree.path(), &base_graph, &view)?;
+        if let Some(base_policy) = &base_policy {
+            old.add_items(base_policy.listed_items());
+        }
+        let mut old = old.renamed(&rename);
+        if base_policy.is_none() {
+            old.add_items(policy.listed_items());
+        }
         match ratchet(
             &old,
             head,
@@ -1724,7 +2011,7 @@ pub fn check(root: &Path, base: Option<&str>) -> Result<(), String> {
         }
     }
     if let Some(head) = &head {
-        println!("neutral debt: {}", totals(head));
+        println!("neutral debt: {}", totals(&head.counts));
     }
     if failures.is_empty() {
         return Ok(());

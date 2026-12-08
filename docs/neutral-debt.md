@@ -18,10 +18,16 @@ so no spelling of a manifest or of Rust source can hide from it:
 | --- | --- | --- |
 | `personality_edge` | `cargo metadata --all-features` | One per resolved (dependency, kind, target) from a crate onto a personality crate or a binder. All platforms, all features, dev and build, renames, `workspace = true`, `[patch]` and `[replace]` are already resolved. |
 | `personality_reach` | `cargo metadata` | One per resolved (dependency, kind, target) whose dependency is one of those, or ships one through its normal/build closure. A crate's dev edge onto itself adds none. |
-| `codegen_edge` | `cargo metadata` | One per edge onto a local (path or git) proc-macro, whose output no source census reads. |
-| `external_crate` | `cargo metadata` | One per edge onto a local package that is not a workspace member. |
-| `external_load` | the policy file, checked against dep-info | Each file a crate's compiled units read from outside the crate's own directory, listed in `external_loads`. |
-| `gate_host_unbuilt` | the policy file, checked against the build | Each crate the gate host cannot compile, listed in `gate_host_unbuilt`. |
+| `codegen_edge` | `cargo metadata` | One per local (path or git) proc-macro an edge reaches, directly or through non-member packages, whose output no source census reads. |
+| `external_crate` | `cargo metadata` | One per local (path or git) package that is not a workspace member, reached by an edge directly or through other non-members. |
+| `external_load` | the policy file, checked against dep-info | Each file a crate's compiled units, build scripts included, read from outside the crate's own directory, listed in `external_loads`. |
+| `gate_host_unbuilt` | the policy file, checked against the build | Each crate the gate host cannot compile, listed in `gate_host_unbuilt` with a reason and a retiring issue. |
+
+Layer-1 counters are sets, not numbers. An edge is its dependency (by
+package), the direct dependency it is reached through, its kind (normal, dev
+or build) and its target; a load is its exact path. An item the base lacks
+is a rise even when the count holds: promoting a dev edge to a normal one,
+or swapping one listed load for another, needs an admission.
 
 A neutral crate with no edge onto the personality cannot name it, so edges
 and reach are the boundary; the source families below only measure debt
@@ -29,7 +35,10 @@ behind an edge that already exists.
 
 Loads come from the compiler. After the counters hold, the check runs
 `cargo check --workspace --all-targets --keep-going` and reads the `.d`
-dep-info rustc wrote for every unit, fresh or rebuilt: every file rustc read,
+dep-info rustc wrote for every unit, fresh or rebuilt, build scripts
+included (Cargo reports a build script as `build-script-build`, or its custom
+`build = "..."` name, in a directory of its own, where rustc wrote
+`build_script_<name>-<hash>.d`): every file rustc read,
 whatever made it read it (`mod`, `#[path]`, `include!` under any alias, a
 symlink, a build script's `OUT_DIR`). Paths are resolved through symlinks,
 and a file in a crate nested inside another belongs to the nested one. Each
@@ -37,8 +46,14 @@ file outside its reader's directory must be listed under `external_loads`
 (as a repository path, or `$OUT_DIR/<path>` for the crate's own build-script
 output). Crates whose default features do not build on the gate host get a
 second pass with `--no-default-features --features <gate_host_features>`
-(the features the Linux lanes build with); a crate that still produces no
-unit must be listed under `gate_host_unbuilt`. An entry of either list that
+(the features the Linux lanes build with). A crate is built only when one
+pass compiled every unit `--all-targets` asks of it: each target in check
+mode, each tested target in test mode, its build script, and each target
+whose required features are on. A crate with one failing unit (a binary, a
+test, a `#[cfg(test)]` arm) has unread loads, so it must be listed under
+`gate_host_unbuilt`, and that entry is itself an admission: it carries a
+`reason` and a retiring `issue`. A unit Cargo reports with no dep-info to
+read fails the check outright. An entry of either list that
 the compiler no longer needs is refused as stale, so it cannot pre-admit a
 load. The check compiles in `<target>/neutral-debt/<checkout key>`: Cargo
 names a member's units relative to the workspace root, so two checkouts
@@ -102,6 +117,14 @@ The admission names the side the crate moves to (`personality_side`,
 `binder_side`, `backend_side` or `neutral_side`), with a ceiling of 1. A new
 crate may join `neutral_crates` without one, because that exempts nothing.
 
+Membership is keyed on package identity, not the package name alone. A head
+crate is the base crate in its directory and the base crate with its name,
+so renaming a personality crate's package (or moving its directory) cannot
+carry it to the neutral side unadmitted. A personality crate or binder that
+leaves the workspace (both its directory and its name gone, as when it is
+moved and renamed at once) needs a `neutral_side` admission under its base
+name.
+
 The backend families are a mechanical proxy for backend-specific copies of
 neutral logic. They don't see a copy that lives in a backend crate under a
 neutral name; `authority-debt` already keys host threads, waits and timers by
@@ -124,13 +147,19 @@ shared kernel modules still carry it in their names.
   personality path is counted wherever that file uses it, and a same-named
   unrelated item reached by path in the same crate also counts. This
   over-counts; it never under-counts a binding.
-- Counters are keyed by crate name. Renaming a crate, or moving debt from one
-  neutral crate to another, reads as a rise and needs an admission.
+- Moving debt from one neutral crate to another reads as a rise and needs
+  an admission.
+- A build script that reads a file at run time (`std::fs`) and hands it to
+  rustc as data (`cargo:rustc-env`, `env!`) leaves no dep-info; only code a
+  build script writes to `OUT_DIR` and the crate `include!`s is read.
 
 ## How it ratchets
 
 There is no ceilings file. The check counts the PR base from the base's own
-sources and graph, with the head's scanner and policy, and compares. Every
+sources and graph, with the head's scanner and the head's sides, and
+compares. A crate is its directory as well as its name: the base is counted
+with each base crate's head side, and its counters carried to the head's
+name, so a rename that keeps a crate's side moves nothing. Every
 counter may only fall, so retired debt leaves no room to add it back. The
 policy's `external_loads` and `gate_host_unbuilt` are counted from each
 side's own policy file, so adding an entry is a rise. Membership is compared
