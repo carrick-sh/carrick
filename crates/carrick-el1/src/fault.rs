@@ -4308,24 +4308,38 @@ mod tests {
     /// #3797, three live threads: vCPU 1 keeps taking served first touches
     /// on resident pages while the host publishes a refusal on vCPU 0's
     /// mailbox for the page vCPU 1 is about to retry, and vCPU 2 scans the
-    /// summary throughout from faults of its own on another resident page.
+    /// summary throughout from served faults of its own in another MM (it
+    /// shares the peer arena but never contends for vCPU 1's MM editor).
     /// Each publication races both scanners, so a bit hidden or lost leaves
     /// the refusal in RESPONSE after a fault that should have consumed it,
     /// and vCPU 0's slot can never request again; a bit left behind by a
     /// consumed refusal shows in the final summary.
     #[test]
     fn a_refusal_published_while_a_peer_faults_is_consumed_by_its_retry() {
+        // Two published address spaces exceed the default test stack.
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(three_vcpu_refusal_race)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn three_vcpu_refusal_race() {
         const ROUNDS: u64 = 64;
         let mm = 0x8000_0000_0000_0053;
         let base = 0x4000_0000;
         let page = |round: u64| base + round * 4096;
-        let tasks = [(); 3].map(|()| {
+        let other_mm = 0x8000_0000_0000_0059;
+        let tasks = [mm, mm, other_mm].map(|key| {
             let task = CurrentTask::new();
-            task.mm.key.store(mm, Ordering::Release);
+            task.mm.key.store(key, Ordering::Release);
             task
         });
         let spaces = published_space(mm, 0x8800_0000);
         let roots = admitted_root(&spaces, mm, &[(base, 0x40_0000, 3)]);
+        let other_spaces = published_space(other_mm, 0x8a00_0000);
+        let other_roots = admitted_root(&other_spaces, other_mm, &[(base, 0x40_0000, 3)]);
         let boxes = Box::new(FrameGrantMailboxes::new());
         let scanning = core::sync::atomic::AtomicBool::new(true);
         let counters = Counters::default();
@@ -4335,19 +4349,37 @@ mod tests {
                 mm_key: mm,
                 semantic_base: base,
                 physical_ipa: 0x9000_0000,
-                len: (ROUNDS + 1) * 4096,
+                len: ROUNDS * 4096,
                 mapping_id: 11,
                 frame_id: 12,
                 owner_generation: 13,
                 inventory_revision: 14,
             })
             .unwrap();
-        let (boxes, counters, tasks, spaces, roots, table, scanning) = (
-            &*boxes, &counters, &tasks, &spaces, &roots, &table, &scanning,
-        );
+        table
+            .publish(carrick_el1_abi::FrameGrantResidencyIdentity {
+                mm_key: other_mm,
+                semantic_base: base,
+                physical_ipa: 0x9800_0000,
+                len: 4096,
+                mapping_id: 21,
+                frame_id: 22,
+                owner_generation: 23,
+                inventory_revision: 24,
+            })
+            .unwrap();
+        let (boxes, counters, tasks, table, scanning) =
+            (&*boxes, &counters, &tasks, &table, &scanning);
+        let (spaces, roots) = (&spaces, &roots);
+        let (other_spaces, other_roots) = (&other_spaces, &other_roots);
         let (round_tx, round_rx) = std::sync::mpsc::channel::<u64>();
         let (finished_tx, finished_rx) = std::sync::mpsc::channel::<(u64, Action)>();
         let fault = move |slot: u64, page_va: u64| {
+            let (spaces, roots) = if slot == 2 {
+                (other_spaces, other_roots)
+            } else {
+                (spaces, roots)
+            };
             let mut retry = write_translation_fault(slot, page_va);
             // A served retry consumes every refusal covering its page; any
             // other outcome leaves work the final sweep reports.
@@ -4370,10 +4402,10 @@ mod tests {
             )
         };
         std::thread::scope(|scope| {
-            // The second scanner: its page never carries a refusal.
+            // The second scanner: its MM never carries a refusal.
             scope.spawn(move || {
                 while scanning.load(Ordering::Acquire) {
-                    let _ = fault(2, page(ROUNDS));
+                    assert_eq!(fault(2, base), Action::Served);
                 }
             });
             // Stop the second scanner however the rounds end, so a failed
@@ -4391,15 +4423,10 @@ mod tests {
                 loop {
                     match round_rx.try_recv() {
                         // The host published this round's refusal before
-                        // sending it: the served fault on its page must
-                        // consume it. A fault that contends with vCPU 2 for
-                        // the MM is "not now" (Forward) and the guest reruns
-                        // the instruction, so the served rerun is judged.
+                        // sending it: one served fault on its page must
+                        // consume it.
                         Ok(current) => {
-                            let action = (0..1_000)
-                                .map(|_| fault(page(current)))
-                                .find(|action| *action == Action::Served)
-                                .unwrap_or(Action::Forward);
+                            let action = fault(page(current));
                             last = Some(current);
                             finished_tx.send((current, action)).unwrap();
                         }
@@ -4430,7 +4457,7 @@ mod tests {
                 assert!(origin.publish_refusal(FRAME_GRANT_ERR_DENIED));
                 round_tx.send(current).unwrap();
                 let (finished, action) = finished_rx.recv().expect("the faulting vCPU stopped");
-                assert_eq!(finished, current);
+                assert_eq!((finished, action), (current, Action::Served));
                 let state = origin.state.load(Ordering::Acquire);
                 assert_eq!(
                     state,
