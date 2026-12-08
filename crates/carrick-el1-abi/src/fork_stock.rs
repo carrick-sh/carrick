@@ -762,7 +762,7 @@ pub enum ForkStockRefusal {
 impl ForkStockRefusal {
     /// The exchange word: the reason's code in the low byte, and a capacity
     /// refusal's resource above it.
-    const fn wire(self) -> u64 {
+    pub(crate) const fn wire(self) -> u64 {
         match self {
             Self::Invalid => 1,
             Self::Stale => 2,
@@ -774,7 +774,7 @@ impl ForkStockRefusal {
     }
 
     /// The inverse of [`Self::wire`]; `None` for any other word.
-    fn from_wire(word: u64) -> Option<Self> {
+    pub(crate) fn from_wire(word: u64) -> Option<Self> {
         Some(match word {
             1 => Self::Invalid,
             2 => Self::Stale,

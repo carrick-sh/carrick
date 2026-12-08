@@ -48,6 +48,8 @@ mod guest_mmu_publication;
 pub use guest_mmu_publication::*;
 mod fork_stock;
 pub use fork_stock::*;
+mod vfork_lifecycle;
+pub use vfork_lifecycle::{VforkLifecycleExchange, VforkLifecycleKind};
 mod capacity_census;
 pub use capacity_census::*;
 mod delegated_notification;
