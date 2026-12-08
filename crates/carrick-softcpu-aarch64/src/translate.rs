@@ -1332,6 +1332,18 @@ mod inline_pair_tests {
                 0xa8c1_0400,
                 "ldp x0, x1, [x0], #16: writeback into a transfer register",
             ),
+            (
+                0xa8c1_0001,
+                "ldp x1, x0, [x0], #16: writeback into the second transfer register",
+            ),
+            (
+                0xa9bf_0400,
+                "stp x0, x1, [x0, #-16]!: pre-index writeback into a stored register",
+            ),
+            (
+                0xa881_0001,
+                "stp x1, x0, [x0], #16: post-index writeback into the second stored register",
+            ),
             (0x6940_0801, "ldpsw x1, x2, [x0]: sign-extending"),
             (0xa840_0801, "ldnp x1, x2, [x0]: non-temporal"),
             (0xad40_0400, "ldp q0, q1, [x0]: SIMD"),
@@ -1370,6 +1382,17 @@ mod inline_pair_tests {
             .map(|(k, _)| k)
             .collect();
         assert!(!sp_stores.is_empty(), "SP is written back");
+        // Scratches are x9 (address) and x10 (temp): none of SP, x29, x30.
+        // The step right after the access is the guest's own -16.
+        assert_eq!(
+            words[pair + 1..pair + 4],
+            [
+                encode::ldr(10, SP, frame::GUEST_SP),
+                encode::sub_imm(10, 10, 16),
+                encode::str(10, SP, frame::GUEST_SP),
+            ],
+            "SP steps down by 16 through the frame, right after the access"
+        );
         assert!(
             sp_stores.iter().all(|&k| k > pair),
             "SP is written back only after the access: {sp_stores:?} vs {pair}"
@@ -1412,29 +1435,56 @@ mod inline_pair_tests {
         );
     }
 
-    /// A pair's last byte must stay on the borrowed page: an x-register pair
-    /// checks `(va & 0xfff) + 15` against the page size before the access.
+    /// A pair's last byte must stay on the borrowed page: the emitter adds
+    /// `span - 1` to the page offset and branches to the handler when that
+    /// carries into bit 12, before the access, to the same slow path the
+    /// page-tag check takes.
     #[test]
     fn a_pair_checks_that_its_last_byte_stays_on_the_page() {
-        // ldp x1, x2, [x0, #16]
-        let words = emitted(0xa941_0801);
-        let pair = words
-            .iter()
-            .position(|w| w & 0xffc0_7c1f == 0xa940_0801)
-            .expect("host ldp");
-        assert!(
-            words[..pair]
+        // Base x0, transfers x1 and x2: the scratches are x9 (address) and
+        // x10 (temp).
+        let (address, temp) = (9, 10);
+        let target = |words: &[u32], at: usize| {
+            assert_eq!(
+                words[at] & 0xff00_001f,
+                encode::cbz(temp, true, 0),
+                "cbnz x{temp} at word {at}: {:#010x}",
+                words[at]
+            );
+            at + ((words[at] >> 5) & 0x7_ffff) as usize
+        };
+        // ldp x1, x2, [x0, #16] spans 16 bytes; ldp w1, w2, [x0, #8] spans 8.
+        for (word, last) in [(0xa941_0801_u32, 15), (0x2941_0801, 7)] {
+            let words = emitted(word);
+            let pair = words
                 .iter()
-                .any(|w| w & 0xffff_fc00 == encode::add_imm(0, 0, 15) & 0xffff_fc00),
-            "span check before the access"
-        );
-        // ldp w1, w2, [x0, #8]: a 32-bit pair spans 8 bytes.
-        let words = emitted(0x2941_0801);
-        assert!(
-            words
+                .position(|w| w & 0x7fc0_7c1f == 0x2940_0801)
+                .expect("host ldp");
+            let span = words
                 .iter()
-                .any(|w| w & 0xffff_fc00 == encode::add_imm(0, 0, 7) & 0xffff_fc00),
-            "32-bit span check"
-        );
+                .position(|&w| w == encode::ubfx(temp, address, 0, 12))
+                .expect("page offset of the access");
+            assert_eq!(
+                words[span + 1..span + 3],
+                [
+                    encode::add_imm(temp, temp, last),
+                    encode::ubfx(temp, temp, 12, 1),
+                ],
+                "{word:#010x}: offset + {last} carries into bit 12 on a straddle"
+            );
+            assert!(span + 3 < pair, "span check before the access");
+            let tag = words
+                .iter()
+                .position(|&w| w == encode::ubfx(temp, temp, 12, 52))
+                .expect("page tag check")
+                + 1;
+            let slow = target(&words, tag);
+            assert!(slow > pair, "the slow path follows the access");
+            assert_eq!(
+                target(&words, span + 3),
+                slow,
+                "{word:#010x}: a straddling pair takes the handler"
+            );
+        }
     }
 }
