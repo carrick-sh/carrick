@@ -1,11 +1,11 @@
 //! The carrier's earliest process alarm (#2876, #3821): the due point of the
 //! soonest in-ring `ITIMER_REAL`, as one zone word that every ISA's hardware
-//! timer arm already reads through [`ZoneTables::hardware_deadline`].
+//! timer arm already reads through [`crate::ZoneTables::hardware_deadline`].
 //!
 //! The personality owns each process's timer; this word only carries the
 //! earliest due point to the scheduler's one timer, and the claim of an
 //! expiry back to the personality. Timer expiry on any vCPU claims a due
-//! alarm ([`ZoneTables::expire_timer`]) and leaves it pending; the next
+//! alarm ([`crate::ZoneTables::expire_timer`]) and leaves it pending; the next
 //! signal-ingress drain on that vCPU (idle, interrupt return, syscall
 //! return, resume) takes it and raises the signal. No second timer exists:
 //! the due point rides the slot timer every vCPU already arms.
