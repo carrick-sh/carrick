@@ -7121,9 +7121,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             }
         }
     }
-    /// Release a suspended vfork parent when this child's execve is admitted
-    /// (its arguments are staged; the child no longer needs the parent's
-    /// image). Exit releases it inside the exit notification.
+    /// Release a suspended vfork parent when this child's execve commits
+    /// (past its point of no return, the child no longer runs the parent's
+    /// image; a staged exec can still fail and return to it). Exit releases
+    /// it inside the exit notification.
     ///
     /// Only native-owned parents suspend (see `fork`), so this EL1 slot can
     /// place the parked parent like every other process-channel wake.
@@ -18706,7 +18707,7 @@ mod tests {
 
     /// vfork(2): the clone is served (never forwarded) and the child runs on
     /// clone's stack in its own copy-on-write MM. A native-owned parent
-    /// stays parked until the child releases it, by exec admission or by
+    /// stays parked until the child releases it, by exec commit or by
     /// exit; only then does its clone return the pid, and wait4 still reaps
     /// the child's exact status. A host-loaded parent, which the child's
     /// release could not place, returns the pid at once instead of parking.
