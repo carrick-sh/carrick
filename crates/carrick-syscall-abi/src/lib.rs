@@ -687,6 +687,7 @@ enum PrivateX86Ordinal {
     EpollCreate,
     Alarm,
     Time,
+    Pause,
 }
 
 /// The private numbers grow DOWN from `u64::MAX - 0x20`, far outside any real
@@ -791,13 +792,20 @@ pub const CARRICK_PRIVATE_X86_ALARM: u64 = private_x86_number(PrivateX86Ordinal:
 /// entry. The private handler returns realtime seconds and optionally writes
 /// the same 64-bit `time_t` through the guest pointer.
 pub const CARRICK_PRIVATE_X86_TIME: u64 = private_x86_number(PrivateX86Ordinal::Time);
+/// Carrick-internal normalized syscall number for x86_64 `pause(2)`.
+///
+/// x86_64 exposes `pause()` as syscall 34; asm-generic has none (aarch64 libcs
+/// build it from `rt_sigsuspend` or an empty `ppoll`). It is `rt_sigsuspend`
+/// with the caller's current mask, which lives in the ring and not in user
+/// memory, so the ring routes this private number to the suspend owner.
+pub const CARRICK_PRIVATE_X86_PAUSE: u64 = private_x86_number(PrivateX86Ordinal::Pause);
 
 // Every CARRICK_PRIVATE_X86_* number must be UNIQUE: a collision silently
 // routes one syscall through another's handler (alarm(2) briefly shared
 // 0x2a with epoll_create, so guest alarm() returned fresh epoll FDS — LTP
 // alarm02's "invalid retval 4/5/6"). Compile-time, like the SIG* table.
 const _: () = {
-    const PRIVATE_X86: [u64; 13] = [
+    const PRIVATE_X86: [u64; 14] = [
         CARRICK_PRIVATE_X86_DUP2,
         CARRICK_PRIVATE_X86_STAT,
         CARRICK_PRIVATE_X86_FSTAT,
@@ -811,6 +819,7 @@ const _: () = {
         CARRICK_PRIVATE_X86_EPOLL_CREATE,
         CARRICK_PRIVATE_X86_ALARM,
         CARRICK_PRIVATE_X86_TIME,
+        CARRICK_PRIVATE_X86_PAUSE,
     ];
     let mut i = 0;
     while i < PRIVATE_X86.len() {

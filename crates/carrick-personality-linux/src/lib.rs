@@ -9,6 +9,7 @@ pub mod capability_refusal;
 pub mod crossing;
 pub mod dispatch;
 pub mod entry;
+pub mod itimer;
 pub mod mm;
 pub mod sched;
 pub mod signal;
