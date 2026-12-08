@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // AtomicU64 backing supplies aligned storage for architectural page entries.
 struct Memory {
     _backing: Vec<AtomicU64>,
+    base: usize,
     placement: LinearPlacement,
     extents: ExtentTable,
 }
@@ -33,6 +34,7 @@ impl Memory {
         );
         let mem = Self {
             _backing: backing,
+            base,
             placement,
             extents,
         };
@@ -55,6 +57,20 @@ impl Memory {
             data,
         )
         .unwrap();
+    }
+    fn read(&self, offset: usize) -> [u8; 16] {
+        assert!(offset + 16 <= 4096);
+        let mut out = [0u8; 16];
+        // SAFETY: the data page lies inside the owned, live backing allocation;
+        // execution is synchronous, so no guest store races this read.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (self.base + 0x4000 + offset) as *const u8,
+                out.as_mut_ptr(),
+                16,
+            );
+        }
+        out
     }
 }
 // SAFETY: owned initialized aligned storage remains alive and stationary;
@@ -965,4 +981,480 @@ fn installed_view_gates_each_extension_before_memory_or_state_mutation() {
         assert_eq!(cpu.context().fxsave.0, fp);
         assert_eq!(cpu.context().ymm_hi128, ymm);
     }
+}
+
+// #3818: x86-64 baseline SSE/SSE2 XMM instructions, differential against the
+// same instruction executed natively on this host. Each case goes through the
+// production block entry (`step_block`); the oracle is a private native stub.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Default)]
+struct NativeFrame {
+    xmm0: [u8; 16],
+    xmm1: [u8; 16],
+    mxcsr: u32,
+    _pad: u32,
+    rax: u64,
+    mem: [u8; 16],
+    flags: u64,
+    host_mxcsr: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    /// xmm0 op= xmm1 / m.
+    XmmRm,
+    /// xmm0 op= imm8.
+    XmmImm,
+    /// xmm0 = op(xmm1 / m, imm8).
+    XmmRmImm,
+    /// gpr = op(xmm1 / m).
+    GprRm,
+    /// gpr = op(xmm1) (no memory form).
+    GprXmm,
+    /// m = xmm1.
+    MemXmm,
+}
+
+struct NativeStub {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+impl NativeStub {
+    fn new(insn: &Instruction) -> Self {
+        let slot = |off: i64| MemoryOperand::with_base_displ(Register::RDI, off);
+        let mut seq = vec![
+            Instruction::with1(Code::Stmxcsr_m32, slot(72)).unwrap(),
+            Instruction::with1(Code::Ldmxcsr_m32, slot(32)).unwrap(),
+            Instruction::with2(Code::Movdqu_xmm_xmmm128, Register::XMM0, slot(0)).unwrap(),
+            Instruction::with2(Code::Movdqu_xmm_xmmm128, Register::XMM1, slot(16)).unwrap(),
+            Instruction::with2(Code::Mov_r64_rm64, Register::RAX, slot(40)).unwrap(),
+            *insn,
+            Instruction::with1(Code::Stmxcsr_m32, slot(32)).unwrap(),
+            Instruction::with1(Code::Ldmxcsr_m32, slot(72)).unwrap(),
+            Instruction::with2(Code::Movdqu_xmmm128_xmm, slot(0), Register::XMM0).unwrap(),
+            Instruction::with2(Code::Movdqu_xmmm128_xmm, slot(16), Register::XMM1).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot(40), Register::RAX).unwrap(),
+            Instruction::with(Code::Pushfq),
+            Instruction::with1(Code::Pop_r64, Register::RCX).unwrap(),
+            Instruction::with2(Code::Mov_rm64_r64, slot(64), Register::RCX).unwrap(),
+        ];
+        seq.push(Instruction::with(Code::Retnq));
+        let mut encoder = Encoder::new(64);
+        for i in &seq {
+            encoder.encode(i, 0).unwrap();
+        }
+        let bytes = encoder.take_buffer();
+        let len = 4096;
+        assert!(bytes.len() <= len);
+        // SAFETY: fresh private anonymous mapping, owned by the stub.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        // SAFETY: the mapping is writable and at least `bytes.len()` long.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            assert_eq!(
+                libc::mprotect(ptr, len, libc::PROT_READ | libc::PROT_EXEC),
+                0
+            );
+        }
+        Self { ptr, len }
+    }
+    fn run(&self, frame: &mut NativeFrame) {
+        // SAFETY: the stub follows the SysV ABI, touches only the frame,
+        // caller-saved RAX/RCX/XMM0/XMM1, and restores the host MXCSR.
+        unsafe {
+            let f: unsafe extern "sysv64" fn(*mut NativeFrame) = std::mem::transmute(self.ptr);
+            f(frame);
+        }
+    }
+}
+impl Drop for NativeStub {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly the mapping created in `new`.
+        unsafe { libc::munmap(self.ptr, self.len) };
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+        xs[(self.next() % xs.len() as u64) as usize]
+    }
+    /// Random lanes mixed with FP/integer edge values (NaN, infinities,
+    /// denormals, out-of-range conversions, saturation edges).
+    fn vector(&mut self) -> [u8; 16] {
+        let mut v = [0u8; 16];
+        match self.next() % 4 {
+            0 => {
+                for lane in v.chunks_mut(4) {
+                    let x: u32 = if self.next() & 1 == 0 {
+                        self.next() as u32
+                    } else {
+                        self.pick(&[
+                            0,
+                            0x8000_0000,
+                            0x7f80_0000,
+                            0xff80_0000,
+                            0x7fc0_0000,
+                            0x7f80_0001,
+                            0x0000_0001,
+                            0x807f_ffff,
+                            0x4f00_0000,
+                            0xcf00_0001,
+                            0x3f80_0000,
+                            0x7fff_ffff,
+                            0x0000_7fff,
+                            0xffff_8000,
+                            0x0080_7f80,
+                        ])
+                    };
+                    lane.copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            1 => {
+                for lane in v.chunks_mut(8) {
+                    let x: u64 = if self.next() & 1 == 0 {
+                        self.next()
+                    } else {
+                        self.pick(&[
+                            0,
+                            1u64 << 63,
+                            0x7ff0_0000_0000_0000,
+                            0xfff8_0000_0000_0000,
+                            0x7ff0_0000_0000_0001,
+                            0x0000_0000_0000_0001,
+                            0x43e0_0000_0000_0000,
+                            0xc3e0_0000_0000_0001,
+                            0x41e0_0000_0000_0000,
+                            0x3ff8_0000_0000_0000,
+                            0x0010_0000_0000_0000,
+                        ])
+                    };
+                    lane.copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            _ => {
+                v[..8].copy_from_slice(&self.next().to_le_bytes());
+                v[8..].copy_from_slice(&self.next().to_le_bytes());
+            }
+        }
+        v
+    }
+    /// A shift-count vector: in range, at and past every element width.
+    fn count(&mut self) -> [u8; 16] {
+        let mut v = self.vector();
+        let low: u64 = match self.next() % 3 {
+            0 => self.next() % 70,
+            1 => self.pick(&[
+                0,
+                1,
+                7,
+                8,
+                15,
+                16,
+                17,
+                31,
+                32,
+                33,
+                63,
+                64,
+                65,
+                128,
+                0x1_0000_0001,
+                u64::MAX,
+            ]),
+            _ => self.next(),
+        };
+        v[..8].copy_from_slice(&low.to_le_bytes());
+        v
+    }
+}
+
+fn is_shift_count(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Psllw_xmm_xmmm128
+            | Code::Pslld_xmm_xmmm128
+            | Code::Psllq_xmm_xmmm128
+            | Code::Psrlw_xmm_xmmm128
+            | Code::Psrld_xmm_xmmm128
+            | Code::Psrlq_xmm_xmmm128
+            | Code::Psraw_xmm_xmmm128
+            | Code::Psrad_xmm_xmmm128
+    )
+}
+
+const GUEST_DATA: u64 = 0x4800;
+
+/// Returns the guest exception when the soft CPU refuses the instruction, so
+/// one run names every refused form; any accepted result must match native.
+fn differential(
+    cpu: &mut SoftCpu,
+    mem: &mut Memory,
+    rng: &mut Rng,
+    code: Code,
+    shape: Shape,
+) -> Result<(), String> {
+    let guest_mem = MemoryOperand::with_base_displ(Register::RBX, 0);
+    let native_mem = MemoryOperand::with_base_displ(Register::RDI, 48);
+    let wide_gpr = format!("{code:?}").contains("_r64_");
+    let gpr = if wide_gpr {
+        Register::RAX
+    } else {
+        Register::EAX
+    };
+    for round in 0..96u32 {
+        let use_mem = !matches!(shape, Shape::XmmImm | Shape::GprXmm) && round % 3 == 2
+            || matches!(shape, Shape::MemXmm);
+        let imm = rng
+            .pick(&[
+                0u32, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 200, 255,
+            ])
+            .max(if round % 4 == 0 {
+                rng.next() as u32 & 0xff
+            } else {
+                0
+            });
+        let build = |m: MemoryOperand| -> Instruction {
+            match shape {
+                Shape::XmmRm if use_mem => Instruction::with2(code, Register::XMM0, m),
+                Shape::XmmRm => Instruction::with2(code, Register::XMM0, Register::XMM1),
+                Shape::XmmImm => Instruction::with2(code, Register::XMM0, imm),
+                Shape::XmmRmImm if use_mem => Instruction::with3(code, Register::XMM0, m, imm),
+                Shape::XmmRmImm => Instruction::with3(code, Register::XMM0, Register::XMM1, imm),
+                Shape::GprRm if use_mem => Instruction::with2(code, gpr, m),
+                Shape::GprRm | Shape::GprXmm => Instruction::with2(code, gpr, Register::XMM1),
+                Shape::MemXmm => Instruction::with2(code, m, Register::XMM1),
+            }
+            .unwrap()
+        };
+        let guest_insn = build(guest_mem);
+        let native_insn = build(native_mem);
+        let mut frame = NativeFrame {
+            xmm0: rng.vector(),
+            xmm1: if is_shift_count(code) {
+                rng.count()
+            } else {
+                rng.vector()
+            },
+            mxcsr: rng.pick(&[0x1f80, 0x3f80, 0x5f80, 0x7f80, 0x9f80, 0x1fc0, 0xdfc0]),
+            rax: rng.next(),
+            mem: if is_shift_count(code) {
+                rng.count()
+            } else {
+                rng.vector()
+            },
+            ..NativeFrame::default()
+        };
+        let input = frame;
+        NativeStub::new(&native_insn).run(&mut frame);
+
+        let ctx = cpu.context_mut();
+        ctx.write_xmm(0, u128::from_le_bytes(input.xmm0));
+        ctx.write_xmm(1, u128::from_le_bytes(input.xmm1));
+        ctx.fxsave.0[24..28].copy_from_slice(&input.mxcsr.to_le_bytes());
+        ctx.gpr[reg::RAX] = input.rax;
+        ctx.gpr[reg::RBX] = GUEST_DATA;
+        ctx.rflags = 0x202;
+        mem.write(GUEST_DATA as usize - 0x4000, &input.mem);
+        let exit = execute(cpu, mem, guest_insn);
+        if !matches!(exit, SoftCpuExit::Continue { .. }) {
+            return Err(format!("{code:?} round {round}: {exit:?}"));
+        }
+        let ctx = cpu.context();
+        let what = format!(
+            "{code:?} round {round} input xmm0={:02x?} xmm1={:02x?} mem={:02x?} mxcsr={:#x}",
+            input.xmm0, input.xmm1, input.mem, input.mxcsr
+        );
+        assert_eq!(ctx.read_xmm(0).to_le_bytes(), frame.xmm0, "xmm0: {what}");
+        assert_eq!(ctx.read_xmm(1).to_le_bytes(), frame.xmm1, "xmm1: {what}");
+        assert_eq!(ctx.gpr[reg::RAX], frame.rax, "rax: {what}");
+        assert_eq!(
+            u32::from_le_bytes(ctx.fxsave.0[24..28].try_into().unwrap()),
+            frame.mxcsr,
+            "mxcsr: {what}"
+        );
+        assert_eq!(
+            mem.read(GUEST_DATA as usize - 0x4000),
+            frame.mem,
+            "memory: {what}"
+        );
+        let arith = 0x8d5;
+        if guest_insn.rflags_modified() != 0 {
+            assert_eq!(ctx.rflags & arith, frame.flags & arith, "rflags: {what}");
+        } else {
+            assert_eq!(ctx.rflags & arith, 0x202 & arith, "rflags: {what}");
+        }
+    }
+    Ok(())
+}
+
+/// The SSE/SSE2 shift, pack, unpack, shuffle, multiply, average, min/max,
+/// saturating and conversion forms admitted for #3818, plus the integer forms
+/// admitted before it, each against native execution.
+#[test]
+fn sse2_baseline_instructions_match_native_execution() {
+    let (mut cpu, mut mem) = fixture();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    use Shape::*;
+    let cases: &[(Code, Shape)] = &[
+        // Shifts by immediate and by XMM/m128 count (#3818 added PSLLDQ,
+        // PSLLQ, PSRAW and PSRAD).
+        (Code::Pslldq_xmm_imm8, XmmImm),
+        (Code::Psrldq_xmm_imm8, XmmImm),
+        (Code::Psllw_xmm_imm8, XmmImm),
+        (Code::Pslld_xmm_imm8, XmmImm),
+        (Code::Psllq_xmm_imm8, XmmImm),
+        (Code::Psrlw_xmm_imm8, XmmImm),
+        (Code::Psrld_xmm_imm8, XmmImm),
+        (Code::Psrlq_xmm_imm8, XmmImm),
+        (Code::Psraw_xmm_imm8, XmmImm),
+        (Code::Psrad_xmm_imm8, XmmImm),
+        (Code::Psllw_xmm_xmmm128, XmmRm),
+        (Code::Pslld_xmm_xmmm128, XmmRm),
+        (Code::Psllq_xmm_xmmm128, XmmRm),
+        (Code::Psrlw_xmm_xmmm128, XmmRm),
+        (Code::Psrld_xmm_xmmm128, XmmRm),
+        (Code::Psrlq_xmm_xmmm128, XmmRm),
+        (Code::Psraw_xmm_xmmm128, XmmRm),
+        (Code::Psrad_xmm_xmmm128, XmmRm),
+        // Pack and unpack.
+        (Code::Packsswb_xmm_xmmm128, XmmRm),
+        (Code::Packssdw_xmm_xmmm128, XmmRm),
+        (Code::Packuswb_xmm_xmmm128, XmmRm),
+        (Code::Punpcklbw_xmm_xmmm128, XmmRm),
+        (Code::Punpcklwd_xmm_xmmm128, XmmRm),
+        (Code::Punpckldq_xmm_xmmm128, XmmRm),
+        (Code::Punpcklqdq_xmm_xmmm128, XmmRm),
+        (Code::Punpckhbw_xmm_xmmm128, XmmRm),
+        (Code::Punpckhwd_xmm_xmmm128, XmmRm),
+        (Code::Punpckhdq_xmm_xmmm128, XmmRm),
+        (Code::Punpckhqdq_xmm_xmmm128, XmmRm),
+        (Code::Unpckhps_xmm_xmmm128, XmmRm),
+        (Code::Unpcklpd_xmm_xmmm128, XmmRm),
+        // Shuffles.
+        (Code::Pshufd_xmm_xmmm128_imm8, XmmRmImm),
+        (Code::Pshufhw_xmm_xmmm128_imm8, XmmRmImm),
+        (Code::Pshuflw_xmm_xmmm128_imm8, XmmRmImm),
+        // Saturating arithmetic, compares, multiplies, averages, min/max.
+        (Code::Paddsb_xmm_xmmm128, XmmRm),
+        (Code::Paddsw_xmm_xmmm128, XmmRm),
+        (Code::Paddusb_xmm_xmmm128, XmmRm),
+        (Code::Paddusw_xmm_xmmm128, XmmRm),
+        (Code::Psubsb_xmm_xmmm128, XmmRm),
+        (Code::Psubsw_xmm_xmmm128, XmmRm),
+        (Code::Psubusb_xmm_xmmm128, XmmRm),
+        (Code::Psubusw_xmm_xmmm128, XmmRm),
+        (Code::Pcmpgtb_xmm_xmmm128, XmmRm),
+        (Code::Pcmpgtw_xmm_xmmm128, XmmRm),
+        (Code::Pcmpgtd_xmm_xmmm128, XmmRm),
+        (Code::Pmullw_xmm_xmmm128, XmmRm),
+        (Code::Pmulhw_xmm_xmmm128, XmmRm),
+        (Code::Pmulhuw_xmm_xmmm128, XmmRm),
+        (Code::Pmuludq_xmm_xmmm128, XmmRm),
+        (Code::Pmaddwd_xmm_xmmm128, XmmRm),
+        (Code::Psadbw_xmm_xmmm128, XmmRm),
+        (Code::Pavgb_xmm_xmmm128, XmmRm),
+        (Code::Pavgw_xmm_xmmm128, XmmRm),
+        (Code::Pminub_xmm_xmmm128, XmmRm),
+        (Code::Pmaxub_xmm_xmmm128, XmmRm),
+        (Code::Pminsw_xmm_xmmm128, XmmRm),
+        (Code::Pmaxsw_xmm_xmmm128, XmmRm),
+        // Conversions, compares and estimates (masked MXCSR; status bits compared).
+        (Code::Comiss_xmm_xmmm32, XmmRm),
+        (Code::Cvtdq2pd_xmm_xmmm64, XmmRm),
+        (Code::Cvtpd2dq_xmm_xmmm128, XmmRm),
+        (Code::Cvttpd2dq_xmm_xmmm128, XmmRm),
+        (Code::Cvtpd2ps_xmm_xmmm128, XmmRm),
+        (Code::Cvtps2dq_xmm_xmmm128, XmmRm),
+        (Code::Cvttps2dq_xmm_xmmm128, XmmRm),
+        (Code::Cvtps2pd_xmm_xmmm64, XmmRm),
+        (Code::Cvtsd2ss_xmm_xmmm64, XmmRm),
+        (Code::Rcpss_xmm_xmmm32, XmmRm),
+        (Code::Rsqrtps_xmm_xmmm128, XmmRm),
+        (Code::Rsqrtss_xmm_xmmm32, XmmRm),
+        (Code::Cvtsd2si_r32_xmmm64, GprRm),
+        (Code::Cvtsd2si_r64_xmmm64, GprRm),
+        (Code::Cvtss2si_r32_xmmm32, GprRm),
+        (Code::Cvtss2si_r64_xmmm32, GprRm),
+        (Code::Cvttss2si_r32_xmmm32, GprRm),
+        (Code::Cvttss2si_r64_xmmm32, GprRm),
+        (Code::Movmskpd_r32_xmm, GprXmm),
+        (Code::Movmskpd_r64_xmm, GprXmm),
+        // Non-temporal stores.
+        (Code::Movntps_m128_xmm, MemXmm),
+        (Code::Movntpd_m128_xmm, MemXmm),
+    ];
+    let refused: Vec<String> = cases
+        .iter()
+        .filter_map(|&(code, shape)| differential(&mut cpu, &mut mem, &mut rng, code, shape).err())
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "soft CPU refused {} baseline x86-64 forms:\n{}",
+        refused.len(),
+        refused.join("\n")
+    );
+}
+
+/// The forms admitted for #3818 keep the legacy SSE fault rules: a misaligned
+/// m128 operand raises #GP(0), and a guest with CR4.OSFXSR clear gets #UD;
+/// neither publishes the destination.
+#[test]
+fn sse2_baseline_forms_fault_without_publishing() {
+    let (mut cpu, mut mem) = fixture();
+    let m = MemoryOperand::with_base_displ(Register::RBX, 0);
+    for code in [
+        Code::Packsswb_xmm_xmmm128,
+        Code::Psraw_xmm_xmmm128,
+        Code::Pmulhw_xmm_xmmm128,
+        Code::Cvtps2dq_xmm_xmmm128,
+    ] {
+        cpu.context_mut()
+            .write_xmm(0, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+        cpu.context_mut().gpr[reg::RBX] = GUEST_DATA + 8;
+        let exit = execute(
+            &mut cpu,
+            &mut mem,
+            Instruction::with2(code, Register::XMM0, m).unwrap(),
+        );
+        assert!(
+            matches!(&exit, SoftCpuExit::Exception(e) if format!("{e:?}").contains("GeneralProtection")),
+            "{code:?}: {exit:?}"
+        );
+        assert_eq!(
+            cpu.context().read_xmm(0),
+            0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+            "{code:?}"
+        );
+    }
+    let cr4 = cpu.context().cr4;
+    cpu.context_mut().cr4 = cr4 & !(1 << 9);
+    cpu.context_mut().write_xmm(1, 0x10);
+    let exit = execute(
+        &mut cpu,
+        &mut mem,
+        Instruction::with2(Code::Pslldq_xmm_imm8, Register::XMM1, 4u32).unwrap(),
+    );
+    assert!(
+        matches!(&exit, SoftCpuExit::Exception(e) if format!("{e:?}").contains("InvalidOpcode")),
+        "{exit:?}"
+    );
+    assert_eq!(cpu.context().read_xmm(1), 0x10);
+    cpu.context_mut().cr4 = cr4;
 }
