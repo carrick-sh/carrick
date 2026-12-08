@@ -580,5 +580,13 @@
       "issue": 3737
     }
   ],
-  "neutral_debt_admissions": []
+  "neutral_debt_admissions": [
+    {
+      "family": "backend_item",
+      "crate_name": "carrick-syscall-abi",
+      "ceiling": 37,
+      "reason": "#2876: x86 pause(2) (34) has no asm-generic number, so the shared x86 decode (normalize_legacy) lowers it to a new private ordinal, CARRICK_PRIVATE_X86_PAUSE, beside the existing CARRICK_PRIVATE_X86_* family; the ring serves it with the neutral rt_sigsuspend owner. It is an ISA decode mechanic, not neutral logic. It retires with the private x86 ordinals when x86 legacy decoding moves to an ISA crate (#3178).",
+      "issue": 3178
+    }
+  ]
 }
