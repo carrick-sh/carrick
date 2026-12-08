@@ -160,7 +160,7 @@ impl VforkLifecycleExchange {
                 Some(Ok((id, lifecycle, control)))
             }
             REFUSED => self.refusal().map(Err),
-            PENDING | _ => None,
+            _ => None,
         }
     }
 
@@ -172,7 +172,7 @@ impl VforkLifecycleExchange {
         match self.words[5] {
             ANSWERED => Some(Ok(())),
             REFUSED => self.refusal().map(Err),
-            PENDING | _ => None,
+            _ => None,
         }
     }
 }

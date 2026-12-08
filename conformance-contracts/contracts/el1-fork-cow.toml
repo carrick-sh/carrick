@@ -1,3 +1,12 @@
+# #3799 (step 1): a CLONE_VM|CLONE_VFORK child's lifecycle-only stock loan
+# (carrick-hal ForkStock::lend_lifecycle / return_lent_lifecycle /
+# lent_lifecycle_id, wire record carrick-el1-abi VforkLifecycleExchange).
+# Witnesses: carrick-hal::fork_stock::lifecycle_loan::tests (no tables, no
+# fork loan, no ASID; lender-MM binding, unknown id, double return, dirty
+# record and capacity refusals) and carrick-el1-abi::vfork_lifecycle::tests
+# (pinned layout, answered once). No runtime caller yet: carriers fail closed
+# on the new tags until the runtime borrow path lands. Fork expectations and
+# budgets are unchanged.
 # #3040: a kernel copy's COW selection is leased (PortalGrantSlot::
 # lease_cow_selection / supply_cow_selection) on ARM and x86: the carrier's
 # exact take or the lane's exact withdrawal ends it, so a refused or unserved
