@@ -12,7 +12,7 @@
 //!   name, a symlink, a build script's `OUT_DIR`). A file outside the crate's
 //!   own directory must be listed in the policy file.
 
-use super::{Counts, Family, Policy};
+use super::{Family, Item, Items, Policy};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -36,9 +36,29 @@ struct Package {
     targets: Vec<Target>,
 }
 
+impl Package {
+    /// A path or git package: its sources are not a registry's.
+    fn is_local(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_none_or(|source| !source.starts_with("registry+"))
+    }
+
+    fn is_proc_macro(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|target| target.kind.iter().any(|kind| kind == "proc-macro"))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct Target {
     kind: Vec<String>,
+    name: String,
+    #[serde(default)]
+    test: bool,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,21 +181,57 @@ impl Graph {
             .collect()
     }
 
-    /// The layer-1 counters, per member that is not on the personality side:
+    /// Each member's directory relative to the workspace root: the
+    /// package identity a rename of the package cannot change.
+    pub(super) fn member_identities(&self) -> BTreeMap<String, String> {
+        self.member_directories()
+            .into_iter()
+            .map(|(name, directory)| {
+                let relative = directory
+                    .strip_prefix(&self.root)
+                    .map_or_else(|_| directory.clone(), Path::to_path_buf);
+                (name, relative.display().to_string())
+            })
+            .collect()
+    }
+
+    /// Every non-member package reachable from `start` through non-member
+    /// packages, `start` included when it is not a member. Members end the
+    /// walk: what they reach is counted against them.
+    fn non_member_closure<'a>(&'a self, start: &'a str) -> BTreeSet<&'a str> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            if self.is_member(id) || !seen.insert(id) {
+                continue;
+            }
+            if let Some(node) = self.resolve.nodes.iter().find(|node| node.id == id) {
+                stack.extend(node.deps.iter().map(|dep| dep.pkg.as_str()));
+            }
+        }
+        seen
+    }
+
+    /// The layer-1 items, per member that is not on the personality side,
+    /// each keyed by what it reaches and by the edge's kind (normal, dev or
+    /// build) and target, so promoting a dev edge to a normal one, or
+    /// swapping one edge for another, is a new item:
     ///
     /// - `personality_edge`: one per resolved (dependency, kind, target)
     ///   onto a personality crate or a binder;
     /// - `personality_reach`: one per resolved (dependency, kind, target)
     ///   whose dependency is one of those or ships one through its
     ///   normal/build closure;
-    /// - `codegen_edge`: one per edge onto a local (path or git) proc-macro,
-    ///   whose output no source census can read;
-    /// - `external_crate`: one per edge onto a local package that is not a
-    ///   workspace member, whose sources the census does not read.
+    /// - `codegen_edge`: one per local (path or git) proc-macro an edge
+    ///   reaches directly or through non-member packages, whose output no
+    ///   source census can read;
+    /// - `external_crate`: one per local (path or git) package that is not a
+    ///   workspace member, reached directly or through other non-members,
+    ///   whose sources the census does not read.
     ///
     /// A self edge (a crate's dev-dependency on itself for its test
     /// features) adds no reach: the crate is already counted as itself.
-    pub(super) fn counts(&self, policy: &Policy) -> Counts {
+    pub(super) fn items(&self, policy: &Policy) -> Items {
         let resolve = &self.resolve;
         let name_of = |id: &str| self.package(id).map(|package| package.name.as_str());
         let mut shipped: BTreeSet<&str> = BTreeSet::new();
@@ -199,7 +255,7 @@ impl Graph {
                 break;
             }
         }
-        let mut counts = Counts::new();
+        let mut items = Items::new();
         for node in &resolve.nodes {
             if !self.is_member(&node.id) {
                 continue;
@@ -210,39 +266,47 @@ impl Graph {
             if policy.personality_exempt(name) {
                 continue;
             }
-            let mut tally: BTreeMap<Family, u64> = BTreeMap::new();
+            let mut add = |family: Family, subject: &str, via: Option<&str>, kind: &DepKind| {
+                items
+                    .entry((family, name.to_owned()))
+                    .or_default()
+                    .insert(Item::edge(
+                        subject,
+                        via,
+                        kind.kind.as_deref(),
+                        kind.target.as_deref(),
+                    ));
+            };
             for dep in node.deps.iter().filter(|dep| dep.pkg != node.id) {
                 let Some(package) = self.package(&dep.pkg) else {
                     continue;
                 };
-                let kinds = dep.dep_kinds.len() as u64;
-                let local = package
-                    .source
-                    .as_deref()
-                    .is_none_or(|source| !source.starts_with("registry+"));
-                if policy.personality_exempt(&package.name) {
-                    *tally.entry(Family::PersonalityEdge).or_default() += kinds;
+                for kind in &dep.dep_kinds {
+                    if policy.personality_exempt(&package.name) {
+                        add(Family::PersonalityEdge, &package.name, None, kind);
+                    }
+                    if shipped.contains(dep.pkg.as_str()) {
+                        add(Family::PersonalityReach, &package.name, None, kind);
+                    }
+                    if self.is_member(&dep.pkg) && package.is_local() && package.is_proc_macro() {
+                        add(Family::CodegenEdge, &package.name, None, kind);
+                    }
+                    for reached in self.non_member_closure(&dep.pkg) {
+                        let Some(reached) =
+                            self.package(reached).filter(|reached| reached.is_local())
+                        else {
+                            continue;
+                        };
+                        let via = (reached.id != dep.pkg).then_some(package.name.as_str());
+                        add(Family::ExternalCrate, &reached.name, via, kind);
+                        if reached.is_proc_macro() {
+                            add(Family::CodegenEdge, &reached.name, via, kind);
+                        }
+                    }
                 }
-                if shipped.contains(dep.pkg.as_str()) {
-                    *tally.entry(Family::PersonalityReach).or_default() += kinds;
-                }
-                if local
-                    && package
-                        .targets
-                        .iter()
-                        .any(|target| target.kind.iter().any(|kind| kind == "proc-macro"))
-                {
-                    *tally.entry(Family::CodegenEdge).or_default() += kinds;
-                }
-                if package.source.is_none() && !self.is_member(&dep.pkg) {
-                    *tally.entry(Family::ExternalCrate).or_default() += kinds;
-                }
-            }
-            for (family, count) in tally {
-                counts.insert((family, name.to_owned()), count);
             }
         }
-        counts
+        items
     }
 }
 
@@ -290,18 +354,41 @@ fn dep_info_paths(text: &str) -> Vec<String> {
     paths
 }
 
-/// The `.d` rustc wrote beside an artifact: `libname-hash.rmeta`,
-/// `name-hash` (a check-mode test or binary) and a build script's
-/// `build_script_build-hash` all share the `name-hash` stem.
-fn dep_info_of(artifact: &Path) -> Option<PathBuf> {
-    let directory = artifact.parent()?;
-    let stem = artifact.file_stem()?.to_str()?;
+/// The `.d` files rustc wrote for one compiled unit. A library or test
+/// unit's `libname-hash.rmeta` (or `name-hash`) sits beside `name-hash.d`.
+/// A build script is linked in a directory of its own,
+/// `build/<package>-<hash>/`, where Cargo names the artifact
+/// `build-script-build` (or after a custom `build = "..."`) and rustc wrote
+/// `build_script_<name>-<hash>.d`: every `.d` in that directory is the build
+/// script's.
+fn dep_info_of(artifact: &Path, build_script: bool) -> Vec<PathBuf> {
+    let Some(directory) = artifact.parent() else {
+        return Vec::new();
+    };
+    if build_script {
+        let mut found: Vec<PathBuf> = fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "d"))
+            .collect();
+        found.sort();
+        return found;
+    }
+    let Some(stem) = artifact.file_stem().and_then(|stem| stem.to_str()) else {
+        return Vec::new();
+    };
     let stem = stem
         .strip_prefix("lib")
         .filter(|_| artifact.extension().is_some())
         .unwrap_or(stem);
     let candidate = directory.join(format!("{stem}.d"));
-    candidate.is_file().then_some(candidate)
+    if candidate.is_file() {
+        vec![candidate]
+    } else {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,20 +398,47 @@ struct Message {
     #[serde(default)]
     filenames: Vec<PathBuf>,
     out_dir: Option<PathBuf>,
+    target: Option<MessageTarget>,
+    profile: Option<Profile>,
+    #[serde(default)]
+    features: Vec<String>,
 }
+
+#[derive(Debug, Deserialize)]
+struct MessageTarget {
+    kind: Vec<String>,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Profile {
+    test: bool,
+}
+
+/// One compiled unit of a target: its kinds, its name, and whether it was
+/// compiled for tests.
+type Unit = (Vec<String>, String, bool);
 
 /// What the compiler read, per member.
 pub(super) struct Loads {
     /// Every file outside its reader's own directory.
     pub(super) outside: BTreeSet<Load>,
-    /// Members with no compiled unit on this host: their loads are unseen.
+    /// Members with a unit that did not compile on this host, so some of
+    /// their loads are unseen.
     pub(super) unbuilt: BTreeSet<String>,
+    /// Units the compiler reported with no dep-info to read: an unread unit
+    /// fails closed, listed or not.
+    pub(super) unread: Vec<String>,
 }
 
-/// The dep-info and build-script output directories of one `cargo check`.
+/// The dep-info, compiled units and build-script output directories of one
+/// `cargo check`.
 #[derive(Default)]
 struct Pass {
     dep_infos: Vec<(String, PathBuf)>,
+    units: BTreeMap<String, BTreeSet<Unit>>,
+    features: BTreeMap<String, BTreeSet<String>>,
+    unread: Vec<String>,
     out_dirs: BTreeMap<String, Vec<PathBuf>>,
     stderr: String,
 }
@@ -378,18 +492,44 @@ fn check_pass(root: &Path, graph: &Graph, selection: &[String]) -> Result<Pass, 
         let Some(name) = message.package_id.as_deref().and_then(|id| ids.get(id)) else {
             continue;
         };
+        let name = (*name).to_owned();
         match message.reason.as_str() {
             "compiler-artifact" => {
+                let (Some(target), Some(profile)) = (message.target, message.profile) else {
+                    pass.unread
+                        .push(format!("{name}: an artifact without its target"));
+                    continue;
+                };
+                let build_script = target.kind.iter().any(|kind| kind == "custom-build");
+                let mut read = false;
                 for artifact in &message.filenames {
-                    if let Some(dep_info) = dep_info_of(artifact) {
-                        pass.dep_infos.push(((*name).to_owned(), dep_info));
+                    for dep_info in dep_info_of(artifact, build_script) {
+                        read = true;
+                        pass.dep_infos.push((name.clone(), dep_info));
                     }
                 }
+                if !read {
+                    pass.unread.push(format!(
+                        "{name}: {} `{}` left no dep-info",
+                        target.kind.join(","),
+                        target.name
+                    ));
+                    continue;
+                }
+                pass.features
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(message.features);
+                pass.units.entry(name).or_default().insert((
+                    target.kind,
+                    target.name,
+                    profile.test,
+                ));
             }
             "build-script-executed" => {
                 if let Some(out_dir) = message.out_dir {
                     pass.out_dirs
-                        .entry((*name).to_owned())
+                        .entry(name)
                         .or_default()
                         .push(fs::canonicalize(&out_dir).unwrap_or(out_dir));
                 }
@@ -400,25 +540,79 @@ fn check_pass(root: &Path, graph: &Graph, selection: &[String]) -> Result<Pass, 
     Ok(pass)
 }
 
+impl Graph {
+    /// The units `cargo check --all-targets` compiles for a member, given
+    /// the features its units were compiled with: every target in check
+    /// mode, and in test mode where it is tested (a test or bench target
+    /// only in test mode, a build script once). A target whose required
+    /// features are off is not compiled.
+    fn expected_units(&self, name: &str, features: &BTreeSet<String>) -> BTreeSet<Unit> {
+        let mut units = BTreeSet::new();
+        let Some(package) = self
+            .metadata
+            .packages
+            .iter()
+            .find(|package| package.name == name && self.is_member(&package.id))
+        else {
+            return units;
+        };
+        for target in &package.targets {
+            if !target
+                .required_features
+                .iter()
+                .all(|feature| features.contains(feature))
+            {
+                continue;
+            }
+            let has = |kind: &str| target.kind.iter().any(|own| own == kind);
+            let unit = |test: bool| (target.kind.clone(), target.name.clone(), test);
+            if has("custom-build") {
+                units.insert(unit(false));
+            } else if has("test") || has("bench") {
+                units.insert(unit(true));
+            } else {
+                units.insert(unit(false));
+                if target.test {
+                    units.insert(unit(true));
+                }
+            }
+        }
+        units
+    }
+}
+
+impl Pass {
+    /// Members every one of whose expected units compiled and left
+    /// dep-info. A member with one failing unit (a binary, a test, a
+    /// `#[cfg(test)]` arm) has unread loads, so it is not built.
+    fn complete(&self, graph: &Graph, members: &BTreeSet<String>) -> BTreeSet<String> {
+        let (no_units, no_features) = (BTreeSet::new(), BTreeSet::new());
+        members
+            .iter()
+            .filter(|name| {
+                let units = self.units.get(*name).unwrap_or(&no_units);
+                let features = self.features.get(*name).unwrap_or(&no_features);
+                !units.is_empty() && graph.expected_units(name, features).is_subset(units)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 /// Run `cargo check --workspace --all-targets` at `root` (default features,
 /// the gate host's target) and read the dep-info of every unit, fresh or
 /// rebuilt. `--keep-going`, so a member the host cannot build is reported
-/// rather than hiding the rest. Members that did not build then get a second
-/// pass with the gate host's platform features (`gate_host_features`, the
-/// features `just check-linux` and the Linux lanes build with), since their
-/// defaults select a backend the host lacks.
+/// rather than hiding the rest. Members with a unit that did not compile
+/// then get a second pass with the gate host's platform features
+/// (`gate_host_features`, the features `just check-linux` and the Linux
+/// lanes build with), since their defaults select a backend the host lacks.
+/// A member is built only when every unit of one pass compiled.
 pub(super) fn loads(root: &Path, graph: &Graph, features: &[String]) -> Result<Loads, String> {
     let directories = graph.member_directories();
+    let members: BTreeSet<String> = directories.keys().cloned().collect();
     let mut pass = check_pass(root, graph, &["--workspace".to_owned()])?;
-    let missing = |pass: &Pass| -> Vec<String> {
-        let built: BTreeSet<&String> = pass.dep_infos.iter().map(|(name, _)| name).collect();
-        directories
-            .keys()
-            .filter(|name| !built.contains(name))
-            .cloned()
-            .collect()
-    };
-    let first_missing = missing(&pass);
+    let mut built = pass.complete(graph, &members);
+    let first_missing: BTreeSet<String> = members.difference(&built).cloned().collect();
     if !first_missing.is_empty() && !features.is_empty() {
         let mut selection: Vec<String> = first_missing
             .iter()
@@ -430,7 +624,9 @@ pub(super) fn loads(root: &Path, graph: &Graph, features: &[String]) -> Result<L
             features.join(","),
         ]);
         let second = check_pass(root, graph, &selection)?;
+        built.extend(second.complete(graph, &first_missing));
         pass.dep_infos.extend(second.dep_infos);
+        pass.unread.extend(second.unread);
         for (name, out_dirs) in second.out_dirs {
             pass.out_dirs.entry(name).or_default().extend(out_dirs);
         }
@@ -438,27 +634,24 @@ pub(super) fn loads(root: &Path, graph: &Graph, features: &[String]) -> Result<L
     }
     let Pass {
         dep_infos,
+        unread,
         out_dirs,
         stderr,
+        ..
     } = pass;
-    let built: BTreeSet<String> = dep_infos.iter().map(|(name, _)| name.clone()).collect();
-    let unbuilt: BTreeSet<String> = directories
-        .keys()
-        .filter(|name| !built.contains(*name))
-        .cloned()
-        .collect();
+    let unbuilt: BTreeSet<String> = members.difference(&built).cloned().collect();
     let target = fs::canonicalize(&graph.metadata.target_directory)
         .unwrap_or_else(|_| graph.metadata.target_directory.clone());
     let mut outside = BTreeSet::new();
-    for (name, dep_info) in dep_infos {
-        let text = fs::read_to_string(&dep_info)
+    for (name, dep_info) in &dep_infos {
+        let text = fs::read_to_string(dep_info)
             .map_err(|error| format!("{}: {error}", dep_info.display()))?;
-        let own = &directories[&name];
+        let own = &directories[name];
         for path in dep_info_paths(&text) {
             let path = graph.root.join(path);
             // Symlinks resolve: a file is where it really is.
             let real = fs::canonicalize(&path).unwrap_or(path);
-            if real == dep_info {
+            if real == *dep_info {
                 continue;
             }
             // A member's own file is one inside its directory and outside
@@ -468,7 +661,7 @@ pub(super) fn loads(root: &Path, graph: &Graph, features: &[String]) -> Result<L
                 continue;
             }
             let shown = match out_dirs
-                .get(&name)
+                .get(name)
                 .into_iter()
                 .flatten()
                 .find_map(|out_dir| real.strip_prefix(out_dir).ok())
@@ -482,13 +675,17 @@ pub(super) fn loads(root: &Path, graph: &Graph, features: &[String]) -> Result<L
             outside.insert((name.clone(), shown));
         }
     }
-    if outside.is_empty() && built.is_empty() {
+    if dep_infos.is_empty() {
         return Err(format!(
             "neutral debt: cargo check compiled no workspace unit; the loads cannot be read:\n{}",
             stderr
         ));
     }
-    Ok(Loads { outside, unbuilt })
+    Ok(Loads {
+        outside,
+        unbuilt,
+        unread,
+    })
 }
 
 #[cfg(test)]
