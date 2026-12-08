@@ -633,6 +633,42 @@ pub(crate) struct ForwardHost<'a> {
     pub(crate) stats: &'a ForwardStats,
 }
 
+/// The host side every executor of one carrier dispatches its forwards
+/// against, owned: the run's dispatcher, compat reporter and forward counts.
+#[derive(Clone)]
+pub(crate) struct SharedForwardHost {
+    pub(crate) dispatcher: Arc<Mutex<SyscallDispatcher>>,
+    pub(crate) reporter: Arc<CompatReporter>,
+    pub(crate) stats: Arc<ForwardStats>,
+}
+
+impl SharedForwardHost {
+    /// A host over `dispatcher`, with a fresh reporter and fresh counts.
+    pub(crate) fn new(dispatcher: Arc<Mutex<SyscallDispatcher>>) -> Self {
+        Self {
+            dispatcher,
+            reporter: Arc::new(CompatReporter::default()),
+            stats: Arc::new(ForwardStats::default()),
+        }
+    }
+
+    pub(crate) fn host(&self) -> ForwardHost<'_> {
+        ForwardHost {
+            dispatcher: &self.dispatcher,
+            reporter: &self.reporter,
+            stats: &self.stats,
+        }
+    }
+}
+
+/// How a carrier run's root ended: its exit status, or the signal that
+/// killed it. Built only from a terminal [`ForwardDisposition`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GuestTerminal {
+    Exited(GuestExitStatus),
+    Signaled(GuestDeathSignal),
+}
+
 /// Park `binding`'s task on `outcome`, keyed on its own lease in
 /// `submission`; see [`block_forward`].
 pub(crate) fn block_bound_forward<S: ForwardSeat, B: ForwardBinding<S>>(
