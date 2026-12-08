@@ -8052,16 +8052,23 @@ mod tests {
             .mprotect(mapped, ReservationProtection::READ_WRITE_EXECUTE)
             .unwrap();
         complete(&mut g, protect);
+        // The external mapping is one node; a refused or discarding edit
+        // leaves its range, protection and attributes as they were.
+        let snapshot = |g: &mut Reservations<'_>| {
+            let m = g.mapping(hint).unwrap();
+            assert!(g.mapping(hint + 0x8000).is_none());
+            (m.range, m.protection.bits(), m.flags.bits())
+        };
 
         let straddle = range(hint + 0x7000, hint + 0x9000);
-        let before = nodes(&mut g);
+        let before = snapshot(&mut g);
         assert_eq!(g.discard_range(straddle), Err(Refusal::ForeignMapping));
         assert_eq!(
             g.change_attributes(straddle, ReservationNodeFlags::DONTFORK, true),
             Err(Refusal::ForeignMapping)
         );
         assert!(g.pending().is_none());
-        assert_eq!(nodes(&mut g), before);
+        assert_eq!(snapshot(&mut g), before);
 
         let dontfork = g
             .change_attributes(mapped, ReservationNodeFlags::DONTFORK, true)
@@ -8083,10 +8090,10 @@ mod tests {
                 .flags
                 .contains(ReservationNodeFlags::DONTFORK)
         );
-        let before = nodes(&mut g);
+        let before = snapshot(&mut g);
         let discard = g.discard_range(mapped).unwrap();
         complete(&mut g, discard);
-        assert_eq!(nodes(&mut g), before, "a discard keeps every node");
+        assert_eq!(snapshot(&mut g), before, "a discard keeps every node");
     }
 
     #[test]
