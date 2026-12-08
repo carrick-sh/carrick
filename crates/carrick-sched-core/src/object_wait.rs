@@ -6599,6 +6599,106 @@ mod host_tests {
         );
     }
 
+    /// #3759 negative witness, the model's `RetireIgnoresServicePark`: the
+    /// terminal release refuses to take an unlinked metadata receipt while
+    /// the record's service is parked by its link. The owner's slot is
+    /// settled only after its service ends, so the record requeues with its
+    /// service park and the owner's receipt both intact. Without the
+    /// `service_parked()` refusal in `take_terminal_replay_operation`, the
+    /// take consumes the receipt and the service park's custody still
+    /// requeues the record, now with no receipt for its owner's replay.
+    #[test]
+    fn terminal_release_keeps_a_service_parked_owners_metadata_receipt() {
+        let zone = fixture(true);
+        let record = allocate(&zone, 145);
+        let record_ref = zone.record_ref(record);
+        let metadata = ObjectWaitKey::address_space(0, 17).unwrap();
+        let service = ObjectWaitKey::native_service(record_ref).unwrap();
+        for key in [metadata, service] {
+            zone.bind_object_wait(key, &SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        }
+        let notify_key = |key| {
+            let queue = zone
+                .object_wait(key, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            let mut effects = crate::WakeEffects::default();
+            assert_eq!(queue.notify_object(SLOT, &mut effects).unwrap().queued, 1);
+        };
+        // The owner parks with the contended-fault metadata receipt and is
+        // woken: the receipt is unlinked and stays installed for its replay.
+        {
+            let queue = zone
+                .object_wait(metadata, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park(
+                    queue.snapshot(),
+                    record,
+                    OperationToken::metadata_request(0x8000_0000_0000_0011).unwrap(),
+                )
+                .unwrap();
+        }
+        notify_key(metadata);
+        assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(record));
+        // Its service parks by its link alone over that receipt, is woken and
+        // switched in; nothing cancels the record.
+        {
+            let queue = zone
+                .object_wait(service, &SpinForever, &|owned| {
+                    let _ = owned.into_parts();
+                })
+                .unwrap();
+            queue
+                .park_service_rechecked(
+                    queue.snapshot(),
+                    record,
+                    SERVICE_SEQUENCE,
+                    0,
+                    OwnerEntry::Syscall,
+                    || true,
+                )
+                .unwrap();
+        }
+        notify_key(service);
+        let Claim::Queued { slot, .. } = zone.record(record).claim() else {
+            panic!("the woken service is queued");
+        };
+        assert_eq!(zone.switch_in(slot, &OwedPasses::new()), Some(record));
+        assert!(zone.record(record).service_parked());
+        assert!(!zone.record(record).is_cancelled());
+        assert_eq!(
+            zone.record(record).object_operation_kind(),
+            Some(OperationKind::Metadata)
+        );
+        let receipt = zone.record(record).object.operation.load(Ordering::Acquire);
+
+        assert_eq!(
+            zone.release_current_with(slot, record, &SpinForever, || true, &OwedPasses::new()),
+            Some(CurrentRelease::Requeued),
+            "the service park's custody requeues the record"
+        );
+        assert!(
+            zone.record(record).service_parked(),
+            "the service park survives the terminal release"
+        );
+        assert_eq!(
+            zone.record(record).object_operation_kind(),
+            Some(OperationKind::Metadata),
+            "a terminal release under a service park must keep the owner's receipt"
+        );
+        assert_eq!(
+            zone.record(record).object.operation.load(Ordering::Acquire),
+            receipt
+        );
+    }
+
     /// The model's `CancelledExecNeverDischarges` and `ErrorDropsObligation`:
     /// dropping a resumed service's obligation is a broken invariant in
     /// every build, not a debug check.
