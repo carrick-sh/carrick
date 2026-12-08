@@ -667,14 +667,14 @@ fn committed_child_weak_pin_venue_drops_carrier_without_reclaim_and_releases_on_
     );
 }
 
-const CARRIER: NonZeroU64 = NonZeroU64::new(7).unwrap();
+pub(super) const CARRIER: NonZeroU64 = NonZeroU64::new(7).unwrap();
 const PARENT_MM: u64 = 301;
 
-fn page(addr: u64) -> RootGpa {
+pub(super) fn page(addr: u64) -> RootGpa {
     RootGpa::page_aligned(FrameGpa::new(addr)).unwrap()
 }
 
-fn mm(raw: u64) -> ReservationMm {
+pub(super) fn mm(raw: u64) -> ReservationMm {
     ReservationMm::new(raw).unwrap()
 }
 
@@ -770,7 +770,7 @@ pub(super) fn loan<T: ChildAddressTags>(
     stock.loan(&mut NoTableLedger, exec, &mut exchange, |_| true)
 }
 
-fn commit<T: ChildAddressTags>(
+pub(super) fn commit<T: ChildAddressTags>(
     stock: &mut ForkStock<T>,
     exec: GrantExecution,
     loan: ForkStockLoan,
@@ -805,7 +805,7 @@ fn commit<T: ChildAddressTags>(
 }
 
 /// The child's own execution: its root is the loaned child table base.
-fn child_of(loan: ForkStockLoan, task: u64) -> GrantExecution {
+pub(super) fn child_of(loan: ForkStockLoan, task: u64) -> GrantExecution {
     execution(
         task,
         1,
@@ -814,7 +814,7 @@ fn child_of(loan: ForkStockLoan, task: u64) -> GrantExecution {
     )
 }
 
-fn retire<T: ChildAddressTags, C>(
+pub(super) fn retire<T: ChildAddressTags, C>(
     stock: &mut ForkStock<T, C>,
     child: GrantExecution,
 ) -> Result<(), ForkStockServiceError> {
@@ -837,7 +837,7 @@ fn absent(mm: ReservationMm) -> Option<SlotAbsence> {
     SlotAbsence::scan(mm, [])
 }
 
-fn reclaim<T: ChildAddressTags, C>(
+pub(super) fn reclaim<T: ChildAddressTags, C>(
     stock: &mut ForkStock<T, C>,
     safe: impl Fn(ReservationMm) -> bool,
     cleared: &RefCell<Vec<RootGpa>>,
