@@ -196,6 +196,8 @@ mod fork_intent_handoff;
 #[cfg(test)]
 mod host_signal_blocked_root;
 #[cfg(test)]
+mod itimer_real_deadline;
+#[cfg(test)]
 mod itimer_real_expiry;
 #[cfg(test)]
 mod kats;
