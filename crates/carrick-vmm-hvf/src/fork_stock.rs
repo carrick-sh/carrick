@@ -411,6 +411,33 @@ impl ForkStockHostCustody {
         result
     }
 
+    /// A borrowing vfork child's lifecycle-only loan (#3799), qualified
+    /// exactly as [`Self::loan`] qualifies a fork loan's record: cold, with
+    /// its affinity aliases prepared, and published only once lent.
+    pub(crate) fn lend_lifecycle(
+        &mut self,
+        execution: GrantExecution,
+        resolve: impl FnOnce(
+            carrick_el1_abi::ForkLifecycleLoan,
+        ) -> Option<carrick_hal::fork_stock::LifecycleWindow>,
+    ) -> Result<carrick_hal::fork_stock::LentLifecycleGrant, carrick_el1_abi::ForkStockRefusal>
+    {
+        let mut prepared = None;
+        let grant = self.owner.lend_lifecycle(execution, |lifecycle| {
+            prepared =
+                resolve(lifecycle).and_then(|window| window.prepare_affinity_aliases(lifecycle));
+            prepared.is_some()
+        })?;
+        // An accepted loan consumed the successful qualification above.
+        match prepared {
+            Some(prepared) => {
+                prepared.publish();
+                Ok(grant)
+            }
+            None => Err(carrick_el1_abi::ForkStockRefusal::Inventory),
+        }
+    }
+
     pub fn asids(&self) -> &AsidAllocator {
         self.owner.tags()
     }

@@ -1843,7 +1843,8 @@ pub(crate) fn service_native_fork_stock(
         return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
     };
     // SAFETY: complete aligned tag on this stopped CPU's retained stack.
-    let kind = ForkStockKind::decode(unsafe { *tag });
+    let word = unsafe { *tag };
+    let kind = ForkStockKind::decode(word);
     let execution = (requested_cpu == u64::from(cpu.raw()))
         .then(|| stopped_execution(region, cpu, ttbr0))
         .flatten();
@@ -2046,6 +2047,19 @@ pub(crate) fn service_native_fork_stock(
                 }
             }
         }
+        // A borrowing vfork child's lifecycle-only loan (#3799) shares the
+        // venue under its own tags, which `ForkStockKind` never decodes.
+        None if carrick_el1_abi::VforkLifecycleKind::decode(word).is_some() => {
+            let Some(pointer) =
+                abi_stack_ptr::<carrick_el1_abi::VforkLifecycleExchange>(region, cpu, address)
+            else {
+                return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
+            };
+            // SAFETY: the synchronous crossing exclusively retains this
+            // complete aligned record on the stopped CPU's stack.
+            let record = unsafe { &mut *pointer };
+            serve_vfork_lifecycle(custody, execution, record)
+        }
         None => return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]),
     };
     // The settled loan no longer names the parent: a settlement doorbell
@@ -2073,6 +2087,65 @@ pub(crate) fn service_native_fork_stock(
         0,
         0,
     ])
+}
+
+/// Serve a borrowing vfork child's lifecycle-only loan (#3799) on the
+/// stopped execution this carrier authenticated, as the x86 host does: a
+/// lend draws one cold record and one control window and nothing else, and
+/// only an execution on the lender's MM returns a loan. The answer is typed
+/// in the record; false only for a record no answer fits.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn serve_vfork_lifecycle(
+    custody: &Arc<crate::trap::CarrierVmCustody>,
+    execution: Option<carrick_hal::fork_stock::GrantExecution>,
+    record: &mut carrick_el1_abi::VforkLifecycleExchange,
+) -> bool {
+    use carrick_el1_abi::VforkLifecycleKind;
+    let Some(execution) = execution else {
+        record.refuse(ForkStockRefusal::Stale);
+        return false;
+    };
+    let mut stock = custody.fork_stock.lock();
+    match record.kind() {
+        Some(VforkLifecycleKind::Lend) => {
+            if stock.ensure_control_capacity(custody).is_err() {
+                return record.refuse(ForkStockRefusal::Capacity(
+                    carrick_el1_abi::ForkCapacityResource::Control,
+                )) && false;
+            }
+            match stock.lend_lifecycle(execution, |life| lifecycle_window(custody, life)) {
+                Ok(grant) => record.grant(grant.id.raw(), grant.lifecycle, grant.control_base),
+                Err(refusal) => {
+                    report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
+                    record.refuse(refusal) && false
+                }
+            }
+        }
+        Some(VforkLifecycleKind::Return) => {
+            let returned = record
+                .returned_id()
+                .and_then(|raw| stock.owner.lent_lifecycle_id(raw))
+                .ok_or(ForkStockRefusal::Stale)
+                .and_then(|id| {
+                    stock
+                        .owner
+                        .return_lent_lifecycle(id, execution, |life| {
+                            lifecycle_window(custody, life).is_some_and(|window| window.clear(life))
+                        })
+                        .map_err(|error| match error {
+                            carrick_hal::fork_stock::ForkStockServiceError::ExposedDirtyTable => {
+                                ForkStockRefusal::Inventory
+                            }
+                            _ => ForkStockRefusal::Stale,
+                        })
+                });
+            match returned {
+                Ok(()) => record.accept_return(),
+                Err(refusal) => record.refuse(refusal) && false,
+            }
+        }
+        None => false,
+    }
 }
 
 /// Dynamic metadata is explicitly identity-mapped by this module's extent

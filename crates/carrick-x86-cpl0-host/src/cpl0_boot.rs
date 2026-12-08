@@ -1995,6 +1995,46 @@ mod forward_execution_tests {
                 .lifecycle_loan_returns,
             after.lifecycle_loan_returns
         );
+        // With the boot layout's cold records installed, a lend grants one
+        // record and window and draws no table; the lender's own MM (the
+        // borrowing child runs on it) returns it, cleared, exactly once.
+        let records = carrick_hal::fork_stock::lifecycle_slots(
+            METADATA_VA,
+            METADATA_VA + FORK_LIFECYCLE_OFFSET,
+            FORK_LIFECYCLE_SLOTS,
+        )
+        .unwrap();
+        fixture
+            .custody
+            .0
+            .fork_stock
+            .install(
+                Vec::new(),
+                carrick_hal::fork_stock::TableReserve::EMPTY,
+                records.clone(),
+            )
+            .unwrap();
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::lend());
+        assert!(matches!(served, Ok(true)), "lend crossing: {served:?}");
+        let Some(Ok((id, lifecycle, control))) = answer.take_lend() else {
+            panic!("a stocked lend is granted: {answer:?}");
+        };
+        assert!(records.contains(&lifecycle));
+        assert_ne!(control, 0);
+        let stock = &fixture.custody.0.fork_stock;
+        assert_eq!(stock.lent_lifecycles(), 1);
+        assert_eq!(stock.lifecycle_stock().len(), records.len() - 1);
+        assert_eq!(stock.counters().loans, before.loans, "no fork loan");
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id));
+        assert!(matches!(served, Ok(true)), "return crossing: {served:?}");
+        assert_eq!(answer.take_return(id), Some(Ok(())));
+        let stock = &fixture.custody.0.fork_stock;
+        assert_eq!(stock.lent_lifecycles(), 0);
+        assert_eq!(stock.lifecycle_stock().len(), records.len());
+        assert_eq!(stock.counters().lifecycle_loan_returns, 1);
+        // The spent loan can't be returned twice.
+        let (_, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id));
+        assert_eq!(answer.take_return(id), Some(Err(ForkStockRefusal::Stale)));
     }
 
     #[test]
