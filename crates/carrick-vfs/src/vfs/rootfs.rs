@@ -238,11 +238,7 @@ impl RootFsVfs {
                     .filter(|parent| !parent.is_empty())
                     .unwrap_or("/");
                 if let Some((fd, identity)) = resolved_parents.get(parent) {
-                    let leaf = path_obj
-                        .file_name()
-                        .ok_or(LINUX_ENOENT)?
-                        .to_str()
-                        .ok_or(LINUX_EINVAL)?;
+                    let leaf = guest_leaf(path_obj)?;
                     parents.push(crate::vfs::namespace_mutation::AnchoredParent {
                         path: (*path).to_owned(),
                         identity: identity.clone(),
@@ -2229,9 +2225,7 @@ impl RootFsVfs {
 
     pub(crate) fn resolved_parent(&self, path: &str) -> Result<ResolvedParent, VfsError> {
         let path_obj = std::path::Path::new(path);
-        let leaf_os = path_obj.file_name().ok_or(LINUX_ENOENT)?;
-        let leaf_str = leaf_os.to_str().ok_or(LINUX_EINVAL)?;
-        let leaf = CString::new(leaf_str).map_err(|_| LINUX_EINVAL)?;
+        let leaf = CString::new(guest_leaf(path_obj)?).map_err(|_| LINUX_EINVAL)?;
         let parent_path = path_obj.parent().and_then(|p| p.to_str()).unwrap_or("/");
         let parent_path = if parent_path.is_empty() {
             "/"
@@ -2925,6 +2919,17 @@ impl Vfs for RootFsVfs {
     fn name(&self) -> &'static str {
         "rootfs"
     }
+}
+
+/// The leaf a namespace mutation names in its parent: a guest name, never
+/// Carrick's reserved entry ([`crate::fs_backend::path::is_reserved_host_name`]),
+/// which answers `ENOENT` as a missing name does (#3748 round 4).
+fn guest_leaf(path: &std::path::Path) -> Result<&str, VfsError> {
+    let leaf = path.file_name().ok_or(LINUX_ENOENT)?;
+    if crate::fs_backend::path::is_reserved_host_name(leaf) {
+        return Err(LINUX_ENOENT);
+    }
+    leaf.to_str().ok_or(LINUX_EINVAL)
 }
 
 #[cfg(test)]

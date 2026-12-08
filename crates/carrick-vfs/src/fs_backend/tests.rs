@@ -4180,3 +4180,100 @@ fn refused_root_marker_stamp_keeps_the_cohort_reading_guest_metadata() {
         "the sibling reads the chown back"
     );
 }
+
+/// #3748 round 4 (P0-2): the copy-up work directory is outside the guest
+/// namespace at the backend boundary, whatever spelling reaches it. A caller
+/// that forgot the path codec hands the VFS the raw host name; after a
+/// copy-up has made the directory, every production `RootFsVfs` entry point
+/// answers as if it does not exist, the direct name, `..` from a child, a
+/// symlink whose target names it, and every create/rename/link into it, and
+/// nothing in the work directory changes.
+#[test]
+fn copy_up_work_dir_is_refused_at_the_backend_boundary() {
+    use crate::vfs::{RootFsVfs, Vfs as _};
+    let lower = tempfile::tempdir().unwrap();
+    std::fs::create_dir(lower.path().join("tmp")).unwrap();
+    std::fs::write(lower.path().join("a"), b"lower").unwrap();
+    let upper = tempfile::tempdir().unwrap();
+    let backend = HostFsBackend::attach(upper.path(), std::sync::Arc::default()).unwrap();
+    let meta = CopyUpMetadata {
+        mode: 0o644,
+        owner: None,
+        times: None,
+    };
+    backend
+        .create_file_from_rootfs("/a", std::sync::Arc::from(&b"lower"[..]), meta)
+        .unwrap();
+    let work = upper.path().join(host::COPY_UP_WORK_DIR);
+    let snapshot = || -> Vec<PathBuf> {
+        let mut seen = Vec::new();
+        let mut dirs = vec![work.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path.clone());
+                }
+                seen.push(path);
+            }
+        }
+        seen.sort();
+        seen
+    };
+    // A symlink whose host target text names the work directory (only a
+    // caller that skipped the codec can write one).
+    let w = format!("/{}", host::COPY_UP_WORK_DIR);
+    backend.symlink(&w, "/lnk").unwrap();
+    let before = snapshot();
+    assert!(
+        before.iter().any(|p| p.ends_with(".carrick.sweep.lock")),
+        "the copy-up made its work directory: {before:?}"
+    );
+
+    let mut vfs = RootFsVfs::with_rootfs(
+        crate::rootfs::RootFs::from_immutable_host_dir(lower.path()).unwrap(),
+    );
+    vfs.set_overlay(Box::new(backend));
+    let lock = format!("{w}/.carrick.sweep.lock");
+    let up = format!("/tmp/../{}", host::COPY_UP_WORK_DIR);
+    for path in [&w, &lock, &up, &format!("{up}/.carrick.sweep.lock")] {
+        assert!(vfs.lookup(path).is_err(), "lookup {path:?}");
+        assert!(
+            vfs.lookup_nofollow(path).is_err(),
+            "lookup_nofollow {path:?}"
+        );
+        assert!(vfs.real_stat(path, false).is_none(), "real_stat {path:?}");
+    }
+    // A layered readdir of a missing directory lists nothing.
+    let lists_nothing = |path: &str| vfs.readdir(path).map_or(true, |e| e.is_empty());
+    assert!(lists_nothing(&w), "readdir of the work directory");
+    assert!(lists_nothing(&up), "readdir through ..");
+    let probe = format!("{w}/probe");
+    assert!(
+        vfs.create_socket(&probe, 0o755).is_err(),
+        "bind's socket node"
+    );
+    assert!(vfs.mkdir(&probe, 0o755).is_err(), "mkdir");
+    assert!(vfs.symlink("t", &probe).is_err(), "symlink into it");
+    assert!(vfs.link("/a", &probe).is_err(), "link into it");
+    assert!(vfs.rename("/a", &probe).is_err(), "rename into it");
+    assert!(vfs.chmod(&w, 0o777).is_err(), "chmod");
+    assert!(vfs.unlink(&lock).is_err(), "unlink inside it");
+    assert!(vfs.rmdir(&w).is_err(), "rmdir");
+    assert!(vfs.rename(&w, "/stolen").is_err(), "rename out of it");
+    // That link resolves to nothing: the hop is normalized through the same
+    // check.
+    assert!(vfs.lookup("/lnk").is_err(), "follow to the work directory");
+    assert!(
+        vfs.lookup("/lnk/.carrick.sweep.lock").is_err(),
+        "walk through a link to the work directory"
+    );
+    assert!(lists_nothing("/lnk"), "readdir through the link");
+
+    assert_eq!(snapshot(), before, "nothing in the work directory changed");
+    assert!(
+        vfs.lookup("/a").is_ok(),
+        "the copied-up file is still the guest's"
+    );
+    assert_eq!(std::fs::read(upper.path().join("a")).unwrap(), b"lower");
+}
