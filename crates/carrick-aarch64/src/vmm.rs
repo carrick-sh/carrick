@@ -1431,14 +1431,21 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
 
     /// Install task-owned continuation state into the already-live executor
     /// mailbox. This must not allocate a slot or recreate the vCPU.
+    ///
+    /// A non-mailbox backend exports no continuation payload
+    /// ([`Self::task_continuation`]), so a task with none installs as a
+    /// no-op (the soft A64 seat, #3631); a payload it cannot hold is refused.
     fn install_task_continuation_for_executor_switch(
         &mut self,
         _vcpu: &mut Self::Vcpu,
-        _continuation: Option<carrick_hal::threaded::Aarch64SyscallContinuationV1>,
+        continuation: Option<carrick_hal::threaded::Aarch64SyscallContinuationV1>,
     ) -> Result<(), TrapError> {
-        Err(TrapError::Hypervisor(
-            "aarch64 backend does not support persistent executor mailbox attach".to_owned(),
-        ))
+        match continuation {
+            None => Ok(()),
+            Some(_) => Err(TrapError::Hypervisor(
+                "aarch64 backend does not support persistent executor mailbox attach".to_owned(),
+            )),
+        }
     }
 
     /// Backing-only fixed-size READ into `dst` whose stage-1 translation is `ipa`,
