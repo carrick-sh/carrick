@@ -8140,7 +8140,11 @@ fn a_process_alarm_rides_the_hardware_deadline_and_is_claimed_once() {
     zone.publish_process_alarm(800);
     assert_eq!(zone.hardware_deadline(SLOT), Some(700));
     assert_eq!(zone.hardware_deadline(other), Some(700));
-    assert_eq!(zone.timer_deadline(SLOT), Some(900), "the park keeps its own");
+    assert_eq!(
+        zone.timer_deadline(SLOT),
+        Some(900),
+        "the park keeps its own"
+    );
     let expire = |slot, now| {
         zone.expire_timer(
             slot,
@@ -8159,7 +8163,11 @@ fn a_process_alarm_rides_the_hardware_deadline_and_is_claimed_once() {
     // The first expiry at the due tick claims it; a second vCPU's does not.
     assert_eq!(expire(other, 700), Ok(false));
     assert!(zone.process_alarm_pending());
-    assert_eq!(zone.hardware_deadline(other), None, "claimed: off the deadline");
+    assert_eq!(
+        zone.hardware_deadline(other),
+        None,
+        "claimed: off the deadline"
+    );
     assert_eq!(zone.hardware_deadline(SLOT), Some(900));
     assert_eq!(expire(SLOT, 750), Ok(false));
     assert!(zone.take_process_alarm(), "one drain takes it");

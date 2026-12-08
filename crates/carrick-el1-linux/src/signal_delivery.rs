@@ -266,7 +266,10 @@ impl ReturnWork {
             )
             .with_if(Self::IN_ZONE_SIGNAL, control.has_in_zone_standard_signal())
             // A claimed process alarm (#3821) is drained with the ingress.
-            .with_if(Self::INGRESS, !ingress_empty || zone.process_alarm_pending())
+            .with_if(
+                Self::INGRESS,
+                !ingress_empty || zone.process_alarm_pending(),
+            )
             .with_if(Self::UNREGISTERED, record.is_none())
     }
 }
