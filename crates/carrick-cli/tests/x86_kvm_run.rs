@@ -2998,7 +2998,7 @@ fn mounted_static_x86_host_file_reads_into_fresh_maps_beside_a_vfork() {
 /// its own row below, ignored with that reason until #3778 lands; this row
 /// defers to it there instead of running a witness that row owns.
 #[test]
-fn mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status() {
+fn mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status_on_kvm() {
     if using_soft_vcpu() || skip_without_kvm() {
         return;
     }
@@ -3006,7 +3006,7 @@ fn mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status() {
 }
 
 /// The soft x86 half of
-/// [`mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status`]:
+/// [`mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status_on_kvm`]:
 /// the same witness under `CARRICK_VCPU=soft`. Remove the ignore in #3778's
 /// fix.
 #[test]
