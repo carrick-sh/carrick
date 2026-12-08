@@ -2824,6 +2824,76 @@ fn mounted_static_x86_thread_vfork_exec_matches_native() {
     threads_vfork_exec_matches_native(&["-DWORKERS=0"], "thread-vfork-exec");
 }
 
+/// #3799: run `x86_vfork_shares_mm.c` built with `flags` and require the
+/// native answer (`ok=8`, exit 7). The vfork child stores a distinct
+/// high-bit word per round into the parent's memory before it leaves; Linux
+/// shares the MM, so the parent sees the store when its clone returns. On
+/// main the child is a copy-on-write fork, so the store is hidden (exit 91).
+fn vfork_shares_mm_matches_native(flags: &[&str], run_id: &str) {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join(run_id);
+    let mut all = vec![
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-O1",
+    ];
+    all.extend_from_slice(flags);
+    compile_assembly_with_flags("x86_vfork_shares_mm.c", &elf, &all);
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native vfork-shares-mm oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"ok=8\n", "native oracle");
+
+    let guest = run_mounted_binary(&elf, run_id, false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "91 the child's store was not visible when the clone returned (a \
+         copy-on-write child), 92 the store after a failed exec was not \
+         visible (the parent ran before the child left), 93 a wrong wait \
+         status, 94 a failed clone, 95 the sibling never ran during a vfork, \
+         96 the sibling did not start. Stdout: {} Stderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
+/// #3799: the vfork child's store before `_exit` is the parent's.
+#[test]
+#[ignore = "red until vfork shares the parent MM; see #3799"]
+fn mounted_static_x86_vfork_child_store_is_visible_to_its_parent() {
+    vfork_shares_mm_matches_native(&[], "vfork-shares-mm");
+}
+
+/// #3799: a failed exec keeps the parent suspended (the child stores again
+/// after it), and the good exec releases it.
+#[test]
+#[ignore = "red until vfork shares the parent MM; see #3799"]
+fn mounted_static_x86_vfork_parent_stays_suspended_across_a_failed_exec() {
+    vfork_shares_mm_matches_native(&["-DEXEC"], "vfork-shares-mm-exec");
+}
+
+/// #3799: a child SIGKILLed before exec releases its parent, and wait4
+/// reports the kill.
+#[test]
+#[ignore = "red until vfork shares the parent MM; see #3799"]
+fn mounted_static_x86_vfork_child_killed_before_exec_releases_its_parent() {
+    vfork_shares_mm_matches_native(&["-DKILLED"], "vfork-shares-mm-killed");
+}
+
+/// #3799, two live threads: the root vforks while a sibling thread runs, and
+/// the sibling keeps running while the vfork parent is suspended.
+#[test]
+#[ignore = "red until vfork shares the parent MM; see #3799"]
+fn mounted_static_x86_vfork_beside_a_running_sibling_shares_the_mm() {
+    vfork_shares_mm_matches_native(&["-DSIBLING", "-DEXEC"], "vfork-shares-mm-sibling");
+}
+
 /// #3680: the vfork/exec fixture on carriers of `cpus` CPUs, set through the
 /// one neutral topology source (`CARRICK_EXPOSED_CPUS`), so the witness does
 /// not depend on the host's CPU count. Every non-boot CPU is an idle peer.
