@@ -61,6 +61,7 @@ vm_free = [
   "carrick-el1-linux::ipc::tests::arm_root_pselect6_over_a_zone_pipe_is_served_in_ring (#3668 ARM production dispatch entry: the root's pselect6 over a ring pipe is served; closed numbers below and above compact backing_capacity, mixed sets, and an ownerless caller keep the host route untouched)",
   "carrick-el1-linux::ipc::tests::zone_only_select_serves_zone_sets_and_leaves_every_other_set_untouched (#3668: a zone-only caller's host, closed, mixed and empty sets leave before any effect; the set owner never hands the carrier its host member)",
   "carrick-el1-linux::ipc::tests::select_checks_closed_fds_above_backing_capacity_within_first_word (#3668 review P0-1: compact tables below 64 slots still check closed fds in [backing_capacity, 64) for EBADF on ZoneOnly, Venue fresh, and Venue accepted-replay entries)",
+  "carrick-el1-abi::{entry_state::layout_manifest,thread_lifecycle::layout_manifest} + carrick-conformance-contract::personality_boundary::tests::order6_lifecycle_has_one_shared_owner (Cut C1 #3737 personality-split move only: entry/thread protocol records moved to carrick-el1-abi with literal layout pins on AArch64 EL1 and x86 CPL0, Linux mm layout constants moved to carrick-abi::mm, and SyscallFrame moved to carrick-personality-api; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
 ]
 
 embed = [

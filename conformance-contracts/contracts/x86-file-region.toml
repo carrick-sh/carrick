@@ -121,6 +121,7 @@ vm_free = [
   "carrick-el1-abi::tests::layout_hash_changes_when_any_fact_changes",
   "carrick-el1-linux::file_table::tests::{stdio_is_admitted_once_and_shared_by_reference,stdout_replaced_by_a_ring_pipe_stays_gone_across_fork,fresh_table_cannot_resurrect_terminal_stdio,rename_moves_only_an_unstarted_tables_descriptors} (#2820: one stdio admission per zone, shared by reference; a stdio number a table lost stays lost across fork)",
   "carrick-x86-cpl0-host::cpl0_boot::stdio::tests::{release_presents_the_admitted_description_once,boot_tables_share_one_admission_and_rename_before_running} (#2820: the carrier accepts only the exact admitted stdio description, once)",
+  "carrick-el1-abi::{entry_state::layout_manifest,thread_lifecycle::layout_manifest} + carrick-conformance-contract::personality_boundary::tests::order6_lifecycle_has_one_shared_owner (Cut C1 #3737 personality-split move only: entry/thread protocol records moved to carrick-el1-abi with literal layout pins on AArch64 EL1 and x86 CPL0, Linux mm layout constants moved to carrick-abi::mm, and SyscallFrame moved to carrick-personality-api; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
 ]
 
 [bindings.unresolved]

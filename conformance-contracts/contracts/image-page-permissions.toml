@@ -71,6 +71,7 @@ vm_free = [
   "carrick-el1-abi::image_layout_tests::enlarged_image_and_shared_arm_x86_regions_do_not_overlap",
   "carrick-mem::memory::stage1_tests::enlarged_el1_image_and_metadata_are_disjoint_from_guest_ram (owner-approved 2 MiB image reservation: shared ARM/CPL0 control, stack and metadata non-overlap plus ARM guest-RAM boundary permissions; existing semantic and runtime bindings remain required)",
   "carrick-aarch64::sparse_materialization::tests::{anonymous_first_touch_never_allocates_a_block_of_padding,file_view_layout_is_one_host_mapping_with_semantic_delta}",
+  "carrick-el1-abi::{entry_state::layout_manifest,thread_lifecycle::layout_manifest} + carrick-conformance-contract::personality_boundary::tests::order6_lifecycle_has_one_shared_owner (Cut C1 #3737 personality-split move only: entry/thread protocol records moved to carrick-el1-abi with literal layout pins on AArch64 EL1 and x86 CPL0, Linux mm layout constants moved to carrick-abi::mm, and SyscallFrame moved to carrick-personality-api; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
 ]
 embed = [
   "carrick-conformance-next::probes_shard_1::generic_probe_shard_1",

@@ -95,6 +95,7 @@ vm_free = [
   "carrick-el1-abi::tests::layout_hash_changes_when_any_fact_changes",
   "carrick-sched-core::edit_admission_closure::{editor_admission_classifies_closure_apart_from_a_counted_pause,source_free_admission_classifies_closure_apart_from_a_counted_pause} (#2986: a closed space refuses a stage-1 editor as Closed; only a counted pause of an open space is a gate wait)",
   "carrick-el1::memory::tests::delegated::two_isa_anonymous_edit_takes_the_editor_before_the_root (#3225: the root is taken under the admitted editor's own key and index, both ISAs)",
+  "carrick-el1-abi::{entry_state::layout_manifest,thread_lifecycle::layout_manifest} + carrick-conformance-contract::personality_boundary::tests::order6_lifecycle_has_one_shared_owner (Cut C1 #3737 personality-split move only: entry/thread protocol records moved to carrick-el1-abi with literal layout pins on AArch64 EL1 and x86 CPL0, Linux mm layout constants moved to carrick-abi::mm, and SyscallFrame moved to carrick-personality-api; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
 ]
 
 [bindings.unresolved]

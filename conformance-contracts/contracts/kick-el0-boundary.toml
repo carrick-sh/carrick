@@ -36,6 +36,7 @@ vm_free = [
   "carrick-vmm-hvf::gic::tests::run_to_exit_withdraws_an_in_loop_kick_on_every_surfaced_exit",
   "carrick-vmm-hvf::trap::virtual_irq_line_tests::kick_irq_asserts_the_sdk_irq_line",
   "carrick-el1-abi::refusal_census_tests::refusal_snapshot_preserves_caller_populations_without_changing_service_counts",
+  "carrick-el1-abi::{entry_state::layout_manifest,thread_lifecycle::layout_manifest} + carrick-conformance-contract::personality_boundary::tests::order6_lifecycle_has_one_shared_owner (Cut C1 #3737 personality-split move only: entry/thread protocol records moved to carrick-el1-abi with literal layout pins on AArch64 EL1 and x86 CPL0, Linux mm layout constants moved to carrick-abi::mm, and SyscallFrame moved to carrick-personality-api; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
 ]
 embed = [
   "carrick-embed::pt_pause_drain_pressure",
