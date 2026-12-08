@@ -963,7 +963,19 @@ test-soft-x86 *ARGS:
         [ -n "$selection" ] || continue
         {{_admit}} {{_cargo}} test --release --locked --no-fail-fast $selection "$@" </dev/null || red+=("$selection")
     done <<< "$selections"
-    {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" -- --skip serial_host </dev/null || red+=("x86_kvm_run")
+    # Skip the KVM-only exit_group-beside-readers row under CARRICK_VCPU=soft so
+    # it never reports a trivial `ok` alongside its ignored `#3778` soft twin
+    # (`..._on_soft_x86`). Because the KVM name is a prefix of the twin's name,
+    # libtest needs `--exact`; enumerate `serial_host` rows explicitly so they
+    # stay skipped in the parallel pass under `--exact`.
+    serial_listing="$({{_admit}} {{_cargo}} test --release --locked -p carrick-cli {{_platform_features}} --test x86_kvm_run -- serial_host --list </dev/null)"
+    serial_skips=()
+    while IFS= read -r line; do
+        if [[ "$line" == *': test' ]]; then
+            serial_skips+=(--skip "${line%: test}")
+        fi
+    done <<< "$serial_listing"
+    {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" -- --exact "${serial_skips[@]+"${serial_skips[@]}"}" --skip mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status </dev/null || red+=("x86_kvm_run")
     env RUST_TEST_THREADS=1 {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" serial_host </dev/null || red+=("x86_kvm_run (serial_host)")
     if [ "${#red[@]}" -ne 0 ]; then
         printf 'test-soft-x86: red soft-x86 selection: %s\n' "${red[@]}" >&2
