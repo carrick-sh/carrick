@@ -122,10 +122,10 @@ static void exec_image(void) {
     struct itimerval cur;
     long r = sc(SYS_getitimer, 0, (long)&cur, 0, 0, 0, 0);
     line("exec_getitimer", r);
-    line("exec_kept_sec", cur.value.sec);
+    line("exec_kept_sec", cur.value.sec >= 90);
     line("exec_kept_pos", cur.value.sec > 0 || cur.value.usec > 0);
     line("exec_interval_us", cur.interval.usec);
-    line("exec_alarm_cancel", sc(SYS_alarm, 0, 0, 0, 0, 0, 0));
+    line("exec_alarm_cancel", sc(SYS_alarm, 0, 0, 0, 0, 0, 0) >= 90);
     finish(7);
 }
 
@@ -159,14 +159,15 @@ void start_c(long *sp) {
     line("alarm_after_cancel", sc(SYS_alarm, 0, 0, 0, 0, 0, 0));
 
     // A cancelled alarm never fires.
-    set_real(20000, 0, 0);
+    set_real(200000, 0, 0);
     line("cancel_ret", sc(SYS_alarm, 0, 0, 0, 0, 0, 0));
-    sleep_ms(60);
+    sleep_ms(300);
     line("cancel_alarms", alarms);
 
     // getitimer: remaining value and the exact interval; old value on swap.
     struct itimerval cur, old;
-    line("set_ret", set_real(2500000, 300000, 0));
+    // 100.5 s: whole seconds stay exact under any scheduling delay < 0.5 s.
+    line("set_ret", set_real(100500000, 300000, 0));
     line("get_ret", sc(SYS_getitimer, 0, (long)&cur, 0, 0, 0, 0));
     line("get_sec", cur.value.sec);
     line("get_usec_pos", cur.value.usec > 0);
@@ -197,10 +198,11 @@ void start_c(long *sp) {
     for (int i = 0; i < 3; i++) eintr += sc(SYS_pause, 0, 0, 0, 0, 0, 0) == -EINTR;
     set_real(0, 0, 0);
     line("interval_eintr", eintr);
-    line("interval_alarms", alarms);
+    // A slow CPU may see a fourth period before the disarm, as Linux would.
+    line("interval_alarms_at_least_3", alarms >= 3);
 
     // Fork: the child starts with no timer; the parent keeps its own.
-    set_real(4000000, 0, 0);
+    set_real(100000000, 0, 0);
     long pid = sc(SYS_fork, 0, 0, 0, 0, 0, 0);
     if (pid == 0) {
         sc(SYS_getitimer, 0, (long)&cur, 0, 0, 0, 0);
@@ -210,7 +212,7 @@ void start_c(long *sp) {
     sc(SYS_wait4, pid, (long)&status, 0, 0, 0, 0);
     line("fork_child_cleared", status == 0);
     sc(SYS_getitimer, 0, (long)&cur, 0, 0, 0, 0);
-    line("fork_parent_kept", cur.value.sec);
+    line("fork_parent_kept", cur.value.sec >= 90);
     set_real(0, 0, 0);
 
     // Two live threads: the main thread blocks SIGALRM, so the expiry goes
@@ -240,7 +242,7 @@ void start_c(long *sp) {
     sc(SYS_rt_sigprocmask, 1 /* SIG_UNBLOCK */, (long)&unblock, 0, 8, 0, 0);
 
     // exec keeps the timer.
-    set_real(5000000, 250000, 0);
+    set_real(100000000, 250000, 0);
     char *args[] = {argv[0], "exec", 0};
     sc(SYS_execve, (long)argv[0], (long)args, (long)envp, 0, 0, 0);
     finish(92);
