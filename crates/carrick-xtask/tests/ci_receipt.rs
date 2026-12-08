@@ -9,7 +9,7 @@ use carrick_xtask::accept::{
 use carrick_xtask::ci_receipt::{
     Baseline, Lane, RETIRED_TESTS_PATH, artifact_name, baseline_decision, diff, diff_trees,
     diff_with_retired, failure_keys, load_retired_tests, newest_receipt, parse_retired_tests,
-    pick_candidate, tree_has_test, trusted_baseline_run,
+    pick_candidate, tree_has_macro_tests, tree_has_test, trusted_baseline_run,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1777,6 +1777,100 @@ fn retirement_refuses_macro_generated_tests_anywhere_in_candidate_crate() {
         error.contains("still exists in candidate source"),
         "{error}"
     );
+}
+
+#[test]
+fn retirement_macro_fallback_matches_whole_identifier_tokens_only() {
+    let generator = "macro_rules! binding { ($name:ident) => { #[test] fn $name() {} }; }";
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let cand = dir.path().join("cand");
+    write_source(&base, "crates/example/src/lib.rs", generator);
+    write_source(&base, "crates/example/tests/suite.rs", "#[test] fn foo() {}");
+
+    // Surviving `foo_on_kvm` must not block retiring `foo` even when the crate
+    // has an opaque item-macro generator (#3802).
+    write_source(
+        &cand,
+        "crates/example/src/lib.rs",
+        &format!("{generator} binding!(foo_on_kvm_macro);"),
+    );
+    write_source(
+        &cand,
+        "crates/example/tests/suite.rs",
+        "#[test] fn foo_on_kvm() {}",
+    );
+    let accepted = diff_with_retired(
+        &cpl0_receipt(&["suite::foo"], &[]),
+        &cpl0_receipt(&["suite::foo_on_kvm"], &[]),
+        &[retirement("suite::foo", Some("suite::foo_on_kvm"))],
+        &base,
+        &cand,
+    )
+    .expect("retired `foo` must not match surviving `foo_on_kvm`");
+    assert!(accepted.new.is_empty(), "{accepted:?}");
+    assert!(accepted.warnings.is_empty(), "{accepted:?}");
+    assert_eq!(accepted.retired, vec!["suite::foo"]);
+    assert!(!tree_has_test(&cand, "suite", "foo").unwrap());
+    assert!(tree_has_test(&cand, "suite", "foo_on_kvm").unwrap());
+    let macro_hits =
+        tree_has_macro_tests(&cand, &[("suite", "foo"), ("suite", "foo_on_kvm")]).unwrap();
+    assert!(!macro_hits.contains(&("suite".into(), "foo".into())));
+    assert!(macro_hits.contains(&("suite".into(), "foo_on_kvm".into())));
+
+    // Leading and trailing identifier characters ([A-Za-z0-9_]) must each
+    // prevent a fallback match in both `tree_has_test` and `tree_has_macro_tests`.
+    for non_exact in ["foo_on_kvm", "foo9", "fooa", "prefix_foo", "afoo", "x1foo"] {
+        let non_exact_tree = dir.path().join(format!("non-exact-{non_exact}"));
+        write_source(
+            &non_exact_tree,
+            "crates/example/src/lib.rs",
+            &format!("{generator} binding!({non_exact});"),
+        );
+        write_source(&non_exact_tree, "crates/example/tests/suite.rs", "");
+        assert!(
+            !tree_has_test(&non_exact_tree, "suite", "foo").unwrap(),
+            "unexpected match against {non_exact}"
+        );
+        let hits = tree_has_macro_tests(&non_exact_tree, &[("suite", "foo")]).unwrap();
+        assert!(
+            hits.is_empty(),
+            "tree_has_macro_tests matched {non_exact}: {hits:?}"
+        );
+    }
+
+    // Positive case: a surviving exact `foo` (even after a rejected `foo_on_kvm`
+    // prefix match) is still refused.
+    let cand_exact = dir.path().join("cand-exact");
+    write_source(
+        &cand_exact,
+        "crates/example/src/lib.rs",
+        &format!("{generator} binding!(foo_on_kvm); binding!(foo);"),
+    );
+    write_source(
+        &cand_exact,
+        "crates/example/tests/suite.rs",
+        "#[test] fn foo_on_kvm() {}",
+    );
+    let refused = diff_with_retired(
+        &cpl0_receipt(&["suite::foo"], &[]),
+        &cpl0_receipt(&["suite::foo_on_kvm"], &[]),
+        &[retirement("suite::foo", Some("suite::foo_on_kvm"))],
+        &base,
+        &cand_exact,
+    )
+    .expect_err("surviving exact `foo` must still be refused");
+    assert!(
+        refused
+            .to_string()
+            .contains("still exists in candidate source"),
+        "{refused}"
+    );
+    assert!(tree_has_test(&cand_exact, "suite", "foo").unwrap());
+    let exact_hits =
+        tree_has_macro_tests(&cand_exact, &[("suite", "foo"), ("suite", "foo_on_kvm")]).unwrap();
+    assert!(exact_hits.contains(&("suite".into(), "foo".into())));
+    assert!(exact_hits.contains(&("suite".into(), "foo_on_kvm".into())));
 }
 
 #[test]
