@@ -34,7 +34,7 @@ use crate::host_mapping::{HostMappingKind, OwnedHostMapping};
 use carrick_core_abi::NativeRootExit;
 use carrick_el1_abi::{
     EL1_DYNAMIC_METADATA_BASE, EL1_DYNAMIC_METADATA_EXTENT_SIZE, EL1_DYNAMIC_METADATA_SIZE,
-    ForkStockExchange, ForkStockKind, ForkStockRefusal, ForkStockSettlement, GRANT_OP_FORK_STOCK,
+    ForkStockExchange, ForkStockRefusal, ForkStockSettlement, GRANT_OP_FORK_STOCK,
     GRANT_OP_ROOT_EXIT, METADATA_GRANT_ERR_ALIGNMENT, METADATA_GRANT_ERR_DENIED,
     METADATA_GRANT_ERR_INVALID, METADATA_GRANT_ERR_NOT_FOUND, METADATA_GRANT_OP_ALLOC,
     METADATA_GRANT_OP_FREE, METADATA_GRANT_SUCCESS,
@@ -1835,258 +1835,363 @@ pub(crate) fn service_native_fork_stock(
     ttbr0: u64,
     region: RetainedAbiRegion<'_>,
 ) -> Result<[u64; 4], TrapError> {
-    use crate::fork_stock::ForkStockHostCustody;
     if !request_has_live_vm(custody, generation) {
         return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     }
-    let Some(tag) = abi_stack_ptr::<u64>(region, cpu, address) else {
-        return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
+    let mut crossing = HvfForkStockCrossing {
+        custody,
+        cpu,
+        address,
+        requested_cpu,
+        ttbr0,
+        region,
     };
-    // SAFETY: complete aligned tag on this stopped CPU's retained stack.
-    let word = unsafe { *tag };
-    let kind = ForkStockKind::decode(word);
-    let execution = (requested_cpu == u64::from(cpu.raw()))
-        .then(|| stopped_execution(region, cpu, ttbr0))
-        .flatten();
-    let reply = match kind {
-        Some(ForkStockKind::Loan) => {
-            let Some(pointer) = abi_stack_ptr::<ForkStockExchange>(region, cpu, address) else {
-                return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
-            };
-            // SAFETY: the synchronous crossing exclusively retains this complete wire record.
-            let exchange = unsafe { &mut *pointer };
-            let Some(execution) = execution else {
+    let reply = carrick_hal::fork_stock::crossing::serve_fork_stock_crossing(&mut crossing)?;
+    Ok([reply.0, 0, 0, 0])
+}
+
+/// The X0 answer of one HVF fork-stock crossing.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct HvfForkStockReply(u64);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl HvfForkStockReply {
+    const SUCCESS: Self = Self(METADATA_GRANT_SUCCESS);
+    const DENIED: Self = Self(METADATA_GRANT_ERR_DENIED);
+    const INVALID: Self = Self(METADATA_GRANT_ERR_INVALID);
+
+    fn answered(accepted: bool) -> Self {
+        if accepted {
+            Self::SUCCESS
+        } else {
+            Self::DENIED
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl carrick_hal::fork_stock::crossing::ForkStockServed for HvfForkStockReply {
+    fn settled(&self) -> bool {
+        self.0 == METADATA_GRANT_SUCCESS
+    }
+}
+
+/// HVF's memory mechanics for the shared fork-stock crossing (#3675 slice
+/// 2a): records live on the stopped CPU's retained ABI stack, and custody
+/// is the carrier VM's stage 2, frame pool and fork stock.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct HvfForkStockCrossing<'a> {
+    custody: &'a Arc<crate::trap::CarrierVmCustody>,
+    cpu: carrick_guest_arch::CpuId,
+    address: carrick_guest_arch::KernelVa,
+    requested_cpu: u64,
+    ttbr0: u64,
+    region: RetainedAbiRegion<'a>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl<'a> HvfForkStockCrossing<'a> {
+    /// The crossing's complete record of type `T`, exclusively retained on
+    /// the stopped CPU's stack for the synchronous crossing.
+    fn record<T>(&self) -> Option<&'a mut T> {
+        let pointer = abi_stack_ptr::<T>(self.region, self.cpu, self.address)?;
+        // SAFETY: the synchronous crossing exclusively retains this complete
+        // aligned wire record on the stopped CPU's stack.
+        Some(unsafe { &mut *pointer })
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossing<'_> {
+    type Error = TrapError;
+    type Served = HvfForkStockReply;
+
+    fn execution(&mut self) -> Result<Option<carrick_hal::fork_stock::GrantExecution>, TrapError> {
+        Ok((self.requested_cpu == u64::from(self.cpu.raw()))
+            .then(|| stopped_execution(self.region, self.cpu, self.ttbr0))
+            .flatten())
+    }
+
+    fn tag(&mut self) -> Result<Option<u64>, TrapError> {
+        Ok(self.record::<u64>().map(|tag| *tag))
+    }
+
+    fn unrouted(&mut self, _: Option<u64>) -> Result<HvfForkStockReply, TrapError> {
+        Ok(HvfForkStockReply::INVALID)
+    }
+
+    fn unauthenticated(
+        &mut self,
+        route: carrick_hal::fork_stock::crossing::ForkStockRoute,
+    ) -> Result<HvfForkStockReply, TrapError> {
+        use carrick_hal::fork_stock::crossing::ForkStockRoute;
+        match route {
+            ForkStockRoute::Loan => {
+                let Some(exchange) = self.record::<ForkStockExchange>() else {
+                    return Ok(HvfForkStockReply::INVALID);
+                };
                 report_stock_refusal(
                     exchange.request().map(|r| (r.binding, r.context)),
                     None,
                     "NoLiveExecution",
                 );
                 exchange.refuse(ForkStockRefusal::Stale);
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-            };
-            let mut stock = custody.fork_stock.lock();
-            let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-            let Some(active) = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
-            else {
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-            };
-            let Some((_, zone)) = stopped_records(region, cpu) else {
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-            };
-            if reclaim_fork_stock(
-                custody,
-                &mut stock,
-                &mut ledger,
-                region,
-                zone,
-                active.into(),
-            )
-            .is_err()
-            {
-                exchange.refuse(ForkStockRefusal::Inventory);
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
             }
-            if stock.ensure_control_capacity(custody).is_err() {
-                // Counted and named like every capacity refusal (#3012).
-                let _ = stock.owner.refuse_capacity(
-                    exchange,
-                    carrick_el1_abi::ForkCapacityResource::Control,
-                    execution.cpu,
-                );
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-            }
-            let result = stock.loan(&mut ledger, execution, exchange, |life| {
-                lifecycle_window(custody, life)
-            });
-            if let Err(refusal) = result {
-                report_stock_refusal(
-                    exchange.request().map(|r| (r.binding, r.context)),
-                    Some(execution),
-                    &format!("{refusal:?}"),
-                );
-            }
-            result.is_ok()
-        }
-        Some(ForkStockKind::Descriptor) => {
-            let Some(pointer) =
-                abi_stack_ptr::<carrick_el1_abi::NativeDescriptorSettlement>(region, cpu, address)
-            else {
-                return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
-            };
-            // SAFETY: the synchronous crossing exclusively retains this
-            // complete aligned settlement record on the stopped CPU stack.
-            let settlement = unsafe { &mut *pointer };
-            let Some(execution) = execution else {
+            ForkStockRoute::Descriptor => {
+                let Some(settlement) = self.record::<carrick_el1_abi::NativeDescriptorSettlement>()
+                else {
+                    return Ok(HvfForkStockReply::INVALID);
+                };
                 settlement.refuse();
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-            };
-            native_service::settle_native_descriptor_reply(custody, region, execution, settlement)?
-        }
-        Some(ForkStockKind::Reserve | ForkStockKind::Commit | ForkStockKind::Abort) => {
-            let Some(pointer) = abi_stack_ptr::<ForkStockSettlement>(region, cpu, address) else {
-                return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
-            };
-            // SAFETY: the same full stack-record custody as the loan.
-            let settlement = unsafe { &mut *pointer };
-            let Some(execution) = execution else {
-                if kind == Some(ForkStockKind::Reserve) {
+            }
+            ForkStockRoute::Reserve | ForkStockRoute::Settle(_) => {
+                let Some(settlement) = self.record::<ForkStockSettlement>() else {
+                    return Ok(HvfForkStockReply::INVALID);
+                };
+                if route == ForkStockRoute::Reserve {
                     report_stock_refusal(None, None, "Reserve: NoLiveExecution");
                 }
                 settlement.refuse(ForkStockRefusal::Stale);
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-            };
-            // The parent's authority, read before the fork stock is locked:
-            // the one dispatch takes that lock itself (#2976). Only a root
-            // parent has host task state; a native child parent's bytes are
-            // the fork stock's own inherited backing.
-            let parent_root_state = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
-                .and_then(|mm| match custody.mm_authority(mm) {
-                    crate::trap::MmAuthority::Root(state) => Some(state),
-                    _ => None,
-                });
-            let mut stock = custody.fork_stock.lock();
-            if kind == Some(ForkStockKind::Reserve) {
-                // Capture the parent's source receipts before reserve mutably
-                // borrows stock: everything its custody holds, including the
-                // sources it acquired after birth (an exec image, a native
-                // private file mapping), not only the rows its own fork
-                // inherited.
-                let mut inherited = stock
-                    .owner
-                    .pending(execution)
-                    .and_then(|pending| {
-                        stock
-                            .owner
-                            .child_custody(pending.loan.request.operation, execution.context.root)
-                    })
-                    .map(crate::fork_stock::NativeChildPhysical::fork_sources)
-                    .unwrap_or_default();
-                if let Some(executable) = stock.root_executable(execution)
-                    && inherited.executable().is_none()
-                {
-                    inherited.bind_executable(Arc::clone(executable));
-                }
-                let executable = inherited.executable();
-                let result = stock.owner.reserve_custody(
-                    execution,
-                    settlement,
-                    |pages| {
-                        pages.iter().all(|page| {
-                            ForkStockHostCustody::physical_ptr::<[u8; 4096]>(
-                                custody,
-                                page.address(),
-                            )
-                            .is_ok()
-                        })
-                    },
-                    |pages| ForkStockHostCustody::tables_clean(custody, pages),
-                    |request, address, count| {
-                        retain_fork_custody_rows(
-                            custody,
-                            region,
-                            execution.context,
-                            request,
-                            address,
-                            count,
-                            ForkParentSources {
-                                inherited,
-                                root_state: parent_root_state.clone(),
-                            },
-                        )
-                        .map(|rows| {
-                            let mut physical = crate::fork_stock::NativeChildPhysical::new(rows);
-                            if let Some(executable) = executable {
-                                physical.sources.bind_executable(executable);
-                            }
-                            physical
-                        })
-                    },
-                );
-                if let Err(refusal) = &result {
-                    report_stock_refusal(None, Some(execution), &format!("Reserve: {refusal:?}"));
-                }
-                let accepted = result.is_ok();
-                if accepted {
-                    stock.take_root_executable(execution);
-                }
-                accepted
-            } else {
-                let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-                match stock.owner.settle(
-                    &mut ledger,
-                    execution,
-                    settlement,
-                    |pages| {
-                        pages.iter().all(|page| {
-                            ForkStockHostCustody::physical_ptr::<[u8; 4096]>(
-                                custody,
-                                page.address(),
-                            )
-                            .is_ok()
-                        })
-                    },
-                    |pages| ForkStockHostCustody::tables_clean(custody, pages),
-                    |life| lifecycle_window(custody, life).is_some_and(|window| window.clear(life)),
-                ) {
-                    Ok(()) => {
-                        stock.take_root_executable(execution);
-                        true
-                    }
-                    Err(error) => {
-                        settlement.refuse(
-                            if error
-                                == carrick_hal::fork_stock::ForkStockServiceError::StaleExecution
-                            {
-                                ForkStockRefusal::Stale
-                            } else {
-                                ForkStockRefusal::Invalid
-                            },
-                        );
-                        false
-                    }
-                }
+            }
+            ForkStockRoute::Vfork(_) => {
+                let Some(record) = self.record::<carrick_el1_abi::VforkLifecycleExchange>() else {
+                    return Ok(HvfForkStockReply::INVALID);
+                };
+                record.refuse(ForkStockRefusal::Stale);
             }
         }
-        // A borrowing vfork child's lifecycle-only loan (#3799) shares the
-        // venue under its own tags, which `ForkStockKind` never decodes.
-        None if carrick_el1_abi::VforkLifecycleKind::decode(word).is_some() => {
-            let Some(pointer) =
-                abi_stack_ptr::<carrick_el1_abi::VforkLifecycleExchange>(region, cpu, address)
-            else {
-                return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
-            };
-            // SAFETY: the synchronous crossing exclusively retains this
-            // complete aligned record on the stopped CPU's stack.
-            let record = unsafe { &mut *pointer };
-            serve_vfork_lifecycle(custody, execution, record)
-        }
-        None => return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]),
-    };
-    // The settled loan no longer names the parent: a settlement doorbell
-    // refused `ForkLoanPending` waits for exactly this `PendingEdit` release
-    // (#1369 slice 3, L1). Published with the fork stock released.
-    if reply
-        && matches!(kind, Some(ForkStockKind::Commit | ForkStockKind::Abort))
-        && let (Some(execution), Some(zone)) = (execution, carrick_el1_abi::zone_tables())
-        && let Some(parent) = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
-    {
-        return_settlement::publish_space_release(
-            custody,
-            zone,
-            parent,
-            carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit,
-        );
+        Ok(HvfForkStockReply::DENIED)
     }
-    Ok([
-        if reply {
-            METADATA_GRANT_SUCCESS
-        } else {
-            METADATA_GRANT_ERR_DENIED
-        },
-        0,
-        0,
-        0,
-    ])
+
+    fn loan(
+        &mut self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+    ) -> Result<HvfForkStockReply, TrapError> {
+        let custody = self.custody;
+        let region = self.region;
+        let Some(exchange) = self.record::<ForkStockExchange>() else {
+            return Ok(HvfForkStockReply::INVALID);
+        };
+        let mut stock = custody.fork_stock.lock();
+        let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+        let Some(active) = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw()) else {
+            return Ok(HvfForkStockReply::DENIED);
+        };
+        let Some((_, zone)) = stopped_records(region, self.cpu) else {
+            return Ok(HvfForkStockReply::DENIED);
+        };
+        if reclaim_fork_stock(
+            custody,
+            &mut stock,
+            &mut ledger,
+            region,
+            zone,
+            active.into(),
+        )
+        .is_err()
+        {
+            exchange.refuse(ForkStockRefusal::Inventory);
+            return Ok(HvfForkStockReply::DENIED);
+        }
+        if stock.ensure_control_capacity(custody).is_err() {
+            // Counted and named like every capacity refusal (#3012).
+            let _ = stock.owner.refuse_capacity(
+                exchange,
+                carrick_el1_abi::ForkCapacityResource::Control,
+                execution.cpu,
+            );
+            return Ok(HvfForkStockReply::DENIED);
+        }
+        let result = stock.loan(&mut ledger, execution, exchange, |life| {
+            lifecycle_window(custody, life)
+        });
+        if let Err(refusal) = result {
+            report_stock_refusal(
+                exchange.request().map(|r| (r.binding, r.context)),
+                Some(execution),
+                &format!("{refusal:?}"),
+            );
+        }
+        Ok(HvfForkStockReply::answered(result.is_ok()))
+    }
+
+    fn descriptor(
+        &mut self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+    ) -> Result<HvfForkStockReply, TrapError> {
+        let Some(settlement) = self.record::<carrick_el1_abi::NativeDescriptorSettlement>() else {
+            return Ok(HvfForkStockReply::INVALID);
+        };
+        native_service::settle_native_descriptor_reply(
+            self.custody,
+            self.region,
+            execution,
+            settlement,
+        )
+        .map(HvfForkStockReply::answered)
+    }
+
+    fn reserve(
+        &mut self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+    ) -> Result<HvfForkStockReply, TrapError> {
+        use crate::fork_stock::ForkStockHostCustody;
+        let custody = self.custody;
+        let region = self.region;
+        let Some(settlement) = self.record::<ForkStockSettlement>() else {
+            return Ok(HvfForkStockReply::INVALID);
+        };
+        // The parent's authority, read before the fork stock is locked: the
+        // one dispatch takes that lock itself (#2976). Only a root parent
+        // has host task state; a native child parent's bytes are the fork
+        // stock's own inherited backing.
+        let parent_root_state = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
+            .and_then(|mm| match custody.mm_authority(mm) {
+                crate::trap::MmAuthority::Root(state) => Some(state),
+                _ => None,
+            });
+        let mut stock = custody.fork_stock.lock();
+        // Capture the parent's source receipts before reserve mutably
+        // borrows stock: everything its custody holds, including the
+        // sources it acquired after birth (an exec image, a native private
+        // file mapping), not only the rows its own fork inherited.
+        let mut inherited = stock
+            .owner
+            .pending(execution)
+            .and_then(|pending| {
+                stock
+                    .owner
+                    .child_custody(pending.loan.request.operation, execution.context.root)
+            })
+            .map(crate::fork_stock::NativeChildPhysical::fork_sources)
+            .unwrap_or_default();
+        if let Some(executable) = stock.root_executable(execution)
+            && inherited.executable().is_none()
+        {
+            inherited.bind_executable(Arc::clone(executable));
+        }
+        let executable = inherited.executable();
+        let result = stock.owner.reserve_custody(
+            execution,
+            settlement,
+            |pages| {
+                pages.iter().all(|page| {
+                    ForkStockHostCustody::physical_ptr::<[u8; 4096]>(custody, page.address())
+                        .is_ok()
+                })
+            },
+            |pages| ForkStockHostCustody::tables_clean(custody, pages),
+            |request, address, count| {
+                retain_fork_custody_rows(
+                    custody,
+                    region,
+                    execution.context,
+                    request,
+                    address,
+                    count,
+                    ForkParentSources {
+                        inherited,
+                        root_state: parent_root_state.clone(),
+                    },
+                )
+                .map(|rows| {
+                    let mut physical = crate::fork_stock::NativeChildPhysical::new(rows);
+                    if let Some(executable) = executable {
+                        physical.sources.bind_executable(executable);
+                    }
+                    physical
+                })
+            },
+        );
+        if let Err(refusal) = &result {
+            report_stock_refusal(None, Some(execution), &format!("Reserve: {refusal:?}"));
+        }
+        let accepted = result.is_ok();
+        if accepted {
+            stock.take_root_executable(execution);
+        }
+        Ok(HvfForkStockReply::answered(accepted))
+    }
+
+    fn settle(
+        &mut self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+        _: carrick_hal::fork_stock::crossing::SettlementKind,
+    ) -> Result<HvfForkStockReply, TrapError> {
+        use crate::fork_stock::ForkStockHostCustody;
+        let custody = self.custody;
+        let Some(settlement) = self.record::<ForkStockSettlement>() else {
+            return Ok(HvfForkStockReply::INVALID);
+        };
+        let mut stock = custody.fork_stock.lock();
+        let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+        let accepted = match stock.owner.settle(
+            &mut ledger,
+            execution,
+            settlement,
+            |pages| {
+                pages.iter().all(|page| {
+                    ForkStockHostCustody::physical_ptr::<[u8; 4096]>(custody, page.address())
+                        .is_ok()
+                })
+            },
+            |pages| ForkStockHostCustody::tables_clean(custody, pages),
+            |life| lifecycle_window(custody, life).is_some_and(|window| window.clear(life)),
+        ) {
+            Ok(()) => {
+                stock.take_root_executable(execution);
+                true
+            }
+            Err(error) => {
+                settlement.refuse(
+                    if error == carrick_hal::fork_stock::ForkStockServiceError::StaleExecution {
+                        ForkStockRefusal::Stale
+                    } else {
+                        ForkStockRefusal::Invalid
+                    },
+                );
+                false
+            }
+        };
+        Ok(HvfForkStockReply::answered(accepted))
+    }
+
+    fn vfork_lifecycle(
+        &mut self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+        _: carrick_el1_abi::VforkLifecycleKind,
+    ) -> Result<HvfForkStockReply, TrapError> {
+        let Some(record) = self.record::<carrick_el1_abi::VforkLifecycleExchange>() else {
+            return Ok(HvfForkStockReply::INVALID);
+        };
+        Ok(HvfForkStockReply::answered(serve_vfork_lifecycle(
+            self.custody,
+            execution,
+            record,
+        )))
+    }
+
+    /// The settled loan no longer names the parent: a settlement doorbell
+    /// refused `ForkLoanPending` waits for exactly this `PendingEdit`
+    /// release (#1369 slice 3, L1). Published with the fork stock released.
+    fn publish_settled(
+        &mut self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+        _: &HvfForkStockReply,
+    ) -> Result<(), TrapError> {
+        if let (Some(zone), Some(parent)) = (
+            carrick_el1_abi::zone_tables(),
+            carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw()),
+        ) {
+            return_settlement::publish_space_release(
+                self.custody,
+                zone,
+                parent,
+                carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit,
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Serve a borrowing vfork child's lifecycle-only loan (#3799) on the
@@ -2097,14 +2202,10 @@ pub(crate) fn service_native_fork_stock(
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn serve_vfork_lifecycle(
     custody: &Arc<crate::trap::CarrierVmCustody>,
-    execution: Option<carrick_hal::fork_stock::GrantExecution>,
+    execution: carrick_hal::fork_stock::GrantExecution,
     record: &mut carrick_el1_abi::VforkLifecycleExchange,
 ) -> bool {
     use carrick_el1_abi::VforkLifecycleKind;
-    let Some(execution) = execution else {
-        record.refuse(ForkStockRefusal::Stale);
-        return false;
-    };
     let mut stock = custody.fork_stock.lock();
     // A served request always names an issued borrower: `kind` refuses a
     // record without one.
