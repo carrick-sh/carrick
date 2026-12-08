@@ -1514,7 +1514,8 @@ pub enum StageAccessSupply<R> {
 #[derive(Debug, Eq, PartialEq)]
 pub enum SuppliedHostFileStage<R> {
     /// Every access the stage named was supplied: the call proceeds as this
-    /// stage, in the same entry, with no re-dispatch.
+    /// stage, in the same entry, with no re-dispatch. It is `InRing` only
+    /// when the first stage was: after a supply, an `InRing` stage reruns.
     Staged(carrick_personality_linux::native_host_file::HostFileStage),
     /// This stage's access needs the venue's settlement.
     Settle(
@@ -1546,6 +1547,20 @@ pub fn supply_host_file_stage<R>(
     let mut supplied: Option<u64> = None;
     loop {
         let Some((address, access)) = stage.fault() else {
+            // A stage that turns `InRing` once its destination is resident
+            // names the in-ring owner, which declined only for the access
+            // just supplied: it serves the call on re-entry. Lowering it as
+            // staged would answer a counted ENOSYS for a call the ring owns
+            // (#3781 review). Only an unsupplied first stage is `InRing`
+            // as staged, the ring's own refusal.
+            if supplied.is_some()
+                && matches!(
+                    stage,
+                    carrick_personality_linux::native_host_file::HostFileStage::InRing
+                )
+            {
+                return SuppliedHostFileStage::Rerun;
+            }
             return SuppliedHostFileStage::Staged(stage);
         };
         if supplied.is_some_and(|last| address <= last) {
@@ -1910,9 +1925,43 @@ pub(super) fn native_service_decision(
     exit: super::cow_resolver::FaultExit,
     counters: &Counters,
     owner: impl Fn() -> super::native_process_runtime::NativeThreadGroupOwner,
+    host_file: impl FnMut(
+        &TrapFrame,
+    ) -> Option<carrick_personality_linux::native_host_file::HostFileStage>,
+) -> NativeServiceDecision {
+    native_service_decision_with_fault_owner(
+        frame,
+        task,
+        action,
+        exit,
+        counters,
+        owner,
+        host_file,
+        |synthetic, fault_exit| {
+            super::cow_resolver::dispatch_fault(synthetic, counters, fault_exit)
+        },
+    )
+}
+
+/// [`native_service_decision`] with its stage-fault owner named: the
+/// shipping SVC exit passes `cow_resolver::dispatch_fault`. Hosted tests
+/// name an owner that supplies the access, which the hosted
+/// `dispatch_fault` never does, so the ARM lowering of a supplied stage
+/// runs off target.
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn native_service_decision_with_fault_owner(
+    frame: &mut TrapFrame,
+    task: &CurrentTask,
+    action: Action,
+    exit: super::cow_resolver::FaultExit,
+    counters: &Counters,
+    owner: impl Fn() -> super::native_process_runtime::NativeThreadGroupOwner,
     mut host_file: impl FnMut(
         &TrapFrame,
     ) -> Option<carrick_personality_linux::native_host_file::HostFileStage>,
+    mut fault_owner: impl FnMut(&mut TrapFrame, &mut super::cow_resolver::FaultExit) -> Action,
 ) -> NativeServiceDecision {
     let child = || owner() == super::native_process_runtime::NativeThreadGroupOwner::ForkChild;
     let mut service_wait = exit.owner_wait;
@@ -1952,11 +2001,7 @@ pub(super) fn native_service_decision(
                         synthetic.esr = native_stage_fault_syndrome(fault);
                         synthetic.far = fault.address.raw();
                         let mut fault_exit = super::cow_resolver::FaultExit::default();
-                        match super::cow_resolver::dispatch_fault(
-                            &mut synthetic,
-                            counters,
-                            &mut fault_exit,
-                        ) {
+                        match fault_owner(&mut synthetic, &mut fault_exit) {
                             Action::Served => StageAccessSupply::Supplied,
                             action => StageAccessSupply::Settle((action, fault_exit)),
                         }
@@ -10749,6 +10794,112 @@ mod supply_host_file_stage_tests {
             |_, _| StageAccessSupply::<()>::Supplied,
         );
         assert_eq!(result, SuppliedHostFileStage::Rerun);
+    }
+
+    /// #3781 review P0: a stage that turns `InRing` once its pages were
+    /// supplied reruns for the in-ring owner; it is never staged.
+    #[test]
+    fn a_supplied_stage_that_turns_in_ring_reruns_the_call() {
+        let mut restages = 0u64;
+        let mut supplied = Vec::new();
+        let result = supply_host_file_stage(
+            fault(BASE),
+            || {
+                restages += 1;
+                Some(if restages == 1 {
+                    fault(BASE + PAGE)
+                } else {
+                    HostFileStage::InRing
+                })
+            },
+            |address, _| {
+                supplied.push(address);
+                StageAccessSupply::<()>::Supplied
+            },
+        );
+        assert_eq!(result, SuppliedHostFileStage::Rerun);
+        assert_eq!(supplied, [BASE, BASE + PAGE]);
+        // An unsupplied `InRing` stage is the ring's own answer.
+        let result = supply_host_file_stage(
+            HostFileStage::InRing,
+            || panic!("no restage"),
+            |_, _| -> StageAccessSupply<()> { panic!("no supply") },
+        );
+        assert_eq!(result, SuppliedHostFileStage::Staged(HostFileStage::InRing));
+    }
+
+    /// #3781 review P0, through the shipping ARM SVC-exit decision body: a
+    /// `read` whose in-zone destination stages as a fault, is supplied by
+    /// the fault owner, and then stages `InRing` re-enters the SVC for the
+    /// in-ring owner. Before the fix the decision answered a counted ENOSYS.
+    #[test]
+    fn arm_decision_reruns_a_supplied_stage_that_turns_in_ring() {
+        const SVC_PC: u64 = 0x7fff_a000_1234 & !3;
+        let task = carrick_el1_abi::CurrentTask::new();
+        let counters = carrick_el1_abi::Counters::new();
+        let mut frame = carrick_el1_abi::TrapFrame {
+            esr: 0x15 << 26,
+            elr: SVC_PC + 4,
+            ..Default::default()
+        };
+        // read(5, BASE + PAGE - 40, 100) on an in-zone pipe.
+        frame.x[0] = 5;
+        frame.x[1] = BASE + PAGE - 40;
+        frame.x[2] = 100;
+        frame.x[8] = 63;
+        let mut stages = 0u64;
+        let mut supplied = Vec::new();
+        let decision = super::native_service_decision_with_fault_owner(
+            &mut frame,
+            &task,
+            carrick_el1_abi::Action::Forward,
+            crate::cow_resolver::FaultExit::default(),
+            &counters,
+            || crate::native_process_runtime::NativeThreadGroupOwner::Root,
+            |staged| {
+                assert_eq!(
+                    staged.x[1],
+                    BASE + PAGE - 40,
+                    "restaged with the call's words"
+                );
+                stages += 1;
+                Some(match stages {
+                    1 => fault(BASE),
+                    2 => fault(BASE + PAGE),
+                    _ => HostFileStage::InRing,
+                })
+            },
+            |synthetic, _| {
+                supplied.push(synthetic.far);
+                carrick_el1_abi::Action::Served
+            },
+        );
+        match decision {
+            super::NativeServiceDecision::Action(carrick_el1_abi::Action::Served) => {}
+            super::NativeServiceDecision::Reply(result) => {
+                panic!("a supplied in-ring read was answered in ring: {result}")
+            }
+            super::NativeServiceDecision::Action(action) => {
+                panic!("a supplied in-ring read finished as {action:?}")
+            }
+            super::NativeServiceDecision::Begin(_) => {
+                panic!("a supplied in-ring read published a carrier request")
+            }
+            super::NativeServiceDecision::Decline => panic!("a supplied in-ring read declined"),
+        }
+        assert_eq!(supplied, [BASE, BASE + PAGE]);
+        assert_eq!(stages, 3);
+        assert_eq!(frame.elr, SVC_PC, "the SVC re-enters at its instruction");
+        assert_eq!(
+            (frame.x[0], frame.x[1], frame.x[2], frame.x[8]),
+            (5, BASE + PAGE - 40, 100, 63),
+            "every argument survives the rerun"
+        );
+        assert_eq!(
+            counters.served[63].load(core::sync::atomic::Ordering::Relaxed),
+            0,
+            "no counted ENOSYS refusal"
+        );
     }
 
     /// A stage with no access is returned untouched, with no supply.
