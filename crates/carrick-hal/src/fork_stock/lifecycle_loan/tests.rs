@@ -14,7 +14,7 @@ use super::super::tests::{
     CARRIER, child_of, commit, execution, loan, mm, page, parent, reclaim, retire, stock,
 };
 use super::*;
-use crate::fork_stock::{ExecPredecessorForm, UntaggedRoots};
+use crate::fork_stock::{ExecCommit, ExecPredecessorForm, UntaggedRoots};
 
 /// The borrowing child's task word: task 0x7fff_fff1, serial 0x8000_0003,
 /// high bits in both halves.
@@ -565,4 +565,235 @@ fn no_stock_is_installed_under_a_live_lifecycle_loan() {
         stock.install_lifecycle_reserve(reserve()),
         Err(ForkStockServiceError::InvalidRecord)
     );
+}
+
+// --- Step 2: the borrowed exec commit ---
+
+const SUCCESSOR_MM: u64 = 0x5_0000_0501;
+
+fn borrowed_exec(
+    stock: &mut ForkStock<UntaggedRoots>,
+    id: LifecycleLoanId,
+    on: GrantExecution,
+) -> Result<ExecCommit<()>, ForkStockServiceError> {
+    stock
+        .replace_for_exec_with_tables(
+            ExecPredecessorForm::Borrowed(id, child()),
+            on,
+            admitted(SUCCESSOR_MM),
+            page(0xb0_0000),
+            (),
+            Vec::new(),
+        )
+        .map_err(|(error, ())| error)
+}
+
+#[test]
+fn a_borrowed_exec_commit_moves_only_the_lent_record_and_leaves_the_lender() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let lender_owner = stock.child_owner(mm(LENDER_MM));
+    let lender_record = stock.child_lifecycle(mm(LENDER_MM));
+    let lender_root = stock.child_root(mm(LENDER_MM));
+    let tables = stock.table_stock().len();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+
+    let committed = borrowed_exec(&mut stock, grant.id, borrower).unwrap();
+    let ExecCommit::Borrowed(borrowed) = committed else {
+        panic!("a borrowed exec replaced its lender: {committed:?}");
+    };
+    assert_eq!(
+        committed.owed_settlement(),
+        None,
+        "no predecessor to settle"
+    );
+    assert_eq!(borrowed.lender(), mm(LENDER_MM));
+    assert_eq!(borrowed.successor(), mm(SUCCESSOR_MM));
+    // The lent record and window are now the successor's process custody.
+    assert_eq!(
+        stock.child_lifecycle(mm(SUCCESSOR_MM)),
+        Some(grant.lifecycle)
+    );
+    assert_eq!(
+        stock.child_owner(mm(SUCCESSOR_MM)),
+        Some(admitted(SUCCESSOR_MM))
+    );
+    assert_eq!(stock.lent_lifecycles(), 0);
+    assert_eq!(stock.counters().lifecycle_loan_exec_commits, 1);
+    assert_eq!(stock.counters().lifecycle_loan_returns, 0);
+    // The lender's MM keeps every row it had.
+    assert_eq!(stock.child_owner(mm(LENDER_MM)), lender_owner);
+    assert_eq!(stock.child_lifecycle(mm(LENDER_MM)), lender_record);
+    assert_eq!(stock.child_root(mm(LENDER_MM)), lender_root);
+    assert_eq!(stock.table_stock().len(), tables, "no table moved");
+    // The loan is spent: it can't be returned or committed again.
+    assert_eq!(
+        stock.return_lent_lifecycle(grant.id, borrower, child(), |_| true),
+        Err(ForkStockServiceError::LoanMismatch)
+    );
+    // The lender owes no predecessor settlement, so it can exec itself.
+    let own = stock
+        .replace_for_exec_with_tables(
+            ExecPredecessorForm::Child,
+            lender,
+            admitted(SUCCESSOR_MM + 1),
+            page(0xc0_0000),
+            (),
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        own.owed_settlement().map(|r| r.predecessor()),
+        Some(mm(LENDER_MM))
+    );
+}
+
+#[test]
+fn a_borrowed_exec_commit_refuses_a_foreign_mm_or_id_without_change() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let before = stock.counters();
+    let tables = stock.table_stock().len();
+    // An execution on another MM can't spend the loan.
+    assert_eq!(
+        borrowed_exec(&mut stock, grant.id, foreign()),
+        Err(ForkStockServiceError::LoanMismatch)
+    );
+    // Nor can an id the stock never issued.
+    let unknown = LifecycleLoanId(grant.id.raw().checked_add(9).unwrap());
+    assert_eq!(
+        borrowed_exec(&mut stock, unknown, borrower),
+        Err(ForkStockServiceError::LoanMismatch)
+    );
+    // Nor can a successor that names the lender's own MM.
+    assert_eq!(
+        stock
+            .replace_for_exec_with_tables(
+                ExecPredecessorForm::Borrowed(grant.id, child()),
+                borrower,
+                admitted(LENDER_MM),
+                page(0xb0_0000),
+                (),
+                Vec::new(),
+            )
+            .map_err(|(error, ())| error)
+            .map(|_| ()),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert_eq!(stock.lent_lifecycles(), 1, "the loan is still live");
+    assert_eq!(stock.child_owner(mm(SUCCESSOR_MM)), None);
+    assert_eq!(stock.counters(), before);
+    assert_eq!(stock.table_stock().len(), tables);
+    // The rightful borrower still commits it.
+    borrowed_exec(&mut stock, grant.id, borrower).unwrap();
+}
+
+/// AArch64 commits with the tag its successor preparation already took: a
+/// refused borrowed commit gives that tag back, as a refused child commit
+/// does.
+#[test]
+fn a_refused_borrowed_exec_commit_releases_the_successor_tag() {
+    use crate::asid::AsidAllocator;
+    let asids = AsidAllocator::with_limit_for_tests(1);
+    let mut stock = stock(asids.clone(), 8, 2);
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
+    let tag = stock.tags().allocate().unwrap();
+    assert!(
+        stock.tags().allocate().is_err(),
+        "the successor holds the only tag"
+    );
+    let refused = stock.replace_borrowed_for_exec_with_tag(
+        grant.id,
+        child(),
+        foreign(),
+        admitted(SUCCESSOR_MM),
+        page(0xb0_0000),
+        tag,
+        (),
+    );
+    assert_eq!(
+        refused.map_err(|(error, ())| error).map(|_| ()),
+        Err(ForkStockServiceError::LoanMismatch)
+    );
+    let tag = stock
+        .tags()
+        .allocate()
+        .expect("the refusal released the tag");
+    let committed = stock
+        .replace_borrowed_for_exec_with_tag(
+            grant.id,
+            child(),
+            borrower(),
+            admitted(SUCCESSOR_MM),
+            page(0xb0_0000),
+            tag,
+            (),
+        )
+        .unwrap();
+    assert_eq!(committed.successor_tag(), tag);
+    assert_eq!(committed.lender(), mm(parent().context.mm.raw().get()));
+}
+
+/// #3799 (3): a lender that retires while its vfork child still borrows its
+/// MM (a fatal signal, a sibling's exit_group) keeps its MM until the loan
+/// ends, even with no slot holding it installed: the child is parked off
+/// CPU, not gone. The loan's end (here, the child's exec commit) lets the
+/// next drain reclaim it.
+#[test]
+fn a_lenders_reclaim_waits_for_its_borrowers_exec_commit() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    retire(&mut stock, lender).unwrap();
+    let cleared = RefCell::new(Vec::new());
+    assert_eq!(
+        reclaim(&mut stock, |_| true, &cleared),
+        0,
+        "the borrower still runs on it"
+    );
+    assert!(stock.is_quarantined(mm(LENDER_MM)));
+    assert!(cleared.borrow().is_empty(), "no lender table was cleared");
+    assert_eq!(stock.counters().lender_reclaim_deferrals, 1);
+    borrowed_exec(&mut stock, grant.id, borrower).unwrap();
+    assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
+    assert!(!stock.is_quarantined(mm(LENDER_MM)));
+    assert_eq!(stock.counters().lender_reclaim_deferrals, 1);
+}
+
+/// The borrowed commit binds exactly as the return does: another borrower,
+/// another root incarnation on the same numeric MM, or a binding that is
+/// unissued or names another MM can't spend the loan.
+#[test]
+fn a_borrowed_exec_commit_binds_the_lenders_context_and_the_borrower() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let before = stock.counters();
+    let commit_as = |stock: &mut ForkStock<UntaggedRoots>, named, on| {
+        stock
+            .replace_for_exec_with_tables(
+                ExecPredecessorForm::Borrowed(grant.id, named),
+                on,
+                admitted(SUCCESSOR_MM),
+                page(0xb0_0000),
+                (),
+                Vec::new(),
+            )
+            .map(|_| ())
+            .map_err(|(error, ())| error)
+    };
+    for (why, named, on) in [
+        ("another borrower", other_child(), borrower),
+        ("another root incarnation", child(), reincarnated(borrower)),
+        ("another root", child(), rerooted(borrower)),
+        ("an unissued binding", child(), unbound(borrower)),
+    ] {
+        assert_eq!(
+            commit_as(&mut stock, named, on),
+            Err(ForkStockServiceError::LoanMismatch),
+            "{why}"
+        );
+        assert_eq!(stock.lent_lifecycles(), 1, "{why}");
+        assert_eq!(stock.child_owner(mm(SUCCESSOR_MM)), None, "{why}");
+        assert_eq!(stock.counters(), before, "{why}");
+    }
+    commit_as(&mut stock, child(), borrower).unwrap();
+    assert_eq!(stock.lent_lifecycles(), 0);
 }

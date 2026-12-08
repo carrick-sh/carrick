@@ -3991,7 +3991,9 @@ fn a_root_exec_with_built_tables_moves_into_the_stock_and_execs_again_as_a_child
             (),
             used.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .owed_settlement()
+        .expect("a child or root exec owes its predecessor");
     assert_eq!(stock.child_owner(first_mm), Some(admitted(first_mm)));
     assert_eq!(stock.child_lifecycle(first_mm), None);
     let cleared = RefCell::new(Vec::new());
@@ -4036,7 +4038,9 @@ fn a_root_exec_with_built_tables_moves_into_the_stock_and_execs_again_as_a_child
             (),
             Vec::new(),
         )
-        .unwrap();
+        .unwrap()
+        .owed_settlement()
+        .expect("a child or root exec owes its predecessor");
     stock
         .settle_exec_predecessor(
             &mut NoTableLedger,
@@ -4096,7 +4100,9 @@ fn a_built_exec_successor_commits_its_linked_tables_and_returns_the_rest() {
             (),
             used.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .owed_settlement()
+        .expect("a child or root exec owes its predecessor");
     assert_eq!(stock.child_root(successor_mm), Some(pages[0]));
     let cleared = RefCell::new(Vec::new());
     stock
