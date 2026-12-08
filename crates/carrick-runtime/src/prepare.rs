@@ -930,7 +930,7 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
         Arc::clone(root_context.kernel()),
         Arc::new(GuestCpuPolicy::new(cpu_count)),
     ));
-    carrick_kernel::kernel::scheduler::publish_guest_cpu_count(cpu_count);
+    root_context.kernel().publish_guest_cpu_count(cpu_count);
     let state = MigratableTaskState {
         cpu: GuestCpuState::X86_64V1(Arc::new(root_cpu.state().clone())),
         mm: root_context.shared().mm().id(),

@@ -82,7 +82,8 @@ fn boot_and_check() {
     );
 
     // The stamp the booted carrier retains is the expected answer; the guest
-    // must agree with it, and so must the host scheduler's published count.
+    // must agree with it. The host kernel's count is the guest's own answer
+    // above (`nproc` and `sched_getaffinity` read it, #3635).
     let pointer = run
         .engine
         .backend()
@@ -112,10 +113,6 @@ fn boot_and_check() {
         "the guest's affinity is the stamped topology"
     );
     assert_eq!(zone.carrier_cpu_count(), Some(stamped_count));
-    assert_eq!(
-        carrick_kernel::kernel::scheduler::guest_cpu_count(),
-        stamped_count
-    );
 
     // The soft carrier has one seat. Three exposed CPUs on a multi-CPU host
     // clamp to that seat, so neither the exposure nor the host's own CPU

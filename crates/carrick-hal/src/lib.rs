@@ -148,8 +148,8 @@ pub use x8664_arch::{
 pub mod scheduler;
 pub use scheduler::{
     BudgetError, ContentionContext, CpuAffinity, CpuLoad, CpuQueueView, DEFAULT_RUN_BUDGET,
-    DispatchContext, GuestCpuId, GuestCpuPolicy, MAX_GUEST_CPUS, MAX_RUN_BUDGET, MIN_RUN_BUDGET,
-    PreemptionAction, RunBudget, SchedProcessId, SchedThreadId, SchedulingEvent,
+    DispatchContext, GuestCpuCount, GuestCpuId, GuestCpuPolicy, MAX_GUEST_CPUS, MAX_RUN_BUDGET,
+    MIN_RUN_BUDGET, PreemptionAction, RunBudget, SchedProcessId, SchedThreadId, SchedulingEvent,
     SchedulingEventKind, SchedulingPolicy, SchedulingStopReason, TaskPlacement,
 };
 pub mod vcpu_census;

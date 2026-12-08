@@ -609,6 +609,12 @@ pub struct Kernel {
     pub(super) exit_subscribers: TaskExitSubscribers,
     pub(super) pending_file_closes: Mutex<Option<Box<FileCloseBatch>>>,
     reservation_gate: ReservationGate,
+    /// The guest CPU count THIS carrier's installed scheduling policy
+    /// schedules onto, published once when the carrier builds its scheduler.
+    /// `0` = not published yet, so the default policy's count stands. It is
+    /// the kernel's, not the host process's, so two carriers in one process
+    /// can expose different counts (#3635).
+    guest_cpus: AtomicUsize,
     /// The VM-wide kernel keyring store (`keyrings(7)`).
     ///
     /// It belongs to the kernel, not to a `SyscallDispatcher` or a host-process
@@ -1408,6 +1414,56 @@ impl std::fmt::Debug for TaskExitSubscribers {
 }
 
 impl Kernel {
+    /// The number of guest CPUs (`P`s) this carrier schedules onto, and the
+    /// ONE authority for every guest-visible CPU surface: `nproc`,
+    /// `sched_getaffinity`, `/proc/cpuinfo`, `/proc/stat`,
+    /// `/sys/devices/system/cpu/*` and `perf_event_open`'s CPU range.
+    ///
+    /// It is the count this kernel's carrier published from its installed
+    /// [`carrick_hal::SchedulingPolicy`], so an embedder that installs a
+    /// policy with `ContainerBuilder::scheduler` moves the whole surface
+    /// together. Before publication it is the default policy's answer
+    /// ([`super::scheduler::default_guest_cpu_count`]).
+    pub fn guest_cpu_count(&self) -> usize {
+        match self.guest_cpus.load(Ordering::Acquire) {
+            0 => super::scheduler::default_guest_cpu_count(),
+            published => published,
+        }
+    }
+
+    /// [`Self::guest_cpu_count`] as its typed domain.
+    pub fn guest_cpus(&self) -> carrick_hal::GuestCpuCount {
+        carrick_hal::GuestCpuCount::clamped(self.guest_cpu_count())
+    }
+
+    /// Publish the count this carrier's guest will see.
+    ///
+    /// Called ONLY where a carrier builds its scheduler, not from
+    /// `RunQueue::new`, which every reference-model kernel and unit test also
+    /// drives with its own count. Idempotent for the same answer. A second,
+    /// DIFFERENT answer for the SAME carrier aborts: its guest may already
+    /// have read `nproc`, and it cannot be told two truths about how many CPUs
+    /// it has. Another carrier's kernel is unaffected (#3635).
+    pub fn publish_guest_cpu_count(&self, ncpu: usize) {
+        let ncpu = carrick_hal::GuestCpuCount::clamped(ncpu).get();
+        match self
+            .guest_cpus
+            .compare_exchange(0, ncpu, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {}
+            Err(published) if published == ncpu => {}
+            Err(_published) => {
+                carrick_fatal!(
+                    "kernel::scheduler",
+                    "conflicting guest cpu count published for one carrier"
+                );
+            }
+        }
+        crate::el1_zone::publish_carrier_cpu_count(ncpu);
+    }
+}
+
+impl Kernel {
     #[cfg(all(debug_assertions, feature = "schedule-hooks"))]
     pub fn schedule_hooks(&self) -> &super::schedule::Hooks {
         &self.schedule_hooks
@@ -1561,7 +1617,14 @@ impl Kernel {
             tid: leader_tid,
             serial: object_ids.thread_serial()?,
         };
-        let leader = task.attach_thread(leader_key, bootstrap.registry_id, resources)?;
+        // The carrier publishes its count once it builds its scheduler, after
+        // this kernel exists; until then the default policy's count stands.
+        let leader = task.attach_thread(
+            leader_key,
+            bootstrap.registry_id,
+            resources,
+            carrick_hal::CpuAffinity::all(super::scheduler::default_guest_cpu_count()),
+        )?;
         let process_group = Arc::new(ProcessGroup::new(
             process_group_id,
             session_id,
@@ -1681,6 +1744,7 @@ impl Kernel {
             exit_subscribers: TaskExitSubscribers::default(),
             pending_file_closes: Mutex::new(None),
             reservation_gate: ReservationGate::default(),
+            guest_cpus: AtomicUsize::new(0),
             #[cfg(all(debug_assertions, feature = "schedule-hooks"))]
             schedule_hooks: super::schedule::Hooks::default(),
             keyrings: crate::keyring::KeyringService::new(),
@@ -2132,7 +2196,12 @@ impl Kernel {
             tid: leader_tid,
             serial: self.object_ids.thread_serial()?,
         };
-        let leader = task.attach_thread(leader_key, registry_id, Arc::clone(&resources))?;
+        let leader = task.attach_thread(
+            leader_key,
+            registry_id,
+            Arc::clone(&resources),
+            carrick_hal::CpuAffinity::all(self.guest_cpu_count()),
+        )?;
         let pid_identity = container.prepare_pid_root(task_key, &self.ids)?;
 
         container_reservation.record_prepared_task(task_key);

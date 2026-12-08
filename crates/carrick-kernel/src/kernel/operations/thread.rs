@@ -1068,6 +1068,7 @@ impl Kernel {
                 &parent.task,
                 identity.identity.key,
                 parent.thread.blocked_mask(),
+                carrick_hal::CpuAffinity::all(self.guest_cpu_count()),
             )
         });
         control.init_blocked(carrick_el1_abi::BlockedMask(

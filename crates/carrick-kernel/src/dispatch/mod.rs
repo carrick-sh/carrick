@@ -3110,6 +3110,7 @@ impl SyscallDispatcher {
                 .collect()
         });
         Ok(crate::vfs::SyntheticProcContext {
+            guest_cpus: Some(context.kernel().guest_cpus()),
             executable_path,
             argv,
             task_comm,

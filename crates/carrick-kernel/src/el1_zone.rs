@@ -2299,8 +2299,17 @@ mod tests {
         );
         carrick_el1_abi::record_el1_region_host_ptr(region.as_mut_ptr() as usize);
         enable(false);
-        let count = crate::kernel::scheduler::guest_cpu_count();
-        crate::kernel::scheduler::publish_guest_cpu_count(count);
+        let (_, context) = crate::kernel::Kernel::bootstrap_root(
+            crate::kernel::RootBootstrap::for_reference_model(
+                1,
+                crate::thread::ThreadId::synthetic_for_tests(1),
+                "zone-disabled-topology".to_owned(),
+            )
+            .expect("root bootstrap"),
+        )
+        .expect("root kernel");
+        let count = context.kernel().guest_cpu_count();
+        context.kernel().publish_guest_cpu_count(count);
         assert!(zone().is_none());
         let raw = carrick_el1_abi::zone_tables().unwrap();
         assert_eq!(raw.carrier_affinity_mask(), Some(u64::MAX >> (64 - count)));

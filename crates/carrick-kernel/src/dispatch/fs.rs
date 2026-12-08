@@ -1312,6 +1312,7 @@ impl<'a> FsView<'a> {
                 .collect()
         });
         Ok(crate::vfs::SyntheticProcContext {
+            guest_cpus: Some(context.kernel().guest_cpus()),
             executable_path,
             argv,
             task_comm,
@@ -1560,7 +1561,7 @@ impl<'a> FsView<'a> {
         } else if path.starts_with("/sys/") {
             // /sys paths that are synthesized must not be recorded as unimplemented;
             // they are handled by the synthetic open path before reaching ENOENT.
-            if crate::vfs::sys::synthetic_file(path).is_some() {
+            if crate::vfs::sys::synthetic_file(path, None).is_some() {
                 return None;
             }
             reporter.record(CompatEvent::sys_read_unimplemented(path.to_owned()));

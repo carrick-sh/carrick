@@ -1768,7 +1768,7 @@ impl<'a> ProcView<'a> {
                 .or_else(|| {
                     thread
                         .affinity()
-                        .first_allowed(crate::kernel::scheduler::guest_cpu_count())
+                        .first_allowed(cx.kernel.kernel().guest_cpu_count())
                 })
                 .map_or(0, carrick_hal::GuestCpuId::as_u32);
             let cpu_value = cpu.to_ne_bytes();
@@ -2071,7 +2071,7 @@ impl<'a> ProcView<'a> {
                 return Ok(DispatchOutcome::errno(LINUX_ESRCH));
             };
             let memory = &mut *cx.memory;
-            let ncpu = crate::kernel::scheduler::guest_cpu_count();
+            let ncpu = cx.kernel.kernel().guest_cpu_count();
             let kernel_bytes = carrick_core::affinity::kernel_cpumask_bytes(ncpu);
             if !carrick_core::affinity::validate_getaffinity_size(size, ncpu) {
                 return Ok(DispatchOutcome::errno(LINUX_EINVAL));
@@ -2092,7 +2092,7 @@ impl<'a> ProcView<'a> {
 
         fn sched_setaffinity(this, cx, pid: u64, size: u64, address: GuestPtr) {
             let size = size as usize;
-            let ncpu = crate::kernel::scheduler::guest_cpu_count();
+            let ncpu = cx.kernel.kernel().guest_cpu_count();
             let kernel_bytes = carrick_core::affinity::kernel_cpumask_bytes(ncpu);
             let read_len = size.min(kernel_bytes);
             let memory = &*cx.memory;

@@ -226,7 +226,7 @@ pub fn el1_sched_vfs() -> InMemoryFileVfs {
             fixture.display().to_string(),
             format!("{:x}", Sha256::digest(&bytes)),
             bytes.len() as u64,
-            carrick_kernel::kernel::scheduler::guest_cpu_count() as u32,
+            carrick_kernel::kernel::scheduler::default_guest_cpu_count() as u32,
         )
     });
     let vfs = InMemoryFileVfs::new();

@@ -84,6 +84,9 @@ use carrick_vfs::{
 /// Minimal live state needed by synthetic `/proc` renderers.
 #[derive(Debug, Clone, Default)]
 pub struct SyntheticProcContext {
+    /// The guest CPU count of the carrier whose kernel built this context
+    /// (#3635). `None` only in a context with no carrier.
+    pub guest_cpus: Option<carrick_hal::GuestCpuCount>,
     pub executable_path: String,
     pub argv: Vec<String>,
     /// Current process comm as recorded by `prctl(PR_SET_NAME)`.
@@ -179,6 +182,7 @@ impl SyntheticProcContext {
 impl<'a> From<&'a SyntheticProcContext> for OpenContext<'a> {
     fn from(ctx: &'a SyntheticProcContext) -> Self {
         OpenContext {
+            guest_cpus: ctx.guest_cpus,
             timerslack_ns: ctx.timerslack_ns,
             guest_arch: ctx.guest_arch,
             native_guest_va: ctx.native_guest_va,
@@ -1055,7 +1059,7 @@ pub(crate) fn synthetic_file_for_open(path: &str, ctx: &OpenContext<'_>) -> Opti
     match path {
         "/proc/cmdline" => Some(synthetic_proc_cmdline().to_vec()),
         "/proc/config.gz" => Some(synthetic_proc_config_gz(ctx.guest_arch)),
-        "/proc/cpuinfo" => Some(synthetic_proc_cpuinfo(ctx.guest_arch)),
+        "/proc/cpuinfo" => Some(synthetic_proc_cpuinfo(ctx.guest_arch, open_ctx_cpus(ctx))),
         "/proc/devices" => Some(synthetic_proc_devices().to_vec()),
         "/proc/diskstats" => Some(synthetic_proc_diskstats().to_vec()),
         "/proc/filesystems" => Some(synthetic_proc_filesystems().to_vec()),
@@ -1065,12 +1069,12 @@ pub(crate) fn synthetic_file_for_open(path: &str, ctx: &OpenContext<'_>) -> Opti
         "/proc/modules" => Some(Vec::new()),
         "/proc/mounts" => Some(synthetic_proc_mounts().to_vec()),
         "/proc/partitions" => Some(synthetic_proc_partitions().to_vec()),
-        "/proc/stat" => Some(synthetic_proc_stat()),
+        "/proc/stat" => Some(synthetic_proc_stat(open_ctx_cpus(ctx))),
         "/proc/swaps" => Some(synthetic_proc_swaps().to_vec()),
         "/proc/sysvipc/shm" => Some(ctx.sysvipc_shm().unwrap_or("").as_bytes().to_vec()),
         "/proc/sysvipc/sem" => Some(ctx.sysvipc_sem().unwrap_or("").as_bytes().to_vec()),
         "/proc/sysvipc/msg" => Some(ctx.sysvipc_msg().unwrap_or("").as_bytes().to_vec()),
-        "/proc/uptime" => Some(synthetic_proc_uptime().into_bytes()),
+        "/proc/uptime" => Some(synthetic_proc_uptime(open_ctx_cpus(ctx)).into_bytes()),
         "/proc/version" => Some(synthetic_proc_version().to_vec()),
         "/proc/vmstat" => Some(synthetic_proc_vmstat().to_vec()),
         "/proc/self/auxv" => Some(synthetic_proc_self_auxv(ctx.auxv().unwrap_or(&[]))),
@@ -2755,14 +2759,18 @@ fn label_for_region(region: &ProcMapsEntry, executable_path: &str) -> (u64, u64,
     (start, end, label)
 }
 
-fn synthetic_proc_cpuinfo(arch: GuestReportedArch) -> Vec<u8> {
+/// The carrier CPU count an open renders with (#3635).
+fn open_ctx_cpus(ctx: &OpenContext<'_>) -> usize {
+    crate::kernel::scheduler::carried_guest_cpu_count(ctx.guest_cpus)
+}
+
+fn synthetic_proc_cpuinfo(arch: GuestReportedArch, ncpu: usize) -> Vec<u8> {
     // One "processor" block per Linux-visible logical CPU so the count agrees with
     // sched_getaffinity, /proc/stat and /sys/.../cpu/online. Go/nproc count
     // CPUs via sched_getaffinity, but lscpu and some runtimes parse this. The
     // block shape is per-ISA: an x86_64 guest (native x86 backends or a
     // Rosetta-translated guest) must NOT read an ARM block — that contradicts
     // `uname(2)` and breaks lscpu / language runtimes that parse cpuinfo.
-    let ncpu = crate::kernel::scheduler::guest_cpu_count();
     let mut out = String::new();
     match arch {
         GuestReportedArch::Aarch64 => {
@@ -2840,8 +2848,8 @@ fn synthetic_proc_loadavg() -> &'static [u8] {
     b"0.00 0.00 0.00 1/1 1\n"
 }
 
-fn synthetic_proc_uptime() -> String {
-    format_proc_uptime(boot_elapsed(), crate::kernel::scheduler::guest_cpu_count())
+fn synthetic_proc_uptime(ncpu: usize) -> String {
+    format_proc_uptime(boot_elapsed(), ncpu)
 }
 
 /// Render `/proc/uptime` from an explicit boot-elapsed duration and CPU count,
@@ -2920,11 +2928,10 @@ Hugepagesize:       2048 kB\n\
 Hugetlb:               0 kB\n"
 }
 
-fn synthetic_proc_stat() -> Vec<u8> {
+fn synthetic_proc_stat(ncpu: usize) -> Vec<u8> {
     // Aggregate "cpu" line followed by one "cpuN" line per logical CPU, so the
     // per-CPU count agrees with sched_getaffinity and /proc/cpuinfo. The jiffy
     // columns are zero (carrick has no global CPU-time accounting yet).
-    let ncpu = crate::kernel::scheduler::guest_cpu_count();
     let mut out = String::from("cpu  0 0 0 0 0 0 0 0 0 0\n");
     for cpu in 0..ncpu {
         out.push_str(&format!("cpu{cpu} 0 0 0 0 0 0 0 0 0 0\n"));
@@ -3092,7 +3099,7 @@ fn synthetic_proc_self_status(ctx: &OpenContext<'_>) -> String {
             |threads| threads.len(),
         )
         .max(1);
-    let ncpu = crate::kernel::scheduler::guest_cpu_count();
+    let ncpu = open_ctx_cpus(ctx);
     let self_thread = ctx.threads().and_then(|threads| {
         let self_pid = crate::namespace::pid::self_ns_pid();
         threads
@@ -4459,7 +4466,7 @@ mod tests {
     /// asserts on the very first call in the process.
     #[test]
     fn proc_uptime_is_nonzero_on_first_read_and_tracks_boottime() {
-        let text = synthetic_proc_uptime();
+        let text = synthetic_proc_uptime(1);
         let mut fields = text.split_whitespace();
         let up: f64 = fields
             .next()
@@ -5090,7 +5097,7 @@ mod tests {
         // Observed: the live file reports boot-elapsed time, and is nowhere
         // near the realtime epoch second (the regression it guards).
         let before = boot_elapsed().as_secs_f64();
-        let (up, _) = fields(&synthetic_proc_uptime());
+        let (up, _) = fields(&synthetic_proc_uptime(1));
         let after = boot_elapsed().as_secs_f64();
         assert!(
             up >= before - 0.01 && up <= after + 0.01,
@@ -5813,7 +5820,7 @@ mod tests {
     #[test]
     fn cpuinfo_block_matches_guest_arch() {
         // aarch64 guest: ARM block, never the x86 vendor line.
-        let arm = String::from_utf8(synthetic_proc_cpuinfo(GuestReportedArch::Aarch64)).unwrap();
+        let arm = String::from_utf8(synthetic_proc_cpuinfo(GuestReportedArch::Aarch64, 1)).unwrap();
         assert!(arm.contains("CPU architecture: 8"), "arm cpuinfo: {arm}");
         assert!(
             !arm.contains("GenuineIntel"),
@@ -5822,7 +5829,7 @@ mod tests {
 
         // x86_64 guest: x86 block, never the ARM markers — the bug this closes
         // was an x86_64 guest (uname=x86_64) reading an ARM /proc/cpuinfo.
-        let x86 = String::from_utf8(synthetic_proc_cpuinfo(GuestReportedArch::X86_64)).unwrap();
+        let x86 = String::from_utf8(synthetic_proc_cpuinfo(GuestReportedArch::X86_64, 1)).unwrap();
         assert!(x86.contains("GenuineIntel"), "x86 cpuinfo: {x86}");
         assert!(
             x86.contains("flags\t\t:"),
@@ -5856,7 +5863,7 @@ mod tests {
 
     #[test]
     fn stat_btime_is_nonzero_recent() {
-        let stat = String::from_utf8(synthetic_proc_stat()).unwrap();
+        let stat = String::from_utf8(synthetic_proc_stat(1)).unwrap();
         let btime_line = stat.lines().find(|l| l.starts_with("btime ")).unwrap();
         let btime: u64 = btime_line.trim_start_matches("btime ").parse().unwrap();
         // After ~2020 and before far-future — a real epoch boot time.

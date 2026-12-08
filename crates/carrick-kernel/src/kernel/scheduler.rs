@@ -2655,57 +2655,20 @@ impl Drop for SubmissionAuthority {
     }
 }
 
-/// The guest CPU count the carrier's INSTALLED scheduling policy schedules
-/// onto, published when its run queue is built.
+/// The default policy's CPU count: what a carrier's guest sees until that
+/// carrier's kernel publishes the count of its installed policy
+/// ([`crate::kernel::Kernel::publish_guest_cpu_count`]).
 ///
-/// `0` = no run queue exists yet, in which case the default policy's answer
-/// stands. Publication is once per process because HVPatch runs one carrier
-/// per process and the guest may already have read `nproc`; a second, DIFFERENT
-/// answer would mean two `sched_getaffinity` truths in one guest, so it fails
-/// closed.
-static EXPOSED_GUEST_CPUS: AtomicUsize = AtomicUsize::new(0);
-
-/// The number of guest CPUs (`P`s) this carrier schedules onto — and the ONE
-/// authority for every guest-visible CPU surface: `nproc`,
-/// `sched_getaffinity`, `/proc/cpuinfo`, `/proc/stat`, `/sys/devices/system/
-/// cpu/*` and `perf_event_open`'s CPU range.
-///
-/// It is the installed [`SchedulingPolicy`]'s `cpu_count()`, so an embedder
-/// that installs a policy with `ContainerBuilder::scheduler` moves the whole
-/// surface together and cannot end up telling the guest about CPUs the
-/// scheduler will never place a task on. With no policy installed this is
-/// still the default policy's answer, which is `host_facts::logical_cpu_count()`
-/// (on macOS the performance-core count) clamped to the run queue's fixed
-/// per-CPU lane width — so the shipped behaviour is unchanged.
-pub fn guest_cpu_count() -> usize {
-    match EXPOSED_GUEST_CPUS.load(Ordering::Acquire) {
-        0 => default_guest_cpu_count(),
-        published => published,
-    }
-}
-
-/// The default policy's CPU count, used until a run queue publishes one.
+/// This is `host_facts::logical_cpu_count()` (on macOS the performance-core
+/// count) clamped to the run queue's fixed per-CPU lane width.
 pub fn default_guest_cpu_count() -> usize {
-    crate::host_facts::logical_cpu_count().clamp(1, carrick_hal::MAX_GUEST_CPUS)
+    carrick_hal::GuestCpuCount::clamped(crate::host_facts::logical_cpu_count()).get()
 }
 
-/// Publish the count the guest will see.
-///
-/// Called ONLY where a carrier builds its scheduler — not from `RunQueue::new`,
-/// which every in-crate reference-model kernel and unit test also drives with
-/// its own CPU count. Idempotent for the same answer; aborts on a second,
-/// different one, because a guest cannot be told two different truths about
-/// how many CPUs it has and there is no correct value to continue from.
-pub fn publish_guest_cpu_count(ncpu: usize) {
-    let ncpu = ncpu.clamp(1, carrick_hal::MAX_GUEST_CPUS);
-    match EXPOSED_GUEST_CPUS.compare_exchange(0, ncpu, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => {}
-        Err(published) if published == ncpu => {}
-        Err(_published) => {
-            carrick_fatal!("kernel::scheduler", "conflicting guest cpu count published");
-        }
-    }
-    crate::el1_zone::publish_carrier_cpu_count(ncpu);
+/// The count a render context carries, or the default policy's count for a
+/// context that serves no carrier (a native caller, a reference model).
+pub(crate) fn carried_guest_cpu_count(carried: Option<carrick_hal::GuestCpuCount>) -> usize {
+    carried.map_or_else(default_guest_cpu_count, carrick_hal::GuestCpuCount::get)
 }
 
 #[derive(Debug)]
@@ -2716,7 +2679,7 @@ pub struct RunQueue {
 impl Default for RunQueue {
     fn default() -> Self {
         Self::new(
-            Arc::new(GuestCpuPolicy::new(guest_cpu_count())),
+            Arc::new(GuestCpuPolicy::new(default_guest_cpu_count())),
             Arc::new(AtomicU64::new(1)),
         )
     }
@@ -3728,7 +3691,8 @@ struct ResidencyCandidate {
 
 impl Scheduler {
     pub fn new(kernel: Arc<Kernel>) -> Self {
-        Self::new_with_policy(kernel, Arc::new(GuestCpuPolicy::new(guest_cpu_count())))
+        let ncpu = kernel.guest_cpu_count();
+        Self::new_with_policy(kernel, Arc::new(GuestCpuPolicy::new(ncpu)))
     }
 
     pub fn new_with_policy(kernel: Arc<Kernel>, policy: Arc<dyn SchedulingPolicy>) -> Self {
