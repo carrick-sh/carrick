@@ -4214,9 +4214,7 @@ mod tests {
     /// consumed it, and vCPU 0's slot can never request again.
     #[test]
     fn a_refusal_published_while_a_peer_faults_is_consumed_by_its_retry() {
-        use std::sync::atomic::AtomicU64;
         const ROUNDS: u64 = 64;
-        const UNSET: u64 = u64::MAX;
         let mm = 0x8000_0000_0000_0053;
         let base = 0x4000_0000;
         let page = |round: u64| base + round * 4096;
@@ -4241,50 +4239,57 @@ mod tests {
                 inventory_revision: 14,
             })
             .unwrap();
-        let round = AtomicU64::new(UNSET);
-        let finished_round = AtomicU64::new(UNSET);
-        let done = std::sync::atomic::AtomicBool::new(false);
-        let faulter_exited = std::sync::atomic::AtomicBool::new(false);
+        let (boxes, counters, tasks, spaces, roots, table) =
+            (&*boxes, &counters, &tasks, &spaces, &roots, &table);
+        let (round_tx, round_rx) = std::sync::mpsc::channel::<u64>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<u64>();
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                struct Exited<'a>(&'a std::sync::atomic::AtomicBool);
-                impl Drop for Exited<'_> {
-                    fn drop(&mut self) {
-                        self.0.store(true, Ordering::Release);
-                    }
-                }
-                let _exited = Exited(&faulter_exited);
+            scope.spawn(move || {
                 let own = boxes.slot(1).unwrap();
-                while !done.load(Ordering::Acquire) {
-                    let current = round.load(Ordering::Acquire);
-                    if current == UNSET {
-                        std::thread::yield_now();
-                        continue;
-                    }
-                    let mut retry = write_translation_fault(1, page(current));
+                let fault = |page_va: u64| {
+                    let mut retry = write_translation_fault(1, page_va);
                     assert_eq!(
                         dispatch_fault_with_prepared(
                             &mut retry,
-                            &counters,
-                            &tasks,
+                            counters,
+                            tasks,
                             carrick_sched_core::spaces::notification::SpaceAccess::source_free(
-                                &spaces
+                                spaces
                             ),
                             GrantMailboxes {
                                 own,
-                                peers: Some(&boxes),
+                                peers: Some(boxes),
                             },
                             Some(PreparedFaultPath::<_> {
-                                residency: &table,
+                                residency: table,
                                 resolver: &mut RecordingPreparedResolver::default(),
-                                roots: Some(&roots),
+                                roots: Some(roots),
                                 file_slots: None,
                             }),
                             &mut NoopCowResolver,
                         ),
                         Action::Served
                     );
-                    finished_round.store(current, Ordering::Release);
+                };
+                let mut last = None;
+                loop {
+                    match round_rx.try_recv() {
+                        // The host published this round's refusal before
+                        // sending it: one fault on its page must consume it.
+                        Ok(current) => {
+                            fault(page(current));
+                            last = Some(current);
+                            finished_tx.send(current).unwrap();
+                        }
+                        // Keep scanning the last page while the host
+                        // publishes the next refusal, racing its summary bit.
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            if let Some(previous) = last {
+                                fault(page(previous));
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
                 }
             });
             let origin = boxes.housed(0).unwrap();
@@ -4303,27 +4308,20 @@ mod tests {
                 assert!(origin.claim_request().is_some());
                 // Published while vCPU 1 may be mid-scan of the last page.
                 assert!(origin.publish_refusal(FRAME_GRANT_ERR_DENIED));
-                round.store(current, Ordering::Release);
-                // A fault on this round's page that began after the store
-                // has finished once `finished_round` names it.
-                while finished_round.load(Ordering::Acquire) != current {
-                    assert!(
-                        !faulter_exited.load(Ordering::Acquire),
-                        "round {current}: the faulting vCPU stopped"
-                    );
-                    std::thread::yield_now();
-                }
+                round_tx.send(current).unwrap();
+                assert_eq!(
+                    finished_rx.recv().expect("the faulting vCPU stopped"),
+                    current
+                );
                 let state = origin.state.load(Ordering::Acquire);
-                if state != carrick_el1_abi::FRAME_GRANT_MAILBOX_IDLE {
-                    done.store(true, Ordering::Release);
-                    panic!(
-                        "round {current}: the refusal outlived a fault on its page (state {state}, \
-                         summary {:x?})",
-                        boxes.pending().snapshot()
-                    );
-                }
+                assert_eq!(
+                    state,
+                    carrick_el1_abi::FRAME_GRANT_MAILBOX_IDLE,
+                    "round {current}: the refusal outlived a fault on its page (summary {:x?})",
+                    boxes.pending().snapshot()
+                );
             }
-            done.store(true, Ordering::Release);
+            drop(round_tx);
         });
         assert!(
             boxes.iter().all(|mailbox| !mailbox.has_guest_work()),
