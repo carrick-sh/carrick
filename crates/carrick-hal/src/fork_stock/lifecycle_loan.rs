@@ -279,6 +279,105 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 .any(|pending| pending.predecessor == mm);
         (row_exact && !retiring).then_some(key)
     }
+
+    /// A borrowing vfork child's exec commit (#3799): loan `id`'s record and
+    /// control window become the successor's process custody, exactly as a
+    /// fork child's do at its exec, and the lender's MM keeps every row it
+    /// had: its tables, tag, root and physical custody are the lender's, so
+    /// there is no predecessor to settle. Every refusing check precedes
+    /// mutation, and a refusal releases the unpublished `successor_tag`.
+    /// A foreign id, or an execution or borrower the loan doesn't name (as
+    /// for [`Self::return_lent_lifecycle`]), is
+    /// [`ForkStockServiceError::LoanMismatch`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_borrowed_exec(
+        &mut self,
+        id: LifecycleLoanId,
+        borrower: VforkBorrower,
+        execution: GrantExecution,
+        lender_mm: ReservationMm,
+        successor: carrick_el1_abi::El1MmHandle,
+        successor_root: carrick_guest_arch::RootGpa,
+        successor_tag: T::Tag,
+        successor_physical: C,
+        successor_tables: Vec<carrick_guest_arch::RootGpa>,
+    ) -> Result<super::ExecCommit<T::Tag>, (ForkStockServiceError, C)> {
+        let refuse = |tags: &mut T, error: ForkStockServiceError, physical| {
+            let released = tags.release_unpublished(successor_tag);
+            Err((released.err().unwrap_or(error), physical))
+        };
+        let on = bound_mm(execution);
+        let lender = MmKey::of(lender_mm);
+        let Some(lent) = self.lent_lifecycles.get(&id) else {
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::LoanMismatch,
+                successor_physical,
+            );
+        };
+        if on != Some(lent.lender_key)
+            || lender != Some(lent.lender_key)
+            || execution.context != lent.lender
+            || borrower != lent.borrower
+        {
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::LoanMismatch,
+                successor_physical,
+            );
+        }
+        let successor_mm = successor.mm();
+        let Some(successor_key) = MmKey::of(successor_mm) else {
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::InvalidRecord,
+                successor_physical,
+            );
+        };
+        if successor.carrier() != self.carrier
+            || successor_mm == lender_mm
+            || self.children.contains_key(&successor_key)
+            || self.committed_tables.contains_key(&successor_key)
+            || self.quarantine.contains_key(&successor_key)
+        {
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::StaleExecution,
+                successor_physical,
+            );
+        }
+        // All validation completed; the removal is exact by the lookup above.
+        let Some(lent) = self.lent_lifecycles.remove(&id) else {
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::LoanMismatch,
+                successor_physical,
+            );
+        };
+        let replaced = self.children.insert(
+            successor_key,
+            super::CommittedChild {
+                owner: successor,
+                root: successor_root,
+                lifecycle: Some(lent.lifecycle),
+                control: Some(lent.control),
+                tag: super::ChildTag::bind(successor_tag, successor_mm),
+                physical: successor_physical,
+            },
+        );
+        debug_assert!(replaced.is_none());
+        if !successor_tables.is_empty() {
+            self.committed_tables
+                .insert(successor_key, successor_tables);
+        }
+        self.counters.lifecycle_loan_exec_commits =
+            self.counters.lifecycle_loan_exec_commits.saturating_add(1);
+        Ok(super::ExecCommit::Borrowed(super::BorrowedExecCommit {
+            lender: lender_mm,
+            successor: successor_mm,
+            successor_tag,
+        }))
+    }
 }
 
 #[cfg(test)]
