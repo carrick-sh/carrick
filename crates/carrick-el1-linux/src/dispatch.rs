@@ -1915,43 +1915,14 @@ pub(super) enum NativeServiceDecision {
 /// host-file venue in the caller's ring namespace (None keeps the call's
 /// route); the bare-metal wrapper supplies the guest IPC venue and hardware
 /// validator, host witnesses their own, but everything after staging is this
-/// one body.
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
-#[inline(never)]
-pub(super) fn native_service_decision(
-    frame: &mut TrapFrame,
-    task: &CurrentTask,
-    action: Action,
-    exit: super::cow_resolver::FaultExit,
-    counters: &Counters,
-    owner: impl Fn() -> super::native_process_runtime::NativeThreadGroupOwner,
-    host_file: impl FnMut(
-        &TrapFrame,
-    ) -> Option<carrick_personality_linux::native_host_file::HostFileStage>,
-) -> NativeServiceDecision {
-    native_service_decision_with_fault_owner(
-        frame,
-        task,
-        action,
-        exit,
-        counters,
-        owner,
-        host_file,
-        |synthetic, fault_exit| {
-            super::cow_resolver::dispatch_fault(synthetic, counters, fault_exit)
-        },
-    )
-}
-
-/// [`native_service_decision`] with its stage-fault owner named: the
-/// shipping SVC exit passes `cow_resolver::dispatch_fault`. Hosted tests
-/// name an owner that supplies the access, which the hosted
-/// `dispatch_fault` never does, so the ARM lowering of a supplied stage
-/// runs off target.
+/// one body. `fault_owner` supplies a stage's user access: the shipping
+/// SVC exit passes `cow_resolver::dispatch_fault`. Hosted witnesses of a
+/// supplied stage name an owner that serves the access, which the hosted
+/// `dispatch_fault` never does.
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
-pub(super) fn native_service_decision_with_fault_owner(
+#[inline(never)]
+pub(super) fn native_service_decision(
     frame: &mut TrapFrame,
     task: &CurrentTask,
     action: Action,
@@ -2617,6 +2588,9 @@ fn arm_native_service_exit(
                 |fd| ipc::native_descriptor(&venue, table, fd),
                 &mut |out| native_source_releases(task, access, lock_slot, out),
             )
+        },
+        |synthetic, fault_exit| {
+            super::cow_resolver::dispatch_fault(synthetic, counters, fault_exit)
         },
     ) {
         NativeServiceDecision::Decline => return None,
@@ -10849,7 +10823,7 @@ mod supply_host_file_stage_tests {
         frame.x[8] = 63;
         let mut stages = 0u64;
         let mut supplied = Vec::new();
-        let decision = super::native_service_decision_with_fault_owner(
+        let decision = super::native_service_decision(
             &mut frame,
             &task,
             carrick_el1_abi::Action::Forward,

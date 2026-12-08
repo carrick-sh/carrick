@@ -690,6 +690,7 @@ fn run_arm_fork_exec_child_socket_poll(become_ready: bool) {
                     &mut |_| 0usize,
                 )
             },
+            |frame, exit| crate::cow_resolver::dispatch_fault(frame, counters, exit),
         ) {
             crate::dispatch::NativeServiceDecision::Reply(result) => return result,
             crate::dispatch::NativeServiceDecision::Begin(begin) => begin,

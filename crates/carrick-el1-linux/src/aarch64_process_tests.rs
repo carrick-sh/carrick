@@ -14309,6 +14309,7 @@ fn arm_irq_service_before_a_parked_anonymous_edit_keeps_the_edit() {
             counters,
             || crate::native_process_runtime::NativeThreadGroupOwner::Root,
             |_| None,
+            |frame, exit| crate::cow_resolver::dispatch_fault(frame, counters, exit),
         ) {
             crate::dispatch::NativeServiceDecision::Begin(begin) => begin,
             crate::dispatch::NativeServiceDecision::Decline => panic!("the IRQ was declined"),
