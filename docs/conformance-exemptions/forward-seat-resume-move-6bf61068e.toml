@@ -1,0 +1,17 @@
+schema = "carrick.conformance-exemption.v1"
+base = "134f04ae605023bd858f53cce770ee6db1e42f75"
+head = "6bf61068e8da1feca00ceeefcfb5c9efa6ffa7d9"
+contracts = [
+  "kernel.el1.guest-run-queue",
+  "kernel.el1.signal-delivery-owner",
+  "kernel.native.host-file-venue",
+  "kernel.scheduler.host-wait-handoff",
+  "kernel.signal.temporary-wait-mask",
+  "kernel.vcpu.shutdown-entry",
+  "process.exec.native-exe-link",
+]
+paths = [
+  "crates/carrick-runtime/src/vcpu_loop/executor/carrier/forward.rs",
+  "crates/carrick-runtime/src/vcpu_loop/executor/cpl0.rs",
+]
+rationale = "The exact diff moves the x86 CPL0 resume_blocked body (take the retained forward, resume the lease, route resume effects, restart an interrupted call, fold the completion under the retained venue, re-dispatch or re-sample readiness, then complete or park again) into the neutral resume_retained_forward in executor/carrier/forward.rs, behind ForwardSeat and ForwardBinding traits whose x86 impls delegate to the existing ProductionCpuLease and Cpl0TaskBinding methods, and replaces Cpl0ExitService::block_forward with the neutral block_bound_forward. The order and every branch are unchanged; no host-file, signal, run-queue, shutdown or exec path changes. Evidence is row-level just test-kvm and just test-soft-x86 main vs head on PR #3790, plus a red mutant on the re-dispatch site (x86_kvm_run blocked stdin read, ppoll and poll rows)."
