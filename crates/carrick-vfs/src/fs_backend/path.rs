@@ -33,7 +33,7 @@ pub fn normalize(path: &str) -> Option<PathBuf> {
 /// host, which is already in the encoded form).
 ///
 /// Returns `None` for a path that escapes the root or that has a component
-/// naming Carrick's reserved entry ([`is_reserved_host_name`]): neither is in
+/// naming Carrick's reserved entry (`is_reserved_host_name`): neither is in
 /// the guest namespace.
 pub fn normalize_raw(raw: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
