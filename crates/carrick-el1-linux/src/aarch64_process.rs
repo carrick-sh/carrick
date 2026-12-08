@@ -2343,6 +2343,17 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
     ) -> Result<carrick_guest_arch::CounterTick, crate::native_process_runtime::NativeFailure> {
         Ok(self.zone.latest_cpu_tick())
     }
+    /// A hosted build has no ISA timer to program: as [`Self::signal_now`]
+    /// reads the zone's tick, the deadline lives in the zone itself (the
+    /// record's timer lease or the process alarm word), which the caller has
+    /// already published before arming (#3821).
+    #[cfg(not(target_os = "none"))]
+    fn arm_signal_timer(
+        &mut self,
+        _deadline: carrick_guest_arch::Deadline,
+    ) -> Result<(), crate::native_process_runtime::NativeFailure> {
+        Ok(())
+    }
     #[inline(never)]
     fn apply_fault_reply(
         &mut self,
