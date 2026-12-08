@@ -966,7 +966,7 @@ test-soft-x86 *ARGS:
     # Skip the KVM-only exit_group-beside-readers row under CARRICK_VCPU=soft so
     # it never reports a trivial `ok` alongside its ignored `#3778` soft twin
     # (`..._on_soft_x86`).
-    {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" -- --skip serial_host --skip mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status_on_kvm </dev/null || red+=("x86_kvm_run")
+    {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" -- --skip serial_host --skip mounted_static_x86_exit_group_beside_host_file_readers_reports_its_status_on_kvm </dev/null || red+=("x86_kvm_run")
     env RUST_TEST_THREADS=1 {{_admit}} {{_cargo}} test --release --locked --no-fail-fast -p carrick-cli {{_platform_features}} --test x86_kvm_run "$@" serial_host </dev/null || red+=("x86_kvm_run (serial_host)")
     if [ "${#red[@]}" -ne 0 ]; then
         printf 'test-soft-x86: red soft-x86 selection: %s\n' "${red[@]}" >&2
