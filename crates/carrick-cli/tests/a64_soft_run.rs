@@ -215,6 +215,16 @@ fn soft_run_anonymous_first_touch_costs_a_bounded_count_per_fault() {
         per_fault(|w| w.code_flushes),
         per_fault(|w| w.tlb_invalidations),
     );
+    // The budget below compares differences: a counter left at zero, or an
+    // `anon` run that took no fault, would pass it vacuously.
+    assert!(
+        half.dispatches > 0 && half.retired_instructions > 0,
+        "the summary carries the root vCPU's work: half {half:?}"
+    );
+    assert!(
+        anon.retired_instructions > half.retired_instructions && anon.dispatches > half.dispatches,
+        "the anonymous first touches ran EL1 fault work: half {half:?}, anon {anon:?}"
+    );
     assert_eq!(
         (anon.code_flushes, anon.tlb_invalidations),
         (half.code_flushes, half.tlb_invalidations),

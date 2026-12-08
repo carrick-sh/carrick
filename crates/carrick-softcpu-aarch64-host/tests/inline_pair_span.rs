@@ -1,0 +1,399 @@
+//! Runtime witness for the inline register-pair page-span guard (#3787).
+//!
+//! `HostBlockRunner` with inline memory on runs an integer `LDP`/`STP`
+//! against the one 4 KiB host page it borrowed for the block. A pair whose
+//! last byte lies on the next guest page must take the handler instead:
+//! otherwise the host access runs past the borrowed page (host memory
+//! safety), and a fault on the second page would leave half a store done.
+//!
+//! Each row first touches page 1 through the handler, so the next block
+//! borrows page 1, then runs one pair with writeback whose last element is on
+//! page 2. Against an unmapped page 2 the pair takes a precise EL1 data abort
+//! with FAR on page 2, writes nothing to page 1 and leaves its base (a general
+//! register or SP) and transfer registers unchanged. Against a mapped page 2
+//! backed by a non-adjacent host page, both pages see the right bytes.
+//! A control row at a page offset that fits proves the pair did run inline.
+#![cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use carrick_guest_arch::FrameGpa;
+use carrick_mem::arch_sysregs::{MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP};
+use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, Report, Stop, run};
+use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor};
+use carrick_softcpu_aarch64::state::{
+    CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackPointer, StackSelect,
+    SystemValue, VirtualAddress,
+};
+use carrick_softcpu_aarch64::translate::BlockLimits;
+use carrick_softcpu_aarch64::{Gpr, OperandRegister};
+use carrick_softcpu_aarch64_host::{HostBlockRunner, HostError, SoftMemory};
+
+const PAGE: u64 = 4096;
+// Stage-1 tables (physical): L0, L1, L2, L3 covering VA 0..2 MiB.
+const TABLES: u64 = 0x10_0000;
+const CODE: u64 = 0x4000;
+const VBAR: u64 = 0x8000;
+// VA page 1 and page 2 of the straddle, and where each lives physically.
+// Page 2's frame is far from page 1's, at a lower address.
+const PAGE1_VA: u64 = 0x1_0000;
+const PAGE2_VA: u64 = PAGE1_VA + PAGE;
+const PAGE1_PA: u64 = 0x6_0000;
+const PAGE2_PA: u64 = 0x2_0000;
+
+// Values the guest stores, and the page fill it loads: distinct high-bit
+// words, so a truncated, swapped or sign-extended element shows.
+const X1: u64 = 0x8123_4567_89ab_cdef;
+const X2: u64 = 0xfedc_ba98_7654_3201;
+const FILL1: u8 = 0xa5;
+const FILL2: u8 = 0x3c;
+const PRIMER: u64 = 0x0bad_f00d_dead_beef;
+
+const HVC_DONE: u32 = 0xd400_0042; // hvc #2
+const HVC_VECTOR: u32 = 0xd400_0062; // hvc #3
+const STR_X7_X0: u32 = 0xf900_0007; // str x7, [x0]
+const LDR_X7_X0: u32 = 0xf940_0007; // ldr x7, [x0]
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    Store,
+    Load,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Base {
+    /// `[x3], #span`: post-index on a general register.
+    X3,
+    /// `[sp, #-span]!`: pre-index on SP, which lives in the block frame.
+    Sp,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    op: Op,
+    /// Element bytes: 8 for an x pair, 4 for a w pair.
+    element: u64,
+    base: Base,
+}
+
+impl Row {
+    fn span(self) -> u64 {
+        2 * self.element
+    }
+
+    fn word(self) -> u32 {
+        match (self.op, self.element, self.base) {
+            (Op::Store, 8, Base::X3) => 0xa881_0861, // stp x1, x2, [x3], #16
+            (Op::Load, 8, Base::X3) => 0xa8c1_0861,  // ldp x1, x2, [x3], #16
+            (Op::Store, 4, Base::X3) => 0x2881_0861, // stp w1, w2, [x3], #8
+            (Op::Load, 4, Base::X3) => 0x28c1_0861,  // ldp w1, w2, [x3], #8
+            (Op::Store, 8, Base::Sp) => 0xa9bf_0be1, // stp x1, x2, [sp, #-16]!
+            (Op::Load, 8, Base::Sp) => 0xa9ff_0be1,  // ldp x1, x2, [sp, #-16]!
+            (Op::Store, 4, Base::Sp) => 0x29bf_0be1, // stp w1, w2, [sp, #-8]!
+            (Op::Load, 4, Base::Sp) => 0x29ff_0be1,  // ldp w1, w2, [sp, #-8]!
+            _ => unreachable!(),
+        }
+    }
+
+    /// The base register value that makes the access start at `va`, and the
+    /// value writeback leaves it at.
+    fn base_for(self, va: u64) -> (u64, u64) {
+        match self.base {
+            Base::X3 => (va, va + self.span()),
+            Base::Sp => (va + self.span(), va),
+        }
+    }
+
+    fn mask(self) -> u64 {
+        if self.element == 8 {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        }
+    }
+}
+
+fn rows() -> Vec<Row> {
+    let mut rows = Vec::new();
+    for op in [Op::Store, Op::Load] {
+        for element in [8, 4] {
+            for base in [Base::X3, Base::Sp] {
+                rows.push(Row { op, element, base });
+            }
+        }
+    }
+    rows
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page2 {
+    Unmapped,
+    Mapped,
+}
+
+struct Fixture {
+    memory: SoftMemory,
+    cpu: CpuState,
+}
+
+fn x(cpu: &CpuState, n: u8) -> u64 {
+    cpu.read_operand(OperandRegister::Gpr(Gpr::new(n).unwrap()))
+        .0
+}
+
+fn set_x(cpu: &mut CpuState, n: u8, v: u64) {
+    cpu.write_operand(OperandRegister::Gpr(Gpr::new(n).unwrap()), RegisterValue(v));
+}
+
+fn put(memory: &mut SoftMemory, pa: u64, bytes: &[u8]) {
+    memory
+        .stage2_mut()
+        .write_gpa_bytes(pa, bytes)
+        .expect("fixture bytes");
+}
+
+fn get(memory: &SoftMemory, pa: u64, len: usize) -> Vec<u8> {
+    let ptr = memory.stage2().host_ptr(pa, len).expect("mapped bytes");
+    // SAFETY: `host_ptr` returned a live mapping of `len` bytes, and no
+    // guest code runs while this test reads it.
+    unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec()
+}
+
+/// A 4 KiB-granule, 48-bit stage-1 regime: identity for the code, vector and
+/// table pages; page 1 and (when mapped) page 2 at their own frames.
+fn fixture(row: Row, at: u64, page2: Page2) -> Fixture {
+    let mut memory = SoftMemory::new().expect("physical inventory");
+    for pa in [
+        TABLES,
+        TABLES + PAGE,
+        TABLES + 2 * PAGE,
+        TABLES + 3 * PAGE,
+        CODE,
+        VBAR,
+        PAGE1_PA,
+        PAGE2_PA,
+    ] {
+        memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+    }
+    let table = |next: u64| next | 0b11;
+    // AF, inner shareable, AttrIndx 0, EL1 read/write, a page descriptor.
+    let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+    put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+    put(
+        &mut memory,
+        TABLES + PAGE,
+        &table(TABLES + 2 * PAGE).to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        TABLES + 2 * PAGE,
+        &table(TABLES + 3 * PAGE).to_le_bytes(),
+    );
+    let mut l3 = vec![(CODE, CODE), (VBAR, VBAR), (PAGE1_VA, PAGE1_PA)];
+    if page2 == Page2::Mapped {
+        l3.push((PAGE2_VA, PAGE2_PA));
+    }
+    for (va, pa) in l3 {
+        put(
+            &mut memory,
+            TABLES + 3 * PAGE + 8 * (va / PAGE),
+            &leaf(pa).to_le_bytes(),
+        );
+    }
+    put(&mut memory, PAGE1_PA, &[FILL1; PAGE as usize]);
+    put(&mut memory, PAGE2_PA, &[FILL2; PAGE as usize]);
+
+    // Touch page 1 through the handler (no page is borrowed yet), so the
+    // next block borrows page 1; then run the pair, then stop.
+    let primer = match row.op {
+        Op::Store => STR_X7_X0,
+        Op::Load => LDR_X7_X0,
+    };
+    for (index, word) in [primer, row.word(), HVC_DONE].into_iter().enumerate() {
+        put(&mut memory, CODE + 4 * index as u64, &word.to_le_bytes());
+    }
+    // EL1 synchronous exception, current EL with SP_ELx.
+    put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
+
+    let mut cpu = CpuState::default();
+    cpu.pstate.el = ExceptionLevel::El1;
+    cpu.pstate.sp = StackSelect::El1;
+    cpu.pc = ProgramCounter(CODE);
+    cpu.el1.vbar = VirtualAddress(VBAR);
+    cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+    cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+    cpu.named.ttbr0 = SystemValue(TABLES);
+    cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+    set_x(&mut cpu, 0, PAGE1_VA);
+    set_x(&mut cpu, 7, PRIMER);
+    let (base, _) = row.base_for(at);
+    set_x(&mut cpu, 3, base);
+    cpu.sp_el1 = StackPointer(base);
+    // Loads overwrite these; a load that faults must not.
+    set_x(&mut cpu, 1, X1);
+    set_x(&mut cpu, 2, X2);
+    Fixture { memory, cpu }
+}
+
+fn launch(fixture: &mut Fixture) -> Report<HostError> {
+    let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+    assert!(
+        runner.inline_memory() && runner.retain_stage1(),
+        "this witness needs inline memory and the stage-1 TLB on"
+    );
+    run(
+        &mut fixture.cpu,
+        &mut ExclusiveMonitor::default(),
+        &mut fixture.memory,
+        &mut runner,
+        BlockLimits::default(),
+        8,
+    )
+}
+
+fn provider_exit(report: &Report<HostError>) -> (u64, u16) {
+    let Stop::Event {
+        instruction,
+        event: Event::ProviderExit(hvc),
+    } = report.stop
+    else {
+        panic!("expected a provider exit: {report}");
+    };
+    (instruction.pc().0, hvc.immediate.value())
+}
+
+/// Bytes `[offset, offset + len)` of a page, as the guest would see them.
+fn page_bytes(memory: &SoftMemory, pa: u64, offset: u64, len: u64) -> Vec<u8> {
+    get(memory, pa + offset, len as usize)
+}
+
+fn element_bytes(value: u64, row: Row) -> Vec<u8> {
+    value.to_le_bytes()[..row.element as usize].to_vec()
+}
+
+fn fill_word(fill: u8, row: Row) -> u64 {
+    u64::from_le_bytes([fill; 8]) & row.mask()
+}
+
+/// A pair that fits on page 1 runs inline: only the primer takes the handler.
+#[test]
+fn a_pair_that_fits_on_its_page_runs_inline() {
+    for row in rows() {
+        let at = PAGE1_VA + PAGE - 2 * row.span();
+        let mut fixture = fixture(row, at, Page2::Unmapped);
+        let report = launch(&mut fixture);
+        assert_eq!(provider_exit(&report), (CODE + 8, 2), "{row:?}: {report}");
+        assert_eq!(
+            report.work.memory_exits, 1,
+            "{row:?}: only the primer exits to the handler"
+        );
+        let (_, after) = row.base_for(at);
+        let cpu = &fixture.cpu;
+        match row.base {
+            Base::X3 => assert_eq!(x(cpu, 3), after, "{row:?}"),
+            Base::Sp => assert_eq!(cpu.sp_el1.0, after, "{row:?}"),
+        }
+    }
+}
+
+/// A pair at the last element of page 1 whose second element is on an
+/// unmapped page 2 takes a precise data abort: FAR on page 2, page 1
+/// untouched, base and transfer registers unchanged.
+#[test]
+fn a_pair_straddling_into_an_unmapped_page_faults_precisely() {
+    for row in rows() {
+        let at = PAGE1_VA + PAGE - row.element;
+        let mut fixture = fixture(row, at, Page2::Unmapped);
+        let page1_before = page_bytes(&fixture.memory, PAGE1_PA, 0, PAGE);
+        let report = launch(&mut fixture);
+        assert_eq!(
+            provider_exit(&report),
+            (VBAR + 0x200, 3),
+            "{row:?}: the pair entered the EL1 sync vector: {report}"
+        );
+        let cpu = &fixture.cpu;
+        assert_eq!(cpu.el1.elr.0, CODE + 4, "{row:?}: ELR is the pair");
+        assert_eq!(
+            cpu.el1.esr.0 >> 26,
+            0x25,
+            "{row:?}: data abort from the current EL, ESR={:#x}",
+            cpu.el1.esr.0
+        );
+        assert_eq!(
+            cpu.el1.far.0 & !(PAGE - 1),
+            PAGE2_VA,
+            "{row:?}: FAR {:#x} is on page 2",
+            cpu.el1.far.0
+        );
+        let page1_after = page_bytes(&fixture.memory, PAGE1_PA, 0, PAGE);
+        // The primer wrote page 1's first word, through the handler.
+        let mut expected = page1_before;
+        if row.op == Op::Store {
+            expected[..8].copy_from_slice(&PRIMER.to_le_bytes());
+        }
+        assert!(
+            page1_after == expected,
+            "{row:?}: page 1 holds no part of the faulting pair: tail {:02x?}",
+            &page1_after[PAGE as usize - 16..]
+        );
+        let (before, _) = row.base_for(at);
+        assert_eq!(x(cpu, 3), before, "{row:?}: x3 unchanged");
+        if row.base == Base::Sp {
+            assert_eq!(cpu.sp_el1.0, before, "{row:?}: SP unchanged");
+        }
+        assert_eq!((x(cpu, 1), x(cpu, 2)), (X1, X2), "{row:?}: transfers");
+    }
+}
+
+/// A pair at the last element of page 1 whose second element is on a mapped
+/// page 2, backed by a host page that is not page 1's neighbour, moves the
+/// right bytes on both pages and writes its base back.
+#[test]
+fn a_pair_straddling_into_a_non_adjacent_mapped_page_moves_both_elements() {
+    for row in rows() {
+        let at = PAGE1_VA + PAGE - row.element;
+        let mut fixture = fixture(row, at, Page2::Mapped);
+        let page1_host = fixture.memory.stage2().host_ptr(PAGE1_PA, 1).unwrap() as usize;
+        let page2_host = fixture.memory.stage2().host_ptr(PAGE2_PA, 1).unwrap() as usize;
+        assert_ne!(
+            page1_host + PAGE as usize,
+            page2_host,
+            "page 2's host backing must not follow page 1's"
+        );
+        let report = launch(&mut fixture);
+        assert_eq!(provider_exit(&report), (CODE + 8, 2), "{row:?}: {report}");
+        let element = row.element;
+        let cpu = &fixture.cpu;
+        match row.op {
+            Op::Store => {
+                assert_eq!(
+                    page_bytes(&fixture.memory, PAGE1_PA, PAGE - element, element),
+                    element_bytes(X1, row),
+                    "{row:?}: first element on page 1"
+                );
+                assert_eq!(
+                    page_bytes(&fixture.memory, PAGE2_PA, 0, element),
+                    element_bytes(X2, row),
+                    "{row:?}: second element on page 2"
+                );
+                assert_eq!(
+                    page_bytes(&fixture.memory, PAGE2_PA, element, 8),
+                    vec![FILL2; 8],
+                    "{row:?}: nothing past the pair"
+                );
+            }
+            Op::Load => {
+                assert_eq!(x(cpu, 1), fill_word(FILL1, row), "{row:?}: x1 from page 1");
+                assert_eq!(x(cpu, 2), fill_word(FILL2, row), "{row:?}: x2 from page 2");
+            }
+        }
+        let (_, after) = row.base_for(at);
+        match row.base {
+            Base::X3 => assert_eq!(x(cpu, 3), after, "{row:?}: x3 written back"),
+            Base::Sp => assert_eq!(cpu.sp_el1.0, after, "{row:?}: SP written back"),
+        }
+        assert_eq!(
+            report.work.memory_exits, 2,
+            "{row:?}: the straddling pair took the handler"
+        );
+    }
+}
