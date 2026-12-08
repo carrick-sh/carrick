@@ -11,7 +11,9 @@ use carrick_kernel::kernel::KernelContext;
 use carrick_kernel::kernel::continuation::test_support::bootstrap;
 use carrick_kernel::kernel::objects::{ExecutorId, MigratableTaskState, ThreadExecutionLease};
 use carrick_mem::memory::AddressSpace;
-use carrick_softcpu_aarch64_host::{GUEST_PAGE_BYTES, SoftAarch64Engine, SoftAarch64Vmm};
+use carrick_softcpu_aarch64_host::{
+    GUEST_PAGE_BYTES, SoftAarch64Engine, SoftAarch64Vmm, finalize_soft_root_image,
+};
 
 use super::super::forward::ForwardSeat;
 use super::super::{CarrierSeat, CarrierSeatFactory, IsaTaskBinding};
@@ -55,9 +57,9 @@ fn nop_elf() -> Vec<u8> {
     elf
 }
 
-/// A bare soft carrier engine (no EL1 zone) over the production runner.
-fn engine() -> SoftAarch64Engine {
-    let image = AddressSpace::load_elf_bytes_with_reader(&nop_elf(), &|_| None)
+/// The witness's root image, loaded but not yet finished for a carrier.
+fn loaded_image() -> AddressSpace {
+    AddressSpace::load_elf_bytes_with_reader(&nop_elf(), &|_| None)
         .expect("load the witness ELF")
         .with_vdso_auxv(false)
         .with_linux_initial_stack_execfn_page_size(
@@ -66,8 +68,23 @@ fn engine() -> SoftAarch64Engine {
             b"/seat",
             GUEST_PAGE_BYTES,
         )
-        .expect("initial stack");
+        .expect("initial stack")
+}
+
+/// A soft carrier engine over the production runner, its root image finished
+/// by the production seeding path (`finalize_soft_root_image`, the one
+/// `run_single_process` uses), so its CPU carries the EL1 controls (VBAR_EL1,
+/// MAIR_EL1, SCTLR_EL1.M) that every task load checks on its destination.
+fn engine() -> SoftAarch64Engine {
+    let image =
+        finalize_soft_root_image(loaded_image()).expect("seed the root image's EL1 surfaces");
     SoftAarch64Vmm::bring_up(&image, None, None).expect("soft carrier bring-up")
+}
+
+/// A soft carrier engine whose image was never finished: no EL1 vectors or
+/// stage-1 tables, so its CPU carries none of the EL1 controls.
+fn unseeded_engine() -> SoftAarch64Engine {
+    SoftAarch64Vmm::bring_up(&loaded_image(), None, None).expect("bare soft carrier bring-up")
 }
 
 /// One task bound on a claimed seat: its context, a running lease and its
@@ -81,9 +98,12 @@ struct Bound {
 }
 
 fn bound(pid: i32) -> Bound {
+    bound_on(pid, engine())
+}
+
+fn bound_on(pid: i32, mut engine: SoftAarch64Engine) -> Bound {
     let (_kernel, context) = bootstrap(pid);
     let mm = context.shared().mm().id();
-    let mut engine = engine();
     engine.bind_task_snapshot_identity(mm.raw(), mm.raw());
     engine
         .vcpu_mut()
@@ -176,6 +196,40 @@ fn soft_a64_binding_loads_and_saves_its_image_through_the_engine() {
         "the save missed the live X19"
     );
     assert!(seat.audit_boundary().is_ok(), "the save freed the seat");
+}
+
+/// A load onto a destination CPU that carries none of the EL1 controls (an
+/// engine whose root image skipped the production seeding) is refused by the
+/// destination invariant, and the refused load leaves the seat empty and its
+/// engine untouched.
+#[test]
+fn soft_a64_binding_refuses_a_destination_without_el1_controls() {
+    let Bound {
+        mut seat,
+        lease,
+        state,
+        binding,
+        ..
+    } = bound_on(3637, unseeded_engine());
+    seat.engine
+        .vcpu_mut()
+        .set_reg(Reg::X(19), CLOBBERED_X19)
+        .expect("clobber X19");
+    let refused = binding
+        .load_image(&mut seat, &lease, &state)
+        .expect_err("a destination without EL1 controls loaded");
+    assert!(
+        refused
+            .to_string()
+            .contains("destination executor invariant mismatch"),
+        "{refused}"
+    );
+    assert!(seat.audit_boundary().is_ok(), "a refused load holds a task");
+    assert_eq!(
+        x19(&mut seat),
+        CLOBBERED_X19,
+        "a refused load wrote the image"
+    );
 }
 
 /// A load is refused when the lease, the state or the seat disagrees with

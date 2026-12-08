@@ -1027,6 +1027,26 @@ where
     run_single_process_inner(config, executor, setup, signal_publish_hook)
 }
 
+/// Finish a loaded root image with the soft carrier's EL1 surfaces: the EL0
+/// entry trampoline, the EL1 vectors, syscall mailbox and clock, the identity
+/// page, the mailbox arena and the HVPatch stage-1 tables.
+///
+/// This is what seeds a soft root's first register file
+/// ([`carrick_aarch64::staged_cpu::StagedCpu::initial_root`] reads VBAR_EL1,
+/// MAIR_EL1 and SCTLR_EL1.M from it), so an engine brought up from its result
+/// satisfies the destination invariant that every task load checks
+/// (`restore_aarch64_task_state`). Every soft root goes through here: the
+/// production single-process runner, and any seat that loads a task image.
+pub fn finalize_soft_root_image(image: AddressSpace) -> Result<AddressSpace, String> {
+    image
+        .with_el0_trampoline()
+        .and_then(|img| img.with_el1_vectors_mailbox_clock(true, true, El1IrqMode::Gic))
+        .and_then(AddressSpace::with_identity_page)
+        .and_then(AddressSpace::with_syscall_mailbox_arena)
+        .and_then(AddressSpace::with_hvpatch_stage1_page_tables)
+        .map_err(|e| format!("finalize soft AArch64 AddressSpace: {e}"))
+}
+
 fn run_single_process_inner<X, F, H>(
     config: &SoftSingleProcessConfig<'_>,
     executor: X,
@@ -1100,13 +1120,7 @@ where
     .map_err(|e| format!("build initial stack: {e}"))?;
 
     let auxv_bytes = patch_stack_auxv_hwcap2(&mut image)?;
-    let image = image
-        .with_el0_trampoline()
-        .and_then(|img| img.with_el1_vectors_mailbox_clock(true, true, El1IrqMode::Gic))
-        .and_then(AddressSpace::with_identity_page)
-        .and_then(AddressSpace::with_syscall_mailbox_arena)
-        .and_then(AddressSpace::with_hvpatch_stage1_page_tables)
-        .map_err(|e| format!("finalize soft AArch64 AddressSpace: {e}"))?;
+    let image = finalize_soft_root_image(image)?;
 
     let root_ctx = dispatcher
         .capture_one_task_context()

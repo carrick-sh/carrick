@@ -10,6 +10,9 @@
 #   M4 the seat's task-custody check accepts any task.
 #   M5 a forward frame is accepted without being the engine's pending call.
 #   M6 the factory hands out any slot.
+#   M7 restore_aarch64_task_state skips the destination EL1-control check.
+#   M8 finalize_soft_root_image skips the EL1 vectors (VBAR_EL1 unseeded),
+#      so a production-seeded seat no longer passes that check.
 #
 # Runs on Linux arm64 only (the soft-a64-dispatch workflow's host). Refuses a
 # dirty tree and restores the mutated files on exit.
@@ -18,14 +21,15 @@ repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 seat=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
 engine=crates/carrick-aarch64/src/engine.rs
+runner=crates/carrick-softcpu-aarch64-host/src/runner.rs
 logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
 
-if [ -n "$(git status --porcelain --untracked-files=no -- "$seat" "$engine")" ]; then
+if [ -n "$(git status --porcelain --untracked-files=no -- "$seat" "$engine" "$runner")" ]; then
     echo "refusing to mutate a dirty tree" >&2
     exit 2
 fi
-restore() { git checkout -- "$seat" "$engine"; }
+restore() { git checkout -- "$seat" "$engine" "$runner"; }
 trap restore EXIT
 
 features=platform-linux,syscall-shim,test-support,carrier-pool-test-control
@@ -51,9 +55,10 @@ T3=soft_a64_binding_refuses_a_stale_generation_and_leaves_the_seat_empty
 T4=soft_a64_seat_refuses_a_task_it_does_not_hold
 T5=soft_a64_seat_refuses_a_forward_frame_that_is_not_pending
 T6=soft_a64_seat_factory_claims_slot_zero_once
+T7=soft_a64_binding_refuses_a_destination_without_el1_controls
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
-for t in "$T1" "$T2" "$T3" "$T4" "$T5" "$T6"; do
+for t in "$T1" "$T2" "$T3" "$T4" "$T5" "$T6" "$T7"; do
     log="$logs/baseline-$t.log"
     if ! witness "$t" > "$log" 2>&1; then
         echo "BASELINE-FAILED $t (log: $log)"; tail -40 "$log"; exit 1
@@ -101,4 +106,14 @@ mutant M5 "$T5" "a frame with no pending syscall completed" "$seat" \
 mutant M6 "$T6" "slot 1 is refused" "$seat" \
     '        if slot != SOFT_A64_SEAT_SLOT {' \
     '        if slot != SOFT_A64_SEAT_SLOT && slot > 1 {'
+mutant M7 "$T7" "a destination without EL1 controls loaded" "$engine" \
+    '        || destination.cpacr != boot.cpacr_el1
+    {' \
+    '        || destination.cpacr != boot.cpacr_el1
+    {
+    } else if false {'
+mutant M8 "$T2" "destination executor invariant mismatch" "$runner" \
+    '        .and_then(|img| img.with_el1_vectors_mailbox_clock(true, true, El1IrqMode::Gic))
+        .and_then(AddressSpace::with_identity_page)' \
+    '        .and_then(AddressSpace::with_identity_page)'
 exit "$failed"
