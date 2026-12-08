@@ -4317,16 +4317,6 @@ mod tests {
     /// consumed refusal shows in the final summary.
     #[test]
     fn a_refusal_published_while_a_peer_faults_is_consumed_by_its_retry() {
-        // Two published address spaces exceed the default test stack.
-        std::thread::Builder::new()
-            .stack_size(32 << 20)
-            .spawn(three_vcpu_refusal_race)
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    fn three_vcpu_refusal_race() {
         const ROUNDS: u64 = 64;
         let mm = 0x8000_0000_0000_0053;
         let base = 0x4000_0000;
@@ -4339,8 +4329,6 @@ mod tests {
         });
         let spaces = published_space(mm, 0x8800_0000);
         let roots = admitted_root(&spaces, mm, &[(base, 0x40_0000, 3)]);
-        let other_spaces = published_space(other_mm, 0x8a00_0000);
-        let other_roots = admitted_root(&other_spaces, other_mm, &[(base, 0x40_0000, 3)]);
         let boxes = Box::new(FrameGrantMailboxes::new());
         let scanning = core::sync::atomic::AtomicBool::new(true);
         let counters = Counters::default();
@@ -4371,47 +4359,48 @@ mod tests {
             .unwrap();
         let (boxes, counters, tasks, table, scanning) =
             (&*boxes, &counters, &tasks, &table, &scanning);
-        let (spaces, roots) = (&spaces, &roots);
-        let (other_spaces, other_roots) = (&other_spaces, &other_roots);
+        let (spaces, roots) = (&spaces, &*roots);
         let (round_tx, round_rx) = std::sync::mpsc::channel::<u64>();
         let (finished_tx, finished_rx) = std::sync::mpsc::channel::<(u64, bool)>();
-        let fault = move |slot: u64, page_va: u64| {
-            let (spaces, roots) = if slot == 2 {
-                (other_spaces, other_roots)
-            } else {
-                (spaces, roots)
+        let fault =
+            move |slot: u64,
+                  page_va: u64,
+                  spaces: &AddressSpaces,
+                  roots: &crate::memory::reservations::SharedReservations| {
+                let mut retry = write_translation_fault(slot, page_va);
+                // A served retry consumes every refusal covering its page; any
+                // other outcome leaves work the final sweep reports. Only a
+                // served fault commits its prepared page, so the resolver's
+                // record says whether this one was served.
+                let mut resolver = RecordingPreparedResolver::default();
+                let _ = dispatch_fault_with_prepared(
+                    &mut retry,
+                    counters,
+                    tasks,
+                    carrick_sched_core::spaces::notification::SpaceAccess::source_free(spaces),
+                    GrantMailboxes {
+                        own: boxes.slot(slot as usize).unwrap(),
+                        peers: Some(boxes),
+                    },
+                    Some(PreparedFaultPath::<_> {
+                        residency: table,
+                        resolver: &mut resolver,
+                        roots: Some(roots),
+                        file_slots: None,
+                    }),
+                    &mut NoopCowResolver,
+                );
+                !resolver.calls.is_empty()
             };
-            let mut retry = write_translation_fault(slot, page_va);
-            // A served retry consumes every refusal covering its page; any
-            // other outcome leaves work the final sweep reports. Only a
-            // served fault commits its prepared page, so the resolver's
-            // record says whether this one was served.
-            let mut resolver = RecordingPreparedResolver::default();
-            let _ = dispatch_fault_with_prepared(
-                &mut retry,
-                counters,
-                tasks,
-                carrick_sched_core::spaces::notification::SpaceAccess::source_free(spaces),
-                GrantMailboxes {
-                    own: boxes.slot(slot as usize).unwrap(),
-                    peers: Some(boxes),
-                },
-                Some(PreparedFaultPath::<_> {
-                    residency: table,
-                    resolver: &mut resolver,
-                    roots: Some(roots),
-                    file_slots: None,
-                }),
-                &mut NoopCowResolver,
-            );
-            !resolver.calls.is_empty()
-        };
         std::thread::scope(|scope| {
-            // The second scanner: its MM never carries a refusal.
+            // The second scanner: its MM never carries a refusal. Its
+            // address space lives on its own thread's stack.
             scope.spawn(move || {
+                let other_spaces = published_space(other_mm, 0x8a00_0000);
+                let other_roots = admitted_root(&other_spaces, other_mm, &[(base, 0x40_0000, 3)]);
                 while scanning.load(Ordering::Acquire) {
                     assert!(
-                        fault(2, base),
+                        fault(2, base, &other_spaces, &other_roots),
                         "vCPU 2's fault was not served, so it never scanned"
                     );
                 }
@@ -4426,7 +4415,7 @@ mod tests {
             }
             let _stop = StopScanning(scanning);
             scope.spawn(move || {
-                let fault = |page_va: u64| fault(1, page_va);
+                let fault = |page_va: u64| fault(1, page_va, spaces, roots);
                 let mut last = None;
                 loop {
                     match round_rx.try_recv() {
