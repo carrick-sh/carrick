@@ -1752,9 +1752,22 @@ where
     }
 }
 
-fn release_refusal(source: &FrameGrantMailbox, mm_key: u64, request_generation: u64) {
+/// Claim and release a refusal. A mailbox housed in the peer arena retires
+/// through its slot, clearing its pending bit before the slot becomes IDLE
+/// (#3797); an unhoused one (CPL0's single mailbox) has no summary bit.
+fn release_refusal(
+    mailboxes: GrantMailboxes<'_>,
+    source: &FrameGrantMailbox,
+    mm_key: u64,
+    request_generation: u64,
+) {
+    let housed = mailboxes.peers.and_then(|arena| arena.housing(source));
     if source.claim_response(mm_key, request_generation).is_some() {
-        assert!(source.finish_response(mm_key, request_generation));
+        let finished = match housed {
+            Some(housed) => housed.finish_response(mm_key, request_generation),
+            None => source.finish_response(mm_key, request_generation),
+        };
+        assert!(finished);
     }
 }
 
@@ -1775,6 +1788,7 @@ fn consume_refusal(
         .map(|response| (mailboxes.own, response))
         .or_else(|| {
             mailboxes.peers?.find_pending_response(|peer| {
+                let peer = peer.mailbox();
                 peer.response_covering_fault(mm_key, far, access)
                     .map(|response| (peer, response))
             })
@@ -1783,7 +1797,12 @@ fn consume_refusal(
         return false;
     };
     let current = current_incarnation() == Some(response.request.reservation_incarnation);
-    release_refusal(source, mm_key, response.request.request_generation);
+    release_refusal(
+        mailboxes,
+        source,
+        mm_key,
+        response.request.request_generation,
+    );
     current
 }
 
@@ -1799,13 +1818,18 @@ fn consume_refusal(
 fn consume_served_refusals(mailboxes: GrantMailboxes<'_>, mm_key: u64, far: u64, access: u64) {
     let release = |source: &FrameGrantMailbox| {
         if let Some(response) = source.response_covering_fault(mm_key, far, access) {
-            release_refusal(source, mm_key, response.request.request_generation);
+            release_refusal(
+                mailboxes,
+                source,
+                mm_key,
+                response.request.request_generation,
+            );
         }
     };
     release(mailboxes.own);
     if let Some(peers) = mailboxes.peers {
         peers.find_pending_response(|peer| {
-            release(peer);
+            release(peer.mailbox());
             None::<()>
         });
     }
@@ -4178,6 +4202,11 @@ mod tests {
                 boxes.iter().all(|mailbox| !mailbox.has_guest_work()),
                 "migrated={migrated}: a refusal outlived the fault it answered"
             );
+            assert_eq!(
+                boxes.pending().snapshot(),
+                [0; carrick_el1_abi::FRAME_GRANT_PENDING_WORDS],
+                "migrated={migrated}: a consumed refusal left its summary bit"
+            );
 
             let mut next = write_translation_fault(0, base + 0x20_0000);
             assert_eq!(
@@ -4207,19 +4236,90 @@ mod tests {
         }
     }
 
-    /// #3797, two live threads: vCPU 1 keeps taking served first touches on
-    /// resident pages while the host publishes a refusal on vCPU 0's mailbox
-    /// for the page vCPU 1 is about to retry. Each publication races scans
-    /// of the previous page (which clear and re-set its summary bit), so a
-    /// lost bit leaves the refusal in RESPONSE after a fault that should have
-    /// consumed it, and vCPU 0's slot can never request again.
+    /// #3797: a retry migrated off the vCPU whose request the host refused,
+    /// for a page that is not resident, reaches `consume_refusal` (not the
+    /// served path). It must find the refusal on the peer's mailbox through
+    /// the pending summary, consume it and retire its bit, and forward once
+    /// without publishing a second request on its own slot. Missing the peer
+    /// would re-request the page on slot 1 and strand slot 0 in RESPONSE.
+    #[test]
+    fn a_migrated_retry_of_a_refused_fault_consumes_the_peer_refusal() {
+        let mm = 0x8000_0000_0000_0057;
+        let base = 0x5000_0000;
+        let va = base + 0x3018;
+        let tasks = [(); 2].map(|()| {
+            let task = CurrentTask::new();
+            task.mm.key.store(mm, Ordering::Release);
+            task
+        });
+        let spaces = published_space(mm, (36_u64 << 48) | 0x8d00_0000_0000);
+        let roots = admitted_root(&spaces, mm, &[(base, 0x20_0000, 3)]);
+        let residency = carrick_el1_abi::FrameGrantResidencyTable::new();
+        let boxes = Box::new(FrameGrantMailboxes::new());
+        let counters = Counters::default();
+        let fault = |slot: u64| {
+            let mut frame = write_translation_fault(slot, va);
+            dispatch_fault_with_prepared(
+                &mut frame,
+                &counters,
+                &tasks,
+                carrick_sched_core::spaces::notification::SpaceAccess::source_free(&spaces),
+                GrantMailboxes {
+                    own: boxes.slot(slot as usize).unwrap(),
+                    peers: Some(&boxes),
+                },
+                Some(PreparedFaultPath::<_> {
+                    residency: &residency,
+                    resolver: &mut NoopPreparedResolver,
+                    roots: Some(&roots),
+                    file_slots: None,
+                }),
+                &mut NoopCowResolver,
+            )
+        };
+
+        assert_eq!(fault(0), Action::Forward);
+        let origin = boxes.housed(0).unwrap();
+        let request = origin
+            .claim_request()
+            .expect("the first touch requests a grant");
+        assert!(origin.publish_refusal(FRAME_GRANT_ERR_DENIED));
+        assert_eq!(boxes.pending().snapshot()[0], 1);
+
+        assert_eq!(fault(1), Action::Forward, "the refusal forwards the retry");
+        assert_eq!(
+            boxes.slot(1).unwrap().state.load(Ordering::Acquire),
+            FRAME_GRANT_MAILBOX_IDLE,
+            "the migrated retry re-requested a page its peer's refusal answered"
+        );
+        assert_eq!(
+            origin.state.load(Ordering::Acquire),
+            FRAME_GRANT_MAILBOX_IDLE,
+            "the peer's refusal (generation {:#x}) outlived the retry",
+            request.request_generation
+        );
+        assert_eq!(
+            boxes.pending().snapshot(),
+            [0; carrick_el1_abi::FRAME_GRANT_PENDING_WORDS],
+            "the consumed refusal left its summary bit"
+        );
+    }
+
+    /// #3797, three live threads: vCPU 1 keeps taking served first touches
+    /// on resident pages while the host publishes a refusal on vCPU 0's
+    /// mailbox for the page vCPU 1 is about to retry, and vCPU 2 scans the
+    /// summary throughout from faults of its own on another resident page.
+    /// Each publication races both scanners, so a bit hidden or lost leaves
+    /// the refusal in RESPONSE after a fault that should have consumed it,
+    /// and vCPU 0's slot can never request again; a bit left behind by a
+    /// consumed refusal shows in the final summary.
     #[test]
     fn a_refusal_published_while_a_peer_faults_is_consumed_by_its_retry() {
         const ROUNDS: u64 = 64;
         let mm = 0x8000_0000_0000_0053;
         let base = 0x4000_0000;
         let page = |round: u64| base + round * 4096;
-        let tasks = [(); 2].map(|()| {
+        let tasks = [(); 3].map(|()| {
             let task = CurrentTask::new();
             task.mm.key.store(mm, Ordering::Release);
             task
@@ -4227,6 +4327,7 @@ mod tests {
         let spaces = published_space(mm, 0x8800_0000);
         let roots = admitted_root(&spaces, mm, &[(base, 0x40_0000, 3)]);
         let boxes = Box::new(FrameGrantMailboxes::new());
+        let scanning = core::sync::atomic::AtomicBool::new(true);
         let counters = Counters::default();
         let table = carrick_el1_abi::FrameGrantResidencyTable::new();
         table
@@ -4234,57 +4335,79 @@ mod tests {
                 mm_key: mm,
                 semantic_base: base,
                 physical_ipa: 0x9000_0000,
-                len: ROUNDS * 4096,
+                len: (ROUNDS + 1) * 4096,
                 mapping_id: 11,
                 frame_id: 12,
                 owner_generation: 13,
                 inventory_revision: 14,
             })
             .unwrap();
-        let (boxes, counters, tasks, spaces, roots, table) =
-            (&*boxes, &counters, &tasks, &spaces, &roots, &table);
+        let (boxes, counters, tasks, spaces, roots, table, scanning) = (
+            &*boxes, &counters, &tasks, &spaces, &roots, &table, &scanning,
+        );
         let (round_tx, round_rx) = std::sync::mpsc::channel::<u64>();
-        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<u64>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<(u64, Action)>();
+        let fault = move |slot: u64, page_va: u64| {
+            let mut retry = write_translation_fault(slot, page_va);
+            // A served retry consumes every refusal covering its page; any
+            // other outcome leaves work the final sweep reports.
+            dispatch_fault_with_prepared(
+                &mut retry,
+                counters,
+                tasks,
+                carrick_sched_core::spaces::notification::SpaceAccess::source_free(spaces),
+                GrantMailboxes {
+                    own: boxes.slot(slot as usize).unwrap(),
+                    peers: Some(boxes),
+                },
+                Some(PreparedFaultPath::<_> {
+                    residency: table,
+                    resolver: &mut RecordingPreparedResolver::default(),
+                    roots: Some(roots),
+                    file_slots: None,
+                }),
+                &mut NoopCowResolver,
+            )
+        };
         std::thread::scope(|scope| {
+            // The second scanner: its page never carries a refusal.
             scope.spawn(move || {
-                let own = boxes.slot(1).unwrap();
-                let fault = |page_va: u64| {
-                    let mut retry = write_translation_fault(1, page_va);
-                    // A served retry consumes the refusal; any other
-                    // outcome leaves work the final sweep reports.
-                    let _ = dispatch_fault_with_prepared(
-                        &mut retry,
-                        counters,
-                        tasks,
-                        carrick_sched_core::spaces::notification::SpaceAccess::source_free(spaces),
-                        GrantMailboxes {
-                            own,
-                            peers: Some(boxes),
-                        },
-                        Some(PreparedFaultPath::<_> {
-                            residency: table,
-                            resolver: &mut RecordingPreparedResolver::default(),
-                            roots: Some(roots),
-                            file_slots: None,
-                        }),
-                        &mut NoopCowResolver,
-                    );
-                };
+                while scanning.load(Ordering::Acquire) {
+                    let _ = fault(2, page(ROUNDS));
+                }
+            });
+            // Stop the second scanner however the rounds end, so a failed
+            // round reports instead of hanging the scope.
+            struct StopScanning<'a>(&'a core::sync::atomic::AtomicBool);
+            impl Drop for StopScanning<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _stop = StopScanning(scanning);
+            scope.spawn(move || {
+                let fault = |page_va: u64| fault(1, page_va);
                 let mut last = None;
                 loop {
                     match round_rx.try_recv() {
                         // The host published this round's refusal before
-                        // sending it: one fault on its page must consume it.
+                        // sending it: the served fault on its page must
+                        // consume it. A fault that contends with vCPU 2 for
+                        // the MM is "not now" (Forward) and the guest reruns
+                        // the instruction, so the served rerun is judged.
                         Ok(current) => {
-                            fault(page(current));
+                            let action = (0..1_000)
+                                .map(|_| fault(page(current)))
+                                .find(|action| *action == Action::Served)
+                                .unwrap_or(Action::Forward);
                             last = Some(current);
-                            finished_tx.send(current).unwrap();
+                            finished_tx.send((current, action)).unwrap();
                         }
                         // Keep scanning the last page while the host
                         // publishes the next refusal, racing its summary bit.
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
                             if let Some(previous) = last {
-                                fault(page(previous));
+                                let _ = fault(page(previous));
                             }
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -4306,15 +4429,13 @@ mod tests {
                 // Published while vCPU 1 may be mid-scan of the last page.
                 assert!(origin.publish_refusal(FRAME_GRANT_ERR_DENIED));
                 round_tx.send(current).unwrap();
-                assert_eq!(
-                    finished_rx.recv().expect("the faulting vCPU stopped"),
-                    current
-                );
+                let (finished, action) = finished_rx.recv().expect("the faulting vCPU stopped");
+                assert_eq!(finished, current);
                 let state = origin.state.load(Ordering::Acquire);
                 assert_eq!(
                     state,
                     FRAME_GRANT_MAILBOX_IDLE,
-                    "round {current}: the refusal outlived a fault on its page (summary {:x?})",
+                    "round {current}: the refusal outlived a fault on its page ({action:?}, summary {:x?})",
                     boxes.pending().snapshot()
                 );
             }
@@ -4323,6 +4444,11 @@ mod tests {
         assert!(
             boxes.iter().all(|mailbox| !mailbox.has_guest_work()),
             "a refusal outlived the fault it answered"
+        );
+        assert_eq!(
+            boxes.pending().snapshot(),
+            [0; carrick_el1_abi::FRAME_GRANT_PENDING_WORDS],
+            "a consumed refusal left its summary bit"
         );
     }
 
