@@ -139,6 +139,10 @@ static void on_time(const char *name) {
     put_num(alarms);
     put("\n");
     put(name);
+    put("_late_ms=");
+    put_num(late_ms);
+    put("\n");
+    put(name);
     put("_on_time=");
     put_num(alarms == 1 && late_ms >= 0 && late_ms < BOUND_MS);
     put("\n");
