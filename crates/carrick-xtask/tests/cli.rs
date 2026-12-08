@@ -557,8 +557,8 @@ fn lint_source_without_a_derivable_base_fails_closed_unless_opted_out() {
 #[test]
 fn lint_source_on_main_itself_compares_the_tip_commit() {
     // HEAD at origin/main is its own merge base; CI's push run compares the
-    // previous tip, so the derived base is HEAD's first parent. A base that is
-    // set stays authoritative: only the unset variable is derived.
+    // previous tip, so the derived base is HEAD's first parent, and the banner
+    // names that derivation.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fixture_git(root, &["init", "-q"]);
@@ -578,11 +578,90 @@ fn lint_source_on_main_itself_compares_the_tip_commit() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains(&format!(
-            "lint-source: CARRICK_PROBE_COVERAGE_BASE unset; derived range base {parent} (git merge-base origin/main HEAD)"
+            "lint-source: CARRICK_PROBE_COVERAGE_BASE unset; derived range base {parent} (HEAD^1: HEAD is the merge base with origin/main)"
         )),
         "stdout: {stdout}\nstderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn lint_source_keeps_a_set_base_and_derives_only_the_unset_one() {
+    // A base that is set stays authoritative: only the unset variable is
+    // derived. History: origin/main -> `mid` drops a kvm-lane test -> `tip`
+    // removes a probe. CARRICK_AUTHORITY_BASE=mid, so retired-tests compares
+    // mid..tip and sees no dropped test; overriding it with the derived base
+    // (origin/main) would fail it. CARRICK_PROBE_COVERAGE_BASE is the empty
+    // string, as on CI's nightly and dispatch runs: it counts as unset, so
+    // probe-coverage compares origin/main..tip and fails on the probe.
+    let fixture = full_source_fixture();
+    let root = fixture.path();
+    fixture_git(root, &["init", "-q"]);
+    let base = fixture_commit(root, "main");
+    fixture_git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+
+    let kvm = root.join("crates/carrick-cli/tests/x86_kvm_run.rs");
+    let source = std::fs::read_to_string(&kvm).unwrap();
+    let old = "fn image_path_and_shebang_entrypoints_use_the_shared_resolver()";
+    assert!(source.contains(old), "fixture test moved; pick another");
+    std::fs::write(
+        &kvm,
+        source.replace(old, "fn image_paths_and_shebangs_share_one_resolver()"),
+    )
+    .unwrap();
+    let mid = fixture_commit(root, "mid drops a test");
+    assert_ne!(mid, base);
+
+    let inventory_path = root.join("conformance-probes/probe-inventory.json");
+    let mut inventory: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&inventory_path).unwrap()).unwrap();
+    assert!(inventory.remove("abortdeath").is_some());
+    std::fs::write(
+        &inventory_path,
+        serde_json::to_string_pretty(&inventory).unwrap() + "\n",
+    )
+    .unwrap();
+    std::fs::remove_file(root.join("conformance-probes/src/bin/abortdeath.rs")).unwrap();
+    fixture_commit(root, "tip removes a probe");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .arg("--root")
+        .arg(root)
+        .arg("lint-source")
+        .env("CARRICK_AUTHORITY_BASE", &mid)
+        .env("CARRICK_PROBE_COVERAGE_BASE", "")
+        .env_remove("CARRICK_LINT_NO_BASE")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "lint-source: CARRICK_PROBE_COVERAGE_BASE unset; derived range base {base} (git merge-base origin/main HEAD)"
+        )),
+        "stdout: {stdout}"
+    );
+    assert_eq!(
+        lint_verdicts(&stdout),
+        [
+            "lint-source: workflow-patches: ok",
+            "lint-source: terminal-custody: ok",
+            "lint-source: copyout-debt: ok",
+            "lint-source: guest-copy-debt: ok",
+            "lint-source: test-lanes check: ok",
+            "lint-source: probe-coverage: FAIL",
+            "lint-source: probe-emitters check: ok",
+            "lint-source: authority-debt --source-only: ok",
+            "lint-source: retired-tests: ok",
+        ],
+        "the set CARRICK_AUTHORITY_BASE governs retired-tests: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("image_path_and_shebang_entrypoints_use_the_shared_resolver"),
+        "retired-tests compared mid..tip, not the derived base: {stdout}"
+    );
+    assert!(stdout.contains("abortdeath"), "stdout: {stdout}");
 }
 
 #[test]

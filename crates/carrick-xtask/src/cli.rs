@@ -956,7 +956,8 @@ fn env_is_set(name: &str) -> bool {
 /// The base a local run compares against: the merge base with
 /// [`LINT_BASE_REF`], or its first parent when `HEAD` is that merge base (a
 /// run on main itself compares the tip commit, as CI's push base does).
-fn derive_lint_base(root: Option<&Path>) -> Result<String, String> {
+/// Returns the base and the derivation that produced it.
+fn derive_lint_base(root: Option<&Path>) -> Result<(String, String), String> {
     let root = resolve_repo_info(root)
         .map_err(|error| error.to_string())?
         .repository_root;
@@ -968,9 +969,14 @@ fn derive_lint_base(root: Option<&Path>) -> Result<String, String> {
     let head = rev(&["rev-parse", "--verify", "HEAD^{commit}"])?;
     let base = rev(&["merge-base", LINT_BASE_REF, "HEAD"])?;
     if base != head {
-        return Ok(base);
+        return Ok((base, format!("git merge-base {LINT_BASE_REF} HEAD")));
     }
-    rev(&["rev-parse", "--verify", "HEAD^1^{commit}"])
+    rev(&["rev-parse", "--verify", "HEAD^1^{commit}"]).map(|parent| {
+        (
+            parent,
+            format!("HEAD^1: HEAD is the merge base with {LINT_BASE_REF}"),
+        )
+    })
 }
 
 fn run_lint_source<W: Write>(root: Option<PathBuf>, writer: &mut W) -> Result<(), CliError> {
@@ -1008,7 +1014,7 @@ fn run_lint_source<W: Write>(root: Option<PathBuf>, writer: &mut W) -> Result<()
         writeln!(writer, "{message}").map_err(io)?;
         None
     } else {
-        let base = derive_lint_base(root.as_deref()).map_err(|reason| {
+        let (base, source) = derive_lint_base(root.as_deref()).map_err(|reason| {
             CliError::LintSourceBase(format!(
                 "{} unset and no base could be derived from `git merge-base {LINT_BASE_REF} HEAD` ({reason}); fetch {LINT_BASE_REF}, set {} to the change-range base, or set {LINT_NO_BASE_ENV}=1 to skip the range checks deliberately",
                 unset.join(", "),
@@ -1017,7 +1023,7 @@ fn run_lint_source<W: Write>(root: Option<PathBuf>, writer: &mut W) -> Result<()
         })?;
         writeln!(
             writer,
-            "lint-source: {} unset; derived range base {base} (git merge-base {LINT_BASE_REF} HEAD)",
+            "lint-source: {} unset; derived range base {base} ({source})",
             unset.join(", ")
         )
         .map_err(io)?;
