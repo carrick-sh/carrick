@@ -213,15 +213,18 @@ impl SoftA64ForwardFrame {
         }
     }
 
-    /// Refuse a frame that is not the engine's pending syscall.
+    /// Refuse a frame that is not the engine's pending syscall: the engine
+    /// owes a return (its resume PC is set until `complete_syscall`) and
+    /// the call it owes is this frame's.
     fn check_pending(&self, seat: &SoftA64Seat) -> Result<(), TrapError> {
-        if seat.engine.last_syscall_nr() == Some(self.number) {
+        let owed = seat.engine.pending_resume_pc().is_some();
+        let pending = seat.engine.last_syscall_nr();
+        if owed && pending == Some(self.number) {
             Ok(())
         } else {
             Err(TrapError::Hypervisor(format!(
-                "soft A64 forward frame for syscall {} is not the engine's pending {:?}",
-                self.number,
-                seat.engine.last_syscall_nr()
+                "soft A64 forward frame for syscall {} is not the engine's pending {pending:?} (return owed: {owed})",
+                self.number
             )))
         }
     }
