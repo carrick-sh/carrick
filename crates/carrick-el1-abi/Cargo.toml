@@ -15,12 +15,14 @@ carrick-inotify-core = { path = "../carrick-inotify-core" }
 carrick-mmu-core = { path = "../carrick-mmu-core" }
 carrick-sched-core = { path = "../carrick-sched-core" }
 carrick-signal-core = { path = "../carrick-signal-core" }
+carrick-core = { path = "../carrick-core" }
 carrick-core-abi = { path = "../carrick-core-abi" }
 carrick-el1-control-abi = { path = "../carrick-el1-control-abi" }
-carrick-personality-linux = { path = "../carrick-personality-linux" }
+carrick-personality-api = { path = "../carrick-personality-api" }
 carrick-syscall-abi = { path = "../carrick-syscall-abi" }
 
 [features]
+host-test = []
 # Substitutions exist only in this crate's unit-test target, never the ABI.
 loom = []
 

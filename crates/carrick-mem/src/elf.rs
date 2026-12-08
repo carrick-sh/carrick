@@ -6,8 +6,8 @@ use goblin::elf::Elf;
 use goblin::elf::header::{EM_AARCH64, EM_X86_64, ET_DYN, ET_EXEC};
 use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_LOAD};
 
-/// The ET_DYN (PIE) main-executable load base, owned by the Linux layout.
-pub use carrick_personality_linux::mm::LINUX_PIE_DEFAULT_BASE;
+/// The ET_DYN (PIE) main-executable load base, owned by the Linux ABI layout.
+pub use carrick_abi::mm::LINUX_PIE_DEFAULT_BASE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ::serde::Serialize)]
 #[serde(rename_all = "snake_case")]
