@@ -1468,6 +1468,9 @@ enum NativeServiceStage {
     Fault {
         fault: carrick_guest_arch::FaultInfo,
         prefix: Option<StagePrefix>,
+        /// The owner fault selector's answer, when staging already fed it
+        /// this access ([`supply_host_file_stage`]).
+        dispatched: Option<(Action, super::cow_resolver::FaultExit)>,
     },
     Return(i64),
     Operation,
@@ -1494,6 +1497,70 @@ impl<V: file::MemoryValidator> carrick_personality_linux::native_host_file::Host
     }
     fn readable(&mut self, src: u64, len: usize) -> usize {
         self.0.validator.readable_bytes(src, len)
+    }
+}
+
+/// One synchronous supply of a stage's user access, by the ISA's fault venue.
+#[derive(Debug, Eq, PartialEq)]
+pub enum StageAccessSupply<R> {
+    /// The owner resolved the access in place; staging may continue.
+    Supplied,
+    /// The access needs its owner's settlement (a wait, a service, a
+    /// refusal): the venue settles `R` against the stage that asked for it.
+    Settle(R),
+}
+
+/// Where a host-file stage stands once its user accesses were supplied.
+#[derive(Debug, Eq, PartialEq)]
+pub enum SuppliedHostFileStage<R> {
+    /// Every access the stage named was supplied: the call proceeds as this
+    /// stage, in the same entry, with no re-dispatch.
+    Staged(carrick_personality_linux::native_host_file::HostFileStage),
+    /// This stage's access needs the venue's settlement.
+    Settle(
+        carrick_personality_linux::native_host_file::HostFileStage,
+        R,
+    ),
+    /// Staging stopped making progress (an access already supplied faults
+    /// again, or the call no longer stages): re-enter the call, as every
+    /// stage fault did before #3275.
+    Rerun,
+}
+
+/// Supply a host-file stage's user accesses and continue staging in the
+/// same entry, at the next access it names (#3275). A call whose output
+/// spans fresh pages names one page per stage; rerunning the whole syscall
+/// dispatch for each of them cost one re-entry per destination page (1266
+/// dispatches for 90 `pread64` calls into fresh maps). The continuation's
+/// offset is the last supplied address: staging only moves forward through
+/// the call's declared ranges, so a later stage must name a higher address.
+/// Anything else (the access refaulted after its supply, a gather out of
+/// order, or a stage that vanished) reruns the call through its dispatch,
+/// the slow but exact path. Staging is effect-free, so restaging is too.
+pub fn supply_host_file_stage<R>(
+    first: carrick_personality_linux::native_host_file::HostFileStage,
+    mut restage: impl FnMut() -> Option<carrick_personality_linux::native_host_file::HostFileStage>,
+    mut supply: impl FnMut(u64, carrick_guest_arch::Access) -> StageAccessSupply<R>,
+) -> SuppliedHostFileStage<R> {
+    let mut stage = first;
+    let mut supplied: Option<u64> = None;
+    loop {
+        let Some((address, access)) = stage.fault() else {
+            return SuppliedHostFileStage::Staged(stage);
+        };
+        if supplied.is_some_and(|last| address <= last) {
+            return SuppliedHostFileStage::Rerun;
+        }
+        match supply(address, access) {
+            StageAccessSupply::Supplied => supplied = Some(address),
+            StageAccessSupply::Settle(settle) => {
+                return SuppliedHostFileStage::Settle(stage, settle);
+            }
+        }
+        match restage() {
+            Some(next) => stage = next,
+            None => return SuppliedHostFileStage::Rerun,
+        }
     }
 }
 
@@ -1843,7 +1910,7 @@ pub(super) fn native_service_decision(
     exit: super::cow_resolver::FaultExit,
     counters: &Counters,
     owner: impl Fn() -> super::native_process_runtime::NativeThreadGroupOwner,
-    host_file: impl FnOnce(
+    mut host_file: impl FnMut(
         &TrapFrame,
     ) -> Option<carrick_personality_linux::native_host_file::HostFileStage>,
 ) -> NativeServiceDecision {
@@ -1855,6 +1922,7 @@ pub(super) fn native_service_decision(
         Some(NativeExecStage::Fault(fault)) => NativeServiceStage::Fault {
             fault,
             prefix: None,
+            dispatched: None,
         },
         // Only an unserved call crosses. A call served with owed host
         // work first settles that work (CarrierWork) and is replayed;
@@ -1869,87 +1937,132 @@ pub(super) fn native_service_decision(
                 requested,
             }
         }
-        None => match host_file(frame) {
-            Some(carrick_personality_linux::native_host_file::HostFileStage::Request {
-                record,
-                output,
-                resolves_path,
-                map,
-                chdir,
-            }) => NativeServiceStage::HostFile(alloc::boxed::Box::new(StagedHostFile {
-                record,
-                output,
-                resolves_path,
-                map,
-                chdir,
-            })),
-            Some(carrick_personality_linux::native_host_file::HostFileStage::Returned(result)) => {
-                NativeServiceStage::Return(native_host_file_return(
+        None => {
+            // Supply each fresh page a stage names and stage again in this
+            // entry (#3275); only an access its owner must settle leaves
+            // with the stage that named it, already dispatched below.
+            let mut dispatched = None;
+            let staged = match host_file(frame).map(|first| {
+                supply_host_file_stage(
+                    first,
+                    || host_file(frame),
+                    |address, access| {
+                        let fault = native_host_file_fault(address, access);
+                        let mut synthetic = *frame;
+                        synthetic.esr = native_stage_fault_syndrome(fault);
+                        synthetic.far = fault.address.raw();
+                        let mut fault_exit = super::cow_resolver::FaultExit::default();
+                        match super::cow_resolver::dispatch_fault(
+                            &mut synthetic,
+                            counters,
+                            &mut fault_exit,
+                        ) {
+                            Action::Served => StageAccessSupply::Supplied,
+                            action => StageAccessSupply::Settle((action, fault_exit)),
+                        }
+                    },
+                )
+            }) {
+                None => None,
+                Some(SuppliedHostFileStage::Staged(stage)) => Some(stage),
+                Some(SuppliedHostFileStage::Settle(stage, settled)) => {
+                    dispatched = Some(settled);
+                    Some(stage)
+                }
+                Some(SuppliedHostFileStage::Rerun) => {
+                    // Staging made no descriptor/IPC effect: re-enter the
+                    // ring at the same SVC.
+                    rewind_live_frame(frame);
+                    return NativeServiceDecision::Action(Action::Served);
+                }
+            };
+            match staged {
+                Some(carrick_personality_linux::native_host_file::HostFileStage::Request {
+                    record,
+                    output,
+                    resolves_path,
+                    map,
+                    chdir,
+                }) => NativeServiceStage::HostFile(alloc::boxed::Box::new(StagedHostFile {
+                    record,
+                    output,
+                    resolves_path,
+                    map,
+                    chdir,
+                })),
+                Some(carrick_personality_linux::native_host_file::HostFileStage::Returned(
+                    result,
+                )) => NativeServiceStage::Return(native_host_file_return(
                     result.raw(),
                     carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
                     counters,
                     child,
-                ))
-            }
-            Some(carrick_personality_linux::native_host_file::HostFileStage::InRingReply {
-                output,
-                bytes,
-            }) => {
-                // Staging proved the destination writable; the ring
-                // copies its own answer.
-                let mut copy = file::ValidatedCopy {
-                    task,
-                    validator: &file::HardwareValidator,
-                };
-                NativeServiceStage::Return(
-                    if file::UserCopy::copy_out(&mut copy, output.address, &bytes) {
-                        0
-                    } else {
-                        carrick_syscall_abi::LINUX_EFAULT.guest_retval()
-                    },
-                )
-            }
-            Some(carrick_personality_linux::native_host_file::HostFileStage::Fault {
-                address,
-                access,
-            }) => NativeServiceStage::Fault {
-                fault: native_host_file_fault(address, access),
-                prefix: None,
-            },
-            // Only a host-crossing output stage (x86's strict set) yields
-            // these; the same supply and retry applies if one ever arrives.
-            Some(carrick_personality_linux::native_host_file::HostFileStage::PrepareOutput {
-                address,
-            }) => NativeServiceStage::Fault {
-                fault: native_host_file_fault(address, carrick_guest_arch::Access::Write),
-                prefix: None,
-            },
-            Some(carrick_personality_linux::native_host_file::HostFileStage::Crossing) => {
-                NativeServiceStage::Operation
-            }
-            Some(
-                carrick_personality_linux::native_host_file::HostFileStage::FaultAfterPrefix {
+                )),
+                Some(carrick_personality_linux::native_host_file::HostFileStage::InRingReply {
+                    output,
+                    bytes,
+                }) => {
+                    // Staging proved the destination writable; the ring
+                    // copies its own answer.
+                    let mut copy = file::ValidatedCopy {
+                        task,
+                        validator: &file::HardwareValidator,
+                    };
+                    NativeServiceStage::Return(
+                        if file::UserCopy::copy_out(&mut copy, output.address, &bytes) {
+                            0
+                        } else {
+                            carrick_syscall_abi::LINUX_EFAULT.guest_retval()
+                        },
+                    )
+                }
+                Some(carrick_personality_linux::native_host_file::HostFileStage::Fault {
                     address,
                     access,
-                    prefix,
-                    output,
+                }) => NativeServiceStage::Fault {
+                    fault: native_host_file_fault(address, access),
+                    prefix: None,
+                    dispatched: dispatched.take(),
                 },
-            ) => NativeServiceStage::Fault {
-                fault: native_host_file_fault(address, access),
-                prefix: Some((prefix, output)),
-            },
-            Some(carrick_personality_linux::native_host_file::HostFileStage::InRing) => {
-                // An in-zone object the ring does not serve yet never
-                // exits to the host: counted ENOSYS here, in ring.
-                NativeServiceStage::Return(native_host_file_return(
-                    carrick_syscall_abi::LINUX_ENOSYS.guest_retval(),
-                    carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
-                    counters,
-                    child,
-                ))
+                // Only a host-crossing output stage (x86's strict set) yields
+                // these; the same supply and retry applies if one ever arrives.
+                Some(
+                    carrick_personality_linux::native_host_file::HostFileStage::PrepareOutput {
+                        address,
+                    },
+                ) => NativeServiceStage::Fault {
+                    fault: native_host_file_fault(address, carrick_guest_arch::Access::Write),
+                    prefix: None,
+                    dispatched: dispatched.take(),
+                },
+                Some(carrick_personality_linux::native_host_file::HostFileStage::Crossing) => {
+                    NativeServiceStage::Operation
+                }
+                Some(
+                    carrick_personality_linux::native_host_file::HostFileStage::FaultAfterPrefix {
+                        address,
+                        access,
+                        prefix,
+                        output,
+                    },
+                ) => NativeServiceStage::Fault {
+                    fault: native_host_file_fault(address, access),
+                    prefix: Some((prefix, output)),
+                    dispatched: dispatched.take(),
+                },
+                Some(carrick_personality_linux::native_host_file::HostFileStage::InRing) => {
+                    // An in-zone object the ring does not serve yet never
+                    // exits to the host: counted ENOSYS here, in ring.
+                    NativeServiceStage::Return(native_host_file_return(
+                        carrick_syscall_abi::LINUX_ENOSYS.guest_retval(),
+                        carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
+                        counters,
+                        child,
+                    ))
+                }
+                None => NativeServiceStage::Operation,
             }
-            None => NativeServiceStage::Operation,
-        },
+        }
     };
     let (operation, exec_payload, host_file, entropy, retry_exec_stage, stage_prefix) = match staged
     {
@@ -1971,15 +2084,26 @@ pub(super) fn native_service_decision(
         NativeServiceStage::Return(result) => {
             return NativeServiceDecision::Reply(result);
         }
-        NativeServiceStage::Fault { fault, prefix } => {
+        NativeServiceStage::Fault {
+            fault,
+            prefix,
+            dispatched,
+        } => {
             // `AT S1E0R` reports an inherited sparse page without taking
             // an EL0 abort. Feed that exact read through the ordinary
             // owner fault selector, retaining the syscall frame for retry.
-            let mut synthetic = *frame;
-            synthetic.esr = native_stage_fault_syndrome(fault);
-            synthetic.far = fault.address.raw();
-            let mut fault_exit = super::cow_resolver::FaultExit::default();
-            match super::cow_resolver::dispatch_fault(&mut synthetic, counters, &mut fault_exit) {
+            // A host-file stage's access was already fed there by
+            // `supply_host_file_stage`, which settles only an unserved one.
+            let (action, fault_exit) = dispatched.unwrap_or_else(|| {
+                let mut synthetic = *frame;
+                synthetic.esr = native_stage_fault_syndrome(fault);
+                synthetic.far = fault.address.raw();
+                let mut fault_exit = super::cow_resolver::FaultExit::default();
+                let action =
+                    super::cow_resolver::dispatch_fault(&mut synthetic, counters, &mut fault_exit);
+                (action, fault_exit)
+            });
+            match action {
                 Action::Served => {
                     // Staging made no descriptor/IPC effect. Re-enter the
                     // ring at the same SVC rather than staging InRing into
@@ -2409,6 +2533,7 @@ fn arm_native_service_exit(
     if refuse_traced_native_exec(frame, task, counters, child) {
         return Some(arm_signal_user_return(frame));
     }
+    let mut staged = Some(staged);
     let begin = match native_service_decision(
         frame,
         task,
@@ -2417,7 +2542,9 @@ fn arm_native_service_exit(
         counters,
         || arm_thread_group_owner(zone, task, page),
         |frame| {
-            if let Some(record) = staged.take() {
+            // Consumed by the first stage; a restage after a supplied
+            // access stages the call itself.
+            if let Some(record) = staged.take().and_then(StagedRingRecord::take) {
                 return Some(
                     carrick_personality_linux::native_host_file::HostFileStage::Request {
                         record,
@@ -10506,5 +10633,132 @@ mod tests {
             &counters,
             || true
         ));
+    }
+}
+
+#[cfg(test)]
+mod supply_host_file_stage_tests {
+    use super::{StageAccessSupply, SuppliedHostFileStage, supply_host_file_stage};
+    use carrick_guest_arch::Access;
+    use carrick_personality_linux::native_host_file::HostFileStage;
+
+    const PAGE: u64 = 0x1000;
+    // High-bit base so a truncated or sign-extended address cannot pass.
+    const BASE: u64 = 0x7fff_8000_0000;
+
+    fn fault(address: u64) -> HostFileStage {
+        HostFileStage::Fault {
+            address,
+            access: Access::Write,
+        }
+    }
+
+    fn done() -> HostFileStage {
+        HostFileStage::Returned(super::SyscallResult::new(7))
+    }
+
+    /// #3275: a stage that names one fresh page at a time continues in the
+    /// same entry through all of them; nothing reruns.
+    #[test]
+    fn fresh_pages_are_supplied_in_one_entry_at_increasing_offsets() {
+        let pages = 16u64;
+        let mut next = 1u64;
+        let mut supplied = Vec::new();
+        let result = supply_host_file_stage(
+            fault(BASE),
+            || {
+                let stage = if next < pages {
+                    fault(BASE + next * PAGE)
+                } else {
+                    done()
+                };
+                next += 1;
+                Some(stage)
+            },
+            |address, access| {
+                assert_eq!(access, Access::Write);
+                supplied.push(address);
+                StageAccessSupply::<()>::Supplied
+            },
+        );
+        assert_eq!(result, SuppliedHostFileStage::Staged(done()));
+        assert_eq!(
+            supplied,
+            (0..pages)
+                .map(|page| BASE + page * PAGE)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A page that faults again after its supply makes no progress: the
+    /// call reruns through its dispatch, after exactly one supply.
+    #[test]
+    fn a_refault_after_supply_reruns_the_call() {
+        let mut supplies = 0;
+        let result = supply_host_file_stage(
+            fault(BASE + PAGE),
+            || Some(fault(BASE + PAGE)),
+            |_, _| {
+                supplies += 1;
+                StageAccessSupply::<()>::Supplied
+            },
+        );
+        assert_eq!(result, SuppliedHostFileStage::Rerun);
+        assert_eq!(supplies, 1);
+        // Moving backwards is no progress either.
+        let result = supply_host_file_stage(
+            fault(BASE + PAGE),
+            || Some(fault(BASE)),
+            |_, _| StageAccessSupply::<()>::Supplied,
+        );
+        assert_eq!(result, SuppliedHostFileStage::Rerun);
+    }
+
+    /// An access the owner must settle leaves with the stage that named it,
+    /// and staging stops there.
+    #[test]
+    fn an_unserved_access_settles_with_its_own_stage() {
+        let mut restages = 0;
+        let result = supply_host_file_stage(
+            fault(BASE),
+            || {
+                restages += 1;
+                Some(fault(BASE + PAGE))
+            },
+            |address, _| {
+                if address == BASE {
+                    StageAccessSupply::Supplied
+                } else {
+                    StageAccessSupply::Settle(0xdead_beef_u32)
+                }
+            },
+        );
+        assert_eq!(
+            result,
+            SuppliedHostFileStage::Settle(fault(BASE + PAGE), 0xdead_beef)
+        );
+        assert_eq!(restages, 1);
+    }
+
+    /// A call that no longer stages after a supply reruns through dispatch.
+    #[test]
+    fn a_vanished_stage_reruns_the_call() {
+        let result = supply_host_file_stage(
+            fault(BASE),
+            || None,
+            |_, _| StageAccessSupply::<()>::Supplied,
+        );
+        assert_eq!(result, SuppliedHostFileStage::Rerun);
+    }
+
+    /// A stage with no access is returned untouched, with no supply.
+    #[test]
+    fn a_stage_without_an_access_is_unchanged() {
+        let result = supply_host_file_stage(
+            done(),
+            || panic!("no restage"),
+            |_, _| -> StageAccessSupply<()> { panic!("no supply") },
+        );
+        assert_eq!(result, SuppliedHostFileStage::Staged(done()));
     }
 }
