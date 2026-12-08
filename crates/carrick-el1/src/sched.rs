@@ -30,7 +30,10 @@ impl<C: ThreadCpu, U: UserWord> IdleVenue for ArmIdle<'_, '_, C, U> {
 
     fn leaves_for_host(&mut self) -> bool {
         let sched = &mut *self.sched;
+        // A claimed process alarm (#3821) is raised by the personality's
+        // ingress drain, which runs when this vCPU leaves idle.
         let leaves = sched.task.linux.has_pending_host_work()
+            || sched.zone.process_alarm_pending()
             || sched.zone.slot(sched.slot).affinity_excludes_cpu();
         if leaves {
             sched.counters.exit_reasons[El1ExitReason::IdleHostWork as usize]
@@ -82,7 +85,9 @@ impl<C: ThreadCpu, U: UserWord> IdleVenue for ArmIdle<'_, '_, C, U> {
     }
 
     fn host_work_pending(&self) -> bool {
-        self.sched.task.linux.has_pending_host_work()
+        // A process alarm this pass's expiry claimed never sleeps in WFI:
+        // the next pass leaves for its drain (#3821).
+        self.sched.task.linux.has_pending_host_work() || self.sched.zone.process_alarm_pending()
     }
 
     fn owed_kicks_sent(&mut self) -> bool {
@@ -1215,7 +1220,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
     fn program_timer(&mut self, running: bool) {
         let (zone, slot) = (self.zone, self.slot);
         let s = zone.slot(slot);
-        let mut want = zone.timer_deadline(slot);
+        let mut want = zone.hardware_deadline(slot);
         if running
             && let Some(slice_end) =
                 zone.slice_end(slot, self.cpu.now(), self.ticks(PREEMPT_SLICE_NS))
