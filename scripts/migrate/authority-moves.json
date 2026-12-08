@@ -576,6 +576,10 @@
     {
       "owner": "carrick_aarch64::resume_invalidation::ISSUED_BY_HOST",
       "issue": 3481
+    },
+    {
+      "owner": "carrick_runtime::vcpu_loop::executor::carrier::forward::serve_neutral",
+      "issue": 3631
     }
   ],
   "terminal_custody": [
