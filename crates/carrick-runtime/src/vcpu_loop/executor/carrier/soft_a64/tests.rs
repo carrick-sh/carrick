@@ -429,3 +429,59 @@ fn soft_a64_seat_refuses_a_retained_forward_that_is_not_pending() {
         "the seat did not refuse a retained frame with no pending syscall: {refused}"
     );
 }
+
+/// #3631 L2b: the soft seat serves `PR_SET_MEM_MODEL` for the task it holds
+/// (as `SoftRootLane` does: the soft vCPU has one memory model, so the call
+/// returns 0), and refuses it for a task it does not hold, leaving the held
+/// task's registers untouched.
+#[test]
+fn soft_a64_seat_serves_the_memory_model_only_for_the_task_it_holds() {
+    use super::super::forward::SeatServed;
+    let Bound {
+        mut seat,
+        lease,
+        state,
+        binding,
+        ..
+    } = bound(3635);
+    let task = binding.task();
+    binding
+        .load_image(&mut seat, &lease, &state)
+        .expect("load the task");
+    let before = x19(&mut seat);
+    let Bound {
+        binding: foreign, ..
+    } = bound(3636);
+    let refused = seat
+        .set_memory_model(foreign.task(), true)
+        .err()
+        .expect("a foreign task's memory-model edit was served")
+        .to_string();
+    assert!(refused.contains("refused"), "{refused}");
+    for tso in [true, false] {
+        assert_eq!(
+            seat.set_memory_model(task, tso)
+                .expect("the held task's edit"),
+            SeatServed::Return(0)
+        );
+    }
+    assert_eq!(
+        x19(&mut seat),
+        before,
+        "the edit leaves the task's frame alone"
+    );
+}
+
+/// #3631 L2b: a seat with no task loaded serves no memory-model edit, not
+/// even for the task it is about to load.
+#[test]
+fn soft_a64_seat_refuses_the_memory_model_with_no_task_loaded() {
+    let Bound {
+        mut seat, binding, ..
+    } = bound(3638);
+    let unloaded = seat
+        .set_memory_model(binding.task(), true)
+        .err()
+        .expect("a memory-model edit with no task loaded was served");
+    assert!(unloaded.to_string().contains("holds None"), "{unloaded}");
+}
