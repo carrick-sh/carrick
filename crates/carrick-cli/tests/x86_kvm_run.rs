@@ -1305,6 +1305,47 @@ fn mounted_static_x86_first_call_after_exec_is_not_refused_for_owed_work() {
     );
 }
 
+/// #3811: V8 reserves its wasm code space at a random high hint
+/// (`PROT_NONE`, `MAP_NORESERVE`), makes it RWX, then `MADV_DONTFORK`s it and
+/// discards pages with `MADV_DONTNEED`. Linux answers every call 0 and the
+/// discarded page reads back zero. Carrick placed the mapping at the hint but
+/// answered each `madvise` ENOSYS, and V8 aborted (`node-v8-smoke`). The root
+/// and a fork child run the sequence through the real carrier.
+#[test]
+fn mounted_static_x86_madvise_over_an_external_hint_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("madvise-external-hint");
+    compile_assembly_with_flags(
+        "x86_madvise_external_hint.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native madvise oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+
+    let guest = run_mounted_binary(&elf, "madvise-external-hint", false);
+    assert_eq!(
+        guest.status.code(),
+        Some(7),
+        concat!(
+            "80 mmap not at the hint, 81 mprotect, 82 DONTFORK, 83 DOFORK, ",
+            "85 DONTNEED, 86 discarded byte survived, 87 munmap; a fork ",
+            "child's row is +10. Stderr: {}"
+        ),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// `getcwd`, `uname`, `getrlimit`, `prlimit64`, `getrusage` and `sysinfo`
 /// into a mapped page the guest never touched succeed on Linux: the copy
 /// fills the page in. So do `clock_gettime`, `rt_sigprocmask`, `pipe2` and
