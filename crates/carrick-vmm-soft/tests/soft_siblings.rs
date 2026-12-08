@@ -631,6 +631,20 @@ fn guest_simd_state_crosses_every_boundary_in_one_process() {
     run_simd_boundary(0);
 }
 
+/// Ends the peer vCPU's loop when dropped: sets `done`, then kicks the peer
+/// out of `run_idle_peer`. Dropping it on unwind is the point.
+struct ReleasePeer<'a> {
+    done: &'a AtomicBool,
+    kick: &'a SoftKick,
+}
+
+impl Drop for ReleasePeer<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        self.kick.kick();
+    }
+}
+
 struct ZoneSchedSummary {
     parks: u64,
     wakes: u64,
@@ -767,6 +781,13 @@ fn run_production_c_fixture_diag_on(
             None
         };
 
+        // From here the root side owns the peer's release on every exit,
+        // unwinding included: a root failure must fail the test, not leave
+        // the scope joining an idle peer nobody kicks (#3810).
+        let release_peer = ReleasePeer {
+            done: &done,
+            kick: &peer_kick,
+        };
         let mut lease = factory.claim(0).expect("root CPU claim");
         let task = root_state.binding().task();
         lease.cpu_mut().load(root_state).expect("root load");
@@ -914,8 +935,7 @@ fn run_production_c_fixture_diag_on(
                 other => panic!("unexpected root exit {other:?}"),
             }
         }
-        done.store(true, Ordering::Release);
-        peer_kick.kick();
+        drop(release_peer);
         if let Some(peer_handle) = peer_handle {
             peer_handle.join().expect("peer thread").expect("peer ok");
         }
