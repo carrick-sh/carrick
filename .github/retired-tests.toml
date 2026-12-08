@@ -780,3 +780,14 @@ test = "carrick_personality_linux::abi::thread::tests::zone_record_binding_is_bo
 reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
 replaced_by = "carrick_el1_abi::thread_lifecycle::tests::zone_record_binding_is_bounded_and_reset_with_its_control_incarnation"
 pr = 3798
+
+[[retired]]
+test = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status_on_kvm"
+reason = "#3802 (PR #3813): renamed so the PR #3776 retired name is no longer a substring in `crates/carrick-cli` under baseline `b497997099`'s pre-#3805 comparison tool."
+replaced_by = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_reports_its_status_on_kvm"
+pr = 3813
+
+[[retired]]
+test = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status_on_soft_x86"
+reason = "#3802 (PR #3813): renamed to `mounted_static_x86_exit_group_beside_host_file_readers_reports_its_status_on_soft_x86` so the PR #3776 retired name is no longer a substring in `crates/carrick-cli` under baseline `b497997099`'s pre-#3805 comparison tool; `replaced_by` is omitted because the renamed soft-x86 twin stays `#[ignore]` for #3778 and does not start in KVM receipts."
+pr = 3813
