@@ -914,7 +914,6 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
     use crate::vcpu_loop::executor;
     use carrick_hal::threaded::GuestCpuState;
     use carrick_kernel::kernel::objects::MigratableTaskState;
-    use carrick_kernel::kernel::scheduler::{CpuAffinity, GuestCpuId, GuestCpuPolicy};
     let vcpu_budget = machine.vcpu_budget();
     let parts = machine.into_worker_parts(max_traps)?;
     let cpu_count = parts.cpu_count();
@@ -923,66 +922,53 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
     let reporter = Arc::new(carrick_kernel::compat::CompatReporter::default());
     let stats = Arc::new(executor::carrier::forward::ForwardStats::default());
     let dispatcher = Arc::new(std::sync::Mutex::new(dispatcher));
-    root_context
-        .thread()
-        .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
-    let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new_with_policy(
-        Arc::clone(root_context.kernel()),
-        Arc::new(GuestCpuPolicy::new(cpu_count)),
-    ));
-    root_context.kernel().publish_guest_cpu_count(cpu_count);
     let state = MigratableTaskState {
         cpu: GuestCpuState::X86_64V1(Arc::new(root_cpu.state().clone())),
         mm: root_context.shared().mm().id(),
         asid_generation: root_cpu.state().asid_generation(),
     };
-    let generation = scheduler
-        .publish_initial_task_state_gated(root_context.thread(), state.clone())
-        .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
-    let binding = Arc::new(executor::cpl0::Cpl0TaskBinding::new(
-        root_context,
-        &state,
-        root_cpu.binding(),
-        generation,
-    )?);
-    let directory = Arc::new(executor::cpl0::Cpl0TaskBindingDirectory::default());
-    let dormant = directory.prepare_submission(
-        &scheduler,
-        executor::TaskSubmissionShape::Root,
-        None,
-        Arc::clone(root_context.thread()),
-        generation,
-        Arc::clone(&binding),
-    )?;
-    let (completed_tx, completed) = std::sync::mpsc::channel();
-    // The run's completion also answers the scheduler's executor-death
-    // verdict: a dead worker ends this run, never parks it (#2420).
-    scheduler.observe_executor_death(Arc::new(executor::carrier::ExecutorDeathCompletion::new(
-        completed_tx.clone(),
-    )));
     let (max_loaded_exits, max_idle_exits) = lane_exit_budgets.unwrap_or((max_traps, max_traps));
-    let service = executor::cpl0::Cpl0ServiceShared::new(
-        Arc::clone(&dispatcher),
-        Arc::clone(&reporter),
-        Arc::clone(&stats),
-        Arc::clone(&binding),
-    )?;
-    #[cfg(feature = "carrier-pool-test-control")]
-    let service = service.with_off_root_kick_probe(test_control.off_root_kick_probe);
-    let factory = Arc::new(executor::carrier::CarrierExecutorFactory::new(
-        executor::carrier::CarrierExecutorConfig {
+    let executor::carrier::CarrierRootPool {
+        scheduler,
+        generation,
+        binding,
+        directory,
+        dormant,
+        factory,
+        completed,
+    } = executor::carrier::assemble_carrier_root_pool(
+        root_context,
+        executor::carrier::CarrierRootPoolConfig {
             seats: Arc::clone(&physical),
-            completed: completed_tx,
+            cpu_count,
+            state: state.clone(),
             max_loaded_exits,
             max_idle_exits,
-            scheduler: Arc::clone(&scheduler),
-            service,
             #[cfg(feature = "carrier-pool-test-control")]
             loaded_pre_entry_hook: test_control.loaded_pre_entry_hook,
             #[cfg(feature = "carrier-pool-test-control")]
             injected_death: test_control.injected_death,
         },
-    ));
+        |state, generation| {
+            executor::cpl0::Cpl0TaskBinding::new(
+                root_context,
+                state,
+                root_cpu.binding(),
+                generation,
+            )
+        },
+        |binding| {
+            let service = executor::cpl0::Cpl0ServiceShared::new(
+                Arc::clone(&dispatcher),
+                Arc::clone(&reporter),
+                Arc::clone(&stats),
+                Arc::clone(binding),
+            )?;
+            #[cfg(feature = "carrier-pool-test-control")]
+            let service = service.with_off_root_kick_probe(test_control.off_root_kick_probe);
+            Ok(service)
+        },
+    )?;
     Ok(Cpl0RootPool {
         vcpu_budget,
         physical,
