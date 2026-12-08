@@ -1315,6 +1315,85 @@ mod pending_summary_tests {
         assert_eq!(state(), FRAME_GRANT_MAILBOX_IDLE);
     }
 
+    /// P0 on #3803 (`aa366ad65e`): a scan that cleared a live RESPONSE's bit,
+    /// even transiently, hid it from a second scan running in that window.
+    /// This word runs the second scan inside any write the first scan makes
+    /// to the summary; the production scan makes none, and both scans find
+    /// the published refusal.
+    #[test]
+    fn a_scan_never_hides_a_published_refusal_from_another_scan() {
+        struct Interleaved<'a> {
+            word: AtomicU64,
+            states: &'a [AtomicU32; 64],
+            nested: core::cell::RefCell<std::vec::Vec<std::vec::Vec<usize>>>,
+        }
+        impl Interleaved<'_> {
+            fn scan(&self) -> std::vec::Vec<usize> {
+                let mut seen = std::vec::Vec::new();
+                visit_pending(
+                    core::slice::from_ref(self),
+                    |slot| self.states[slot].load(Ordering::Acquire),
+                    |slot| {
+                        seen.push(slot);
+                        None::<()>
+                    },
+                );
+                seen
+            }
+            fn second_scan(&self) {
+                if let Ok(mut nested) = self.nested.try_borrow_mut() {
+                    let words = [AtomicU64::new(self.word.load(Ordering::Acquire))];
+                    let mut seen = std::vec::Vec::new();
+                    visit_pending(
+                        &words,
+                        |slot| self.states[slot].load(Ordering::Acquire),
+                        |slot| {
+                            seen.push(slot);
+                            None::<()>
+                        },
+                    );
+                    nested.push(seen);
+                }
+            }
+        }
+        impl PendingSummaryWord for Interleaved<'_> {
+            fn load(&self, order: Ordering) -> u64 {
+                self.word.load(order)
+            }
+            fn fetch_or(&self, bits: u64, order: Ordering) -> u64 {
+                let previous = self.word.fetch_or(bits, order);
+                self.second_scan();
+                previous
+            }
+            fn fetch_and(&self, bits: u64, order: Ordering) -> u64 {
+                let previous = self.word.fetch_and(bits, order);
+                self.second_scan();
+                previous
+            }
+        }
+
+        let states = [const { AtomicU32::new(FRAME_GRANT_MAILBOX_IDLE) }; 64];
+        let summary = Interleaved {
+            word: AtomicU64::new(0),
+            states: &states,
+            nested: core::cell::RefCell::new(std::vec::Vec::new()),
+        };
+        // Publish slot 0x2b in production order, outside any scan.
+        states[0x2b].store(FRAME_GRANT_MAILBOX_HOST_WORKING, Ordering::Release);
+        summary.word.fetch_or(1 << 0x2b, Ordering::AcqRel);
+        states[0x2b].store(FRAME_GRANT_MAILBOX_RESPONSE, Ordering::Release);
+
+        assert_eq!(summary.scan(), [0x2b]);
+        for seen in summary.nested.borrow().iter() {
+            assert_eq!(
+                seen,
+                &[0x2b],
+                "a scan hid a published refusal from another scan"
+            );
+        }
+        assert_eq!(summary.word.load(Ordering::Acquire), 1 << 0x2b);
+    }
+
     /// `housing` resolves only this arena's own mailboxes.
     #[test]
     fn housing_refuses_a_foreign_mailbox() {
