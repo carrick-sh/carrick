@@ -29,6 +29,15 @@ const CLOBBERED_X19: u64 = 0x0000_00a5_ffff_0019;
 
 /// A static ELF whose only segment is one page of `nop`s at [`CODE_VA`].
 fn nop_elf() -> Vec<u8> {
+    program_elf(&[], &[])
+}
+
+/// Where [`program_elf`] places its read-only data, in the code page.
+const DATA_OFFSET: usize = 0x800;
+
+/// A static ELF whose only segment is one page at [`CODE_VA`]: `code` from
+/// its entry, `nop`s after it, and `data` at [`DATA_OFFSET`].
+fn program_elf(code: &[u32], data: &[u8]) -> Vec<u8> {
     let mut elf = vec![0u8; 0x2000];
     elf[0..4].copy_from_slice(b"\x7fELF");
     elf[4] = 2;
@@ -54,12 +63,22 @@ fn nop_elf() -> Vec<u8> {
     for at in (0x1000..0x2000).step_by(4) {
         elf[at..at + 4].copy_from_slice(&A64_NOP.to_le_bytes());
     }
+    for (index, word) in code.iter().enumerate() {
+        let at = 0x1000 + index * 4;
+        elf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let data_at = 0x1000 + DATA_OFFSET;
+    elf[data_at..data_at + data.len()].copy_from_slice(data);
     elf
 }
 
 /// The witness's root image, loaded but not yet finished for a carrier.
 fn loaded_image() -> AddressSpace {
-    AddressSpace::load_elf_bytes_with_reader(&nop_elf(), &|_| None)
+    loaded_program(&nop_elf())
+}
+
+fn loaded_program(elf: &[u8]) -> AddressSpace {
+    AddressSpace::load_elf_bytes_with_reader(elf, &|_| None)
         .expect("load the witness ELF")
         .with_vdso_auxv(false)
         .with_linux_initial_stack_execfn_page_size(
@@ -484,4 +503,146 @@ fn soft_a64_seat_refuses_the_memory_model_with_no_task_loaded() {
         .err()
         .expect("a memory-model edit with no task loaded was served");
     assert!(unloaded.to_string().contains("holds None"), "{unloaded}");
+}
+
+/// `clock_nanosleep(CLOCK_MONOTONIC, 0, &SLEEP, NULL)`, then
+/// `exit_group(its return + 42)`: the sleep's return reaches the exit
+/// status, so a sleep completed with anything but 0 is a different status.
+const SLEEP_THEN_EXIT: [u32; 11] = [
+    0xd280_0020, // movz x0, #1 (CLOCK_MONOTONIC)
+    0xd280_0001, // movz x1, #0 (relative)
+    0xd2a0_0802, // movz x2, #0x40, lsl #16
+    0xf281_0002, // movk x2, #0x800 (CODE_VA + DATA_OFFSET)
+    0xd280_0003, // movz x3, #0 (no remainder)
+    0xd280_0e68, // movz x8, #115 (clock_nanosleep)
+    0xd400_0001, // svc #0
+    0x9100_a800, // add x0, x0, #42
+    0xd280_0bc8, // movz x8, #94 (exit_group)
+    0xd400_0001, // svc #0
+    0x1400_0000, // b .
+];
+
+/// The sleep: 0 s and 3 ms.
+fn sleep_timespec() -> [u8; 16] {
+    let mut ts = [0u8; 16];
+    ts[8..16].copy_from_slice(&3_000_000u64.to_le_bytes());
+    ts
+}
+
+/// What a soft A64 root pool's run settled as.
+type PoolCompletion = Result<super::super::forward::GuestTerminal, String>;
+
+/// Run `elf` as the root of a soft A64 carrier pool: the production
+/// `CarrierExecutor` and `ExecutorPool` over the soft seat, binding and exit
+/// service, assembled by the neutral `assemble_carrier_root_pool`. Returns
+/// how the run settled (bounded, so a lost wake fails instead of hanging)
+/// and the root's thread for its final state.
+fn run_root_pool(elf: &[u8]) -> (PoolCompletion, KernelContext) {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use carrick_kernel::dispatch::SyscallDispatcher;
+
+    use super::super::forward::SharedForwardHost;
+    use super::super::{CarrierRootPoolConfig, assemble_carrier_root_pool};
+    use crate::vcpu_loop::executor::{
+        ExecutorBoundaryAudit, ExecutorPool, ExecutorPoolConfig, PersistentTaskBinding,
+        TaskActivationProof,
+    };
+
+    let dispatcher = SyscallDispatcher::new();
+    let context = dispatcher
+        .capture_one_task_context()
+        .expect("capture the root context");
+    let image = finalize_soft_root_image(loaded_program(elf)).expect("seed the root image");
+    let mut engine = SoftAarch64Vmm::bring_up(&image, None, None).expect("soft carrier bring-up");
+    let mm = context.shared().mm().id();
+    engine.bind_task_snapshot_identity(mm.raw(), mm.raw());
+    let state = MigratableTaskState {
+        cpu: engine.snapshot_initial_task_state().expect("snapshot"),
+        mm,
+        asid_generation: mm.raw(),
+    };
+    let capabilities =
+        carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+    let dispatcher = Arc::new(Mutex::new(dispatcher));
+    let pool = assemble_carrier_root_pool::<SoftA64Seat, SoftA64TaskBinding>(
+        &context,
+        CarrierRootPoolConfig {
+            seats: Arc::new(SoftA64SeatFactory::new(engine)),
+            cpu_count: 1,
+            state: state.clone(),
+            max_loaded_exits: 4096,
+            max_idle_exits: 4096,
+            loaded_pre_entry_hook: None,
+            injected_death: None,
+        },
+        |state, _generation| SoftA64TaskBinding::new(&context, state),
+        |_| {
+            Ok((
+                SharedForwardHost::new(Arc::clone(&dispatcher)),
+                capabilities,
+            ))
+        },
+    )
+    .expect("assemble the soft A64 root pool");
+    let executors = ExecutorPool::start(
+        ExecutorPoolConfig {
+            bound_workers: 1,
+            spare_executors: 0,
+            vcpu_ceiling: 1,
+            reserve: 0,
+        },
+        Arc::clone(&pool.scheduler),
+        Arc::clone(&pool.factory),
+        Arc::clone(&pool.directory),
+        ExecutorBoundaryAudit,
+    )
+    .expect("start the executor pool");
+    let start_gate = context
+        .thread()
+        .take_opened_start_gate(pool.generation)
+        .expect("the root's start gate");
+    let proof = TaskActivationProof::validate(
+        &context,
+        &state,
+        pool.generation,
+        pool.binding.load_identity(),
+        start_gate,
+    )
+    .expect("the root's activation proof");
+    pool.dormant
+        .activate(&pool.scheduler, Arc::clone(context.thread()), proof)
+        .expect("activate the root");
+    let completion = pool
+        .completed
+        .recv_timeout(Duration::from_secs(30))
+        .map_err(|error| format!("the soft A64 root never settled: {error}"))
+        .and_then(|settled| settled);
+    executors.shutdown().expect("clean pool shutdown");
+    (completion, context)
+}
+
+/// #3631 L3: a soft A64 root that sleeps parks on its owned continuation
+/// through the shared executor (`block_bound_forward`), the worker releases
+/// its seat, the timer wakes it, and the resume completes the stopped
+/// `clock_nanosleep` with 0 through `resume_retained_forward`. Its exit
+/// status, 42, carries the sleep's return. On main the soft exit service
+/// refuses every stop; a carrier error or a refused park is a different
+/// verdict.
+#[test]
+fn soft_a64_root_sleep_parks_and_resumes_through_the_shared_executor() {
+    use super::super::forward::{GuestExitStatus, GuestTerminal};
+
+    let started = std::time::Instant::now();
+    let (completion, _context) = run_root_pool(&program_elf(&SLEEP_THEN_EXIT, &sleep_timespec()));
+    assert_eq!(
+        completion,
+        Ok(GuestTerminal::Exited(GuestExitStatus::from_linux_code(42))),
+        "the sleeping soft A64 root did not park, wake and resume to its exit"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(3),
+        "the root exited before its 3 ms sleep elapsed: the sleep never parked"
+    );
 }
