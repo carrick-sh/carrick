@@ -338,10 +338,64 @@ fn settle_native_exec_predecessor(
     zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
     receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
 ) -> bool {
+    settle_or_owe_native_exec_predecessor(custody, region, zone, receipt)
+        != PredecessorSettle::Refused
+}
+
+/// What one exec predecessor settlement did.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PredecessorSettle {
+    Settled,
+    /// A live vfork loan still names the predecessor as its lender
+    /// (`ReleaseWait::LoanEnd`, #3799): the lender's exec stands and the
+    /// receipt stays owed until the loan's end reruns it.
+    OwedToLoan,
+    Refused,
+}
+
+/// Rerun every owed exec predecessor of `lender`: the wake edge of a loan's
+/// end (#3799). A receipt a slot still holds stays owed.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn settle_lent_predecessors(
+    custody: &crate::trap::CarrierVmCustody,
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+    lender: carrick_el1_abi::ReservationMm,
+) {
+    let owed: Vec<_> = custody
+        .native_exec_predecessors
+        .lock()
+        .iter()
+        .copied()
+        .filter(|receipt| receipt.predecessor() == lender)
+        .collect();
+    for receipt in owed {
+        settle_or_owe_native_exec_predecessor(custody, region, zone, receipt);
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn settle_or_owe_native_exec_predecessor(
+    custody: &crate::trap::CarrierVmCustody,
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+    receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+) -> PredecessorSettle {
     use carrick_hal::fork_stock::SlotAbsence;
+    // A lent predecessor is owed whatever its slots: the borrower may be
+    // parked off CPU (#3799).
+    if custody
+        .fork_stock
+        .lock()
+        .owner
+        .is_lent_lender(receipt.predecessor())
+    {
+        return PredecessorSettle::OwedToLoan;
+    }
     let predecessor = receipt.predecessor();
     if zone.spaces.find(predecessor.raw()).is_some() {
-        return false;
+        return PredecessorSettle::Refused;
     }
     let Some(absence) = SlotAbsence::scan(
         predecessor,
@@ -349,19 +403,19 @@ fn settle_native_exec_predecessor(
             .filter_map(carrick_guest_arch::SlotId::from_index)
             .map(|slot| zone.installed_space(slot)),
     ) else {
-        return false;
+        return PredecessorSettle::Refused;
     };
     let Some(inventory) = custody.fork_stock.lock().inventory() else {
-        return false;
+        return PredecessorSettle::Refused;
     };
     let Some(resolved_residency) = resolve_custody_residency(custody, region) else {
-        return false;
+        return PredecessorSettle::Refused;
     };
     let Some(residency) = resolved_residency.view() else {
-        return false;
+        return PredecessorSettle::Refused;
     };
     let Some(returns) = retained_reservations(region) else {
-        return false;
+        return PredecessorSettle::Refused;
     };
     let settled = {
         let mut stock = custody.fork_stock.lock();
@@ -386,14 +440,14 @@ fn settle_native_exec_predecessor(
         broken_release_ends_the_carrier("exec predecessor", broken);
     }
     if settled.is_err() {
-        return false;
+        return PredecessorSettle::Refused;
     }
     let mut receipts = custody.native_exec_predecessors.lock();
     let Some(index) = receipts.iter().position(|candidate| *candidate == receipt) else {
-        return false;
+        return PredecessorSettle::Refused;
     };
     receipts.swap_remove(index);
-    true
+    PredecessorSettle::Settled
 }
 
 pub const MAX_DYNAMIC_EXTENT_SLOTS: usize = 128;
@@ -2058,7 +2112,20 @@ pub(crate) fn service_native_fork_stock(
             // SAFETY: the synchronous crossing exclusively retains this
             // complete aligned record on the stopped CPU's stack.
             let record = unsafe { &mut *pointer };
-            serve_vfork_lifecycle(custody, execution, record)
+            let returning = record.kind() == Some(carrick_el1_abi::VforkLifecycleKind::Return);
+            let served = serve_vfork_lifecycle(custody, execution, record);
+            // A returned loan is the wake edge of its lender's deferred exec
+            // settlement (`ReleaseWait::LoanEnd`, #3799).
+            if served
+                && returning
+                && let Some(lender) = execution.and_then(|execution| {
+                    carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
+                })
+                && let Some((_, zone)) = stopped_records(region, cpu)
+            {
+                settle_lent_predecessors(custody, region, zone, lender);
+            }
+            served
         }
         None => return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]),
     };
@@ -2568,10 +2635,13 @@ fn service_native_exec_settle(
     {
         return denied;
     }
-    if settle_native_exec_predecessor(custody, region, zone, receipt) {
-        [METADATA_GRANT_SUCCESS, 0, 0, 0]
-    } else {
-        denied
+    // An exec past a live vfork loan stands (#3799): its settlement is owed
+    // to the loan's end, so the crossing answers success.
+    match settle_or_owe_native_exec_predecessor(custody, region, zone, receipt) {
+        PredecessorSettle::Settled | PredecessorSettle::OwedToLoan => {
+            [METADATA_GRANT_SUCCESS, 0, 0, 0]
+        }
+        PredecessorSettle::Refused => denied,
     }
 }
 

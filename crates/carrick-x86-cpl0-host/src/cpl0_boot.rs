@@ -2030,14 +2030,63 @@ mod forward_execution_tests {
         assert_eq!(stock.lent_lifecycles(), 1);
         assert_eq!(stock.lifecycle_stock().len(), records.len() - 1);
         assert_eq!(stock.counters().loans, before.loans, "no fork loan");
+        // Another thread of the lender execs while the loan lives (#3799,
+        // the director's option (a)): the exec commits, and its settlement,
+        // permitted through the production exec owner, stays owed to the
+        // loan's end however often the settle queue drains.
+        let lender_mm = {
+            let task = fixture.custody.0.task(cpu_id);
+            let binding = carrick_core::entry::binding(&task.execution, &task.mm);
+            ReservationMm::new(binding.mm.raw()).expect("lender MM")
+        };
+        let lender_context = fixture
+            .custody
+            .0
+            ._vm
+            .root(NonZeroU64::new(lender_mm.raw()).unwrap())
+            .expect("lender context");
+        let successor = ReservationMm::new(lender_mm.raw() + 0x40).expect("successor MM");
+        let stock_receipt = replace_for_exec(
+            &mut fixture,
+            carrick_hal::fork_stock::ExecPredecessorForm::Root,
+            lender_mm,
+            lender_context,
+            successor,
+            0x4000,
+        );
+        permit_exec_predecessor_release(&mut fixture, lender_mm, successor, stock_receipt);
+        fixture
+            .custody
+            .0
+            .settle_exec_predecessors()
+            .expect("a deferred settlement is not a failure");
+        // The lender's exec is the only receipt this carrier holds.
+        let owed = |fixture: &ForwardVenueFixture| {
+            fixture.custody.0.exec_predecessors.release_permitted_len() == 1
+        };
+        assert!(owed(&fixture), "the borrower still runs on the predecessor");
+        let deferrals = fixture
+            .custody
+            .0
+            .fork_stock
+            .counters()
+            .lender_settle_deferrals;
+        assert!(deferrals >= 1);
         // A return naming another borrower is refused, and the loan stays.
         let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id, other));
         assert!(matches!(served, Ok(true)), "return crossing: {served:?}");
         assert_eq!(answer.take_return(id), Some(Err(ForkStockRefusal::Stale)));
         assert_eq!(fixture.custody.0.fork_stock.lent_lifecycles(), 1);
+        assert!(owed(&fixture), "a refused return ends no loan");
         let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id, child));
         assert!(matches!(served, Ok(true)), "return crossing: {served:?}");
         assert_eq!(answer.take_return(id), Some(Ok(())));
+        // The return is the wake edge: the same crossing settled the
+        // lender's exec predecessor.
+        assert!(
+            !owed(&fixture),
+            "the loan's end reran the lender exec's settlement"
+        );
         let stock = &fixture.custody.0.fork_stock;
         assert_eq!(stock.lent_lifecycles(), 0);
         assert_eq!(stock.lifecycle_stock().len(), records.len());
@@ -4918,6 +4967,77 @@ mod forward_execution_tests {
 
     /// #3132: the exec successor the stock now holds as a child, `mm` at
     /// `root`, owner generation 2.
+    /// Adopt and settle `stock_receipt` (an exec of `predecessor` to
+    /// `successor`) through the production exec owner, so the carrier's
+    /// settle queue holds it release-permitted.
+    fn permit_exec_predecessor_release(
+        fixture: &mut ForwardVenueFixture,
+        predecessor: ReservationMm,
+        successor: ReservationMm,
+        stock_receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<()>,
+    ) {
+        let carrier = fixture.custody.0.fork_stock.carrier();
+        // SAFETY: the synthetic predecessor handle names this fixture's
+        // carrier and is used only by the exec owner below.
+        let predecessor_owner = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                carrier,
+                predecessor,
+                NonZeroU64::new(2).expect("predecessor generation"),
+            )
+        };
+        let identity = carrick_core_abi::service::ServiceIdentity {
+            birth: carrick_core_abi::service::ServiceBirth {
+                origin: carrick_core_abi::service::ServiceOrigin::Descendant,
+                process: carrick_sched_core::process::TaskKey {
+                    id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                        core::num::NonZeroI32::new(42).expect("task id"),
+                    ),
+                    serial: carrick_sched_core::process::TaskSerial::from_registry_allocation(
+                        NonZeroU64::new(8).expect("task serial"),
+                    ),
+                },
+                thread: carrick_el1_abi::EntryThreadGeneration::from_raw(101),
+                record: carrick_sched_core::RecordRef {
+                    id: carrick_sched_core::RecordId::from_raw(1).expect("record"),
+                    incarnation: 1,
+                },
+                mm: predecessor_owner,
+            },
+            execution: carrick_el1_abi::SnapshotGeneration::from_raw(11),
+            sequence: NonZeroU64::MIN,
+        };
+        let mut owner = carrick_hal::exec_owner::ExecPreparations::<()>::default();
+        let receipt = owner
+            .claim(
+                identity,
+                successor,
+                NonZeroU64::new(2).expect("successor generation"),
+            )
+            .expect("exec claim")
+            .receipt();
+        owner.stage(receipt, ()).expect("exec stage");
+        owner.seal(receipt).expect("exec seal");
+        let adoption = owner.adopt(receipt, predecessor).expect("exec adoption");
+        fixture
+            .custody
+            .0
+            .exec_predecessors
+            .adopt(adoption.mm.receipt(), stock_receipt);
+        let carrick_hal::exec_owner::ExecSettlement::Child(settled) = owner
+            .settle(
+                predecessor,
+                successor,
+                carrick_el1_abi::ExecCommitEffects::COMPLETE,
+                carrick_hal::exec_owner::ExecSettleLane::Peer,
+            )
+            .expect("exec settlement")
+        else {
+            panic!("a descendant's exec settles as a child");
+        };
+        assert!(fixture.custody.0.exec_predecessors.permit_release(settled));
+    }
+
     fn successor_context(mm: ReservationMm, root: u64) -> AddressContext<RootGpa> {
         AddressContext {
             root: RootGpa::page_aligned(FrameGpa::new(root)).expect("successor root"),

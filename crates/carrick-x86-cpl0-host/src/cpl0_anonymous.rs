@@ -1784,6 +1784,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             self.read_stack_record::<VforkLifecycleExchange, I>(lease, execution.context, address)
         }?;
         let window = self.lifecycle_window();
+        let mut loan_ended = false;
         // A served request always names an issued borrower: `kind` refuses
         // a record without one.
         let answered = match (record.kind(), record.borrower()) {
@@ -1814,7 +1815,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                             })
                     });
                 match returned {
-                    Ok(()) => record.accept_return(),
+                    Ok(()) => {
+                        loan_ended = true;
+                        record.accept_return()
+                    }
                     Err(refusal) => record.refuse(refusal),
                 }
             }
@@ -1832,7 +1836,15 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         };
         self._vm
             .write(physical, bytes)
-            .map_err(|error| fail(error.to_string()))
+            .map_err(|error| fail(error.to_string()))?;
+        // The loan's end is the wake edge of a lender exec's deferred
+        // settlement (`ReleaseWait::LoanEnd`, #3799): rerun the settle queue
+        // now. A receipt whose space a slot still holds stays owed for the
+        // next drain, as any other.
+        if loan_ended {
+            self.settle_exec_predecessors()?;
+        }
+        Ok(())
     }
 
     /// Settle native table stock by the same exact reply receipt as HVF.
