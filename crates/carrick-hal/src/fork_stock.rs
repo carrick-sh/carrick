@@ -2775,6 +2775,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// its lender's exact address context.
     /// Consumes the tag on every path, as
     /// [`Self::replace_child_for_exec_with_tag`] does.
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_borrowed_for_exec_with_tag(
         &mut self,
         id: LifecycleLoanId,
