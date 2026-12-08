@@ -2032,8 +2032,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             call.ordinal,
         )
         .ok_or(NativeProcessError::Exhausted)?;
-        // The staged payload holds every argument: a vfork parent may run.
-        self.release_vfork_parent()?;
+        // A vfork parent stays suspended: this exec can still fail and
+        // return to the child, which runs before its parent (clone(2)). The
+        // exec commit releases it (`complete_exec_prepared`), or the exit.
         self.begin_service_inner(
             ServiceOperation::Exec {
                 capability,
@@ -4968,6 +4969,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return Ok(self.exec_past_no_return());
         }
         self.release_service_claim(pending.claim)?;
+        // Past the point of no return the child has left its parent's
+        // image: release a suspended vfork parent (clone(2): "until the
+        // child ... calls execve"). A failed exec never reaches here.
+        self.release_vfork_parent()?;
         Ok(NativeResume::NoPending)
     }
 

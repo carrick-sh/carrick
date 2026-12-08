@@ -6262,6 +6262,127 @@ fn exec_succeeds_when_task_keys_are_not_namespace_tids() {
     );
 }
 
+/// #3799: a vfork parent's release row (`Graph::vfork_parents`) survives
+/// the exec's staging and is removed only by the exec commit, through the
+/// production `begin_exec_service` and `resume_checkpoint` entries on both
+/// ISAs. clone(2) keeps the parent suspended until the child "calls
+/// execve": a staged exec can still fail and return to the child, which
+/// runs before its parent. On main `publish_exec` removed the row (and
+/// woke the parent) at staging. The parent here is a key with no row, so
+/// the release publishes to no channel; the row is the release's state.
+#[cfg(test)]
+#[test]
+fn vfork_parent_is_released_by_the_exec_commit_not_its_staging_x86() {
+    vfork_release_at_exec_commit_for::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+        words,
+    );
+}
+
+/// The ARM half of [`vfork_parent_is_released_by_the_exec_commit_not_its_staging_x86`].
+#[cfg(test)]
+#[test]
+fn vfork_parent_is_released_by_the_exec_commit_not_its_staging_arm() {
+    vfork_release_at_exec_commit_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words);
+}
+
+#[cfg(test)]
+fn vfork_release_at_exec_commit_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+) {
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let child = fixture.runtime.graph.lock().root_key;
+    // A distinct high serial: the release must remove exactly this row.
+    let parent = TaskKey {
+        serial: TaskSerial::from_registry_allocation(
+            NonZeroU64::new(0x8000_0000_0000_0041).unwrap(),
+        ),
+        ..child
+    };
+    fixture
+        .runtime
+        .graph
+        .lock()
+        .vfork_parents
+        .insert(child, parent);
+    let mut service = fixture.service();
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &(fixture.make_words)(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.begin_exec_service(
+                test_exec_payload(b"/bin/static"),
+                None,
+                NativeServiceCall::new(
+                    carrick_guest_arch::NativeOrdinal::new(221),
+                    &carrick_el1_abi::Counters::new()
+                )
+            ),
+            Ok(NativeResume::Left(None))
+        ));
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    assert_eq!(
+        fixture.runtime.graph.lock().vfork_parents.get(&child),
+        Some(&parent),
+        "a staged exec must not release its vfork parent"
+    );
+    let successor_mm =
+        publish_test_exec_reply(&fixture, fixture.control, fixture.slot, 71, 0x9b_0000);
+    let selected = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected, fixture.record.id);
+    // SAFETY: the prepared-service wake selected this exact record.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    assert!(matches!(
+        entry.resume_checkpoint(|_| Ok(None)),
+        Ok(NativeResume::NoPending)
+    ));
+    assert!(entry.take_run_failure().is_none());
+    assert_eq!(
+        fixture.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw(),
+        "the exec committed its successor"
+    );
+    assert!(
+        fixture.runtime.graph.lock().vfork_parents.is_empty(),
+        "the exec commit releases the vfork parent"
+    );
+}
+
 #[cfg(test)]
 fn exec_closes_over_predecessor_gate(gate: carrick_el1_abi::GateState) {
     let fixture = native_exec_fixture();
