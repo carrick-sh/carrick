@@ -2109,15 +2109,17 @@ fn serve_vfork_lifecycle(
     match record.kind() {
         Some(VforkLifecycleKind::Lend) => {
             if stock.ensure_control_capacity(custody).is_err() {
-                return record.refuse(ForkStockRefusal::Capacity(
+                record.refuse(ForkStockRefusal::Capacity(
                     carrick_el1_abi::ForkCapacityResource::Control,
-                )) && false;
+                ));
+                return false;
             }
             match stock.lend_lifecycle(execution, |life| lifecycle_window(custody, life)) {
                 Ok(grant) => record.grant(grant.id.raw(), grant.lifecycle, grant.control_base),
                 Err(refusal) => {
                     report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
-                    record.refuse(refusal) && false
+                    record.refuse(refusal);
+                    false
                 }
             }
         }
@@ -2141,7 +2143,10 @@ fn serve_vfork_lifecycle(
                 });
             match returned {
                 Ok(()) => record.accept_return(),
-                Err(refusal) => record.refuse(refusal) && false,
+                Err(refusal) => {
+                    record.refuse(refusal);
+                    false
+                }
             }
         }
         None => false,
