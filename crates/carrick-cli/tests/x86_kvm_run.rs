@@ -2811,7 +2811,8 @@ fn vfork_shares_mm_matches_native(flags: &[&str], run_id: &str) {
     assert_eq!(
         (guest.status.code(), guest.stdout.as_slice()),
         (native.status.code(), native.stdout.as_slice()),
-        "91 the child's store was not visible when the clone returned (a \
+        "89 the parent returned before the child's post-failed-exec pipe \
+         byte, 91 the child's store was not visible when the clone returned (a \
          copy-on-write child), 92 the store after a failed exec was not \
          visible (the parent ran before the child left), 93 a wrong wait \
          status, 94 a failed clone, 95 the sibling never ran during a vfork, \
@@ -2834,6 +2835,18 @@ fn mounted_static_x86_vfork_child_store_is_visible_to_its_parent() {
 #[ignore = "red until vfork shares the parent MM; see #3799"]
 fn mounted_static_x86_vfork_parent_stays_suspended_across_a_failed_exec() {
     vfork_shares_mm_matches_native(&["-DEXEC"], "vfork-shares-mm-exec");
+}
+
+/// #3799: Linux releases a vfork parent at the child's exec commit (or
+/// exit), never at a failed exec. The child writes a pipe byte after its
+/// failed exec; the parent must find it when its clone returns. A pipe is
+/// shared under a copy-on-write child too, so this row holds the release
+/// point on its own (`-DORDER_ONLY` skips the shared-memory checks). On
+/// main the parent was released when the failed exec's arguments were
+/// staged and returned before the byte was written (exit 89).
+#[test]
+fn mounted_static_x86_vfork_parent_is_released_by_the_exec_commit_not_a_failed_exec() {
+    vfork_shares_mm_matches_native(&["-DEXEC", "-DORDER_ONLY"], "vfork-release-order");
 }
 
 /// #3799: a child SIGKILLed before exec releases its parent, and wait4

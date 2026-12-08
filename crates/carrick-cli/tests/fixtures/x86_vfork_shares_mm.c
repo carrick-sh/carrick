@@ -13,13 +13,20 @@
 //               release the parent: a parent that ran on would race it;
 //   -DKILLED    `kill(getpid(), SIGKILL)`: the parent must still be released,
 //               and wait4 reports SIGKILL.
+// The exec variant also sleeps 5 ms and then writes one byte to a pipe after
+// the failed exec;
+// the parent reads it without blocking when its clone returns (89 if it is
+// not there yet: the parent ran before the child left). A pipe is shared
+// whether or not the MM is, so -DORDER_ONLY checks only that order and
+// skips the memory checks (91, 92).
 // With -DSIBLING a second thread of the parent counts in a loop while the
 // root vforks: the child waits (bounded) until it sees the sibling's count
 // advance, so the sibling ran while the vfork parent was suspended.
 //
 // The root prints `ok=8` and exits 7. 91: the child's store was not visible
 // when the clone returned; 92: the exec variant's post-failure store was not
-// visible; 93: a wrong wait status (printed); 94: a failed clone (errno
+// visible; 88: pipe2 failed; 89: the exec variant's pipe byte was not there;
+// 93: a wrong wait status (printed); 94: a failed clone (errno
 // printed); 95: the sibling never ran during a vfork; 96: the sibling thread
 // did not start.
 //
@@ -84,6 +91,7 @@ static volatile int stop;
 static char *exec_path;
 static char *exec_args[3];
 static char **exec_envp;
+static int order_pipe[2];
 
 // Distinct, asymmetric high-bit words per round: a truncated or
 // sign-extended copy can't match.
@@ -103,6 +111,10 @@ static void child_body(long round) {
 #if defined(EXEC)
     sc(59, (long)"/nonexistent/vfork-shares-mm", (long)exec_args, (long)exec_envp, 0, 0, 0);
     after_failed_exec = ~word_for(round);
+    // Leave the CPU before the write: a parent released early runs here.
+    long nap[2] = {0, 5000000};
+    sc(35, (long)nap, 0, 0, 0, 0, 0);
+    sc(1, order_pipe[1], (long)"x", 1, 0, 0, 0);
     sc(59, (long)exec_path, (long)exec_args, (long)exec_envp, 0, 0, 0);
     sc(231, 120, 0, 0, 0, 0, 0);
 #elif defined(KILLED)
@@ -142,6 +154,7 @@ void start_c(long *sp) {
     exec_args[1] = "c";
     exec_args[2] = 0;
     exec_envp = argv + argc + 1;
+    if (sc(293, (long)order_pipe, 04000 | 02000000, 0, 0, 0, 0) != 0) fail(88, 0); // pipe2(O_NONBLOCK|O_CLOEXEC)
 #ifdef SIBLING
     // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM
     long *stack = (long *)sc(9, 0, 1 << 16, 3, 0x22, -1, 0); // mmap rw private anon
@@ -157,10 +170,18 @@ void start_c(long *sp) {
         after_failed_exec = 0;
         long pid = vfork_run(child_body, round);
         if (pid < 0) fail(94, (unsigned long)-pid);
+#ifdef EXEC
+        // The child wrote the pipe after its failed exec, before it left.
+        char byte = 0;
+        long got = sc(0, order_pipe[0], (long)&byte, 1, 0, 0, 0);
+        if (got != 1 || byte != 'x') fail(89, (unsigned long)got);
+#endif
+#ifndef ORDER_ONLY
         // The parent was suspended until the child left: its store is here.
         if (stored != word_for(round)) fail(91, stored);
 #ifdef EXEC
         if (after_failed_exec != ~word_for(round)) fail(92, after_failed_exec);
+#endif
 #endif
         int status = -1;
         if (sc(61, pid, (long)&status, 0, 0, 0, 0) != pid) fail(93, 0xffff);
