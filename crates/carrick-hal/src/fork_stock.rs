@@ -1198,6 +1198,9 @@ pub struct ForkStockCounters {
     /// lifecycle-only loan still names it as the lender (#3799): the
     /// borrowing child still runs on it.
     pub lender_reclaim_deferrals: u64,
+    /// Exec predecessor settlements deferred because a live vfork loan
+    /// still names the predecessor as its lender (#3799).
+    pub lender_settle_deferrals: u64,
     /// The residency table at fork admission (#3231): the last check and
     /// the most rows any one fork asked for. `None` where the carrier
     /// checks no residency (the ARM carriers today).
@@ -2915,8 +2918,6 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 .exec_predecessors
                 .values()
                 .any(|pending| pending.predecessor == predecessor_mm)
-            // A borrowing vfork child still runs on the predecessor (#3799).
-            || self.lends(predecessor_key)
         {
             return refuse(
                 &mut self.tags,
@@ -3019,6 +3020,17 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if !exact {
             self.exec_predecessors.insert(receipt.sequence, pending);
             return Err(ForkStockServiceError::StaleExecution);
+        }
+        // A borrowing vfork child still runs on the predecessor, on a slot
+        // or parked off one (#3799, the director's option (a)): the lender's
+        // exec committed, and its settlement waits for the loan's end. The
+        // receipt stays owed, nothing else changes, and the loan's end (its
+        // return or its exec commit) reruns the venue's settle queue.
+        if MmKey::of(pending.predecessor).is_some_and(|key| self.lends(key)) {
+            self.exec_predecessors.insert(receipt.sequence, pending);
+            self.counters.lender_settle_deferrals =
+                self.counters.lender_settle_deferrals.saturating_add(1);
+            return Err(ForkStockServiceError::ReleaseNotNow(ReleaseWait::LoanEnd));
         }
         if !pending.released {
             if let ExecPredecessorPhysical::Child(physical) = &pending.physical {

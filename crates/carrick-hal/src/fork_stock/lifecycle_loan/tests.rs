@@ -14,7 +14,10 @@ use super::super::tests::{
     CARRIER, child_of, commit, execution, loan, mm, page, parent, reclaim, retire, stock,
 };
 use super::*;
-use crate::fork_stock::{ExecCommit, ExecPredecessorForm, UntaggedRoots};
+use crate::fork_stock::{
+    ExecCommit, ExecPredecessorForm, NoTableLedger, SlotAbsence, UntaggedRoots,
+};
+use carrick_core_abi::mm::ReleaseOutcome;
 
 /// The borrowing child's task word: task 0x7fff_fff1, serial 0x8000_0003,
 /// high bits in both halves.
@@ -427,60 +430,151 @@ fn a_lenders_reclaim_waits_for_its_borrowers_return() {
 }
 
 /// A sibling thread of the lender execs while the vfork child still runs
-/// on the lender's MM: the exec may not replace (and schedule teardown of)
-/// that MM. It is refused with nothing moved; once the loan ends the same
-/// exec commits.
-#[test]
-fn an_exec_cannot_replace_a_lent_child_mm() {
-    let (mut stock, lender, borrower) = lender_stock();
+/// on the lender's MM (#3799, the director's option (a)): on Linux that exec
+/// succeeds, so the commit moves the lender's process to its successor. The
+/// lent MM becomes an owed predecessor whose settlement is "not now"
+/// (`ReleaseWait::LoanEnd`) while the loan lives, even with no slot holding
+/// it installed (the borrower parked off CPU): no table is cleared and no
+/// release runs. The loan's end (here the borrower's return) lets the same
+/// receipt settle exactly once.
+fn a_lenders_exec_settles_after_the_loan_for(
+    mut stock: ForkStock<UntaggedRoots>,
+    form: ExecPredecessorForm,
+    lender: GrantExecution,
+    borrower: GrantExecution,
+    lender_mm: ReservationMm,
+    successor: u64,
+) {
     let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
-    let owner = stock.child_owner(mm(LENDER_MM));
-    let exec = |stock: &mut ForkStock<UntaggedRoots>| {
-        stock
-            .replace_for_exec_with_tables(
-                ExecPredecessorForm::Child,
-                lender,
-                admitted(0x5_0000_0501),
-                page(0xb0_0000),
-                (),
-                Vec::new(),
-            )
-            .map(|_| ())
-            .map_err(|(error, ())| error)
+    let committed = stock
+        .replace_for_exec_with_tables(
+            form,
+            lender,
+            admitted(successor),
+            page(0xb0_0000),
+            (),
+            Vec::new(),
+        )
+        .map_err(|(error, ())| error)
+        .expect("a lender's exec under a live loan commits");
+    let ExecCommit::Replaced(receipt) = committed else {
+        panic!("a lender's own exec replaces its MM");
     };
-    assert_eq!(exec(&mut stock), Err(ForkStockServiceError::StaleExecution));
-    assert_eq!(stock.child_owner(mm(LENDER_MM)), owner, "the lender stays");
-    assert_eq!(stock.child_owner(mm(0x5_0000_0501)), None);
+    assert_eq!(receipt.predecessor(), lender_mm);
+    assert!(
+        stock.child_owner(mm(successor)).is_some(),
+        "the lender's process runs on its successor"
+    );
+    assert!(stock.is_lent_lender(lender_mm), "the loan still names it");
+    let cleared = RefCell::new(0usize);
+    let released = RefCell::new(0usize);
+    let settle = |stock: &mut ForkStock<UntaggedRoots>| {
+        stock.settle_exec_predecessor(
+            &mut NoTableLedger,
+            receipt,
+            SlotAbsence::scan(lender_mm, []).unwrap(),
+            |_| {
+                *cleared.borrow_mut() += 1;
+                true
+            },
+            |_, _| {
+                *released.borrow_mut() += 1;
+                ReleaseOutcome::Done
+            },
+        )
+    };
+    assert_eq!(
+        settle(&mut stock),
+        Err(ForkStockServiceError::ReleaseNotNow(
+            carrick_core_abi::mm::ReleaseWait::LoanEnd
+        )),
+        "the borrower still runs on the predecessor"
+    );
+    assert_eq!((*cleared.borrow(), *released.borrow()), (0, 0));
+    assert_eq!(stock.counters().lender_settle_deferrals, 1);
+    // The borrower still returns its loan on the predecessor it runs on.
     stock
         .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
         .unwrap();
-    exec(&mut stock).unwrap();
+    assert!(!stock.is_lent_lender(lender_mm));
+    settle(&mut stock).expect("the loan's end lets the settlement run");
+    assert_eq!(
+        *released.borrow(),
+        usize::from(form == ExecPredecessorForm::Child)
+    );
+    assert_eq!(
+        settle(&mut stock),
+        Err(ForkStockServiceError::StaleExecution),
+        "the receipt settles once"
+    );
+    assert_eq!(stock.counters().lender_settle_deferrals, 1);
+}
+
+#[test]
+fn a_lent_child_mms_exec_commits_and_settles_after_the_loan() {
+    let (stock, lender, borrower) = lender_stock();
+    a_lenders_exec_settles_after_the_loan_for(
+        stock,
+        ExecPredecessorForm::Child,
+        lender,
+        borrower,
+        mm(LENDER_MM),
+        0x5_0000_0501,
+    );
 }
 
 /// The same for a run root lender (the carrier's boot-built MM).
 #[test]
-fn an_exec_cannot_replace_a_lent_root_mm() {
-    let mut stock = stock(UntaggedRoots, 8, 2);
-    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
-    let exec = |stock: &mut ForkStock<UntaggedRoots>| {
-        stock
-            .replace_for_exec_with_tables(
-                ExecPredecessorForm::Root,
-                parent(),
-                admitted(0x5_0000_0601),
-                page(0xc0_0000),
-                (),
-                Vec::new(),
-            )
-            .map(|_| ())
-            .map_err(|(error, ())| error)
+fn a_lent_root_mms_exec_commits_and_settles_after_the_loan() {
+    let lender = parent();
+    let lender_mm = ReservationMm::new(lender.context.mm.raw().get()).unwrap();
+    a_lenders_exec_settles_after_the_loan_for(
+        stock(UntaggedRoots, 8, 2),
+        ExecPredecessorForm::Root,
+        lender,
+        borrower(),
+        lender_mm,
+        0x5_0000_0601,
+    );
+}
+
+/// A borrowed exec commit is the other end of a loan: it too lets a
+/// lender's deferred settlement run.
+#[test]
+fn a_borrowed_exec_commit_lets_the_lenders_exec_settle() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let ExecCommit::Replaced(receipt) = stock
+        .replace_for_exec_with_tables(
+            ExecPredecessorForm::Child,
+            lender,
+            admitted(0x5_0000_0701),
+            page(0xc0_0000),
+            (),
+            Vec::new(),
+        )
+        .map_err(|(error, ())| error)
+        .unwrap()
+    else {
+        panic!("a lender's own exec replaces its MM");
     };
-    assert_eq!(exec(&mut stock), Err(ForkStockServiceError::StaleExecution));
-    assert_eq!(stock.child_owner(mm(0x5_0000_0601)), None);
-    stock
-        .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
-        .unwrap();
-    exec(&mut stock).unwrap();
+    let settle = |stock: &mut ForkStock<UntaggedRoots>| {
+        stock.settle_exec_predecessor(
+            &mut NoTableLedger,
+            receipt,
+            SlotAbsence::scan(mm(LENDER_MM), []).unwrap(),
+            |_| true,
+            |_, _| ReleaseOutcome::Done,
+        )
+    };
+    assert_eq!(
+        settle(&mut stock),
+        Err(ForkStockServiceError::ReleaseNotNow(
+            carrick_core_abi::mm::ReleaseWait::LoanEnd
+        ))
+    );
+    borrowed_exec(&mut stock, grant.id, borrower).unwrap();
+    settle(&mut stock).expect("the borrowed commit ended the loan");
 }
 
 // --- #3804 review P0-3: a lent control window and record stay accounted ---

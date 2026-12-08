@@ -32,6 +32,10 @@ pub enum ReleaseWait {
     /// lifecycle clear, the tag retirement) could not finish this time; the
     /// next drain reruns it. Every step is idempotent on retry.
     NextDrain,
+    /// A vfork child still borrows the MM (#3799): its lender's process
+    /// exec'd past it, and the predecessor settles when the loan ends (the
+    /// child's return or its exec commit), whose service reruns the drain.
+    LoanEnd,
 }
 
 /// Where a release found a broken invariant.
