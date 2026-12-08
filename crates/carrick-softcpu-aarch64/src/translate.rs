@@ -1375,4 +1375,66 @@ mod inline_pair_tests {
             "SP is written back only after the access: {sp_stores:?} vs {pair}"
         );
     }
+
+    fn emitted(word: u32) -> Vec<u32> {
+        let block = split_block_for_run(
+            ProgramCounter(0x1000),
+            BlockLimits::default(),
+            ExceptionLevel::El1,
+            true,
+            |pc| (pc.0 == 0x1000).then_some(word),
+        );
+        emit_block_for_run(&block, false).unwrap().words().to_vec()
+    }
+
+    /// A post-index pair on a general base advances that register by the
+    /// guest's offset, after the access, and the host access itself uses
+    /// the pre-writeback base.
+    #[test]
+    fn a_post_index_pair_advances_its_base_register_after_the_access() {
+        // ldp x1, x2, [x0], #16
+        let words = emitted(0xa8c1_0801);
+        let pair = words
+            .iter()
+            .position(|w| w & 0xffc0_7c1f == 0xa940_0801)
+            .expect("host ldp x1, x2, [xN]");
+        let advance = words
+            .iter()
+            .position(|&w| w == encode::add_imm(0, 0, 16))
+            .expect("add x0, x0, #16");
+        assert!(advance > pair, "writeback after the access");
+        // A pre-index pair with a negative offset steps its base down.
+        // stp x3, x4, [x5, #-32]!
+        let words = emitted(0xa9be_10a3);
+        assert!(
+            words.contains(&encode::sub_imm(5, 5, 32)),
+            "sub x5, x5, #32"
+        );
+    }
+
+    /// A pair's last byte must stay on the borrowed page: an x-register pair
+    /// checks `(va & 0xfff) + 15` against the page size before the access.
+    #[test]
+    fn a_pair_checks_that_its_last_byte_stays_on_the_page() {
+        // ldp x1, x2, [x0, #16]
+        let words = emitted(0xa941_0801);
+        let pair = words
+            .iter()
+            .position(|w| w & 0xffc0_7c1f == 0xa940_0801)
+            .expect("host ldp");
+        assert!(
+            words[..pair]
+                .iter()
+                .any(|w| w & 0xffff_fc00 == encode::add_imm(0, 0, 15) & 0xffff_fc00),
+            "span check before the access"
+        );
+        // ldp w1, w2, [x0, #8]: a 32-bit pair spans 8 bytes.
+        let words = emitted(0x2941_0801);
+        assert!(
+            words
+                .iter()
+                .any(|w| w & 0xffff_fc00 == encode::add_imm(0, 0, 7) & 0xffff_fc00),
+            "32-bit span check"
+        );
+    }
 }
