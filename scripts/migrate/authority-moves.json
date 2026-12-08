@@ -580,13 +580,5 @@
       "issue": 3737
     }
   ],
-  "neutral_debt_admissions": [
-    {
-      "family": "personality_ref",
-      "crate_name": "carrick-x86-cpl0",
-      "ceiling": 957,
-      "reason": "#3275: x86 CPL0 calls the shared host-file stage continuation (carrick_el1_linux::dispatch::supply_host_file_stage, StageAccessSupply, SuppliedHostFileStage) and restages through one stage_host_file body, so the per-page supply loop lives once in the neutral crate for both ISAs instead of in a CPL0 copy. The rise is those call-site names; it retires when host-file staging leaves carrick-el1-linux for a personality-neutral crate.",
-      "issue": 3734
-    }
-  ]
+  "neutral_debt_admissions": []
 }
