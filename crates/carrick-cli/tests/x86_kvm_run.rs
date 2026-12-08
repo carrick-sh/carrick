@@ -2402,6 +2402,45 @@ fn mounted_static_x86_itimer_alarm_pause_match_native() {
     assert_eq!(guest.status.code(), native.status.code(), "exit status");
 }
 
+/// #3821: an in-ring `ITIMER_REAL` comes due on time in every state, not
+/// only at a signal-wait decision. A member running user code is preempted
+/// at the due point; one blocked in `read`, `epoll_wait`, `futex` or
+/// `wait4` is interrupted with EINTR; with two
+/// live threads, the one blocked in `read` takes it while the other blocks
+/// SIGALRM in a futex wait. Each handler runs no earlier than the due point
+/// and within 200 ms after it, as natively.
+#[test]
+fn mounted_static_x86_itimer_real_due_in_every_state_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("itimer-deadline");
+    compile_assembly_with_flags(
+        "x86_itimer_deadline.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(30))
+        .output()
+        .expect("run native itimer-deadline oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+
+    let guest = run_mounted_binary(&elf, "itimer-deadline", false);
+    assert_eq!(
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&native.stdout),
+        "guest lines differ from native. Stderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(guest.status.code(), native.status.code(), "exit status");
+}
+
 /// #3703: `clock_gettime(CLOCK_MONOTONIC)` never steps back between two live
 /// threads taking strict turns, whichever vCPU each read runs on. The soft
 /// carrier's vCPUs share one block-floor counter and publish their blocks to
