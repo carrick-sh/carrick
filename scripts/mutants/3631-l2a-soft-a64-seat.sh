@@ -11,6 +11,8 @@
 #   M5 a forward frame is accepted without being the engine's pending call.
 #   M6 the factory hands out any slot.
 #   M7 restore_aarch64_task_state skips the destination EL1-control check.
+#   M10 a non-mailbox backend refuses to install an absent continuation.
+#   M11 a soft binding derives its generation from the state alone.
 #   M8 finalize_soft_root_image skips the EL1 vectors (VBAR_EL1 unseeded),
 #      so a production-seeded seat no longer passes that check.
 #
@@ -22,14 +24,15 @@ cd "$repo"
 seat=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
 engine=crates/carrick-aarch64/src/engine.rs
 runner=crates/carrick-softcpu-aarch64-host/src/runner.rs
+vmm=crates/carrick-aarch64/src/vmm.rs
 logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
 
-if [ -n "$(git status --porcelain --untracked-files=no -- "$seat" "$engine" "$runner")" ]; then
+if [ -n "$(git status --porcelain --untracked-files=no -- "$seat" "$engine" "$runner" "$vmm")" ]; then
     echo "refusing to mutate a dirty tree" >&2
     exit 2
 fi
-restore() { git checkout -- "$seat" "$engine" "$runner"; }
+restore() { git checkout -- "$seat" "$engine" "$runner" "$vmm"; }
 trap restore EXIT
 
 features=platform-linux,syscall-shim,test-support,carrier-pool-test-control
@@ -116,4 +119,10 @@ mutant M8 "$T2" "destination executor invariant mismatch" "$runner" \
     '        .and_then(|img| img.with_el1_vectors_mailbox_clock(true, true, El1IrqMode::Gic))
         .and_then(AddressSpace::with_identity_page)' \
     '        .and_then(AddressSpace::with_identity_page)'
+mutant M10 "$T2" "persistent executor mailbox attach" "$vmm" \
+    '            None => Ok(()),' \
+    '            None => Err(TrapError::Hypervisor("aarch64 backend does not support persistent executor mailbox attach".to_owned())),'
+mutant M11 "$T3" "a binding over a stale ASID generation was issued" "$seat" \
+    '        if state.cpu.task_identity() != (identity.mm.raw(), identity.asid_generation) {' \
+    '        if false {'
 exit "$failed"

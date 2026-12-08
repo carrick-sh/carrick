@@ -285,6 +285,17 @@ impl SoftA64TaskBinding {
             mm: context.shared().mm().id(),
             asid_generation: state.asid_generation,
         };
+        // The state's generation must be the one its CPU snapshot was
+        // stamped with: a binding never derives its authority from the
+        // state it is validating alone.
+        if state.cpu.task_identity() != (identity.mm.raw(), identity.asid_generation) {
+            return Err(TrapError::Hypervisor(format!(
+                "soft A64 binding rejected stale MM/ASID generation: state {:?}/{}, CPU {:?}",
+                identity.mm,
+                identity.asid_generation,
+                state.cpu.task_identity()
+            )));
+        }
         let load = Aarch64LoadIdentity::engine_owned_stage1(identity);
         load.validate_state(state)?;
         Ok(Self {
