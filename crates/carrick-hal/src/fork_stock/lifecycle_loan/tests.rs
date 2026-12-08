@@ -818,3 +818,77 @@ fn a_borrowed_exec_commit_binds_the_lenders_context_and_the_borrower() {
     commit_as(&mut stock, child(), borrower).unwrap();
     assert_eq!(stock.lent_lifecycles(), 0);
 }
+
+/// Director ruling 1 on #3812: a borrowed exec commit records no exec
+/// predecessor. Two sibling threads of one lender each vfork, and both
+/// children exec. If a borrowed commit recorded the lender as its
+/// predecessor, the predecessor-uniqueness check would refuse the second
+/// child's commit, and the lender's own later exec.
+#[test]
+fn two_sibling_threads_vfork_children_both_exec() {
+    let (mut stock, lender, _) = lender_stock();
+    let root = lender.context.root.address().raw();
+    // Two threads of the lender process: one MM and root, two tasks.
+    let sibling = execution(45, 3, LENDER_MM, root);
+    let first = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let second = stock
+        .lend_lifecycle(sibling, other_child(), |_| true)
+        .unwrap();
+    assert_ne!(first.lifecycle, second.lifecycle);
+    assert_ne!(first.control_base, second.control_base);
+    let lender_owner = stock.child_owner(mm(LENDER_MM));
+    // Each child runs on the lender's MM under its own task and CPU.
+    let children = [
+        (
+            first,
+            child(),
+            execution(46, 4, LENDER_MM, root),
+            SUCCESSOR_MM,
+        ),
+        (
+            second,
+            other_child(),
+            execution(47, 5, LENDER_MM, root),
+            SUCCESSOR_MM + 1,
+        ),
+    ];
+    for (grant, named, on, successor) in children {
+        let committed = stock
+            .replace_for_exec_with_tables(
+                ExecPredecessorForm::Borrowed(grant.id, named),
+                on,
+                admitted(successor),
+                page(0xb0_0000 + (successor - SUCCESSOR_MM) * 0x1000),
+                (),
+                Vec::new(),
+            )
+            .map_err(|(error, ())| error)
+            .unwrap();
+        assert_eq!(committed.owed_settlement(), None, "no predecessor recorded");
+        assert_eq!(
+            stock.child_lifecycle(mm(successor)),
+            Some(grant.lifecycle),
+            "the record follows its own child's successor"
+        );
+    }
+    assert_eq!(stock.lent_lifecycles(), 0);
+    assert_eq!(stock.counters().lifecycle_loan_exec_commits, 2);
+    assert_eq!(stock.child_owner(mm(LENDER_MM)), lender_owner);
+    // The lender owes nothing and can exec itself: its own commit is the
+    // only predecessor recorded for its MM.
+    let own = stock
+        .replace_for_exec_with_tables(
+            ExecPredecessorForm::Child,
+            lender,
+            admitted(SUCCESSOR_MM + 2),
+            page(0xc0_0000),
+            (),
+            Vec::new(),
+        )
+        .map_err(|(error, ())| error)
+        .unwrap();
+    assert_eq!(
+        own.owed_settlement().map(|receipt| receipt.predecessor()),
+        Some(mm(LENDER_MM))
+    );
+}
