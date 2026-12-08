@@ -289,3 +289,148 @@ fn restart_effect_stays_available_for_kvm_resume() {
         ResumeEffect::Continue(Some(RestartDecision::Restart))
     );
 }
+
+/// The handback events `run` publishes for exactly the records in `watch`.
+fn handbacks_of(
+    watch: Vec<carrick_el1_abi::RecordRef>,
+    run: impl FnOnce(),
+) -> Vec<carrick_el1_abi::RecordRef> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let publisher: carrick_kernel::el1_zone::HandbackPublisher = Arc::new(move |event| {
+        if let carrick_kernel::el1_zone::HandbackEvent::Ready(record) = event
+            && watch.contains(&record)
+        {
+            sink.lock().unwrap().push(record);
+        }
+    });
+    carrick_kernel::el1_zone::with_test_handback_publisher(publisher, run);
+    Arc::try_unwrap(seen).unwrap().into_inner().unwrap()
+}
+
+fn woken_record(raw: u32, incarnation: u64) -> carrick_el1_abi::RecordRef {
+    carrick_el1_abi::RecordRef {
+        id: carrick_sched_core::RecordId::from_raw(raw).unwrap(),
+        incarnation,
+    }
+}
+
+/// #3631 L2b: a zone futex wake settles in the core for every carrier: its
+/// woken waiters go back to their continuations, then the waker returns its
+/// count. Before the move an owner's wake parked as a `Blocked` non-wait
+/// (the run failed) and a member's was a `BlockingWait` refusal.
+#[test]
+fn neutral_zone_futex_wake_hands_back_its_waiters_then_returns_its_count() {
+    let count = 0x7fff_0000_0000_0003_i64;
+    let woken = vec![
+        woken_record(0xbad, 0x8000_0000_0000_0011),
+        woken_record(0x713, 0x1),
+    ];
+    let wake = || DispatchOutcome::ZoneFutexWoken {
+        value: count,
+        woken: woken.clone(),
+    };
+    for host_context in [
+        HostContextCrossing::Owner { may_park: true },
+        HostContextCrossing::Owner { may_park: false },
+        HostContextCrossing::Member,
+    ] {
+        let mut decision = None;
+        let seen = handbacks_of(woken.clone(), || {
+            decision = Some(settle(wake(), host_context, 202, syscall_request()));
+        });
+        assert!(
+            matches!(
+                decision,
+                Some(Ok(ForwardDecision::Immediate(ForwardDisposition::Return(v)))) if v == count
+            ),
+            "{host_context:?}: a zone futex wake returns its count"
+        );
+        assert_eq!(
+            seen, woken,
+            "{host_context:?}: every woken waiter is handed back, in order"
+        );
+    }
+}
+
+/// #3631 L2b: `sched_yield` returns 0 to its caller on every carrier and
+/// authority, never a park and never a refusal.
+#[test]
+fn neutral_scheduler_yield_returns_zero_on_every_authority() {
+    for host_context in [
+        HostContextCrossing::Owner { may_park: true },
+        HostContextCrossing::Owner { may_park: false },
+        HostContextCrossing::Member,
+    ] {
+        assert!(
+            matches!(
+                settle(
+                    DispatchOutcome::SchedulerYield,
+                    host_context,
+                    124,
+                    syscall_request()
+                ),
+                Ok(ForwardDecision::Immediate(ForwardDisposition::Return(0)))
+            ),
+            "{host_context:?}: sched_yield returns 0"
+        );
+    }
+}
+
+/// #3631 L2b: a signal death ends the owner's process with that signal (a
+/// waiting parent sees WIFSIGNALED); a member's is refused like its exit,
+/// and a death naming no Linux signal is a broken invariant.
+#[test]
+fn neutral_signal_death_ends_the_owner_with_its_signal() {
+    const SIGSYS: i32 = 31;
+    let owner = HostContextCrossing::Owner { may_park: true };
+    let Ok(ForwardDecision::Immediate(ForwardDisposition::Signaled(signal))) = settle(
+        DispatchOutcome::SignalDeath { signum: SIGSYS },
+        owner,
+        59,
+        syscall_request(),
+    ) else {
+        panic!("an owner's signal death settles as that signal");
+    };
+    assert_eq!(i32::from(signal.signum()), SIGSYS);
+    assert_eq!(signal.shell_status(), 128 + SIGSYS);
+    assert!(matches!(
+        settle(
+            DispatchOutcome::SignalDeath { signum: 9 },
+            HostContextCrossing::Member,
+            0x3b,
+            syscall_request()
+        ),
+        Err(ForwardAuthorityRefusal::HostTaskContext { native: 0x3b })
+    ));
+    for signum in [0, 65, -9, 0x1_0009] {
+        assert!(
+            settle_dispatched(
+                DispatchOutcome::SignalDeath { signum },
+                owner,
+                59,
+                syscall_request()
+            )
+            .is_err(),
+            "signal death {signum} names no Linux signal"
+        );
+    }
+}
+
+/// #3631 L2b: a memory-model outcome goes to the stopped CPU's seat, never
+/// to a park: the seat decides it once the forward's venue is released.
+#[test]
+fn seat_outcomes_go_to_the_seat_never_a_park() {
+    for tso in [true, false] {
+        let Ok(ForwardDecision::Seat(forward)) = settle(
+            DispatchOutcome::SetMemoryModel { tso },
+            HostContextCrossing::Owner { may_park: true },
+            167,
+            syscall_request(),
+        ) else {
+            panic!("a memory-model outcome is the seat's");
+        };
+        assert!(matches!(forward, SeatForward::MemoryModel { tso: t } if t == tso));
+        assert_eq!(forward.kind(), SeatForwardKind::MemoryModel);
+    }
+}
