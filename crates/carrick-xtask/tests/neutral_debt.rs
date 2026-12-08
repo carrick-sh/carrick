@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const POLICY: &str = r#"{
-  "schema": 2,
+  "schema": 3,
   "personality_crates": ["carrick-personality-linux"],
   "personality_binders": ["carrick-binder"],
   "backend_crates": ["carrick-vmm-x"],
@@ -571,7 +571,7 @@ fn a_new_backend_arm_in_a_neutral_crate_is_refused() {
     admitted("example target", |fixture| {
         fixture.write(
             "crates/carrick-neutral/examples/arm.rs",
-            "#[cfg(target_arch = \"aarch64\")]\nfn main() {}\n",
+            "#[cfg(target_arch = \"aarch64\")]\nfn arm() {}\nfn main() {}\n",
         );
     });
     // The item after a test-only item is production again.
@@ -718,6 +718,12 @@ fn moves(entries: &[(&str, &str, u64, &str, u32)]) -> String {
 }
 
 const REASON: &str = "the seam this needs lands with the linked cut";
+
+/// A `gate_host_unbuilt` entry: itself an admission, with a reason and a
+/// retiring issue.
+fn unbuilt(name: &str) -> serde_json::Value {
+    serde_json::json!({"crate_name": name, "reason": REASON, "issue": 3734})
+}
 
 fn add_edge(fixture: &Fixture) {
     fixture.append(
@@ -1769,7 +1775,7 @@ fn a_crate_the_gate_host_cannot_build_is_refused() {
                 policy["gate_host_unbuilt"]
                     .as_array_mut()
                     .unwrap()
-                    .push("carrick-neutral".into());
+                    .push(unbuilt("carrick-neutral"));
             });
         },
         &["gate_host_unbuilt for carrick-neutral: 0 -> 1"],
@@ -1870,7 +1876,7 @@ fn a_stale_load_or_unbuilt_entry_is_refused() {
                 policy["gate_host_unbuilt"]
                     .as_array_mut()
                     .unwrap()
-                    .push("carrick-neutral".into());
+                    .push(unbuilt("carrick-neutral"));
             });
             fixture.write(
                 MOVES,
@@ -1924,4 +1930,342 @@ fn checkouts_sharing_a_target_directory_keep_their_own_loads() {
         .expect("the load check builds under <target>/neutral-debt")
         .collect();
     assert_eq!(own.len(), 2, "{own:?}");
+}
+
+// Round 3 (#3736): layer 1's own inputs are keyed by identity, read from
+// every unit, and fail closed.
+
+/// Round 3, P0-1: a crate is its directory as well as its name, so renaming
+/// a personality crate's package cannot carry it to the neutral side, and a
+/// personality crate cannot leave by moving and renaming at once. A rename
+/// that keeps the side moves no counter.
+#[test]
+fn renaming_a_personality_crate_keeps_its_side() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "crates/carrick-signal-linux/Cargo.toml",
+        &manifest(
+            "carrick-signal-linux",
+            "[lib]\nname = \"carrick_signal_linux\"\n",
+        ),
+    );
+    fixture.write("crates/carrick-signal-linux/src/lib.rs", "pub struct A;\n");
+    fixture.edit_policy(|policy| {
+        policy["personality_crates"]
+            .as_array_mut()
+            .unwrap()
+            .push("carrick-signal-linux".into());
+    });
+    fixture.append(
+        "crates/carrick-debtor/Cargo.toml",
+        "carrick-signal-linux = { path = \"../carrick-signal-linux\" }\n",
+    );
+    let base = fixture.commit();
+    let rename = |fixture: &Fixture, side: &str| {
+        fixture.write(
+            "crates/carrick-signal-linux/Cargo.toml",
+            &manifest(
+                "carrick-signal-lnx",
+                "[lib]\nname = \"carrick_signal_linux\"\n",
+            ),
+        );
+        fixture.write(
+            "crates/carrick-debtor/Cargo.toml",
+            &manifest(
+                "carrick-debtor",
+                "[dependencies]\ncarrick-personality-linux = { path = \"../carrick-personality-linux\" }\n\
+                 carrick-signal-linux = { package = \"carrick-signal-lnx\", path = \"../carrick-signal-linux\" }\n",
+            ),
+        );
+        fixture.edit_policy(|policy| {
+            policy["personality_crates"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|name| name != "carrick-signal-linux");
+            policy[side]
+                .as_array_mut()
+                .unwrap()
+                .push("carrick-signal-lnx".into());
+        });
+    };
+    // The reviewer's evasion: rename, delist, and add a neutral edge onto it.
+    rename(&fixture, "neutral_crates");
+    fixture.append(
+        NEUTRAL_MANIFEST,
+        "[dependencies]\ncarrick-signal-lnx = { path = \"../carrick-signal-linux\" }\n",
+    );
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(!passed, "rename to neutral: {output}");
+    assert!(
+        output.contains(
+            "carrick-signal-lnx (was carrick-signal-linux): personality_side -> neutral_side"
+        ),
+        "{output}"
+    );
+    // Moving the directory and renaming the package at once is a
+    // personality crate leaving the workspace.
+    git(fixture.path(), &["reset", "-q", "--hard", &base]);
+    rename(&fixture, "neutral_crates");
+    std::fs::rename(
+        fixture.file("crates/carrick-signal-linux"),
+        fixture.file("crates/carrick-signal"),
+    )
+    .unwrap();
+    let debtor = std::fs::read_to_string(fixture.file("crates/carrick-debtor/Cargo.toml")).unwrap();
+    fixture.write(
+        "crates/carrick-debtor/Cargo.toml",
+        &debtor.replace("../carrick-signal-linux", "../carrick-signal"),
+    );
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(!passed, "move and rename: {output}");
+    assert!(
+        output.contains("carrick-signal-linux (removed): personality_side -> removed"),
+        "{output}"
+    );
+    // A rename that keeps the side keeps its edges: nothing rises.
+    git(fixture.path(), &["reset", "-q", "--hard", &base]);
+    rename(&fixture, "personality_crates");
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(passed, "rename on the personality side: {output}");
+}
+
+/// Round 3, P0-2: a build script's dep-info is read like any unit's, for
+/// `build.rs` and for a custom `build = "..."`.
+#[test]
+fn a_build_script_load_is_read_from_its_dep_info() {
+    for (case, file, tables) in [
+        ("build.rs", "build.rs", ""),
+        (
+            "custom build script",
+            "custom_build.rs",
+            "build = \"custom_build.rs\"\n",
+        ),
+    ] {
+        for (how, source) in [
+            (
+                "include_str",
+                "const SECRET: &str = include_str!(\"../../extra/secret.txt\");\nfn main() { let _ = SECRET; }\n",
+            ),
+            (
+                "inline path",
+                "#[path = \"../../extra\"]\nmod a { pub mod sneaky; }\nfn main() { a::sneaky::sneaky(); }\n",
+            ),
+        ] {
+            refused(
+                &format!("{case} {how}"),
+                |fixture| {
+                    fixture.write("extra/secret.txt", "secret\n");
+                    fixture.write("extra/sneaky.rs", SNEAKY);
+                    let old = std::fs::read_to_string(fixture.file(NEUTRAL_MANIFEST)).unwrap();
+                    fixture.write(
+                        NEUTRAL_MANIFEST,
+                        &old.replace(
+                            "edition = \"2024\"\n",
+                            &format!("edition = \"2024\"\n{tables}"),
+                        ),
+                    );
+                    fixture.write(&format!("crates/carrick-neutral/{file}"), source);
+                },
+                &[if how == "include_str" {
+                    "carrick-neutral reads extra/secret.txt"
+                } else {
+                    "carrick-neutral reads extra/sneaky.rs"
+                }],
+            );
+        }
+    }
+}
+
+/// Round 3, P0-3: under `--keep-going` a member whose library builds but
+/// one of whose other units does not (a binary, a `#[cfg(test)]` arm) has
+/// unread loads, so it is not built.
+#[test]
+fn a_crate_with_one_failing_unit_is_not_built() {
+    for (case, file, source) in [
+        (
+            "binary",
+            "crates/carrick-neutral/src/bin/mac_only.rs",
+            "#[cfg(not(target_os = \"macos\"))]\ncompile_error!(\"mac only\");\n\
+             #[path = \"../../../../extra\"]\nmod a { pub mod sneaky; }\nfn main() {}\n",
+        ),
+        (
+            "unit test",
+            NEUTRAL_SOURCE,
+            "pub fn neutral() {}\n#[cfg(test)]\nmod t {\n    compile_error!(\"unit test fails\");\n    \
+             #[path = \"../../../extra\"]\n    mod a { pub mod sneaky; }\n}\n",
+        ),
+    ] {
+        refused(
+            case,
+            |fixture| {
+                fixture.write("extra/sneaky.rs", SNEAKY);
+                fixture.write(file, source);
+            },
+            &["carrick-neutral did not build on the gate host"],
+        );
+    }
+}
+
+/// Round 3, P0-4: a non-member git package, and a local package or
+/// proc-macro behind a non-member, are external crates and codegen edges.
+#[test]
+fn git_and_transitive_local_packages_are_counted() {
+    let remote = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(remote.path().join("src")).unwrap();
+    std::fs::write(
+        remote.path().join("Cargo.toml"),
+        manifest("git-helper", "[workspace]\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        remote.path().join("src/lib.rs"),
+        "#[cfg(target_arch = \"x86_64\")]\npub fn x86_copy() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    git(remote.path(), &["init", "-q"]);
+    git(remote.path(), &["add", "."]);
+    git(remote.path(), &["commit", "-q", "-m", "helper"]);
+    let url = format!("file://{}", remote.path().display());
+    refused(
+        "git dependency",
+        |fixture| {
+            fixture.append(
+                NEUTRAL_MANIFEST,
+                &format!("[dependencies]\ngit-helper = {{ git = \"{url}\" }}\n"),
+            );
+        },
+        &[
+            "external_crate for carrick-neutral: 0 -> 1",
+            "new: git-helper (normal, *)",
+        ],
+    );
+    // Behind a non-member the base already depends on.
+    let fixture = Fixture::new();
+    exclude(&fixture, "ext");
+    fixture.write("ext/a/Cargo.toml", &manifest("ext-a", ""));
+    fixture.write("ext/a/src/lib.rs", "pub fn a() {}\n");
+    fixture.append(
+        NEUTRAL_MANIFEST,
+        "[dependencies]\next-a = { path = \"../../ext/a\" }\n",
+    );
+    let base = fixture.commit();
+    fixture.write(
+        "ext/pm/Cargo.toml",
+        &manifest("ext-pm", "[lib]\nproc-macro = true\n"),
+    );
+    fixture.write(
+        "ext/pm/src/lib.rs",
+        "extern crate proc_macro;\n#[proc_macro]\npub fn emit(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \"pub fn x86_copy() {}\".parse().unwrap()\n}\n",
+    );
+    fixture.write("ext/b/Cargo.toml", &manifest("ext-b", ""));
+    fixture.write("ext/b/src/lib.rs", "pub fn b() {}\n");
+    fixture.write(
+        "ext/a/Cargo.toml",
+        &manifest(
+            "ext-a",
+            "[dependencies]\next-pm = { path = \"../pm\" }\next-b = { path = \"../b\" }\n",
+        ),
+    );
+    fixture.write("ext/a/src/lib.rs", "ext_pm::emit!();\npub use ext_b::b;\n");
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(!passed, "transitive: {output}");
+    for line in [
+        "codegen_edge for carrick-neutral: 0 -> 1",
+        "new: ext-pm via ext-a (normal, *)",
+        "external_crate for carrick-neutral: 1 -> 3",
+        "new: ext-b via ext-a (normal, *)",
+    ] {
+        assert!(output.contains(line), "missing `{line}`\n{output}");
+    }
+}
+
+/// Round 3, P0-5: `external_loads` is a set of exact paths: swapping one
+/// listed load for another is a new load, even though the count holds.
+#[test]
+fn swapping_a_listed_load_is_a_new_load() {
+    let fixture = Fixture::new();
+    fixture.write("docs/note.md", "a note\n");
+    fixture.append(
+        NEUTRAL_SOURCE,
+        "pub const NOTE: &str = include_str!(\"../../../docs/note.md\");\n",
+    );
+    let list = |fixture: &Fixture, file: &str| {
+        fixture.edit_policy(|policy| {
+            policy["external_loads"] =
+                serde_json::json!([{"crate_name": "carrick-neutral", "file": file}]);
+        });
+    };
+    list(&fixture, "docs/note.md");
+    let base = fixture.commit();
+    fixture.write("extra/sneaky.rs", SNEAKY);
+    fixture.write(
+        NEUTRAL_SOURCE,
+        "pub fn neutral() {}\nuse core::include as inc;\ninc!(\"../../../extra/sneaky.rs\");\n",
+    );
+    list(&fixture, "extra/sneaky.rs");
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(!passed, "{output}");
+    for line in [
+        "external_load for carrick-neutral: 1 -> 1",
+        "new: extra/sneaky.rs",
+    ] {
+        assert!(output.contains(line), "missing `{line}`\n{output}");
+    }
+    // The same swap with an admission passes.
+    fixture.write(
+        MOVES,
+        &moves(&[("external_load", "carrick-neutral", 1, REASON, 3734)]),
+    );
+    fixture.commit();
+    let (passed, output) = fixture.check_from(&base);
+    assert!(passed, "admitted: {output}");
+}
+
+/// Round 3, P0-6: an edge's kind is part of what it is, so promoting a
+/// dev-dependency onto the personality to a normal one is a new edge.
+#[test]
+fn promoting_a_dev_edge_to_normal_is_a_new_edge() {
+    refused(
+        "dev to normal",
+        |fixture| {
+            fixture.write(
+                "crates/carrick-devonly/Cargo.toml",
+                &manifest(
+                    "carrick-devonly",
+                    &format!("[dependencies]\ncarrick-personality-linux = {LINUX}\n"),
+                ),
+            );
+        },
+        &[
+            "personality_edge for carrick-devonly: 1 -> 1",
+            "new: carrick-personality-linux (normal, *)",
+        ],
+    );
+}
+
+/// The gate host's own unbuilt list is an admission: an entry without a
+/// reason or a retiring issue is refused.
+#[test]
+fn an_unbuilt_entry_without_a_reason_is_refused() {
+    refused(
+        "no reason",
+        |fixture| {
+            fixture.append(NEUTRAL_SOURCE, "pub fn broken() -> u32 { \"no\" }\n");
+            fixture.edit_policy(|policy| {
+                policy["gate_host_unbuilt"] = serde_json::json!([
+                    {"crate_name": "carrick-neutral", "reason": "", "issue": 3734}
+                ]);
+            });
+            fixture.write(
+                MOVES,
+                &moves(&[("gate_host_unbuilt", "carrick-neutral", 1, REASON, 3734)]),
+            );
+        },
+        &["`gate_host_unbuilt` entry for carrick-neutral needs a reason and a retiring issue"],
+    );
 }
