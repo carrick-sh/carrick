@@ -1894,6 +1894,109 @@ mod forward_execution_tests {
         }
     }
 
+    /// #3799: the fork-stock port serves a borrowing vfork child's
+    /// lifecycle-only records through the production crossing, on the
+    /// stopped CPU's own execution, with a typed answer written back into
+    /// the record. On main the venue refused their tags as unknown and the
+    /// carrier failed.
+    #[test]
+    fn fork_stock_port_answers_vfork_lifecycle_records_in_place() {
+        use carrick_el1_abi::{ForkCapacityResource, ForkStockRefusal, VforkLifecycleExchange};
+        use carrick_mmu_core::x86::descriptor_txn::{PRESENT, WRITE};
+        let mut fixture = ForwardVenueFixture::with_pod();
+        let cpu_id = carrick_guest_arch::CpuId::new(0);
+        let stack_gpa = 0xa000_u64;
+        let stack_va = super::DIRECT_VA + stack_gpa;
+        // SAFETY: `fixture.custody` is exclusively borrowed and
+        // `BINDING_OFFSET` holds the initialized `CpuBinding` for CPU 0.
+        unsafe { fixture.custody.metadata_mut::<CpuBinding>(BINDING_OFFSET) }.kernel_stack =
+            stack_va + 4096;
+        // The stopped root's own translation maps its kernel stack page.
+        let root_gpa = 0x2000_u64;
+        let root = RootGpa::page_aligned(FrameGpa::new(root_gpa)).unwrap();
+        let ram = Arc::clone(&fixture.custody.0.ram);
+        let write_u64 = |gpa: u64, val: u64| unsafe {
+            ram.host_ptr(gpa, 8)
+                .unwrap()
+                .cast::<u64>()
+                .write_unaligned(val);
+        };
+        write_u64(
+            root_gpa + ((stack_va >> 39) & 0x1ff) * 8,
+            0x7000 | PRESENT | WRITE,
+        );
+        write_u64(
+            0x7000 + ((stack_va >> 30) & 0x1ff) * 8,
+            0x8000 | PRESENT | WRITE,
+        );
+        write_u64(
+            0x8000 + ((stack_va >> 21) & 0x1ff) * 8,
+            0x9000 | PRESENT | WRITE,
+        );
+        write_u64(
+            0x9000 + ((stack_va >> 12) & 0x1ff) * 8,
+            stack_gpa | PRESENT | WRITE,
+        );
+        let mut serve = |fixture: &mut ForwardVenueFixture, record: VforkLifecycleExchange| {
+            // SAFETY: the stack page is private test RAM this test owns.
+            unsafe {
+                ram.host_ptr(stack_gpa, size_of::<VforkLifecycleExchange>())
+                    .unwrap()
+                    .cast::<VforkLifecycleExchange>()
+                    .write_unaligned(record);
+            }
+            let mut image = context_with_root(1, root).hardware_image();
+            image.gprs[carrick_x86::X86Reg::Rax as usize] = stack_va;
+            image.cr3 = root_gpa;
+            let mut io = TestIo {
+                arm: carrick_hal::ArmCell::new(),
+                image,
+            };
+            let lease = StoppedCpuLease {
+                cpu: cpu_id,
+                io: &mut io,
+            };
+            let served = fixture.custody.0.service_fork_stock(&lease);
+            // SAFETY: as above.
+            let answer = unsafe {
+                ram.host_ptr(stack_gpa, size_of::<VforkLifecycleExchange>())
+                    .unwrap()
+                    .cast::<VforkLifecycleExchange>()
+                    .read_unaligned()
+            };
+            (served.map(|binding| binding.is_none()), answer)
+        };
+        // This carrier holds no lifecycle record: the lend is a counted
+        // capacity refusal, answered in the record, and the carrier lives.
+        let before = fixture.custody.0.fork_stock.counters();
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::lend());
+        assert!(matches!(served, Ok(true)), "lend crossing: {served:?}");
+        assert_eq!(
+            answer.take_lend(),
+            Some(Err(ForkStockRefusal::Capacity(
+                ForkCapacityResource::Lifecycle
+            )))
+        );
+        let after = fixture.custody.0.fork_stock.counters();
+        assert_eq!(after.capacity_refusals, before.capacity_refusals + 1);
+        assert_eq!(after.lifecycle_loans, before.lifecycle_loans);
+        assert_eq!(after.loans, before.loans, "a vfork takes no fork loan");
+        // A return names no live loan: refused as stale, nothing returned.
+        let id = NonZeroU64::new(0x5eed_0000_0000_0003).unwrap();
+        let (served, answer) = serve(&mut fixture, VforkLifecycleExchange::return_loan(id));
+        assert!(matches!(served, Ok(true)), "return crossing: {served:?}");
+        assert_eq!(answer.take_return(id), Some(Err(ForkStockRefusal::Stale)));
+        assert_eq!(
+            fixture
+                .custody
+                .0
+                .fork_stock
+                .counters()
+                .lifecycle_loan_returns,
+            after.lifecycle_loan_returns
+        );
+    }
+
     #[test]
     fn service_run_failure_decodes_maintenance_root_report() {
         use carrick_core_abi::{NativeRunFailure, NativeRunFailureCause, NativeRunFailureReason};
