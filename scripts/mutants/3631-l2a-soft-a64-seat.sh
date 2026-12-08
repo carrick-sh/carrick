@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Mutants of #3631 L2a: the soft A64 carrier seat and task binding
+# (carrick-runtime executor/carrier/soft_a64.rs) and the armed engine entry
+# (carrick-aarch64 Aarch64EngineCore::next_syscall_armed). Each production
+# site is broken alone, and its seat witness must go red for its own reason.
+#
+#   M1 next_syscall_armed enters the bare vCPU, not through the token.
+#   M2 load_image never writes the image onto the engine.
+#   M3 load_image skips the binding's MM/ASID generation check.
+#   M4 the seat's task-custody check accepts any task.
+#   M5 a forward frame is accepted without being the engine's pending call.
+#   M6 the factory hands out any slot.
+#
+# Runs on Linux arm64 only (the soft-a64-dispatch workflow's host). Refuses a
+# dirty tree and restores the mutated files on exit.
+set -euo pipefail
+repo=$(git rev-parse --show-toplevel)
+cd "$repo"
+seat=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
+engine=crates/carrick-aarch64/src/engine.rs
+logs=${LOG_DIR:-$(mktemp -d)}
+mkdir -p "$logs"
+
+if [ -n "$(git status --porcelain --untracked-files=no -- "$seat" "$engine")" ]; then
+    echo "refusing to mutate a dirty tree" >&2
+    exit 2
+fi
+restore() { git checkout -- "$seat" "$engine"; }
+trap restore EXIT
+
+features=platform-linux,syscall-shim,test-support,carrier-pool-test-control
+prefix=vcpu_loop::executor::carrier::soft_a64::tests::
+witness() {
+    cargo test --locked -p carrick-runtime --lib --no-default-features --features "$features" \
+        -- --exact "$prefix$1" --nocapture --test-threads=1
+}
+
+replace() {
+    local count
+    count=$(FROM=$1 perl -0ne 'print scalar(() = /\Q$ENV{FROM}\E/g)' "$3")
+    if [ "$count" != 1 ]; then
+        echo "mutant pattern matched $count times in $3: $1" >&2
+        return 2
+    fi
+    FROM=$1 TO=$2 perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$3"
+}
+
+T1=soft_a64_seat_refuses_an_entry_armed_on_another_cpu
+T2=soft_a64_binding_loads_and_saves_its_image_through_the_engine
+T3=soft_a64_binding_refuses_a_stale_generation_and_leaves_the_seat_empty
+T4=soft_a64_seat_refuses_a_task_it_does_not_hold
+T5=soft_a64_seat_refuses_a_forward_frame_that_is_not_pending
+T6=soft_a64_seat_factory_claims_slot_zero_once
+
+echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
+for t in "$T1" "$T2" "$T3" "$T4" "$T5" "$T6"; do
+    log="$logs/baseline-$t.log"
+    if ! witness "$t" > "$log" 2>&1; then
+        echo "BASELINE-FAILED $t (log: $log)"; tail -40 "$log"; exit 1
+    fi
+    grep -F -q "test result: ok. 1 passed" "$log" || {
+        echo "BASELINE-RAN-NOTHING $t (log: $log)"; tail -40 "$log"; exit 1
+    }
+    echo "PASS baseline $t"
+done
+
+failed=0
+mutant() {
+    local name=$1 test=$2 expected=$3 file=$4 from=$5 to=$6 log="$logs/$1.log" rc=0
+    replace "$from" "$to" "$file"
+    witness "$test" > "$log" 2>&1 || rc=$?
+    restore
+    if [ "$rc" -eq 0 ]; then
+        echo "SURVIVED $name ($test passed; log: $log)"; failed=1; return
+    fi
+    if ! grep -F -q -- "$expected" "$log"; then
+        echo "WRONG-REASON $name ($test exited $rc without '$expected')"; tail -30 "$log"; failed=1; return
+    fi
+    echo "KILLED $name: $test exited $rc with '$expected'"
+}
+
+mutant M1 "$T1" "an entry armed on another CPU ran" "$engine" \
+    'self.next_syscall_entering(&mut |vcpu| armed.run(vcpu))' \
+    'self.next_syscall_entering(&mut |vcpu| { let _ = armed; crate::vmm::Aarch64Vcpu::run(vcpu) })'
+mutant M2 "$T2" "the load left the engine's X19" "$seat" \
+    '        seat.engine
+            .overlay_task_state_on_live_executor(&state.cpu)?;
+' ''
+mutant M3 "$T3" "a stale image loaded" "$seat" \
+    '        self.load.validate_state(state)?;
+        seat.engine
+' \
+    '        seat.engine
+'
+mutant M4 "$T4" "an arm with no task loaded" "$seat" \
+    '        if self.loaded == Some(task) {' \
+    '        if self.loaded == Some(task) || task == task {'
+mutant M5 "$T5" "a frame with no pending syscall completed" "$seat" \
+    '        if owed && pending == Some(self.number) {' \
+    '        if owed || pending.is_none() || pending == Some(self.number) {'
+mutant M6 "$T6" "slot 1 is refused" "$seat" \
+    '        if slot != SOFT_A64_SEAT_SLOT {' \
+    '        if slot != SOFT_A64_SEAT_SLOT && slot > 1 {'
+exit "$failed"
