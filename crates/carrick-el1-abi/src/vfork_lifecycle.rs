@@ -11,8 +11,10 @@
 //!
 //! The record carries no MM or binding: the carrier lends against the
 //! stopped execution it authenticated itself, and returns a loan only to an
-//! execution running on the lender's MM. The layout is ISA-neutral and
-//! pinned below with literals.
+//! execution running on the lender's exact address context. Both requests
+//! name the borrowing task ([`VforkBorrower`], `words[7]`): the loan binds
+//! to that task incarnation, and only a return naming it ends the loan. The
+//! layout is ISA-neutral and pinned below with literals.
 //!
 //! [`FORK_STOCK_PORT`]: crate::FORK_STOCK_PORT
 //! [`GRANT_OP_FORK_STOCK`]: crate::GRANT_OP_FORK_STOCK
@@ -51,13 +53,55 @@ impl VforkLifecycleKind {
     }
 }
 
+/// The borrowing vfork child's task incarnation: its `TaskKey` (task id
+/// and serial) packed into one wire word. The task id is the low 32 bits,
+/// the serial the high 32. A key that can't be packed exactly (a negative
+/// id, a serial past 32 bits) has no borrower word: it is refused, never
+/// truncated into another task's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct VforkBorrower(NonZeroU64);
+
+impl VforkBorrower {
+    /// The borrower word of task `key`, or `None` when `key` doesn't fit
+    /// one word exactly.
+    pub const fn of(key: carrick_sched_core::process::TaskKey) -> Option<Self> {
+        let id = key.id.raw();
+        let serial = key.serial.raw();
+        if id <= 0 || serial > u32::MAX as u64 {
+            return None;
+        }
+        match NonZeroU64::new((serial << 32) | id as u64) {
+            Some(word) => Some(Self(word)),
+            None => None,
+        }
+    }
+
+    /// Decode a wire word: both halves must be issued (nonzero) and the
+    /// task id positive.
+    pub const fn from_wire(word: u64) -> Option<Self> {
+        let id = word as u32;
+        let serial = word >> 32;
+        if id == 0 || id > i32::MAX as u32 || serial == 0 {
+            return None;
+        }
+        match NonZeroU64::new(word) {
+            Some(word) => Some(Self(word)),
+            None => None,
+        }
+    }
+
+    pub const fn wire(self) -> u64 {
+        self.0.get()
+    }
+}
+
 // Status 0 is a pending (unanswered) record.
 const ANSWERED: u64 = 1;
 const REFUSED: u64 = 2;
 
 /// One synchronous lifecycle-only request on its stopped CPU's supervisor
 /// stack. Words: tag, loan id, lifecycle page, control array, control
-/// window base, status, refusal, reserved.
+/// window base, status, refusal, borrower ([`VforkBorrower`]).
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VforkLifecycleExchange {
@@ -65,18 +109,23 @@ pub struct VforkLifecycleExchange {
 }
 
 impl VforkLifecycleExchange {
-    /// A request to lend.
-    pub const fn lend() -> Self {
+    /// The word the borrower occupies.
+    const BORROWER: usize = 7;
+
+    /// A request to lend to the vfork child `borrower`.
+    pub const fn lend(borrower: VforkBorrower) -> Self {
         let mut words = [0; 8];
         words[0] = VforkLifecycleKind::Lend.word();
+        words[Self::BORROWER] = borrower.wire();
         Self { words }
     }
 
-    /// A request to return loan `id`.
-    pub const fn return_loan(id: NonZeroU64) -> Self {
+    /// A request to return loan `id`, lent to `borrower`.
+    pub const fn return_loan(id: NonZeroU64, borrower: VforkBorrower) -> Self {
         let mut words = [0; 8];
         words[0] = VforkLifecycleKind::Return.word();
         words[1] = id.get();
+        words[Self::BORROWER] = borrower.wire();
         Self { words }
     }
 
@@ -88,7 +137,17 @@ impl VforkLifecycleExchange {
             VforkLifecycleKind::Lend => self.words[1] == 0,
             VforkLifecycleKind::Return => self.words[1] != 0,
         };
-        (id_ok && self.words[2..].iter().all(|word| *word == 0)).then_some(kind)
+        (id_ok
+            && self.words[2..Self::BORROWER].iter().all(|word| *word == 0)
+            && VforkBorrower::from_wire(self.words[Self::BORROWER]).is_some())
+        .then_some(kind)
+    }
+
+    /// The borrowing task a pending request names. The carrier binds a lend
+    /// to it and refuses a return that names another.
+    pub fn borrower(&self) -> Option<VforkBorrower> {
+        self.kind()?;
+        VforkBorrower::from_wire(self.words[Self::BORROWER])
     }
 
     /// The loan a [`VforkLifecycleKind::Return`] request names.
@@ -184,6 +243,18 @@ const _: () = {
     assert!(core::mem::offset_of!(VforkLifecycleExchange, words) == 0);
     assert!(VforkLifecycleKind::Lend.word() == 0x4352_5646_4c45_4e44);
     assert!(VforkLifecycleKind::Return.word() == 0x4352_5646_5245_544e);
+    // The borrower word: offset 56 (word 7), task id low, serial high.
+    assert!(VforkLifecycleExchange::BORROWER * 8 == 56);
+    let borrower = match VforkBorrower::from_wire(0x8000_0001_7fff_fffe) {
+        Some(borrower) => borrower,
+        None => panic!("a packed borrower word"),
+    };
+    let lend = VforkLifecycleExchange::lend(borrower);
+    assert!(lend.words[7] == 0x8000_0001_7fff_fffe);
+    assert!(lend.words[0] == 0x4352_5646_4c45_4e44);
+    let returned = VforkLifecycleExchange::return_loan(NonZeroU64::MIN, borrower);
+    assert!(returned.words[7] == 0x8000_0001_7fff_fffe);
+    assert!(returned.words[1] == 1);
 };
 
 #[cfg(test)]
@@ -200,6 +271,47 @@ mod tests {
         exchange.words
     }
 
+    fn key(id: i32, serial: u64) -> carrick_sched_core::process::TaskKey {
+        carrick_sched_core::process::TaskKey {
+            id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                core::num::NonZeroI32::new(id).unwrap(),
+            ),
+            serial: carrick_sched_core::process::TaskSerial::from_registry_allocation(
+                NonZeroU64::new(serial).unwrap(),
+            ),
+        }
+    }
+
+    /// Task 0x7fff_fffe, serial 0x8000_0001: high bits in both halves, so a
+    /// swap, a truncation or a sign extension shows.
+    fn borrower() -> VforkBorrower {
+        VforkBorrower::of(key(0x7fff_fffe, 0x8000_0001)).unwrap()
+    }
+
+    const BORROWER: u64 = 0x8000_0001_7fff_fffe;
+
+    #[test]
+    fn a_borrower_packs_its_task_and_serial_exactly() {
+        assert_eq!(borrower().wire(), BORROWER);
+        assert_eq!(VforkBorrower::from_wire(BORROWER), Some(borrower()));
+        // Another incarnation of the same task id is another borrower.
+        let next = VforkBorrower::of(key(0x7fff_fffe, 0x8000_0002)).unwrap();
+        assert_ne!(next, borrower());
+        assert_eq!(next.wire(), 0x8000_0002_7fff_fffe);
+        // A key one word can't hold exactly has no borrower word.
+        assert_eq!(VforkBorrower::of(key(-5, 1)), None, "negative task id");
+        assert_eq!(
+            VforkBorrower::of(key(5, 0x1_0000_0001)),
+            None,
+            "a serial past 32 bits is never truncated"
+        );
+        // Unissued or out-of-range halves don't decode.
+        assert_eq!(VforkBorrower::from_wire(0), None);
+        assert_eq!(VforkBorrower::from_wire(0x0000_0000_0000_0005), None);
+        assert_eq!(VforkBorrower::from_wire(0x0000_0001_0000_0000), None);
+        assert_eq!(VforkBorrower::from_wire(0x0000_0001_8000_0000), None);
+    }
+
     #[test]
     fn the_lifecycle_tags_are_never_fork_stock_records() {
         for kind in [VforkLifecycleKind::Lend, VforkLifecycleKind::Return] {
@@ -211,8 +323,9 @@ mod tests {
 
     #[test]
     fn a_lend_round_trips_at_its_pinned_offsets() {
-        let mut exchange = VforkLifecycleExchange::lend();
+        let mut exchange = VforkLifecycleExchange::lend(borrower());
         assert_eq!(exchange.kind(), Some(VforkLifecycleKind::Lend));
+        assert_eq!(exchange.borrower(), Some(borrower()));
         assert_eq!(exchange.take_lend(), None, "unanswered");
         // High-bit values, distinct per word, so a truncation shows.
         let id = NonZeroU64::new(0x8000_0000_0000_0b0b).unwrap();
@@ -228,7 +341,7 @@ mod tests {
                 control,
                 1,
                 0,
-                0,
+                BORROWER,
             ]
         );
         assert_eq!(exchange.take_lend(), Some(Ok((id, record(), control))));
@@ -242,8 +355,9 @@ mod tests {
     #[test]
     fn a_return_names_its_loan_and_is_answered_once() {
         let id = NonZeroU64::new(0x8000_0000_0000_0c0c).unwrap();
-        let mut exchange = VforkLifecycleExchange::return_loan(id);
+        let mut exchange = VforkLifecycleExchange::return_loan(id, borrower());
         assert_eq!(exchange.kind(), Some(VforkLifecycleKind::Return));
+        assert_eq!(exchange.borrower(), Some(borrower()));
         assert_eq!(exchange.returned_id(), Some(id));
         assert!(!exchange.grant(id, record(), 0x1000), "a return is no lend");
         assert!(exchange.accept_return());
@@ -257,7 +371,7 @@ mod tests {
                 0,
                 1,
                 0,
-                0
+                BORROWER
             ]
         );
         assert_eq!(exchange.take_return(id), Some(Ok(())));
@@ -269,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_refusal_crosses_typed() {
-        let mut exchange = VforkLifecycleExchange::lend();
+        let mut exchange = VforkLifecycleExchange::lend(borrower());
         let refusal = ForkStockRefusal::Capacity(ForkCapacityResource::Lifecycle);
         assert!(exchange.refuse(refusal));
         assert_eq!(exchange.take_lend(), Some(Err(refusal)));
@@ -279,16 +393,30 @@ mod tests {
 
     #[test]
     fn malformed_requests_are_not_served() {
-        let mut lend_with_id = VforkLifecycleExchange::lend();
+        let mut lend_with_id = VforkLifecycleExchange::lend(borrower());
         lend_with_id.words[1] = 9;
         assert_eq!(lend_with_id.kind(), None);
         assert!(!lend_with_id.grant(NonZeroU64::new(9).unwrap(), record(), 0x1000));
-        let mut dirty = VforkLifecycleExchange::return_loan(NonZeroU64::new(3).unwrap());
-        dirty.words[7] = 1;
+        let mut dirty =
+            VforkLifecycleExchange::return_loan(NonZeroU64::new(3).unwrap(), borrower());
+        dirty.words[6] = 1;
         assert_eq!(dirty.kind(), None);
         assert_eq!(dirty.returned_id(), None);
         assert!(!dirty.accept_return());
-        let mut unknown = VforkLifecycleExchange::lend();
+        // A request naming no borrower, or an unissued one, is not served.
+        for bad in [0, 0x0000_0000_0000_0005, 0x0000_0001_8000_0000] {
+            let mut lend = VforkLifecycleExchange::lend(borrower());
+            lend.words[7] = bad;
+            assert_eq!(lend.kind(), None, "borrower word {bad:#x}");
+            assert_eq!(lend.borrower(), None);
+            assert!(!lend.grant(NonZeroU64::new(9).unwrap(), record(), 0x1000));
+            let mut ret =
+                VforkLifecycleExchange::return_loan(NonZeroU64::new(3).unwrap(), borrower());
+            ret.words[7] = bad;
+            assert_eq!(ret.returned_id(), None);
+            assert!(!ret.accept_return());
+        }
+        let mut unknown = VforkLifecycleExchange::lend(borrower());
         unknown.words[0] = ForkStockKind::Loan.word();
         assert_eq!(unknown.kind(), None);
         assert!(!unknown.refuse(ForkStockRefusal::Invalid));
