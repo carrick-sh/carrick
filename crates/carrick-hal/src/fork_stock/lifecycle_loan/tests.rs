@@ -718,6 +718,26 @@ fn a_refused_borrowed_exec_commit_releases_the_successor_tag() {
         .tags()
         .allocate()
         .expect("the refusal released the tag");
+    // A run root lender is no stock child, so only the borrowed form's own
+    // check refuses a successor that names the lender's MM.
+    let lender_mm = parent().context.mm.raw().get();
+    let refused = stock.replace_borrowed_for_exec_with_tag(
+        grant.id,
+        borrower(),
+        admitted(lender_mm),
+        page(0xb0_0000),
+        tag,
+        (),
+    );
+    assert_eq!(
+        refused.map_err(|(error, ())| error).map(|_| ()),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert_eq!(stock.lent_lifecycles(), 1);
+    let tag = stock
+        .tags()
+        .allocate()
+        .expect("the second refusal released the tag");
     let committed = stock
         .replace_borrowed_for_exec_with_tag(
             grant.id,
