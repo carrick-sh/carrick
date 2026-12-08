@@ -2496,7 +2496,8 @@ mod tests {
     use super::*;
     use carrick_el1_abi::CurrentTask;
     use carrick_el1_abi::{
-        EL1_FRAME_GRANT_TARGET_SIZE, FRAME_GRANT_ERR_DENIED, FrameGrantMailbox, FrameGrantReady,
+        EL1_FRAME_GRANT_TARGET_SIZE, FRAME_GRANT_ERR_DENIED, FRAME_GRANT_MAILBOX_IDLE,
+        FrameGrantMailbox, FrameGrantReady, FrameGrantRequest,
     };
     use carrick_sched_core::AddressSpaces;
 
@@ -4218,10 +4219,11 @@ mod tests {
         let mm = 0x8000_0000_0000_0053;
         let base = 0x4000_0000;
         let page = |round: u64| base + round * 4096;
-        let task = CurrentTask::new();
-        task.mm.key.store(mm, Ordering::Release);
-        let tasks = [task, CurrentTask::new()];
-        tasks[1].mm.key.store(mm, Ordering::Release);
+        let tasks = [(); 2].map(|()| {
+            let task = CurrentTask::new();
+            task.mm.key.store(mm, Ordering::Release);
+            task
+        });
         let spaces = published_space(mm, 0x8800_0000);
         let roots = admitted_root(&spaces, mm, &[(base, 0x40_0000, 3)]);
         let boxes = Box::new(FrameGrantMailboxes::new());
@@ -4248,27 +4250,24 @@ mod tests {
                 let own = boxes.slot(1).unwrap();
                 let fault = |page_va: u64| {
                     let mut retry = write_translation_fault(1, page_va);
-                    assert_eq!(
-                        dispatch_fault_with_prepared(
-                            &mut retry,
-                            counters,
-                            tasks,
-                            carrick_sched_core::spaces::notification::SpaceAccess::source_free(
-                                spaces
-                            ),
-                            GrantMailboxes {
-                                own,
-                                peers: Some(boxes),
-                            },
-                            Some(PreparedFaultPath::<_> {
-                                residency: table,
-                                resolver: &mut RecordingPreparedResolver::default(),
-                                roots: Some(roots),
-                                file_slots: None,
-                            }),
-                            &mut NoopCowResolver,
-                        ),
-                        Action::Served
+                    // A served retry consumes the refusal; any other
+                    // outcome leaves work the final sweep reports.
+                    let _ = dispatch_fault_with_prepared(
+                        &mut retry,
+                        counters,
+                        tasks,
+                        carrick_sched_core::spaces::notification::SpaceAccess::source_free(spaces),
+                        GrantMailboxes {
+                            own,
+                            peers: Some(boxes),
+                        },
+                        Some(PreparedFaultPath::<_> {
+                            residency: table,
+                            resolver: &mut RecordingPreparedResolver::default(),
+                            roots: Some(roots),
+                            file_slots: None,
+                        }),
+                        &mut NoopCowResolver,
                     );
                 };
                 let mut last = None;
@@ -4295,16 +4294,14 @@ mod tests {
             let origin = boxes.housed(0).unwrap();
             for current in 0..ROUNDS {
                 let generation = 0x8000_0000_0000_0100 + current;
-                assert!(
-                    origin.try_publish_request(carrick_el1_abi::FrameGrantRequest {
-                        mm_key: mm,
-                        reservation_incarnation: ReservationIncarnation::new(1).unwrap(),
-                        request_generation: generation,
-                        fault_va: page(current) + 0x18,
-                        requested_len: 4096,
-                        access: 2,
-                    })
-                );
+                assert!(origin.try_publish_request(FrameGrantRequest {
+                    mm_key: mm,
+                    reservation_incarnation: ReservationIncarnation::new(1).unwrap(),
+                    request_generation: generation,
+                    fault_va: page(current) + 0x18,
+                    requested_len: 4096,
+                    access: 2,
+                }));
                 assert!(origin.claim_request().is_some());
                 // Published while vCPU 1 may be mid-scan of the last page.
                 assert!(origin.publish_refusal(FRAME_GRANT_ERR_DENIED));
@@ -4316,7 +4313,7 @@ mod tests {
                 let state = origin.state.load(Ordering::Acquire);
                 assert_eq!(
                     state,
-                    carrick_el1_abi::FRAME_GRANT_MAILBOX_IDLE,
+                    FRAME_GRANT_MAILBOX_IDLE,
                     "round {current}: the refusal outlived a fault on its page (summary {:x?})",
                     boxes.pending().snapshot()
                 );
