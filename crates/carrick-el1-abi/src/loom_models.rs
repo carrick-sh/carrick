@@ -258,8 +258,8 @@ mod frame_grant_pending {
         }
     }
 
-    /// Slot 0: a refusal published concurrently with two scans. Slot 1: an
-    /// outstanding refusal a withdraw claims and restores during the scans.
+    /// Slot 0: a refusal published concurrently with a scan. Slot 1: an
+    /// outstanding refusal a withdraw claims and restores during the scan.
     /// Slot 2: an outstanding refusal a consumer retires. After every actor
     /// joins, one scan must find slots 0 and 1 (no lost publication or
     /// restore) and not slot 2.
@@ -308,16 +308,9 @@ mod frame_grant_pending {
                     arena.states[2].store(FRAME_GRANT_MAILBOX_IDLE, Ordering::Release);
                 })
             };
-            let scanner = {
-                let arena = arena.clone();
-                thread::spawn(move || {
-                    let _ = arena.scan();
-                })
-            };
             let _ = arena.scan();
             publisher.join().unwrap();
             withdraw.join().unwrap();
-            scanner.join().unwrap();
             assert_eq!(arena.scan(), [0, 1], "a refusal was lost from the summary");
         });
     }

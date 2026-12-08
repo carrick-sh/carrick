@@ -7763,7 +7763,8 @@ mod arm_host_decline {
         let (dispatcher, root, base, fault) = mapped(8);
         let mut image = LiveImage::new(base);
         let mm = dispatcher.mm_authority().mm_id.raw();
-        let mailbox = FrameGrantMailbox::new();
+        let frame_grant_arena = Box::new(carrick_el1_abi::FrameGrantMailboxes::new());
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         super::super::mm_mutation::test_support::with_permit(
             dispatcher.mm_mutation_coordinator(),
             |permit| {
@@ -7792,7 +7793,7 @@ mod arm_host_decline {
                 let step = settle_declined_frame_grant(
                     &dispatcher,
                     permit,
-                    &mailbox,
+                    mailbox,
                     request,
                     declined(outcome),
                     selected,
@@ -7850,7 +7851,8 @@ mod arm_host_decline {
             ),
             DescriptorOutcome::Applied(_)
         ));
-        let mailbox = FrameGrantMailbox::new();
+        let frame_grant_arena = Box::new(carrick_el1_abi::FrameGrantMailboxes::new());
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         super::super::mm_mutation::test_support::with_permit(
             dispatcher.mm_mutation_coordinator(),
             |permit| {
@@ -7883,7 +7885,7 @@ mod arm_host_decline {
                 let step = settle_declined_frame_grant(
                     &dispatcher,
                     permit,
-                    &mailbox,
+                    mailbox,
                     request,
                     declined(outcome),
                     selected,
@@ -7939,7 +7941,8 @@ mod arm_host_decline {
         let (dispatcher, root, base, fault) = mapped(10);
         let mut image = LiveImage::new(base);
         let mm = dispatcher.mm_authority().mm_id.raw();
-        let mailbox = FrameGrantMailbox::new();
+        let frame_grant_arena = Box::new(carrick_el1_abi::FrameGrantMailboxes::new());
+        let mailbox = frame_grant_arena.housed(0).unwrap();
         super::super::mm_mutation::test_support::with_permit(
             dispatcher.mm_mutation_coordinator(),
             |permit| {
@@ -7962,7 +7965,7 @@ mod arm_host_decline {
                 let step = settle_declined_frame_grant(
                     &dispatcher,
                     permit,
-                    &mailbox,
+                    mailbox,
                     request,
                     declined(outcome),
                     selected,
