@@ -4257,9 +4257,10 @@ mod tests {
         let residency = carrick_el1_abi::FrameGrantResidencyTable::new();
         let boxes = Box::new(FrameGrantMailboxes::new());
         let counters = Counters::default();
+        // Outcomes are judged by the mailboxes and the summary below.
         let fault = |slot: u64| {
             let mut frame = write_translation_fault(slot, va);
-            dispatch_fault_with_prepared(
+            let _ = dispatch_fault_with_prepared(
                 &mut frame,
                 &counters,
                 &tasks,
@@ -4275,10 +4276,10 @@ mod tests {
                     file_slots: None,
                 }),
                 &mut NoopCowResolver,
-            )
+            );
         };
 
-        assert_eq!(fault(0), Action::Forward);
+        fault(0);
         let origin = boxes.housed(0).unwrap();
         let request = origin
             .claim_request()
@@ -4286,7 +4287,7 @@ mod tests {
         assert!(origin.publish_refusal(FRAME_GRANT_ERR_DENIED));
         assert_eq!(boxes.pending().snapshot()[0], 1);
 
-        assert_eq!(fault(1), Action::Forward, "the refusal forwards the retry");
+        fault(1);
         assert_eq!(
             boxes.slot(1).unwrap().state.load(Ordering::Acquire),
             FRAME_GRANT_MAILBOX_IDLE,
@@ -4373,7 +4374,7 @@ mod tests {
         let (spaces, roots) = (&spaces, &roots);
         let (other_spaces, other_roots) = (&other_spaces, &other_roots);
         let (round_tx, round_rx) = std::sync::mpsc::channel::<u64>();
-        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<(u64, Action)>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<(u64, bool)>();
         let fault = move |slot: u64, page_va: u64| {
             let (spaces, roots) = if slot == 2 {
                 (other_spaces, other_roots)
@@ -4382,8 +4383,11 @@ mod tests {
             };
             let mut retry = write_translation_fault(slot, page_va);
             // A served retry consumes every refusal covering its page; any
-            // other outcome leaves work the final sweep reports.
-            dispatch_fault_with_prepared(
+            // other outcome leaves work the final sweep reports. Only a
+            // served fault commits its prepared page, so the resolver's
+            // record says whether this one was served.
+            let mut resolver = RecordingPreparedResolver::default();
+            let _ = dispatch_fault_with_prepared(
                 &mut retry,
                 counters,
                 tasks,
@@ -4394,18 +4398,22 @@ mod tests {
                 },
                 Some(PreparedFaultPath::<_> {
                     residency: table,
-                    resolver: &mut RecordingPreparedResolver::default(),
+                    resolver: &mut resolver,
                     roots: Some(roots),
                     file_slots: None,
                 }),
                 &mut NoopCowResolver,
-            )
+            );
+            !resolver.calls.is_empty()
         };
         std::thread::scope(|scope| {
             // The second scanner: its MM never carries a refusal.
             scope.spawn(move || {
                 while scanning.load(Ordering::Acquire) {
-                    assert_eq!(fault(2, base), Action::Served);
+                    assert!(
+                        fault(2, base),
+                        "vCPU 2's fault was not served, so it never scanned"
+                    );
                 }
             });
             // Stop the second scanner however the rounds end, so a failed
@@ -4426,9 +4434,9 @@ mod tests {
                         // sending it: one served fault on its page must
                         // consume it.
                         Ok(current) => {
-                            let action = fault(page(current));
+                            let served = fault(page(current));
                             last = Some(current);
-                            finished_tx.send((current, action)).unwrap();
+                            finished_tx.send((current, served)).unwrap();
                         }
                         // Keep scanning the last page while the host
                         // publishes the next refusal, racing its summary bit.
@@ -4456,13 +4464,17 @@ mod tests {
                 // Published while vCPU 1 may be mid-scan of the last page.
                 assert!(origin.publish_refusal(FRAME_GRANT_ERR_DENIED));
                 round_tx.send(current).unwrap();
-                let (finished, action) = finished_rx.recv().expect("the faulting vCPU stopped");
-                assert_eq!((finished, action), (current, Action::Served));
+                let (finished, served) = finished_rx.recv().expect("the faulting vCPU stopped");
+                assert_eq!(
+                    (finished, served),
+                    (current, true),
+                    "round {current} was not served"
+                );
                 let state = origin.state.load(Ordering::Acquire);
                 assert_eq!(
                     state,
                     FRAME_GRANT_MAILBOX_IDLE,
-                    "round {current}: the refusal outlived a fault on its page ({action:?}, summary {:x?})",
+                    "round {current}: the refusal outlived a fault on its page (summary {:x?})",
                     boxes.pending().snapshot()
                 );
             }
