@@ -2123,7 +2123,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             if borrowed {
                 // The lender's root keeps the lender's binding and key: the
                 // successor is keyed on the borrower's own task.
-                self.child_bindings.bind_borrowed_successor(successor, binding.task)?;
+                self.child_bindings
+                    .bind_borrowed_successor(successor, binding.task)?;
             } else {
                 self.child_bindings.rebind_successor(
                     successor,

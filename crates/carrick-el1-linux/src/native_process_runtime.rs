@@ -10903,7 +10903,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 self.wake_ipc_channel(ch);
             }
         }
-        let (page, file_table, resources, published, lent) = {
+        let (page, file_table, resources, published, lent, exit_mm) = {
             let mut graph = self.runtime.graph.lock();
             let row = graph
                 .owner
@@ -10916,6 +10916,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // #3799 step 6: a borrower's exit returns its record; it never
             // retires the MM it ran on.
             let lent = row.native_mut().resources_mut().vfork_lifecycle.take();
+            // #3799 step 8: the graph decides who tears this MM down.
+            let exit_mm = graph.vfork_loans.exit_mm(self.key);
             let (resources, published) = match native_process_entry::publish_exit(
                 &mut graph.owner,
                 self.key,
@@ -10931,7 +10933,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Err(_) => return Err(NativeFailure::Quarantined),
             };
             graph.pending.remove_exit(&self.key);
-            (page, file_table, resources, published, lent)
+            (page, file_table, resources, published, lent, exit_mm)
         };
         let record = self
             .source
@@ -11016,10 +11018,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if let Some(mm) = resources
             && !root_exit
         {
-            match lent {
-                Some(loan) => self.return_borrowed_mm(loan)?,
-                None => self.service.retire_mm(mm),
-            }
+            self.release_exit_mm(mm, lent, exit_mm)?;
         }
         self.service.retire_fd_table(file_table);
         // A parent may scan without waiting for our notification. Publish
@@ -11219,6 +11218,41 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// while this CPU still runs on the lender's MM (the carrier
     /// authenticates that context); then the CPU leaves the space, which
     /// stays the lender's. A refused return is a broken invariant: fatal.
+    /// Apply the graph's verdict on an exiting process's MM (#3799 steps 6
+    /// and 8). The row's loan and the table's verdict must agree: a
+    /// borrower row without a loan verdict, or the reverse, is a broken
+    /// invariant and fatal under the loan-mismatch code.
+    #[inline(never)]
+    fn release_exit_mm(
+        &mut self,
+        mm: M,
+        lent: Option<Box<LentVforkLifecycle>>,
+        verdict: vfork_loans::ExitMm,
+    ) -> Result<(), NativeFailure> {
+        use vfork_loans::ExitMm;
+        match (lent, verdict) {
+            (None, ExitMm::Retire) => self.service.retire_mm(mm),
+            // The MM stays for its borrowers: this CPU only leaves it.
+            (None, ExitMm::Orphan) => {
+                self.service.vacate_terminal_space(self.source)?;
+                self.service.release_terminal_space(self.source);
+            }
+            (Some(loan), ExitMm::Return) => self.return_borrowed_mm(loan)?,
+            // The last holder of an orphaned MM: its record goes back, and
+            // the MM its owner left retires through the ordinary path.
+            (Some(loan), ExitMm::Inherit) => {
+                if self.service.return_vfork_lifecycle(*loan).is_err() {
+                    vfork_loan_mismatch();
+                }
+                self.service.retire_mm(mm);
+            }
+            // A borrower past its exec commit holds no loan and no row
+            // loan, and reads `Retire` above. Anything else disagrees.
+            (None, ExitMm::Return | ExitMm::Inherit)
+            | (Some(_), ExitMm::Retire | ExitMm::Orphan) => vfork_loan_mismatch(),
+        }
+        Ok(())
+    }
     // Boxed in the row and passed boxed: `exit_with_status`'s frame is at
     // its EL1 budget, and the loan by value would grow it.
     #[allow(clippy::boxed_local)]
@@ -20010,6 +20044,52 @@ mod tests {
                         panic!("a fatal signal ends the vfork suspension")
                     };
                     assert_eq!(result.raw(), i64::from(child_pid));
+                    // #3799 step 8, the terminal lender: the killed parent
+                    // exits while its borrower still runs on its MM. The MM
+                    // is orphaned, not retired.
+                    let _ = host_test_support::take_vfork_venue();
+                    assert!(matches!(
+                        entry.exit_with_signal(Signal::KILL),
+                        Ok(LifecycleOutcome::Transferred { .. })
+                    ));
+                    assert_eq!(entry.take_run_failure(), None);
+                    drop(entry);
+                    let venue = host_test_support::take_vfork_venue();
+                    assert_eq!(
+                        venue.retires, [0u64; 0],
+                        "a lender's exit must not retire the MM its borrower runs on"
+                    );
+                    {
+                        let graph = runtime.graph.lock();
+                        assert!(graph.vfork_loans.is_orphaned(parent));
+                        assert!(graph.vfork_loans.lent_by(child, parent));
+                        assert!(graph.owner.task(child).is_ok());
+                    }
+                    // The borrower, now the MM's last holder, exits: it
+                    // returns its record and inherits the MM's retirement.
+                    activate(&runtime, source, &task, child);
+                    let mut entry = runtime
+                        .enter(source, &task, words(child_address), &mut service)
+                        .unwrap();
+                    assert!(matches!(
+                        entry.exit_group(24),
+                        LifecycleOutcome::Transferred { .. }
+                    ));
+                    assert_eq!(entry.take_run_failure(), None);
+                    drop(entry);
+                    let venue = host_test_support::take_vfork_venue();
+                    assert_eq!(
+                        venue.returns,
+                        [carrick_el1_abi::VforkBorrower::of(child).unwrap()]
+                    );
+                    assert_eq!(
+                        venue.retires,
+                        [parent_address.mm.raw().get()],
+                        "the last holder retires the orphaned MM exactly once"
+                    );
+                    let graph = runtime.graph.lock();
+                    assert!(graph.vfork_loans.is_empty());
+                    assert!(!graph.vfork_loans.is_orphaned(parent));
                     continue;
                 }
                 assert!(
@@ -20030,6 +20110,13 @@ mod tests {
                 assert_eq!(channel.generation.generation().raw(), before.raw() + 1);
                 assert!(runtime.graph.lock().vfork_loans.is_empty());
                 assert!(runtime.graph.lock().owner.task(child).is_ok());
+                // This arm ends the loan without an exec commit, which
+                // production never does: the commit first moves the row's
+                // record to the successor MM. That child's exit is
+                // witnessed where a real commit ran
+                // (`vfork_parent_is_released_by_the_exec_commit_*`, and the
+                // KVM exec rows).
+                continue;
             }
             assert!(matches!(
                 entry.exit_group(23),

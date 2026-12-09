@@ -402,7 +402,10 @@ pub struct CarrierVmCustody {
     /// (lender MM, successor MM). Each owes no predecessor release: its
     /// settlement only retires this row.
     pub(crate) native_borrowed_execs: parking_lot::Mutex<
-        Vec<(carrick_el1_abi::ReservationMm, carrick_el1_abi::ReservationMm)>,
+        Vec<(
+            carrick_el1_abi::ReservationMm,
+            carrick_el1_abi::ReservationMm,
+        )>,
     >,
     pub(crate) native_exec_predecessors: parking_lot::Mutex<
         Vec<carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>>,
