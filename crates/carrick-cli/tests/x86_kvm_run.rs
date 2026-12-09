@@ -3821,6 +3821,14 @@ fn mounted_static_x86_threads_reused_first_touch_takes_no_stage2_fault_per_page(
                  (KVM_GET_STATS_FD pf_taken)",
             );
             observed.push((rounds, faults));
+            // Checked at each scale point as it is measured, so a run whose
+            // reuse refaults fails on its budget before a longer one meets
+            // the run deadline.
+            assert!(
+                faults <= base + per_unit * rounds,
+                "a reused first touch took a stage-2 fault per page: (rounds, faults) \
+                 {observed:?}, budget {base} + {per_unit} per round"
+            );
         }
     }
     if soft {
@@ -3833,13 +3841,6 @@ fn mounted_static_x86_threads_reused_first_touch_takes_no_stage2_fault_per_page(
         return;
     }
     println!("reused first-touch stage-2 faults (rounds, count): {observed:?}");
-    assert!(
-        observed
-            .iter()
-            .all(|(rounds, faults)| *faults <= base + per_unit * rounds),
-        "a reused first touch took a stage-2 fault per page: (rounds, faults) \
-         {observed:?}, budget {base} + {per_unit} per round"
-    );
 }
 
 /// #2890: the Go runtime's `fork/exec` once it runs more than one P. A
