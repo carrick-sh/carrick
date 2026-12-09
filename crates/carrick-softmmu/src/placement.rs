@@ -412,7 +412,9 @@ impl LinearPlacement {
     fn segment(&self, gpa: u64) -> Result<PlacementSegment, PlacementError> {
         // Segments are sorted by `base_gpa` and disjoint: the candidate is
         // the last segment starting at or below `gpa`.
-        let index = self.segments.partition_point(|segment| segment.base_gpa <= gpa);
+        let index = self
+            .segments
+            .partition_point(|segment| segment.base_gpa <= gpa);
         index
             .checked_sub(1)
             .and_then(|index| self.segments.get(index))
@@ -452,5 +454,65 @@ impl LinearPlacement {
             return Err(PlacementError::SegmentBoundary { gpa: raw });
         }
         Ok(host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpa(raw: u64) -> AuthenticatedGpa {
+        AuthenticatedGpa::from_authenticated_raw(raw)
+    }
+
+    /// #3751: a placement holds every segment its carrier registers, in any
+    /// order, with no fixed capacity, and resolves each GPA to its own
+    /// segment's host address.
+    #[test]
+    fn placement_holds_every_segment_in_any_order() {
+        const SEGMENTS: u64 = 4096;
+        // Every other page is a segment, given highest GPA first; each
+        // segment's host base is distinct and far from `gpa + K`.
+        let host = |index: u64| 0x7f00_0000_0000usize + (index as usize) * 0x3000;
+        let segments: Vec<PlacementSegment> = (0..SEGMENTS)
+            .rev()
+            .map(|index| PlacementSegment::new(index * 2 * PAGE_SIZE_4K, PAGE_SIZE_4K, host(index)))
+            .collect();
+        // SAFETY: only address computation follows; nothing is dereferenced.
+        let placement = unsafe { LinearPlacement::with_segments(&segments, MmioHoles::empty()) }
+            .expect("a placement takes every registered segment");
+        assert_eq!(placement.span_bytes(), (2 * SEGMENTS - 1) * PAGE_SIZE_4K);
+        for index in [0, 1, 63, 64, 65, SEGMENTS / 2, SEGMENTS - 1] {
+            let base = index * 2 * PAGE_SIZE_4K;
+            assert_eq!(placement.host(gpa(base)).unwrap().raw(), host(index));
+            assert_eq!(
+                placement
+                    .host_range(gpa(base), PAGE_SIZE_4K as usize)
+                    .unwrap()
+                    .raw(),
+                host(index)
+            );
+            // The page after each segment is a gap.
+            assert!(matches!(
+                placement.host(gpa(base + PAGE_SIZE_4K)),
+                Err(PlacementError::OutOfBounds { .. })
+            ));
+        }
+    }
+
+    /// #3751: the overlap check holds across input order: two segments that
+    /// overlap only once sorted are refused.
+    #[test]
+    fn placement_refuses_an_overlap_between_non_adjacent_inputs() {
+        let segments = [
+            PlacementSegment::new(0x4000, PAGE_SIZE_4K, 0x10_0000),
+            PlacementSegment::new(0x9000, PAGE_SIZE_4K, 0x20_0000),
+            PlacementSegment::new(0x3000, 2 * PAGE_SIZE_4K, 0x30_0000),
+        ];
+        // SAFETY: overlapping segments are refused before construction.
+        assert_eq!(
+            unsafe { LinearPlacement::with_segments(&segments, MmioHoles::empty()) },
+            Err(PlacementError::OverlappingSegment { gpa: 0x4000 })
+        );
     }
 }

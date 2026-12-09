@@ -533,6 +533,66 @@ mod tests {
         table.retained_seq = table.retained_seq.saturating_add(1);
     }
 
+    /// #3751: the soft carrier's slot limit is not a table it invented, and
+    /// the placement refresh serves every slot the shared custody installs:
+    /// far more than the old 64-segment table, with slot ids high in the
+    /// namespace, each read and written through its own backing.
+    #[test]
+    fn refresh_places_every_registered_slot_past_any_fixed_table() {
+        const SLOTS: u32 = 4096;
+        assert_eq!(
+            SoftVm::new().carrier_slot_limit().expect("soft slot limit"),
+            u32::MAX,
+            "a soft carrier has no hardware memslot table"
+        );
+        let vm = SoftVm::new();
+        let mut hosts: Vec<Box<HostPages<1>>> = (0..SLOTS)
+            .map(|_| Box::new(HostPages::<1>([[0; 4096]; 1])))
+            .collect();
+        let backings: Vec<Arc<BackingExtent>> = (0..SLOTS)
+            .map(|index| {
+                Arc::new(
+                    BackingExtent::private(FrameGpa::new(ROOT_GPA + u64::from(index) * 4096), 4096)
+                        .expect("page backing"),
+                )
+            })
+            .collect();
+        // Slot ids run down from the top of the namespace while GPAs run
+        // up, so the placement must order its segments itself.
+        let top = u32::MAX - 1;
+        let retained = hosts
+            .iter_mut()
+            .zip(&backings)
+            .enumerate()
+            .map(|(index, (host, backing))| {
+                let index = index as u32;
+                let gpa = ROOT_GPA + u64::from(index) * 4096;
+                (top - index, slot(top - index, gpa, host, backing))
+            })
+            .collect::<Vec<_>>();
+        publish(&vm, retained);
+        let mut memory = SoftCarrierMemory::new(&vm, ROOT_GPA).expect("soft memory");
+        for index in [0, 63, 64, 65, SLOTS / 2, SLOTS - 1] {
+            let gpa = ROOT_GPA + u64::from(index) * 4096;
+            let probe = (u64::from(index) | 0xa5c3_0000_0000_0000).to_le_bytes();
+            memory
+                .write_host_bytes(FrameGpa::new(gpa), BOOT_GENERATION, &probe)
+                .expect("every registered slot accepts an authenticated write");
+            assert_eq!(hosts[index as usize].0[0][..8], probe, "slot {index}");
+        }
+        assert!(
+            memory
+                .write_host_bytes(
+                    FrameGpa::new(ROOT_GPA + u64::from(SLOTS) * 4096),
+                    BOOT_GENERATION,
+                    &[1],
+                )
+                .is_err(),
+            "a GPA past the last registered slot stays unplaced"
+        );
+        assert!(!memory.refresh().expect("an unchanged refresh"));
+    }
+
     #[test]
     fn refresh_retires_a_slot_and_installs_a_replacement_at_the_same_gpa() {
         let vm = SoftVm::new();

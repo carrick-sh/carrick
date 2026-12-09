@@ -463,3 +463,125 @@ fn owner_window_places_whole_large_windows_on_large_pages() {
     bytes[large as usize - 1] = 7;
     assert_eq!(bytes[large as usize - 1], 7);
 }
+
+/// A carrier memory backend with a fixed slot table of `limit` entries, that
+/// records each registration by slot.
+struct SlotTableIo {
+    limit: u32,
+    regions: std::sync::Mutex<std::collections::BTreeMap<u32, CarrierMemoryRegion>>,
+}
+
+impl SlotTableIo {
+    fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            regions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+    fn slots(&self) -> Vec<u32> {
+        self.regions.lock().unwrap().keys().copied().collect()
+    }
+}
+
+impl CarrierMemoryIo for SlotTableIo {
+    fn carrier_slot_limit(&self) -> Result<u32, carrick_hal::OsError> {
+        Ok(self.limit)
+    }
+    unsafe fn set_user_memory_region(
+        &self,
+        region: CarrierMemoryRegion,
+    ) -> Result<(), carrick_hal::OsError> {
+        let mut regions = self.regions.lock().unwrap();
+        if region.memory_size == 0 {
+            regions.remove(&region.slot);
+        } else {
+            regions.insert(region.slot, region);
+        }
+        Ok(())
+    }
+    fn signal_msi(&self, _: u32, _: u32) -> Result<(), carrick_hal::OsError> {
+        Ok(())
+    }
+}
+
+fn private_page(gpa: u64) -> PreparedBacking {
+    let tag = NonZeroU64::new(3).unwrap();
+    PreparedBacking {
+        extent: Arc::new(BackingExtent::private(FrameGpa::new(gpa), PAGE as usize).unwrap()),
+        identity: BackingIdentity {
+            frame_id: tag,
+            mapping_id: tag,
+            owner_generation: tag,
+            inventory_revision: tag,
+        },
+    }
+}
+
+/// #3751: a hardware slot table still refuses the registration past its
+/// size, and the refusal leaves the table as it was.
+#[test]
+fn a_hardware_slot_table_refuses_past_its_size_and_keeps_its_slots() {
+    let mut memory = CarrierMemory::new(SlotTableIo::new(4)).unwrap();
+    for page in 0..4u64 {
+        memory
+            .install(&[private_page(0x10_0000 + page * PAGE)])
+            .unwrap();
+    }
+    assert_eq!(memory.vm().slots(), vec![0, 1, 2, 3]);
+    let refused = memory
+        .install(&[private_page(0x20_0000)])
+        .expect_err("a fifth registration overflows a four-slot table");
+    assert!(
+        refused.to_string().contains("carrier memslot capacity"),
+        "{refused}"
+    );
+    assert_eq!(memory.slot_count(), 4);
+    assert_eq!(memory.vm().slots(), vec![0, 1, 2, 3]);
+    assert!(
+        memory
+            .retained_backings()
+            .all(|b| b.base.raw() != 0x20_0000)
+    );
+}
+
+/// #3751: a slot a failed batch rolls back is handed out again, lowest
+/// first, as when the whole table was enumerated up front.
+#[test]
+fn a_rolled_back_slot_is_reused_lowest_first() {
+    let mut memory =
+        CarrierMemory::new(test_support::MemoryTestIo::new(SlotTableIo::new(4))).unwrap();
+    memory.install(&[private_page(0x10_0000)]).unwrap();
+    memory.vm().fail_region_call(1);
+    assert!(
+        memory
+            .install(&[private_page(0x11_0000), private_page(0x12_0000)])
+            .is_err()
+    );
+    memory.vm().clear_region_failure();
+    assert_eq!(memory.slot_count(), 1);
+    memory.install(&[private_page(0x13_0000)]).unwrap();
+    memory.install(&[private_page(0x14_0000)]).unwrap();
+    memory.install(&[private_page(0x15_0000)]).unwrap();
+    assert_eq!(memory.slot_count(), 4);
+    assert!(memory.install(&[private_page(0x16_0000)]).is_err());
+}
+
+/// #3751: a carrier without a hardware slot table reports the whole `u32`
+/// slot-id domain. Its custody registers far past any table a hypervisor
+/// reports (KVM's 32764 included) without enumerating the namespace.
+#[test]
+fn a_carrier_without_a_slot_table_registers_past_any_hardware_table() {
+    let mut memory = CarrierMemory::new(SlotTableIo::new(u32::MAX)).unwrap();
+    assert_eq!(memory.available_window_slots(), MAX_WINDOW_SLOTS);
+    let pages = 40_000u64;
+    for page in 0..pages {
+        memory
+            .install(&[private_page(0x10_0000 + page * PAGE)])
+            .unwrap();
+    }
+    assert_eq!(memory.slot_count(), pages as usize);
+    assert_eq!(memory.peak_slot_count(), pages as usize);
+    let slots = memory.vm().slots();
+    assert_eq!(slots.first(), Some(&0));
+    assert_eq!(slots.last(), Some(&(pages as u32 - 1)));
+}

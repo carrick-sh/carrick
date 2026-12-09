@@ -351,8 +351,9 @@ existing mechanisms and adds none:
    `SoftCarrierMemory::refresh(&SoftVm)`, which compares the view's placed
    `CarrierMemoryRegion`s with `SoftVm`'s, keyed by slot. For each new
    region it checks `retains`, rebuilds the `LinearPlacement` from the full
-   segment list (`LinearPlacement::with_segments`; `SoftVm`'s slot limit is
-   `MAX_PLACEMENT_SEGMENTS`, so it never overflows), and authenticates the
+   segment list (`LinearPlacement::with_segments`, a sorted segment table
+   with no fixed capacity; `SoftVm`'s slot limit is the whole `u32` slot-id
+   namespace, #3751), and authenticates the
    extent with `ExtentTable::install(ExtentRecord::new(.., BOOT_GENERATION))`.
    That is the walker's existing extent authentication, as at boot. A
    removed or changed slot fails closed for now. Its retirement path is
