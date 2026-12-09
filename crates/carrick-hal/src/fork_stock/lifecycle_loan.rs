@@ -215,6 +215,22 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(())
     }
 
+    /// Return the live loan a guest names by its wire id `raw`, exactly as
+    /// [`Self::return_lent_lifecycle`]; an id no live loan carries is
+    /// [`ForkStockServiceError::LoanMismatch`].
+    pub fn return_lent_lifecycle_named(
+        &mut self,
+        raw: NonZeroU64,
+        execution: GrantExecution,
+        borrower: VforkBorrower,
+        clear_lifecycle: impl FnOnce(ForkLifecycleLoan) -> bool,
+    ) -> Result<(), ForkStockServiceError> {
+        let id = self
+            .lent_lifecycle_id(raw)
+            .ok_or(ForkStockServiceError::LoanMismatch)?;
+        self.return_lent_lifecycle(id, execution, borrower, clear_lifecycle)
+    }
+
     /// The live loan a guest's wire id names, if any. The id alone is never
     /// authority: [`Self::return_lent_lifecycle`] still binds it to the
     /// lender's exact context and the borrower.

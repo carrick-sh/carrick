@@ -1893,10 +1893,13 @@ struct HvfForkStockCrossing<'a> {
 impl<'a> HvfForkStockCrossing<'a> {
     /// The crossing's complete record of type `T`, exclusively retained on
     /// the stopped CPU's stack for the synchronous crossing.
-    fn record<T>(&self) -> Option<&'a mut T> {
+    /// The record borrows the crossing mutably, so one step holds at most
+    /// one live view of it.
+    fn record<T>(&mut self) -> Option<&mut T> {
         let pointer = abi_stack_ptr::<T>(self.region, self.cpu, self.address)?;
         // SAFETY: the synchronous crossing exclusively retains this complete
-        // aligned wire record on the stopped CPU's stack.
+        // aligned wire record on the stopped CPU's stack, and `&mut self`
+        // keeps this the only view of it.
         Some(unsafe { &mut *pointer })
     }
 }
@@ -1913,7 +1916,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
     }
 
     fn tag(&mut self) -> Result<Option<u64>, TrapError> {
-        Ok(self.record::<u64>().map(|tag| *tag))
+        Ok(abi_stack_record::<u64>(self.region, self.cpu, self.address).copied())
     }
 
     fn unrouted(&mut self, _: Option<u64>) -> Result<HvfForkStockReply, TrapError> {
@@ -1969,6 +1972,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
     ) -> Result<HvfForkStockReply, TrapError> {
         let custody = self.custody;
         let region = self.region;
+        let cpu = self.cpu;
         let Some(exchange) = self.record::<ForkStockExchange>() else {
             return Ok(HvfForkStockReply::INVALID);
         };
@@ -1977,7 +1981,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         let Some(active) = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw()) else {
             return Ok(HvfForkStockReply::DENIED);
         };
-        let Some((_, zone)) = stopped_records(region, self.cpu) else {
+        let Some((_, zone)) = stopped_records(region, cpu) else {
             return Ok(HvfForkStockReply::DENIED);
         };
         if reclaim_fork_stock(
@@ -2019,16 +2023,12 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
     ) -> Result<HvfForkStockReply, TrapError> {
+        let (custody, region) = (self.custody, self.region);
         let Some(settlement) = self.record::<carrick_el1_abi::NativeDescriptorSettlement>() else {
             return Ok(HvfForkStockReply::INVALID);
         };
-        native_service::settle_native_descriptor_reply(
-            self.custody,
-            self.region,
-            execution,
-            settlement,
-        )
-        .map(HvfForkStockReply::answered)
+        native_service::settle_native_descriptor_reply(custody, region, execution, settlement)
+            .map(HvfForkStockReply::answered)
     }
 
     fn reserve(
@@ -2113,13 +2113,19 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         Ok(HvfForkStockReply::answered(accepted))
     }
 
+    /// The record is served in place, so it must still name the routed
+    /// settlement when the custody step reads it.
     fn settle(
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
-        _: carrick_hal::fork_stock::crossing::SettlementKind,
+        kind: carrick_hal::fork_stock::crossing::SettlementKind,
     ) -> Result<HvfForkStockReply, TrapError> {
         use crate::fork_stock::ForkStockHostCustody;
+        use carrick_hal::fork_stock::crossing::ForkStockRoute;
         let custody = self.custody;
+        if self.tag()?.and_then(ForkStockRoute::decode) != Some(ForkStockRoute::Settle(kind)) {
+            return Ok(HvfForkStockReply::INVALID);
+        }
         let Some(settlement) = self.record::<ForkStockSettlement>() else {
             return Ok(HvfForkStockReply::INVALID);
         };
@@ -2159,16 +2165,21 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
     fn vfork_lifecycle(
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
-        _: carrick_el1_abi::VforkLifecycleKind,
+        kind: carrick_el1_abi::VforkLifecycleKind,
     ) -> Result<HvfForkStockReply, TrapError> {
+        use carrick_hal::fork_stock::crossing::{VforkLifecycleAnswer, answer_vfork_lifecycle};
+        let custody = self.custody;
         let Some(record) = self.record::<carrick_el1_abi::VforkLifecycleExchange>() else {
             return Ok(HvfForkStockReply::INVALID);
         };
-        Ok(HvfForkStockReply::answered(serve_vfork_lifecycle(
-            self.custody,
-            execution,
-            record,
-        )))
+        let mut stock = HvfVforkStock {
+            custody,
+            stock: custody.fork_stock.lock(),
+        };
+        Ok(HvfForkStockReply::answered(
+            answer_vfork_lifecycle(&mut stock, execution, kind, record)
+                == VforkLifecycleAnswer::Served,
+        ))
     }
 
     /// The settled loan no longer names the parent: a settlement doorbell
@@ -2194,66 +2205,47 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
     }
 }
 
-/// Serve a borrowing vfork child's lifecycle-only loan (#3799) on the
-/// stopped execution this carrier authenticated, as the x86 host does: a
-/// lend draws one cold record and one control window and nothing else, and
-/// only an execution on the lender's MM returns a loan. The answer is typed
-/// in the record; false only for a record no answer fits.
+/// HVF's stock steps for a borrowing vfork child's lifecycle-only loan
+/// (#3799): a lend draws one cold record, qualified with its affinity
+/// aliases, and one control window, and nothing else.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn serve_vfork_lifecycle(
-    custody: &Arc<crate::trap::CarrierVmCustody>,
-    execution: carrick_hal::fork_stock::GrantExecution,
-    record: &mut carrick_el1_abi::VforkLifecycleExchange,
-) -> bool {
-    use carrick_el1_abi::VforkLifecycleKind;
-    let mut stock = custody.fork_stock.lock();
-    // A served request always names an issued borrower: `kind` refuses a
-    // record without one.
-    match (record.kind(), record.borrower()) {
-        (Some(VforkLifecycleKind::Lend), Some(borrower)) => {
-            if stock.ensure_control_capacity(custody).is_err() {
-                record.refuse(ForkStockRefusal::Capacity(
-                    carrick_el1_abi::ForkCapacityResource::Control,
-                ));
-                return false;
-            }
-            match stock.lend_lifecycle(execution, borrower, |life| lifecycle_window(custody, life))
-            {
-                Ok(grant) => record.grant(grant.id.raw(), grant.lifecycle, grant.control_base),
-                Err(refusal) => {
-                    report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
-                    record.refuse(refusal);
-                    false
-                }
-            }
+struct HvfVforkStock<'a> {
+    custody: &'a Arc<crate::trap::CarrierVmCustody>,
+    stock: parking_lot::MutexGuard<'a, crate::fork_stock::ForkStockHostCustody>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_> {
+    fn lend(
+        &mut self,
+        execution: carrick_hal::fork_stock::GrantExecution,
+        borrower: carrick_el1_abi::VforkBorrower,
+    ) -> Result<carrick_hal::fork_stock::LentLifecycleGrant, ForkStockRefusal> {
+        let custody = self.custody;
+        if self.stock.ensure_control_capacity(custody).is_err() {
+            return Err(ForkStockRefusal::Capacity(
+                carrick_el1_abi::ForkCapacityResource::Control,
+            ));
         }
-        (Some(VforkLifecycleKind::Return), Some(borrower)) => {
-            let returned = record
-                .returned_id()
-                .and_then(|raw| stock.owner.lent_lifecycle_id(raw))
-                .ok_or(ForkStockRefusal::Stale)
-                .and_then(|id| {
-                    stock
-                        .owner
-                        .return_lent_lifecycle(id, execution, borrower, |life| {
-                            lifecycle_window(custody, life).is_some_and(|window| window.clear(life))
-                        })
-                        .map_err(|error| match error {
-                            carrick_hal::fork_stock::ForkStockServiceError::ExposedDirtyTable => {
-                                ForkStockRefusal::Inventory
-                            }
-                            _ => ForkStockRefusal::Stale,
-                        })
-                });
-            match returned {
-                Ok(()) => record.accept_return(),
-                Err(refusal) => {
-                    record.refuse(refusal);
-                    false
-                }
-            }
-        }
-        _ => false,
+        self.stock
+            .lend_lifecycle(execution, borrower, |life| lifecycle_window(custody, life))
+            .inspect_err(|refusal| {
+                report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
+            })
+    }
+
+    fn give_back(
+        &mut self,
+        raw: core::num::NonZeroU64,
+        execution: carrick_hal::fork_stock::GrantExecution,
+        borrower: carrick_el1_abi::VforkBorrower,
+    ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError> {
+        let custody = self.custody;
+        self.stock
+            .owner
+            .return_lent_lifecycle_named(raw, execution, borrower, |life| {
+                lifecycle_window(custody, life).is_some_and(|window| window.clear(life))
+            })
     }
 }
 

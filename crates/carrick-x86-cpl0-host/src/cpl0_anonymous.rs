@@ -1765,50 +1765,21 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
         execution: GrantExecution,
+        kind: carrick_el1_abi::VforkLifecycleKind,
         address: u64,
     ) -> Result<(), TrapError> {
-        use carrick_el1_abi::{ForkStockRefusal, VforkLifecycleExchange, VforkLifecycleKind};
+        use carrick_el1_abi::VforkLifecycleExchange;
+        use carrick_hal::fork_stock::crossing::{VforkLifecycleAnswer, answer_vfork_lifecycle};
         // SAFETY: the wire record consists entirely of initialized u64 words.
         let (physical, mut record) = unsafe {
             self.read_stack_record::<VforkLifecycleExchange, I>(lease, execution.context, address)
         }?;
-        let window = self.lifecycle_window();
-        // A served request always names an issued borrower: `kind` refuses
-        // a record without one.
-        let answered = match (record.kind(), record.borrower()) {
-            (Some(VforkLifecycleKind::Lend), Some(borrower)) => {
-                match self
-                    .fork_stock
-                    .lend_lifecycle(execution, borrower, |lifecycle| window.is_zero(lifecycle))
-                {
-                    Ok(grant) => record.grant(grant.id.raw(), grant.lifecycle, grant.control_base),
-                    Err(refusal) => record.refuse(refusal),
-                }
-            }
-            (Some(VforkLifecycleKind::Return), Some(borrower)) => {
-                let returned = record
-                    .returned_id()
-                    .and_then(|raw| self.fork_stock.lent_lifecycle_id(raw))
-                    .ok_or(ForkStockRefusal::Stale)
-                    .and_then(|id| {
-                        self.fork_stock
-                            .return_lent_lifecycle(id, execution, borrower, |lifecycle| {
-                                window.clear(lifecycle)
-                            })
-                            .map_err(|error| match error {
-                                ForkStockServiceError::ExposedDirtyTable => {
-                                    ForkStockRefusal::Inventory
-                                }
-                                _ => ForkStockRefusal::Stale,
-                            })
-                    });
-                match returned {
-                    Ok(()) => record.accept_return(),
-                    Err(refusal) => record.refuse(refusal),
-                }
-            }
-            _ => false,
+        let mut stock = X86VforkStock {
+            window: self.lifecycle_window(),
+            stock: &mut self.fork_stock,
         };
+        let answered = answer_vfork_lifecycle(&mut stock, execution, kind, &mut record)
+            != VforkLifecycleAnswer::Malformed;
         if !answered {
             return Err(fail("physical fork stock malformed vfork lifecycle record"));
         }
@@ -2356,6 +2327,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
         execution: GrantExecution,
+        kind: carrick_hal::fork_stock::crossing::SettlementKind,
         address: u64,
     ) -> Result<X86ForkStockServed, TrapError> {
         use carrick_el1_abi::ForkStockSettlement;
@@ -2372,6 +2344,11 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .and_then(|pending| pending.admitted_custody())
             .is_some();
         let is_abort = record.abort_matches(loan);
+        // The routed kind decoded the tag word of an earlier copy of this
+        // record: a record that changed since is malformed, never settled.
+        if is_abort != (kind == carrick_hal::fork_stock::crossing::SettlementKind::Abort) {
+            return Err(fail("physical fork settlement kind changed"));
+        }
         let committed_child = if !is_abort {
             let (completion, _custody, _count) = record
                 .request(loan)
@@ -5774,24 +5751,24 @@ impl<M: CarrierMemoryIo, I: CarrierCpuIo> carrick_hal::fork_stock::crossing::For
         Ok(X86ForkStockServed::ANSWERED)
     }
 
-    /// The record itself names commit or abort (`abort_matches`); the
-    /// route's kind decoded the same tag word.
+    /// The record is copied in again for the custody step, so it must
+    /// still name the routed settlement (`abort_matches`).
     fn settle(
         &mut self,
         execution: GrantExecution,
-        _: carrick_hal::fork_stock::crossing::SettlementKind,
+        kind: carrick_hal::fork_stock::crossing::SettlementKind,
     ) -> Result<X86ForkStockServed, TrapError> {
         self.custody
-            .settle_fork_stock(self.lease, execution, self.address)
+            .settle_fork_stock(self.lease, execution, kind, self.address)
     }
 
     fn vfork_lifecycle(
         &mut self,
         execution: GrantExecution,
-        _: carrick_el1_abi::VforkLifecycleKind,
+        kind: carrick_el1_abi::VforkLifecycleKind,
     ) -> Result<X86ForkStockServed, TrapError> {
         self.custody
-            .serve_vfork_lifecycle(self.lease, execution, self.address)?;
+            .serve_vfork_lifecycle(self.lease, execution, kind, self.address)?;
         Ok(X86ForkStockServed::ANSWERED)
     }
 
@@ -5802,5 +5779,41 @@ impl<M: CarrierMemoryIo, I: CarrierCpuIo> carrick_hal::fork_stock::crossing::For
     ) -> Result<(), TrapError> {
         self.custody
             .publish_fork_settlement(execution, served.committed)
+    }
+}
+
+/// The x86 carrier's stock steps for a borrowing vfork child's
+/// lifecycle-only loan: the record is qualified and cleared through the
+/// boot layout's lifecycle windows.
+struct X86VforkStock<'s, T: carrick_hal::fork_stock::ChildAddressTags, C> {
+    stock: &'s mut carrick_hal::fork_stock::ForkStock<T, C>,
+    window: LifecycleWindows<2>,
+}
+
+impl<T: carrick_hal::fork_stock::ChildAddressTags, C>
+    carrick_hal::fork_stock::crossing::VforkLifecycleStock for X86VforkStock<'_, T, C>
+{
+    fn lend(
+        &mut self,
+        execution: GrantExecution,
+        borrower: carrick_el1_abi::VforkBorrower,
+    ) -> Result<carrick_hal::fork_stock::LentLifecycleGrant, carrick_el1_abi::ForkStockRefusal>
+    {
+        let window = &self.window;
+        self.stock
+            .lend_lifecycle(execution, borrower, |lifecycle| window.is_zero(lifecycle))
+    }
+
+    fn give_back(
+        &mut self,
+        raw: NonZeroU64,
+        execution: GrantExecution,
+        borrower: carrick_el1_abi::VforkBorrower,
+    ) -> Result<(), ForkStockServiceError> {
+        let window = &self.window;
+        self.stock
+            .return_lent_lifecycle_named(raw, execution, borrower, |lifecycle| {
+                window.clear(lifecycle)
+            })
     }
 }

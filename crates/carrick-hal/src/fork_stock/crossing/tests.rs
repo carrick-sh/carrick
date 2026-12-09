@@ -230,3 +230,136 @@ fn only_a_settled_commit_or_abort_publishes_its_release() {
         );
     }
 }
+
+/// A stock double for [`super::answer_vfork_lifecycle`]: it records each
+/// step it is asked for and answers with the configured result.
+struct VforkStock {
+    lend: Result<(), carrick_el1_abi::ForkStockRefusal>,
+    give_back: Result<(), crate::fork_stock::ForkStockServiceError>,
+    asked: Vec<&'static str>,
+}
+
+impl super::VforkLifecycleStock for VforkStock {
+    fn lend(
+        &mut self,
+        _: GrantExecution,
+        _: carrick_el1_abi::VforkBorrower,
+    ) -> Result<crate::fork_stock::LentLifecycleGrant, carrick_el1_abi::ForkStockRefusal> {
+        self.asked.push("lend");
+        // Only the stock issues a grant; the double only refuses.
+        Err(self.lend.expect_err("the double only refuses a lend"))
+    }
+
+    fn give_back(
+        &mut self,
+        _: core::num::NonZeroU64,
+        _: GrantExecution,
+        _: carrick_el1_abi::VforkBorrower,
+    ) -> Result<(), crate::fork_stock::ForkStockServiceError> {
+        self.asked.push("give_back");
+        core::mem::replace(&mut self.give_back, Ok(()))
+    }
+}
+
+fn vfork_stock(
+    lend: carrick_el1_abi::ForkStockRefusal,
+    give_back: Result<(), crate::fork_stock::ForkStockServiceError>,
+) -> VforkStock {
+    VforkStock {
+        lend: Err(lend),
+        give_back,
+        asked: Vec::new(),
+    }
+}
+
+/// A record that is not a pending request of the routed kind (it changed
+/// after its tag was routed) is malformed: unchanged, and the stock is
+/// never asked.
+#[test]
+fn a_vfork_record_not_of_its_routed_kind_is_malformed_and_untouched() {
+    use super::{VforkLifecycleAnswer, answer_vfork_lifecycle};
+    use carrick_el1_abi::{ForkStockRefusal, VforkBorrower, VforkLifecycleExchange};
+    let borrower = VforkBorrower::from_wire(0x8000_0003_7fff_fff1).unwrap();
+    let id = core::num::NonZeroU64::new(0x5eed_0000_0000_0003).unwrap();
+    for (record, routed) in [
+        (
+            VforkLifecycleExchange::lend(borrower),
+            VforkLifecycleKind::Return,
+        ),
+        (
+            VforkLifecycleExchange::return_loan(id, borrower),
+            VforkLifecycleKind::Lend,
+        ),
+    ] {
+        let mut stock = vfork_stock(ForkStockRefusal::Stale, Ok(()));
+        let mut answered = record;
+        assert_eq!(
+            answer_vfork_lifecycle(&mut stock, execution(), routed, &mut answered),
+            VforkLifecycleAnswer::Malformed
+        );
+        assert_eq!(answered, record, "a malformed record is never written");
+        assert!(stock.asked.is_empty(), "no stock step: {:?}", stock.asked);
+    }
+}
+
+/// Each stock refusal is typed in the record: a lend's own refusal, a
+/// return's dirty record as `Inventory`, and any other return failure
+/// (a foreign or unknown loan) as `Stale`.
+#[test]
+fn a_vfork_refusal_is_typed_in_the_record() {
+    use super::{VforkLifecycleAnswer, answer_vfork_lifecycle};
+    use crate::fork_stock::ForkStockServiceError;
+    use carrick_el1_abi::{
+        ForkCapacityResource, ForkStockRefusal, VforkBorrower, VforkLifecycleExchange,
+    };
+    let borrower = VforkBorrower::from_wire(0x8000_0003_7fff_fff1).unwrap();
+    let id = core::num::NonZeroU64::new(0x5eed_0000_0000_0003).unwrap();
+    let capacity = ForkStockRefusal::Capacity(ForkCapacityResource::Lifecycle);
+    let mut stock = vfork_stock(capacity, Ok(()));
+    let mut record = VforkLifecycleExchange::lend(borrower);
+    assert_eq!(
+        answer_vfork_lifecycle(
+            &mut stock,
+            execution(),
+            VforkLifecycleKind::Lend,
+            &mut record
+        ),
+        VforkLifecycleAnswer::Refused
+    );
+    assert_eq!(record.take_lend(), Some(Err(capacity)));
+    assert_eq!(stock.asked, ["lend"]);
+    for (error, refusal) in [
+        (
+            ForkStockServiceError::ExposedDirtyTable,
+            ForkStockRefusal::Inventory,
+        ),
+        (ForkStockServiceError::LoanMismatch, ForkStockRefusal::Stale),
+    ] {
+        let label = format!("{error:?}");
+        let mut stock = vfork_stock(ForkStockRefusal::Stale, Err(error));
+        let mut record = VforkLifecycleExchange::return_loan(id, borrower);
+        assert_eq!(
+            answer_vfork_lifecycle(
+                &mut stock,
+                execution(),
+                VforkLifecycleKind::Return,
+                &mut record
+            ),
+            VforkLifecycleAnswer::Refused
+        );
+        assert_eq!(record.take_return(id), Some(Err(refusal)), "{label}");
+        assert_eq!(stock.asked, ["give_back"]);
+    }
+    let mut stock = vfork_stock(ForkStockRefusal::Stale, Ok(()));
+    let mut record = VforkLifecycleExchange::return_loan(id, borrower);
+    assert_eq!(
+        answer_vfork_lifecycle(
+            &mut stock,
+            execution(),
+            VforkLifecycleKind::Return,
+            &mut record
+        ),
+        VforkLifecycleAnswer::Served
+    );
+    assert_eq!(record.take_return(id), Some(Ok(())));
+}
