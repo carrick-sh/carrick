@@ -148,6 +148,14 @@ pub const CTX_BOUNCE_COMMIT_FN_OFF: usize = offset_of!(SoftCpuContext, bounce_co
 pub const CTX_COMPLEX_STEP_FN_OFF: usize = offset_of!(SoftCpuContext, complex_step_fn);
 pub const CTX_EXIT_TRAMPOLINE_FN_OFF: usize = offset_of!(SoftCpuContext, exit_trampoline_fn);
 pub(crate) const CTX_VIRT_RSP_SPILL_OFF: usize = offset_of!(SoftCpuContext, virt_rsp_spill);
+pub(crate) const CTX_BLOCK_START_VA_OFF: usize = offset_of!(SoftCpuContext, block_start_va);
+pub(crate) const CTX_ACTIVE_INSNS_PTR_OFF: usize =
+    offset_of!(SoftCpuContext, active_block_insns_ptr);
+pub(crate) const CTX_ACTIVE_INSNS_LEN_OFF: usize =
+    offset_of!(SoftCpuContext, active_block_insns_len);
+pub(crate) const CTX_CHAIN_FUEL_OFF: usize = offset_of!(SoftCpuContext, chain_fuel);
+pub(crate) const CTX_CHAIN_SITE_OFF: usize = offset_of!(SoftCpuContext, chain_site);
+pub(crate) const CTX_CHAIN_ATTENTION_OFF: usize = offset_of!(SoftCpuContext, chain_attention);
 pub const CTX_FXSAVE_OFF: usize = offset_of!(SoftCpuContext, fxsave);
 pub const CTX_TLB_READ_OFF: usize = offset_of!(SoftCpuContext, tlb);
 pub const CTX_TLB_WRITE_OFF: usize = CTX_TLB_READ_OFF + SoftTlb::WRITE_PLANE_OFFSET;
@@ -462,6 +470,20 @@ pub struct SoftCpuContext {
     bounce_commit_fn: u64,
     complex_step_fn: u64,
     exit_trampoline_fn: u64,
+    /// Blocks the current launch may still run (#3863). A chained edge
+    /// decrements it and leaves translated code at zero.
+    chain_fuel: u64,
+    /// Address of the link word of the chained exit translated code last
+    /// left through; zero when it left any other way. A chained block's
+    /// entry clears it.
+    chain_site: u64,
+    /// Address of the vCPU's attention word ([`ApicNode`]): non-zero there
+    /// ends a chain at the next edge.
+    chain_attention: u64,
+    /// Accounting for `chain_fuel`, and the domain code epoch the launch
+    /// started under.
+    chain_meter: carrick_softmmu::block_cache::ChainFuel,
+    chain_epoch: u64,
     bounce_active: u64,
     bounce_buf: [u8; 64],
     pub fxsave: FxsaveArea,
@@ -662,6 +684,11 @@ impl SoftCpuContext {
             bounce_commit_fn: gw.map_or(0, |g| g.bounce_commit_shim),
             complex_step_fn: gw.map_or(0, |g| g.complex_step_shim),
             exit_trampoline_fn: gw.map_or(0, |g| g.exit_trampoline),
+            chain_fuel: 1,
+            chain_site: 0,
+            chain_attention: 0,
+            chain_meter: carrick_softmmu::block_cache::ChainFuel::granted(1),
+            chain_epoch: 0,
             bounce_active: 0,
             bounce_buf: [0; 64],
             fxsave: FxsaveArea::default(),
@@ -878,6 +905,7 @@ impl SoftCpuContext {
 
     /// Reads `size` (`1..=8`) bytes from the local xAPIC MMIO page at `offset`.
     pub fn lapic_mmio_read(&mut self, offset: u16, size: usize) -> [u8; 8] {
+        self.fold_chain_blocks();
         let now = self.now_tsc();
         let _ = self
             .lapic
@@ -889,6 +917,10 @@ impl SoftCpuContext {
 
     /// Writes `bytes` (`1..=8` bytes) to the local xAPIC MMIO page at `offset`.
     pub fn lapic_mmio_write(&mut self, offset: u16, bytes: &[u8]) {
+        // A TPR, EOI or timer write can make an interrupt recognizable: the
+        // dispatcher looks again before the next block.
+        self.fold_chain_blocks();
+        self.cut_chain();
         let now = self.now_tsc();
         self.lapic
             .mmio_write(offset, bytes, now, self.msrs.tsc_deadline_mut());
@@ -1171,6 +1203,62 @@ impl SoftCpuContext {
         self.complex_steps
     }
 
+    /// The address translated code leaves through (zero without a gateway).
+    pub(crate) const fn exit_trampoline(&self) -> u64 {
+        self.exit_trampoline_fn
+    }
+
+    /// Load the launch's fuel: how many blocks translated code may run
+    /// before it returns, chained edges included. One means no edge is taken.
+    pub(crate) fn arm_chain(&mut self, fuel: u64, code_epoch: u64) {
+        let fuel = fuel.max(1);
+        self.chain_fuel = fuel;
+        self.chain_meter = carrick_softmmu::block_cache::ChainFuel::granted(fuel);
+        self.chain_epoch = code_epoch;
+        self.chain_site = 0;
+        self.chain_attention = self.lapic.node_ref().attention_word() as u64;
+    }
+
+    /// Count the chained blocks this launch retired so far into the vCPU's
+    /// retired-block total, before a counter value the guest can see.
+    pub(crate) fn fold_chain_blocks(&mut self) {
+        let taken = self.chain_meter.fold_running(self.chain_fuel);
+        if taken != 0 {
+            self.msrs
+                .set_retired_blocks(self.msrs.retired_blocks() + taken);
+        }
+    }
+
+    /// End the chain at the next edge: something this block did may have
+    /// invalidated a link (a write to code) or made an interrupt
+    /// recognizable (a TPR or EOI write).
+    pub(crate) fn cut_chain(&mut self) {
+        self.chain_fuel = self.chain_meter.cut(self.chain_fuel);
+    }
+
+    /// Cut the chain if code was written anywhere in the domain since the
+    /// launch started. Called by the helpers that can write guest memory.
+    fn cut_chain_on_code_write(&mut self) {
+        if self.seat.code_epoch() != self.chain_epoch {
+            self.cut_chain();
+        }
+    }
+
+    /// The launch left translated code: the chained blocks it retired beyond
+    /// those already folded, and the link word it left through, if it left
+    /// through a chained exit.
+    pub(crate) fn finish_chain(&mut self) -> (u64, Option<usize>) {
+        let site = core::mem::take(&mut self.chain_site);
+        let taken = self.chain_meter.finish(self.chain_fuel, site != 0);
+        self.chain_meter = carrick_softmmu::block_cache::ChainFuel::granted(1);
+        self.chain_fuel = 1;
+        if taken != 0 {
+            self.msrs
+                .set_retired_blocks(self.msrs.retired_blocks() + taken);
+        }
+        (taken, (site != 0).then_some(site as usize))
+    }
+
     pub(crate) fn reset_bounce(&mut self) {
         self.bounce_active = 0;
     }
@@ -1200,6 +1288,7 @@ impl SoftCpuContext {
         self.block_start_va = planned.start;
         self.entry_exec_addr = entry;
         self.exit_reason = 0;
+        self.chain_site = 0;
         self.pending_exception = None;
         self.pending_code_write_frames = [None, None];
         self.split_lock_held = false;
@@ -1629,6 +1718,7 @@ extern "sysv64" fn softcpu_commit_bounce(ctx: &mut SoftCpuContext) {
         ctx.bounce_active = 0;
     }
     ctx.flush_pending_code_writes();
+    ctx.cut_chain_on_code_write();
 }
 
 fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
@@ -1670,7 +1760,11 @@ extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64)
     } else {
         step_complex_inner(ctx, &insn, insn_va, fp_leaf, x87_opcode)
     } {
-        Ok(()) => u64::from(ctx.exit_reason != EXIT_REASON_RESTART),
+        Ok(()) => {
+            // A string store, a push or an FP store may have written code.
+            ctx.cut_chain_on_code_write();
+            u64::from(ctx.exit_reason != EXIT_REASON_RESTART)
+        }
         Err(exc) => {
             // REP comparison faults restore the pre-instruction flags (SDM
             // REPE/REPNE). Completed index/count progress remains restartable.
