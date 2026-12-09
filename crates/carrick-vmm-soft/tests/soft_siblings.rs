@@ -586,6 +586,27 @@ fn cow_break_of_an_executed_page_retranslates_on_two_live_cpus() {
     assert_eq!(stdout, b"ok");
 }
 
+/// #3863: links between blocks inside translated code do not survive a
+/// concurrent `munmap`/`mmap` of the page they lead to. One thread spins in
+/// generated code (a self-loop that runs chained inside translated code) on
+/// its own vCPU while the other replaces the page that loop jumps to, 16
+/// times; every visit after a replacement must run the new page's code. See
+/// the fixture for the protocol.
+#[test]
+fn chained_blocks_are_unlinked_under_a_concurrent_munmap_and_mmap() {
+    if run_with_two_exposed_cpus("chained_blocks_are_unlinked_under_a_concurrent_munmap_and_mmap") {
+        return;
+    }
+    let run = run_production_c_fixture_diag("tests/fixtures/soft_chain_remap.c", &["-nostdlib"]);
+    assert_eq!(
+        run.exit_code,
+        Some(7),
+        "93: a visit ran the replaced page's old code; {}",
+        run.summary()
+    );
+    assert_eq!(run.stdout, b"ok", "{}", run.summary());
+}
+
 /// Guest XMM and MXCSR state set in SIMD blocks survives integer-only blocks
 /// and is what each boundary that reads the soft CPU's context image sees.
 /// `only` runs one boundary alone, so each is its own witness; the
