@@ -71,7 +71,8 @@ use crate::vcpu_loop::executor::{ExecutorExit, ExecutorSubmissionContext};
 #[cfg(feature = "carrier-pool-test-control")]
 use super::carrier::InjectedExecutorDeath;
 use crate::vcpu_loop::signal_ingress_producer::{
-    HostIngressTarget, HostSignalEntryAction, HostSignalIngressProducer, cpl0_host_ingress_target,
+    HostIngressStep, HostIngressTarget, HostSignalEntryAction, HostSignalIngressProducer,
+    cpl0_host_ingress_target,
 };
 use carrick_hal::x8664_arch::{SyscallNorm, X8664GuestArch};
 use carrick_kernel::compat::CompatReporter;
@@ -987,11 +988,17 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                 .map_err(|_| TrapError::Hypervisor("KVM dispatcher poisoned".into()))?
                 .host_signal,
         );
-        self.external_signals
+        let step = self
+            .external_signals
             .publish(lane.seat().signal_ingress()?, target, |tid| {
                 host_signal.take_pending_event_for(tid)
             })
             .map_err(|error| TrapError::Hypervisor(format!("KVM external ingress: {error:?}")))?;
+        // A publication owes this CPU a drain. A task parked in ring left
+        // the CPU halted idle, where only a vector runs the ring (#3862).
+        if step == HostIngressStep::Published {
+            lane.seat().wake_for_published_ingress()?;
+        }
         // Ingress can drain the host bridge into retained native pending
         // while the vCPU is stopped. Refresh host wait readiness before a
         // previously blocked continuation is sampled.

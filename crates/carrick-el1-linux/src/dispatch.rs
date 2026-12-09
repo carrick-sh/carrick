@@ -896,8 +896,10 @@ pub fn dispatch_irq(frame: &mut TrapFrame, counters: &Counters) -> Action {
         let zone = unsafe { &*(EL1_ZONE_BASE as *const ZoneTables) };
         #[cfg(target_arch = "aarch64")]
         if frame.elr == 0
-            && (!carrick_el1::isa::signal_ingress_guest().is_empty()
-                || zone.process_alarm_pending())
+            && crate::signal_delivery::ingress_drain_owed(
+                zone,
+                carrick_el1::isa::signal_ingress_guest().is_empty(),
+            )
             && let (Some(task), Some(slot)) = (
                 current_tasks.get(frame.slot as usize),
                 SlotId::from_index(frame.slot as usize),

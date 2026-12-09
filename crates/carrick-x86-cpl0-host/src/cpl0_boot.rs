@@ -5543,6 +5543,36 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         Ok(unsafe { &*queue })
     }
 
+    /// Owe this lease's CPU the drain of a host signal just published to the
+    /// shared ingress (#3862). The ring drains the queue at a return boundary
+    /// or, on a CPU halted idle, at the idle pass a vector wakes. A loaded
+    /// task parked in ring (`pause`, a signal wait) leaves its CPU in `hlt`,
+    /// and KVM's in-kernel halt survives the kick's exit, so without a
+    /// vector the publication waits forever. The reschedule MSI is the same
+    /// one a host wake sends: a stopped CPU takes it at its next entry,
+    /// halted or in user mode, and the ring's handler drains the ingress.
+    pub fn wake_for_published_ingress(&self) -> Result<(), TrapError> {
+        let Some(cpu) = self.physical_slot() else {
+            return Ok(());
+        };
+        let slot = u8::try_from(cpu.raw())
+            .ok()
+            .and_then(|raw| carrick_sched_core::SlotId::from_index(usize::from(raw)))
+            .ok_or_else(|| fail("ingress wake names no zone slot"))?;
+        let sink = self
+            ._custody
+            .lock()
+            .map_err(|_| fail("CPL0 ingress wake custody poisoned"))?
+            .carrier_zone_wake()?;
+        sink.resched(slot);
+        match sink.take_undelivered() {
+            None => Ok(()),
+            Some(undelivered) => Err(fail(format!(
+                "ingress wake reschedule not delivered: {undelivered:?}"
+            ))),
+        }
+    }
+
     /// The control slot the ring owner of this lease's loaded task actually
     /// uses (#3258). On x86 a ring member's control lives in retained
     /// supervisor metadata, published in its `CurrentTask`, never in the host
