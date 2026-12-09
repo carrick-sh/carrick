@@ -7495,7 +7495,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             };
             let channel = graph
                 .owner
-                .task(verdict.loan.lender())
+                .task(verdict.loan().lender())
                 .ok()
                 .and_then(|row| row.native().resources().channel.clone());
             (verdict, channel)
@@ -7513,12 +7513,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         };
         if result.is_err() {
             // A refused publication leaves the lender parked: reopen its
-            // loan so the child's exit still releases it.
-            self.runtime
-                .graph
-                .lock()
-                .vfork_loans
-                .restore(self.key, verdict);
+            // loan so the child's exit still releases it. The child's slot
+            // is single-entry, so it cannot have opened another loan since:
+            // a refusal is a broken invariant, fatal.
+            let restored = self.runtime.graph.lock().vfork_loans.restore(verdict);
+            if restored.is_err() {
+                super::dispatch::invalid_completion(
+                    super::dispatch::NativeInvariant::PhysicalCustody(
+                        super::dispatch::PhysicalCustodyInvariant::NativeRunFailure(
+                            carrick_core_abi::NativeRunFailureReason::NativeInvalid,
+                        ),
+                    ),
+                );
+            }
         }
         result
     }
@@ -10793,7 +10800,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let vfork_parent = graph
                 .vfork_loans
                 .end(self.key, vfork_loans::LoanEnd::Return)
-                .map(|verdict| verdict.loan.lender());
+                .map(|verdict| verdict.loan().lender());
             let mut channels = Vec::new();
             for key in [parent, published.adopter, vfork_parent]
                 .into_iter()
