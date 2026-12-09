@@ -1087,10 +1087,8 @@ fn run() -> anyhow::Result<ExitCode> {
         preflight_bhyve_local(&args.carrick_bin)?;
     } else if matches!(lane, lane::Lane::NvmmLocal(_)) {
         preflight_nvmm_local(&args.carrick_bin)?;
-    } else if matches!(lane, lane::Lane::SoftA64(_)) {
-        preflight_soft_a64(&args.carrick_bin, args.el1_elf.as_deref())?;
-    } else if matches!(lane, lane::Lane::SoftX86(_)) {
-        preflight_soft_x86(&args.carrick_bin)?;
+    } else if matches!(lane, lane::Lane::SoftA64(_) | lane::Lane::SoftX86(_)) {
+        preflight_soft_lane(&lane, &args.carrick_bin, args.el1_elf.as_deref())?;
     } else {
         preflight(&args.carrick_bin)?;
     }
@@ -3244,10 +3242,14 @@ fn preflight_kvm_local(bin: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Local Linux/arm64 soft AArch64 preflight: validates the local carrick
-/// executable, the linked production EL1 ELF (`--el1-elf` or `CARRICK_A64_ELF`),
-/// and that this host is Linux arm64 (required by `HostBlockRunner`).
-fn preflight_soft_a64(bin: &Path, el1_elf: Option<&Path>) -> anyhow::Result<()> {
+/// Local soft-CPU preflight: validates the local `platform-linux` carrick
+/// executable, any lane-specific guest kernel image, and the host OS/arch
+/// without requiring a hardware VMM device.
+fn preflight_soft_lane(
+    lane: &lane::Lane,
+    bin: &Path,
+    el1_elf: Option<&Path>,
+) -> anyhow::Result<()> {
     let meta = match std::fs::metadata(bin) {
         Ok(m) => m,
         Err(_) => anyhow::bail!(
@@ -3264,47 +3266,39 @@ fn preflight_soft_a64(bin: &Path, el1_elf: Option<&Path>) -> anyhow::Result<()> 
             bin.display()
         );
     }
-    let elf_path = el1_elf.ok_or_else(|| {
-        anyhow::anyhow!("--lane soft-a64 requires the linked production EL1 ELF via --el1-elf")
-    })?;
-    let magic = std::fs::read(elf_path)
-        .map_err(|e| anyhow::anyhow!("read EL1 ELF {}: {e}", elf_path.display()))?;
-    anyhow::ensure!(
-        magic.starts_with(b"\x7fELF"),
-        "{} is not an ELF (soft-run loads the linked EL1 ELF, not the flat image)",
-        elf_path.display()
-    );
-    anyhow::ensure!(
-        cfg!(all(target_os = "linux", target_arch = "aarch64")),
-        "--lane soft-a64 requires a Linux arm64 host (HostBlockRunner)"
-    );
-    Ok(())
+    if matches!(lane, lane::Lane::SoftA64(_)) {
+        let elf_path = el1_elf.ok_or_else(|| {
+            anyhow::anyhow!("--lane soft-a64 requires the linked production EL1 ELF via --el1-elf")
+        })?;
+        let magic = std::fs::read(elf_path)
+            .map_err(|e| anyhow::anyhow!("read EL1 ELF {}: {e}", elf_path.display()))?;
+        anyhow::ensure!(
+            magic.starts_with(b"\x7fELF"),
+            "{} is not an ELF (soft-run loads the linked EL1 ELF, not the flat image)",
+            elf_path.display()
+        );
+    }
+    check_soft_lane_host(lane, std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Local Linux/x86_64 soft x86 preflight: validates the local platform-linux
-/// carrick executable and host architecture without requiring `/dev/kvm`.
-fn preflight_soft_x86(bin: &Path) -> anyhow::Result<()> {
-    let meta = match std::fs::metadata(bin) {
-        Ok(m) => m,
-        Err(_) => anyhow::bail!(
-            "{} is missing — build carrick-cli with `--no-default-features --features platform-linux` first",
-            bin.display()
-        ),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        anyhow::ensure!(
-            meta.permissions().mode() & 0o111 != 0,
-            "{} exists but is not executable",
-            bin.display()
-        );
+fn check_soft_lane_host(lane: &lane::Lane, host_os: &str, host_arch: &str) -> anyhow::Result<()> {
+    match lane {
+        lane::Lane::SoftA64(_) => {
+            anyhow::ensure!(
+                host_os == "linux" && host_arch == "aarch64",
+                "--lane soft-a64 requires a Linux arm64 host (HostBlockRunner)"
+            );
+            Ok(())
+        }
+        lane::Lane::SoftX86(_) => {
+            anyhow::ensure!(
+                host_os == "linux" && host_arch == "x86_64",
+                "--lane soft-x86 requires a Linux x86_64 host"
+            );
+            Ok(())
+        }
+        other => anyhow::bail!("preflight_soft_lane called for non-soft lane {other:?}"),
     }
-    anyhow::ensure!(
-        cfg!(all(target_os = "linux", target_arch = "x86_64")),
-        "--lane soft-x86 requires a Linux x86_64 host"
-    );
-    Ok(())
 }
 
 /// Local FreeBSD/bhyve preflight: the binary is built for platform-freebsd and
@@ -4643,6 +4637,26 @@ mod tests {
                 1.0
             );
         }
+    }
+
+    #[test]
+    fn soft_lane_host_preflight_routes_by_runtime_lane() {
+        let soft_a64 = lane::Lane::SoftA64(lane::LocalSoftA64Config { timeout_scale: 2.0 });
+        let soft_x86 = lane::Lane::SoftX86(lane::LocalLaneConfig { timeout_scale: 2.0 });
+
+        check_soft_lane_host(&soft_a64, "linux", "aarch64")
+            .expect("soft-a64 accepts linux/aarch64");
+        let err = check_soft_lane_host(&soft_a64, "linux", "x86_64")
+            .expect_err("soft-a64 refuses linux/x86_64");
+        assert!(err.to_string().contains("Linux arm64 host"));
+
+        check_soft_lane_host(&soft_x86, "linux", "x86_64").expect("soft-x86 accepts linux/x86_64");
+        let err = check_soft_lane_host(&soft_x86, "linux", "aarch64")
+            .expect_err("soft-x86 refuses linux/aarch64");
+        assert!(err.to_string().contains("Linux x86_64 host"));
+        let err = check_soft_lane_host(&soft_x86, "macos", "x86_64")
+            .expect_err("soft-x86 refuses non-linux host");
+        assert!(err.to_string().contains("Linux x86_64 host"));
     }
 
     #[test]

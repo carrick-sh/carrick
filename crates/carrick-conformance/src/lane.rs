@@ -65,11 +65,10 @@ pub struct LocalSoftA64Config {
     pub timeout_scale: f64,
 }
 
-/// Direct Linux/x86_64 soft x86 CPL0 lane configuration (`carrick run --vcpu soft`).
-/// Runs x86_64 guests through the production CPL0 image and soft x86 CPU on a
-/// Linux x86_64 host (no `/dev/kvm` required).
+/// Local bring-up lane configuration shared by local lanes that carry only a
+/// per-suite timeout multiplier (such as `soft-x86`).
 #[derive(Clone, Debug)]
-pub struct LocalSoftX86Config {
+pub struct LocalLaneConfig {
     pub timeout_scale: f64,
 }
 
@@ -85,7 +84,7 @@ pub enum Lane {
     BhyveLocal(LocalBhyveConfig),
     NvmmLocal(LocalNvmmConfig),
     SoftA64(LocalSoftA64Config),
-    SoftX86(LocalSoftX86Config),
+    SoftX86(LocalLaneConfig),
 }
 
 impl Lane {
@@ -357,7 +356,7 @@ pub fn lane_from_args(
         "soft-a64" | "soft-aarch64" => Ok(Lane::SoftA64(LocalSoftA64Config {
             timeout_scale: local_timeout_scale,
         })),
-        "soft-x86" | "soft-x86_64" => Ok(Lane::SoftX86(LocalSoftX86Config {
+        "soft-x86" | "soft-x86_64" => Ok(Lane::SoftX86(LocalLaneConfig {
             timeout_scale: local_timeout_scale,
         })),
         _ => Err(format!(
