@@ -621,9 +621,16 @@
     {
       "family": "backend_item",
       "crate_name": "carrick-runtime",
-      "ceiling": 109,
-      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631)",
+      "ceiling": 110,
+      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631). 110: #3631 L2b-2 adds one item, run_soft_a64_root, the production soft A64 entry into the shared executor pool; its carrier, tally and run types live in the soft host crate",
       "issue": 3816
+    },
+    {
+      "family": "backend_cfg",
+      "crate_name": "carrick-cli",
+      "ceiling": 5,
+      "reason": "`carrick debug soft-run` enters the soft A64 executor pool (carrick-runtime, Linux arm64 only) on an arm64 host and keeps the block runner's UnsupportedHost refusal elsewhere (#3631 L2b-2); the command retires as a suite entry when `carrick run --vcpu soft` runs arm64 suites (#3631 step 5)",
+      "issue": 3631
     }
   ]
 }
