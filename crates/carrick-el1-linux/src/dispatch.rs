@@ -3679,6 +3679,9 @@ pub enum PhysicalCustodyInvariant {
     /// A fork's owed abort (#3250) whose prepared child the running service
     /// can't name: a foreign type, another parent, or a second owed abort.
     OwedForkAbortForeign,
+    /// The graph's vfork loan and the carrier's lifecycle-loan custody
+    /// disagree (#3799): fatal under its own wire code.
+    VforkLoanMismatch,
     NativeRunFailure(carrick_core_abi::NativeRunFailureReason),
 }
 
@@ -3694,6 +3697,7 @@ impl PhysicalCustodyInvariant {
             Self::InventoryRollbackFailed => "unexposed physical inventory rollback failed",
             Self::CoreDroppedHolding => "memory-ownership core dropped holding custody",
             Self::OwedForkAbortForeign => "owed fork abort names a foreign prepared child",
+            Self::VforkLoanMismatch => "vfork loan and carrier lifecycle custody disagree",
             Self::NativeRunFailure(reason) => reason.as_str(),
         }
     }
@@ -3750,6 +3754,7 @@ impl NativeInvariant {
                 PhysicalCustodyInvariant::RootExitRefused => Fatal::RootExitRefused,
                 PhysicalCustodyInvariant::ForkCustodyRefused => Fatal::ForkCustodyRefused,
                 PhysicalCustodyInvariant::AffinityTopologyMissing => Fatal::AffinityTopologyMissing,
+                PhysicalCustodyInvariant::VforkLoanMismatch => Fatal::VforkLoanMismatch,
                 PhysicalCustodyInvariant::InventoryRollbackFailed
                 | PhysicalCustodyInvariant::CoreDroppedHolding
                 | PhysicalCustodyInvariant::OwedForkAbortForeign

@@ -216,6 +216,11 @@ pub enum EntryBindingFatalReason {
     CarrierCapabilitiesMissing = 203,
     CounterFrequencyMissing = 204,
     CounterFrequencyMismatch = 205,
+    /// The ring `Graph`'s vfork loan table and the carrier's lifecycle-loan
+    /// custody disagree (#3799, #3837 ruling 3): a loan the graph decided
+    /// was refused, lost or could not be returned. A broken invariant that
+    /// names itself, never an errno and never a reused `PhysicalCustody`.
+    VforkLoanMismatch = 206,
 }
 impl EntryBindingFatalReason {
     pub const fn from_raw(raw: u64) -> Option<Self> {
@@ -401,6 +406,7 @@ impl EntryBindingFatalReason {
             203 => Some(Self::CarrierCapabilitiesMissing),
             204 => Some(Self::CounterFrequencyMissing),
             205 => Some(Self::CounterFrequencyMismatch),
+            206 => Some(Self::VforkLoanMismatch),
 
             _ => None,
         }
@@ -1178,7 +1184,7 @@ mod tests {
             // Every named reason, the longest included, and an unknown one.
             for reason in (1..=48)
                 .chain(60..=186)
-                .chain([200, 201, 202, 203, 204, 205, u64::MAX])
+                .chain([200, 201, 202, 203, 204, 205, 206, u64::MAX])
             {
                 capture.registers.reason = Some(reason);
                 let text = format!("{capture}");
