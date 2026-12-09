@@ -198,24 +198,18 @@ impl X86AnonymousVenue<'_> {
         use carrick_personality_linux::native_host_file::{
             self, HostFileCall, HostFileStage, NativeMapKey, NativeNamespace,
         };
-        let canonical = carrick_syscall_abi::CanonicalNr::new(self.frame.canonical().raw());
-        let arguments = self.frame.arguments();
         // `MAP_SHARED|MAP_ANONYMOUS` (#3176) is a window onto a fresh
-        // anonymous object; every other `mmap` keeps its file decode.
-        let anonymous_shared = canonical == native_host_file::LINUX_NR_MMAP
-            && arguments[3]
-                & (native_host_file::LINUX_MAP_SHARED
-                    | native_host_file::LINUX_MAP_PRIVATE
-                    | native_host_file::LINUX_MAP_ANONYMOUS)
-                == native_host_file::LINUX_MAP_SHARED | native_host_file::LINUX_MAP_ANONYMOUS;
-        let key = if anonymous_shared {
-            NativeMapKey::of(&arguments)
-        } else {
-            let Some(HostFileCall::MapPrivate(key)) = HostFileCall::decode(canonical, &arguments)
-            else {
-                return Ok(None);
-            };
-            key
+        // anonymous object; a file mapping keeps its byte-source route.
+        let Some(first) = HostFileCall::decode_map_source(
+            carrick_syscall_abi::CanonicalNr::new(self.frame.canonical().raw()),
+            &self.frame.arguments(),
+        ) else {
+            return Ok(None);
+        };
+        let (key, anonymous_shared) = match first {
+            HostFileCall::MapSharedAnonymous(key) => (key, true),
+            HostFileCall::MapPrivate(key) => (key, false),
+            _ => return Ok(None),
         };
         let slot = self.frame.slot();
         let venue = carrick_el1_linux::ipc::guest_venue(slot.index() as u32).ok_or(
@@ -299,11 +293,6 @@ impl X86AnonymousVenue<'_> {
         // mapping the host file's own pages (#1338).
         let window = carrick_el1::memory::NativeFileSource::Window
             as fn(_) -> carrick_el1::memory::NativeFileSource;
-        let first = if anonymous_shared {
-            HostFileCall::MapSharedAnonymous(key)
-        } else {
-            HostFileCall::MapPrivate(key)
-        };
         let (staged, pages) = match stage(first) {
             staged if anonymous_shared => (staged, window),
             None => (
