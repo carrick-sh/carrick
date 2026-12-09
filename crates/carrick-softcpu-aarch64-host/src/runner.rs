@@ -11,7 +11,7 @@ use std::mem::offset_of;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
@@ -23,10 +23,7 @@ use carrick_el1_abi::{
 };
 use carrick_guest_arch::ContextGeneration;
 use carrick_guest_mem::GuestMemory;
-use carrick_hal::{
-    GuestTimerBridge, InGuestFlag, PosixTimerSpec, SyscallTrap, ThreadedEngine, TimerDelivery,
-    TimerSpecNs, TrapError, VcpuRegistry,
-};
+use carrick_hal::{InGuestFlag, SyscallTrap, ThreadedEngine, TrapError, VcpuRegistry};
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings;
 use carrick_kernel::dispatch::carrier_loop::{
@@ -116,86 +113,17 @@ impl carrick_signal_linux::HostSignalGlue for SoftSignalGlue {
     fn install_kick_handler() {}
 }
 
-/// Fail-closed timer bridge for single-process soft-CPU bring-up: implements
-/// [`GuestTimerBridge`] directly without allocating `TimerCoreBridge` slots.
-#[derive(Default)]
-struct RefusingSoftTimerBridge {
-    refused_ops: AtomicU64,
-}
-
-impl GuestTimerBridge for RefusingSoftTimerBridge {
-    fn itimer_arm(&self, _which: usize, _spec: TimerSpecNs, _needs_periodic: bool) -> u64 {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-        0
-    }
-
-    fn itimer_disarm(&self, _which: usize) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn itimer_signum_for(&self, _which: usize) -> i32 {
-        0
-    }
-
-    fn itimer_spawn_fallback_timer(&self, _which: usize, _generation: u64, _spec: TimerSpecNs) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn posix_create_with_target_and_value(
-        &self,
-        _clock_id: i32,
-        _signum: i32,
-        _target_tid: Option<i32>,
-        _si_value: i64,
-    ) -> i32 {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-        -1
-    }
-
-    fn posix_arm(&self, _id: i32, _spec: TimerSpecNs) -> Option<PosixTimerSpec> {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-        None
-    }
-
-    fn posix_remaining(&self, _id: i32) -> Option<TimerSpecNs> {
-        None
-    }
-
-    fn posix_getoverrun(&self, _id: i32) -> Option<u32> {
-        None
-    }
-
-    fn posix_seed_overrun(&self, _id: i32, _count: u32) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn posix_exists(&self, _id: i32) -> bool {
-        false
-    }
-
-    fn posix_clock_id(&self, _id: i32) -> i32 {
-        0
-    }
-
-    fn posix_delete(&self, _id: i32) -> bool {
-        false
-    }
-
-    fn deliver(&self, _signum: i32) {
-        self.refused_ops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn delivery(&self) -> Option<Arc<dyn TimerDelivery>> {
-        None
-    }
-}
-
+/// The soft carrier's dispatcher bridges: the soft signal glue, and the
+/// timer bridge every product carrier hands its dispatchers
+/// ([`carrick_hal::KickerGuestTimers`], as `carrick_runtime::platform_bridges`
+/// does), so an interval or POSIX timer arms and fires on soft A64 as it
+/// does on KVM and soft x86 (#3631 L2b-2).
 pub(crate) fn soft_bridges() -> CarrierBridges {
     CarrierBridges {
         host_signal: Arc::new(carrick_hal::host_signal_bridge::GenericHostSignalBridge::<
             SoftSignalGlue,
         >::new()),
-        timers: Arc::new(RefusingSoftTimerBridge::default()),
+        timers: Arc::new(carrick_hal::KickerGuestTimers::default()),
     }
 }
 
@@ -365,7 +293,7 @@ const SOFT_ROOT_ASID: u16 = 1;
 /// registered, the root executor admitted and registered, its vCPU slot
 /// occupied and published, and the root's address space BOUND for EL1 to
 /// install itself. Everything is carrier-scoped and leaves with this value.
-struct SoftZone {
+pub struct SoftZone {
     /// The root's address space, open for EL1. Dropped first: it waits for
     /// no vCPU to have the space installed, then retires its entry.
     publication: Option<carrick_kernel::kernel::AddressSpacePublication>,
@@ -382,7 +310,7 @@ struct SoftZone {
 
 /// Whose exit a settled soft vCPU exit is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SoftZoneExit {
+pub enum SoftZoneExit {
     /// The root's own: a syscall, fault or kick of its thread.
     Root,
     /// EL1's idle exit, with the root parked in the zone.
@@ -514,7 +442,11 @@ impl SoftZone {
 
     /// Run the root's vCPU in the zone: the slot is in the guest, and the
     /// root's executor registration reads in-guest, for exactly the run.
-    fn run_guest<R>(&self, thread: &carrick_kernel::kernel::Thread, run: impl FnOnce() -> R) -> R {
+    pub fn run_guest<R>(
+        &self,
+        thread: &carrick_kernel::kernel::Thread,
+        run: impl FnOnce() -> R,
+    ) -> R {
         let zone = carrick_kernel::el1_zone::zone().map(|zone| (zone, SOFT_ZONE_SLOT));
         self.in_guest.enter_guest();
         let result = run_guest(Some(thread), zone, run);
@@ -528,7 +460,7 @@ impl SoftZone {
     /// may instead have left its idle loop with the root parked in the zone
     /// (host work arrived while it waited): that exit carries no call of
     /// the root's, and the slot must have vacated the root's space.
-    fn settle_exit(&self) -> Result<SoftZoneExit, String> {
+    pub fn settle_exit(&self) -> Result<SoftZoneExit, String> {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under its run".to_owned());
         };
@@ -562,7 +494,7 @@ impl SoftZone {
     /// EL1 keeps the root's wait (and its deadline on this slot's timer) and
     /// runs the root again when the wait ends; the root's next exit is an
     /// ordinary one.
-    fn serve_idle_exit<X>(
+    pub fn serve_idle_exit<X>(
         &self,
         engine: &mut SoftAarch64Engine<X>,
         dispatcher: &SyscallDispatcher,
@@ -581,7 +513,13 @@ impl SoftZone {
 
     /// Close the zone in order: the root's address space retires, its
     /// executor leaves its slot and registry, and slot 0 is left undriven.
-    fn close(&mut self) -> Result<(), String> {
+    /// The root's executor participation in its address space, the one
+    /// every dispatch on the root's slot goes through.
+    pub fn participation_mut(&mut self) -> Option<&mut MmExecutorParticipation> {
+        self.participation.as_mut()
+    }
+
+    pub fn close(&mut self) -> Result<(), String> {
         if self.closed {
             return Ok(());
         }
@@ -1047,21 +985,108 @@ pub fn finalize_soft_root_image(image: AddressSpace) -> Result<AddressSpace, Str
         .map_err(|e| format!("finalize soft AArch64 AddressSpace: {e}"))
 }
 
-fn run_single_process_inner<X, F, H>(
-    config: &SoftSingleProcessConfig<'_>,
-    executor: X,
-    setup: F,
-    signal_publish_hook: H,
-) -> Result<SoftProcessRun<X>, String>
+/// The soft carrier's root, booted and not yet run: the one root boot every
+/// soft A64 run takes (#3631 L2b-2), whether the legacy single-process loop
+/// or the shared [`CarrierExecutor`] pool drives it. It holds the root's
+/// engine, its dispatcher and context, and the carrier's custody: the
+/// process-global EL1 aperture and IPC window, the root's lifecycle
+/// mappings, and (once [`Self::start_zone`] ran) its in-guest zone.
+pub struct SoftRootBoot<X>
 where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
-    F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
-    H: FnMut(
-        SoftSignalPublishSite,
-        &carrick_kernel::kernel::KernelContext,
-        &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String>,
+{
+    engine: SoftAarch64Engine<X>,
+    dispatcher: SyscallDispatcher,
+    root: carrick_kernel::kernel::KernelContext,
+    wake_slot: Arc<SingleCarrierHandbackWait>,
+    scope: El1ApertureScope,
+}
+
+/// The booted carrier's custody once its root's engine, dispatcher and zone
+/// went to whoever drives the root: the aperture, the root's lifecycle
+/// mappings and the carrier lease. Drop it after the zone closed and the
+/// dispatcher left, as the single-process loop does.
+pub struct SoftRootCustody {
+    _wake_slot: Arc<SingleCarrierHandbackWait>,
+    _scope: El1ApertureScope,
+}
+
+/// The parts of a [`SoftRootBoot`] a pool driver takes.
+pub struct SoftRootParts<X>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    pub engine: SoftAarch64Engine<X>,
+    pub dispatcher: SyscallDispatcher,
+    pub root: carrick_kernel::kernel::KernelContext,
+    pub zone: Option<SoftZone>,
+    pub custody: SoftRootCustody,
+}
+
+impl<X> SoftRootBoot<X>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    /// Start the root's in-guest zone on its one slot (a bare image without
+    /// an EL1 aperture has none).
+    pub fn start_zone(&mut self) -> Result<(), String> {
+        if self.scope.el1_host_ptr == 0 || self.scope.zone.is_some() {
+            return Ok(());
+        }
+        let zone = SoftZone::start(&mut self.engine, &self.dispatcher, &self.root)?;
+        self.scope.zone = Some(zone);
+        Ok(())
+    }
+
+    /// The booted root's engine.
+    pub fn engine_mut(&mut self) -> &mut SoftAarch64Engine<X> {
+        &mut self.engine
+    }
+
+    /// The booted root's context.
+    pub fn root(&self) -> &carrick_kernel::kernel::KernelContext {
+        &self.root
+    }
+
+    /// The booted root's namespaces.
+    pub fn root_namespaces(&self) -> SoftRootNamespaces {
+        SoftRootNamespaces {
+            net: self.root.task().net_ns().id(),
+            uts: self.root.task().uts_ns().id(),
+            pid: self.root.task().pid_ns_region().map(|r| r.ns_id()),
+        }
+    }
+
+    /// Hand the root to its driver.
+    pub fn into_parts(mut self) -> SoftRootParts<X> {
+        let zone = self.scope.zone.take();
+        SoftRootParts {
+            engine: self.engine,
+            dispatcher: self.dispatcher,
+            root: self.root,
+            zone,
+            custody: SoftRootCustody {
+                _wake_slot: self.wake_slot,
+                _scope: self.scope,
+            },
+        }
+    }
+}
+
+/// Boot one soft A64 root from `config` over `executor`: its PID namespace
+/// and rootfs, the loaded ELF and initial stack, the engine, and the
+/// carrier's EL1 publication (aperture, IPC window, current task, MM portal,
+/// lifecycle, reservation provider and birth source). The root does not run.
+pub fn boot_soft_root<X>(
+    config: &SoftSingleProcessConfig<'_>,
+    executor: X,
+) -> Result<SoftRootBoot<X>, String>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
 {
     let carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
     let topology = carrick_hal::carrier::carrier_topology(&crate::facade::SoftArmCarrier);
@@ -1309,6 +1334,38 @@ where
         publish_file_table(&root_ctx);
     }
 
+    Ok(SoftRootBoot {
+        engine,
+        dispatcher,
+        root: root_ctx,
+        wake_slot,
+        scope: aperture_scope,
+    })
+}
+
+fn run_single_process_inner<X, F, H>(
+    config: &SoftSingleProcessConfig<'_>,
+    executor: X,
+    setup: F,
+    signal_publish_hook: H,
+) -> Result<SoftProcessRun<X>, String>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+    F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
+    H: FnMut(
+        SoftSignalPublishSite,
+        &carrick_kernel::kernel::KernelContext,
+        &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String>,
+{
+    let SoftRootBoot {
+        mut engine,
+        dispatcher,
+        root: root_ctx,
+        wake_slot,
+        scope: mut aperture_scope,
+    } = boot_soft_root(config, executor)?;
     // The dispatcher (and the kernel graph it holds) leaves before the
     // aperture: its file table withdraws its IPC binding from the mapped
     // region, on every path.
@@ -1326,28 +1383,7 @@ where
             pid: root_ctx.task().pid_ns_region().map(|r| r.ns_id()),
         };
         drop(root_ctx);
-        #[cfg(not(target_os = "macos"))]
-        struct ClearSoftSignalPendingOnDrop;
-        #[cfg(not(target_os = "macos"))]
-        impl Drop for ClearSoftSignalPendingOnDrop {
-            fn drop(&mut self) {
-                carrick_signal_linux::clear_proc_pending();
-                carrick_signal_linux::clear_thread_pending();
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _clear_signal_pending = {
-            carrick_signal_linux::clear_proc_pending();
-            carrick_signal_linux::clear_thread_pending();
-            ClearSoftSignalPendingOnDrop
-        };
-        #[cfg(not(target_os = "macos"))]
-        let _pump_wake = {
-            let pump_kick = engine.kick_handle();
-            carrick_hal::signal_pump::bind_pump_wake::<SoftSignalGlue>(Arc::new(move || {
-                carrick_hal::VcpuKick::kick(&pump_kick);
-            }))
-        };
+        let _host_signals = SoftHostSignalScope::bind(&engine);
         let run = zone.and_then(|()| setup(&mut engine)).and_then(|()| {
             drive_single_process_syscalls(
                 &mut engine,
@@ -1381,6 +1417,54 @@ where
         root_namespaces,
         engine,
     })
+}
+
+/// The host-signal scope of one soft run: the process's pending host
+/// signal sets start and end empty, and the signal pump wakes the run by
+/// kicking the root's vCPU. Every soft run driver holds one for the run.
+pub struct SoftHostSignalScope {
+    #[cfg(not(target_os = "macos"))]
+    pump_wake: Option<carrick_hal::signal_pump::PumpWakeBinding>,
+}
+
+impl SoftHostSignalScope {
+    /// Bind the scope to `engine`'s vCPU kick.
+    pub fn bind<X>(engine: &SoftAarch64Engine<X>) -> Self
+    where
+        X: SpawnExecutor + Send + 'static,
+        X::Error: core::fmt::Debug,
+    {
+        #[cfg(not(target_os = "macos"))]
+        {
+            carrick_signal_linux::clear_proc_pending();
+            carrick_signal_linux::clear_thread_pending();
+            let pump_kick = engine.kick_handle();
+            Self {
+                pump_wake: Some(carrick_hal::signal_pump::bind_pump_wake::<SoftSignalGlue>(
+                    Arc::new(move || {
+                        carrick_hal::VcpuKick::kick(&pump_kick);
+                    }),
+                )),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = engine;
+            Self {}
+        }
+    }
+}
+
+impl Drop for SoftHostSignalScope {
+    fn drop(&mut self) {
+        // The pump stops kicking this run before its pending sets clear.
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop(self.pump_wake.take());
+            carrick_signal_linux::clear_proc_pending();
+            carrick_signal_linux::clear_thread_pending();
+        }
+    }
 }
 
 /// Publish the root thread's lifecycle page and control slot on mailbox slot
@@ -1704,83 +1788,23 @@ where
         let pre_ctx = dispatcher
             .capture_one_task_context()
             .map_err(|e| format!("capture KernelContext before run: {e}"))?;
-        if let Some(signum) =
-            default_signal_death(dispatcher, &pre_ctx, self.capabilities.job_control())?
-        {
+        if let Some(end) = soft_root_entry_verdict(
+            engine,
+            dispatcher,
+            &pre_ctx,
+            self.capabilities.job_control(),
+        )? {
             return Ok(SoftEntry::Finished(self.finished(
                 engine,
                 dispatcher,
-                128 + signum,
-                None,
+                128 + end.signum,
+                end.fault,
             )));
         }
-        if let PendingNativeFault::DefaultTermination {
-            signum,
-            si_code,
-            si_addr,
-        } = settle_pending_native_synchronous_fault(pre_ctx.thread().control_slot(), engine)
-            .map_err(|e| format!("settle pending native synchronous fault: {e}"))?
-        {
-            pre_ctx.thread().control_slot().clear_synchronous_fault();
-            let elr = engine
-                .vcpu()
-                .get_reg(carrick_hal::Reg::ElrEl1)
-                .unwrap_or_default();
-            return Ok(SoftEntry::Finished(self.finished(
-                engine,
-                dispatcher,
-                128 + signum,
-                Some(SoftFaultTermination {
-                    signum,
-                    si_code,
-                    fault_addr: si_addr,
-                    elr,
-                    syndrome: 0,
-                }),
-            )));
-        }
-        publish_file_table(&pre_ctx);
-        let tid = pre_ctx.thread().key().tid.raw();
-        let _ = revalidate_current_task(
-            0,
-            El1TaskId::from_linux_tid(tid),
-            pre_ctx.resources().files().id().raw(),
-        );
-
         (self.signal_publish_hook)(SoftSignalPublishSite::PreEntry, &pre_ctx, &mut || {
             publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut self.external_signals)
         })?;
-        if pre_ctx.thread().control_slot().native_signal_owner()
-            && carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty())
-        {
-            let returning = engine
-                .vcpu()
-                .pending_syscall_return()
-                .map_err(|e| format!("pending soft syscall return: {e}"))?
-                .is_some();
-            if returning {
-                // EL1 still owes this syscall's return: the checkpoint cannot
-                // enter here without losing it. The kick that surfaced this
-                // exit was settled with it, so owe the queued signal to the
-                // EL0 boundary the return reaches: the run stops in EL1 on
-                // this kick and the engine absorbs it there (`OwedKick`),
-                // and EL0 takes the kick IRQ into the `hvc #4` boundary,
-                // where the checkpoint enters. Left unowed, a root spinning
-                // at EL0 never surfaces again and the signal is lost (#3368).
-                carrick_hal::VcpuKick::kick(&engine.kick_handle());
-            } else if engine
-                .vcpu()
-                .get_reg(carrick_hal::Reg::Pstate)
-                .map_err(|e| format!("read soft PSTATE: {e}"))?
-                & 0xf
-                == 0
-            {
-                engine
-                    .vcpu_mut()
-                    .enter_native_signal_checkpoint_el0()
-                    .map_err(|e| format!("enter soft native signal checkpoint: {e}"))?;
-            }
-        }
+        soft_native_signal_checkpoint(engine, &pre_ctx)?;
 
         Ok(SoftEntry::Ready(pre_ctx))
     }
@@ -1824,106 +1848,21 @@ where
             Ok(None) => {
                 return Ok(SoftLaneTurn::Continue);
             }
-            Err(
-                err @ TrapError::EL0Fault {
-                    syndrome,
-                    elr,
-                    far,
-                    from_el0_direct,
-                    ..
-                },
-            ) => {
-                // If the native signal owner already settled a published
-                // synchronous fault to default termination and forwarded back
-                // through `Action::Forward`, retire immediately instead of
-                // re-running first-touch resolution or re-publishing.
-                if let Some((signum, si_code, si_addr)) =
-                    take_settled_native_fault_verdict(pre_ctx.thread().control_slot())
-                {
-                    return Ok(SoftLaneTurn::Finished(self.finished(
-                        engine,
-                        dispatcher,
-                        128 + signum,
-                        Some(SoftFaultTermination {
-                            signum,
-                            si_code,
-                            fault_addr: si_addr,
-                            elr,
-                            syndrome,
-                        }),
-                    )));
-                }
-                let access = carrick_aarch64::esr::el0_fault_access(syndrome);
-                let fault_kind = carrick_aarch64::esr::el0_fault_kind(syndrome);
-                let (resolved, _owner_waits) = resolve_host_first_touch_with_owner_wait(
+            Err(err @ TrapError::EL0Fault { .. }) => {
+                return match serve_soft_el0_fault(
                     engine,
                     dispatcher,
                     zone.as_deref_mut()
                         .and_then(|zone| zone.participation.as_mut()),
                     pre_ctx,
                     wake_slot,
-                    far,
-                    access,
-                    fault_kind,
-                )?;
-                if resolved {
-                    return Ok(SoftLaneTurn::Continue);
-                }
-                if let Some((raw_signum, raw_si_code, fault_addr)) =
-                    carrick_aarch64::esr::lower_el0_fault(syndrome, elr, far)
-                {
-                    let (signum, si_code) = classify_synchronous_fault(
-                        &*engine,
-                        dispatcher,
-                        raw_signum,
-                        raw_si_code,
-                        fault_addr,
-                    );
-                    let interrupted_pc = from_el0_direct.then_some(elr);
-                    match deliver_synchronous_fault_to_owner(
-                        engine,
-                        dispatcher,
-                        pre_ctx,
-                        pre_ctx.thread().registry_id(),
-                        signum,
-                        si_code,
-                        fault_addr,
-                        interrupted_pc,
-                    )
-                    .map_err(|e| format!("deliver synchronous fault signal: {e}"))?
-                    {
-                        SynchronousFaultDelivery::Injected => return Ok(SoftLaneTurn::Continue),
-                        SynchronousFaultDelivery::Terminate(term_signum) => {
-                            return Ok(SoftLaneTurn::Finished(self.finished(
-                                engine,
-                                dispatcher,
-                                128 + term_signum,
-                                Some(SoftFaultTermination {
-                                    signum: term_signum,
-                                    si_code,
-                                    fault_addr,
-                                    elr,
-                                    syndrome,
-                                }),
-                            )));
-                        }
-                        SynchronousFaultDelivery::DeliveryFault => {
-                            return Ok(SoftLaneTurn::Finished(self.finished(
-                                engine,
-                                dispatcher,
-                                128 + carrick_abi::LINUX_SIGSEGV,
-                                Some(SoftFaultTermination {
-                                    signum: carrick_abi::LINUX_SIGSEGV,
-                                    si_code,
-                                    fault_addr,
-                                    elr,
-                                    syndrome,
-                                }),
-                            )));
-                        }
-                    }
-                }
-                return Err(format!("engine next_syscall failed: {err}"));
+                    err,
+                )? {
+                    SoftEl0FaultVerdict::Resumed => Ok(SoftLaneTurn::Continue),
+                    SoftEl0FaultVerdict::Terminated(fault) => Ok(SoftLaneTurn::Finished(
+                        self.finished(engine, dispatcher, 128 + fault.signum, Some(fault)),
+                    )),
+                };
             }
             // The in-ring root owner retired the process: its terminal
             // status is the run's result, as on the HVF executor.
@@ -2119,6 +2058,223 @@ where
         }
         Ok(SoftLaneTurn::Continue)
     }
+}
+
+/// A pending default action that ends the soft root's run before an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoftRootEnd {
+    /// The signal whose default action ends the run (status `128 + signum`).
+    pub signum: i32,
+    /// The synchronous fault behind it, when a settled native fault ends it.
+    pub fault: Option<SoftFaultTermination>,
+}
+
+/// The boundary checks before every soft root entry, shared by every soft
+/// A64 driver (#3631 L2b-2): take a pending kernel signal's default action
+/// and a settled native synchronous fault's termination, then publish the
+/// root's file table and revalidate its current-task record.
+pub fn soft_root_entry_verdict<X>(
+    engine: &mut SoftAarch64Engine<X>,
+    dispatcher: &SyscallDispatcher,
+    pre_ctx: &carrick_kernel::kernel::KernelContext,
+    job_control: carrick_guest_arch::carrier_capabilities::JobControl,
+) -> Result<Option<SoftRootEnd>, String>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    if let Some(signum) = default_signal_death(dispatcher, pre_ctx, job_control)? {
+        return Ok(Some(SoftRootEnd {
+            signum,
+            fault: None,
+        }));
+    }
+    if let PendingNativeFault::DefaultTermination {
+        signum,
+        si_code,
+        si_addr,
+    } = settle_pending_native_synchronous_fault(pre_ctx.thread().control_slot(), engine)
+        .map_err(|e| format!("settle pending native synchronous fault: {e}"))?
+    {
+        pre_ctx.thread().control_slot().clear_synchronous_fault();
+        let elr = engine
+            .vcpu()
+            .get_reg(carrick_hal::Reg::ElrEl1)
+            .unwrap_or_default();
+        return Ok(Some(SoftRootEnd {
+            signum,
+            fault: Some(SoftFaultTermination {
+                signum,
+                si_code,
+                fault_addr: si_addr,
+                elr,
+                syndrome: 0,
+            }),
+        }));
+    }
+    publish_file_table(pre_ctx);
+    let tid = pre_ctx.thread().key().tid.raw();
+    let _ = revalidate_current_task(
+        0,
+        El1TaskId::from_linux_tid(tid),
+        pre_ctx.resources().files().id().raw(),
+    );
+
+    Ok(None)
+}
+
+/// After the entry's host signals were published: when the native signal
+/// owner has a queued signal, enter EL1's signal checkpoint, or owe it to the
+/// EL0 boundary a pending syscall return reaches (#3368).
+pub fn soft_native_signal_checkpoint<X>(
+    engine: &mut SoftAarch64Engine<X>,
+    pre_ctx: &carrick_kernel::kernel::KernelContext,
+) -> Result<(), String>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    if pre_ctx.thread().control_slot().native_signal_owner()
+        && carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty())
+    {
+        let returning = engine
+            .vcpu()
+            .pending_syscall_return()
+            .map_err(|e| format!("pending soft syscall return: {e}"))?
+            .is_some();
+        if returning {
+            // EL1 still owes this syscall's return: the checkpoint cannot
+            // enter here without losing it. The kick that surfaced this
+            // exit was settled with it, so owe the queued signal to the
+            // EL0 boundary the return reaches: the run stops in EL1 on
+            // this kick and the engine absorbs it there (`OwedKick`),
+            // and EL0 takes the kick IRQ into the `hvc #4` boundary,
+            // where the checkpoint enters. Left unowed, a root spinning
+            // at EL0 never surfaces again and the signal is lost (#3368).
+            carrick_hal::VcpuKick::kick(&engine.kick_handle());
+        } else if engine
+            .vcpu()
+            .get_reg(carrick_hal::Reg::Pstate)
+            .map_err(|e| format!("read soft PSTATE: {e}"))?
+            & 0xf
+            == 0
+        {
+            engine
+                .vcpu_mut()
+                .enter_native_signal_checkpoint_el0()
+                .map_err(|e| format!("enter soft native signal checkpoint: {e}"))?;
+        }
+    }
+
+    Ok(())
+}
+
+/// What the soft carrier made of one EL0 fault of its root.
+pub enum SoftEl0FaultVerdict {
+    /// First touch resolved it, or the owner took a signal for it: the root
+    /// enters again.
+    Resumed,
+    /// The fault ends the run with Linux default signal death.
+    Terminated(SoftFaultTermination),
+}
+
+/// Serve the root's EL0 fault `err` (a [`TrapError::EL0Fault`]) the one way
+/// every soft A64 driver does (#3631 L2b-2): a settled native default
+/// termination retires the run; first touch resolves it under the root's
+/// executor `participation`; otherwise the lowered signal goes to the
+/// owner, who injects it or terminates. Any other error is the caller's.
+pub fn serve_soft_el0_fault<X>(
+    engine: &mut SoftAarch64Engine<X>,
+    dispatcher: &mut SyscallDispatcher,
+    participation: Option<&mut MmExecutorParticipation>,
+    pre_ctx: &carrick_kernel::kernel::KernelContext,
+    wake_slot: &SingleCarrierHandbackWait,
+    err: TrapError,
+) -> Result<SoftEl0FaultVerdict, String>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    let TrapError::EL0Fault {
+        syndrome,
+        elr,
+        far,
+        from_el0_direct,
+        ..
+    } = err
+    else {
+        return Err(format!("engine next_syscall failed: {err}"));
+    };
+    // If the native signal owner already settled a published
+    // synchronous fault to default termination and forwarded back
+    // through `Action::Forward`, retire immediately instead of
+    // re-running first-touch resolution or re-publishing.
+    if let Some((signum, si_code, si_addr)) =
+        take_settled_native_fault_verdict(pre_ctx.thread().control_slot())
+    {
+        return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
+            signum,
+            si_code,
+            fault_addr: si_addr,
+            elr,
+            syndrome,
+        }));
+    }
+    let access = carrick_aarch64::esr::el0_fault_access(syndrome);
+    let fault_kind = carrick_aarch64::esr::el0_fault_kind(syndrome);
+    let (resolved, _owner_waits) = resolve_host_first_touch_with_owner_wait(
+        engine,
+        dispatcher,
+        participation,
+        pre_ctx,
+        wake_slot,
+        far,
+        access,
+        fault_kind,
+    )?;
+    if resolved {
+        return Ok(SoftEl0FaultVerdict::Resumed);
+    }
+    if let Some((raw_signum, raw_si_code, fault_addr)) =
+        carrick_aarch64::esr::lower_el0_fault(syndrome, elr, far)
+    {
+        let (signum, si_code) =
+            classify_synchronous_fault(&*engine, dispatcher, raw_signum, raw_si_code, fault_addr);
+        let interrupted_pc = from_el0_direct.then_some(elr);
+        match deliver_synchronous_fault_to_owner(
+            engine,
+            dispatcher,
+            pre_ctx,
+            pre_ctx.thread().registry_id(),
+            signum,
+            si_code,
+            fault_addr,
+            interrupted_pc,
+        )
+        .map_err(|e| format!("deliver synchronous fault signal: {e}"))?
+        {
+            SynchronousFaultDelivery::Injected => return Ok(SoftEl0FaultVerdict::Resumed),
+            SynchronousFaultDelivery::Terminate(term_signum) => {
+                return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
+                    signum: term_signum,
+                    si_code,
+                    fault_addr,
+                    elr,
+                    syndrome,
+                }));
+            }
+            SynchronousFaultDelivery::DeliveryFault => {
+                return Ok(SoftEl0FaultVerdict::Terminated(SoftFaultTermination {
+                    signum: carrick_abi::LINUX_SIGSEGV,
+                    si_code,
+                    fault_addr,
+                    elr,
+                    syndrome,
+                }));
+            }
+        }
+    }
+    Err(format!("engine next_syscall failed: {err}"))
 }
 
 /// The errno the soft carrier's capability profile refuses the stopped
