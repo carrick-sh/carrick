@@ -1333,45 +1333,56 @@ pub fn run_soft_a64_root(
         .ok_or_else(|| "the soft A64 seat never returned its carrier".to_owned())?;
     let engine = retained.insert(engine);
     drop(root_thread);
+    // The run's summary samples the root's memory (its VMA snapshot reads
+    // the delegated root's program break) while the root's address space
+    // is still published, as the single-process loop samples it before its
+    // zone closes. After `close` the space entry is retired and the
+    // delegated root answers `Stale` (run 48265247928: every hello run died
+    // on "refused a program break observation: Refused(Stale)").
+    let summary = completion.and_then(|terminal| {
+        let (host, _, report) = shared;
+        let SharedForwardHost {
+            dispatcher: host_dispatcher,
+            reporter,
+            ..
+        } = host;
+        drop(host_dispatcher);
+        let report = Arc::try_unwrap(report)
+            .map_err(|_| "the soft A64 run report outlived its pool".to_owned())?
+            .into_inner()
+            .map_err(|_| "soft A64 run report poisoned".to_owned())?;
+        let reporter = Arc::try_unwrap(reporter)
+            .map_err(|_| "the soft A64 reporter outlived its pool".to_owned())?;
+        let mut dispatcher = dispatcher
+            .lock()
+            .map_err(|_| "soft A64 dispatcher poisoned".to_owned())?;
+        let exit_code = match terminal {
+            GuestTerminal::Exited(status) => status.code(),
+            GuestTerminal::Signaled(signal) => signal.shell_status(),
+        };
+        let census = report.reply_census;
+        Ok(finish_single_process_summary(
+            engine,
+            &mut dispatcher,
+            &kernel,
+            reporter,
+            &report.refused_by_runner,
+            exit_code,
+            census.total(),
+            census,
+            report.terminating_fault,
+        ))
+    });
     // The root's executor leaves its slot, and its space retires, before
     // the kernel graph does.
     let closed = zone.map_or(Ok(()), |mut zone| zone.close());
     drop(root);
-    let terminal = completion?;
+    let summary = summary?;
     closed?;
-    let (host, _, report) = shared;
-    let SharedForwardHost {
-        dispatcher: host_dispatcher,
-        reporter,
-        ..
-    } = host;
-    drop(host_dispatcher);
-    let report = Arc::try_unwrap(report)
-        .map_err(|_| "the soft A64 run report outlived its pool".to_owned())?
-        .into_inner()
-        .map_err(|_| "soft A64 run report poisoned".to_owned())?;
-    let reporter = Arc::try_unwrap(reporter)
-        .map_err(|_| "the soft A64 reporter outlived its pool".to_owned())?;
-    let mut dispatcher = Arc::try_unwrap(dispatcher)
+    let dispatcher = Arc::try_unwrap(dispatcher)
         .map_err(|_| "the soft A64 dispatcher outlived its pool".to_owned())?
         .into_inner()
         .map_err(|_| "soft A64 dispatcher poisoned".to_owned())?;
-    let exit_code = match terminal {
-        GuestTerminal::Exited(status) => status.code(),
-        GuestTerminal::Signaled(signal) => signal.shell_status(),
-    };
-    let census = report.reply_census;
-    let summary = finish_single_process_summary(
-        engine,
-        &mut dispatcher,
-        &kernel,
-        reporter,
-        &report.refused_by_runner,
-        exit_code,
-        census.total(),
-        census,
-        report.terminating_fault,
-    );
     // The dispatcher (and the kernel graph it holds) leaves before the
     // aperture: its file table withdraws its IPC binding from the region.
     drop(dispatcher);
