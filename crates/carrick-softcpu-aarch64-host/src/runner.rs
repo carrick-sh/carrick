@@ -336,7 +336,8 @@ impl StoppedSlotBackend for SoftStoppedSlot {
 }
 
 impl SoftZone {
-    fn start<X>(
+    /// Start the zone for the booted `root` on `engine`'s one slot.
+    pub fn start<X>(
         engine: &mut SoftAarch64Engine<X>,
         dispatcher: &SyscallDispatcher,
         root: &carrick_kernel::kernel::KernelContext,
@@ -1003,13 +1004,23 @@ where
     scope: El1ApertureScope,
 }
 
+/// Who publishes the booted root's first image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftRootTaskState {
+    /// The boot does: the single-process loop runs the root directly.
+    PublishAtBoot,
+    /// The root's pool scheduler does (`publish_initial_task_state_gated`),
+    /// after the boot.
+    PublishedByPool,
+}
+
 /// The booted carrier's custody once its root's engine, dispatcher and zone
 /// went to whoever drives the root: the aperture, the root's lifecycle
 /// mappings and the carrier lease. Drop it after the zone closed and the
 /// dispatcher left, as the single-process loop does.
 pub struct SoftRootCustody {
     _wake_slot: Arc<SingleCarrierHandbackWait>,
-    _scope: El1ApertureScope,
+    scope: El1ApertureScope,
 }
 
 /// The parts of a [`SoftRootBoot`] a pool driver takes.
@@ -1023,6 +1034,15 @@ where
     pub root: carrick_kernel::kernel::KernelContext,
     pub zone: Option<SoftZone>,
     pub custody: SoftRootCustody,
+}
+
+impl SoftRootCustody {
+    /// Whether the carrier published an EL1 aperture (then the root runs
+    /// in a zone).
+    #[must_use]
+    pub fn has_aperture(&self) -> bool {
+        self.scope.el1_host_ptr != 0
+    }
 }
 
 impl<X> SoftRootBoot<X>
@@ -1070,7 +1090,7 @@ where
             zone,
             custody: SoftRootCustody {
                 _wake_slot: self.wake_slot,
-                _scope: self.scope,
+                scope: self.scope,
             },
         }
     }
@@ -1083,6 +1103,7 @@ where
 pub fn boot_soft_root<X>(
     config: &SoftSingleProcessConfig<'_>,
     executor: X,
+    task_state: SoftRootTaskState,
 ) -> Result<SoftRootBoot<X>, String>
 where
     X: SpawnExecutor + Send + 'static,
@@ -1245,6 +1266,13 @@ where
             root_ctx.thread().execution_state().generation()
         {
             SnapshotGeneration::from_raw(existing.raw())
+        } else if task_state == SoftRootTaskState::PublishedByPool {
+            // The pool's scheduler publishes the root's first image, gated,
+            // as every carrier pool does; a first image is always the
+            // initial generation.
+            SnapshotGeneration::from_raw(
+                carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL.raw(),
+            )
         } else {
             let generation = root_ctx
                 .thread()
@@ -1365,7 +1393,7 @@ where
         root: root_ctx,
         wake_slot,
         scope: mut aperture_scope,
-    } = boot_soft_root(config, executor)?;
+    } = boot_soft_root(config, executor, SoftRootTaskState::PublishAtBoot)?;
     // The dispatcher (and the kernel graph it holds) leaves before the
     // aperture: its file table withdraws its IPC binding from the mapped
     // region, on every path.
@@ -1549,16 +1577,18 @@ where
     })
 }
 
-struct SingleProcessSummary {
-    exit_code: i32,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    syscalls_dispatched: u64,
-    reply_census: Hvc2ReplyCensus,
-    terminating_fault: Option<SoftFaultTermination>,
-    counted_enosys: Vec<(u64, &'static str, u64)>,
-    vmas: Vec<VmaSummary>,
-    frame_inventory: FrameInventorySnapshot,
+/// A finished soft run's summary, sampled the one way every soft A64
+/// driver samples it ([`finish_single_process_summary`]).
+pub struct SingleProcessSummary {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub syscalls_dispatched: u64,
+    pub reply_census: Hvc2ReplyCensus,
+    pub terminating_fault: Option<SoftFaultTermination>,
+    pub counted_enosys: Vec<(u64, &'static str, u64)>,
+    pub vmas: Vec<VmaSummary>,
+    pub frame_inventory: FrameInventorySnapshot,
 }
 
 fn drive_single_process_syscalls<X, H>(
@@ -2402,7 +2432,8 @@ fn default_signal_death(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_single_process_summary<X>(
+#[allow(clippy::too_many_arguments, reason = "one finished run's whole record")]
+pub fn finish_single_process_summary<X>(
     engine: &SoftAarch64Engine<X>,
     dispatcher: &mut SyscallDispatcher,
     kernel: &Kernel,
@@ -2471,6 +2502,43 @@ mod tests {
             carrick_signal_linux::clear_proc_pending();
             carrick_signal_linux::clear_thread_pending();
         }
+    }
+
+    /// #3631 L2b-2: the soft dispatcher's timer bridge is the one every
+    /// product carrier hands its dispatchers, so a POSIX timer the kernel
+    /// creates gets an id and arms, as on KVM and soft x86. On main the soft
+    /// carrier handed `RefusingSoftTimerBridge`, whose `timer_create`
+    /// answered -1 and whose arm answered `None`.
+    #[test]
+    fn soft_bridges_create_and_arm_a_posix_timer() {
+        let _guard = SOFT_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let timers = soft_bridges().timers;
+        let id = timers.posix_create_with_target_and_value(
+            i32::try_from(carrick_abi::LINUX_CLOCK_MONOTONIC).expect("clock id"),
+            carrick_abi::LINUX_SIGALRM,
+            None,
+            0x5a5a_0000_0001,
+        );
+        assert!(id >= 0, "the soft timer bridge refused timer_create: {id}");
+        let armed = timers.posix_arm(
+            id,
+            carrick_hal::TimerSpecNs {
+                value: 3_600_000_000_000,
+                interval: 0,
+            },
+        );
+        let remaining = timers.posix_remaining(id);
+        assert!(timers.posix_delete(id), "delete the soft timer {id}");
+        assert!(
+            armed.is_some(),
+            "the soft timer bridge refused to arm timer {id}"
+        );
+        assert!(
+            remaining.is_some_and(|spec| spec.value > 0),
+            "the armed soft timer {id} has no remaining time: {remaining:?}"
+        );
     }
 
     #[test]
