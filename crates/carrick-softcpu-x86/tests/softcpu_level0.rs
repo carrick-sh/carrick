@@ -6677,3 +6677,351 @@ impl TestSoftMmuMemory {
         &mut self.extents
     }
 }
+
+// ---------------------------------------------------------------------------
+// #3863: direct branches and `PUSH`/`POP r64` stay inside translated code.
+// The counters are the production ones the block loop keeps: a direct branch
+// that reaches the Rust resolver, or a push that reaches the complex-step
+// helper, is counted there.
+// ---------------------------------------------------------------------------
+
+/// SDM Vol. 2A, Jcc: the condition named by the low opcode nibble.
+fn jcc_condition_holds(nibble: u8, rflags: u64) -> bool {
+    let (cf, pf, zf, sf, of) = (
+        rflags & 1 != 0,
+        rflags & 4 != 0,
+        rflags & 0x40 != 0,
+        rflags & 0x80 != 0,
+        rflags & 0x800 != 0,
+    );
+    let base = match nibble >> 1 {
+        0 => of,
+        1 => cf,
+        2 => zf,
+        3 => cf || zf,
+        4 => sf,
+        5 => pf,
+        6 => sf != of,
+        _ => zf || sf != of,
+    };
+    base != (nibble & 1 != 0)
+}
+
+#[test]
+fn direct_jcc_and_jmp_resolve_inside_translated_code() {
+    // Every condition code, short and near encodings, over all 32 settings of
+    // CF, PF, ZF, SF and OF.
+    for nibble in 0u8..16 {
+        for near in [false, true] {
+            let (snippet, len, disp): (Vec<u8>, u64, u64) = if near {
+                // jcc rel32 with a displacement that needs all four bytes
+                let d = 0x0001_2345u32;
+                let mut s = vec![0x0f, 0x80 | nibble];
+                s.extend_from_slice(&d.to_le_bytes());
+                (s, 6, u64::from(d))
+            } else {
+                (vec![0x70 | nibble, 0x35], 2, 0x35)
+            };
+            for combo in 0u64..32 {
+                let flags = 2
+                    | (combo & 1)
+                    | ((combo >> 1) & 1) << 2
+                    | ((combo >> 2) & 1) << 6
+                    | ((combo >> 3) & 1) << 7
+                    | ((combo >> 4) & 1) << 11;
+                let (mut cpu, mut mem, va) = setup_snippet(&snippet);
+                cpu.context_mut().rflags = flags;
+                let (taken, fallthrough) = (va + len + disp, va + len);
+                let want = if jcc_condition_holds(nibble, flags) {
+                    taken
+                } else {
+                    fallthrough
+                };
+                assert_ne!(taken, fallthrough);
+                step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip: want });
+                assert_eq!(
+                    cpu.context().rip,
+                    want,
+                    "jcc {nibble:#x} near={near} flags={flags:#x}"
+                );
+                assert_eq!(
+                    cpu.context().rflags & 0x8d5,
+                    flags & 0x8d5,
+                    "a branch leaves the arithmetic flags alone"
+                );
+                assert_eq!(
+                    cpu.cflow_resolution_count(),
+                    0,
+                    "jcc {nibble:#x} near={near} left translated code for the resolver"
+                );
+            }
+        }
+    }
+    // jmp rel8 and jmp rel32.
+    for (snippet, len, disp) in [
+        (vec![0xeb, 0x35], 2u64, 0x35u64),
+        (vec![0xe9, 0x45, 0x23, 0x01, 0x00], 5, 0x0001_2345),
+    ] {
+        let (mut cpu, mut mem, va) = setup_snippet(&snippet);
+        let want = va + len + disp;
+        step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip: want });
+        assert_eq!(cpu.context().rip, want);
+        assert_eq!(cpu.cflow_resolution_count(), 0);
+    }
+}
+
+#[test]
+fn chained_direct_branch_loop_never_reaches_the_resolver() {
+    // dec rcx; jnz -5 (back to dec); jmp self
+    let snippet = [0x48, 0xff, 0xc9, 0x75, 0xfb, 0xeb, 0xfe];
+    let (mut cpu, mut mem, va) = setup_snippet(&snippet);
+    cpu.context_mut().gpr[reg::RCX] = 1000;
+    for _ in 0..999 {
+        step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip: va });
+    }
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 5 },
+    );
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 5 },
+    );
+    assert_eq!(cpu.context().gpr[reg::RCX], 0);
+    assert_eq!(cpu.cflow_resolution_count(), 0);
+    assert_eq!(cpu.translation_count(), 2);
+    // The loop's back edge is plain control flow: its successor is linked.
+    assert!(
+        cpu.linked_entry_count() >= 990,
+        "{}",
+        cpu.linked_entry_count()
+    );
+}
+
+#[test]
+fn branches_that_need_the_resolver_still_reach_it() {
+    // jrcxz reads RCX, loop writes it, call and ret touch the stack, and an
+    // indirect jump reads a register: one resolution each.
+    for (snippet, rcx, want_off, want_rcx) in [
+        (&[0xe3, 0x35][..], 0u64, 2 + 0x35u64, 0u64),
+        (&[0xe3, 0x35][..], 0x1_0000_0000, 2, 0x1_0000_0000),
+        (&[0xe2, 0x35][..], 2, 2 + 0x35, 1),
+        (&[0xe2, 0x35][..], 1, 2, 0),
+    ] {
+        let (mut cpu, mut mem, va) = setup_snippet(snippet);
+        cpu.context_mut().gpr[reg::RCX] = rcx;
+        step_ok(
+            &mut cpu,
+            &mut mem,
+            SoftCpuExit::Continue {
+                next_rip: va + want_off,
+            },
+        );
+        assert_eq!(cpu.context().gpr[reg::RCX], want_rcx);
+        assert_eq!(cpu.cflow_resolution_count(), 1);
+    }
+    // call +0x35; then ret at the target is not mapped, so only the call runs.
+    let (mut cpu, mut mem, va) = setup_snippet(&[0xe8, 0x35, 0, 0, 0]);
+    let rsp = cpu.context().gpr[reg::RSP];
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue {
+            next_rip: va + 5 + 0x35,
+        },
+    );
+    assert_eq!(cpu.context().gpr[reg::RSP], rsp - 8);
+    assert_eq!(
+        mem.read_direct(rsp - 8, 8).unwrap(),
+        (va + 5).to_le_bytes().to_vec()
+    );
+    assert_eq!(cpu.cflow_resolution_count(), 1);
+    // jmp rax
+    let (mut cpu, mut mem, va) = setup_snippet(&[0xff, 0xe0]);
+    cpu.context_mut().gpr[reg::RAX] = va + 0x77;
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue {
+            next_rip: va + 0x77,
+        },
+    );
+    assert_eq!(cpu.cflow_resolution_count(), 1);
+}
+
+#[test]
+fn direct_branch_to_a_non_canonical_target_faults_through_the_resolver() {
+    // The last user page: a short branch from its end leaves the canonical
+    // lower half. `#GP(0)` names the branch and nothing moves.
+    let page = 0x0000_7fff_ffff_f000u64;
+    for (bytes, flags) in [
+        (&[0xeb, 0x7f][..], 2u64),        // jmp
+        (&[0x74, 0x7f][..], 2 | 0x40u64), // je, taken
+    ] {
+        let va = page + 0xff0;
+        let mut mem = TestSoftMmuMemory::new();
+        mem.map_range(page, 4096, PagePerms::USER_RX);
+        mem.write_direct(va, bytes);
+        let mut cpu = SoftCpu::new(mem.extents()).expect("SoftCpu");
+        cpu.context_mut().rip = va;
+        cpu.context_mut().rflags = flags;
+        assert_eq!(va + 2 + 0x7f, 0x0000_8000_0000_0071);
+        step_ok(&mut cpu, &mut mem, gp(va));
+        assert_eq!(cpu.context().rip, va);
+        assert_eq!(cpu.cflow_resolution_count(), 1);
+    }
+}
+
+const STACK_OP_VALUES: [(usize, u64); 5] = [
+    (reg::RAX, 0x8123_4567_89ab_cdef),
+    (reg::RBP, 0xfedc_ba98_7654_3210),
+    (reg::R12, 0x0f1e_2d3c_4b5a_6978),
+    (reg::R14, 0xa5a5_0000_ffff_5a5a),
+    (reg::R15, 0x7fff_ffff_8000_0001),
+];
+
+#[test]
+fn push_pop_r64_run_inside_translated_code() {
+    // push rax; push rbp; push r12; push r14; push r15;
+    // pop rbx; pop rsi; pop r13; pop r14; pop r15; jmp self
+    let snippet = [
+        0x50, 0x55, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x5b, 0x5e, 0x41, 0x5d, 0x41, 0x5e, 0x41,
+        0x5f, 0xeb, 0xfe,
+    ];
+    let (mut cpu, mut mem, va) = setup_snippet(&snippet);
+    let rsp = cpu.context().gpr[reg::RSP];
+    for (index, value) in STACK_OP_VALUES {
+        cpu.context_mut().gpr[index] = value;
+    }
+    // PUSH and POP change no flag: CF, PF, AF, ZF, SF and OF all set going in.
+    let flags = 2 | 0x8d5;
+    cpu.context_mut().rflags = flags;
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 16 },
+    );
+    let ctx = cpu.context();
+    assert_eq!(ctx.gpr[reg::RSP], rsp, "five pushes and five pops");
+    // Popped in reverse: rbx <- r15, rsi <- r14, r13 <- r12, r14 <- rbp, r15 <- rax.
+    assert_eq!(ctx.gpr[reg::RBX], STACK_OP_VALUES[4].1);
+    assert_eq!(ctx.gpr[reg::RSI], STACK_OP_VALUES[3].1);
+    assert_eq!(ctx.gpr[reg::R13], STACK_OP_VALUES[2].1);
+    assert_eq!(ctx.gpr[reg::R14], STACK_OP_VALUES[1].1);
+    assert_eq!(ctx.gpr[reg::R15], STACK_OP_VALUES[0].1);
+    assert_eq!(ctx.gpr[reg::RAX], STACK_OP_VALUES[0].1);
+    assert_eq!(ctx.gpr[reg::RBP], STACK_OP_VALUES[1].1);
+    assert_eq!(ctx.gpr[reg::R12], STACK_OP_VALUES[2].1);
+    assert_eq!(ctx.rflags & 0x8d5, 0x8d5);
+    // Each push stored its value 8 bytes below the one before.
+    for (slot, (_, value)) in STACK_OP_VALUES.iter().enumerate() {
+        assert_eq!(
+            mem.read_direct(rsp - 8 * (slot as u64 + 1), 8).unwrap(),
+            value.to_le_bytes().to_vec(),
+            "push #{slot}"
+        );
+    }
+    assert_eq!(
+        cpu.complex_step_count(),
+        0,
+        "a push or pop left translated code for the helper"
+    );
+}
+
+#[test]
+fn push_pop_forms_kept_on_the_helper_still_reach_it() {
+    // push rsp stores the old RSP; pop rsp loads without the increment;
+    // push ax moves RSP by two. One helper step each.
+    let (mut cpu, mut mem, va) = setup_snippet(&[0x54, 0xeb, 0xfe]);
+    let rsp = cpu.context().gpr[reg::RSP];
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 1 },
+    );
+    assert_eq!(cpu.context().gpr[reg::RSP], rsp - 8);
+    assert_eq!(
+        mem.read_direct(rsp - 8, 8).unwrap(),
+        rsp.to_le_bytes().to_vec()
+    );
+    assert_eq!(cpu.complex_step_count(), 1);
+
+    let (mut cpu, mut mem, va) = setup_snippet(&[0x5c, 0xeb, 0xfe]);
+    let rsp = cpu.context().gpr[reg::RSP];
+    let loaded = 0x0000_1234_8765_4320u64;
+    mem.write_direct(rsp, &loaded.to_le_bytes());
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 1 },
+    );
+    assert_eq!(cpu.context().gpr[reg::RSP], loaded);
+    assert_eq!(cpu.complex_step_count(), 1);
+
+    let (mut cpu, mut mem, va) = setup_snippet(&[0x66, 0x50, 0xeb, 0xfe]);
+    let rsp = cpu.context().gpr[reg::RSP];
+    cpu.context_mut().gpr[reg::RAX] = 0xffff_ffff_ffff_8a5b;
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 2 },
+    );
+    assert_eq!(cpu.context().gpr[reg::RSP], rsp - 2);
+    assert_eq!(mem.read_direct(rsp - 2, 2).unwrap(), vec![0x5b, 0x8a]);
+    assert_eq!(cpu.complex_step_count(), 1);
+}
+
+#[test]
+fn inline_push_pop_fault_before_moving_rsp_or_the_register() {
+    let stack_va = 0x0080_0000u64;
+    // push rax onto an unmapped page: #PF(write, user) at rsp - 8.
+    let (mut cpu, mut mem, va) = setup_snippet(&[0x50, 0xeb, 0xfe]);
+    cpu.context_mut().gpr[reg::RSP] = stack_va;
+    cpu.context_mut().gpr[reg::RAX] = STACK_OP_VALUES[0].1;
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        pf(va, PF_ERR_WRITE | PF_ERR_USER, stack_va - 8),
+    );
+    assert_eq!(
+        cpu.context().gpr[reg::RSP],
+        stack_va,
+        "RSP moved before the fault"
+    );
+    assert_eq!(cpu.context().rip, va);
+
+    // pop rbx from an unmapped page: #PF(read, user) at rsp.
+    let (mut cpu, mut mem, va) = setup_snippet(&[0x5b, 0xeb, 0xfe]);
+    let unmapped = stack_va + 8192;
+    cpu.context_mut().gpr[reg::RSP] = unmapped;
+    cpu.context_mut().gpr[reg::RBX] = STACK_OP_VALUES[1].1;
+    step_ok(&mut cpu, &mut mem, pf(va, PF_ERR_USER, unmapped));
+    assert_eq!(
+        cpu.context().gpr[reg::RSP],
+        unmapped,
+        "RSP moved before the fault"
+    );
+    assert_eq!(cpu.context().gpr[reg::RBX], STACK_OP_VALUES[1].1);
+    assert_eq!(cpu.complex_step_count(), 0);
+
+    // A push whose eight bytes straddle two pages lands whole, and the pop
+    // reads it back across the same boundary.
+    let (mut cpu, mut mem, va) = setup_snippet(&[0x50, 0x5b, 0xeb, 0xfe]);
+    let rsp = stack_va + 4096 + 3;
+    cpu.context_mut().gpr[reg::RSP] = rsp;
+    cpu.context_mut().gpr[reg::RAX] = STACK_OP_VALUES[0].1;
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 2 },
+    );
+    assert_eq!(
+        mem.read_direct(rsp - 8, 8).unwrap(),
+        STACK_OP_VALUES[0].1.to_le_bytes().to_vec()
+    );
+    assert_eq!(cpu.context().gpr[reg::RBX], STACK_OP_VALUES[0].1);
+    assert_eq!(cpu.context().gpr[reg::RSP], rsp);
+    assert_eq!(cpu.complex_step_count(), 0);
+}
