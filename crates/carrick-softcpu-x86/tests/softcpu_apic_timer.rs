@@ -3312,6 +3312,63 @@ fn an_interrupt_latched_after_the_look_is_taken_after_one_block() {
     assert_eq!(machine.context().gpr[reg::RCX], 8 + stride + 1);
 }
 
+/// An interrupt latched by another thread reaches a hot chained loop whose
+/// launch has a budget it would never spend (2^40 blocks). The loop is
+/// already running inside translated code when the vector is latched; the
+/// launch ends with the vector still in `IRR`, long before its budget, and
+/// the next launch runs the handler. The guard predicate only bounds a
+/// failing run: it reports a host kick after ten seconds, which a passing
+/// run never reaches (the launch must end with the guard still clear).
+#[test]
+fn an_interrupt_from_another_thread_ends_a_hot_chained_launch() {
+    const BUDGET: u64 = 1 << 40;
+    let (mut machine, _) = warmed_spinning_machine();
+    let node = machine.apic_node();
+    let injector = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        assert!(node.inject_interrupt(CHAIN_VECTOR));
+    });
+    let started = std::time::Instant::now();
+    let guard_fired = std::cell::Cell::new(false);
+    let guard = || {
+        let fired = started.elapsed() > Duration::from_secs(10);
+        if fired {
+            guard_fired.set(true);
+        }
+        fired
+    };
+    let launch = machine
+        .running()
+        .run_chain(BUDGET, &guard, |_, _| {})
+        .unwrap();
+    injector.join().unwrap();
+    assert!(
+        !guard_fired.get(),
+        "the chain ran until the guard, not until the interrupt: {launch:?}"
+    );
+    assert_eq!(launch.exit, None);
+    assert!(launch.blocks < BUDGET);
+    assert!(machine.context().lapic().irr_bit(CHAIN_VECTOR));
+    // The loop was running chained, not waiting at the dispatcher.
+    assert!(
+        machine.cpu().chained_block_count() * 2 > launch.blocks,
+        "{} chained of {} blocks",
+        machine.cpu().chained_block_count(),
+        launch.blocks
+    );
+    let rcx = machine.context().gpr[reg::RCX];
+    assert_eq!(rcx, 8 + launch.blocks);
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert!(
+        matches!(launch.exit, Some(SoftMachineExit::IoOut { port: 0x81, .. })),
+        "the handler runs next: {launch:?}"
+    );
+    assert_eq!(machine.context().gpr[reg::RCX], rcx);
+}
+
 /// Translated code never holds more retired blocks back from the shared
 /// clock than one fold: its fuel ends at the next publication. The floor is
 /// sampled every time the launch returns to the dispatcher; it never runs
@@ -3479,4 +3536,69 @@ fn an_integer_block_does_not_chain_into_a_vector_block() {
     );
     // `B -> A` is not linked either; nothing here chains.
     assert_eq!(machine.cpu().chained_block_count(), 0);
+}
+
+/// A launch whose last block reads the counter still ends in that block.
+/// `A` (`inc rcx; jmp B`) chains into `B`, which reads the local APIC ID
+/// (an xAPIC access folds the launch's chained blocks into the retired
+/// count before the read) and then executes `out 0x80, al`; `C` jumps back.
+/// From the second pass on `B` is reached through a link word, and its
+/// `out` must still be the launch's exit, with every block counted.
+///
+/// Red before the fix: the fold left the launch with no chained block still
+/// to count, the dispatcher took that for "no link was followed" and
+/// resolved the exit against `A`. The `out` was never emulated (in the
+/// guest kernel: the `WRMSR IA32_TSC_DEADLINE` after the LVT write, so an
+/// armed `ITIMER_REAL` never fired).
+#[test]
+fn a_chained_block_that_folds_the_counter_keeps_its_own_exit() {
+    #[rustfmt::skip]
+    let code = [
+        // A:
+        0x48, 0xff, 0xc1,   // inc rcx
+        0xeb, 0x00,         // jmp B
+        // B (offset 5):
+        0x8b, 0x46, 0x20,   // mov eax, [rsi + 0x20] (LAPIC ID)
+        0xe6, 0x80,         // out 0x80, al
+        // C (offset 10):
+        0xeb, 0xf4,         // jmp A
+    ];
+    for jit in [true, false] {
+        let (mut machine, _, _) = setup_apic_machine(5, &code);
+        machine.cpu_mut().set_jit_chaining(jit);
+        machine.context_mut().gpr[reg::RSI] = LAPIC_DEFAULT_PHYS_BASE;
+        let mut retired = 0u64;
+        for pass in 1..=4u64 {
+            machine.context_mut().gpr[reg::RAX] = 0xffff_ffff_0000_0000 | pass;
+            let launch = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            assert!(
+                matches!(launch.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })),
+                "jit={jit} pass {pass}: the launch must end in `out`: {launch:?}"
+            );
+            // `[A, B]` the first time, `[C, A, B]` after.
+            assert_eq!(
+                launch.blocks,
+                if pass == 1 { 2 } else { 3 },
+                "jit={jit} pass {pass}"
+            );
+            assert_eq!(launch.last_rip, CODE_VA + 5, "jit={jit} pass {pass}");
+            retired += launch.blocks;
+            let ctx = machine.context();
+            assert_eq!(ctx.gpr[reg::RCX], pass, "jit={jit} pass {pass}");
+            assert_eq!(ctx.gpr[reg::RAX], 5 << 24, "jit={jit} pass {pass}");
+            assert_eq!(ctx.rip, CODE_VA + 10, "jit={jit} pass {pass}");
+        }
+        let cpu = machine.cpu();
+        assert_eq!(cpu.dispatch_count() + cpu.chained_block_count(), retired);
+        if jit {
+            // Pass 2 reaches `B` through `A -> B`; passes 3 and 4 also `A`
+            // through `C -> A`.
+            assert_eq!(cpu.chained_block_count(), 1 + 2 + 2);
+        } else {
+            assert_eq!(cpu.chained_block_count(), 0);
+        }
+    }
 }
