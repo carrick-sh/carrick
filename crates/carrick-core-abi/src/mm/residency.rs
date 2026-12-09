@@ -102,14 +102,23 @@ pub struct FrameGrantResidencyRecord {
     inventory_revision: AtomicU64,
     committed: [AtomicU64; 8],
     transfer_pins: AtomicU64,
+    /// Not this row's: one word of its segment's [`SegmentIndex`], which is
+    /// striped across the segment's records so the index costs no bytes
+    /// beyond the frozen 192-byte record.
+    index: AtomicU64,
+    /// Not this row's either: in record `c`, the number of live rows of
+    /// size class `c` its segment holds ([`SegmentIndex`]).
+    class_rows: AtomicU64,
     // Keep the existing 192-byte wire record fully initialized. This occupies
     // the former tail padding without moving any published field.
-    _reserved: [u64; 6],
+    _reserved: [u64; 4],
 }
 
 impl FrameGrantResidencyRecord {
     pub const COMMITTED_OFFSET: usize = core::mem::offset_of!(Self, committed);
     pub const TRANSFER_PINS_OFFSET: usize = core::mem::offset_of!(Self, transfer_pins);
+    const INDEX_OFFSET: usize = core::mem::offset_of!(Self, index);
+    const CLASS_ROWS_OFFSET: usize = core::mem::offset_of!(Self, class_rows);
     pub const fn new() -> Self {
         Self {
             state: AtomicU64::new(GRANT_EMPTY),
@@ -123,7 +132,9 @@ impl FrameGrantResidencyRecord {
             inventory_revision: AtomicU64::new(0),
             committed: [const { AtomicU64::new(0) }; 8],
             transfer_pins: AtomicU64::new(TRANSFER_PIN_RETIRED),
-            _reserved: [0; 6],
+            index: AtomicU64::new(0),
+            class_rows: AtomicU64::new(0),
+            _reserved: [0; 4],
         }
     }
 
@@ -386,6 +397,115 @@ impl ResidencySegment {
                 dirty.add(index).write(Self::initial_dirty());
             }
         }
+    }
+}
+
+/// The probe chain a row hashes to: its MM, its size class (the smallest
+/// power-of-two page count holding it) and its bucket in that class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ChainKey {
+    mm_key: u64,
+    bucket: u64,
+    class: u32,
+}
+
+impl ChainKey {
+    fn of_row(mm_key: u64, semantic_base: u64, len: u64) -> Self {
+        let class = (len / GRANT_PAGE_SIZE).next_power_of_two().trailing_zeros();
+        Self {
+            mm_key,
+            bucket: semantic_base / (GRANT_PAGE_SIZE << class),
+            class,
+        }
+    }
+
+    /// The chain's counter in a segment's index: hashed independently of
+    /// the chain's first slot, so rows crowding one probe window spread
+    /// over the index.
+    fn index_position(self) -> (usize, u32) {
+        let mut mixed = self.mm_key.wrapping_mul(0xd6e8_feb8_6659_fd93)
+            ^ self.bucket.wrapping_mul(0xa076_1d64_78bd_642f)
+            ^ u64::from(self.class).wrapping_mul(0xe703_7ed1_a0b4_28db);
+        mixed ^= mixed >> 32;
+        mixed = mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        mixed ^= mixed >> 29;
+        let counter = (mixed >> (64 - SEGMENT_INDEX_COUNTERS.trailing_zeros())) as usize;
+        (
+            counter / SEGMENT_INDEX_COUNTERS_PER_WORD,
+            (counter % SEGMENT_INDEX_COUNTERS_PER_WORD) as u32 * SEGMENT_INDEX_COUNTER_BITS,
+        )
+    }
+}
+
+const SEGMENT_INDEX_COUNTER_BITS: u32 = 4;
+const SEGMENT_INDEX_COUNTERS_PER_WORD: usize = 64 / SEGMENT_INDEX_COUNTER_BITS as usize;
+const SEGMENT_INDEX_COUNTERS: usize = FRAME_GRANT_RESIDENCY_SLOTS * SEGMENT_INDEX_COUNTERS_PER_WORD;
+const SEGMENT_INDEX_SATURATED: u64 = (1 << SEGMENT_INDEX_COUNTER_BITS) - 1;
+
+/// A segment's counting index of the live rows it holds, by [`ChainKey`]
+/// (#3855). Every chain walk (a lookup, an overlap admission) reads one
+/// counter first, so a segment holding no row on the chain costs one load
+/// instead of a walk of up to [`GRANT_PROBES`] rows. Without it every
+/// lookup walked every segment, and a fork child's COW rows fill one
+/// segment after another: each fault cost more as the rows grew, and the
+/// whole child cost grew with the square of its COW pages.
+///
+/// The index has two parts, striped over the segment's records so it adds
+/// no byte to the frozen record or table layout. Record `c`'s `class_rows`
+/// counts the segment's live rows of size class `c` exactly: a lookup
+/// tries all ten classes, and a segment of one-page COW rows holds few
+/// rows of any other class. And 65,536 four-bit chain counters, 16 to each
+/// record's `index` word. A
+/// counter that reaches 15 saturates and stays there: a false positive
+/// costs one chain walk, never a miss. A row counts from before its
+/// `GRANT_LIVE` CAS until after its `GRANT_RETIRED` CAS, so any reader that
+/// observes a row live, or a re-split's count move after it, observes the
+/// row's counter.
+struct SegmentIndex<'a>(&'a ResidencySegment);
+
+impl SegmentIndex<'_> {
+    fn counter(&self, chain: ChainKey) -> (&AtomicU64, u32) {
+        let (word, shift) = chain.index_position();
+        (&self.0.slots[word].index, shift)
+    }
+
+    fn class_rows(&self, class: u32) -> &AtomicU64 {
+        &self.0.slots[class as usize].class_rows
+    }
+
+    /// False only when no row on `chain` is live in this segment.
+    fn may_hold(&self, chain: ChainKey) -> bool {
+        if self.class_rows(chain.class).load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let (word, shift) = self.counter(chain);
+        (word.load(Ordering::Acquire) >> shift) & SEGMENT_INDEX_SATURATED != 0
+    }
+
+    /// Count a row before it can be seen live.
+    fn insert(&self, chain: ChainKey) {
+        self.class_rows(chain.class).fetch_add(1, Ordering::AcqRel);
+        let (word, shift) = self.counter(chain);
+        let _ = word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            ((value >> shift) & SEGMENT_INDEX_SATURATED != SEGMENT_INDEX_SATURATED)
+                .then(|| value + (1 << shift))
+        });
+    }
+
+    /// Uncount a row after it can no longer be seen live. A saturated
+    /// counter keeps its count: it no longer knows how many rows it holds.
+    fn remove(&self, chain: ChainKey) {
+        let (word, shift) = self.counter(chain);
+        let _ = word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            let count = (value >> shift) & SEGMENT_INDEX_SATURATED;
+            debug_assert_ne!(count, 0, "residency index uncounted a row it never counted");
+            (count != 0 && count != SEGMENT_INDEX_SATURATED).then(|| value - (1 << shift))
+        });
+        let rows = self.class_rows(chain.class).fetch_sub(1, Ordering::AcqRel);
+        debug_assert_ne!(
+            rows, 0,
+            "residency index uncounted a class row it never counted"
+        );
     }
 }
 
@@ -1063,6 +1183,14 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
         Some((&segment.slots[offset], &segment.dirty[offset / 64]))
     }
 
+    /// The index of the segment holding `slot`.
+    fn index_of_slot(&self, slot: usize) -> Option<SegmentIndex<'_>> {
+        self.storage
+            .rows()
+            .segment(slot / FRAME_GRANT_RESIDENCY_SLOTS)
+            .map(SegmentIndex)
+    }
+
     fn first_slot(mm_key: u64, bucket: u64, class: u32) -> usize {
         let mixed = mm_key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ bucket.wrapping_mul(0xbf58_476d_1ce4_e5b9)
@@ -1140,11 +1268,18 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
     /// of `len` bytes. The slot reads as an in-flight publication, which no
     /// lookup sees and no other claim takes, until the returned reservation
     /// is published into or released.
+    ///
+    /// The newest segment is tried first (#3855). Segments are added only
+    /// when every chain window is full, so the older ones are usually full:
+    /// walking each one's whole window first cost every claim more as the
+    /// table grew. Every segment is still tried before a capacity refusal.
     fn reserve_slot(&self, mm_key: u64, semantic_base: u64, len: u64) -> Option<Reservation> {
-        let class = (len / GRANT_PAGE_SIZE).next_power_of_two().trailing_zeros();
-        let bucket = semantic_base / (GRANT_PAGE_SIZE << class);
-        for (segment_index, segment) in self.segments().enumerate() {
+        let ChainKey { bucket, class, .. } = ChainKey::of_row(mm_key, semantic_base, len);
+        let segments = self.segments().count();
+        for segment_index in (0..segments).rev() {
+            let segment = self.storage.rows().segment(segment_index)?;
             for probe in 0..GRANT_PROBES {
+                pause::at(Point::Claim);
                 let slot = Self::probe(mm_key, bucket, class, probe);
                 let record = &segment.slots[slot];
                 let state = record.state.load(Ordering::Acquire);
@@ -1225,6 +1360,17 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             word.store(value, Ordering::Relaxed);
         }
         record.transfer_pins.store(0, Ordering::Release);
+        let Some(index) = self.index_of_slot(reservation.slot()) else {
+            return false;
+        };
+        // Counted before the row can be seen live. The reservation is this
+        // caller's own claim, so the CAS fails only on a broken invariant;
+        // the count it then leaves is a false positive, never a miss.
+        index.insert(ChainKey::of_row(
+            identity.mm_key,
+            identity.semantic_base,
+            identity.len,
+        ));
         if record
             .state
             .compare_exchange(
@@ -1266,6 +1412,10 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             return None;
         }
         let bits = core::array::from_fn(|index| record.committed[index].load(Ordering::Acquire));
+        // This generation's identity: it is written only before the row
+        // goes live, and the CAS below proves the row is still `state`.
+        let retiring = record.identity();
+        let index = self.index_of_slot(slot)?;
         if retired == Retired::KeepsCustody {
             self.storage
                 .rows()
@@ -1290,6 +1440,11 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             }
             return None;
         }
+        index.remove(ChainKey::of_row(
+            retiring.mm_key,
+            retiring.semantic_base,
+            retiring.len,
+        ));
         pause::at(Point::Retired { slot });
         self.storage
             .rows()
@@ -1657,6 +1812,14 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             u64,
         ) -> Option<T>,
     ) -> Option<(usize, FrameGrantResidencyIdentity, u64, T)> {
+        pause::at(Point::Indexed { class });
+        if !SegmentIndex(segment).may_hold(ChainKey {
+            mm_key,
+            bucket,
+            class,
+        }) {
+            return None;
+        }
         for probe in 0..GRANT_PROBES {
             let slot = Self::probe(mm_key, bucket, class, probe);
             let record = &segment.slots[slot];
@@ -2334,17 +2497,18 @@ mod tests {
                 ..identity()
             };
             let probes = Rc::new(Cell::new(0_usize));
-            let observed = Rc::clone(&probes);
+            let indexed = Rc::new(Cell::new(0_usize));
+            let (observed, observed_index) = (Rc::clone(&probes), Rc::clone(&indexed));
             let slot = pause::with(
-                move |point| {
-                    if matches!(point, Point::Probe { .. }) {
-                        observed.set(observed.get() + 1);
-                    }
+                move |point| match point {
+                    Point::Probe { .. } => observed.set(observed.get() + 1),
+                    Point::Indexed { .. } => observed_index.set(observed_index.get() + 1),
+                    _ => {}
                 },
                 || table.try_publish(grant),
             );
             assert!(slot.is_ok());
-            assert!(probes.get() > 0, "overlap work bypassed the measured scan");
+            assert!(indexed.get() > 0, "overlap work bypassed the measured scan");
             assert!(
                 probes.get() <= 2 * pages as usize + 32,
                 "{pages} page grant's overlap validation visited {} candidates",
@@ -2650,8 +2814,9 @@ mod tests {
                 .lookup(row.mm_key, row.semantic_base)
                 .expect("published");
             assert_eq!(selected.slot, slot);
+            // The newest segment fills first; the last row spills back.
             assert_eq!(
-                slot >= FRAME_GRANT_RESIDENCY_SLOTS,
+                slot < FRAME_GRANT_RESIDENCY_SLOTS,
                 page == FRAME_GRANT_RESIDENCY_SLOTS
             );
             assert!(view.record_commit(selected));
@@ -2691,6 +2856,148 @@ mod tests {
         );
         assert_eq!(view.observed_slots_used(), 0);
         assert!(view.pin_transfer(last).is_none());
+    }
+
+    /// Work per COW fault, counted through the pause points: index reads,
+    /// chain candidates and claim probes.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct FaultWork {
+        indexed: usize,
+        probes: usize,
+        claims: usize,
+    }
+
+    /// A fork child's COW faults, one page at a time, through production
+    /// `begin_replacement` and `lookup`: the child's 2 MiB grants are
+    /// re-split into one-page rows, as the carrier's COW supply does. A
+    /// capacity refusal adds one segment and retries, as the carrier's
+    /// growth does, until the table holds `segments` segments. Returns the
+    /// mean work of the last 512 faults, when the table is largest.
+    fn cow_fault_work(segments: usize) -> FaultWork {
+        use std::{cell::Cell, rc::Rc};
+
+        const CHILD: u64 = 0x51;
+        const PARENT: u64 = 0x52;
+        let tables: std::vec::Vec<_> = (0..segments).map(|_| table()).collect();
+        let aliases: std::vec::Vec<_> = tables[1..]
+            .iter()
+            .enumerate()
+            .map(|(index, extension)| ResolvedResidencySegment {
+                table: &tables[0],
+                index,
+                segment: &extension.storage.bootstrap,
+            })
+            .collect();
+        let grown = Cell::new(0_usize);
+        let view = || {
+            ResidencyRows {
+                bootstrap: &tables[0].storage.bootstrap,
+                directory: &tables[0].storage.directory,
+                extensions: ResidencyExtensions::Aliases(&aliases[..grown.get()]),
+            }
+            .as_table()
+        };
+        let grow = || {
+            assert!(grown.get() < aliases.len(), "table outgrew the witness");
+            grown.set(grown.get() + 1);
+        };
+        let base = 0x4000_0000_u64;
+        let pages = (segments - 1) * FRAME_GRANT_RESIDENCY_SLOTS + 512;
+        for grant in 0..pages.div_ceil(512) as u64 {
+            for mm_key in [PARENT, CHILD] {
+                let row = FrameGrantResidencyIdentity {
+                    mm_key,
+                    semantic_base: base + grant * EL1_FRAME_GRANT_TARGET_SIZE,
+                    physical_ipa: 0x1_0000_0000 + grant * EL1_FRAME_GRANT_TARGET_SIZE,
+                    len: EL1_FRAME_GRANT_TARGET_SIZE,
+                    mapping_id: 3,
+                    frame_id: 4,
+                    owner_generation: 5,
+                    inventory_revision: 6,
+                };
+                while view().try_publish(row) == Err(FrameGrantResidencyRefusal::Capacity) {
+                    grow();
+                }
+            }
+        }
+        let work = Rc::new(Cell::new(FaultWork::default()));
+        let observed = Rc::clone(&work);
+        let mut last = FaultWork::default();
+        pause::with(
+            move |point| {
+                let mut now = observed.get();
+                match point {
+                    Point::Indexed { .. } => now.indexed += 1,
+                    Point::Probe { .. } => now.probes += 1,
+                    Point::Claim => now.claims += 1,
+                    _ => {}
+                }
+                observed.set(now);
+            },
+            || {
+                for page in 0..pages as u64 {
+                    if page as usize == pages - 512 {
+                        work.set(FaultWork::default());
+                    }
+                    let va = base + page * GRANT_PAGE_SIZE;
+                    let copy = FrameGrantResidencyIdentity {
+                        mm_key: CHILD,
+                        semantic_base: va,
+                        physical_ipa: 0x8_0000_0000 + page * GRANT_PAGE_SIZE,
+                        len: GRANT_PAGE_SIZE,
+                        mapping_id: 3,
+                        frame_id: 100 + page,
+                        owner_generation: 5,
+                        inventory_revision: 7,
+                    };
+                    let replaced = loop {
+                        match view().begin_replacement(copy) {
+                            Ok(replacement) => break replacement.commit(),
+                            Err(ResidencyReplacementRefusal::Capacity) => grow(),
+                            Err(refusal) => panic!("COW replacement refused: {refusal:?}"),
+                        }
+                    };
+                    assert!(replaced, "COW replacement committed");
+                    let view = view();
+                    assert_eq!(view.lookup(CHILD, va).expect("COW row").identity, copy);
+                    assert!(view.lookup(PARENT, va).is_some(), "parent row kept");
+                }
+                last = work.get();
+            },
+        );
+        assert_eq!(grown.get() + 1, segments, "the rows filled every segment");
+        FaultWork {
+            indexed: last.indexed / 512,
+            probes: last.probes / 512,
+            claims: last.claims / 512,
+        }
+    }
+
+    /// #3855: a fork child's COW faults cost bounded work per fault however
+    /// many rows the table holds, so the child's whole cost grows linearly
+    /// with its COW pages. Before, every chain walk visited every segment
+    /// (up to 64 candidates per class and bucket) and every claim walked
+    /// every full older segment first: the work per fault grew with the
+    /// segment count, and the child's cost with the square of its pages.
+    /// Bound, per fault at 9 segments (33,280 COW rows), the table's
+    /// largest in the fault's mean: claim probes stay within one chain
+    /// window (64) as at 2 segments, and chain candidates within four
+    /// windows (256), about one false-positive walk per lookup, never a
+    /// walk per segment. What still grows with the segment count is one
+    /// index word per segment, class and bucket, at most 19 per segment
+    /// per lookup, against up to 19 * 64 candidates per segment before.
+    #[test]
+    fn cow_fault_work_stays_bounded_as_residency_rows_grow() {
+        let small = cow_fault_work(2);
+        let large = cow_fault_work(9);
+        std::eprintln!("#3855 mean work per COW fault: 2 segments {small:?}, 9 segments {large:?}");
+        assert!(small.claims <= GRANT_PROBES, "{small:?}");
+        assert!(large.claims <= GRANT_PROBES, "{large:?}");
+        assert!(large.probes <= 4 * GRANT_PROBES, "{large:?}");
+        assert!(
+            large.indexed <= small.indexed * 9,
+            "index reads grew faster than the segment count: {small:?} at 2, {large:?} at 9"
+        );
     }
 
     #[test]
@@ -2942,6 +3249,9 @@ mod tests {
         assert_eq!(core::mem::align_of::<FrameGrantResidencyRecord>(), 64);
         assert_eq!(FrameGrantResidencyRecord::COMMITTED_OFFSET, 72);
         assert_eq!(FrameGrantResidencyRecord::TRANSFER_PINS_OFFSET, 136);
+        // The segment index lives in the record's former tail padding.
+        assert_eq!(FrameGrantResidencyRecord::INDEX_OFFSET, 144);
+        assert_eq!(FrameGrantResidencyRecord::CLASS_ROWS_OFFSET, 152);
         assert_eq!(core::mem::size_of::<FrameGrantResidencyTable>(), 795_200);
         assert_eq!(core::mem::align_of::<FrameGrantResidencyTable>(), 64);
 
