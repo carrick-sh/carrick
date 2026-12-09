@@ -239,6 +239,29 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         self.lent_lifecycles.contains_key(&id).then_some(id)
     }
 
+    /// The live loan the stopped `execution` runs under, if it is a
+    /// borrowing vfork child (#3799 step 7): a loan whose lender context is
+    /// exactly the one the execution runs on and whose borrower is the
+    /// executing task. The carrier picks an exec's borrowed form from this,
+    /// its own authenticated state, never from a word the guest supplies.
+    /// Two loans naming one task on one context is a broken invariant and
+    /// answers `None`: the exec then takes the owner's form and is refused.
+    pub fn lifecycle_loan_of(
+        &self,
+        execution: GrantExecution,
+    ) -> Option<(LifecycleLoanId, VforkBorrower)> {
+        let on = bound_mm(execution)?;
+        let task = execution.binding.task.raw();
+        let mut found = self.lent_lifecycles.iter().filter(|(_, lent)| {
+            let wire = lent.borrower.wire();
+            lent.lender_key == on
+                && lent.lender == execution.context
+                && (wire >> 32 == task || wire & 0xffff_ffff == task)
+        });
+        let (id, lent) = found.next()?;
+        found.next().is_none().then_some((*id, lent.borrower))
+    }
+
     /// Lifecycle-only loans still live.
     pub fn lent_lifecycles(&self) -> usize {
         self.lent_lifecycles.len()

@@ -1222,9 +1222,39 @@ struct AdoptedExecPredecessor {
 pub(in crate::cpl0_boot) struct ExecPredecessorCustody {
     adopted: Vec<AdoptedExecPredecessor>,
     release_permitted: Vec<carrick_hal::fork_stock::ExecPredecessorReceipt<()>>,
+    /// #3799: adopted execs of borrowing vfork children. Each names its
+    /// lender and owes no predecessor release, so it never reaches
+    /// `release_permitted`.
+    borrowed: Vec<(
+        ExecAdoptionReceipt,
+        carrick_hal::fork_stock::BorrowedExecCommit<()>,
+    )>,
 }
 
 impl ExecPredecessorCustody {
+    pub(in crate::cpl0_boot) fn adopt_borrowed(
+        &mut self,
+        adoption: ExecAdoptionReceipt,
+        commit: carrick_hal::fork_stock::BorrowedExecCommit<()>,
+    ) {
+        self.borrowed.push((adoption, commit));
+    }
+
+    /// Spend a borrowed exec's settlement once. True only for the exact
+    /// adoption, lender and successor a borrowed commit recorded; anything
+    /// else leaves the rows unchanged.
+    pub(in crate::cpl0_boot) fn settle_borrowed(&mut self, settled: SettledExec) -> bool {
+        let Some(index) = self.borrowed.iter().position(|(adoption, commit)| {
+            *adoption == settled.receipt
+                && commit.lender() == settled.predecessor
+                && commit.successor() == settled.successor
+        }) else {
+            return false;
+        };
+        self.borrowed.swap_remove(index);
+        true
+    }
+
     pub(in crate::cpl0_boot) fn adopt(
         &mut self,
         adoption: ExecAdoptionReceipt,
@@ -1813,20 +1843,33 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // The run root's boot-built MM is no stock child: the stock's root
         // form takes it (#2142). A root that already exec'd runs a successor
         // the stock holds, which leaves like a child's.
-        let form = match origin {
-            ServiceOrigin::Initial if self.fork_stock.child_owner(predecessor).is_none() => {
+        // #3799 step 7: a borrowing vfork child's predecessor is its
+        // lender's MM. The stock's own loan record says so; the commit then
+        // moves only the lent record to the successor and owes no
+        // predecessor settlement.
+        let form = match (self.fork_stock.lifecycle_loan_of(execution), origin) {
+            (Some((id, borrower)), _) => {
+                carrick_hal::fork_stock::ExecPredecessorForm::Borrowed(id, borrower)
+            }
+            (None, ServiceOrigin::Initial)
+                if self.fork_stock.child_owner(predecessor).is_none() =>
+            {
                 carrick_hal::fork_stock::ExecPredecessorForm::Root
             }
             _ => carrick_hal::fork_stock::ExecPredecessorForm::Child,
         };
-        let replaced = self
+        let committed = self
             .fork_stock
             .replace_for_exec_with_tables(form, execution, handle, backing.root, sources, used)
-            .map_err(|(error, _)| fail(format!("exec successor stock custody: {error:?}")))?
-            .owed_settlement()
-            // A child or root form always replaces its predecessor.
-            .ok_or_else(|| fail("exec successor stock custody: no predecessor owed"))?;
-        self.exec_predecessors.adopt(receipt, replaced);
+            .map_err(|(error, _)| fail(format!("exec successor stock custody: {error:?}")))?;
+        match committed {
+            carrick_hal::fork_stock::ExecCommit::Replaced(replaced) => {
+                self.exec_predecessors.adopt(receipt, replaced);
+            }
+            carrick_hal::fork_stock::ExecCommit::Borrowed(borrowed) => {
+                self.exec_predecessors.adopt_borrowed(receipt, borrowed);
+            }
+        }
         // The data extent is now the successor's: its frames are published.
         drop(data);
         Ok(true)
@@ -2029,9 +2072,13 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             Err(ExecSettleRefusal::Unknown)
         };
         let mut root = None;
+        let mut borrowed = false;
         let known = match route {
             Ok(ExecSettlement::Child(settlement)) => {
-                if !self.exec_predecessors.permit_release(settlement) {
+                // A borrowed commit owes no predecessor release: its
+                // settlement only retires the adoption row.
+                borrowed = self.exec_predecessors.settle_borrowed(settlement);
+                if !borrowed && !self.exec_predecessors.permit_release(settlement) {
                     return Err(fail("exec settlement without its predecessor custody"));
                 }
                 true
@@ -2072,11 +2119,18 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             let root_successor = self
                 .initial_task
                 .is_some_and(|initial| initial.mm == context.mm);
-            self.child_bindings.rebind_successor(
-                GuestArchBinding::x86(exec_settled_task(&self._vm, binding)?, context),
-                predecessor_context,
-                root_successor,
-            )?;
+            let successor = GuestArchBinding::x86(exec_settled_task(&self._vm, binding)?, context);
+            if borrowed {
+                // The lender's root keeps the lender's binding and key: the
+                // successor is keyed on the borrower's own task.
+                self.child_bindings.bind_borrowed_successor(successor, binding.task)?;
+            } else {
+                self.child_bindings.rebind_successor(
+                    successor,
+                    predecessor_context,
+                    root_successor,
+                )?;
+            }
         }
         if known {
             self.settle_exec_predecessors()?;
