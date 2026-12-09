@@ -62,6 +62,139 @@ pub fn scrub_tables<W: LiveDescriptorWords + ?Sized>(words: &W, loan: &ForkStock
     true
 }
 
+/// How a venue hands over a lent control window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LentControls {
+    /// Plain cleared storage: every slot is written fresh (x86).
+    Fresh,
+    /// Slots that keep the owner's retained aliases: each is reset in
+    /// place (AArch64).
+    Retained,
+}
+
+/// Borrow a lifecycle record and control window for the vfork child
+/// `borrower` (#3799 step 4), shared by every guest ISA's native process
+/// service. `cross` is the ISA's fork-stock crossing and is the only ISA
+/// mechanic: it carries the on-stack record to the carrier and back.
+/// `own_page` is the calling task's own lifecycle page; the carrier lending
+/// that record is a broken invariant and fatal under the loan-mismatch
+/// code. `refusal` names the carrier's typed refusal as the ISA's fork
+/// census counts it. The returned record is initialised for one fork
+/// leader of `parent_page`'s process.
+///
+/// # Safety
+///
+/// `cross` must reach the carrier's fork-stock venue, so that an answered
+/// record names storage the carrier lent exclusively to this clone and
+/// mapped in the running root for `'a`.
+pub unsafe fn lend_vfork_lifecycle<'a>(
+    borrower: carrick_el1_abi::VforkBorrower,
+    own_page: u64,
+    parent_page: &ThreadLifecyclePage,
+    controls: LentControls,
+    cross: impl Fn(
+        &mut carrick_el1_abi::VforkLifecycleExchange,
+    ) -> Result<(), super::native_process_runtime::NativeProcessError>,
+    refusal: impl FnOnce(
+        carrick_el1_abi::ForkStockRefusal,
+    ) -> super::native_process_runtime::NativeProcessError,
+) -> Result<
+    (
+        super::native_process_runtime::LentVforkLifecycle,
+        super::native_process_runtime::NativeLifecycleResources<'a>,
+    ),
+    super::native_process_runtime::NativeProcessError,
+> {
+    use super::native_process_runtime::{
+        LentVforkLifecycle, NativeLifecycleResources, NativeProcessError,
+    };
+    let mut exchange = carrick_el1_abi::VforkLifecycleExchange::lend(borrower);
+    let crossed = cross(&mut exchange);
+    let loan = match LentVforkLifecycle::from_answer(borrower, &exchange) {
+        Some(Ok(loan)) => {
+            crossed?;
+            loan
+        }
+        Some(Err(reply)) => return Err(refusal(reply)),
+        None => {
+            crossed?;
+            return Err(NativeProcessError::Stale);
+        }
+    };
+    let lifecycle = loan.lifecycle();
+    // The carrier never lends a record a live MM uses (the caller's is
+    // charged to it): a custody fault. It can't be returned (the carrier
+    // would clear the live record) and must not be kept.
+    if lifecycle.page.raw() == own_page {
+        super::dispatch::invalid_completion(super::dispatch::NativeInvariant::PhysicalCustody(
+            super::dispatch::PhysicalCustodyInvariant::VforkLoanMismatch,
+        ));
+    }
+    let slots = lifecycle.controls.raw() as *mut ThreadControlSlot;
+    // SAFETY: the caller's contract: exclusive, mapped, lent storage of
+    // exactly these extents.
+    let ready = unsafe {
+        ThreadLifecyclePage::initialize_fork_child_at(
+            lifecycle.page.raw() as *mut ThreadLifecyclePage,
+            parent_page,
+        );
+        match controls {
+            LentControls::Fresh => {
+                for index in 0..=THREAD_POOL_ENTRIES {
+                    slots.add(index).write(ThreadControlSlot::new());
+                }
+                true
+            }
+            LentControls::Retained => (0..=THREAD_POOL_ENTRIES).all(|index| {
+                (*slots.add(index))
+                    .reset_for_host_birth(carrick_el1_abi::BlockedMask(0))
+                    .is_ok()
+            }),
+        }
+    };
+    if !ready {
+        // A slot still referenced: give the record back and refuse.
+        let _ = return_vfork_lifecycle(loan, &cross);
+        return Err(NativeProcessError::Stale);
+    }
+    // SAFETY: as above; the record outlives the loan the runtime holds.
+    let resources = unsafe {
+        NativeLifecycleResources {
+            page: &*(lifecycle.page.raw() as *const ThreadLifecyclePage),
+            controls: core::slice::from_raw_parts(slots, THREAD_POOL_ENTRIES + 1),
+        }
+    };
+    Ok((loan, resources))
+}
+
+/// Return `loan` through the ISA's fork-stock crossing `cross` (#3799 step
+/// 6). The carrier clears the record itself and accepts the return only
+/// from an execution on the lender's exact context naming the borrower. A
+/// refused or unanswered return hands the loan back.
+pub fn return_vfork_lifecycle(
+    loan: super::native_process_runtime::LentVforkLifecycle,
+    cross: impl FnOnce(
+        &mut carrick_el1_abi::VforkLifecycleExchange,
+    ) -> Result<(), super::native_process_runtime::NativeProcessError>,
+) -> Result<
+    (),
+    (
+        super::native_process_runtime::NativeProcessError,
+        super::native_process_runtime::LentVforkLifecycle,
+    ),
+> {
+    let mut exchange = loan.return_request();
+    let crossed = cross(&mut exchange);
+    loan.returned(&exchange).map_err(|(_, loan)| {
+        (
+            crossed
+                .err()
+                .unwrap_or(super::native_process_runtime::NativeProcessError::Stale),
+            loan,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

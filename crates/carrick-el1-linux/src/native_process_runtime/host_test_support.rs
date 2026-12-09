@@ -151,7 +151,13 @@ fn publish_test_fault_selection<C: ProcessContext>(
 /// vfork count contract reads it. `prepares` counts `prepare_mm` (a fork
 /// stock reservation and its copy-on-write child), `retires` every
 /// `retire_mm`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::fmt::Debug,
+    ::core::default::Default,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
 pub struct VforkVenueLog {
     pub prepares: usize,
     pub lends: Vec<carrick_el1_abi::VforkBorrower>,
