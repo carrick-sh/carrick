@@ -112,6 +112,8 @@ pub struct SoftTlb {
     leaf_shifts: [[u8; SOFT_TLB_ENTRIES]; 3],
     large_page_entries: u32,
     stats: SoftTlbStats,
+    /// Counts every flush or eviction that can remove an `exec` entry.
+    flush_generation: u64,
 }
 
 const _: () = {
@@ -141,6 +143,7 @@ impl SoftTlb {
                 va_evictions: 0,
                 write_evictions: 0,
             },
+            flush_generation: 0,
         }
     }
     const fn plane_index(access: Access) -> usize {
@@ -304,6 +307,7 @@ impl SoftTlb {
         self.leaf_shifts = [[0u8; SOFT_TLB_ENTRIES]; 3];
         self.large_page_entries = 0;
         self.stats.full_flushes += 1;
+        self.flush_generation = self.flush_generation.wrapping_add(1);
     }
 
     /// Flush the entire `write` plane across all 1024 entries.
@@ -363,6 +367,7 @@ impl SoftTlb {
             let _ = self.evict_in_plane(p, va);
         }
         self.stats.va_evictions += 1;
+        self.flush_generation = self.flush_generation.wrapping_add(1);
     }
 
     /// Evict every 4 KiB or large-page entry overlapping `[start_va, start_va + len_bytes)`.
@@ -398,6 +403,16 @@ impl SoftTlb {
         let evicted = self.evict_in_plane(1, va);
         self.stats.write_evictions += 1;
         evicted
+    }
+
+    /// Moves whenever a flush or an eviction may have removed an `exec`
+    /// translation ([`Self::flush_all`], [`Self::evict_va`],
+    /// [`Self::evict_range`]); unlike [`Self::stats`] it is never reset. An
+    /// engine that follows block links without re-probing the `exec` plane
+    /// drops those links when this moves (#3863).
+    #[must_use]
+    pub const fn flush_generation(&self) -> u64 {
+        self.flush_generation
     }
 
     /// Snapshot deterministic structural counters.
