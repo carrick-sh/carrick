@@ -39,6 +39,8 @@ toml.workspace = true
 carrick-kernel = { path = "../carrick-kernel", features = ["test-support"] }
 carrick-guest-mem = { path = "../carrick-guest-mem" }
 carrick-sched-core = { path = "../carrick-sched-core" }
+# Read-only fixture accessors (`fixture_space_notification_revisions`).
+carrick-x86-cpl0-host = { path = "../carrick-x86-cpl0-host", features = ["test-support"] }
 # Self dev-dependency: enables `test-support` on this crate's own lib when it
 # is built for integration tests (`tests/`), which see no `cfg(test)`.
 carrick-vmm-soft = { path = ".", features = ["test-support"] }
