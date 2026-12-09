@@ -4832,7 +4832,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if !sole_member {
             return Ok(self.cancel_refused_exec(receipt, pending.claim));
         }
-        let prepared_fds = {
+        let (borrowed, prepared_fds) = {
             let graph = self.runtime.graph.lock();
             let resources = match graph.owner.task(self.key) {
                 Ok(row) => row.native().resources(),
@@ -4845,6 +4845,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 drop(graph);
                 return Ok(self.cancel_refused_exec(receipt, pending.claim));
             }
+            // #3799 step 7: read the row's loan here, under the graph lock
+            // this block already holds and before the descriptor stage takes
+            // the shared fd-map guard. The order is graph, then fd map: a
+            // graph lock taken while `prepared_fds` is live inverts it
+            // against another child's exec in this same block, and both
+            // CPUs spin (the #3860 large-image regression). Only this task
+            // changes its own loan, and it is here.
+            let borrowed = resources.vfork_lifecycle.is_some();
             let result = resources.prepare_close_on_exec(
                 self.key,
                 self.service.exec_fd_map(),
@@ -4855,7 +4863,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(self.cancel_refused_exec(receipt, pending.claim));
             }
             match result {
-                Ok(prepared) => prepared,
+                Ok(prepared) => (borrowed, prepared),
                 Err(_) => {
                     return Err(NativeProcessError::ServiceQuarantined(
                         NativeServiceQuarantine::ExecAdoption,
@@ -4923,13 +4931,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
         // #3799 step 7: a borrower's predecessor is its lender's MM, typed
         // so no venue can close or retire it.
-        let borrowed = self
-            .runtime
-            .graph
-            .lock()
-            .owner
-            .task(self.key)
-            .is_ok_and(|row| row.native().resources().vfork_lifecycle.is_some());
         let predecessor = if borrowed {
             NativeExecPredecessor::Borrowed(self.caller_address)
         } else {
