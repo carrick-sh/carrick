@@ -584,6 +584,15 @@ impl SyscallDispatcher {
                     .ok_or(NativeHostFileRefusal)?
                 }
             }
+        } else if header.op == HostFileOp::MapShared
+            && header.flags == carrick_core_abi::host_file::MAP_SHARED_ANONYMOUS
+        {
+            // `MAP_SHARED|MAP_ANONYMOUS` names no descriptor: it never
+            // reaches the caller's table (#3176).
+            if header.fd != -1 || header.args[0] != 0 {
+                return Err(NativeHostFileRefusal);
+            }
+            self.native_map_shared_anonymous(header.args[1])
         } else if header.op == HostFileOp::Ioctl {
             self.serve_native_ioctl(owner, table, header, view.input(), view.output_capacity())
         } else if header.op == HostFileOp::Poll {
@@ -1932,6 +1941,60 @@ impl SyscallDispatcher {
             return Served::errno(carrick_abi::LINUX_EBADF);
         };
         self.native_map_reference(reference, route)
+    }
+
+    /// A `MAP_SHARED|MAP_ANONYMOUS` mapping's object (#3176): a fresh,
+    /// zero-filled, unlinked host file of the mapping's page-rounded length,
+    /// retained as a shared window source exactly as a writable `MAP_SHARED`
+    /// file mapping is. mmap(2): every process that maps it, a forked child
+    /// included, stores into the same pages. Linux backs it with a shmem
+    /// object that `/proc/self/maps` names `/dev/zero (deleted)`; the
+    /// object outlives the call only through its mapping reference, as a
+    /// file mapped and then closed does.
+    fn native_map_shared_anonymous(&self, length: u64) -> Served {
+        const PAGE: u64 = 4096;
+        let Some(size) = length
+            .checked_next_multiple_of(PAGE)
+            .filter(|size| *size != 0)
+            .and_then(|size| libc::off_t::try_from(size).ok())
+        else {
+            return Served::errno(carrick_abi::LINUX_EINVAL);
+        };
+        let Some(host_file) = super::fd_table::create_unlinked_host_file("shmem") else {
+            return Served::errno(carrick_abi::LINUX_ENOMEM);
+        };
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        // SAFETY: `host_file` is a fresh descriptor this call owns.
+        if unsafe { libc::ftruncate(host_file.as_raw_fd(), size) } != 0 {
+            return Served::errno(carrick_abi::LINUX_ENOMEM);
+        }
+        let description = super::OpenDescription::HostFile {
+            base: super::fd_table::OpenDescriptionBase::new(carrick_abi::LINUX_O_RDWR)
+                .with_fs_identity(carrick_vfs::FsIdentity::Tmpfs),
+            host_fd: super::fd_table::HostFdRef::new(host_file.into_raw_fd()),
+            metadata: carrick_vfs::rootfs::RootFsMetadata {
+                path: std::path::PathBuf::from("/dev/zero (deleted)"),
+                kind: carrick_vfs::rootfs::RootFsEntryKind::File,
+                mode: 0o600,
+                size: size as usize,
+            },
+            writable: true,
+        };
+        // The description is held by one transient slot only while its
+        // mapping reference is taken, as `open`, `mmap`, `close` would.
+        let slot = crate::kernel::FileSlot::from_open_description_with_status_flags(
+            Arc::new(parking_lot::RwLock::new(description)),
+            carrick_abi::LINUX_O_RDWR,
+            0,
+        );
+        let Some(reference) = slot
+            .description()
+            .retain_mapping(crate::kernel::objects::MappingAdmission::Descriptor)
+        else {
+            return Served::errno(carrick_abi::LINUX_ENOMEM);
+        };
+        drop(slot);
+        self.native_map_reference(reference, NativeMapRoute::Window)
     }
 
     fn native_map_reference(
