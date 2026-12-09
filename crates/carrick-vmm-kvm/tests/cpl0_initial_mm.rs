@@ -10542,6 +10542,14 @@ fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
     let mut parent = factory.claim(0).expect("root executor");
     let mut peer = factory.claim(1).expect("peer executor");
     let task = root.binding().task();
+    let parent_mm = root.binding().context().mm.raw();
+    let pending_edits = || {
+        factory
+            .fixture_space_notification_revisions(
+                carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit,
+            )
+            .expect("PendingEdit revisions")
+    };
     parent.cpu_mut().load(root).expect("load root");
 
     // 1. Root maps its pages, clones the sibling, and pauses at marker 1 so
@@ -10569,12 +10577,14 @@ fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
             {
                 let before = factory.fork_stock_counters().expect("counters before");
                 let before_reserves = before.residency.map_or(0, |r| r.checks);
+                let edits_before = pending_edits();
                 let outcome = parent
                     .service_physical_doorbell(task, &exit, |_, _| {})
                     .expect("fork stock doorbell");
                 assert!(outcome.is_none(), "parent exited during fork: {outcome:?}");
                 let after = factory.fork_stock_counters().expect("counters after");
                 let after_reserves = after.residency.map_or(0, |r| r.checks);
+                let edits_after = pending_edits();
                 if after.loans == before.loans + 1 {
                     loans += 1;
                     if !sibling_ran {
@@ -10604,6 +10614,25 @@ fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
                     reserves += 1;
                 } else if reserves > commits {
                     commits += 1;
+                    // The settled commit publishes its `PendingEdit` release
+                    // on the parent MM and on the committed child MM.
+                    let moved = |mm: &std::num::NonZeroU64| {
+                        let before = edits_before.iter().find(|(key, _)| key == mm);
+                        let after = edits_after.iter().find(|(key, _)| key == mm);
+                        matches!((before, after), (Some((_, b)), Some((_, a))) if a > b)
+                    };
+                    assert!(
+                        moved(&parent_mm),
+                        "a settled fork commit must publish the parent MM's PendingEdit \
+                         release: before {edits_before:?}, after {edits_after:?}"
+                    );
+                    assert!(
+                        edits_after
+                            .iter()
+                            .any(|(mm, _)| *mm != parent_mm && moved(mm)),
+                        "a settled fork commit must publish the committed child MM's \
+                         PendingEdit release: before {edits_before:?}, after {edits_after:?}"
+                    );
                 } else {
                     aborts += 1;
                 }

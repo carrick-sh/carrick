@@ -43,6 +43,11 @@ std::thread_local! {
     /// lease, its soft vCPU and its step observer all run on the test's
     /// thread, so a witness reads its own run's crossings here.
     static WORK_DOORBELLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// `FORK_STOCK_PORT` doorbells this thread's run loop has served whose
+    /// service published a `PendingEdit` release: on the root's MM, and on
+    /// any other MM (a committed child's).
+    static FORK_STOCK_PENDING_EDITS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 /// `write(1, "hello\n", 6); exit_group(0); ud2`, as the KVM M0/M1 hello.
@@ -234,6 +239,14 @@ fn drive(
         .claim(0)
         .map_err(|error| format!("root CPU claim: {error}"))?;
     let task = root_state.binding().task();
+    let root_mm = root_state.binding().context().mm.raw();
+    let pending_edits = || {
+        factory
+            .fixture_space_notification_revisions(
+                carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit,
+            )
+            .map_err(|error| format!("PendingEdit revisions: {error}"))
+    };
     lease
         .cpu_mut()
         .load(root_state)
@@ -369,6 +382,11 @@ fn drive(
                 if port == carrick_x86::cpl0_entry::WORK_PORT {
                     WORK_DOORBELLS.with(|count| count.set(count.get() + 1));
                 }
+                let edits_before = if port == carrick_el1_abi::FORK_STOCK_PORT {
+                    Some(pending_edits()?)
+                } else {
+                    None
+                };
                 let kernel = root.kernel();
                 let status = lease
                     .service_physical_doorbell_with_host_file(
@@ -395,6 +413,25 @@ fn drive(
                         &mut |_, _| Err(carrick_abi::LINUX_ENOSYS),
                     )
                     .map_err(|error| format!("doorbell {port:#x}: {error}"))?;
+                if let Some(before) = edits_before {
+                    let after = pending_edits()?;
+                    let moved = |mm: std::num::NonZeroU64| {
+                        let revision = |edits: &[(std::num::NonZeroU64, u64)]| {
+                            edits.iter().find(|(key, _)| *key == mm).map(|(_, r)| *r)
+                        };
+                        matches!(
+                            (revision(&before), revision(&after)),
+                            (Some(b), Some(a)) if a > b
+                        )
+                    };
+                    let root_moved = u64::from(moved(root_mm));
+                    let other_moved =
+                        u64::from(after.iter().any(|(mm, _)| *mm != root_mm && moved(*mm)));
+                    FORK_STOCK_PENDING_EDITS.with(|count| {
+                        let (root, other) = count.get();
+                        count.set((root + root_moved, other + other_moved));
+                    });
+                }
                 run.exits.push(format!("doorbell {port:#x}"));
                 match status {
                     None => publish_worker_backings(&factory).map_err(|error| {
@@ -651,6 +688,31 @@ fn production_ring_fork_rounds_fit_their_block_budget() {
     assert!(run.failure.is_none(), "{}", run.summary());
     assert!(run.stdout.is_empty(), "{}", run.summary());
     assert_eq!(run.exit, Some(7), "{}", run.summary());
+}
+
+/// Each of `fork_rounds.S`'s eight forks settles its stock loan through the
+/// production fork-stock crossing, whose settlement publishes the
+/// `PendingEdit` release a `ForkLoanPending` settlement waits for: on the
+/// parent's MM and on the committed child's
+/// (`X86ForkStockCrossing::publish_settled`).
+#[test]
+fn production_ring_fork_commits_publish_parent_and_child_pending_edits() {
+    let elf = assemble_static_fixture(
+        "fork-rounds",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fork_rounds.S"),
+        &[],
+    );
+    FORK_STOCK_PENDING_EDITS.with(|count| count.set((0, 0)));
+    let run = run_hello(&elf);
+    assert!(run.failure.is_none(), "{}", run.summary());
+    assert_eq!(run.exit, Some(7), "{}", run.summary());
+    let (root, child) = FORK_STOCK_PENDING_EDITS.with(std::cell::Cell::get);
+    assert_eq!(
+        (root, child),
+        (8, 8),
+        "each of 8 settled fork commits must publish PendingEdit on the parent \
+         and on its committed child (fork-stock doorbells that moved them)"
+    );
 }
 
 #[test]

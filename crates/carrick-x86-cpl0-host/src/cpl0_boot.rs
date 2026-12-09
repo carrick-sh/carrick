@@ -2047,6 +2047,89 @@ mod forward_execution_tests {
         assert_eq!(answer.take_return(id), Some(Err(ForkStockRefusal::Stale)));
     }
 
+    /// An authenticated fork-stock crossing whose record tag neither record
+    /// family names is a broken carrier invariant on this carrier
+    /// (`X86ForkStockCrossing::unrouted`): a fatal error, never a guest
+    /// answer, and no custody changes.
+    #[test]
+    fn fork_stock_port_refuses_an_unknown_record_tag_without_custody() {
+        use carrick_mmu_core::x86::descriptor_txn::{PRESENT, WRITE};
+        const UNKNOWN_TAG: u64 = 0;
+        assert!(carrick_hal::fork_stock::crossing::ForkStockRoute::decode(UNKNOWN_TAG).is_none());
+        let mut fixture = ForwardVenueFixture::with_pod();
+        let cpu_id = carrick_guest_arch::CpuId::new(0);
+        let stack_gpa = 0xa000_u64;
+        let stack_va = super::DIRECT_VA + stack_gpa;
+        // SAFETY: `fixture.custody` is exclusively borrowed and
+        // `BINDING_OFFSET` holds the initialized `CpuBinding` for CPU 0.
+        unsafe { fixture.custody.metadata_mut::<CpuBinding>(BINDING_OFFSET) }.kernel_stack =
+            stack_va + 4096;
+        // The stopped root's own translation maps its kernel stack page.
+        let root_gpa = 0x2000_u64;
+        let root = RootGpa::page_aligned(FrameGpa::new(root_gpa)).unwrap();
+        let ram = Arc::clone(&fixture.custody.0.ram);
+        let write_u64 = |gpa: u64, val: u64| unsafe {
+            ram.host_ptr(gpa, 8)
+                .unwrap()
+                .cast::<u64>()
+                .write_unaligned(val);
+        };
+        write_u64(
+            root_gpa + ((stack_va >> 39) & 0x1ff) * 8,
+            0x7000 | PRESENT | WRITE,
+        );
+        write_u64(
+            0x7000 + ((stack_va >> 30) & 0x1ff) * 8,
+            0x8000 | PRESENT | WRITE,
+        );
+        write_u64(
+            0x8000 + ((stack_va >> 21) & 0x1ff) * 8,
+            0x9000 | PRESENT | WRITE,
+        );
+        write_u64(
+            0x9000 + ((stack_va >> 12) & 0x1ff) * 8,
+            stack_gpa | PRESENT | WRITE,
+        );
+        write_u64(stack_gpa, UNKNOWN_TAG);
+        let mut image = context_with_root(1, root).hardware_image();
+        image.gprs[carrick_x86::X86Reg::Rax as usize] = stack_va;
+        image.cr3 = root_gpa;
+        let mut io = TestIo {
+            arm: carrick_hal::ArmCell::new(),
+            image,
+        };
+        let lease = StoppedCpuLease {
+            cpu: cpu_id,
+            io: &mut io,
+        };
+        let before = fixture.custody.0.fork_stock.counters();
+        let lent = fixture.custody.0.fork_stock.lent_lifecycles();
+        let served = fixture.custody.0.service_fork_stock(&lease);
+        assert!(
+            matches!(
+                &served,
+                Err(TrapError::Hypervisor(message))
+                    if message == "physical fork stock unknown record tag"
+            ),
+            "an unknown fork-stock record tag is fatal: {served:?}"
+        );
+        let stock = &fixture.custody.0.fork_stock;
+        assert_eq!(
+            stock.counters(),
+            before,
+            "an unrouted record moves no custody"
+        );
+        assert_eq!(stock.lent_lifecycles(), lent);
+        // SAFETY: the stack page is private test RAM this test owns.
+        let word = unsafe {
+            ram.host_ptr(stack_gpa, 8)
+                .unwrap()
+                .cast::<u64>()
+                .read_unaligned()
+        };
+        assert_eq!(word, UNKNOWN_TAG, "no answer is written into the record");
+    }
+
     #[test]
     fn service_run_failure_decodes_maintenance_root_report() {
         use carrick_core_abi::{NativeRunFailure, NativeRunFailureCause, NativeRunFailureReason};
@@ -7541,6 +7624,31 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
         let result = body();
         drop(lease);
         Ok(result)
+    }
+
+    /// Read-only: each live MM's notification revision for `cause`, so a
+    /// fixture can witness which MMs a crossing's release published.
+    #[cfg(feature = "test-support")]
+    pub fn fixture_space_notification_revisions(
+        &self,
+        cause: carrick_sched_core::spaces::notification::SpaceWaitCause,
+    ) -> Result<Vec<(NonZeroU64, u64)>, TrapError> {
+        let ram = {
+            let custody = self
+                .custody
+                .lock()
+                .map_err(|_| fail("physical custody poisoned"))?;
+            Arc::clone(&custody.ram)
+        };
+        let zone = anonymous_owner::retained_cow_zone(&ram)?;
+        Ok((0..carrick_sched_core::spaces::ADDRESS_SPACES)
+            .filter_map(carrick_sched_core::spaces::SpaceIndex::from_index)
+            .filter_map(|index| NonZeroU64::new(zone.spaces.key(index)))
+            .filter_map(|mm| {
+                let source = zone.space_entry(mm)?.live_notifications().ok()?;
+                Some((mm, source.observe(cause).revision()))
+            })
+            .collect())
     }
 
     #[cfg(any(test, feature = "test-support"))]
