@@ -279,9 +279,11 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
     /// - `budget` blocks ran (the caller bounds it by
     ///   [`carrick_softmmu::block_cache::CHAIN_QUANTUM`], so an armed timer
     ///   is polled at least that often);
-    /// - `host_kicked` reports a kick, or the local APIC has a request in
-    ///   `IRR` (an IPI or an injected interrupt): both are read before every
-    ///   successor, so neither waits for the budget;
+    /// - `host_kicked` reports a kick, or the CPU would recognize a request
+    ///   in `IRR` (an IPI, an injected interrupt or an expired timer) with
+    ///   `IF` set and above `PPR`: both are read before every successor, so
+    ///   neither waits for the budget. A request `IF` or `PPR` holds back
+    ///   does not end the chain (#3828, `interrupt_recognizable`);
     /// - the block did not end in plain control flow: a syscall, a sensitive
     ///   instruction (`MOV CR3`, `WRMSR`, `STI`, `IRETQ`, `HLT`, ...), a
     ///   restart, a fault, or any exit other than `Continue`. Plain control
