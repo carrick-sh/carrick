@@ -587,6 +587,13 @@
       "ceiling": 37,
       "reason": "#2876: x86 pause(2) (34) has no asm-generic number, so the shared x86 decode (normalize_legacy) lowers it to a new private ordinal, CARRICK_PRIVATE_X86_PAUSE, beside the existing CARRICK_PRIVATE_X86_* family; the ring serves it with the neutral rt_sigsuspend owner. It is an ISA decode mechanic, not neutral logic. It retires with the private x86 ordinals when x86 legacy decoding moves to an ISA crate (#3178).",
       "issue": 3178
+    },
+    {
+      "family": "personality_ref",
+      "crate_name": "carrick-kernel",
+      "ceiling": 2791,
+      "reason": "#1790: step 2 moves Linux splice(2) and tee(2) argument validation out of carrick-kernel into carrick-personality-linux::splice so the ring and host venues share one validator instead of duplicating Linux rules. The rise is transfer.rs calling those shared validator items; it retires when host-side splice/tee dispatch leaves carrick-kernel under #1790 / #3734.",
+      "issue": 1790
     }
   ]
 }
