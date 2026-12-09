@@ -344,6 +344,19 @@ fn serial_host_metadata_window_reuses_released_chunks() {
     }
 }
 
+/// The fixture venue's vfork lifecycle loans on this thread (#3799).
+#[derive(Default)]
+struct VforkLifecycles {
+    next: u64,
+    live: std::collections::BTreeMap<u64, carrick_el1_abi::VforkBorrower>,
+    lends: Vec<carrick_el1_abi::VforkBorrower>,
+    returns: Vec<carrick_el1_abi::VforkBorrower>,
+}
+std::thread_local! {
+    static VFORK_LIFECYCLES: std::cell::RefCell<VforkLifecycles> =
+        std::cell::RefCell::new(VforkLifecycles::default());
+}
+
 struct TestStockCrossing {
     #[cfg(test)]
     ipc: Option<(
@@ -695,6 +708,63 @@ impl ForkStockCrossing for TestStockCrossing {
         #[cfg(not(test))]
         let _ = cpu;
         let tag = unsafe { *(record_gpa as *const u64) };
+        // #3799: the lifecycle-only loan of a borrowing vfork child, served
+        // as the HVC #6 venue serves it: a fresh record and control window
+        // per lend, cleared and accepted once on return.
+        if let Some(kind) = carrick_el1_abi::VforkLifecycleKind::decode(tag) {
+            let exchange =
+                unsafe { &mut *(record_gpa as *mut carrick_el1_abi::VforkLifecycleExchange) };
+            let borrower = exchange.borrower().ok_or(NativeProcessError::Invalid)?;
+            return VFORK_LIFECYCLES.with(|lifecycles| {
+                let mut lifecycles = lifecycles.borrow_mut();
+                match kind {
+                    carrick_el1_abi::VforkLifecycleKind::Lend => {
+                        type ControlsArray =
+                            [ThreadControlSlot; carrick_el1_abi::THREAD_POOL_ENTRIES + 1];
+                        let layout = std::alloc::Layout::from_size_align(
+                            core::mem::size_of::<ThreadLifecyclePage>(),
+                            16384,
+                        )
+                        .unwrap();
+                        let page = unsafe {
+                            let page =
+                                std::alloc::alloc_zeroed(layout).cast::<ThreadLifecyclePage>();
+                            (*page) = ThreadLifecyclePage::new();
+                            page
+                        };
+                        let controls: &'static mut ControlsArray =
+                            Box::leak(Box::new(core::array::from_fn(|_| ThreadControlSlot::new())));
+                        let lifecycle = carrick_el1_abi::ForkLifecycleLoan::new(
+                            KernelVa::new(page as u64),
+                            KernelVa::new(controls as *mut _ as u64),
+                        )
+                        .unwrap();
+                        lifecycles.next += 1;
+                        let id = NonZeroU64::new(0x8000_0000_0000_0000 | lifecycles.next).unwrap();
+                        if !exchange.grant(id, lifecycle, controls as *mut _ as u64) {
+                            return Err(NativeProcessError::Invalid);
+                        }
+                        lifecycles.live.insert(id.get(), borrower);
+                        lifecycles.lends.push(borrower);
+                        Ok(())
+                    }
+                    carrick_el1_abi::VforkLifecycleKind::Return => {
+                        let id = exchange.returned_id().ok_or(NativeProcessError::Invalid)?;
+                        // Only the borrower the loan names returns it.
+                        if lifecycles.live.get(&id.get()) != Some(&borrower) {
+                            exchange.refuse(ForkStockRefusal::Stale);
+                            return Ok(());
+                        }
+                        lifecycles.live.remove(&id.get());
+                        lifecycles.returns.push(borrower);
+                        if !exchange.accept_return() {
+                            return Err(NativeProcessError::Invalid);
+                        }
+                        Ok(())
+                    }
+                }
+            });
+        }
         match ForkStockKind::decode(tag) {
             Some(ForkStockKind::Loan) => {
                 let on_loan = self.on_loan.lock().unwrap().take();
@@ -2321,7 +2391,7 @@ fn first_exec_after_fork_exit_reuses_the_slot_with_a_fresh_root_incarnation() {
     // final host settlement, after the real gate and install transitions.
     assert_eq!(
         service.finish_exec_successor(
-            fixture.address,
+            super::native_process_runtime::NativeExecPredecessor::Owned(fixture.address),
             successor.address,
             carrick_el1_abi::ExecCommitEffects::COMPLETE,
         ),
