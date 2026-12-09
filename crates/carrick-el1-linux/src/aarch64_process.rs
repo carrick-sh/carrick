@@ -3002,7 +3002,6 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         ),
         NativeProcessError,
     > {
-        use super::native_process_runtime::LentVforkLifecycle;
         let _ = lender;
         let parent_page = self.task.lifecycle_refs().map(|(page, _)| page);
         #[cfg(all(not(target_os = "none"), any(test, feature = "host-test")))]
@@ -3013,58 +3012,25 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             (address != 0).then(|| unsafe { &*(address as *const ThreadLifecyclePage) })
         });
         let parent_page = parent_page.ok_or(NativeProcessError::Stale)?;
-        let mut exchange = carrick_el1_abi::VforkLifecycleExchange::lend(borrower);
-        let crossed = self
-            .crossing
-            .cross_fork_stock(&raw mut exchange as u64, u64::from(self.worker()));
-        let loan = match LentVforkLifecycle::from_answer(borrower, &exchange) {
-            Some(Ok(loan)) => {
-                crossed?;
-                loan
-            }
-            // No record or window to lend is the fork-stock capacity limit.
-            Some(Err(_)) => return Err(NativeProcessError::Exhausted),
-            None => {
-                crossed?;
-                return Err(NativeProcessError::Stale);
-            }
-        };
-        let lifecycle = loan.lifecycle();
-        // The carrier never lends a record a live MM uses: a custody fault.
-        if lifecycle.page.raw() == self.task.metadata.lifecycle_page.load(Ordering::Acquire) {
-            super::dispatch::invalid_completion(super::dispatch::NativeInvariant::PhysicalCustody(
-                super::dispatch::PhysicalCustodyInvariant::VforkLoanMismatch,
-            ));
-        }
-        // SAFETY: the carrier lent this zeroed record and control window
-        // exclusively to this clone; both are mapped in every root.
-        let reset = unsafe {
-            ThreadLifecyclePage::initialize_fork_child_at(
-                lifecycle.page.raw() as *mut ThreadLifecyclePage,
+        // SAFETY: the crossing is HVC #6's fork-stock venue, whose lent
+        // metadata every root maps.
+        unsafe {
+            super::fork_loan::lend_vfork_lifecycle(
+                borrower,
+                self.task.metadata.lifecycle_page.load(Ordering::Acquire),
                 parent_page,
-            );
-            let controls = lifecycle.controls.raw() as *const ThreadControlSlot;
-            (0..=carrick_el1_abi::THREAD_POOL_ENTRIES).all(|index| {
-                (&*controls.add(index))
-                    .reset_for_host_birth(carrick_el1_abi::BlockedMask(0))
-                    .is_ok()
-            })
-        };
-        if !reset {
-            let _ = self.return_vfork_lifecycle(loan);
-            return Err(NativeProcessError::Stale);
+                super::fork_loan::LentControls::Retained,
+                |exchange| {
+                    self.crossing.cross_fork_stock(
+                        core::ptr::from_mut(exchange) as u64,
+                        u64::from(self.worker()),
+                    )
+                },
+                // No record or window to lend is the fork-stock capacity
+                // limit, as for a fork loan.
+                |_| NativeProcessError::Exhausted,
+            )
         }
-        // SAFETY: as above; the record outlives the loan the runtime holds.
-        let resources = unsafe {
-            NativeLifecycleResources {
-                page: &*(lifecycle.page.raw() as *const ThreadLifecyclePage),
-                controls: core::slice::from_raw_parts(
-                    lifecycle.controls.raw() as *const ThreadControlSlot,
-                    carrick_el1_abi::THREAD_POOL_ENTRIES + 1,
-                ),
-            }
-        };
-        Ok((loan, resources))
     }
     fn return_vfork_lifecycle(
         &mut self,
@@ -3076,14 +3042,12 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             super::native_process_runtime::LentVforkLifecycle,
         ),
     > {
-        let mut exchange = loan.return_request();
-        let crossed = self
-            .crossing
-            .cross_fork_stock(&raw mut exchange as u64, u64::from(self.worker()));
-        match loan.returned(&exchange) {
-            Ok(()) => Ok(()),
-            Err((_, loan)) => Err((crossed.err().unwrap_or(NativeProcessError::Stale), loan)),
-        }
+        super::fork_loan::return_vfork_lifecycle(loan, |exchange| {
+            self.crossing.cross_fork_stock(
+                core::ptr::from_mut(exchange) as u64,
+                u64::from(self.worker()),
+            )
+        })
     }
     fn prepared_context(&self, prepared: &Self::PreparedMm) -> AddressContext<RootGpa> {
         prepared.address
