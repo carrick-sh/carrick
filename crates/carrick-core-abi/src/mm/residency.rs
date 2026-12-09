@@ -117,8 +117,6 @@ pub struct FrameGrantResidencyRecord {
 impl FrameGrantResidencyRecord {
     pub const COMMITTED_OFFSET: usize = core::mem::offset_of!(Self, committed);
     pub const TRANSFER_PINS_OFFSET: usize = core::mem::offset_of!(Self, transfer_pins);
-    const INDEX_OFFSET: usize = core::mem::offset_of!(Self, index);
-    const CLASS_ROWS_OFFSET: usize = core::mem::offset_of!(Self, class_rows);
     pub const fn new() -> Self {
         Self {
             state: AtomicU64::new(GRANT_EMPTY),
@@ -3250,8 +3248,11 @@ mod tests {
         assert_eq!(FrameGrantResidencyRecord::COMMITTED_OFFSET, 72);
         assert_eq!(FrameGrantResidencyRecord::TRANSFER_PINS_OFFSET, 136);
         // The segment index lives in the record's former tail padding.
-        assert_eq!(FrameGrantResidencyRecord::INDEX_OFFSET, 144);
-        assert_eq!(FrameGrantResidencyRecord::CLASS_ROWS_OFFSET, 152);
+        assert_eq!(core::mem::offset_of!(FrameGrantResidencyRecord, index), 144);
+        assert_eq!(
+            core::mem::offset_of!(FrameGrantResidencyRecord, class_rows),
+            152
+        );
         assert_eq!(core::mem::size_of::<FrameGrantResidencyTable>(), 795_200);
         assert_eq!(core::mem::align_of::<FrameGrantResidencyTable>(), 64);
 
