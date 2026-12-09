@@ -44,6 +44,9 @@ __asm__(".globl restorer\nrestorer:\n mov $15,%eax\n syscall\n hlt\n");
 #define SYS_mmap 9
 #define SYS_rt_sigaction 13
 #define SYS_rt_sigprocmask 14
+#define SYS_pause 34
+#define SYS_nanosleep 35
+#define SYS_alarm 37
 #define SYS_setitimer 38
 #define SYS_exit 60
 #define SYS_wait4 61
@@ -51,6 +54,7 @@ __asm__(".globl restorer\nrestorer:\n mov $15,%eax\n syscall\n hlt\n");
 #define SYS_fork 57
 #define SYS_gettid 186
 #define SYS_futex 202
+#define SYS_sched_setaffinity 203
 #define SYS_clock_gettime 228
 #define SYS_exit_group 231
 #define SYS_epoll_wait 232
@@ -227,6 +231,246 @@ void start_c(long *sp) {
     line("thread_read_ret", thread_ret);
     line("thread_took_it", alarm_tid == thread_tid);
     on_time("thread");
+
+    // Unblock SIGALRM on main and pin to CPU 0 so all following re-arm and
+    // deadline-merge scenarios share one vCPU slot and hardware timer.
+    sc(SYS_rt_sigprocmask, 1 /* SIG_UNBLOCK */, (long)&block, 0, 8, 0, 0);
+    unsigned long cpu0 = 1;
+    if (sc(SYS_sched_setaffinity, 0, sizeof(cpu0), (long)&cpu0, 0, 0, 0) != 0) finish(97);
+
+    // P0 #1a: repeating ITIMER_REAL in a busy loop (tick 2 must re-arm).
+    {
+        struct itimerval it = {{0, 60 * 1000}, {0, 60 * 1000}};
+        struct itimerval off = {{0, 0}, {0, 0}};
+        alarms = 0;
+        alarm_ns = 0;
+        long t0 = now_ns();
+        if (sc(SYS_setitimer, 0, (long)&it, 0, 0, 0, 0) != 0) finish(98);
+        long cap = t0 + 1500000000L;
+        while (alarms < 2 && now_ns() < cap) {
+        }
+        long t2 = alarm_ns;
+        long got = alarms;
+        sc(SYS_setitimer, 0, (long)&off, 0, 0, 0, 0);
+        long late_ms = (t2 - t0) / 1000000 - 120;
+        line("repeat_busy_reached", got >= 2);
+        line("repeat_busy_on_time", got >= 2 && late_ms >= 0 && late_ms < BOUND_MS);
+    }
+
+    // P0 #1b: one-shot ITIMER_REAL + short nanosleep + busy loop. Waking from
+    // idle must keep the armed alarm when queued() == 0.
+    {
+        arm();
+        long ts[2] = {0, 15 * 1000000};
+        sc(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
+        long cap = armed_ns + 1500000000L;
+        while (!alarms && now_ns() < cap) {
+        }
+        on_time("after_sleep");
+    }
+
+    // P0 #1c: repeating ITIMER_REAL where tick 1 fires via pause()
+    // (fire_due_real_timer), followed by a busy loop for tick 2.
+    {
+        struct itimerval it = {{0, 60 * 1000}, {0, 60 * 1000}};
+        struct itimerval off = {{0, 0}, {0, 0}};
+        alarms = 0;
+        alarm_ns = 0;
+        long t0 = now_ns();
+        if (sc(SYS_setitimer, 0, (long)&it, 0, 0, 0, 0) != 0) finish(99);
+        long pret = sc(SYS_pause, 0, 0, 0, 0, 0, 0);
+        long cap = t0 + 1500000000L;
+        while (alarms < 2 && now_ns() < cap) {
+        }
+        long t2 = alarm_ns;
+        long got = alarms;
+        sc(SYS_setitimer, 0, (long)&off, 0, 0, 0, 0);
+        long late_ms = (t2 - t0) / 1000000 - 120;
+        line("pause_busy_ret", pret);
+        line("pause_busy_reached", got >= 2);
+        line("pause_busy_on_time", got >= 2 && late_ms >= 0 && late_ms < BOUND_MS);
+    }
+
+    // P0 #1d: two processes on CPU 0 with different ITIMER_REAL due points:
+    // parent arms 150 ms, then child arms 50 ms and pauses. At 50 ms child's
+    // expiry claims the zone word and disarms the timer; serve_process_alarms
+    // must republish and re-arm parent's 150 ms deadline for parent's busy loop.
+    {
+        int spipe[2];
+        if (!pipe_fds(spipe)) finish(100);
+        long cpid = sc(SYS_fork, 0, 0, 0, 0, 0, 0);
+        if (cpid == 0) {
+            unsigned long ccpu0 = 1;
+            sc(SYS_sched_setaffinity, 0, sizeof(ccpu0), (long)&ccpu0, 0, 0, 0);
+            char b = 0;
+            sc(SYS_read, spipe[0], (long)&b, 1, 0, 0, 0);
+            struct itimerval cit = {{0, 0}, {0, 50 * 1000}};
+            alarms = 0;
+            if (sc(SYS_setitimer, 0, (long)&cit, 0, 0, 0, 0) != 0) sc(SYS_exit, 2, 0, 0, 0, 0, 0);
+            sc(SYS_pause, 0, 0, 0, 0, 0, 0);
+            sc(SYS_exit, alarms == 1 ? 0 : 1, 0, 0, 0, 0, 0);
+        }
+        struct itimerval pit = {{0, 0}, {0, 150 * 1000}};
+        alarms = 0;
+        alarm_ns = 0;
+        long pt0 = now_ns();
+        if (sc(SYS_setitimer, 0, (long)&pit, 0, 0, 0, 0) != 0) finish(101);
+        char b = 'g';
+        sc(SYS_write, spipe[1], (long)&b, 1, 0, 0, 0);
+        long pcap = pt0 + 1500000000L;
+        while (!alarms && now_ns() < pcap) {
+        }
+        long pt1 = alarm_ns;
+        long pgot = alarms;
+        int cstat = -1;
+        sc(SYS_wait4, cpid, (long)&cstat, 0, 0, 0, 0);
+        sc(SYS_close, spipe[0], 0, 0, 0, 0, 0);
+        sc(SYS_close, spipe[1], 0, 0, 0, 0, 0);
+        long plate = (pt1 - pt0) / 1000000 - 150;
+        line("two_proc_child_ok", cstat == 0);
+        line("two_proc_parent_alarms", pgot);
+        line("two_proc_parent_on_time", pgot == 1 && plate >= 0 && plate < BOUND_MS);
+    }
+
+    // P0 #2a-1: Forked child (whose nanosleep parks in ring on SlotTimer(0))
+    // sleeps 100 ms on CPU 0; parent then calls alarm(10) on CPU 0 and polls a
+    // non-blocking pipe with queued()==0 so idle never restores the timer.
+    // alarm(10) must merge to the earlier 100 ms timed park deadline.
+    {
+        int p_start[2], p_done[2];
+        if (!pipe_fds(p_start) || sc(SYS_pipe2, (long)p_done, 0x800 /* O_NONBLOCK */, 0, 0, 0, 0) != 0)
+            finish(102);
+        long cpid = sc(SYS_fork, 0, 0, 0, 0, 0, 0);
+        if (cpid == 0) {
+            unsigned long ccpu0 = 1;
+            sc(SYS_sched_setaffinity, 0, sizeof(ccpu0), (long)&ccpu0, 0, 0, 0);
+            long ts[2] = {0, 100 * 1000000};
+            long ct0 = now_ns();
+            char b = 's';
+            sc(SYS_write, p_start[1], (long)&b, 1, 0, 0, 0);
+            sc(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
+            long elapsed_ms = (now_ns() - ct0) / 1000000;
+            sc(SYS_write, p_done[1], (long)&b, 1, 0, 0, 0);
+            int on_time = elapsed_ms >= 100 && elapsed_ms < 100 + BOUND_MS;
+            sc(SYS_exit, on_time ? 0 : 2, 0, 0, 0, 0, 0);
+        }
+        char b = 0;
+        sc(SYS_read, p_start[0], (long)&b, 1, 0, 0, 0);
+        long yield_ts[2] = {0, 20 * 1000000};
+        sc(SYS_nanosleep, (long)yield_ts, 0, 0, 0, 0, 0);
+        sc(SYS_alarm, 10, 0, 0, 0, 0, 0);
+        long cap = now_ns() + 1500000000L;
+        int got = 0;
+        while (now_ns() < cap) {
+            if (sc(SYS_read, p_done[0], (long)&b, 1, 0, 0, 0) == 1) {
+                got = 1;
+                break;
+            }
+        }
+        sc(SYS_alarm, 0, 0, 0, 0, 0, 0);
+        if (!got) sc(SYS_kill, cpid, SIGKILL, 0, 0, 0, 0);
+        int cstat = -1;
+        sc(SYS_wait4, cpid, (long)&cstat, 0, 0, 0, 0);
+        sc(SYS_close, p_start[0], 0, 0, 0, 0, 0);
+        sc(SYS_close, p_start[1], 0, 0, 0, 0, 0);
+        sc(SYS_close, p_done[0], 0, 0, 0, 0, 0);
+        sc(SYS_close, p_done[1], 0, 0, 0, 0, 0);
+        line("sleep_merge_done", got);
+        line("sleep_merge_on_time", got && cstat == 0);
+    }
+
+    // P0 #2a-2: Two processes on CPU 0 with different ITIMER_REAL due points:
+    // Process A arms 100 ms and blocks in pipe read (no slot timer of its own);
+    // Process B then calls alarm(10) and polls a non-blocking pipe with
+    // queued()==0. Process B's later alarm(10) must not overwrite Process A's
+    // earlier 100 ms deadline.
+    {
+        int p_start[2], p_done[2];
+        if (!pipe_fds(p_start) || sc(SYS_pipe2, (long)p_done, 0x800 /* O_NONBLOCK */, 0, 0, 0, 0) != 0)
+            finish(103);
+        long cpid = sc(SYS_fork, 0, 0, 0, 0, 0, 0);
+        if (cpid == 0) {
+            unsigned long ccpu0 = 1;
+            sc(SYS_sched_setaffinity, 0, sizeof(ccpu0), (long)&ccpu0, 0, 0, 0);
+            char b = 0;
+            sc(SYS_read, p_start[0], (long)&b, 1, 0, 0, 0);
+            long yield_ts[2] = {0, 20 * 1000000};
+            sc(SYS_nanosleep, (long)yield_ts, 0, 0, 0, 0, 0);
+            sc(SYS_alarm, 10, 0, 0, 0, 0, 0);
+            long cap = now_ns() + 1500000000L;
+            int got = 0;
+            while (now_ns() < cap) {
+                if (sc(SYS_read, p_done[0], (long)&b, 1, 0, 0, 0) == 1) {
+                    got = 1;
+                    break;
+                }
+            }
+            sc(SYS_alarm, 0, 0, 0, 0, 0, 0);
+            sc(SYS_exit, got ? 0 : 1, 0, 0, 0, 0, 0);
+        }
+        struct itimerval it = {{0, 0}, {0, 100 * 1000}};
+        alarms = 0;
+        alarm_ns = 0;
+        long t0 = now_ns();
+        if (sc(SYS_setitimer, 0, (long)&it, 0, 0, 0, 0) != 0) finish(104);
+        char b = 's';
+        sc(SYS_write, p_start[1], (long)&b, 1, 0, 0, 0);
+        long rret = sc(SYS_read, fds[0], (long)&c, 1, 0, 0, 0);
+        sc(SYS_write, p_done[1], (long)&b, 1, 0, 0, 0);
+        int cstat = -1;
+        sc(SYS_wait4, cpid, (long)&cstat, 0, 0, 0, 0);
+        sc(SYS_close, p_start[0], 0, 0, 0, 0, 0);
+        sc(SYS_close, p_start[1], 0, 0, 0, 0, 0);
+        sc(SYS_close, p_done[0], 0, 0, 0, 0, 0);
+        sc(SYS_close, p_done[1], 0, 0, 0, 0, 0);
+        long late_ms = (alarm_ns - t0) / 1000000 - 100;
+        line("itimer_merge_ret", rret);
+        line("itimer_merge_done", cstat == 0 && alarms == 1);
+        line("itimer_merge_on_time",
+             cstat == 0 && alarms == 1 && late_ms >= 0 && late_ms < BOUND_MS);
+    }
+
+    // P0 #2b: Process A arms ITIMER_REAL(100ms) on CPU 0 and spins; Process B
+    // (separate process, no itimer of its own) parks in nanosleep(3s) on CPU 0
+    // (arm_park_timer), returning CPU 0 to spinning Process A with queued()==0.
+    // arm_park_timer must read hardware_deadline and never clobber 100 ms with 3 s.
+    {
+        int p_ready[2], p_go[2];
+        if (!pipe_fds(p_ready) || !pipe_fds(p_go)) finish(105);
+        long cpid = sc(SYS_fork, 0, 0, 0, 0, 0, 0);
+        if (cpid == 0) {
+            unsigned long ccpu0 = 1;
+            sc(SYS_sched_setaffinity, 0, sizeof(ccpu0), (long)&ccpu0, 0, 0, 0);
+            char b = 'r';
+            sc(SYS_write, p_ready[1], (long)&b, 1, 0, 0, 0);
+            sc(SYS_read, p_go[0], (long)&b, 1, 0, 0, 0);
+            long ts[2] = {3, 0};
+            sc(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
+            sc(SYS_exit, 0, 0, 0, 0, 0, 0);
+        }
+        char b = 0;
+        sc(SYS_read, p_ready[0], (long)&b, 1, 0, 0, 0);
+        struct itimerval it = {{0, 0}, {0, 100 * 1000}};
+        alarms = 0;
+        alarm_ns = 0;
+        long t0 = now_ns();
+        if (sc(SYS_setitimer, 0, (long)&it, 0, 0, 0, 0) != 0) finish(106);
+        b = 'g';
+        sc(SYS_write, p_go[1], (long)&b, 1, 0, 0, 0);
+        long cap = t0 + 1500000000L;
+        while (!alarms && now_ns() < cap) {
+        }
+        long late_ms = (alarm_ns - t0) / 1000000 - 100;
+        sc(SYS_kill, cpid, SIGKILL, 0, 0, 0, 0);
+        int cstat = -1;
+        sc(SYS_wait4, cpid, (long)&cstat, 0, 0, 0, 0);
+        sc(SYS_close, p_ready[0], 0, 0, 0, 0, 0);
+        sc(SYS_close, p_ready[1], 0, 0, 0, 0, 0);
+        sc(SYS_close, p_go[0], 0, 0, 0, 0, 0);
+        sc(SYS_close, p_go[1], 0, 0, 0, 0, 0);
+        line("park_merge_alarms", alarms);
+        line("park_merge_on_time", alarms == 1 && late_ms >= 0 && late_ms < BOUND_MS);
+    }
     finish(7);
 }
 __asm__(".globl _start\n_start:\n mov %rsp,%rdi\n and $-16,%rsp\n call start_c\n hlt\n");

@@ -1671,6 +1671,9 @@ pub struct Aarch64NativeProcessService<'a, X = HvcForkStockCrossing> {
     signal_frames: carrick_el1_abi::SignalFrameCustody,
     /// Guest kernel counters for per-site process-entry census (#3270).
     pub(crate) counters: Option<&'a carrick_el1_abi::Counters>,
+    /// Hosted test observer for every deadline written to `arm_signal_timer`.
+    #[cfg(test)]
+    pub(crate) armed_signal_timers: alloc::vec::Vec<u64>,
 }
 
 /// ARM mechanics for the shared exact-MM native user-write continuation.
@@ -2021,6 +2024,8 @@ impl<'a, X: ForkStockCrossing> Aarch64NativeProcessService<'a, X> {
             residency: None,
             signal_frames: carrick_el1_abi::SignalFrameCustody::Carrier,
             counters: None,
+            #[cfg(test)]
+            armed_signal_timers: alloc::vec::Vec::new(),
         }
     }
 
@@ -2350,8 +2355,11 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
     #[cfg(not(target_os = "none"))]
     fn arm_signal_timer(
         &mut self,
-        _deadline: carrick_guest_arch::Deadline,
+        deadline: carrick_guest_arch::Deadline,
     ) -> Result<(), crate::native_process_runtime::NativeFailure> {
+        #[cfg(test)]
+        self.armed_signal_timers.push(deadline.0.raw());
+        let _ = deadline;
         Ok(())
     }
     #[inline(never)]
