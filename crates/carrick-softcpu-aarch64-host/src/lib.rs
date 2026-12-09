@@ -21,15 +21,15 @@ pub use facade::{
 };
 pub use memory::SoftMemory;
 pub use runner::{
-    El1RouteCensus, Hvc2ReplyCensus, SoftCarrierActiveError, SoftEl0FaultVerdict,
-    SoftFaultTermination, SoftHostSignalScope, SoftProcessRun, SoftRootBoot, SoftRootCustody,
-    SoftRootEnd, SoftRootParts, SoftRootPublication, SoftSingleProcessConfig, SoftZone,
-    SoftZoneExit, boot_soft_root, drive_single_process_engine, finalize_soft_root_image,
-    run_single_process, run_single_process_with_executor,
-    run_single_process_with_executor_and_setup, sample_el1_counted_enosys,
-    sample_el1_lifecycle_declines, sample_el1_process_entries, sample_el1_routes,
-    sample_el1_served, sample_root_publication, serve_soft_el0_fault, soft_capability_refusal,
-    soft_native_signal_checkpoint, soft_root_entry_verdict,
+    El1RouteCensus, Hvc2ReplyCensus, SingleProcessSummary, SoftCarrierActiveError,
+    SoftEl0FaultVerdict, SoftFaultTermination, SoftHostSignalScope, SoftProcessRun, SoftRootBoot,
+    SoftRootCustody, SoftRootEnd, SoftRootParts, SoftRootPublication, SoftRootTaskState,
+    SoftSingleProcessConfig, SoftZone, SoftZoneExit, boot_soft_root, drive_single_process_engine,
+    finalize_soft_root_image, finish_single_process_summary, run_single_process,
+    run_single_process_with_executor, run_single_process_with_executor_and_setup,
+    sample_el1_counted_enosys, sample_el1_lifecycle_declines, sample_el1_process_entries,
+    sample_el1_routes, sample_el1_served, sample_root_publication, serve_soft_el0_fault,
+    soft_capability_refusal, soft_native_signal_checkpoint, soft_root_entry_verdict,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use runner::{
