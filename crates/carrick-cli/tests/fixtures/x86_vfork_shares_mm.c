@@ -84,7 +84,10 @@ __asm__(".globl thread_spawn\n"
         " syscall\n"
         "1: ret\n");
 
+// -DROUNDS=n runs n rounds; the root still prints `ok=8`.
+#ifndef ROUNDS
 #define ROUNDS 8
+#endif
 static volatile unsigned long stored;
 static volatile unsigned long after_failed_exec;
 static volatile long sibling_count;
