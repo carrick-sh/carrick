@@ -2800,8 +2800,11 @@ fn gateway_image() -> (Vec<u8>, [usize; 5]) {
     ]);
     code.extend_from_slice(&[0x49, 0x89, 0xff]); // r15 = ctx
     gw_store(&mut code, 4, offset_of!(SoftCpuContext, host_rsp));
+    // The host's vector registers are caller-saved across this call and a
+    // native body never touches the x87 state, so MXCSR is the only host FP
+    // state a SIMD block can change.
     gw_if_simd(&mut code, |code| {
-        gw_fx(code, false, offset_of!(SoftCpuContext, host_fxsave));
+        gw_mxcsr(code, false, offset_of!(SoftCpuContext, host_fxsave) + 24);
     });
     gw_restore_guest(&mut code);
     gw_jump_ctx(&mut code, offset_of!(SoftCpuContext, entry_exec_addr));
@@ -2898,9 +2901,22 @@ fn gw_if_simd(code: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
     code[patch..patch + 4].copy_from_slice(&rel.to_le_bytes());
 }
 
-fn gw_fx(code: &mut Vec<u8>, restore: bool, offset: usize) {
-    code.extend_from_slice(&[0x49, 0x0f, 0xae, if restore { 0x8f } else { 0x87 }]);
+/// `LDMXCSR` (`load`) or `STMXCSR` on `[r15 + offset]`.
+fn gw_mxcsr(code: &mut Vec<u8>, load: bool, offset: usize) {
+    code.extend_from_slice(&[0x41, 0x0f, 0xae, if load { 0x97 } else { 0x9f }]);
     code.extend_from_slice(&(offset as i32).to_le_bytes());
+}
+
+/// `MOVDQU` between `xmm` and its slot in the guest `FXSAVE` image.
+fn gw_guest_xmm(code: &mut Vec<u8>, load: bool, xmm: u8) {
+    code.extend_from_slice(&[
+        0xf3,
+        0x41 | if xmm >= 8 { 4 } else { 0 },
+        0x0f,
+        if load { 0x6f } else { 0x7f },
+        0x87 | ((xmm & 7) << 3),
+    ]);
+    code.extend_from_slice(&((CTX_FXSAVE_OFF + 160 + usize::from(xmm) * 16) as i32).to_le_bytes());
 }
 
 fn gw_jump_ctx(code: &mut Vec<u8>, offset: usize) {
@@ -2956,35 +2972,32 @@ fn gw_save_guest(code: &mut Vec<u8>, from_probe: bool, from_lahf: bool) {
 fn gw_save_guest_simd(code: &mut Vec<u8>) {
     // Native bodies can modify XMM/MXCSR only. Keep the emulated x87 image,
     // including FIP/FDP, under context ownership across every block/helper.
-    // STMXCSR [r15+fxsave+24]
-    code.extend_from_slice(&[0x41, 0x0f, 0xae, 0x9f]);
-    code.extend_from_slice(&((CTX_FXSAVE_OFF + 24) as i32).to_le_bytes());
+    gw_mxcsr(code, false, CTX_FXSAVE_OFF + 24);
     for xmm in 0..16u8 {
-        // MOVDQU [r15+fxsave+160+xmm*16],xmm
-        code.extend_from_slice(&[
-            0xf3,
-            0x41 | if xmm >= 8 { 4 } else { 0 },
-            0x0f,
-            0x7f,
-            0x87 | ((xmm & 7) << 3),
-        ]);
-        code.extend_from_slice(
-            &((CTX_FXSAVE_OFF + 160 + usize::from(xmm) * 16) as i32).to_le_bytes(),
-        );
+        gw_guest_xmm(code, false, xmm);
+    }
+}
+
+/// The inverse of [`gw_save_guest_simd`]: the same sixteen registers and
+/// MXCSR, and nothing else. A full `FXRSTOR` here and a full host
+/// `FXSAVE`/`FXRSTOR` pair around it cost three microcoded state switches for
+/// every block that names a vector register (#3863).
+fn gw_restore_guest_simd(code: &mut Vec<u8>) {
+    gw_mxcsr(code, true, CTX_FXSAVE_OFF + 24);
+    for xmm in 0..16u8 {
+        gw_guest_xmm(code, true, xmm);
     }
 }
 
 fn gw_restore_host(code: &mut Vec<u8>) {
     code.push(0xfc); // CLD before every Rust call and host return
     gw_if_simd(code, |code| {
-        gw_fx(code, true, offset_of!(SoftCpuContext, host_fxsave));
+        gw_mxcsr(code, true, offset_of!(SoftCpuContext, host_fxsave) + 24);
     });
 }
 
 fn gw_restore_guest(code: &mut Vec<u8>) {
-    gw_if_simd(code, |code| {
-        gw_fx(code, true, CTX_FXSAVE_OFF);
-    });
+    gw_if_simd(code, gw_restore_guest_simd);
     gw_load(code, 0, offset_of!(SoftCpuContext, rflags));
     // Load only the native-body flags into the host: and rax, GUEST_HOST_FLAGS;
     // or rax, 0x202 (reserved bit 1, host IF); push rax; popfq.
@@ -3047,6 +3060,46 @@ mod tests {
 
     fn test_extents() -> ExtentTable {
         ExtentTable::new().expect("fresh invalidation domain")
+    }
+
+    /// #3863: the gateway moves MXCSR and the sixteen XMM registers, never a
+    /// whole FXSAVE image. One guest restore per way into translated code
+    /// (entry and the three helper returns), one guest save per way out (the
+    /// exit and the three helper calls), and the host MXCSR saved once and
+    /// reloaded on each way out.
+    #[test]
+    fn gateway_switches_mxcsr_and_xmm_without_full_fp_state_switches() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+        let (image, _) = gateway_image();
+        let (mut loads, mut stores, mut ldmxcsr, mut stmxcsr) = (0, 0, 0, 0);
+        let mut loaded = std::collections::BTreeSet::new();
+        for insn in Decoder::with_ip(64, &image, 0, DecoderOptions::NONE) {
+            match insn.mnemonic() {
+                Mnemonic::Fxsave
+                | Mnemonic::Fxsave64
+                | Mnemonic::Fxrstor
+                | Mnemonic::Fxrstor64
+                | Mnemonic::Xsave
+                | Mnemonic::Xsave64
+                | Mnemonic::Xrstor
+                | Mnemonic::Xrstor64
+                | Mnemonic::Fnsave
+                | Mnemonic::Frstor => panic!("full FP state switch at {:#x}", insn.ip()),
+                Mnemonic::Movdqu if insn.op0_kind() == OpKind::Register => {
+                    loads += 1;
+                    loaded.insert(insn.op0_register());
+                }
+                Mnemonic::Movdqu => stores += 1,
+                Mnemonic::Ldmxcsr => ldmxcsr += 1,
+                Mnemonic::Stmxcsr => stmxcsr += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(loaded.len(), 16);
+        assert_eq!((loads, stores), (4 * 16, 4 * 16));
+        // Guest MXCSR: four loads and four stores. Host MXCSR: one store at
+        // entry and four loads (the exit and the three helper calls).
+        assert_eq!((ldmxcsr, stmxcsr), (4 + 4, 4 + 1));
     }
 
     #[test]

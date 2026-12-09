@@ -7043,3 +7043,81 @@ fn inline_push_pop_fault_before_moving_rsp_or_the_register() {
     assert_eq!(cpu.context().gpr[reg::RSP], rsp);
     assert_eq!(cpu.complex_step_count(), 0);
 }
+
+#[allow(deprecated)]
+fn host_mxcsr() -> u32 {
+    // SAFETY: SSE is mandatory on x86_64 and `_mm_getcsr` reads MXCSR directly.
+    unsafe { core::arch::x86_64::_mm_getcsr() }
+}
+
+#[test]
+fn simd_block_switches_every_xmm_and_mxcsr_and_leaves_x87_alone() {
+    // paddq xmm_i, xmm_i for all sixteen registers, a helper round trip in
+    // the middle (push rsp), the sixteen again, then jmp self.
+    let mut snippet = Vec::new();
+    let all_paddq = |out: &mut Vec<u8>| {
+        for xmm in 0u8..16 {
+            out.push(0x66);
+            if xmm >= 8 {
+                out.push(0x45);
+            }
+            out.extend_from_slice(&[0x0f, 0xd4, 0xc0 | ((xmm & 7) << 3) | (xmm & 7)]);
+        }
+    };
+    all_paddq(&mut snippet);
+    snippet.push(0x54);
+    all_paddq(&mut snippet);
+    let end = snippet.len() as u64;
+    snippet.extend_from_slice(&[0xeb, 0xfe]);
+
+    let (mut cpu, mut mem, va) = setup_snippet(&snippet);
+    let lanes = |xmm: u64| {
+        [
+            0x8123_4567_89ab_cd01u64.wrapping_mul(2 * xmm + 1),
+            0x7edc_ba98_7654_32f1u64.wrapping_mul(2 * xmm + 3),
+        ]
+    };
+    // A guest MXCSR that differs from the host's: round up, all masked.
+    const GUEST_MXCSR: u32 = 0x5f80;
+    let host_before = host_mxcsr();
+    assert_ne!(host_before, GUEST_MXCSR);
+    let x87_pattern: Vec<u8> = (0u8..128).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
+    {
+        let image = &mut cpu.context_mut().fxsave.0;
+        image[24..28].copy_from_slice(&GUEST_MXCSR.to_le_bytes());
+        image[32..160].copy_from_slice(&x87_pattern);
+        for xmm in 0..16usize {
+            let [lo, hi] = lanes(xmm as u64);
+            image[160 + xmm * 16..168 + xmm * 16].copy_from_slice(&lo.to_le_bytes());
+            image[168 + xmm * 16..176 + xmm * 16].copy_from_slice(&hi.to_le_bytes());
+        }
+    }
+    let fcw_before = cpu.context().fxsave.0[..2].to_vec();
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + end },
+    );
+    assert_eq!(
+        cpu.complex_step_count(),
+        1,
+        "only push rsp leaves the block"
+    );
+    let image = &cpu.context().fxsave.0;
+    for xmm in 0..16usize {
+        let [lo, hi] = lanes(xmm as u64);
+        assert_eq!(
+            image[160 + xmm * 16..176 + xmm * 16],
+            [
+                lo.wrapping_mul(4).to_le_bytes(),
+                hi.wrapping_mul(4).to_le_bytes()
+            ]
+            .concat(),
+            "xmm{xmm} after two native doublings around a helper call"
+        );
+    }
+    assert_eq!(image[24..28], GUEST_MXCSR.to_le_bytes(), "guest MXCSR");
+    assert_eq!(image[32..160], x87_pattern[..], "emulated x87 image");
+    assert_eq!(image[..2], fcw_before[..]);
+    assert_eq!(host_mxcsr(), host_before, "guest MXCSR reached the host");
+}
