@@ -8949,3 +8949,12 @@ fn mounted_static_x86_root_select_host_descriptors_match_native() {
         "the root's select over host descriptors differed from the native oracle"
     );
 }
+
+#[test]
+#[ignore]
+fn measure_3855_cow_pages_env() {
+    let pages: u64 = std::env::var("CARRICK_3855_PAGES").unwrap().parse().unwrap();
+    let started = std::time::Instant::now();
+    fork_child_cow_pages(pages, "x86-3855-measure", Duration::from_secs(600));
+    eprintln!("#3855 pages={pages} secs={:.2}", started.elapsed().as_secs_f64());
+}
