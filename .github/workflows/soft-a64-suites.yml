@@ -322,6 +322,7 @@ jobs:
             "${suite_flags[@]}" \
             --shard "${SHARD}/${SHARD_COUNT}" \
             --jsonl "$out_jsonl" \
+            --transcript-dir shard-out/transcripts \
             > "shard-out/shard-${SHARD}.log" 2>&1 || status=$?
           cat "shard-out/shard-${SHARD}.log"
           # Divergent/hung rows are data (exit 1) when the shard wrote its terminal
@@ -407,13 +408,17 @@ jobs:
             --allow-partial-shards \
             "${cancelled_flags[@]}" \
             --merge-shards "${shard_files[@]}" \
-            --jsonl results/merged.jsonl || merge_status=$?
+            --jsonl results/merged.jsonl \
+            --failures-md results/failures.md || merge_status=$?
           # --merge-shards exits 1 when merged reports include gating/divergent
           # rows (data), after writing results/merged.jsonl; missing or
           # mismatched headers fail before writing the file.
           if [ ! -s results/merged.jsonl ]; then
             echo "shard merge failed to produce results/merged.jsonl (exit $merge_status)" >&2
             exit "${merge_status:-1}"
+          fi
+          if [ -d shard-in/transcripts ]; then
+            cp -R shard-in/transcripts results/transcripts
           fi
           suites-prep/bin/carrick-xtask language-suites render-table \
             --backend "$BACKEND" \
@@ -425,6 +430,10 @@ jobs:
             --total-manifest-rows "$TOTAL_MANIFEST_ROWS" \
             --out-dir results
           cat results/row-table.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -s results/failures.md ]; then
+            printf '\n' >> "$GITHUB_STEP_SUMMARY"
+            cat results/failures.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
