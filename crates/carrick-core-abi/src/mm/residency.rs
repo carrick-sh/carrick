@@ -476,6 +476,7 @@ impl SegmentIndex<'_> {
         if self.class_rows(chain.class).load(Ordering::Acquire) == 0 {
             return false;
         }
+        pause::at(Point::Indexed { class: chain.class });
         let (word, shift) = self.counter(chain);
         (word.load(Ordering::Acquire) >> shift) & SEGMENT_INDEX_SATURATED != 0
     }
@@ -1810,7 +1811,7 @@ impl<S: sealed::ResidencyStorage> FrameGrantResidencyTable<S> {
             u64,
         ) -> Option<T>,
     ) -> Option<(usize, FrameGrantResidencyIdentity, u64, T)> {
-        pause::at(Point::Indexed { class });
+        pause::at(Point::Chain { class });
         if !SegmentIndex(segment).may_hold(ChainKey {
             mm_key,
             bucket,
@@ -2500,7 +2501,7 @@ mod tests {
             let slot = pause::with(
                 move |point| match point {
                     Point::Probe { .. } => observed.set(observed.get() + 1),
-                    Point::Indexed { .. } => observed_index.set(observed_index.get() + 1),
+                    Point::Chain { .. } => observed_index.set(observed_index.get() + 1),
                     _ => {}
                 },
                 || table.try_publish(grant),
@@ -2856,8 +2857,9 @@ mod tests {
         assert!(view.pin_transfer(last).is_none());
     }
 
-    /// Work per COW fault, counted through the pause points: index reads,
-    /// chain candidates and claim probes.
+    /// Work per COW fault, counted through the pause points: chain counters
+    /// read (a class count admitted the chain), chain candidates and claim
+    /// probes.
     #[derive(Clone, Copy, Debug, Default)]
     struct FaultWork {
         indexed: usize,
@@ -2979,11 +2981,11 @@ mod tests {
     /// segment count, and the child's cost with the square of its pages.
     /// Bound, per fault at 9 segments (33,280 COW rows), the table's
     /// largest in the fault's mean: claim probes stay within one chain
-    /// window (64) as at 2 segments, and chain candidates within four
-    /// windows (256), about one false-positive walk per lookup, never a
-    /// walk per segment. What still grows with the segment count is one
-    /// index word per segment, class and bucket, at most 19 per segment
-    /// per lookup, against up to 19 * 64 candidates per segment before.
+    /// window (64) as at 2 segments, chain candidates within four windows
+    /// (256), about one false-positive walk per lookup, never a walk per
+    /// segment, and chain counters read within two windows (128). What
+    /// still grows with the segment count is one class count per segment
+    /// and class a lookup tries, the same few words on every lookup.
     #[test]
     fn cow_fault_work_stays_bounded_as_residency_rows_grow() {
         let small = cow_fault_work(2);
@@ -2992,10 +2994,7 @@ mod tests {
         assert!(small.claims <= GRANT_PROBES, "{small:?}");
         assert!(large.claims <= GRANT_PROBES, "{large:?}");
         assert!(large.probes <= 4 * GRANT_PROBES, "{large:?}");
-        assert!(
-            large.indexed <= small.indexed * 9,
-            "index reads grew faster than the segment count: {small:?} at 2, {large:?} at 9"
-        );
+        assert!(large.indexed <= 2 * GRANT_PROBES, "{large:?}");
     }
 
     #[test]
