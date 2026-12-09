@@ -988,7 +988,7 @@ pub fn finalize_soft_root_image(image: AddressSpace) -> Result<AddressSpace, Str
 
 /// The soft carrier's root, booted and not yet run: the one root boot every
 /// soft A64 run takes (#3631 L2b-2), whether the legacy single-process loop
-/// or the shared [`CarrierExecutor`] pool drives it. It holds the root's
+/// or the shared `CarrierExecutor` pool drives it. It holds the root's
 /// engine, its dispatcher and context, and the carrier's custody: the
 /// process-global EL1 aperture and IPC window, the root's lifecycle
 /// mappings, and (once [`Self::start_zone`] ran) its in-guest zone.
