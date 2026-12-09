@@ -1992,6 +1992,111 @@ pub type NativeForkPreparation<'a, M, P, C> = PreparedFork<
     RetainedProcessCustody<NativeResources<'a, M, C>>,
     P,
 >;
+
+mod birth_seal {
+    /// Only this runtime names a fork's birth form.
+    pub trait Sealed {}
+}
+
+/// How a fork's child gets its MM (#3799 plan B step 3). `fork_publish`
+/// reaches the child's MM only through this trait, so a second birth form
+/// (a vfork child borrowing its lender's MM) is one more implementation,
+/// never a second publication path. Sealed: only this module implements it.
+/// Today's one implementation, [`CowBirth`], is the service's own prepared
+/// copy-on-write MM, moved unchanged.
+pub(crate) trait BirthMm<'a, C: ProcessContext, S: NativeProcessService<'a, C>>:
+    birth_seal::Sealed + Sized
+{
+    /// The committed birth `settle` and `quarantine_born` take.
+    type Born;
+    fn context(&self, service: &S) -> AddressContext<RootGpa>;
+    fn lifecycle(&self, service: &S) -> NativeLifecycleResources<'a>;
+    fn child_context_boxed(&self, service: &S, parent: &C) -> Box<C>;
+    fn mm(&self, service: &S) -> S::Mm;
+    fn commit(
+        self,
+        service: &mut S,
+        child_task: NonZeroU64,
+        child_execution: NonZeroU64,
+        child_entry_task: carrick_core_abi::EntryTaskKey,
+    ) -> Result<Self::Born, (NativeProcessError, Self)>;
+    fn abort(self, service: &mut S) -> Result<(), (NativeProcessError, Self)>;
+    /// The abort contention deferred, owed by `parent` (#3250).
+    fn owe(self, parent: TaskKey) -> OwedForkAbort;
+    fn quarantine(self, service: &mut S);
+    fn quarantine_fork(prepared: NativeForkPreparation<'a, S::Mm, Self, C>, service: &mut S);
+    fn settle(born: Self::Born, service: &mut S) -> Result<(), (NativeProcessError, Self::Born)>;
+    fn quarantine_born(born: Self::Born, service: &mut S);
+}
+
+/// A fork child's own copy-on-write MM, prepared by the service.
+pub(crate) struct CowBirth<P>(P);
+
+impl<P> birth_seal::Sealed for CowBirth<P> {}
+
+impl<'a, C: ProcessContext, S: NativeProcessService<'a, C>> BirthMm<'a, C, S>
+    for CowBirth<S::PreparedMm>
+{
+    // Every delegation inlines: the move keeps the service's own frames
+    // (the EL1 frame budget names `settle_mm`) exactly where they were.
+    type Born = S::Born;
+    #[inline(always)]
+    fn context(&self, service: &S) -> AddressContext<RootGpa> {
+        service.prepared_context(&self.0)
+    }
+    #[inline(always)]
+    fn lifecycle(&self, service: &S) -> NativeLifecycleResources<'a> {
+        service.child_lifecycle(&self.0)
+    }
+    #[inline(always)]
+    fn child_context_boxed(&self, service: &S, parent: &C) -> Box<C> {
+        service.fork_child_context_boxed(parent, &self.0)
+    }
+    #[inline(always)]
+    fn mm(&self, service: &S) -> S::Mm {
+        service.prepared_mm(&self.0)
+    }
+    #[inline(always)]
+    fn commit(
+        self,
+        service: &mut S,
+        child_task: NonZeroU64,
+        child_execution: NonZeroU64,
+        child_entry_task: carrick_core_abi::EntryTaskKey,
+    ) -> Result<S::Born, (NativeProcessError, Self)> {
+        service
+            .commit_child(self.0, child_task, child_execution, child_entry_task)
+            .map_err(|(error, prepared)| (error, Self(prepared)))
+    }
+    #[inline(always)]
+    fn abort(self, service: &mut S) -> Result<(), (NativeProcessError, Self)> {
+        service
+            .abort_mm(self.0)
+            .map_err(|(error, prepared)| (error, Self(prepared)))
+    }
+    #[inline(always)]
+    fn owe(self, parent: TaskKey) -> OwedForkAbort {
+        // The owed abort reruns as the service's own prepared type
+        // (`run_owed_fork_abort`'s `take_as::<S::PreparedMm>`).
+        OwedForkAbort::owe(parent, self.0)
+    }
+    #[inline(always)]
+    fn quarantine(self, service: &mut S) {
+        service.quarantine_prepared(self.0);
+    }
+    #[inline(always)]
+    fn quarantine_fork(prepared: NativeForkPreparation<'a, S::Mm, Self, C>, service: &mut S) {
+        service.quarantine_fork(prepared.map_mm(|birth| birth.0));
+    }
+    #[inline(always)]
+    fn settle(born: S::Born, service: &mut S) -> Result<(), (NativeProcessError, S::Born)> {
+        service.settle_mm(born)
+    }
+    #[inline(always)]
+    fn quarantine_born(born: S::Born, service: &mut S) {
+        service.quarantine_born(born);
+    }
+}
 impl<'a, M: Clone, C: ProcessContext> ProcessResources for NativeResources<'a, M, C> {
     type Context = C;
     type Claim = NativeClaim<'a>;
@@ -10840,11 +10945,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .lock()
                     .owner
                     .rollback_birth(&reservation.permit);
-                self.store_owed_fork_abort(prepared);
+                self.store_owed_fork_abort(OwedForkAbort::owe(self.key, prepared));
                 return Err(contention);
             }
         };
-        self.fork_publish(child_tid, reservation, prepared)
+        self.fork_publish(child_tid, reservation, CowBirth(prepared))
     }
     /// A host-served root's cwd and root, read from its host task by one
     /// crossing, as the child's own values.
@@ -10864,8 +10969,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Record `prepared` as this process's single owed fork abort (#3250).
     /// A second owed abort, or a missing parent row, is a broken invariant.
     #[inline(never)]
-    fn store_owed_fork_abort(&mut self, prepared: S::PreparedMm) {
-        let owed = OwedForkAbort::owe(self.key, prepared);
+    fn store_owed_fork_abort(&mut self, owed: OwedForkAbort) {
         let refused = {
             let mut graph = self.runtime.graph.lock();
             match graph.owner.task_mut(self.key) {
@@ -10896,12 +11000,20 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// broken invariant: the service quarantines the child (fatal).
     #[inline(never)]
     fn abort_unpublished(&mut self, prepared: S::PreparedMm) -> Option<NativeProcessError> {
-        let (error, prepared) = self.service.abort_mm(prepared).err()?;
+        self.abort_unpublished_birth(CowBirth(prepared))
+    }
+    /// Abort an unpublished birth: a refused abort is quarantined, and a
+    /// contended one is owed by this process and answered "not now" (#3250).
+    fn abort_unpublished_birth<B: BirthMm<'a, C, S>>(
+        &mut self,
+        birth: B,
+    ) -> Option<NativeProcessError> {
+        let (error, birth) = birth.abort(self.service).err()?;
         if error.failure().is_ok() {
-            self.service.quarantine_prepared(prepared);
+            birth.quarantine(self.service);
             return None;
         }
-        self.store_owed_fork_abort(prepared);
+        self.store_owed_fork_abort(birth.owe(self.key));
         Some(error)
     }
     /// Run the abort this process owes, if any (#3250), exactly once, on
@@ -11208,11 +11320,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// copied into `fork_owned`'s frame, which is live across `prepare_mm`.
     #[allow(clippy::boxed_local)]
     #[inline(never)]
-    fn fork_publish(
+    fn fork_publish<B: BirthMm<'a, C, S>>(
         &mut self,
         child_tid: ProcessForkChildTid,
         reservation: Box<ForkReservation<'a, M>>,
-        prepared: S::PreparedMm,
+        prepared: B,
     ) -> Result<u32, NativeProcessError> {
         let ForkReservation {
             snapshot,
@@ -11253,22 +11365,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Ok(fs) => fs,
                 Err(error) => {
                     self.runtime.graph.lock().owner.rollback_birth(&permit);
-                    if let Some(not_now) = self.abort_unpublished(prepared) {
+                    if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                         return Err(not_now);
                     }
                     return Err(error);
                 }
             },
         };
-        let address = self.service.prepared_context(&prepared);
+        let address = prepared.context(self.service);
         if address.mm != child_mm {
             self.runtime.graph.lock().owner.rollback_birth(&permit);
-            if let Some(not_now) = self.abort_unpublished(prepared) {
+            if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                 return Err(not_now);
             }
             return Err(NativeProcessError::Stale);
         }
-        let lifecycle = self.service.child_lifecycle(&prepared);
+        let lifecycle = prepared.lifecycle(self.service);
         let page = lifecycle.page;
         let signals = signals.admit(page);
         let metadata = (|| {
@@ -11386,7 +11498,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 // abort, which returns the loan's lifecycle page to be
                 // cleared, and the fork reruns.
                 if error.failure().is_err() {
-                    if let Some(not_now) = self.abort_unpublished(prepared) {
+                    if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                         return Err(not_now);
                     }
                     return Err(error);
@@ -11394,7 +11506,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 // Any other refusal leaves the exact prepared MM with
                 // partially admitted metadata. It must never be published or
                 // reused after refusal.
-                self.service.quarantine_prepared(prepared);
+                prepared.quarantine(self.service);
                 return Err(error);
             }
         };
@@ -11416,7 +11528,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Ok(retained) => retained,
             Err(error) => {
                 self.runtime.graph.lock().owner.rollback_birth(&permit);
-                if let Some(not_now) = self.abort_unpublished(prepared) {
+                if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                     return Err(not_now);
                 }
                 return Err(error);
@@ -11445,7 +11557,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 drop(pending);
                 drop(member_custody);
                 drop(leader_custody);
-                if let Some(not_now) = self.abort_unpublished(prepared) {
+                if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                     return Err(not_now);
                 }
                 return Err(NativeProcessError::Exhausted);
@@ -11460,14 +11572,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             drop(pending);
             drop(member_custody);
             drop(leader_custody);
-            if let Some(not_now) = self.abort_unpublished(prepared) {
+            if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                 return Err(not_now);
             }
             return Err(at_busy_site(NativeForkStage::ForkFileTable, error));
         }
-        let mut child_words = self
-            .service
-            .fork_child_context_boxed(&self.words, &prepared);
+        let mut child_words = prepared.child_context_boxed(self.service, &self.words);
         if let Some(stack) = child_tid.stack {
             child_words.set_user_stack(stack.raw());
         }
@@ -11487,7 +11597,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 drop(member_custody);
                 drop(leader_custody);
                 self.service.retire_fd_table(child_file_table);
-                if let Some(not_now) = self.abort_unpublished(prepared) {
+                if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                     return Err(not_now);
                 }
                 return Err(error);
@@ -11513,7 +11623,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 host_loaded: false,
             }],
             thread_stock: Some(thread_stock),
-            mm: self.service.prepared_mm(&prepared),
+            mm: prepared.mm(self.service),
             address,
             interrupted_child_waits: SmallMap::new(),
             pending_signal_deliveries: SmallMap::new(),
@@ -11568,8 +11678,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let result = {
             let mut graph = self.runtime.graph.lock();
             prep.try_publish_with(&mut graph.owner, |prepared| {
-                self.service
-                    .commit_child(prepared, child_task, child_execution, child_entry_task)
+                prepared.commit(self.service, child_task, child_execution, child_entry_task)
             })
         };
         let published = match result {
@@ -11601,12 +11710,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         self.source.zone.free_record(record);
                         drop(child);
                         self.service.retire_fd_table(child_file_table);
-                        if let Some(not_now) = self.abort_unpublished(prepared) {
+                        if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                             return Err(not_now);
                         }
                     }
                     Err(prepared) => {
-                        self.service.quarantine_fork(*prepared);
+                        B::quarantine_fork(*prepared, self.service);
                         return Err(NativeProcessError::ServiceQuarantined(
                             NativeServiceQuarantine::ForkPublicationAbort,
                         ));
@@ -11623,13 +11732,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .release_birth(&published.reservation)
             .is_err()
         {
-            self.service.quarantine_born(published.born);
+            B::quarantine_born(published.born, self.service);
             return Err(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::BirthReservationRelease,
             ));
         }
-        if let Err((_, born)) = self.service.settle_mm(published.born) {
-            self.service.quarantine_born(born);
+        if let Err((_, born)) = B::settle(published.born, self.service) {
+            B::quarantine_born(born, self.service);
             return Err(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::BirthMmSettle,
             ));
@@ -16260,7 +16369,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 leader_entry
-                    .fork_publish(ProcessForkChildTid::NONE, reservation, prepared)
+                    .fork_publish(ProcessForkChildTid::NONE, reservation, CowBirth(prepared))
                     .unwrap(),
                 43
             );
