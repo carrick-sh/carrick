@@ -56,15 +56,11 @@ pub const ROW_SETUP_S: u64 = 228;
 /// once soft-a64 rows complete past startup (#3602).
 pub const SOFT_A64_DURATION_SCALE: u64 = 1;
 
-/// Per-row fixed setup overhead (seconds) for hardware x86 KVM shards.
-pub const KVM_X86_ROW_SETUP_S: u64 = 2;
+/// Per-row fixed setup overhead (seconds) for hardware-virtualized shards.
+pub const HARDWARE_ROW_SETUP_S: u64 = 2;
 
-/// Per-oracle-second slope for hardware x86 KVM shards (2x headroom).
-pub const KVM_X86_DURATION_SCALE: u64 = 2;
-
-/// Pinned `python:3.12.13` `linux/amd64` manifest digest for `docker/cpython-test`.
-pub const CPYTHON_AMD64_BASE_DIGEST: &str =
-    "sha256:cfdcc988c45d6a933e0ec3fd9ce46e6f78174d3f082eea8f2f4d6f1f72f32b89";
+/// Per-oracle-second slope for hardware-virtualized shards (2x headroom).
+pub const HARDWARE_DURATION_SCALE: u64 = 2;
 
 /// Upper bound on automatic shard fan-out to stay within hosted runner limits.
 pub const MAX_AUTO_SHARDS: usize = 24;
@@ -154,15 +150,27 @@ impl SuiteBackend {
 
     pub fn row_setup_s(self) -> u64 {
         match self {
-            Self::KvmX86 => KVM_X86_ROW_SETUP_S,
+            Self::KvmX86 => HARDWARE_ROW_SETUP_S,
             Self::SoftX86 | Self::SoftA64 => ROW_SETUP_S,
         }
     }
 
     pub fn duration_scale(self) -> u64 {
         match self {
-            Self::KvmX86 => KVM_X86_DURATION_SCALE,
+            Self::KvmX86 => HARDWARE_DURATION_SCALE,
             Self::SoftX86 | Self::SoftA64 => SOFT_A64_DURATION_SCALE,
+        }
+    }
+
+    /// Pinned `python:3.12.13` base manifest digest override for
+    /// `docker/cpython-test` when a backend does not use the Dockerfile's
+    /// default base image digest.
+    pub fn cpython_base_digest(self) -> Option<&'static str> {
+        match self {
+            Self::KvmX86 | Self::SoftX86 => {
+                Some("sha256:cfdcc988c45d6a933e0ec3fd9ce46e6f78174d3f082eea8f2f4d6f1f72f32b89")
+            }
+            Self::SoftA64 => None,
         }
     }
 
@@ -172,10 +180,10 @@ impl SuiteBackend {
                 "--build-arg GOARCH=amd64".to_string()
             }
             (Self::SoftA64, LanguageSuite::Go) => String::new(),
-            (Self::KvmX86 | Self::SoftX86, LanguageSuite::Cpython) => {
-                format!("--build-arg CPYTHON_BASE_DIGEST={CPYTHON_AMD64_BASE_DIGEST}")
-            }
-            (Self::SoftA64, LanguageSuite::Cpython) => String::new(),
+            (_, LanguageSuite::Cpython) => match self.cpython_base_digest() {
+                Some(digest) => format!("--build-arg CPYTHON_BASE_DIGEST={digest}"),
+                None => String::new(),
+            },
             (_, LanguageSuite::Node) => "--build-arg NODE_PREBUILT=1".to_string(),
         }
     }
@@ -1349,7 +1357,7 @@ mod tests {
         assert_eq!(soft_cpy.default_timeout_scale, "2.0");
         assert_eq!(
             soft_cpy.extra_build_args,
-            format!("--build-arg CPYTHON_BASE_DIGEST={CPYTHON_AMD64_BASE_DIGEST}")
+            "--build-arg CPYTHON_BASE_DIGEST=sha256:cfdcc988c45d6a933e0ec3fd9ce46e6f78174d3f082eea8f2f4d6f1f72f32b89"
         );
 
         let kvm_node = build_plan_for_backend(
