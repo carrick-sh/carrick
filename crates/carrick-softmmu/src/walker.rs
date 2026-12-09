@@ -914,7 +914,7 @@ pub unsafe trait SoftMmuMemory {
         owner: OwnerGeneration,
         bytes: &[u8],
     ) -> Result<(), HostWriteError> {
-        let placement = self.with_placement(|p| *p);
+        let placement = self.with_placement(|p| p.clone());
         // SAFETY: SoftMmuMemory owns the live placement and its inventory;
         // this exclusive borrow excludes competing accesses to the destination.
         unsafe {

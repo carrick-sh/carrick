@@ -3,6 +3,9 @@
 //! [`LinearPlacement::host`] is the **only** place in the software vCPU stack where an
 //! extent-authenticated guest-physical address ([`AuthenticatedGpa`]) becomes a [`HostVa`].
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
 use crate::domains::{AuthenticatedGpa, PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K};
 
 /// Default x86 local APIC (xAPIC) MMIO base GPA (`0xfee0_0000`).
@@ -189,8 +192,6 @@ pub enum PlacementError {
     AddressOverflow {
         gpa: u64,
     },
-    /// More segments than [`MAX_PLACEMENT_SEGMENTS`].
-    TooManySegments,
     /// A segment overlaps an earlier one at `gpa`.
     OverlappingSegment {
         gpa: u64,
@@ -200,9 +201,6 @@ pub enum PlacementError {
         gpa: u64,
     },
 }
-
-/// Maximum number of linear segments in one [`LinearPlacement`].
-pub const MAX_PLACEMENT_SEGMENTS: usize = 64;
 
 /// One linear piece of a placement: `[base_gpa, base_gpa + len)` at
 /// `host = gpa - base_gpa + host_addr`. A carrier registers each retained
@@ -232,13 +230,18 @@ impl PlacementSegment {
 
 /// Typed linear placement (`host = gpa + K`) of guest-physical memory, or a
 /// set of disjoint linear segments (`host = gpa + K_i`, one per slot).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// The segment table has no fixed capacity (#3751): a software carrier has
+/// no hardware memslot table, so the number of segments is bounded only by
+/// the carrier's slot namespace and host memory. Segments are kept sorted by
+/// `base_gpa` and shared between clones, so a lookup is a binary search and
+/// a clone is a reference-count bump.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinearPlacement {
     base_host_addr: usize,
     span_bytes: u64,
     holes: MmioHoles,
-    segments: [PlacementSegment; MAX_PLACEMENT_SEGMENTS],
-    segment_count: usize,
+    segments: Arc<[PlacementSegment]>,
 }
 
 impl LinearPlacement {
@@ -281,14 +284,13 @@ impl LinearPlacement {
         base_host_addr
             .checked_add(span_usize)
             .ok_or(PlacementError::AddressOverflow { gpa: span_bytes })?;
-        let mut segments = [PlacementSegment::new(0, 0, 0); MAX_PLACEMENT_SEGMENTS];
-        segments[0] = PlacementSegment::new(0, span_bytes, base_host_addr);
+        let segments: Arc<[PlacementSegment]> =
+            Arc::from([PlacementSegment::new(0, span_bytes, base_host_addr)]);
         Ok(Self {
             base_host_addr,
             span_bytes,
             holes,
             segments,
-            segment_count: 1,
         })
     }
 
@@ -312,12 +314,8 @@ impl LinearPlacement {
                 span_bytes: 0,
             });
         }
-        if segments.len() > MAX_PLACEMENT_SEGMENTS {
-            return Err(PlacementError::TooManySegments);
-        }
-        let mut table = [PlacementSegment::new(0, 0, 0); MAX_PLACEMENT_SEGMENTS];
         let mut span_bytes = 0;
-        for (index, segment) in segments.iter().enumerate() {
+        for segment in segments {
             if segment.len == 0
                 || (segment.host_addr & (PAGE_OFFSET_MASK_4K as usize)) != 0
                 || (segment.base_gpa & PAGE_OFFSET_MASK_4K) != 0
@@ -339,23 +337,23 @@ impl LinearPlacement {
                     gpa: segment.base_gpa,
                 },
             )?;
-            if let Some(earlier) = table[..index]
-                .iter()
-                .find(|earlier| segment.base_gpa < earlier.end_gpa() && end > earlier.base_gpa)
-            {
-                return Err(PlacementError::OverlappingSegment {
-                    gpa: segment.base_gpa.max(earlier.base_gpa),
-                });
-            }
-            table[index] = *segment;
             span_bytes = span_bytes.max(end);
+        }
+        let mut table: Vec<PlacementSegment> = segments.to_vec();
+        table.sort_unstable_by_key(|segment| segment.base_gpa);
+        if let Some(pair) = table
+            .windows(2)
+            .find(|pair| pair[1].base_gpa < pair[0].end_gpa())
+        {
+            return Err(PlacementError::OverlappingSegment {
+                gpa: pair[1].base_gpa,
+            });
         }
         Ok(Self {
             base_host_addr: segments[0].host_addr,
             span_bytes,
             holes,
-            segments: table,
-            segment_count: segments.len(),
+            segments: Arc::from(table),
         })
     }
     /// Construct a placement with the default x86 MMIO holes.
@@ -412,10 +410,14 @@ impl LinearPlacement {
     }
 
     fn segment(&self, gpa: u64) -> Result<PlacementSegment, PlacementError> {
-        self.segments[..self.segment_count]
-            .iter()
+        // Segments are sorted by `base_gpa` and disjoint: the candidate is
+        // the last segment starting at or below `gpa`.
+        let index = self.segments.partition_point(|segment| segment.base_gpa <= gpa);
+        index
+            .checked_sub(1)
+            .and_then(|index| self.segments.get(index))
             .copied()
-            .find(|segment| segment.contains(gpa))
+            .filter(|segment| segment.contains(gpa))
             .ok_or(PlacementError::OutOfBounds {
                 gpa,
                 span_bytes: self.span_bytes,
