@@ -4121,6 +4121,65 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         true
     }
 
+    /// The vCPU of `slot` leaves the guest for the host run queue with no
+    /// guest idle entry of its own (the x86 boot CPU while its executor
+    /// waits on the host, #3563), so nothing serves the slot's timer until
+    /// it comes back. Its timed parks move to the carrier deadline heap,
+    /// where a CPU in the guest adopts each one its thread may run on
+    /// ([`Self::adopt_carrier_deadlines`]). The slot's own host record's
+    /// park stays: its host continuation owns that wait. A park no other CPU
+    /// may adopt waits there for this slot's own next timer check, which
+    /// comes no later than the hardware deadline the slot armed for its
+    /// earliest park. Returns the parks moved, for the caller to resched the
+    /// CPUs that may adopt them.
+    pub fn lend_slot_timers(&self, slot: SlotId) -> usize {
+        let serving = timer_index::Serving::SlotTimer(slot);
+        if self.timers.heap_len(serving) == 0 {
+            return 0;
+        }
+        let home = self.slot(slot).host_record();
+        let lent = self.timers.lend(
+            serving,
+            timer_index::Serving::CarrierDeadline,
+            |ticket| self.timer_ticket_live(ticket),
+            |ticket| Some(ticket.record.id) != home,
+        );
+        // Pairs with the fence in [`Self::affinity_change_effects`]: either
+        // an affinity change sees these parks pending and prompts the CPUs
+        // it now allows, or the adopters this lend prompts read its mask.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        lent
+    }
+
+    /// Whether the carrier deadline heap holds a park no guest timer serves.
+    pub fn carrier_deadlines_pending(&self) -> bool {
+        self.timers.heap_len(timer_index::Serving::CarrierDeadline) != 0
+    }
+
+    /// The guest CPU of `slot`, at its timer check, takes over every park in
+    /// the carrier deadline heap whose thread may run on it: its own timer
+    /// serves them from now on. Only a carrier with no host deadline server
+    /// (x86 CPL0) calls this; there, only a slot whose CPU left the guest
+    /// ([`Self::lend_slot_timers`]) fills that heap. Runs in the guest venue,
+    /// where every thread's affinity is readable. Returns the parks adopted.
+    pub fn adopt_carrier_deadlines(&self, slot: SlotId) -> usize {
+        if !self.carrier_deadlines_pending() {
+            return 0;
+        }
+        self.timers.lend(
+            timer_index::Serving::CarrierDeadline,
+            timer_index::Serving::SlotTimer(slot),
+            |ticket| self.timer_ticket_live(ticket),
+            // The rule a wake's placement uses: an affinity this venue cannot
+            // read excludes no CPU.
+            |ticket| {
+                !self
+                    .record(ticket.record.id)
+                    .excludes_cpu(self.slot(slot).cpu.load(Ordering::Relaxed))
+            },
+        )
+    }
+
     /// Executor `driver` is back from the host wait [`Self::step_away`]
     /// began, with its guest CPU: placements may choose `slot` again, if it
     /// still drives it.
@@ -6240,13 +6299,44 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// After publishing a mask, prompt an exact EL1-owned running record.
     /// Pair with the post-OnCpu fence in the loader: either this reader sees
     /// the running claim, or admission sees the new mask before loading it.
-    pub fn affinity_change_effects(&self, reference: RecordRef, effects: &mut WakeEffects) {
+    ///
+    /// `mask` is the mask the thread's control just published. A record
+    /// whose affinity source is bound reads that control itself; an unbound
+    /// one (a thread born in a venue that never mapped its control's
+    /// authority, as on x86 CPL0) keeps its own word, which takes `mask`
+    /// here, so every placement, in either venue, reads the live affinity.
+    ///
+    /// A thread parked in the carrier deadline heap, lent there by a slot
+    /// whose CPU left the guest ([`Self::lend_slot_timers`]), waits for a
+    /// CPU its affinity allows to adopt the park. Each live CPU the new
+    /// affinity allows is prompted to look again, so a change that moves the
+    /// thread off every CPU that refused it never strands its timer.
+    pub fn affinity_change_effects(
+        &self,
+        reference: RecordRef,
+        mask: u64,
+        effects: &mut WakeEffects,
+    ) {
+        if let Some(record) = self.live(reference) {
+            record.set_affinity(mask);
+        }
         core::sync::atomic::fence(Ordering::SeqCst);
         let Some(record) = self.live(reference) else {
             return;
         };
-        let (Claim::OnCpu { slot, .. } | Claim::OnCpuRequested { slot, .. }) = record.claim()
-        else {
+        let claim = record.claim();
+        if matches!(claim, Claim::Parked { .. }) && self.carrier_deadlines_pending() {
+            for index in 0..ZONE_SLOTS {
+                if let Some(peer) = SlotId::from_index(index)
+                    && self.slot(peer).is_live()
+                    && record.allows_cpu(self.slot(peer).cpu.load(Ordering::Acquire))
+                {
+                    effects.request_reschedule(peer);
+                }
+            }
+            return;
+        }
+        let (Claim::OnCpu { slot, .. } | Claim::OnCpuRequested { slot, .. }) = claim else {
             return;
         };
         if !record.allows_cpu(self.slot(slot).cpu.load(Ordering::Acquire))
@@ -8409,12 +8499,18 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             let serving = timer_index::Serving::SlotTimer(SlotId::new(index as u8));
             let len = self.timers.heap_len(serving);
             if len != 0 {
-                writeln!(out, "zone slot {index} timers: len={len}")?;
+                write!(out, "zone slot {index} timers: len={len}")?;
+                write_census_minimum(out, self.timers.root_census(serving))?;
             }
         }
         let carrier = self.timers.heap_len(timer_index::Serving::CarrierDeadline);
         if carrier != 0 {
-            writeln!(out, "zone carrier timers: len={carrier}")?;
+            write!(out, "zone carrier timers: len={carrier}")?;
+            write_census_minimum(
+                out,
+                self.timers
+                    .root_census(timer_index::Serving::CarrierDeadline),
+            )?;
         }
         write!(out, "zone maps: idle_slots=[")?;
         write_set_bits(out, &self.idle_map)?;
@@ -8492,7 +8588,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             let identity = record.identity();
             writeln!(
                 out,
-                "zone record {index}: claim={claim:?} handback={:?} tid={} serial={} mm={} gen={} home={:?} last_slot={:?} wanted={} cancelled={} entries={} deadline={:?}",
+                "zone record {index}: claim={claim:?} handback={:?} tid={} serial={} mm={} gen={} home={:?} last_slot={:?} wanted={} cancelled={} entries={} deadline={:?} affinity={}",
                 record.handback(),
                 identity.tid,
                 identity.serial,
@@ -8504,6 +8600,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
                 record.is_cancelled(),
                 record.entry_count(),
                 record.deadline(),
+                CensusAffinity(record.affinity_source(), record.affinity()),
             )?;
             if let Some((serving, active, ticket)) =
                 self.timers.lease_census(RecordId(index as u32))
@@ -8588,6 +8685,40 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             }
         }
         Ok(())
+    }
+}
+
+/// A record's affinity as this venue reads it: the mask, `unbound:<mask>`
+/// for the record's own word, or `unreadable` when the bound authority has
+/// no alias in this venue (which then excludes no CPU).
+struct CensusAffinity(AffinitySource, u64);
+impl core::fmt::Display for CensusAffinity {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if !self.0.is_bound() {
+            return write!(out, "unbound:{:#x}", self.1);
+        }
+        match self.0.load() {
+            Some(mask) => write!(out, "{mask:#x}"),
+            None => write!(out, "unreadable"),
+        }
+    }
+}
+
+/// End a census timer-heap line with its earliest ticket: the deadline a
+/// wedge post-mortem compares against the serving counter.
+fn write_census_minimum(
+    out: &mut impl core::fmt::Write,
+    root: Option<timer_index::Ticket>,
+) -> core::fmt::Result {
+    match root {
+        Some(ticket) => writeln!(
+            out,
+            " min_deadline={} min_record={} min_seq={}",
+            ticket.deadline,
+            ticket.record.id.raw(),
+            ticket.seq
+        ),
+        None => writeln!(out, " min_deadline=none"),
     }
 }
 

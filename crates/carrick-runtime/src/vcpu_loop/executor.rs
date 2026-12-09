@@ -1845,6 +1845,12 @@ fn next_runnable<F: PersistentExecutor>(
                 GuestIdleExit::Unsupported => {}
             }
         }
+        // A vCPU with no guest idle entry is out of the guest for this whole
+        // wait: its slot lends its timed parks to the CPUs in the guest
+        // (#3563).
+        if let Some(slot) = backend.carrier_away_slot() {
+            scheduler.kernel().lend_carrier_slot_timers(slot);
+        }
         return Ok(Some(scheduler.take(registration)?));
     };
     if let ZoneProbe::Consumed(taken) = probe_zone_runnable(scheduler, zone, slot, registration)? {

@@ -1059,6 +1059,14 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutor for CarrierExecuto
     fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
         self.lane.seat.zone_slot()
     }
+
+    fn carrier_away_slot(&self) -> Option<carrick_el1_abi::SlotId> {
+        if self.lane.seat.is_idle_peer_slot() || self.lane.seat.zone_slot().is_some() {
+            return None;
+        }
+        let cpu = self.lane.seat.physical_slot()?;
+        carrick_el1_abi::SlotId::from_index(usize::try_from(cpu.raw()).ok()?)
+    }
 }
 
 #[cfg(test)]

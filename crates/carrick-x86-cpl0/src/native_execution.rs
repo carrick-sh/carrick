@@ -534,6 +534,9 @@ fn expire_timers(slot: SlotId) {
         return;
     }
     let zone = carrick_x86_carrier::native_execution::source(slot).zone;
+    // The parks a stepped-away slot lent (#3563): x86 has no host deadline
+    // server, so a CPU in the guest serves each one its thread may run on.
+    zone.adopt_carrier_deadlines(slot);
     let mut backend = x86::X86Backend;
     let now = backend.counter().unwrap_or_else(|_| fatal_boot!());
     let retry_ticks = ticks(&mut backend, TIMER_RETRY_NS);
