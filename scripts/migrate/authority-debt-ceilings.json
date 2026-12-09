@@ -2888,7 +2888,7 @@
     {
       "family": "fatal_carrier_fault",
       "operation": "fatal:kernel::scheduler",
-      "owner": "carrick_kernel::kernel::scheduler::publish_guest_cpu_count",
+      "owner": "carrick_kernel::kernel::core::Kernel::publish_guest_cpu_count",
       "lane": "shared",
       "ceiling": 1
     },
@@ -4233,13 +4233,6 @@
       "family": "global_carrier_infra",
       "operation": "global:static",
       "owner": "carrick_kernel::kernel::mm_occupancy::SPACES_LOCK",
-      "lane": "shared",
-      "ceiling": 1
-    },
-    {
-      "family": "global_carrier_infra",
-      "operation": "global:static",
-      "owner": "carrick_kernel::kernel::scheduler::EXPOSED_GUEST_CPUS",
       "lane": "shared",
       "ceiling": 1
     },
