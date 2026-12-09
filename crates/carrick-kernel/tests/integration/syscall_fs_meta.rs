@@ -2289,3 +2289,103 @@ fn guest_can_override_synthetic_etc_services_via_unlink_then_recreate() {
         "after override+recreate the overlay contents must win over the injection"
     );
 }
+
+/// Open and read one synthetic file through `dispatcher`'s production
+/// `openat`/`read` entry, as its own guest task.
+fn read_synthetic_file(dispatcher: &mut SyscallDispatcher, path: &str) -> Vec<u8> {
+    let mut memory = LinearMemory::new(0x4000, vec![0; 0x2000]);
+    let reporter = CompatReporter::default();
+    let path_bytes: Vec<u8> = path.bytes().chain([0]).collect();
+    memory.write_bytes(0x4000, &path_bytes).unwrap();
+    let open = dispatcher
+        .dispatch(
+            &dispatcher.capture_one_task_context().unwrap(),
+            SyscallRequest::new(
+                56,
+                SyscallArgs::from([(-100_i64) as u64, 0x4000, 0, 0, 0, 0]),
+            ),
+            &mut memory,
+            &reporter,
+        )
+        .unwrap();
+    let DispatchOutcome::Returned { value: fd } = open else {
+        panic!("open {path}: {open:?}");
+    };
+    let read = dispatcher
+        .dispatch(
+            &dispatcher.capture_one_task_context().unwrap(),
+            SyscallRequest::new(63, SyscallArgs::from([fd as u64, 0x4400, 0x1C00, 0, 0, 0])),
+            &mut memory,
+            &reporter,
+        )
+        .unwrap();
+    let DispatchOutcome::Returned { value: len } = read else {
+        panic!("read {path}: {read:?}");
+    };
+    memory.read_bytes(0x4400, len as usize).unwrap()
+}
+
+/// Two carrier kernels in ONE host process publish different guest CPU
+/// counts, and each guest task's `/sys/devices/system/cpu/*`, `/proc/cpuinfo`
+/// and `/proc/stat` render its OWN carrier's count, read back through the
+/// production `openat`/`read` dispatch (#3635). On a process-global count
+/// the second publication aborts, or both kernels render one count.
+#[test]
+fn synthetic_cpu_files_render_each_carriers_own_published_count() {
+    let mut one = SyscallDispatcher::new();
+    let mut three = SyscallDispatcher::new();
+    one.capture_one_task_context()
+        .unwrap()
+        .kernel()
+        .publish_guest_cpu_count(1);
+    three
+        .capture_one_task_context()
+        .unwrap()
+        .kernel()
+        .publish_guest_cpu_count(3);
+
+    // The first carrier is read again after the second published.
+    for (which, online, kernel_max, ncpu) in [
+        (0, "0\n", "0\n", 1_usize),
+        (1, "0-2\n", "2\n", 3),
+        (0, "0\n", "0\n", 1),
+    ] {
+        let dispatcher = if which == 0 { &mut one } else { &mut three };
+        for path in [
+            "/sys/devices/system/cpu/online",
+            "/sys/devices/system/cpu/possible",
+            "/sys/devices/system/cpu/present",
+        ] {
+            assert_eq!(
+                String::from_utf8(read_synthetic_file(dispatcher, path)).unwrap(),
+                online,
+                "{path} renders its own carrier's count"
+            );
+        }
+        assert_eq!(
+            String::from_utf8(read_synthetic_file(
+                dispatcher,
+                "/sys/devices/system/cpu/kernel_max"
+            ))
+            .unwrap(),
+            kernel_max
+        );
+        let cpuinfo = String::from_utf8(read_synthetic_file(dispatcher, "/proc/cpuinfo")).unwrap();
+        assert_eq!(
+            cpuinfo
+                .lines()
+                .filter(|line| line.starts_with("processor"))
+                .count(),
+            ncpu,
+            "/proc/cpuinfo: {cpuinfo}"
+        );
+        let stat = String::from_utf8(read_synthetic_file(dispatcher, "/proc/stat")).unwrap();
+        assert_eq!(
+            stat.lines()
+                .filter(|line| line.starts_with("cpu") && !line.starts_with("cpu "))
+                .count(),
+            ncpu,
+            "/proc/stat: {stat}"
+        );
+    }
+}
