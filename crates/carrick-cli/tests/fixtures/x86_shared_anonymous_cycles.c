@@ -4,17 +4,18 @@
 //
 // ROUNDS sequential cycles each map one 4 KiB shared anonymous page, check
 // it reads zero, store into it and unmap it: at most one such page is live
-// at any time. Then FORKS cycles each map a page the parent never touches,
-// fork a child and unmap the page in the parent while the child still maps
-// it; the child waits on a pipe until the parent's unmap, reads zero, stores
-// 'c' and reports through a second, long-lived shared page, then exits. The
-// parent reaps it. The last child's object goes with the child's retirement: no
-// map request follows it. Two pages stay mapped to the end.
+// at any time. ROUNDS more cycles never touch their page. Then FORKS cycles
+// each map a page the parent never touches, fork a child and unmap the page
+// in the parent while the child still maps it; the child waits on a pipe
+// until the parent's unmap, reads zero, stores 'c' and reports through a
+// second, long-lived shared page, then exits. The parent reaps it. The last
+// child's object goes with the child's retirement: no map request follows
+// it. Two pages stay mapped to the end.
 //
 // Linux prints `A` and exits 7. 98: a fresh map read nonzero. 97: the child
 // lost the inherited page or its store did not reach the parent; a carrier
-// that freed the object under the child stops with a fatal fault instead. 99: a
-// failed syscall (mmap, munmap, fork, pipe, wait4).
+// that freed the object under the child stops with a fatal fault instead.
+// 99: a failed syscall (mmap, munmap, fork, pipe, wait4).
 //
 // No libc.
 #ifndef ROUNDS
@@ -65,6 +66,14 @@ void _start(void) {
         page[0] = (char)(round | 1);
         if (page[0] != (char)(round | 1))
             quit(97);
+        if (sc(11, (long)page, PAGE, 0, 0, 0, 0) != 0)
+            quit(99);
+    }
+    // The same cycles with no page ever touched: no leaf is published, so
+    // an unmap leaves no owed return to settle, and only the next map
+    // request's release can free each object.
+    for (long round = 0; round < ROUNDS; round++) {
+        volatile char *page = map_untouched();
         if (sc(11, (long)page, PAGE, 0, 0, 0, 0) != 0)
             quit(99);
     }
