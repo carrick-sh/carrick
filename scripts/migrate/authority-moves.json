@@ -325,6 +325,11 @@
       "from": "carrick_vmm_soft::carrier::SoftCarrier::boot",
       "to": "carrick_vmm_soft::carrier::SoftCarrier::boot_with_topology_inner",
       "issue": 3657
+    },
+    {
+      "from": "carrick_kernel::kernel::scheduler::publish_guest_cpu_count",
+      "to": "carrick_kernel::kernel::core::Kernel::publish_guest_cpu_count",
+      "issue": 3635
     }
   ],
   "authority_debt_admissions": [
