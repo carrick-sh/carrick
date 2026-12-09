@@ -117,6 +117,10 @@ pub struct FrameGrantResidencyRecord {
 impl FrameGrantResidencyRecord {
     pub const COMMITTED_OFFSET: usize = core::mem::offset_of!(Self, committed);
     pub const TRANSFER_PINS_OFFSET: usize = core::mem::offset_of!(Self, transfer_pins);
+    /// The record's word of its segment's [`SegmentIndex`] chain counters.
+    pub const INDEX_OFFSET: usize = core::mem::offset_of!(Self, index);
+    /// The record's word of its segment's per-class live-row counts.
+    pub const CLASS_ROWS_OFFSET: usize = core::mem::offset_of!(Self, class_rows);
     pub const fn new() -> Self {
         Self {
             state: AtomicU64::new(GRANT_EMPTY),
@@ -421,12 +425,13 @@ impl ChainKey {
     /// the chain's first slot, so rows crowding one probe window spread
     /// over the index.
     fn index_position(self) -> (usize, u32) {
-        let mut mixed = self.mm_key.wrapping_mul(0xd6e8_feb8_6659_fd93)
-            ^ self.bucket.wrapping_mul(0xa076_1d64_78bd_642f)
-            ^ u64::from(self.class).wrapping_mul(0xe703_7ed1_a0b4_28db);
-        mixed ^= mixed >> 32;
-        mixed = mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        mixed ^= mixed >> 29;
+        let [mm, bucket, class, finish, first_fold, second_fold] = SEGMENT_INDEX_HASH;
+        let mut mixed = self.mm_key.wrapping_mul(mm)
+            ^ self.bucket.wrapping_mul(bucket)
+            ^ u64::from(self.class).wrapping_mul(class);
+        mixed ^= mixed >> first_fold;
+        mixed = mixed.wrapping_mul(finish);
+        mixed ^= mixed >> second_fold;
         let counter = (mixed >> (64 - SEGMENT_INDEX_COUNTERS.trailing_zeros())) as usize;
         (
             counter / SEGMENT_INDEX_COUNTERS_PER_WORD,
@@ -439,6 +444,45 @@ const SEGMENT_INDEX_COUNTER_BITS: u32 = 4;
 const SEGMENT_INDEX_COUNTERS_PER_WORD: usize = 64 / SEGMENT_INDEX_COUNTER_BITS as usize;
 const SEGMENT_INDEX_COUNTERS: usize = FRAME_GRANT_RESIDENCY_SLOTS * SEGMENT_INDEX_COUNTERS_PER_WORD;
 const SEGMENT_INDEX_SATURATED: u64 = (1 << SEGMENT_INDEX_COUNTER_BITS) - 1;
+/// The chain-counter hash: three key multipliers, the finishing multiplier
+/// and the two fold shifts. Both sides of the boundary must place a chain on
+/// the same counter, so the hash is a layout fact like the offsets.
+const SEGMENT_INDEX_HASH: [u64; 6] = [
+    0xd6e8_feb8_6659_fd93,
+    0xa076_1d64_78bd_642f,
+    0xe703_7ed1_a0b4_28db,
+    0x9e37_79b9_7f4a_7c15,
+    32,
+    29,
+];
+/// The size classes a segment counts in its records' `class_rows` words:
+/// one page up to a whole frame grant.
+const SEGMENT_INDEX_CLASSES: usize = EL1_FRAME_GRANT_TARGET_SIZE
+    .div_ceil(GRANT_PAGE_SIZE)
+    .trailing_zeros() as usize
+    + 1;
+
+/// The residency segment index's shared layout and encoding (#3855), hashed
+/// into the image ABI identity on both ISAs: the two words' offsets in a
+/// record, the counter width and count, the saturation value, the number of
+/// counted classes and the chain-counter hash. A host and an image that
+/// disagree on any of them would miss each other's live rows, so they
+/// refuse each other at boot instead.
+pub const FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS: [u64; 12] = [
+    FrameGrantResidencyRecord::INDEX_OFFSET as u64,
+    FrameGrantResidencyRecord::CLASS_ROWS_OFFSET as u64,
+    SEGMENT_INDEX_COUNTER_BITS as u64,
+    SEGMENT_INDEX_COUNTERS as u64,
+    SEGMENT_INDEX_SATURATED,
+    SEGMENT_INDEX_CLASSES as u64,
+    SEGMENT_INDEX_HASH[0],
+    SEGMENT_INDEX_HASH[1],
+    SEGMENT_INDEX_HASH[2],
+    SEGMENT_INDEX_HASH[3],
+    SEGMENT_INDEX_HASH[4],
+    SEGMENT_INDEX_HASH[5],
+];
+const _: () = assert!(SEGMENT_INDEX_CLASSES <= FRAME_GRANT_RESIDENCY_SLOTS);
 
 /// A segment's counting index of the live rows it holds, by [`ChainKey`]
 /// (#3855). Every chain walk (a lookup, an overlap admission) reads one
@@ -2480,15 +2524,61 @@ mod tests {
         }
     }
 
+    /// A table the overlap witness publishes into: every size class holds
+    /// rows of another MM over the grant's whole span, so every class count
+    /// admits every chain the grant consults and only the chain counters
+    /// can skip one, and the grant's own MM holds a row in the bucket before
+    /// the grant in class 0 and in class 9, so two chains really are walked.
+    /// Returns the table and its live row count.
+    fn populated_overlap_table() -> (std::boxed::Box<FrameGrantResidencyTable>, usize) {
+        let table = table();
+        let span = 0x40_0000..0x60_0000_u64;
+        let mut rows = 0;
+        for class in 0..=EL1_FRAME_GRANT_TARGET_SIZE
+            .div_ceil(GRANT_PAGE_SIZE)
+            .trailing_zeros()
+        {
+            let len = GRANT_PAGE_SIZE << class;
+            for semantic_base in span.clone().step_by(len as usize) {
+                let row = FrameGrantResidencyIdentity {
+                    mm_key: 0x100 + u64::from(class),
+                    semantic_base,
+                    physical_ipa: 0x1_0000_0000 + semantic_base,
+                    len,
+                    ..identity()
+                };
+                assert!(table.try_publish(row).is_ok(), "{row:?}");
+                rows += 1;
+            }
+        }
+        for (semantic_base, pages) in [(0x3f_f000, 1), (0x20_0000, 300)] {
+            let row = FrameGrantResidencyIdentity {
+                semantic_base,
+                physical_ipa: 0x2_0000_0000 + semantic_base,
+                len: pages * GRANT_PAGE_SIZE,
+                ..identity()
+            };
+            assert!(table.try_publish(row).is_ok(), "{row:?}");
+            rows += 1;
+        }
+        (table, rows)
+    }
+
     /// A full grant is one admission, so overlap validation must not rescan
-    /// every size class for each of its 512 pages. Count actual hash-chain
-    /// candidates through production `try_publish`; the hook only observes.
+    /// every size class for each of its 512 pages: the chains it consults
+    /// stay within two per covered page plus a constant. And on a populated
+    /// table the segment index must skip the chains that hold none of the
+    /// grant's MM's rows: the candidates it walks stay within a small bound,
+    /// where walking every consulted chain inspects at least one candidate
+    /// each. Count both through production `try_publish`; the hook only
+    /// observes.
     #[test]
     fn full_grant_publication_has_bounded_overlap_work() {
         use std::{cell::Cell, rc::Rc};
 
         for pages in [1, 16, 512] {
-            let table = table();
+            let (table, rows) = populated_overlap_table();
+            assert_eq!(rows, 1025);
             let grant = FrameGrantResidencyIdentity {
                 semantic_base: 0x40_0000,
                 physical_ipa: 0x80_0000,
@@ -2496,22 +2586,34 @@ mod tests {
                 ..identity()
             };
             let probes = Rc::new(Cell::new(0_usize));
-            let indexed = Rc::new(Cell::new(0_usize));
-            let (observed, observed_index) = (Rc::clone(&probes), Rc::clone(&indexed));
+            let chains = Rc::new(Cell::new(0_usize));
+            let (observed, observed_chain) = (Rc::clone(&probes), Rc::clone(&chains));
             let slot = pause::with(
                 move |point| match point {
                     Point::Probe { .. } => observed.set(observed.get() + 1),
-                    Point::Chain { .. } => observed_index.set(observed_index.get() + 1),
+                    Point::Chain { .. } => observed_chain.set(observed_chain.get() + 1),
                     _ => {}
                 },
                 || table.try_publish(grant),
             );
             assert!(slot.is_ok());
-            assert!(indexed.get() > 0, "overlap work bypassed the measured scan");
-            assert!(
-                probes.get() <= 2 * pages as usize + 32,
-                "{pages} page grant's overlap validation visited {} candidates",
+            std::eprintln!(
+                "{pages} page grant: {} chains consulted, {} candidates walked",
+                chains.get(),
                 probes.get()
+            );
+            assert!(
+                chains.get() <= 2 * pages as usize + 32,
+                "{pages} page grant's overlap validation consulted {} chains",
+                chains.get()
+            );
+            // Its own MM's two neighbour rows' chains are walked.
+            assert!(probes.get() >= 2, "overlap work bypassed the measured scan");
+            assert!(
+                probes.get() <= pages as usize / 8 + 12,
+                "{pages} page grant's overlap validation walked {} candidates of {} chains",
+                probes.get(),
+                chains.get()
             );
             for address in [
                 grant.semantic_base,
@@ -2997,6 +3099,113 @@ mod tests {
         assert!(large.indexed <= 2 * GRANT_PROBES, "{large:?}");
     }
 
+    /// The index's 4-bit chain counters saturate at 15 and stay there
+    /// (#3855): a 16th row on one counter neither wraps it to zero nor
+    /// carries into the next counter of its word, and retiring rows from a
+    /// saturated counter never takes it down, so the rows still live on it
+    /// are never skipped. Drives production `try_publish`, `retire`,
+    /// `lookup` and `is_guest_committed` on 16 rows whose chains share one
+    /// counter, plus one row on the next counter of the same word.
+    #[test]
+    fn saturated_chain_counter_never_wraps_and_never_undercounts() {
+        const MM: u64 = 0x77;
+        let page_row = |semantic_base: u64| FrameGrantResidencyIdentity {
+            mm_key: MM,
+            semantic_base,
+            physical_ipa: 0x3_0000_0000 + semantic_base,
+            len: GRANT_PAGE_SIZE,
+            ..identity()
+        };
+        let chain = |row: &FrameGrantResidencyIdentity| {
+            ChainKey::of_row(row.mm_key, row.semantic_base, row.len)
+        };
+        // Rows whose chains share the first row's counter, and one on the
+        // counter above it in the same word, where a wrap would carry.
+        let pages = (0..).map(|page| page_row(0x1000_0000 + page * GRANT_PAGE_SIZE));
+        let (word, shift) = pages
+            .clone()
+            .map(|row| chain(&row).index_position())
+            .find(|&(_, shift)| shift < 64 - SEGMENT_INDEX_COUNTER_BITS)
+            .expect("a counter below its word's top");
+        let mut colliding = std::vec::Vec::new();
+        let mut neighbour = None;
+        for row in pages {
+            let position = chain(&row).index_position();
+            if position == (word, shift) {
+                colliding.push(row);
+            } else if neighbour.is_none() && position == (word, shift + SEGMENT_INDEX_COUNTER_BITS)
+            {
+                neighbour = Some(row);
+            }
+            if colliding.len() == SEGMENT_INDEX_SATURATED as usize + 1 && neighbour.is_some() {
+                break;
+            }
+        }
+        let neighbour = neighbour.expect("a row on the next counter");
+        assert!(colliding.iter().all(|row| chain(row) != chain(&neighbour)));
+
+        let table = table();
+        let segment = SegmentIndex(&table.storage.bootstrap);
+        let counter = |shift: u32| {
+            (segment.0.slots[word].index.load(Ordering::Acquire) >> shift) & SEGMENT_INDEX_SATURATED
+        };
+        let class_rows = || segment.class_rows(0).load(Ordering::Acquire);
+        let neighbour_slot = table.try_publish(neighbour).expect("neighbour published");
+        assert_eq!(counter(shift + SEGMENT_INDEX_COUNTER_BITS), 1);
+        let mut slots = std::vec::Vec::new();
+        for (count, row) in colliding.iter().enumerate() {
+            slots.push(table.try_publish(*row).expect("colliding row published"));
+            assert_eq!(
+                counter(shift),
+                (count as u64 + 1).min(SEGMENT_INDEX_SATURATED),
+                "row {count} on the counter"
+            );
+            assert_eq!(
+                counter(shift + SEGMENT_INDEX_COUNTER_BITS),
+                1,
+                "row {count} carried into the next counter"
+            );
+        }
+        assert_eq!(class_rows(), 17);
+        let last = *colliding.last().expect("16 rows");
+        let page = table.lookup(MM, last.semantic_base).expect("last row live");
+        assert!(table.record_commit(page));
+
+        // Retire 15 of the 16: the saturated counter keeps its count, so
+        // the 16th row is still found.
+        for (row, slot) in colliding.iter().zip(&slots).take(colliding.len() - 1) {
+            assert!(table.retire(*slot, *row));
+            assert_eq!(counter(shift), SEGMENT_INDEX_SATURATED);
+            assert!(table.lookup(MM, row.semantic_base).is_none());
+            assert_eq!(
+                table
+                    .lookup(MM, last.semantic_base)
+                    .map(|page| page.identity),
+                Some(last),
+                "a saturated counter undercounted the last live row"
+            );
+            assert!(table.is_guest_committed(MM, last.semantic_base));
+        }
+        assert_eq!(counter(shift + SEGMENT_INDEX_COUNTER_BITS), 1);
+        assert_eq!(class_rows(), 2);
+
+        // The last row retires; the counter stays conservative (saturated,
+        // a false positive) while the class counts stay exact.
+        assert!(table.retire(*slots.last().expect("16 slots"), last));
+        assert_eq!(counter(shift), SEGMENT_INDEX_SATURATED);
+        assert!(table.lookup(MM, last.semantic_base).is_none());
+        assert!(!table.is_guest_committed(MM, last.semantic_base));
+        assert_eq!(
+            table
+                .lookup(MM, neighbour.semantic_base)
+                .map(|page| page.identity),
+            Some(neighbour)
+        );
+        assert!(table.retire(neighbour_slot, neighbour));
+        assert_eq!(counter(shift + SEGMENT_INDEX_COUNTER_BITS), 0);
+        assert_eq!(class_rows(), 0);
+    }
+
     #[test]
     fn allocator_refusal_preserves_rows_and_the_same_growth_can_succeed() {
         use core::cell::{Cell, RefCell};
@@ -3252,6 +3461,9 @@ mod tests {
             core::mem::offset_of!(FrameGrantResidencyRecord, class_rows),
             152
         );
+        assert_eq!(FrameGrantResidencyRecord::INDEX_OFFSET, 144);
+        assert_eq!(FrameGrantResidencyRecord::CLASS_ROWS_OFFSET, 152);
+        assert_eq!(SEGMENT_INDEX_CLASSES, 10);
         assert_eq!(core::mem::size_of::<FrameGrantResidencyTable>(), 795_200);
         assert_eq!(core::mem::align_of::<FrameGrantResidencyTable>(), 64);
 

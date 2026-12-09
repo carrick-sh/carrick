@@ -19,7 +19,10 @@ pub const FRAME_GRANT_ERR_STALE: u64 = 3;
 
 /// Included in the image ABI fingerprint: a host-published grant must never
 /// be paired with an EL1 image that still owns successful leaf publication.
-pub const FRAME_GRANT_PROTOCOL_VERSION: u64 = 5;
+/// Version 6: every live residency row is counted in its segment's index
+/// (#3855), so a side that publishes rows without counting them would be
+/// missed by one that consults the index.
+pub const FRAME_GRANT_PROTOCOL_VERSION: u64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameGrantRequest {
