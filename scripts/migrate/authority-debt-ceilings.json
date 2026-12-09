@@ -4239,6 +4239,13 @@
     {
       "family": "global_carrier_infra",
       "operation": "global:static",
+      "owner": "carrick_kernel::kernel::scheduler::EXPOSED_GUEST_CPUS",
+      "lane": "shared",
+      "ceiling": 0
+    },
+    {
+      "family": "global_carrier_infra",
+      "operation": "global:static",
       "owner": "carrick_kernel::network::socket_namespace::instance_id::INSTANCE",
       "lane": "shared",
       "ceiling": 1
