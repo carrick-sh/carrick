@@ -7987,10 +7987,8 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let fixture = fixture_with(SyscallDispatcher::default(), None);
         let anonymous = |fd: i32, offset: u64, length: u64| {
-            let mut bytes = vec![
-                0u8;
-                host_file::record_len(0, host_file::MapSourceReply::BYTES).unwrap()
-            ];
+            let mut bytes =
+                vec![0u8; host_file::record_len(0, host_file::MapSourceReply::BYTES).unwrap()];
             host_file::encode(
                 &mut bytes,
                 HostFileHeader {
@@ -8004,9 +8002,10 @@ mod tests {
                 host_file::MapSourceReply::BYTES,
             )
             .unwrap();
-            let served = fixture
-                .dispatcher
-                .serve_native_host_file_in(&fixture.owner, &mut bytes, None);
+            let served =
+                fixture
+                    .dispatcher
+                    .serve_native_host_file_in(&fixture.owner, &mut bytes, None);
             (served, bytes)
         };
         let lent = |served: Result<NativeHostFileServed, NativeHostFileRefusal>| {
@@ -8020,7 +8019,11 @@ mod tests {
         let second = lent(served);
         let (a, b) = (first.metadata().unwrap(), second.metadata().unwrap());
         assert_eq!((a.len(), b.len()), (8192, 4096), "page-rounded objects");
-        assert_ne!((a.dev(), a.ino()), (b.dev(), b.ino()), "one object per mapping");
+        assert_ne!(
+            (a.dev(), a.ino()),
+            (b.dev(), b.ino()),
+            "one object per mapping"
+        );
         let mut bytes = Vec::new();
         first.read_to_end(&mut bytes).unwrap();
         assert!(bytes.len() == 8192 && bytes.iter().all(|byte| *byte == 0));

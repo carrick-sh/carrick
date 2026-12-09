@@ -1537,7 +1537,7 @@ fn mounted_static_x86_shared_dev_zero_mapping_matches_native() {
 }
 
 /// Rows of the shared anonymous oracle that belong to another mechanism:
-/// `mremap` growth of a shared window is still unrouted (#3176 follow-up).
+/// `mremap` growth of a shared window is still unrouted (#3841).
 const SHARED_ANONYMOUS_GAPS: [&str; 1] = [" anon_mremap_"];
 
 /// The shared anonymous oracle's rows (#3176): `(native, guest, guest status,
@@ -1631,7 +1631,7 @@ fn mounted_static_x86_shared_anonymous_mapping_matches_native() {
 /// mapping keeps its shared bytes, and a touch past the object is SIGBUS.
 /// A known gap: growth of a shared window is a counted ENOSYS.
 #[test]
-#[ignore = "mremap growth of a shared window is unrouted, see the #3176 follow-up"]
+#[ignore = "mremap growth of a shared window is unrouted, see #3841"]
 fn mounted_static_x86_shared_anonymous_mremap_growth_matches_native() {
     let dir = tempfile::tempdir().unwrap();
     let Some((native, guest, _, stderr)) = shared_anonymous_rows(&dir.path().join("census")) else {
