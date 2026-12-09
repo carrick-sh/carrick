@@ -7522,6 +7522,106 @@ fn mounted_static_x86_netlink_sockets_match_native() {
     compare_socket_fixture_with_native("x86_local_sockets.c");
 }
 
+/// #3834: both the run root and a fork child on x86 (KVM and soft-x86) open
+/// and read `/proc/modules` as an empty read-only file, get `EAFNOSUPPORT` for
+/// known-but-unserved socket address families, `EPROTONOSUPPORT` for
+/// unsupported protocols within `AF_INET`/`AF_INET6`/`AF_NETLINK`,
+/// `ESOCKTNOSUPPORT` for `AF_NETLINK` `SOCK_STREAM`, and `EINVAL` for invalid
+/// socket types/flags, while `AF_UNIX` remains an unrouted counted `ENOSYS`
+/// (#2847).
+#[test]
+fn mounted_static_x86_proc_modules_and_socket_errnos() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("proc-modules-and-socket-errnos");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join("x86_proc_modules_and_socket_errnos.c");
+    x86_process_entry::compile_static_fixture(&source, &elf, &[]);
+    let census_dir = dir.path().join("census");
+    let (guest, _) = run_mounted_binary_in_archive_with_census(
+        &elf,
+        "proc-modules-and-socket-errnos",
+        false,
+        &empty_image_archive(),
+        Some(&census_dir),
+    );
+    let stdout = String::from_utf8_lossy(&guest.stdout);
+    let stderr = String::from_utf8_lossy(&guest.stderr);
+    assert_eq!(
+        guest.status.code(),
+        Some(0),
+        "guest exited {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        guest.status.code()
+    );
+    let mut expected = String::new();
+    for who in ["root", "child"] {
+        expected.push_str(&format!(
+            "{who}.proc_modules.open_read fd 0\n\
+             {who}.proc_modules.wronly -13\n\
+             {who}.proc_modules.dir -20\n\
+             {who}.sock.unspec -97\n\
+             {who}.sock.rds -97\n\
+             {who}.sock.can -97\n\
+             {who}.sock.tipc -97\n\
+             {who}.sock.bt -97\n\
+             {who}.sock.alg -97\n\
+             {who}.sock.vsock -97\n\
+             {who}.sock.qipcrtr -97\n\
+             {who}.sock.unknown -97\n\
+             {who}.sock.can_bad_type -22\n\
+             {who}.sock.inet_bad_type -22\n\
+             {who}.sock.inet_bad_flags -22\n\
+             {who}.sock.netlink_bad_type -22\n\
+             {who}.sock.inet_stream_udp -93\n\
+             {who}.sock.inet_dgram_tcp -93\n\
+             {who}.sock.inet_raw_zero -93\n\
+             {who}.sock.inet6_stream_udp -93\n\
+             {who}.sock.netlink_bad_proto -93\n\
+             {who}.sock.netlink_stream -94\n\
+             {who}.sock.inet_sctp fd\n\
+             {who}.sock.netlink_route fd\n\
+             {who}.sock.unix -38\n"
+        ));
+    }
+    assert_eq!(stdout, expected, "guest stderr:\n{stderr}");
+
+    let census_files: Vec<_> = std::fs::read_dir(&census_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(census_files.len(), 1, "{census_files:?}");
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        refusal_evidence: carrick_spec::syscall_census::RefusalEvidence,
+    }
+    let census: Envelope =
+        serde_json::from_slice(&std::fs::read(&census_files[0]).unwrap()).expect("census json");
+    assert!(census.refusal_evidence.complete);
+    let refused_by_nr: std::collections::BTreeMap<u64, u64> = census
+        .refusal_evidence
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let total = row.refused + row.venue_refused;
+            (total > 0).then_some((row.nr, total))
+        })
+        .fold(std::collections::BTreeMap::new(), |mut acc, (nr, count)| {
+            *acc.entry(nr).or_insert(0) += count;
+            acc
+        });
+    // Only the two explicit AF_UNIX `socket(2)` calls (x86 nr 41, once in root
+    // and once in child) may be counted ENOSYS; zero `openat` (257) refusals
+    // and zero refusals on any EAFNOSUPPORT/EPROTONOSUPPORT/EINVAL socket call.
+    assert_eq!(
+        refused_by_nr,
+        std::collections::BTreeMap::from([(41_u64, 2_u64)]),
+        "unexpected ENOSYS refusals: {refused_by_nr:?}"
+    );
+}
+
 /// Blocking waits between the run root and a fork child, with no select
 /// (#1051's gap 2): the child's socket write reaches the root's timed
 /// receive; the root's blocking read of its accepted socket wakes on the
