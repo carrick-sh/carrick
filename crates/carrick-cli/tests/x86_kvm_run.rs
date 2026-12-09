@@ -7679,15 +7679,14 @@ fn wait_for_kvm_ring_pause_idle(run_id: &str) {
             .output()
             .expect("dump the KVM zone");
         let text = String::from_utf8_lossy(&dump.stdout);
-        let parked = text.lines().any(|line| {
-            line.contains(" parked: ") && line.contains("saved_nr=34 ")
-        });
+        let parked = text
+            .lines()
+            .any(|line| line.contains(" parked: ") && line.contains("saved_nr=34 "));
         let slots: Vec<&str> = text
             .lines()
             .filter(|line| line.starts_with("zone slot ") && line.contains(" state="))
             .collect();
-        let all_idle =
-            !slots.is_empty() && slots.iter().all(|line| line.contains("state=IdleWfi"));
+        let all_idle = !slots.is_empty() && slots.iter().all(|line| line.contains("state=IdleWfi"));
         if dump.status.success() && parked && all_idle {
             return;
         }
