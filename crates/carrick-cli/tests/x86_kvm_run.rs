@@ -3331,6 +3331,15 @@ fn mounted_static_x86_vfork_child_store_is_visible_to_its_parent() {
     vfork_shares_mm_matches_native(&[], "vfork-shares-mm");
 }
 
+/// #3799 step 6: every vfork child that exits returns the lifecycle record
+/// it borrowed. 400 rounds of vfork and `_exit` take far more records than
+/// the carrier's stock holds at once, so a borrower that left without
+/// returning its record runs the stock dry and a later clone fails (94).
+#[test]
+fn mounted_static_x86_vfork_rounds_return_every_borrowed_lifecycle_record() {
+    vfork_shares_mm_matches_native(&["-DROUNDS=400"], "vfork-shares-mm-rounds");
+}
+
 /// #3799: a failed exec keeps the parent suspended (the child stores again
 /// after it), and the good exec releases it.
 #[test]
