@@ -1157,6 +1157,19 @@ pub fn run_soft_a64_root(
     let kernel = Arc::clone(root.kernel());
     let mm = root.shared().mm().id();
     engine.vm_mut().bind_kernel_frame_inventory(&kernel, mm);
+    let dispatcher = Arc::new(Mutex::new(dispatcher));
+    // The zone starts before the root's first image is snapshotted: it
+    // gives the root its process ASID (TTBR0, TCR.AS), which every load of
+    // the published image restores. Declared after the dispatcher, it
+    // closes before the dispatcher leaves on every early return.
+    let zone = if custody.has_aperture() {
+        let dispatcher = dispatcher
+            .lock()
+            .map_err(|_| "soft A64 dispatcher poisoned".to_owned())?;
+        Some(SoftZone::start(engine, &dispatcher, &root)?)
+    } else {
+        None
+    };
     let state = MigratableTaskState {
         cpu: engine
             .snapshot_initial_task_state()
@@ -1166,7 +1179,6 @@ pub fn run_soft_a64_root(
     };
     let capabilities = carrick_softcpu_aarch64_host::soft_carrier_capabilities()
         .map_err(|error| format!("soft carrier capabilities: {error}"))?;
-    let dispatcher = Arc::new(Mutex::new(dispatcher));
     let shared = (
         SharedForwardHost::new(Arc::clone(&dispatcher)),
         capabilities,
@@ -1191,16 +1203,6 @@ pub fn run_soft_a64_root(
         |_| Ok(shared.clone()),
     )
     .map_err(|error| format!("assemble the soft A64 root pool: {error}"))?;
-    // The root's zone starts once its first image is published, as the
-    // single-process boot ordered them.
-    let zone = if custody.has_aperture() {
-        let dispatcher = dispatcher
-            .lock()
-            .map_err(|_| "soft A64 dispatcher poisoned".to_owned())?;
-        Some(SoftZone::start(engine, &dispatcher, &root)?)
-    } else {
-        None
-    };
     let host_signals = SoftHostSignalScope::bind(engine);
     let super::CarrierRootPool {
         scheduler,
@@ -1219,7 +1221,8 @@ pub fn run_soft_a64_root(
         zone,
         root: Some(Arc::clone(root.thread())),
     }) {
-        retained = Some(refused.engine);
+        // Held past the custody, like every other early return.
+        retained.replace(refused.engine);
         return Err("the soft A64 seat factory already held a carrier".to_owned());
     }
     let completion = (|| {
