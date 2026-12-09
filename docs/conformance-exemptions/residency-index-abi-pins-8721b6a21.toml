@@ -1,0 +1,33 @@
+schema = "carrick.conformance-exemption.v1"
+base = "40ecaefdfa2c70f77abb67050f3fca820fe7c5c4"
+head = "a9b4ce9590448cebeca11a7c439dae5bbf60565d"
+contracts = [
+  "kernel.el1.epoll-zone",
+  "kernel.el1.fault-entry",
+  "kernel.el1.gic",
+  "kernel.el1.guest-run-queue",
+  "kernel.el1.inotify",
+  "kernel.el1.ipc-two-process",
+  "kernel.el1.metadata-allocation",
+  "kernel.el1.open-lifetime",
+  "kernel.el1.poll-select-owner",
+  "kernel.el1.signal-delivery-owner",
+  "kernel.el1.stage1-publication",
+  "kernel.el1.thread-lifecycle",
+  "kernel.futex.contention",
+  "kernel.native.entropy",
+  "kernel.native.host-file-venue",
+  "kernel.x86.apic-timer-cost",
+  "kernel.x86.file-region",
+  "kernel.x86.ring-syscall-exits",
+  "process.exec.native-exe-link",
+  "process.native.terminal-child",
+  "x86.mm.first-touch-drain",
+  "x86.mm.initial-image",
+]
+paths = [
+  "crates/carrick-el1-abi/src/lib.rs",
+  "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs",
+  "crates/carrick-x86/src/cpl0_entry.rs",
+]
+rationale = "These three files change only the host/image layout identity for the residency segment index (#3855, PR #3870 review P0-1): carrick-el1-abi hashes FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS into EL1_ABI_LAYOUT_HASH and pins the literals and FRAME_GRANT_PROTOCOL_VERSION == 6 in a const assertion and its layout test; carrick-x86 pins the same literals in a const assertion (X86_CPL0_LAYOUT_HASH folds the EL1 hash); carrick-x86-cpl0-host pins them in its layout test. No entry, fault, scheduling, file, signal, timer or exec path changes. Evidence: arm_el1_image_abi_pins_carrier_and_identity_layouts perturbs each fact and shows check_image_abi refuse the image; x86_cpl0_image_abi_pins_carrier_and_identity_layouts; red mutants m5-m8 recorded on PR #3870 (hash drop, version, field order, x86 pin alone). The behaviour change itself is under kernel.mm.grant-publication-work."
