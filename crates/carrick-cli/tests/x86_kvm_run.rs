@@ -1721,9 +1721,13 @@ fn mounted_static_x86_shared_anonymous_objects_go_with_their_last_mapping() {
     let Some(few) = shared_anonymous_cycles(2, 2, "x86-shared-anonymous-cycles-2") else {
         return;
     };
+    // No fork: the last cycle's object is released only by the next map
+    // request, and no unmap or child retirement follows that request.
+    let unforked = shared_anonymous_cycles(3, 0, "x86-shared-anonymous-cycles-unforked")
+        .expect("a carrier ran the short cycles");
     let many = shared_anonymous_cycles(10_000, 32, "x86-shared-anonymous-cycles-10000")
         .expect("a carrier ran the short cycles");
-    eprintln!("#3176 shared anonymous cycles: 2 {few:?}, 10000 {many:?}");
+    eprintln!("#3176 shared anonymous cycles: 2 {few:?}, 3 unforked {unforked:?}, 10000 {many:?}");
     assert!(
         many.memslots.peak <= few.memslots.peak
             && many.memslots.live <= few.memslots.live
@@ -1734,8 +1738,9 @@ fn mounted_static_x86_shared_anonymous_objects_go_with_their_last_mapping() {
     // Exactly the two pages the fixture keeps are live at exit, and every
     // other object was reclaimed: each sequential cycle's (released by the
     // next map request) and each fork cycle's (the last one by its child's
-    // retirement alone).
-    for (cycles, rounds, forks) in [(&few, 2, 2), (&many, 10_000, 32)] {
+    // retirement alone; with no fork, the last cycle's by the map request
+    // that released it).
+    for (cycles, rounds, forks) in [(&few, 2, 2), (&unforked, 3, 0), (&many, 10_000, 32)] {
         assert_eq!(
             (cycles.live_windows, cycles.reclaimed_windows),
             (2, rounds + forks),
