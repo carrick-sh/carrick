@@ -2635,6 +2635,23 @@ impl<M: CarrierMemoryIo> LiveDescriptorWords for DescriptorWords<'_, M> {
     }
     fn invalidate_range(&self, _va: u64, _len: u64) {} // Owner's trailing CPL0 drain before any re-entry.
 
+    /// One storage resolution for the whole page, not one per word (#3105).
+    fn table_page_is_zero(&self, pa: u64) -> Result<bool, DescriptorRefusal> {
+        const LEN: usize = carrick_mmu_core::live_descriptor_words::TABLE_PAGE as usize;
+        if !pa.is_multiple_of(LEN as u64) {
+            return Err(DescriptorRefusal::BadRange);
+        }
+        let ptr = self
+            .memory
+            .locate(FrameGpa::new(pa), LEN)
+            .and_then(|s| s.backing.extent.ptr(pa, LEN))
+            .ok_or(DescriptorRefusal::MissingTable)?;
+        // SAFETY: a page-aligned retained mapping of `LEN` bytes; its words
+        // are read atomically, as `load` reads them one at a time.
+        let words = unsafe { std::slice::from_raw_parts(ptr.cast::<AtomicU64>(), LEN / 8) };
+        Ok(words.iter().all(|word| word.load(Ordering::Acquire) == 0))
+    }
+
     fn descriptor_diagnostic(
         &self,
         event: carrick_mmu_core::live_descriptor_words::DescriptorDiagnostic,
