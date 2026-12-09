@@ -17,12 +17,9 @@
 //!   settles through the shared forward core, and a blocking one parks the
 //!   task on its owned continuation and releases the seat (#3631 L3).
 //!
-//! No production pool assembles this seat yet (#3631 L2b-2): a soft A64 run
-//! still goes through `run_single_process`.
-#![allow(
-    dead_code,
-    reason = "the soft root's production pool driver lands in #3631 L2b-2"
-)]
+//! - [`run_soft_a64_root`] is the production soft A64 run (#3631 L2b-2):
+//!   the shared soft root boot, then the root's pool over this seat,
+//!   binding and service, as KVM x86 and soft x86 run theirs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,11 +30,17 @@ use carrick_hal::ThreadedEngine;
 use carrick_hal::threaded::GuestCpuState;
 use carrick_hal::{ArmedKick, RawSyscall, SyscallTrap, TrapError};
 use carrick_kernel::dispatch::SyscallRequest;
+use carrick_kernel::dispatch::carrier_loop::SingleCarrierHandbackWait;
+use carrick_kernel::kernel::Thread;
 use carrick_kernel::kernel::objects::{
     ExecutionGeneration, MigratableTaskState, ThreadExecutionLease, ThreadKey,
 };
 use carrick_kernel::kernel::{KernelContext, KernelTaskBinding};
-use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftA64Kick, SoftAarch64Engine};
+use carrick_softcpu_aarch64_host::{
+    HostBlockRunner, Hvc2ReplyCensus, SoftA64Kick, SoftAarch64Engine, SoftEl0FaultVerdict,
+    SoftFaultTermination, SoftZone, SoftZoneExit, serve_soft_el0_fault,
+    soft_native_signal_checkpoint, soft_root_entry_verdict,
+};
 
 use super::aarch64::Aarch64LoadIdentity;
 use super::forward::{
@@ -75,25 +78,82 @@ pub(crate) struct SoftA64Task {
 }
 
 /// What one armed entry of the loaded task stopped on: the engine's next
-/// syscall (`None`: a kick or another boundary the lane decides on).
+/// syscall (`None`: a kick or another boundary the lane decides on), and
+/// whose exit the zone settled it as.
 pub(crate) struct SoftA64Stop {
     pub(crate) next: Result<Option<RawSyscall>, TrapError>,
+    pub(crate) exit: SoftZoneExit,
+}
+
+/// The soft carrier one seat drives: its engine, and, for a booted root,
+/// the root's in-guest zone and thread (a bare test engine has neither).
+pub(crate) struct SoftA64Carrier {
+    pub(crate) engine: SoftAarch64Engine<HostBlockRunner>,
+    pub(crate) zone: Option<SoftZone>,
+    pub(crate) root: Option<Arc<Thread>>,
+}
+
+impl SoftA64Carrier {
+    /// A bare engine with no zone.
+    pub(crate) fn bare(engine: SoftAarch64Engine<HostBlockRunner>) -> Self {
+        Self {
+            engine,
+            zone: None,
+            root: None,
+        }
+    }
 }
 
 /// The idle peer's stop. The soft seat has no idle peer until the zone
 /// joins the pool (L2b), so no idle entry is ever made.
 pub(crate) enum SoftA64NoIdle {}
 
-/// Hands the carrier's one engine to the seat claimed for slot 0.
+/// Hands the carrier's one engine to the seat claimed for slot 0, and takes
+/// it back when that seat retires, so the run's driver reads the engine's
+/// counters and closes the zone after the pool stopped.
 pub(crate) struct SoftA64SeatFactory {
-    engine: Mutex<Option<SoftAarch64Engine<HostBlockRunner>>>,
+    carrier: Mutex<Option<SoftA64Carrier>>,
+    returned: Arc<Mutex<Option<SoftA64Carrier>>>,
 }
 
 impl SoftA64SeatFactory {
     pub(crate) fn new(engine: SoftAarch64Engine<HostBlockRunner>) -> Self {
+        Self::supplied(Some(SoftA64Carrier::bare(engine)))
+    }
+
+    /// A factory whose carrier is supplied later ([`Self::supply`]): the
+    /// production root publishes its image under the pool's scheduler
+    /// before its zone starts, as the single-process boot ordered them.
+    pub(crate) fn unsupplied() -> Self {
+        Self::supplied(None)
+    }
+
+    fn supplied(carrier: Option<SoftA64Carrier>) -> Self {
         Self {
-            engine: Mutex::new(Some(engine)),
+            carrier: Mutex::new(carrier),
+            returned: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Supply the carrier the seat claims.
+    pub(crate) fn supply(&self, carrier: SoftA64Carrier) -> Result<(), TrapError> {
+        let mut slot = self
+            .carrier
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 seat factory poisoned".into()))?;
+        if slot.is_some() {
+            return Err(TrapError::Hypervisor(
+                "the soft A64 seat factory already holds a carrier".into(),
+            ));
+        }
+        *slot = Some(carrier);
+        Ok(())
+    }
+
+    /// Take the carrier back: from its retired seat, or unclaimed.
+    pub(crate) fn take_back(&self) -> Option<SoftA64Carrier> {
+        let returned = self.returned.lock().ok().and_then(|mut slot| slot.take());
+        returned.or_else(|| self.carrier.lock().ok().and_then(|mut slot| slot.take()))
     }
 }
 
@@ -106,26 +166,72 @@ impl CarrierSeatFactory for SoftA64SeatFactory {
                 "the soft A64 carrier has one seat (slot {SOFT_A64_SEAT_SLOT}); slot {slot} refused"
             )));
         }
-        let engine = self
-            .engine
+        let carrier = self
+            .carrier
             .lock()
             .map_err(|_| TrapError::Hypervisor("soft A64 seat factory poisoned".into()))?
             .take()
             .ok_or_else(|| TrapError::Hypervisor("the soft A64 seat was already claimed".into()))?;
+        // The claim runs on the executor thread that drives the seat: an
+        // owner-memory wait of the root's first touch parks this thread,
+        // and the zone's handback wakes it.
+        let wake_slot = Arc::new(SingleCarrierHandbackWait::for_current_thread());
+        if carrier.zone.is_some() {
+            carrick_kernel::el1_zone::register_handback_publisher(wake_slot.publisher());
+        }
         Ok(SoftA64Seat {
-            engine,
+            carrier: Some(carrier),
+            returned: Arc::clone(&self.returned),
+            wake_slot,
             loaded: None,
+            idle_parked: false,
         })
     }
 }
 
-/// The soft carrier's bound seat: its engine and the task loaded on it.
+/// The soft carrier's bound seat: its carrier and the task loaded on it.
 pub(crate) struct SoftA64Seat {
-    engine: SoftAarch64Engine<HostBlockRunner>,
+    carrier: Option<SoftA64Carrier>,
+    returned: Arc<Mutex<Option<SoftA64Carrier>>>,
+    wake_slot: Arc<SingleCarrierHandbackWait>,
     loaded: Option<SoftA64Task>,
+    /// EL1 left its idle loop with the root parked in the zone and the
+    /// seat re-entered the idle entry: the vCPU holds EL1's idle frame, not
+    /// the root's image, until the root's next own exit.
+    idle_parked: bool,
+}
+
+impl Drop for SoftA64Seat {
+    fn drop(&mut self) {
+        if let (Some(carrier), Ok(mut returned)) = (self.carrier.take(), self.returned.lock()) {
+            *returned = Some(carrier);
+        }
+    }
 }
 
 impl SoftA64Seat {
+    fn carrier(&self) -> Result<&SoftA64Carrier, TrapError> {
+        self.carrier
+            .as_ref()
+            .ok_or_else(|| TrapError::Hypervisor("the soft A64 seat has no carrier".into()))
+    }
+
+    fn carrier_mut(&mut self) -> Result<&mut SoftA64Carrier, TrapError> {
+        self.carrier
+            .as_mut()
+            .ok_or_else(|| TrapError::Hypervisor("the soft A64 seat has no carrier".into()))
+    }
+
+    pub(crate) fn engine(&self) -> Result<&SoftAarch64Engine<HostBlockRunner>, TrapError> {
+        Ok(&self.carrier()?.engine)
+    }
+
+    pub(crate) fn engine_mut(
+        &mut self,
+    ) -> Result<&mut SoftAarch64Engine<HostBlockRunner>, TrapError> {
+        Ok(&mut self.carrier_mut()?.engine)
+    }
+
     /// Refuse an operation on a task the seat does not hold.
     fn holding(&self, task: SoftA64Task, operation: &str) -> Result<(), TrapError> {
         if self.loaded == Some(task) {
@@ -150,10 +256,11 @@ impl CarrierSeat for SoftA64Seat {
         Some(CpuId::new(SOFT_A64_SEAT_SLOT as u32))
     }
 
-    /// The soft seat runs only its loaded task.
+    /// The soft seat runs only its loaded task. Its image is reloadable
+    /// unless the vCPU is in EL1's idle frame or mid-operation in EL1.
     fn can_save_loaded_leader(&self, task: SoftA64Task) -> Result<bool, TrapError> {
         self.holding(task, "a leader save")?;
-        Ok(true)
+        Ok(!self.idle_parked && !self.engine()?.el1_operation_suspended())
     }
 
     fn prepare_entry(&mut self) -> Result<(), TrapError> {
@@ -166,7 +273,7 @@ impl CarrierSeat for SoftA64Seat {
         kick: &SoftA64Kick,
     ) -> Result<ArmedKick<SoftA64Cpu>, TrapError> {
         self.holding(task, "a loaded arm")?;
-        ArmedKick::arm(self.engine.vcpu_mut(), kick)
+        ArmedKick::arm(self.engine_mut()?.vcpu_mut(), kick)
     }
 
     fn run_loaded(
@@ -175,9 +282,20 @@ impl CarrierSeat for SoftA64Seat {
         armed: &ArmedKick<SoftA64Cpu>,
     ) -> Result<SoftA64Stop, TrapError> {
         self.holding(task, "a loaded entry")?;
-        Ok(SoftA64Stop {
-            next: self.engine.next_syscall_armed(armed),
-        })
+        let SoftA64Carrier { engine, zone, root } = self.carrier_mut()?;
+        // With a zone, the slot is in the guest for exactly the run and is
+        // settled at the exit; a bare engine's exit is always the root's.
+        match (zone.as_ref(), root.as_ref()) {
+            (Some(zone), Some(root)) => {
+                let next = zone.run_guest(root, || engine.next_syscall_armed(armed));
+                let exit = zone.settle_exit().map_err(TrapError::Hypervisor)?;
+                Ok(SoftA64Stop { next, exit })
+            }
+            _ => Ok(SoftA64Stop {
+                next: engine.next_syscall_armed(armed),
+                exit: SoftZoneExit::Root,
+            }),
+        }
     }
 
     fn reset_for_shutdown(&mut self, task: SoftA64Task) -> Result<(), TrapError> {
@@ -234,8 +352,9 @@ impl SoftA64ForwardFrame {
     /// owes a return (its resume PC is set until `complete_syscall`) and
     /// the call it owes is this frame's.
     fn check_pending(&self, seat: &SoftA64Seat) -> Result<(), TrapError> {
-        let owed = seat.engine.pending_resume_pc().is_some();
-        let pending = seat.engine.last_syscall_nr();
+        let engine = seat.engine()?;
+        let owed = engine.pending_resume_pc().is_some();
+        let pending = engine.last_syscall_nr();
         if owed && pending == Some(self.number) {
             Ok(())
         } else {
@@ -264,7 +383,16 @@ impl ForwardSeat for SoftA64Seat {
     ) -> Result<(), TrapError> {
         self.holding(task, "a forward completion")?;
         frame.check_pending(self)?;
-        self.engine.complete_syscall(value)
+        let SoftA64Carrier { engine, root, .. } = self.carrier_mut()?;
+        // The root's native signal owner takes its return through EL1's
+        // signal return, as the single-process loop completes it.
+        if root
+            .as_ref()
+            .is_some_and(|root| root.control_slot().native_signal_owner())
+        {
+            return engine.complete_native_signal_return(value, true);
+        }
+        engine.complete_syscall(value)
     }
 
     fn with_retained_forward<R>(
@@ -275,20 +403,20 @@ impl ForwardSeat for SoftA64Seat {
     ) -> Result<R, TrapError> {
         self.holding(task, "a retained forward")?;
         frame.check_pending(self)?;
-        service(&mut self.engine)
+        service(self.engine_mut()?)
     }
     /// `prctl(PR_SET_MEM_MODEL)` on the soft vCPU, as `SoftRootLane` serves
     /// it today.
     fn set_memory_model(&mut self, task: SoftA64Task, tso: bool) -> Result<SeatServed, TrapError> {
         self.holding(task, "a memory-model edit")?;
-        self.engine.set_memory_model(tso)?;
+        self.engine_mut()?.set_memory_model(tso)?;
         Ok(SeatServed::Return(0))
     }
 
     /// Install the alias in the engine's stage 2 and stage 1 through the
-    /// neutral carrier installer `SoftRootLane` uses. The seat has no zone
-    /// participation of its own yet (L2b-2), so the installer takes the
-    /// dispatcher's mutation directly.
+    /// neutral carrier installer `SoftRootLane` uses, under the root's
+    /// executor participation when the seat runs a zone (a bare engine has
+    /// none, so the installer takes the dispatcher's mutation directly).
     fn map_host_alias(
         &mut self,
         task: SoftA64Task,
@@ -307,10 +435,11 @@ impl ForwardSeat for SoftA64Seat {
             prot,
             prot_none,
         } = alias;
+        let SoftA64Carrier { engine, zone, .. } = self.carrier_mut()?;
         carrick_kernel::dispatch::carrier_loop::install_host_alias_with_inventory(
-            &mut self.engine,
+            engine,
             host.dispatcher,
-            None,
+            zone.as_mut().and_then(SoftZone::participation_mut),
             host.context,
             transaction,
             va,
@@ -427,7 +556,7 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
             )));
         }
         self.load.validate_state(state)?;
-        seat.engine
+        seat.engine_mut()?
             .overlay_task_state_on_live_executor(&state.cpu)?;
         seat.loaded = Some(self.task());
         Ok(())
@@ -445,7 +574,9 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
                 self.task()
             )));
         }
-        let cpu = seat.engine.snapshot_task_state_from_live_executor()?;
+        let cpu = seat
+            .engine_mut()?
+            .snapshot_task_state_from_live_executor()?;
         seat.loaded = None;
         Ok((cpu, ()))
     }
@@ -482,13 +613,46 @@ impl ForwardBinding<SoftA64Seat> for SoftA64TaskBinding {
 /// ([`block_bound_forward`]), which releases the seat. The parked task's
 /// resume is the shared [`resume_retained_forward`].
 ///
-/// Still refused, typed, until the soft root's driver joins the pool
-/// (#3631 L2b-2): EL0 faults and exec retargets. No
-/// production pool assembles this service yet.
+/// An EL0 fault goes through the soft carrier's one fault service
+/// ([`serve_soft_el0_fault`]); EL1's idle exit with the root parked goes
+/// back to the idle entry ([`SoftZone::serve_idle_exit`]). Before every
+/// entry a pending default action or settled native fault ends the run
+/// ([`soft_root_entry_verdict`]). Still refused, typed: exec retargets.
 pub(crate) struct SoftA64ExitService {
     host: SharedForwardHost,
     capabilities: CarrierCapabilities,
+    report: Arc<Mutex<SoftA64RunReport>>,
     external_signals: HostSignalIngressProducer,
+}
+
+/// The run-wide state every soft A64 exit service of one pool shares: the
+/// forward host, the carrier's capability profile, and the run's report.
+#[derive(Clone)]
+pub(crate) struct SoftA64ServiceShared {
+    pub(crate) host: SharedForwardHost,
+    pub(crate) capabilities: CarrierCapabilities,
+    pub(crate) report: Arc<Mutex<SoftA64RunReport>>,
+}
+
+impl SoftA64ServiceShared {
+    pub(crate) fn new(host: SharedForwardHost, capabilities: CarrierCapabilities) -> Self {
+        Self {
+            host,
+            capabilities,
+            report: Arc::default(),
+        }
+    }
+}
+
+/// What a soft A64 run's exit services counted, read by its driver after
+/// the pool stopped.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SoftA64RunReport {
+    pub(crate) reply_census: Hvc2ReplyCensus,
+    /// `(native nr, count)` the capability profile refused with ENOSYS.
+    pub(crate) refused_by_runner: std::collections::BTreeMap<u64, u64>,
+    /// The synchronous fault whose default action ended the run.
+    pub(crate) terminating_fault: Option<SoftFaultTermination>,
 }
 
 impl SoftA64ExitService {
@@ -496,6 +660,131 @@ impl SoftA64ExitService {
         TrapError::Hypervisor(format!(
             "the soft A64 exit service does not serve {what} yet (#3631 L2b)"
         ))
+    }
+
+    fn report(&self, edit: impl FnOnce(&mut SoftA64RunReport)) -> Result<(), TrapError> {
+        let mut report = self
+            .report
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 run report poisoned".into()))?;
+        edit(&mut report);
+        Ok(())
+    }
+
+    /// End the run with Linux default signal death by `signum`, its
+    /// synchronous `fault` recorded for the run's summary.
+    fn signal_death(
+        &self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        signum: i32,
+        fault: Option<SoftFaultTermination>,
+    ) -> Result<ExecutorExit, TrapError> {
+        self.report(|report| report.terminating_fault = fault)?;
+        lane.publish_exit(GuestTerminal::Signaled(GuestDeathSignal::from_linux(
+            signum,
+        )?))?;
+        Ok(ExecutorExit::Exited)
+    }
+
+    /// The boundary before the root's next entry, after a stop it settled
+    /// with `exit`: a pending default action or a settled native fault
+    /// ends the run there ([`soft_root_entry_verdict`]).
+    fn before_next_entry(
+        &self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        exit: ExecutorExit,
+    ) -> Result<ExecutorExit, TrapError> {
+        if !matches!(exit, ExecutorExit::Syscall | ExecutorExit::ResumeEl1) {
+            return Ok(exit);
+        }
+        let context = binding.fresh_context()?;
+        let end = {
+            let dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+            soft_root_entry_verdict(
+                lane.seat_mut().engine_mut()?,
+                &dispatcher,
+                &context,
+                self.capabilities.job_control(),
+            )
+            .map_err(TrapError::Hypervisor)?
+        };
+        match end {
+            Some(end) => self.signal_death(lane, end.signum, end.fault),
+            None => Ok(exit),
+        }
+    }
+
+    /// Serve the root's EL0 fault through the soft carrier's one fault
+    /// service, under the root's executor participation.
+    fn service_fault(
+        &self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        fault: TrapError,
+    ) -> Result<ExecutorExit, TrapError> {
+        let context = binding.fresh_context()?;
+        let verdict = {
+            let mut dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+            let seat = lane.seat_mut();
+            let wake_slot = Arc::clone(&seat.wake_slot);
+            let SoftA64Carrier { engine, zone, .. } = seat.carrier_mut()?;
+            serve_soft_el0_fault(
+                engine,
+                &mut dispatcher,
+                zone.as_mut().and_then(SoftZone::participation_mut),
+                &context,
+                &wake_slot,
+                fault,
+            )
+            .map_err(TrapError::Hypervisor)?
+        };
+        match verdict {
+            SoftEl0FaultVerdict::Resumed => Ok(ExecutorExit::ResumeEl1),
+            SoftEl0FaultVerdict::Terminated(fault) => {
+                self.signal_death(lane, fault.signum, Some(fault))
+            }
+        }
+    }
+
+    /// EL1 left its idle loop with the root parked in the zone: settle the
+    /// host work it left for and return the vCPU to the idle entry. EL1
+    /// keeps the root's wait and runs it again when the wait ends.
+    fn service_idle_exit(
+        &self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        next: Result<Option<RawSyscall>, TrapError>,
+    ) -> Result<LoadedStop, TrapError> {
+        if !matches!(next, Ok(None)) {
+            return Err(TrapError::Hypervisor(format!(
+                "EL1's idle exit with the root parked surfaced as {next:?}"
+            )));
+        }
+        let dispatcher = self
+            .host
+            .dispatcher
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+        let seat = lane.seat_mut();
+        let SoftA64Carrier { engine, zone, .. } = seat.carrier_mut()?;
+        zone.as_ref()
+            .ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "an idle exit with the root parked needs the soft zone".into(),
+                )
+            })?
+            .serve_idle_exit(engine, &dispatcher)
+            .map_err(TrapError::Hypervisor)?;
+        seat.idle_parked = true;
+        Ok(LoadedStop::Kick)
     }
 
     /// End the run with `disposition`'s terminal, or complete the stopped
@@ -544,6 +833,7 @@ impl SoftA64ExitService {
         ) {
             Some(carrick_el1_abi::ServedBoundary::Completed) => {
                 drop(dispatcher);
+                self.report(|report| report.reply_census.ring_completed += 1)?;
                 let frame = SoftA64ForwardFrame::of(&raw);
                 let value = raw.args[0] as i64;
                 lane.seat_mut().complete_forward(task, frame, value)?;
@@ -570,6 +860,13 @@ impl SoftA64ExitService {
             })?;
         if let Some(errno) = refusal {
             drop(dispatcher);
+            self.report(|report| {
+                report.reply_census.runner_refused += 1;
+                *report
+                    .refused_by_runner
+                    .entry(raw.number.raw())
+                    .or_default() += 1;
+            })?;
             self.host
                 .reporter
                 .record(carrick_kernel::compat::CompatEvent::partial_syscall(
@@ -583,15 +880,19 @@ impl SoftA64ExitService {
         let context = binding.fresh_context()?;
         let request = SyscallRequest::from_raw(raw);
         let reporter = &self.host.reporter;
-        let outcome = lane
-            .seat_mut()
-            .with_retained_forward(task, &frame, |engine| {
-                dispatcher
-                    .dispatch(&context, request, engine, reporter)
-                    .map_err(|error| {
-                        TrapError::Hypervisor(format!("dispatch soft A64 syscall: {error}"))
-                    })
-            })?;
+        self.report(|report| report.reply_census.kernel_dispatched += 1)?;
+        // The root's executor dispatches under its own participation.
+        let seat = lane.seat_mut();
+        seat.holding(task, "a dispatch")?;
+        frame.check_pending(seat)?;
+        let SoftA64Carrier { engine, zone, .. } = seat.carrier_mut()?;
+        let outcome = match zone.as_mut().and_then(SoftZone::participation_mut) {
+            Some(executor) => {
+                dispatcher.dispatch_with_mm_executor(executor, &context, request, engine, reporter)
+            }
+            None => dispatcher.dispatch(&context, request, engine, reporter),
+        }
+        .map_err(|error| TrapError::Hypervisor(format!("dispatch soft A64 syscall: {error}")))?;
         // The soft seat runs only the bound root, on the lease this lane
         // holds: it is the owner, and it may park.
         let decision = match settle_dispatched(
@@ -644,14 +945,15 @@ impl SoftA64ExitService {
 impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
     /// The run's forward host, and the carrier capability profile the soft
     /// root lane refuses calls against.
-    type Shared = (SharedForwardHost, CarrierCapabilities);
+    type Shared = SoftA64ServiceShared;
     type RunExit = GuestTerminal;
     type Ingress = LoadedHostIngress;
 
-    fn create((host, capabilities): &(SharedForwardHost, CarrierCapabilities)) -> Self {
+    fn create(shared: &SoftA64ServiceShared) -> Self {
         Self {
-            host: host.clone(),
-            capabilities: *capabilities,
+            host: shared.host.clone(),
+            capabilities: shared.capabilities,
+            report: Arc::clone(&shared.report),
             external_signals: HostSignalIngressProducer::new(),
         }
     }
@@ -675,7 +977,7 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                 .dispatcher
                 .lock()
                 .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
-            let engine = &lane.seat().engine;
+            let engine = lane.seat().engine()?;
             if !engine.el1_operation_suspended()
                 && let Some(slot) = engine.mailbox_slot()
             {
@@ -710,14 +1012,15 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
         let host = self.host.host();
-        resume_retained_forward(
+        let exit = resume_retained_forward(
             lane,
             binding.as_ref(),
             task,
             host,
             submission,
             |_, readiness| match readiness {},
-        )
+        )?;
+        self.before_next_entry(lane, binding, exit)
     }
 
     fn signal_pending_at_entry(
@@ -732,7 +1035,7 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
     /// boundary: the pending host-work bit makes the entry leave there.
     fn entering_loaded(
         &mut self,
-        _lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
         ingress: &mut LoadedHostIngress,
     ) -> Result<(), TrapError> {
         if ingress.entry_action(&self.external_signals)
@@ -740,7 +1043,10 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
         {
             carrick_el1_abi::mark_pending_host_work(SOFT_A64_SEAT_SLOT);
         }
-        Ok(())
+        // A queued signal of the native signal owner enters EL1's
+        // checkpoint, as the single-process loop enters it.
+        soft_native_signal_checkpoint(lane.seat_mut().engine_mut()?, &ingress.context)
+            .map_err(TrapError::Hypervisor)
     }
 
     fn service_loaded_stop(
@@ -754,11 +1060,27 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
         _exited: usize,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<LoadedStop, TrapError> {
+        if stopped.exit == SoftZoneExit::IdleWithRootParked {
+            return self.service_idle_exit(lane, stopped.next);
+        }
+        lane.seat_mut().idle_parked = false;
         let raw = match stopped.next {
             Ok(Some(raw)) => raw,
             // The entry returned on its kick, or at a boundary that owes
-            // the guest nothing: the lane's reschedule rule decides.
-            Ok(None) => return Ok(LoadedStop::Kick),
+            // the guest nothing: a pending default action ends the run
+            // here, or the lane's reschedule rule decides.
+            Ok(None) => {
+                return match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {
+                    ExecutorExit::ResumeEl1 => Ok(LoadedStop::Kick),
+                    exit => Ok(LoadedStop::Settled(exit)),
+                };
+            }
+            Err(fault @ TrapError::EL0Fault { .. }) => {
+                let exit = self.service_fault(lane, binding, fault)?;
+                return self
+                    .before_next_entry(lane, binding, exit)
+                    .map(LoadedStop::Settled);
+            }
             // The in-ring root owner retired the process: its terminal
             // status is the run's result.
             Err(TrapError::NativeRootExit { status }) => {
@@ -777,7 +1099,8 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             }
             Err(error) => return Err(Self::unserved(&format!("the stop {error}"))),
         };
-        self.service_syscall(lane, binding, task, raw, submission)
+        let exit = self.service_syscall(lane, binding, task, raw, submission)?;
+        self.before_next_entry(lane, binding, exit)
             .map(LoadedStop::Settled)
     }
 
@@ -833,6 +1156,235 @@ impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64Tas
     fn retire(&self, thread: ThreadKey, generation: ExecutionGeneration) {
         TaskBindingDirectory::retire(self, thread, generation);
     }
+}
+
+/// One production soft A64 run, finished: the guest's ending, its output,
+/// its reply census and counted refusals, and the engine for its EL1
+/// counters and soft CPU work.
+pub struct SoftA64RootRun {
+    /// The guest's exit status, or `128 + signal` for a signal death.
+    pub exit_code: i32,
+    /// The synchronous fault whose default action ended the run.
+    pub terminating_fault: Option<SoftFaultTermination>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub syscalls_dispatched: u64,
+    pub reply_census: Hvc2ReplyCensus,
+    /// `(aarch64 nr, name, count)` refused with a counted ENOSYS.
+    pub counted_enosys: Vec<(u64, &'static str, u64)>,
+    /// The guest entries the shared `CarrierExecutor` lanes made: the run
+    /// went through the pool, not a backend loop.
+    pub executor_entries: u64,
+    pub engine: SoftAarch64Engine<HostBlockRunner>,
+}
+
+/// Run one AArch64 Linux root on the soft CPU through the shared executor
+/// pool (#3631 L2b-2), the production soft A64 path (`carrick debug
+/// soft-run`): the soft root boot every soft run takes
+/// ([`carrick_softcpu_aarch64_host::boot_soft_root`]), then the root's pool
+/// over the soft seat, binding and exit service, assembled by the neutral
+/// [`assemble_carrier_root_pool`](super::assemble_carrier_root_pool) and run
+/// by the production [`ExecutorPool`](crate::vcpu_loop::executor::ExecutorPool),
+/// as KVM x86 and soft x86 run theirs. A blocking call parks the root on
+/// its owned continuation and releases the seat.
+pub fn run_soft_a64_root(
+    config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+) -> Result<SoftA64RootRun, String> {
+    use carrick_softcpu_aarch64_host::{
+        SoftHostSignalScope, SoftRootParts, SoftRootTaskState, boot_soft_root,
+        finish_single_process_summary,
+    };
+
+    use super::{CarrierRootPoolConfig, assemble_carrier_root_pool};
+    use crate::vcpu_loop::executor::{
+        ExecutorBoundaryAudit, ExecutorPool, ExecutorPoolConfig, PersistentTaskBinding,
+        TaskActivationProof,
+    };
+
+    let executor =
+        HostBlockRunner::new().map_err(|e| format!("HostBlockRunner::new failed: {e:?}"))?;
+    let SoftRootParts {
+        mut engine,
+        dispatcher,
+        root,
+        zone: _,
+        custody,
+    } = boot_soft_root(config, executor, SoftRootTaskState::PublishedByPool)?.into_parts();
+    // The frame inventory outlives the exiting task: hold the kernel so the
+    // summary samples it after `exit_group` retires the root.
+    let kernel = Arc::clone(root.kernel());
+    let mm = root.shared().mm().id();
+    engine.vm_mut().bind_kernel_frame_inventory(&kernel, mm);
+    let state = MigratableTaskState {
+        cpu: engine
+            .snapshot_initial_task_state()
+            .map_err(|e| format!("snapshot soft root CPU state: {e}"))?,
+        mm,
+        asid_generation: mm.raw(),
+    };
+    let capabilities = carrick_softcpu_aarch64_host::soft_carrier_capabilities()
+        .map_err(|error| format!("soft carrier capabilities: {error}"))?;
+    let dispatcher = Arc::new(Mutex::new(dispatcher));
+    let shared = SoftA64ServiceShared::new(
+        SharedForwardHost::new(Arc::clone(&dispatcher)),
+        capabilities,
+    );
+    let seats = Arc::new(SoftA64SeatFactory::unsupplied());
+    let budget = config.max_syscalls.max(1);
+    let pool = assemble_carrier_root_pool::<SoftA64Seat, SoftA64TaskBinding>(
+        &root,
+        CarrierRootPoolConfig {
+            seats: Arc::clone(&seats),
+            cpu_count: 1,
+            state: state.clone(),
+            max_loaded_exits: budget,
+            max_idle_exits: budget,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        },
+        |state, _generation| SoftA64TaskBinding::new(&root, state),
+        |_| Ok(shared.clone()),
+    )
+    .map_err(|error| format!("assemble the soft A64 root pool: {error}"))?;
+    // The root's zone starts once its first image is published, as the
+    // single-process boot ordered them.
+    let zone = if custody.has_aperture() {
+        let dispatcher = dispatcher
+            .lock()
+            .map_err(|_| "soft A64 dispatcher poisoned".to_owned())?;
+        Some(SoftZone::start(&mut engine, &dispatcher, &root)?)
+    } else {
+        None
+    };
+    let host_signals = SoftHostSignalScope::bind(&engine);
+    let super::CarrierRootPool {
+        scheduler,
+        generation,
+        binding,
+        directory,
+        dormant,
+        factory,
+        completed,
+    } = pool;
+    seats
+        .supply(SoftA64Carrier {
+            engine,
+            zone,
+            root: Some(Arc::clone(root.thread())),
+        })
+        .map_err(|error| error.to_string())?;
+    let completion = (|| {
+        let executors = ExecutorPool::start(
+            ExecutorPoolConfig {
+                bound_workers: 1,
+                spare_executors: 0,
+                vcpu_ceiling: 1,
+                reserve: 0,
+            },
+            Arc::clone(&scheduler),
+            Arc::clone(&factory),
+            Arc::clone(&directory),
+            ExecutorBoundaryAudit,
+        )
+        .map_err(|error| format!("start the soft A64 executor pool: {error}"))?;
+        let activated = root
+            .thread()
+            .take_opened_start_gate(generation)
+            .ok_or_else(|| "the soft root has no opened start gate".to_owned())
+            .and_then(|gate| {
+                TaskActivationProof::validate(
+                    &root,
+                    &state,
+                    generation,
+                    binding.load_identity(),
+                    gate,
+                )
+                .map_err(|error| format!("the soft root's activation proof: {error:?}"))
+            })
+            .and_then(|proof| {
+                dormant
+                    .activate(&scheduler, Arc::clone(root.thread()), proof)
+                    .map_err(|error| format!("activate the soft root: {error:?}"))
+            });
+        let completion = activated.and_then(|()| {
+            completed
+                .recv()
+                .map_err(|error| format!("the soft A64 root never settled: {error}"))
+                .and_then(|settled| settled)
+        });
+        let shutdown = executors
+            .shutdown()
+            .map_err(|error| format!("soft A64 executor pool shutdown: {error}"));
+        completion.and_then(|terminal| shutdown.map(|_| terminal))
+    })();
+    let executor_entries = factory.total_exits() as u64;
+    drop((scheduler, binding, directory, factory, completed));
+    drop(host_signals);
+    let SoftA64Carrier {
+        engine,
+        zone,
+        root: root_thread,
+    } = seats
+        .take_back()
+        .ok_or_else(|| "the soft A64 seat never returned its carrier".to_owned())?;
+    drop(root_thread);
+    // The root's executor leaves its slot, and its space retires, before
+    // the kernel graph does.
+    let closed = zone.map_or(Ok(()), |mut zone| zone.close());
+    drop(root);
+    let terminal = completion?;
+    closed?;
+    let SoftA64ServiceShared { host, report, .. } = shared;
+    let SharedForwardHost {
+        dispatcher: host_dispatcher,
+        reporter,
+        ..
+    } = host;
+    drop(host_dispatcher);
+    let report = Arc::try_unwrap(report)
+        .map_err(|_| "the soft A64 run report outlived its pool".to_owned())?
+        .into_inner()
+        .map_err(|_| "soft A64 run report poisoned".to_owned())?;
+    let reporter = Arc::try_unwrap(reporter)
+        .map_err(|_| "the soft A64 reporter outlived its pool".to_owned())?;
+    let mut dispatcher = Arc::try_unwrap(dispatcher)
+        .map_err(|_| "the soft A64 dispatcher outlived its pool".to_owned())?
+        .into_inner()
+        .map_err(|_| "soft A64 dispatcher poisoned".to_owned())?;
+    let exit_code = match terminal {
+        GuestTerminal::Exited(status) => status.code(),
+        GuestTerminal::Signaled(signal) => signal.shell_status(),
+    };
+    let census = report.reply_census;
+    let summary = finish_single_process_summary(
+        &engine,
+        &mut dispatcher,
+        &kernel,
+        reporter,
+        &report.refused_by_runner,
+        exit_code,
+        census.total(),
+        census,
+        report.terminating_fault,
+    );
+    // The dispatcher (and the kernel graph it holds) leaves before the
+    // aperture: its file table withdraws its IPC binding from the region.
+    drop(dispatcher);
+    drop(kernel);
+    drop(custody);
+    Ok(SoftA64RootRun {
+        exit_code: summary.exit_code,
+        terminating_fault: summary.terminating_fault,
+        stdout: summary.stdout,
+        stderr: summary.stderr,
+        syscalls_dispatched: summary.syscalls_dispatched,
+        reply_census: summary.reply_census,
+        counted_enosys: summary.counted_enosys,
+        executor_entries,
+        engine,
+    })
 }
 
 #[cfg(test)]

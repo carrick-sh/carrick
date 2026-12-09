@@ -211,6 +211,16 @@ pub use carrier::{
 };
 pub mod threaded_loop;
 pub mod vcpu_loop;
+/// The production soft A64 run: the soft root boot, then the root's shared
+/// `CarrierExecutor` pool (#3631 L2b-2).
+#[cfg(all(
+    feature = "platform-linux",
+    target_os = "linux",
+    target_arch = "aarch64"
+))]
+pub mod soft_a64 {
+    pub use crate::vcpu_loop::executor::carrier::soft_a64::{SoftA64RootRun, run_soft_a64_root};
+}
 // Platform-NEUTRAL debug-state snapshot + vDSO attach policy (moved out of the
 // macOS `runtime.rs` arm; both `runtime` arms re-export them so the original
 // `crate::runtime::…` call-site paths resolve on every platform).
