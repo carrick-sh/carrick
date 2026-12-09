@@ -158,7 +158,11 @@ fn bound_on(pid: i32, mut engine: SoftAarch64Engine) -> Bound {
 }
 
 fn x19(seat: &mut SoftA64Seat) -> u64 {
-    Aarch64Vcpu::get_reg(seat.engine.vcpu_mut(), Reg::X(19)).expect("read X19")
+    Aarch64Vcpu::get_reg(
+        seat.engine_mut().expect("the seat engine").vcpu_mut(),
+        Reg::X(19),
+    )
+    .expect("read X19")
 }
 
 #[test]
@@ -187,7 +191,8 @@ fn soft_a64_binding_loads_and_saves_its_image_through_the_engine() {
         binding,
         ..
     } = bound(3631);
-    seat.engine
+    seat.engine_mut()
+        .expect("the seat engine")
         .vcpu_mut()
         .set_reg(Reg::X(19), CLOBBERED_X19)
         .expect("clobber X19");
@@ -202,7 +207,8 @@ fn soft_a64_binding_loads_and_saves_its_image_through_the_engine() {
     );
     assert!(seat.can_save_loaded_leader(task).expect("loaded"));
 
-    seat.engine
+    seat.engine_mut()
+        .expect("the seat engine")
         .vcpu_mut()
         .set_reg(Reg::X(19), CLOBBERED_X19)
         .expect("run-time X19");
@@ -230,7 +236,8 @@ fn soft_a64_binding_refuses_a_destination_without_el1_controls() {
         binding,
         ..
     } = bound_on(3637, unseeded_engine());
-    seat.engine
+    seat.engine_mut()
+        .expect("the seat engine")
         .vcpu_mut()
         .set_reg(Reg::X(19), CLOBBERED_X19)
         .expect("clobber X19");
@@ -271,7 +278,8 @@ fn soft_a64_binding_refuses_a_stale_generation_and_leaves_the_seat_empty() {
         SoftA64TaskBinding::new(&context, &stale).is_err(),
         "a binding over a stale ASID generation was issued"
     );
-    seat.engine
+    seat.engine_mut()
+        .expect("the seat engine")
         .vcpu_mut()
         .set_reg(Reg::X(19), CLOBBERED_X19)
         .expect("clobber X19");
@@ -361,7 +369,11 @@ fn soft_a64_seat_refuses_an_entry_armed_on_another_cpu() {
         .load_image(&mut seat, &lease, &state)
         .expect("load the task");
     let task = binding.task();
-    let pc = Aarch64Vcpu::get_reg(seat.engine.vcpu_mut(), Reg::Pc).expect("pc");
+    let pc = Aarch64Vcpu::get_reg(
+        seat.engine_mut().expect("the seat engine").vcpu_mut(),
+        Reg::Pc,
+    )
+    .expect("pc");
 
     let mut other = engine();
     let kick = SoftA64Cpu::for_current_thread_kick();
@@ -378,7 +390,11 @@ fn soft_a64_seat_refuses_an_entry_armed_on_another_cpu() {
         stop.next
     );
     assert_eq!(
-        Aarch64Vcpu::get_reg(seat.engine.vcpu_mut(), Reg::Pc).expect("pc"),
+        Aarch64Vcpu::get_reg(
+            seat.engine_mut().expect("the seat engine").vcpu_mut(),
+            Reg::Pc
+        )
+        .expect("pc"),
         pc,
         "the refused entry moved the guest"
     );
@@ -400,8 +416,17 @@ fn soft_a64_seat_refuses_a_forward_frame_that_is_not_pending() {
         .load_image(&mut seat, &lease, &state)
         .expect("load the task");
     let task = binding.task();
-    assert_eq!(seat.engine.last_syscall_nr(), None);
-    let x0 = Aarch64Vcpu::get_reg(seat.engine.vcpu_mut(), Reg::X(0)).expect("x0");
+    assert_eq!(
+        seat.engine_mut()
+            .expect("the seat engine")
+            .last_syscall_nr(),
+        None
+    );
+    let x0 = Aarch64Vcpu::get_reg(
+        seat.engine_mut().expect("the seat engine").vcpu_mut(),
+        Reg::X(0),
+    )
+    .expect("x0");
     let frame = SoftA64ForwardFrame { number: 0xdd };
     let refused = seat
         .complete_forward(task, frame, -38)
@@ -411,7 +436,11 @@ fn soft_a64_seat_refuses_a_forward_frame_that_is_not_pending() {
         "the seat did not refuse a frame with no pending syscall: {refused}"
     );
     assert_eq!(
-        Aarch64Vcpu::get_reg(seat.engine.vcpu_mut(), Reg::X(0)).expect("x0"),
+        Aarch64Vcpu::get_reg(
+            seat.engine_mut().expect("the seat engine").vcpu_mut(),
+            Reg::X(0)
+        )
+        .expect("x0"),
         x0,
         "a refused completion wrote X0"
     );
@@ -433,7 +462,12 @@ fn soft_a64_seat_refuses_a_retained_forward_that_is_not_pending() {
         .load_image(&mut seat, &lease, &state)
         .expect("load the task");
     let task = binding.task();
-    assert_eq!(seat.engine.last_syscall_nr(), None);
+    assert_eq!(
+        seat.engine_mut()
+            .expect("the seat engine")
+            .last_syscall_nr(),
+        None
+    );
     let frame = SoftA64ForwardFrame { number: 0xdd };
     let mut served = false;
     let refused = seat
@@ -582,7 +616,7 @@ fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelConte
         },
         |state, _generation| SoftA64TaskBinding::new(&context, state),
         |_| {
-            Ok((
+            Ok(super::SoftA64ServiceShared::new(
                 SharedForwardHost::new(Arc::clone(&dispatcher)),
                 capabilities,
             ))

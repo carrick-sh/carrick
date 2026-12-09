@@ -399,6 +399,11 @@ pub(crate) struct CarrierExecutorFactory<S: CarrierSeat, B: IsaTaskBinding<S>> {
 }
 
 impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutorFactory<S, B> {
+    /// The guest entries and idle stops every lane of this run made.
+    pub(crate) fn total_exits(&self) -> usize {
+        self.total_exits.load(Ordering::Acquire)
+    }
+
     pub(crate) fn new(config: CarrierExecutorConfig<S, B>) -> Self {
         Self {
             seats: config.seats,

@@ -35,9 +35,16 @@ fn el1_elf() -> PathBuf {
 
 /// A rootfs holding the static `a64_hello.S` fixture at `/hello`.
 fn hello_rootfs() -> tempfile::TempDir {
+    fixture_rootfs("a64_hello.S", "hello")
+}
+
+/// A rootfs holding the static fixture `source` compiled to `/name`.
+fn fixture_rootfs(source: &str, name: &str) -> tempfile::TempDir {
     let rootfs = tempfile::tempdir().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/a64_hello.S");
-    let elf = rootfs.path().join("hello");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
+    let elf = rootfs.path().join(name);
     let compile = Command::new("cc")
         .timeout(Duration::from_secs(30))
         .args(["-nostdlib", "-static", "-no-pie", "-o"])
@@ -47,11 +54,46 @@ fn hello_rootfs() -> tempfile::TempDir {
         .expect("run cc");
     assert!(
         compile.status.success(),
-        "compile a64_hello.S: {}; stderr: {}",
+        "compile {}: {}; stderr: {}",
+        source.display(),
         compile.status,
         String::from_utf8_lossy(&compile.stderr)
     );
     rootfs
+}
+
+/// Run `command` with a `--summary-out` record: its output, the record and
+/// the run's wall time.
+fn soft_run_recorded(
+    rootfs: &Path,
+    command: &str,
+) -> (std::process::Output, serde_json::Value, Duration) {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("summary.json");
+    let started = std::time::Instant::now();
+    let out = Command::cargo_bin("carrick")
+        .unwrap()
+        .timeout(Duration::from_secs(120))
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs)
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .args(["--", command])
+        .output()
+        .expect("run carrick debug soft-run");
+    let elapsed = started.elapsed();
+    let record = std::fs::read(&summary)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    (out, record, elapsed)
+}
+
+/// The guest entries the run's shared executor lanes made, from its record.
+fn executor_entries(record: &serde_json::Value) -> u64 {
+    record["executor_entries"].as_u64().unwrap_or(0)
 }
 
 fn soft_run(rootfs: &Path, command: &str) -> std::process::Output {
@@ -76,6 +118,77 @@ fn soft_run_hello_exits_with_the_guest_status_and_stdout() {
         (Some(42), b"soft a64 hello\n".as_slice()),
         "carrick debug soft-run /hello; stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #3631 L2b-2: the guest's `exit_group` status is the run's, settled by
+/// the shared executor pool: the root ran through `CarrierExecutor` lanes,
+/// not a backend loop. On main the root runs in `drive_single_process_syscalls`
+/// and the record names no executor entry.
+#[test]
+fn soft_run_exit_group_status_settles_through_the_executor_pool() {
+    let rootfs = hello_rootfs();
+    let (out, record, _) = soft_run_recorded(rootfs.path(), "/hello");
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(42), b"soft a64 hello\n".as_slice()),
+        "carrick debug soft-run /hello; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft root did not run in the shared executor pool: {record}"
+    );
+}
+
+/// #3631 L2b-2: a `clock_nanosleep` parks the soft root on its owned
+/// continuation through the shared executor and resumes it when the sleep
+/// ends: exit 42 (the sleep returned 0) after at least 20 ms. On main the
+/// single-process loop has no wait, so the run is a carrier error (125,
+/// `unsupported single-process DispatchOutcome WaitOnSleep`).
+#[test]
+fn soft_run_clock_nanosleep_parks_and_resumes_in_the_executor_pool() {
+    let rootfs = fixture_rootfs("a64_sleep.S", "sleep");
+    let (out, record, elapsed) = soft_run_recorded(rootfs.path(), "/sleep");
+    assert_eq!(
+        out.status.code(),
+        Some(42),
+        "the soft root's sleep did not park and resume to its exit: {record}; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed >= Duration::from_millis(20),
+        "the soft root exited after {elapsed:?}, before its 20 ms sleep: the sleep never parked"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft root did not run in the shared executor pool: {record}"
+    );
+}
+
+/// #3631 L2b-2: one task waits on its own empty pipe (`ppoll`, 20 ms) and
+/// the wait completes, then a blocking-mode read of the byte it writes
+/// completes: stdout `p`, exit 42. A pipe read that truly blocks needs a
+/// second live writer (a thread or a fork, #3631 L4) or a caught timer
+/// signal, which the soft carrier's profile refuses. On main the wait is a
+/// carrier error.
+#[test]
+fn soft_run_pipe_wait_completes_in_one_task_in_the_executor_pool() {
+    let rootfs = fixture_rootfs("a64_pipe_wait.S", "pipe_wait");
+    let (out, record, elapsed) = soft_run_recorded(rootfs.path(), "/pipe_wait");
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(42), b"p".as_slice()),
+        "the soft root's pipe wait did not complete (91..95 name the failed step): {record}; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed >= Duration::from_millis(20),
+        "the soft root's 20 ms pipe wait returned after {elapsed:?}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft root did not run in the shared executor pool: {record}"
     );
 }
 
