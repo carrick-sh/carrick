@@ -3721,6 +3721,127 @@ fn mounted_static_x86_threads_first_touch_of_large_windows_takes_no_stage2_fault
     }
 }
 
+/// #3105: four threads of one MM each map, touch and unmap 16 fresh pages
+/// round after round, as Go's and pip's heaps grow and shrink. A fresh map
+/// takes back the MM's own vacated slot of the same size (#3623). On main
+/// that reuse discarded the slot's host pages (`MADV_DONTNEED`), which also
+/// zapped their stage-2 entries, so every touch of every round exited to the
+/// hypervisor to fault in and clear a new host page: about three nested page
+/// faults per touch, and 38 us per first touch against 1.1 us natively. The
+/// reuse now zeroes the slot's resident host pages in place. Contract
+/// `x86.mm.first-touch-reuse-stage2` (its affine `host_stage2_faults`
+/// budget per round, read from the registry). The fixture also checks that
+/// every page of every round reads zero before its first store (exit 97),
+/// so a reuse that skipped the zeroing cannot pass, and the run must have
+/// made every final page a private leaf.
+#[test]
+fn mounted_static_x86_threads_reused_first_touch_takes_no_stage2_fault_per_page() {
+    if skip_without_kvm() {
+        return;
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let registry = carrick_conformance_contract::ContractRegistry::load(&root)
+        .expect("the conformance contract registry loads");
+    let contract = registry
+        .require("x86.mm.first-touch-reuse-stage2")
+        .expect("contract x86.mm.first-touch-reuse-stage2");
+    let (base, per_unit) = contract
+        .structural_budgets
+        .iter()
+        .find_map(|budget| match budget.budget {
+            carrick_conformance_contract::Budget::Affine {
+                metric: carrick_conformance_contract::WorkMetric::HostStage2Faults,
+                base,
+                per_unit,
+            } => Some((base, per_unit)),
+            _ => None,
+        })
+        .expect("an affine host_stage2_faults budget");
+    let soft = using_soft_vcpu();
+    let dir = tempfile::tempdir().unwrap();
+    let mut observed = Vec::new();
+    for rounds in [32u64, 128] {
+        let elf = dir
+            .path()
+            .join(format!("threads-reused-first-touch-{rounds}"));
+        let define = format!("-DREUSE_ROUNDS={rounds}");
+        compile_assembly_with_flags(
+            "x86_threads_first_touch.c",
+            &elf,
+            &[
+                "-fno-stack-protector",
+                "-fno-asynchronous-unwind-tables",
+                "-O1",
+                "-DPAGES=16",
+                &define,
+            ],
+        );
+        let native = clean_command(&elf)
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("run native threads-reused-first-touch oracle");
+        assert_eq!(native.status.code(), Some(7), "native oracle");
+        assert_eq!(native.stdout, b"ok\n", "native oracle");
+
+        let guest = run_mounted_binary(&elf, &format!("threads-reused-first-touch-{rounds}"), true);
+        assert_eq!(
+            guest.status.code(),
+            Some(7),
+            "93 is a failed map (its errno is printed), 94 a thread that did not \
+             start, 97 a fresh page of a reuse round that did not read zero, 99 a \
+             page that did not read back. Stdout: {} Stderr: {}",
+            String::from_utf8_lossy(&guest.stdout),
+            String::from_utf8_lossy(&guest.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(
+            guest
+                .stdout
+                .strip_prefix(b"ok\n".as_slice())
+                .expect("threads-reused-first-touch stdout"),
+        )
+        .expect("run JSON receipt");
+        let witness = &report["report"]["execution_witness"];
+        let private_pages = witness["anonymous_private_pages"]
+            .as_u64()
+            .expect("the carrier run reports its private pages");
+        assert!(
+            private_pages >= 4 * 16 * (rounds + 1),
+            "{rounds} rounds of 16 pages per thread made only {private_pages} private pages"
+        );
+        if soft {
+            assert!(
+                witness["host_stage2_faults"].is_null(),
+                "soft carrier has no hypervisor stage-2 fill and must report \
+                 host_stage2_faults = None, got {}",
+                witness["host_stage2_faults"]
+            );
+        } else {
+            let faults = witness["host_stage2_faults"].as_u64().expect(
+                "IncompleteMeasurement: the KVM run reports no host_stage2_faults \
+                 (KVM_GET_STATS_FD pf_taken)",
+            );
+            observed.push((rounds, faults));
+        }
+    }
+    if soft {
+        let reason = contract
+            .bindings
+            .unresolved
+            .get("vm_free")
+            .expect("contract x86.mm.first-touch-reuse-stage2 records its vm_free binding");
+        println!("reused first-touch stage-2 faults: not applicable under soft carrier ({reason})");
+        return;
+    }
+    println!("reused first-touch stage-2 faults (rounds, count): {observed:?}");
+    assert!(
+        observed
+            .iter()
+            .all(|(rounds, faults)| *faults <= base + per_unit * rounds),
+        "a reused first touch took a stage-2 fault per page: (rounds, faults) \
+         {observed:?}, budget {base} + {per_unit} per round"
+    );
+}
+
 /// #2890: the Go runtime's `fork/exec` once it runs more than one P. A
 /// thread forks with `clone(CLONE_VM | CLONE_VFORK)` on its own stack and
 /// execs this image sixteen times (`x86_threads_vfork_exec.c`). `go build`
