@@ -5605,13 +5605,20 @@ const _: () = {
 
 // Address families carrick translates must be pairwise distinct.
 const _: () = {
-    const FAMILIES: [i32; 6] = [
+    const FAMILIES: [i32; 13] = [
         LINUX_AF_UNSPEC,
         LINUX_AF_UNIX,
         LINUX_AF_INET,
         LINUX_AF_INET6,
         LINUX_AF_NETLINK,
         LINUX_AF_PACKET,
+        LINUX_AF_RDS,
+        LINUX_AF_CAN,
+        LINUX_AF_TIPC,
+        LINUX_AF_BLUETOOTH,
+        LINUX_AF_ALG,
+        LINUX_AF_VSOCK,
+        LINUX_AF_QIPCRTR,
     ];
     let mut i = 0;
     while i < FAMILIES.len() {

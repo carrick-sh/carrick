@@ -695,4 +695,118 @@ mod tests {
         let view = HostFileRequestView::parse(&mut record).unwrap();
         assert_eq!(NetCall::decode(view.input()).unwrap().args[2], 1);
     }
+
+    /// #3834: x86 CPL0 production staging (`stage_call` on native `SYS_socket`
+    /// = 41) answers unserved address families with `EAFNOSUPPORT`,
+    /// unsupported protocols within served families with `EPROTONOSUPPORT`,
+    /// unsupported `AF_NETLINK` socket types with `ESOCKTNOSUPPORT`, and
+    /// invalid socket types with `EINVAL` for both the run root (`INITIAL`)
+    /// and fork children (`CHILD`), while leaving `AF_UNIX`/`AF_PACKET`
+    /// unrouted (`None`) and valid carrier sockets staging a `Request`.
+    #[test]
+    fn x86_socket_stage_answers_unsupported_families_and_protocols_for_root_and_child() {
+        use carrick_abi::{
+            LINUX_AF_ALG, LINUX_AF_BLUETOOTH, LINUX_AF_CAN, LINUX_AF_INET, LINUX_AF_INET6,
+            LINUX_AF_NETLINK, LINUX_AF_PACKET, LINUX_AF_QIPCRTR, LINUX_AF_RDS, LINUX_AF_TIPC,
+            LINUX_AF_UNIX, LINUX_AF_UNSPEC, LINUX_AF_VSOCK, LINUX_EAFNOSUPPORT, LINUX_EINVAL,
+            LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT, LINUX_IPPROTO_SCTP, LINUX_IPPROTO_TCP,
+            LINUX_IPPROTO_UDP, LINUX_SOCK_CLOEXEC, LINUX_SOCK_DGRAM, LINUX_SOCK_NONBLOCK,
+            LINUX_SOCK_RAW, LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
+        };
+        use carrick_personality_linux::entry::SyscallResult;
+        const X86_SYS_SOCKET: u64 = 41;
+        for origin in [INITIAL, CHILD] {
+            let run = |domain: i32, sock_type: i32, proto: i32| {
+                stage(
+                    X86_SYS_SOCKET,
+                    [
+                        domain as i64 as u64,
+                        sock_type as i64 as u64,
+                        proto as i64 as u64,
+                        0,
+                        0,
+                        0,
+                    ],
+                    origin,
+                    None,
+                )
+            };
+            for (domain, sock_type, proto) in [
+                (LINUX_AF_UNSPEC, LINUX_SOCK_STREAM, 0),
+                (LINUX_AF_RDS, LINUX_SOCK_SEQPACKET, 0),
+                (LINUX_AF_CAN, LINUX_SOCK_RAW, 1),
+                (LINUX_AF_TIPC, LINUX_SOCK_STREAM, 0),
+                (LINUX_AF_BLUETOOTH, LINUX_SOCK_STREAM, 3),
+                (LINUX_AF_ALG, LINUX_SOCK_SEQPACKET, 0),
+                (LINUX_AF_VSOCK, LINUX_SOCK_STREAM, 0),
+                (LINUX_AF_QIPCRTR, LINUX_SOCK_DGRAM, 0),
+                (999, LINUX_SOCK_STREAM, 0),
+                (-1, LINUX_SOCK_STREAM, 0),
+            ] {
+                assert_eq!(
+                    run(domain, sock_type, proto),
+                    Some(HostFileStage::Returned(SyscallResult::from_errno(
+                        LINUX_EAFNOSUPPORT
+                    ))),
+                    "origin={origin:?} domain={domain}"
+                );
+            }
+            for (domain, sock_type, proto) in [
+                (LINUX_AF_CAN, 99, 0),
+                (LINUX_AF_INET, 99, 0),
+                (LINUX_AF_INET, LINUX_SOCK_STREAM | 0x0100_0000, 0),
+                (LINUX_AF_NETLINK, 99, 0),
+            ] {
+                assert_eq!(
+                    run(domain, sock_type, proto),
+                    Some(HostFileStage::Returned(SyscallResult::from_errno(
+                        LINUX_EINVAL
+                    ))),
+                    "origin={origin:?} invalid type domain={domain} type={sock_type}"
+                );
+            }
+            for (domain, sock_type, proto) in [
+                (LINUX_AF_INET, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
+                (LINUX_AF_INET, LINUX_SOCK_DGRAM, LINUX_IPPROTO_TCP),
+                (LINUX_AF_INET, LINUX_SOCK_RAW, 0),
+                (LINUX_AF_INET6, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
+                (LINUX_AF_INET6, LINUX_SOCK_DGRAM, LINUX_IPPROTO_TCP),
+                (LINUX_AF_NETLINK, LINUX_SOCK_DGRAM, 99),
+                (LINUX_AF_NETLINK, LINUX_SOCK_RAW, -1),
+            ] {
+                assert_eq!(
+                    run(domain, sock_type, proto),
+                    Some(HostFileStage::Returned(SyscallResult::from_errno(
+                        LINUX_EPROTONOSUPPORT
+                    ))),
+                    "origin={origin:?} bad proto domain={domain} proto={proto}"
+                );
+            }
+            assert_eq!(
+                run(LINUX_AF_NETLINK, LINUX_SOCK_STREAM, 0),
+                Some(HostFileStage::Returned(SyscallResult::from_errno(
+                    LINUX_ESOCKTNOSUPPORT
+                ))),
+                "origin={origin:?} netlink stream"
+            );
+            let flags = LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC;
+            for (domain, sock_type, proto) in [
+                (LINUX_AF_INET, LINUX_SOCK_STREAM | flags, 0),
+                (LINUX_AF_INET, LINUX_SOCK_STREAM, LINUX_IPPROTO_SCTP),
+                (LINUX_AF_INET6, LINUX_SOCK_DGRAM | flags, 0),
+                (LINUX_AF_NETLINK, LINUX_SOCK_DGRAM | flags, 0),
+            ] {
+                assert!(
+                    matches!(
+                        run(domain, sock_type, proto),
+                        Some(HostFileStage::Request { .. })
+                    ),
+                    "origin={origin:?} valid domain={domain}"
+                );
+            }
+            for domain in [LINUX_AF_UNIX, LINUX_AF_PACKET] {
+                assert_eq!(run(domain, LINUX_SOCK_STREAM, 0), None);
+            }
+        }
+    }
 }
