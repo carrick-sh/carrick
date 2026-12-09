@@ -986,8 +986,9 @@ impl SoftCpu {
             this_link = link;
             last
         };
+        let last_exit = &last.plan.exit;
         let is_iret = matches!(
-            last.plan.exit,
+            last_exit,
             BlockExit::Sensitive {
                 op: SensitiveOp::Iretq,
                 ..
