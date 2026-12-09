@@ -87,104 +87,6 @@ const MSG_FLAGS: usize = 48;
 /// `struct mmsghdr`'s `msg_len`, after its `struct msghdr`.
 const MSG_LEN: usize = 56;
 
-/// Validate a Linux `socket(2)` `(domain, base_type, protocol)` tuple where
-/// `SOCK_NONBLOCK`/`SOCK_CLOEXEC` have already been stripped into `base_type`.
-///
-/// Shared by the in-ring native socket venue (ARM EL1 and x86 CPL0) and the
-/// carrier host network dispatcher (`carrick-kernel`), so both ISAs and both
-/// venues return identical typed [`carrick_abi::LinuxErrno`] answers
-/// (`socket(2)`, `address_families(7)`):
-/// - unknown socket type or unknown type flag bits -> `LINUX_EINVAL`
-/// - unserved or out-of-range address family -> `LINUX_EAFNOSUPPORT`
-/// - unsupported socket type for `AF_NETLINK` -> `LINUX_ESOCKTNOSUPPORT`
-/// - unsupported protocol within `AF_INET`, `AF_INET6` or `AF_NETLINK` ->
-///   `LINUX_EPROTONOSUPPORT` (or `LINUX_EINVAL` for out-of-range raw IP
-///   protocols outside `0..=255`).
-///
-/// `AF_UNIX` and `AF_PACKET` pass family validation here: ARM's host route
-/// serves them, while the native venue keeps them unrouted
-/// ([`SocketCall::decode`] returns `None`) so they stay a counted `ENOSYS`
-/// until their in-ring owners exist (#2847).
-pub fn validate_socket_tuple(
-    domain: i32,
-    base_type: i32,
-    protocol: i32,
-) -> Result<(), carrick_abi::LinuxErrno> {
-    use carrick_abi::{
-        LINUX_AF_INET, LINUX_AF_INET6, LINUX_AF_NETLINK, LINUX_AF_PACKET, LINUX_AF_UNIX,
-        LINUX_EAFNOSUPPORT, LINUX_EINVAL, LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT,
-        LINUX_IPPROTO_ICMP, LINUX_IPPROTO_ICMPV6, LINUX_IPPROTO_SCTP, LINUX_IPPROTO_TCP,
-        LINUX_IPPROTO_UDP, LINUX_IPPROTO_UDPLITE, LINUX_NETLINK_MAX_LINKS, LINUX_SOCK_DGRAM,
-        LINUX_SOCK_RAW, LINUX_SOCK_RDM, LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
-    };
-    // Linux validates `type` (including any unknown flag bits left after
-    // stripping SOCK_NONBLOCK/SOCK_CLOEXEC) before checking the address family.
-    if !matches!(
-        base_type,
-        LINUX_SOCK_STREAM
-            | LINUX_SOCK_DGRAM
-            | LINUX_SOCK_RAW
-            | LINUX_SOCK_RDM
-            | LINUX_SOCK_SEQPACKET
-    ) {
-        return Err(LINUX_EINVAL);
-    }
-    match domain {
-        LINUX_AF_INET | LINUX_AF_INET6 => match base_type {
-            // Stream sockets accept default (0), TCP, or SCTP (Carrick backs
-            // stream SCTP over TCP; CPython test_socket exercises it).
-            LINUX_SOCK_STREAM => {
-                if !matches!(protocol, 0 | LINUX_IPPROTO_TCP | LINUX_IPPROTO_SCTP) {
-                    return Err(LINUX_EPROTONOSUPPORT);
-                }
-            }
-            // Datagram sockets accept default (0), UDP, UDP-Lite, or ICMP/ICMPv6.
-            LINUX_SOCK_DGRAM => {
-                if !matches!(
-                    protocol,
-                    0 | LINUX_IPPROTO_UDP
-                        | LINUX_IPPROTO_UDPLITE
-                        | LINUX_IPPROTO_ICMP
-                        | LINUX_IPPROTO_ICMPV6
-                ) {
-                    return Err(LINUX_EPROTONOSUPPORT);
-                }
-            }
-            // Raw sockets accept an 8-bit IP protocol (subject to CAP_NET_RAW),
-            // never 0 (LTP `socket01` / `socketpair01`).
-            LINUX_SOCK_RAW if !(0..=u8::MAX as i32).contains(&protocol) => {
-                return Err(LINUX_EINVAL);
-            }
-            LINUX_SOCK_RAW if protocol == 0 => {
-                return Err(LINUX_EPROTONOSUPPORT);
-            }
-            _ => {}
-        },
-        LINUX_AF_NETLINK => {
-            if !matches!(base_type, LINUX_SOCK_DGRAM | LINUX_SOCK_RAW) {
-                return Err(LINUX_ESOCKTNOSUPPORT);
-            }
-            if !(0..LINUX_NETLINK_MAX_LINKS).contains(&protocol) {
-                return Err(LINUX_EPROTONOSUPPORT);
-            }
-        }
-        LINUX_AF_UNIX | LINUX_AF_PACKET => {}
-        _ => return Err(LINUX_EAFNOSUPPORT),
-    }
-    Ok(())
-}
-
-/// Validate a raw Linux `socket(2)` `(domain, socket_type, protocol)` call
-/// before stripping `SOCK_NONBLOCK`/`SOCK_CLOEXEC`.
-pub fn validate_socket_create(
-    domain: i32,
-    socket_type: i32,
-    protocol: i32,
-) -> Result<(), carrick_abi::LinuxErrno> {
-    let base_type = socket_type & !carrick_abi::LinuxSocketTypeFlags::SUPPORTED_MASK;
-    validate_socket_tuple(domain, base_type, protocol)
-}
-
 /// A decoded call of the host network family: its canonical number and
 /// argument words. Pointers in them are still untrusted user addresses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -582,7 +484,7 @@ pub(super) fn stage(
 ) -> Option<HostFileStage> {
     use crate::crossing::nr;
     if call.canonical == nr::SOCKET {
-        if let Err(err) = validate_socket_create(
+        if let Err(err) = carrick_abi::validate_socket_create(
             call.args[0] as i32,
             call.args[1] as i32,
             call.args[2] as i32,
