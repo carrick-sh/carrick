@@ -15,10 +15,17 @@
 //!   once. An ended loan returns the clone's pid and the lender runs on its
 //!   MM again, taking any signal held pending; a live one is "not now". A
 //!   pending non-fatal signal never ends the suspension (`vfork(2)`).
-//! - **`Lend2`** (a second `CLONE_VFORK` on the same MM: a sibling thread
-//!   of the lender, or the borrowing child's own nested vfork): a second
-//!   loan; each lender waits on its own child. The nested case has the same
-//!   shape from the MM's side and is not modelled apart.
+//! - **`Lend2`** (a second `CLONE_VFORK` on the same MM by a sibling
+//!   thread of the lender): a second loan; each lender waits on its own
+//!   child.
+//! - **`LendNested`** (the borrowing child's own nested vfork, owner
+//!   present or departed): the second loan's lender is the first borrower,
+//!   which suspends on it, but the MM it lends is still the owner's: the
+//!   nested loan holds the owner's MM (`Graph::vfork_loans` resolves the
+//!   MM owner through the lender's own loan).
+//! - **`KillNestedLender`** (a fatal signal to the suspended first
+//!   borrower): it dies at its signal checkpoint, its loan ends as an exit,
+//!   and the nested borrower runs on as a holder of the owner's MM.
 //! - **`StageExec(b)`** (borrower `b`'s `publish_exec`): the exec's
 //!   arguments are staged; the child still runs on the lent MM.
 //! - **`ExecFails`** (the carrier answers the staged exec with an errno):
@@ -106,6 +113,11 @@
 //! - `InterruptReleasesLender` (`vfork_wait_for`'s early return on
 //!   `Interrupted`): a pending non-fatal signal returns the clone while the
 //!   child still runs on the MM: `lender-suspended`.
+//! - `NestedLoanUncounted` (#3837 review P0-1): the owner's holders are
+//!   counted over the loans naming it as lender, so a nested loan (whose
+//!   lender is the first borrower) is not one; the killed first borrower's
+//!   end, or the owner's group exit, finds no holder left and retires the
+//!   MM under the nested borrower: `no-retire-under-borrower`.
 
 use std::vec::Vec;
 
@@ -130,6 +142,7 @@ pub(super) enum Mutant {
     OrphanRowRemoved,
     FirstLoanEndRetires,
     InterruptReleasesLender,
+    NestedLoanUncounted,
 }
 crate::mutants!(Mutant {
     ReleaseAtStaging,
@@ -146,6 +159,7 @@ crate::mutants!(Mutant {
     OrphanRowRemoved,
     FirstLoanEndRetires,
     InterruptReleasesLender,
+    NestedLoanUncounted,
 });
 use crate::Mutant as _;
 
@@ -162,6 +176,8 @@ const STOCK: usize = 3;
 const LENDER2: usize = 4;
 const CHILD2: usize = 5;
 const SIGNALER: usize = 6;
+/// The sender of the fatal signal to a nested lender.
+const KILLER: usize = 7;
 
 /// Which loan: the first (the parent's) or the second (`Lend2`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -289,6 +305,14 @@ pub(super) enum Lender {
     Gone,
 }
 
+/// Who lent the second loan: a sibling thread of the owner, or the first
+/// borrower (a nested vfork). Either way the MM is the owner's.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum SecondLender {
+    Sibling,
+    FirstBorrower,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Owner {
     Present,
@@ -301,6 +325,7 @@ pub(super) struct World {
     owner: Owner,
     lenders: [Lender; 2],
     borrowers: [Borrower; 2],
+    second: SecondLender,
     successor: Successor,
     /// `retire_mm` runs on the MM (the ordinary path).
     retired: u8,
@@ -329,6 +354,21 @@ impl World {
     fn any_loan_open(&self) -> bool {
         self.loan_open(Loan::First) || self.loan_open(Loan::Second)
     }
+    fn nested(&self) -> bool {
+        self.second == SecondLender::FirstBorrower && self.borrowers[1].child != Child::Absent
+    }
+    /// The first borrower is suspended in its own nested vfork: it runs no
+    /// code until that loan ends or it is killed.
+    fn first_suspended(&self) -> bool {
+        self.nested() && matches!(self.lenders[1], Lender::Suspended | Lender::Cancelling)
+    }
+    /// Whether `loan` holds the owner's MM, as the loan table counts it.
+    /// Every live loan does; `NestedLoanUncounted` counts only the loans
+    /// naming the owner as their lender.
+    fn holds_owner_mm(&self, loan: Loan) -> bool {
+        self.loan_open(loan)
+            && !(loan == Loan::Second && self.nested() && mutant::is(Mutant::NestedLoanUncounted))
+    }
     fn any_installed(&self) -> bool {
         self.borrowers.iter().any(|b| b.slot.installed())
     }
@@ -341,6 +381,8 @@ impl World {
 pub(super) enum Op {
     Wait(Loan),
     Lend2,
+    LendNested,
+    KillNestedLender,
     StageExec(Loan),
     ExecFails,
     ExecCommit(Loan),
@@ -408,7 +450,7 @@ impl VforkLoan {
         if s.owner == Owner::Present || s.inherited_early {
             return Ok(());
         }
-        let last = !s.loan_open(loan.other());
+        let last = !s.holds_owner_mm(loan.other());
         if !last && !mutant::is(Mutant::FirstLoanEndRetires) {
             return Ok(());
         }
@@ -454,6 +496,7 @@ impl Protocol for VforkLoan {
             owner: Owner::Present,
             lenders: [Lender::Suspended, Lender::Idle],
             borrowers: [Borrower::LENT, Borrower::ABSENT],
+            second: SecondLender::Sibling,
             successor: Successor::None,
             retired: 0,
             quarantined: false,
@@ -478,12 +521,22 @@ impl Protocol for VforkLoan {
                 out.push(Op::Wait(loan));
             }
         }
-        if s.owner == Owner::Present && s.borrowers[1].child == Child::Absent {
-            out.push(Op::Lend2);
+        if s.borrowers[1].child == Child::Absent {
+            if s.owner == Owner::Present {
+                out.push(Op::Lend2);
+            }
+            let first = s.borrowers[0];
+            if matches!(first.child, Child::OnLoan | Child::Failed) && first.slot.installed() {
+                out.push(Op::LendNested);
+            }
+        }
+        if s.nested() && s.lenders[1] == Lender::Suspended {
+            out.push(Op::KillNestedLender);
         }
         for loan in [Loan::First, Loan::Second] {
             let b = s.borrowers[loan.index()];
-            if b.child.on_lent_mm() && b.slot.installed() {
+            let runs = !(loan == Loan::First && s.first_suspended());
+            if runs && b.child.on_lent_mm() && b.slot.installed() {
                 out.push(Op::FaultOnLentMm(loan));
                 match b.child {
                     Child::OnLoan | Child::Failed => {
@@ -536,6 +589,8 @@ impl Protocol for VforkLoan {
         match op {
             Op::Wait(Loan::First) => PARENT,
             Op::Wait(Loan::Second) | Op::Lend2 => LENDER2,
+            Op::LendNested => CHILD,
+            Op::KillNestedLender => KILLER,
             Op::StageExec(loan)
             | Op::ExecCommit(loan)
             | Op::Exit(loan)
@@ -560,6 +615,7 @@ impl Protocol for VforkLoan {
             }
             Op::Wait(_)
             | Op::Lend2
+            | Op::LendNested
             | Op::StageExec(_)
             | Op::ExecFails
             | Op::Resume
@@ -570,8 +626,10 @@ impl Protocol for VforkLoan {
             Op::GroupExit | Op::ExecCommit(_) | Op::Signal => {
                 OpKind::Finish(Effects::publish(LOAN))
             }
-            Op::Exit(_) if mutant::is(Mutant::ExitSkipsWake) => OpKind::Finish(Effects::NONE),
-            Op::Exit(_) => OpKind::Finish(Effects::publish(LOAN)),
+            Op::Exit(_) | Op::KillNestedLender if mutant::is(Mutant::ExitSkipsWake) => {
+                OpKind::Finish(Effects::NONE)
+            }
+            Op::Exit(_) | Op::KillNestedLender => OpKind::Finish(Effects::publish(LOAN)),
             Op::Park | Op::Vacate(_) => OpKind::Finish(vacate),
             Op::LenderExec | Op::SuccessorExit | Op::SuccessorExec => OpKind::Finish(Effects::NONE),
         }
@@ -605,6 +663,32 @@ impl Protocol for VforkLoan {
             Op::Lend2 => {
                 s.borrowers[1] = Borrower::LENT;
                 s.lenders[1] = Lender::Suspended;
+                s.second = SecondLender::Sibling;
+                Class::Done
+            }
+            Op::LendNested => {
+                s.borrowers[1] = Borrower::LENT;
+                s.lenders[1] = Lender::Suspended;
+                s.second = SecondLender::FirstBorrower;
+                Class::Done
+            }
+            Op::KillNestedLender => {
+                // Its suspended continuation is owed a cancel; it dies at its
+                // signal checkpoint, an exit before exec.
+                s.lenders[1] = Lender::Cancelling;
+                let b = &mut s.borrowers[0];
+                b.child = Child::Exited;
+                if !mutant::is(Mutant::ExitLeaksRecord) {
+                    b.record = Record::Returned;
+                    b.returns += 1;
+                }
+                Self::loan_ended(
+                    s,
+                    Loan::First,
+                    false,
+                    ledger,
+                    !mutant::is(Mutant::ExitSkipsWake),
+                )?;
                 Class::Done
             }
             Op::StageExec(loan) => {
@@ -689,7 +773,13 @@ impl Protocol for VforkLoan {
             }
             Op::GroupExit => {
                 s.owner = Owner::Departed;
-                for lender in &mut s.lenders {
+                // A nested lender is the first borrower, outside the owner's
+                // group: the group exit leaves it alone.
+                let nested = s.nested();
+                for (i, lender) in s.lenders.iter_mut().enumerate() {
+                    if i == 1 && nested {
+                        continue;
+                    }
                     *lender = match *lender {
                         Lender::Suspended => Lender::Cancelling,
                         Lender::Idle | Lender::Running => Lender::Gone,
@@ -697,7 +787,8 @@ impl Protocol for VforkLoan {
                     };
                 }
                 Self::publish(&mut s.loan_revision, LOAN, ledger)?;
-                if !s.any_loan_open() || mutant::is(Mutant::RetireAtLenderExit) {
+                let held = s.holds_owner_mm(Loan::First) || s.holds_owner_mm(Loan::Second);
+                if !held || mutant::is(Mutant::RetireAtLenderExit) {
                     Self::retire(s);
                 } else if mutant::is(Mutant::ReclaimIgnoresLoan) {
                     s.quarantined = true;
@@ -828,13 +919,23 @@ impl Protocol for VforkLoan {
         if s.signalled && !s.signal_pending && s.lenders[0] == Lender::Running {
             coverage.note("signal taken at the release");
         }
+        if s.nested() && s.borrowers[0].child == Child::Exited && s.loan_open(Loan::Second) {
+            coverage.note("nested loan outlives its killed lender");
+        }
+        if s.nested()
+            && s.owner == Owner::Departed
+            && s.retired == 1
+            && s.borrowers[0].child == Child::Exited
+        {
+            coverage.note("orphaned MM inherited by a nested borrower");
+        }
         if s.successor == Successor::Gone && s.retired == 0 && s.any_loan_open() {
             coverage.note("successor gone while the MM stays lent");
         }
     }
 }
 
-/// Past the longest trace (signal and re-park, second lend, a stage that
+/// Past the longest trace (signal and re-park, second or nested lend, a stage that
 /// fails, park and resume, lender exec refused, group exit, both cancels,
 /// both children's ends, the successor's end, both vacates, the drain's
 /// park and teardown).
@@ -847,8 +948,10 @@ const DEPTH: usize = 40;
 /// holders model (#3799 spec A: a second loan, the orphaned owner, the
 /// successor, the slots' vacates and the space-retired drain, the faults
 /// and a held signal) took it to 97452 states, 358679 transitions, 728
-/// quiescent.
-const STATES: usize = 97_452;
+/// quiescent. The nested vfork apart from the sibling one (#3837 review
+/// P0-1: `LendNested`, `KillNestedLender`, the group exit sparing a nested
+/// lender) took it to 151180 states, 521069 transitions, 1560 quiescent.
+const STATES: usize = 151_180;
 
 #[test]
 fn the_vfork_loan_protocol_is_live_and_covers_every_release() {
@@ -875,6 +978,8 @@ fn the_vfork_loan_protocol_is_live_and_covers_every_release() {
         "signal held pending across the suspension",
         "signal taken at the release",
         "successor gone while the MM stays lent",
+        "nested loan outlives its killed lender",
+        "orphaned MM inherited by a nested borrower",
     ] {
         assert!(report.coverage.has(shape), "missing coverage: {shape}");
     }
@@ -925,6 +1030,10 @@ fn each_vfork_loan_mutant_dies_on_its_invariant() {
         (
             Mutant::InterruptReleasesLender,
             protocol("lender-suspended"),
+        ),
+        (
+            Mutant::NestedLoanUncounted,
+            protocol("no-retire-under-borrower"),
         ),
     ]
     .map(|(which, invariant)| (which, which.name(), invariant));
