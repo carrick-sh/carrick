@@ -1398,7 +1398,11 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         if lender.mm.raw().get() != self.task.mm.key.load(Ordering::Acquire) {
             return Err(NativeProcessError::Stale);
         }
-        let parent_page = self.task.lifecycle_refs().ok_or(NativeProcessError::Stale)?.0;
+        let parent_page = self
+            .task
+            .lifecycle_refs()
+            .ok_or(NativeProcessError::Stale)?
+            .0;
         let mut exchange = carrick_el1_abi::VforkLifecycleExchange::lend(borrower);
         // SAFETY: aligned exclusive supervisor stack record remains live
         // through stopped host authentication; DX is always the hardware port.
