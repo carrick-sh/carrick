@@ -31,7 +31,11 @@ libc.workspace = true
 static_assertions = "1"
 
 [features]
-test-support = ["dep:carrick-kernel"]
+test-support = ["dep:carrick-kernel", "fixture-observe"]
+# Read-only fixture observers with no dependency of their own
+# (`fixture_space_notification_revisions`), for carriers' witnesses that
+# must not pull `carrick-kernel` in (`just check-layering`).
+fixture-observe = []
 
 [dependencies.carrick-kernel]
 path = "../carrick-kernel"

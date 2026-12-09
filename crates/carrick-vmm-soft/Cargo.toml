@@ -14,9 +14,10 @@ workspace = true
 [features]
 # Test-only placement diagnostics (`FirstUserBlock`, `FirstUserBlockLog`,
 # `SoftCarrier::record_first_user_blocks`): the crate's own tests turn it on.
-# It also forwards the x86 host's read-only fixture accessors
-# (`fixture_space_notification_revisions`) over the existing normal edge.
-test-support = ["carrick-x86-cpl0-host/test-support"]
+# It also forwards the x86 host's dependency-free read-only fixture
+# observers (`fixture_space_notification_revisions`) over the existing
+# normal edge.
+test-support = ["carrick-x86-cpl0-host/fixture-observe"]
 
 # Neutral soft-x86 carrier bring-up (#671). No KVM, HVF or personality crate.
 [dependencies]
