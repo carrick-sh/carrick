@@ -34,9 +34,13 @@
 //! The protocol is model-checked in `carrick-model`'s `fork_stock_crossing`
 //! explorer step, with one seeded mutant per custody transition.
 
-use carrick_el1_abi::{ForkStockKind, VforkLifecycleKind};
+use std::num::NonZeroU64;
 
-use super::GrantExecution;
+use carrick_el1_abi::{
+    ForkStockKind, ForkStockRefusal, VforkBorrower, VforkLifecycleExchange, VforkLifecycleKind,
+};
+
+use super::{ForkStockServiceError, GrantExecution, LentLifecycleGrant};
 
 /// How a fork loan's settlement ends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,13 +113,17 @@ pub trait ForkStockCrossing {
     fn descriptor(&mut self, execution: GrantExecution) -> Result<Self::Served, Self::Error>;
     /// Reserve the child's custody rows.
     fn reserve(&mut self, execution: GrantExecution) -> Result<Self::Served, Self::Error>;
-    /// Commit or abort the loan.
+    /// Commit or abort the loan. The carrier re-reads the record and
+    /// refuses one whose own settlement is not `kind` (a record that changed
+    /// between the tag read and the custody step) as a malformed record.
     fn settle(
         &mut self,
         execution: GrantExecution,
         kind: SettlementKind,
     ) -> Result<Self::Served, Self::Error>;
-    /// Lend or return a borrowing vfork child's lifecycle-only loan.
+    /// Lend or return a borrowing vfork child's lifecycle-only loan: the
+    /// carrier copies the record in and out, and answers it with
+    /// [`answer_vfork_lifecycle`].
     fn vfork_lifecycle(
         &mut self,
         execution: GrantExecution,
@@ -154,6 +162,94 @@ pub fn serve_fork_stock_crossing<C: ForkStockCrossing + ?Sized>(
         carrier.publish_settled(execution, &served)?;
     }
     Ok(served)
+}
+
+/// How [`answer_vfork_lifecycle`] answered a record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VforkLifecycleAnswer {
+    /// Lent (the grant is in the record) or returned.
+    Served,
+    /// A typed refusal is in the record; the stock is unchanged.
+    Refused,
+    /// The record is not a pending request of the routed kind, or no answer
+    /// fits it: nothing was written and no custody step ran.
+    Malformed,
+}
+
+/// A carrier's stock steps for a borrowing vfork child's lifecycle-only
+/// loan (#3799). Only the lend's qualification is carrier mechanics (its
+/// control capacity and the record's window); the dispatch, the binding to
+/// the named borrower and the typed answer are [`answer_vfork_lifecycle`]'s.
+pub trait VforkLifecycleStock {
+    /// Lend a lifecycle record and control window to `borrower`, through
+    /// [`super::ForkStock::lend_lifecycle`].
+    fn lend(
+        &mut self,
+        execution: GrantExecution,
+        borrower: VforkBorrower,
+    ) -> Result<LentLifecycleGrant, ForkStockRefusal>;
+    /// Return the loan the guest names `raw`, through
+    /// [`super::ForkStock::return_lent_lifecycle_named`].
+    fn give_back(
+        &mut self,
+        raw: NonZeroU64,
+        execution: GrantExecution,
+        borrower: VforkBorrower,
+    ) -> Result<(), ForkStockServiceError>;
+}
+
+/// Answer one borrowing vfork child's lifecycle-only record of the routed
+/// `kind` on the authenticated `execution`, in place. Every carrier serves
+/// the record through this one function: a lend is granted or refused with
+/// its typed refusal, and a return of a foreign, spent or unknown loan is
+/// refused `Stale` (a record that will not clear, `Inventory`), with the
+/// loan as it was.
+pub fn answer_vfork_lifecycle<S: VforkLifecycleStock + ?Sized>(
+    stock: &mut S,
+    execution: GrantExecution,
+    kind: VforkLifecycleKind,
+    record: &mut VforkLifecycleExchange,
+) -> VforkLifecycleAnswer {
+    // A served request always names an issued borrower: `kind` refuses a
+    // record without one.
+    let (Some(read), Some(borrower)) = (record.kind(), record.borrower()) else {
+        return VforkLifecycleAnswer::Malformed;
+    };
+    if read != kind {
+        return VforkLifecycleAnswer::Malformed;
+    }
+    let answered = match kind {
+        VforkLifecycleKind::Lend => match stock.lend(execution, borrower) {
+            Ok(grant) => record
+                .grant(grant.id.raw(), grant.lifecycle, grant.control_base)
+                .then_some(VforkLifecycleAnswer::Served),
+            Err(refusal) => record
+                .refuse(refusal)
+                .then_some(VforkLifecycleAnswer::Refused),
+        },
+        VforkLifecycleKind::Return => {
+            let returned = record
+                .returned_id()
+                .ok_or(ForkStockRefusal::Stale)
+                .and_then(|raw| {
+                    stock
+                        .give_back(raw, execution, borrower)
+                        .map_err(|error| match error {
+                            ForkStockServiceError::ExposedDirtyTable => ForkStockRefusal::Inventory,
+                            _ => ForkStockRefusal::Stale,
+                        })
+                });
+            match returned {
+                Ok(()) => record
+                    .accept_return()
+                    .then_some(VforkLifecycleAnswer::Served),
+                Err(refusal) => record
+                    .refuse(refusal)
+                    .then_some(VforkLifecycleAnswer::Refused),
+            }
+        }
+    };
+    answered.unwrap_or(VforkLifecycleAnswer::Malformed)
 }
 
 #[cfg(test)]
