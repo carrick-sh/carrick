@@ -544,26 +544,48 @@ fn a_hardware_slot_table_refuses_past_its_size_and_keeps_its_slots() {
     );
 }
 
-/// #3751: a slot a failed batch rolls back is handed out again, lowest
-/// first, as when the whole table was enumerated up front.
+/// #3751: slots a failed batch rolls back are handed out again, lowest
+/// first and before any fresh id, as when the whole table was enumerated
+/// up front.
 #[test]
 fn a_rolled_back_slot_is_reused_lowest_first() {
     let mut memory =
-        CarrierMemory::new(test_support::MemoryTestIo::new(SlotTableIo::new(4))).unwrap();
-    memory.install(&[private_page(0x10_0000)]).unwrap();
-    memory.vm().fail_region_call(1);
+        CarrierMemory::new(test_support::MemoryTestIo::new(SlotTableIo::new(6))).unwrap();
+    let initial = memory.install(&[private_page(0x10_0000)]).unwrap();
+    assert_eq!(initial[0].slot_index(), 0);
+
+    // Fail on the third registration in the batch so slots 1 and 2 are
+    // installed and then rolled back (returned to `free` in reverse order:
+    // 2, then 1).
+    memory.vm().fail_region_call(2);
     assert!(
         memory
-            .install(&[private_page(0x11_0000), private_page(0x12_0000)])
+            .install(&[
+                private_page(0x11_0000),
+                private_page(0x12_0000),
+                private_page(0x13_0000),
+            ])
             .is_err()
     );
     memory.vm().clear_region_failure();
     assert_eq!(memory.slot_count(), 1);
-    memory.install(&[private_page(0x13_0000)]).unwrap();
-    memory.install(&[private_page(0x14_0000)]).unwrap();
-    memory.install(&[private_page(0x15_0000)]).unwrap();
-    assert_eq!(memory.slot_count(), 4);
-    assert!(memory.install(&[private_page(0x16_0000)]).is_err());
+
+    let reused_first = memory.install(&[private_page(0x14_0000)]).unwrap();
+    let reused_second = memory.install(&[private_page(0x15_0000)]).unwrap();
+    let fresh = memory.install(&[private_page(0x16_0000)]).unwrap();
+    assert_eq!(
+        [
+            reused_first[0].slot_index(),
+            reused_second[0].slot_index(),
+            fresh[0].slot_index(),
+        ],
+        [1, 2, 3]
+    );
+    let slot4 = memory.install(&[private_page(0x17_0000)]).unwrap();
+    let slot5 = memory.install(&[private_page(0x18_0000)]).unwrap();
+    assert_eq!([slot4[0].slot_index(), slot5[0].slot_index()], [4, 5]);
+    assert_eq!(memory.slot_count(), 6);
+    assert!(memory.install(&[private_page(0x19_0000)]).is_err());
 }
 
 /// #3751: a carrier without a hardware slot table reports the whole `u32`
@@ -587,19 +609,55 @@ fn a_carrier_without_a_slot_table_registers_past_any_hardware_table() {
 }
 
 /// #3751: the lazily minted id namespace answers as the enumerated one did:
-/// lowest free id first, nothing past the limit, a released id reused.
+/// lowest free id first (before fresh ids), nothing past the limit, and no
+/// overflow at the top of the `u32` domain.
 #[test]
 fn slot_ids_hand_out_the_lowest_free_id_and_stop_at_the_limit() {
-    let mut ids = SlotIds::new(2);
-    assert_eq!((ids.first(), ids.len()), (Some(0), 2));
-    ids.remove(0);
-    assert_eq!((ids.first(), ids.len()), (Some(1), 1));
+    let mut ids = SlotIds::new(6);
+    for expected in 0..4u32 {
+        assert_eq!(ids.first(), Some(expected));
+        ids.remove(expected);
+    }
+    assert_eq!((ids.first(), ids.len()), (Some(4), 2));
+
+    // Release 3 then 1 while fresh ids (4, 5) remain: lowest released must
+    // come out first, then the next released id, then fresh ids.
+    ids.insert(3);
+    ids.insert(1);
+    assert_eq!((ids.first(), ids.len()), (Some(1), 4));
     ids.remove(1);
+    assert_eq!((ids.first(), ids.len()), (Some(3), 3));
+    ids.remove(3);
+    assert_eq!((ids.first(), ids.len()), (Some(4), 2));
+    ids.remove(4);
+    assert_eq!((ids.first(), ids.len()), (Some(5), 1));
+    ids.remove(5);
     assert_eq!((ids.first(), ids.len()), (None, 0));
+
+    // Removing at the limit is a no-op and preserves the empty state.
+    ids.remove(6);
+    assert_eq!((ids.first(), ids.len()), (None, 0));
+
+    // A released id at exhaustion is still handed back and stops again once taken.
     ids.insert(0);
     assert_eq!((ids.first(), ids.len()), (Some(0), 1));
     ids.remove(0);
     assert_eq!((ids.first(), ids.len()), (None, 0));
+
     let whole = SlotIds::new(u32::MAX);
     assert_eq!((whole.first(), whole.len()), (Some(0), u32::MAX as usize));
+
+    // Exhaustion at the top of the u32 domain does not overflow `next`.
+    let mut top = SlotIds {
+        released: BTreeSet::new(),
+        next: u32::MAX - 1,
+        limit: u32::MAX,
+    };
+    assert_eq!((top.first(), top.len()), (Some(u32::MAX - 1), 1));
+    top.remove(u32::MAX - 1);
+    assert_eq!((top.first(), top.len()), (None, 0));
+    top.remove(u32::MAX);
+    assert_eq!((top.first(), top.len()), (None, 0));
+    top.insert(u32::MAX - 1);
+    assert_eq!((top.first(), top.len()), (Some(u32::MAX - 1), 1));
 }

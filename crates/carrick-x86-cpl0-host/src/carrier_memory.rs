@@ -793,7 +793,7 @@ impl SlotIds {
 
     /// Take `slot`, which [`Self::first`] returned.
     fn remove(&mut self, slot: u32) {
-        if !self.released.remove(&slot) && slot == self.next {
+        if !self.released.remove(&slot) && slot == self.next && self.next < self.limit {
             self.next += 1;
         }
     }
