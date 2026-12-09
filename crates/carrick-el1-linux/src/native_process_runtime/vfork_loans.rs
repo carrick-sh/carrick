@@ -101,17 +101,71 @@ impl LoanEndVerdict {
     }
 }
 
+/// What an exiting process does with the MM it runs on (#3799 step 8),
+/// decided by the table alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExitMm {
+    /// It owns the MM and no loan holds it: the ordinary retirement.
+    Retire,
+    /// It owns the MM and live loans hold it: the MM is orphaned. Nothing
+    /// is retired; its last holder inherits the teardown.
+    Orphan,
+    /// It borrows the MM and another holder remains (the owner, or another
+    /// loan): it returns its record and retires nothing.
+    Return,
+    /// It borrows an orphaned MM as its last holder: it returns its record
+    /// and then retires the MM through the ordinary path.
+    Inherit,
+}
+
 /// Live vfork loans, keyed by the exact borrower.
 #[derive(Default)]
 pub(super) struct VforkLoans {
     by_borrower: SmallMap<TaskKey, VforkLoan>,
+    /// MM owners that exited while loans held their MM.
+    orphaned: SmallMap<TaskKey, ()>,
 }
 
 impl VforkLoans {
     pub(super) const fn new() -> Self {
         Self {
             by_borrower: SmallMap::new(),
+            orphaned: SmallMap::new(),
         }
+    }
+
+    /// Decide what `task`'s exit does with the MM it runs on, and record
+    /// the decision: an owner whose MM is still held is marked orphaned,
+    /// and the last holder of an orphaned MM takes the mark with it. The
+    /// caller's loan itself still ends through [`Self::end`]. Called once,
+    /// by the exit that is past its point of no return.
+    pub(super) fn exit_mm(&mut self, task: TaskKey) -> ExitMm {
+        match self.loan_of(task) {
+            None => match self.tenancy(task) {
+                MmTenancy::Owned => ExitMm::Retire,
+                MmTenancy::Lent { .. } => {
+                    self.orphaned.insert(task, ());
+                    ExitMm::Orphan
+                }
+            },
+            Some(loan) => {
+                let last = self.tenancy(loan.mm_owner)
+                    == MmTenancy::Lent {
+                        holders: NonZeroU32::MIN,
+                    };
+                if last && self.orphaned.remove(&loan.mm_owner).is_some() {
+                    ExitMm::Inherit
+                } else {
+                    ExitMm::Return
+                }
+            }
+        }
+    }
+
+    /// Whether `mm_owner` exited while loans held its MM.
+    #[cfg(test)]
+    pub(super) fn is_orphaned(&self, mm_owner: TaskKey) -> bool {
+        self.orphaned.contains_key(&mm_owner)
     }
 
     /// Open `borrower`'s loan from `lender`. The MM it borrows is the one
@@ -161,11 +215,17 @@ impl VforkLoans {
     /// second release (an exit after its exec commit) is not a loan end.
     pub(super) fn end(&mut self, borrower: TaskKey, end: LoanEnd) -> Option<LoanEndVerdict> {
         let loan = self.by_borrower.remove(&borrower)?;
+        let tenancy = self.tenancy(loan.mm_owner);
+        // An orphaned MM whose last holder left by its exec commit has no
+        // holder left to inherit it: the mark goes with the loan.
+        if end == LoanEnd::ExecCommit && tenancy == MmTenancy::Owned {
+            self.orphaned.remove(&loan.mm_owner);
+        }
         Some(LoanEndVerdict {
             borrower,
             loan,
             end,
-            tenancy: self.tenancy(loan.mm_owner),
+            tenancy,
         })
     }
 

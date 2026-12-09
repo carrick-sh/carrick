@@ -1839,10 +1839,12 @@ fn arm_nested_vfork_holds_its_mm_owner_mm_until_each_borrower_exits() {
     // each borrower's exit returns exactly its own record.
     let stock_loans = || super::VFORK_LIFECYCLES.with(|l| l.borrow().stock_loans);
     let loans_before = stock_loans();
-    let lifecycles = || super::VFORK_LIFECYCLES.with(|l| {
-        let l = l.borrow();
-        (l.lends.clone(), l.returns.clone(), l.live.len())
-    });
+    let lifecycles = || {
+        super::VFORK_LIFECYCLES.with(|l| {
+            let l = l.borrow();
+            (l.lends.clone(), l.returns.clone(), l.live.len())
+        })
+    };
     let (lends_before, returns_before, _) = lifecycles();
     let first = vfork(&mut harness, &mut cpu, parent, &first_stack);
     assert_eq!(holders(), 1);
@@ -1902,7 +1904,11 @@ fn arm_nested_vfork_holds_its_mm_owner_mm_until_each_borrower_exits() {
         "each borrower returned its own lifecycle record, nested first"
     );
     assert_eq!(live, 0, "no lifecycle loan outlives its borrower");
-    assert_eq!(stock_loans(), loans_before, "no vfork round took fork stock");
+    assert_eq!(
+        stock_loans(),
+        loans_before,
+        "no vfork round took fork stock"
+    );
 }
 
 /// #2276: a host-loaded root's zero-stack vfork leaves a child live while a
