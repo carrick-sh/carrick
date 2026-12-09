@@ -7,12 +7,14 @@ use iced_x86::{
 
 use crate::block::{BlockExit, PlannedBlock};
 use crate::context::{
-    CTX_BOUNCE_COMMIT_FN_OFF, CTX_COMPLEX_STEP_FN_OFF, CTX_EXIT_INSN_VA_OFF, CTX_EXIT_REASON_OFF,
-    CTX_EXIT_TRAMPOLINE_FN_OFF, CTX_FS_BASE_OFF, CTX_GPR_R14_OFF, CTX_GPR_R15_OFF, CTX_GS_BASE_OFF,
-    CTX_PROBE_SPILL0_OFF, CTX_PROBE_SPILL1_OFF, CTX_RIP_OFF, CTX_SAVED_LAHF_OFF,
-    CTX_SLOW_PATH_FN_OFF, CTX_TLB_READ_OFF, CTX_TLB_TAG_BITS_OFF, CTX_TLB_WRITE_OFF,
-    CTX_VIRT_SPILL0_OFF, CTX_VIRT_SPILL1_OFF, EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE,
-    EXIT_REASON_EXCEPTION, EXIT_REASON_SENSITIVE, EXIT_REASON_SYSCALL, pack_slow_path_meta,
+    CTX_ACTIVE_INSNS_LEN_OFF, CTX_ACTIVE_INSNS_PTR_OFF, CTX_BLOCK_START_VA_OFF,
+    CTX_BOUNCE_COMMIT_FN_OFF, CTX_CHAIN_ATTENTION_OFF, CTX_CHAIN_FUEL_OFF, CTX_CHAIN_SITE_OFF,
+    CTX_COMPLEX_STEP_FN_OFF, CTX_EXIT_INSN_VA_OFF, CTX_EXIT_REASON_OFF, CTX_EXIT_TRAMPOLINE_FN_OFF,
+    CTX_FS_BASE_OFF, CTX_GPR_R14_OFF, CTX_GPR_R15_OFF, CTX_GS_BASE_OFF, CTX_PROBE_SPILL0_OFF,
+    CTX_PROBE_SPILL1_OFF, CTX_RIP_OFF, CTX_SAVED_LAHF_OFF, CTX_SLOW_PATH_FN_OFF, CTX_TLB_READ_OFF,
+    CTX_TLB_TAG_BITS_OFF, CTX_TLB_WRITE_OFF, CTX_VIRT_SPILL0_OFF, CTX_VIRT_SPILL1_OFF,
+    EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE, EXIT_REASON_EXCEPTION, EXIT_REASON_SENSITIVE,
+    EXIT_REASON_SYSCALL, pack_slow_path_meta,
 };
 use crate::decode::{CflowKind, gpr_index, is_fp_arithmetic, is_memory_kind, supported_body};
 use crate::mmu::is_canonical_va;
@@ -60,9 +62,38 @@ struct ColdSlowPath {
     write_exec_bytes: Option<Vec<u8>>,
 }
 
-/// Translate `block` into Level 0 x86_64 machine code.
+/// What a block needs to take part in chains inside translated code (#3863).
+///
+/// With it, the block starts with a *chained-entry prologue* that publishes
+/// the per-block words the helpers read (which the dispatcher otherwise
+/// stores before it enters a block), and each of its plain exits (a direct
+/// `JMP`, either arm of a `Jcc`, a fallthrough) ends in a *chain tail* that
+/// jumps through one link word of `slots`.
+pub(crate) struct ChainEmit<'a> {
+    /// The block's prepared instructions, as the complex-step helper
+    /// indexes them. They must stay where they are while the code lives.
+    pub(crate) insns_ptr: u64,
+    pub(crate) insns_len: u64,
+    pub(crate) slots: &'a carrick_softmmu::block_cache::ChainSlots,
+    /// The link words this block's exits jump through.
+    pub(crate) allocated: Vec<carrick_softmmu::block_cache::ChainSlot>,
+}
+
+/// Translate `block` into Level 0 x86_64 machine code. Every exit returns
+/// to the dispatcher.
 pub fn emit_block(block: &PlannedBlock) -> Result<EmittedBlock, EmitError> {
-    let mut code = Vec::with_capacity(block.insns.len() * 64 + 64);
+    emit_block_chained(block, None)
+}
+
+/// [`emit_block`], with chained exits when `chain` is given.
+pub(crate) fn emit_block_chained(
+    block: &PlannedBlock,
+    mut chain: Option<&mut ChainEmit<'_>>,
+) -> Result<EmittedBlock, EmitError> {
+    let mut code = Vec::with_capacity(block.insns.len() * 64 + 128);
+    if let Some(chain) = chain.as_deref() {
+        emit_chained_entry(&mut code, block.start, chain);
+    }
     let mut info_factory = InstructionInfoFactory::new();
     let mut cold_paths: Vec<ColdSlowPath> = Vec::new();
 
@@ -108,10 +139,16 @@ pub fn emit_block(block: &PlannedBlock) -> Result<EmittedBlock, EmitError> {
         }
     }
 
-    let (next_rip, insn_va, reason) = match &block.exit {
-        BlockExit::Syscall { va, resume, .. } => (*resume, *va, EXIT_REASON_SYSCALL),
+    // A block whose last instruction is POPF returns to the dispatcher: the
+    // flags it loaded (TF, AC) decide how the successor is planned and run.
+    let ends_in_popf = block
+        .insns
+        .last()
+        .is_some_and(|last| matches!(last.raw.mnemonic(), Mnemonic::Popf | Mnemonic::Popfq));
+    let (next_rip, insn_va, reason, chained) = match &block.exit {
+        BlockExit::Syscall { va, resume, .. } => (*resume, *va, EXIT_REASON_SYSCALL, false),
         BlockExit::ControlFlow { va, kind, raw } => match native_direct_branch(raw, *kind) {
-            Some(NativeBranch::Jump { target }) => (target, *va, EXIT_REASON_CONTINUE),
+            Some(NativeBranch::Jump { target }) => (target, *va, EXIT_REASON_CONTINUE, true),
             Some(NativeBranch::Conditional {
                 opcode2,
                 target,
@@ -120,18 +157,22 @@ pub fn emit_block(block: &PlannedBlock) -> Result<EmittedBlock, EmitError> {
                 // The guest's arithmetic flags are the host's here, so the
                 // host evaluates the condition. Each arm stores its own RIP.
                 let taken = emit_jcc_rel32(&mut code, opcode2);
-                emit_exit_stub(&mut code, fallthrough, *va, EXIT_REASON_CONTINUE);
+                emit_plain_exit(&mut code, fallthrough, *va, chain.as_deref_mut());
                 let taken_entry = code.len();
                 patch_rel32(&mut code, taken, taken_entry);
-                (target, *va, EXIT_REASON_CONTINUE)
+                (target, *va, EXIT_REASON_CONTINUE, true)
             }
-            None => (*va, *va, EXIT_REASON_CFLOW),
+            None => (*va, *va, EXIT_REASON_CFLOW, false),
         },
-        BlockExit::Sensitive { va, resume, .. } => (*resume, *va, EXIT_REASON_SENSITIVE),
-        BlockExit::Continue { target } => (*target, *target, EXIT_REASON_CONTINUE),
-        BlockExit::InvalidOpcode { va } => (*va, *va, EXIT_REASON_EXCEPTION),
+        BlockExit::Sensitive { va, resume, .. } => (*resume, *va, EXIT_REASON_SENSITIVE, false),
+        BlockExit::Continue { target } => (*target, *target, EXIT_REASON_CONTINUE, !ends_in_popf),
+        BlockExit::InvalidOpcode { va } => (*va, *va, EXIT_REASON_EXCEPTION, false),
     };
-    emit_exit_stub(&mut code, next_rip, insn_va, reason);
+    if chained {
+        emit_plain_exit(&mut code, next_rip, insn_va, chain.as_deref_mut());
+    } else {
+        emit_exit_stub(&mut code, next_rip, insn_va, reason);
+    }
 
     for cold in cold_paths {
         let slow_entry = code.len();
@@ -943,6 +984,81 @@ fn emit_restore_flags_and_rax_rcx(code: &mut Vec<u8>) {
     code.extend_from_slice(&[0x04, 0x7F, 0x9E]);
     emit_mov_gpr_from_r15_disp32(code, 0, CTX_PROBE_SPILL0_OFF as i32);
     emit_mov_gpr_from_r15_disp32(code, 1, CTX_PROBE_SPILL1_OFF as i32);
+}
+
+/// The chained-entry prologue: what the dispatcher stores before it enters a
+/// block, for a block entered from another block. It runs on a dispatcher
+/// entry too, storing the same values. R14 is scratch and no flag changes.
+fn emit_chained_entry(code: &mut Vec<u8>, start: u64, chain: &ChainEmit<'_>) {
+    for (val, disp) in [
+        (start, CTX_BLOCK_START_VA_OFF as i32),
+        (chain.insns_ptr, CTX_ACTIVE_INSNS_PTR_OFF as i32),
+        (chain.insns_len, CTX_ACTIVE_INSNS_LEN_OFF as i32),
+        // Whatever exit this block takes, it is not the predecessor's.
+        (0, CTX_CHAIN_SITE_OFF as i32),
+    ] {
+        emit_movabs(code, 0x49, 0xBE, val);
+        emit_mov_r15_disp32_from_gpr(code, disp, 14);
+    }
+}
+
+/// A plain exit: RIP, the exit VA and `EXIT_REASON_CONTINUE` are stored as
+/// [`emit_exit_stub`] stores them. With a link word the exit then runs the
+/// chain tail instead of leaving:
+///
+/// 1. publish the link word's address (the dispatcher links through it);
+/// 2. take one block of fuel, and leave if none is left;
+/// 3. leave if the vCPU's attention word is set (a kick or a latched
+///    interrupt, see [`crate::apic::ApicNode`]);
+/// 4. jump through the link word: to the successor's entry when linked, to
+///    the exit trampoline when not.
+///
+/// Guest flags are live in the host's here (the successor may test what
+/// this block computed), so the tail uses only `MOV`, `LEA`, `XCHG` and
+/// `JRCXZ`, with guest RCX parked in R14 around the two tests.
+fn emit_plain_exit(
+    code: &mut Vec<u8>,
+    next_rip: u64,
+    insn_va: u64,
+    chain: Option<&mut ChainEmit<'_>>,
+) {
+    let word = chain.and_then(|chain| {
+        let slot = chain.slots.allocate()?;
+        let Some(address) = chain.slots.word_address(slot) else {
+            chain.slots.release(slot);
+            return None;
+        };
+        chain.allocated.push(slot);
+        Some(address as u64)
+    });
+    let Some(word) = word else {
+        emit_exit_stub(code, next_rip, insn_va, EXIT_REASON_CONTINUE);
+        return;
+    };
+    for (val, disp) in [
+        (next_rip, CTX_RIP_OFF as i32),
+        (insn_va, CTX_EXIT_INSN_VA_OFF as i32),
+        (EXIT_REASON_CONTINUE, CTX_EXIT_REASON_OFF as i32),
+        (word, CTX_CHAIN_SITE_OFF as i32),
+    ] {
+        emit_movabs(code, 0x49, 0xBE, val);
+        emit_mov_r15_disp32_from_gpr(code, disp, 14);
+    }
+    emit_mov_gpr_from_r15_disp32(code, 14, CTX_CHAIN_FUEL_OFF as i32);
+    code.extend_from_slice(&[0x4D, 0x8D, 0x76, 0xFF]); // lea r14, [r14 - 1]
+    emit_mov_r15_disp32_from_gpr(code, CTX_CHAIN_FUEL_OFF as i32, 14);
+    code.extend_from_slice(&[0x49, 0x87, 0xCE]); // xchg rcx, r14
+    code.extend_from_slice(&[0xE3, 12]); // jrcxz stop: no fuel
+    emit_mov_gpr_from_r15_disp32(code, 1, CTX_CHAIN_ATTENTION_OFF as i32);
+    code.extend_from_slice(&[0x48, 0x8B, 0x09]); // mov rcx, [rcx]
+    code.extend_from_slice(&[0xE3, 10]); // jrcxz go: no attention
+    // stop:
+    code.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    emit_jmp_r15_disp32(code, CTX_EXIT_TRAMPOLINE_FN_OFF as i32);
+    // go:
+    code.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    emit_mov_gpr_from_r15_disp32(code, 14, CTX_CHAIN_SITE_OFF as i32);
+    code.extend_from_slice(&[0x41, 0xFF, 0x26]); // jmp [r14]
 }
 
 fn emit_exit_stub(code: &mut Vec<u8>, next_rip: u64, insn_va: u64, reason: u64) {

@@ -277,6 +277,10 @@ impl SoftRunner {
         machine.set_shared_block_tsc_clock(clock);
         let chain_quantum = carrick_softmmu::block_cache::chain_quantum_for_owner();
         machine.cpu_mut().set_chain_links(chain_quantum > 1);
+        // In-JIT chaining (#3863) is on unless exactly `CARRICK_SOFT_JIT_CHAIN=0`.
+        machine
+            .cpu_mut()
+            .set_jit_chaining(carrick_softmmu::block_cache::jit_chain_for_owner());
         Self {
             machine,
             max_blocks,

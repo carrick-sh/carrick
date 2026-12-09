@@ -510,6 +510,9 @@ pub struct ApicNode {
     irr: [AtomicU64; 8],
     esr_pending: AtomicU32,
     kick_flag: AtomicBool,
+    /// Non-zero from any [`Self::kick`] until the vCPU's dispatcher clears
+    /// it: translated code reads it on every chained edge (#3863).
+    attention: AtomicU64,
     wait_lock: Mutex<u64>,
     wait_cv: Condvar,
     parked_state: Mutex<bool>,
@@ -540,6 +543,7 @@ impl ApicNode {
             irr: [const { AtomicU64::new(0) }; 8],
             esr_pending: AtomicU32::new(0),
             kick_flag: AtomicBool::new(false),
+            attention: AtomicU64::new(0),
             wait_lock: Mutex::new(0),
             wait_cv: Condvar::new(),
             parked_state: Mutex::new(false),
@@ -611,10 +615,26 @@ impl ApicNode {
     /// Sets the kick flag and notifies the enrolled interrupt waiter.
     pub fn kick(&self) {
         self.kick_flag.store(true, Ordering::Release);
+        // After whatever the caller published (an `IRR` bit, its own kick
+        // predicate): the dispatcher clears this word and then looks, so the
+        // request is seen by that look or leaves the word set.
+        self.attention.store(1, Ordering::SeqCst);
         if let Ok(mut epoch) = self.wait_lock.lock() {
             *epoch = epoch.wrapping_add(1);
             self.wait_cv.notify_all();
         }
+    }
+
+    /// The word translated code reads on a chained edge: non-zero ends the
+    /// chain at that edge.
+    pub(crate) fn attention_word(&self) -> *const AtomicU64 {
+        &raw const self.attention
+    }
+
+    /// The dispatcher is about to look for asynchronous work (a recognizable
+    /// interrupt, a host kick): clear first, look second.
+    pub(crate) fn clear_attention(&self) {
+        self.attention.store(0, Ordering::SeqCst);
     }
 
     /// Notifies the enrolled interrupt waiter when a manual clock advances.
@@ -1010,6 +1030,10 @@ impl LocalApic {
         Arc::clone(&self.node)
     }
 
+    pub(crate) fn node_ref(&self) -> &ApicNode {
+        &self.node
+    }
+
     /// Attaches this [`LocalApic`] to a shared [`ApicCluster`] and registers its [`ApicNode`].
     pub fn attach_cluster(&mut self, cluster: Arc<ApicCluster>) {
         cluster.register(Arc::clone(&self.node));
@@ -1194,8 +1218,8 @@ impl LocalApic {
         apic_hw_enabled && self.software_enabled() && self.node.has_pending_irr()
     }
 
-    pub(crate) fn account_user_block(&mut self) {
-        self.user_blocks = self.user_blocks.saturating_add(1);
+    pub(crate) fn account_user_blocks(&mut self, blocks: u64) {
+        self.user_blocks = self.user_blocks.saturating_add(blocks);
     }
 
     /// Accepts the highest-priority deliverable interrupt from `IRR`, moving it to `ISR`.
