@@ -3327,7 +3327,6 @@ fn vfork_shares_mm_matches_native(flags: &[&str], run_id: &str) {
 
 /// #3799: the vfork child's store before `_exit` is the parent's.
 #[test]
-#[ignore = "red until vfork shares the parent MM; see #3799"]
 fn mounted_static_x86_vfork_child_store_is_visible_to_its_parent() {
     vfork_shares_mm_matches_native(&[], "vfork-shares-mm");
 }
@@ -3335,7 +3334,6 @@ fn mounted_static_x86_vfork_child_store_is_visible_to_its_parent() {
 /// #3799: a failed exec keeps the parent suspended (the child stores again
 /// after it), and the good exec releases it.
 #[test]
-#[ignore = "red until vfork shares the parent MM; see #3799"]
 fn mounted_static_x86_vfork_parent_stays_suspended_across_a_failed_exec() {
     vfork_shares_mm_matches_native(&["-DEXEC"], "vfork-shares-mm-exec");
 }
@@ -3358,7 +3356,6 @@ fn mounted_static_x86_vfork_parent_is_released_by_the_exec_commit_not_a_failed_e
 /// #3799: a child SIGKILLed before exec releases its parent, and wait4
 /// reports the kill.
 #[test]
-#[ignore = "red until vfork shares the parent MM; see #3799"]
 fn mounted_static_x86_vfork_child_killed_before_exec_releases_its_parent() {
     vfork_shares_mm_matches_native(&["-DKILLED"], "vfork-shares-mm-killed");
 }
@@ -3366,7 +3363,6 @@ fn mounted_static_x86_vfork_child_killed_before_exec_releases_its_parent() {
 /// #3799, two live threads: the root vforks while a sibling thread runs, and
 /// the sibling keeps running while the vfork parent is suspended.
 #[test]
-#[ignore = "red until vfork shares the parent MM; see #3799"]
 fn mounted_static_x86_vfork_beside_a_running_sibling_shares_the_mm() {
     vfork_shares_mm_matches_native(&["-DSIBLING", "-DEXEC"], "vfork-shares-mm-sibling");
 }

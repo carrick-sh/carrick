@@ -367,6 +367,30 @@ impl CarrierChildBindings {
         children.insert(root, record);
         Ok(())
     }
+    /// Register the exec successor of a borrowing vfork child (#3799 step
+    /// 7) under the borrower's own entry key. Its predecessor root is the
+    /// lender's, whose binding and key stay exactly as they were, so
+    /// nothing is read from or carried off that root. A successor root that
+    /// already names another binding is a broken invariant.
+    pub(crate) fn bind_borrowed_successor(
+        &self,
+        successor: GuestArchBinding,
+        key: carrick_el1_abi::EntryTaskKey,
+    ) -> Result<(), TrapError> {
+        let mut children = self
+            .0
+            .lock()
+            .map_err(|_| boundary_error("child binding authority poisoned"))?;
+        let record = (successor, Some(key));
+        let root = successor.context().root;
+        if children.get(&root).is_some_and(|old| *old != record) {
+            return Err(boundary_error(
+                "live child root already has another binding",
+            ));
+        }
+        children.insert(root, record);
+        Ok(())
+    }
     /// Retire `root`'s binding on the fork stock's absence proof, the only
     /// retirement a live child root has (#3249). The proof says every CPU
     /// that ran the MM reloaded CR3 before publishing its absence, so no
