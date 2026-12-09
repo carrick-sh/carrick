@@ -549,17 +549,37 @@ impl ChainSlots {
 /// unlinked, or the vCPU has work pending). The blocks a launch ran beyond
 /// its first are therefore `base - left`, less one when the launch left
 /// through a refused edge.
+///
+/// A launch's edges can be counted in parts: a counter read in the middle
+/// of the launch folds the edges taken so far ([`Self::fold_running`]), and
+/// [`Self::finish`] reports the rest. Whether the launch followed a link at
+/// all is the total of both, never the last part alone: a launch that folds
+/// in its last block finishes with nothing left to count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainFuel {
     /// The fuel level the count is taken from.
     base: u64,
+    /// Edges already reported by [`Self::fold_running`].
+    folded: u64,
+}
+
+/// The edges a launch took, as [`ChainFuel::finish`] reports them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainEdges {
+    /// Edges not yet reported by [`ChainFuel::fold_running`].
+    pub unfolded: u64,
+    /// Every edge the launch took: the blocks it ran beyond its first.
+    pub total: u64,
 }
 
 impl ChainFuel {
     /// A launch granted `fuel` blocks (at least one).
     #[must_use]
     pub const fn granted(fuel: u64) -> Self {
-        Self { base: fuel }
+        Self {
+            base: fuel,
+            folded: 0,
+        }
     }
 
     /// Edges taken so far, read while a block of the launch is running
@@ -568,6 +588,7 @@ impl ChainFuel {
     pub const fn fold_running(&mut self, left: u64) -> u64 {
         let taken = self.base.saturating_sub(left);
         self.base = left;
+        self.folded = self.folded.saturating_add(taken);
         taken
     }
 
@@ -582,14 +603,19 @@ impl ChainFuel {
         }
     }
 
-    /// Edges taken that were not yet folded, once the launch has left
-    /// translated code with `left` fuel. `refused_edge` says it left through
-    /// a chained exit, whose decrement took no edge.
+    /// The edges of a launch that has left translated code with `left`
+    /// fuel. `refused_edge` says it left through a chained exit, whose
+    /// decrement took no edge.
     #[must_use]
-    pub const fn finish(self, left: u64, refused_edge: bool) -> u64 {
-        self.base
+    pub const fn finish(self, left: u64, refused_edge: bool) -> ChainEdges {
+        let unfolded = self
+            .base
             .saturating_sub(left)
-            .saturating_sub(refused_edge as u64)
+            .saturating_sub(refused_edge as u64);
+        ChainEdges {
+            unfolded,
+            total: self.folded.saturating_add(unfolded),
+        }
     }
 }
 
@@ -635,28 +661,58 @@ mod tests {
 
     #[test]
     fn chain_fuel_counts_edges_taken() {
+        let edges = |unfolded, total| ChainEdges { unfolded, total };
         // No edge reached: one block.
-        assert_eq!(ChainFuel::granted(1).finish(1, false), 0);
+        assert_eq!(ChainFuel::granted(1).finish(1, false), edges(0, 0));
         // A fuel of one refuses the first edge.
-        assert_eq!(ChainFuel::granted(1).finish(0, true), 0);
+        assert_eq!(ChainFuel::granted(1).finish(0, true), edges(0, 0));
         // Three edges taken, then a non-chain exit.
-        assert_eq!(ChainFuel::granted(8).finish(5, false), 3);
+        assert_eq!(ChainFuel::granted(8).finish(5, false), edges(3, 3));
         // Three taken, the fourth refused with fuel to spare (unlinked).
-        assert_eq!(ChainFuel::granted(8).finish(4, true), 3);
+        assert_eq!(ChainFuel::granted(8).finish(4, true), edges(3, 3));
         // Seven taken, the eighth refused.
-        assert_eq!(ChainFuel::granted(8).finish(0, true), 7);
+        assert_eq!(ChainFuel::granted(8).finish(0, true), edges(7, 7));
         // Folded mid-launch after three edges, then two more.
         let mut fuel = ChainFuel::granted(0x1_0000_0008);
         assert_eq!(fuel.fold_running(0x1_0000_0005), 3);
         assert_eq!(fuel.fold_running(0x1_0000_0005), 0);
-        assert_eq!(fuel.finish(0x1_0000_0003, false), 2);
+        assert_eq!(fuel.finish(0x1_0000_0003, false), edges(2, 5));
         // Cut after three edges: the next edge leaves, three stay counted.
         let mut fuel = ChainFuel::granted(8);
         assert_eq!(fuel.cut(5), 1);
-        assert_eq!(fuel.finish(0, true), 3);
+        assert_eq!(fuel.finish(0, true), edges(3, 3));
         let mut fuel = ChainFuel::granted(8);
         assert_eq!(fuel.cut(1), 1);
-        assert_eq!(fuel.finish(1, false), 7);
+        assert_eq!(fuel.finish(1, false), edges(7, 7));
+    }
+
+    /// A launch that folds in its last block has nothing left to count when
+    /// it finishes, and still followed links: `total` says so. (Taking
+    /// `unfolded` for it resolved the launch's exit against its first block,
+    /// #3863: a `WRMSR` after an xAPIC write was never emulated.)
+    #[test]
+    fn chain_fuel_total_survives_a_fold_in_the_last_block() {
+        // One edge, a fold, a cut (an xAPIC write), then a non-chain exit.
+        let mut fuel = ChainFuel::granted(64);
+        assert_eq!(fuel.fold_running(63), 1);
+        assert_eq!(fuel.cut(63), 1);
+        assert_eq!(
+            fuel.finish(1, false),
+            ChainEdges {
+                unfolded: 0,
+                total: 1
+            }
+        );
+        // Five edges, a fold, then the sixth edge is refused.
+        let mut fuel = ChainFuel::granted(0x2_0000_0040);
+        assert_eq!(fuel.fold_running(0x2_0000_003b), 5);
+        assert_eq!(
+            fuel.finish(0x2_0000_003a, true),
+            ChainEdges {
+                unfolded: 0,
+                total: 5
+            }
+        );
     }
 
     fn budget(blocks: usize, bytes: usize) -> ResidencyBudget {
