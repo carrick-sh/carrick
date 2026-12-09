@@ -679,3 +679,125 @@ fn slot_ids_hand_out_the_lowest_free_id_and_stop_at_the_limit() {
     top.insert(u32::MAX - 1);
     assert_eq!((top.first(), top.len()), (Some(u32::MAX - 1), 1));
 }
+
+/// #3105: a granted table page's zero check resolves its storage once and
+/// answers exactly as the per-word default does: any nonzero word, first
+/// or last, refuses; a misaligned or unbacked page is refused as before.
+#[test]
+fn granted_table_page_zero_check_reads_every_word_of_the_live_page() {
+    use carrick_mmu_core::live_descriptor_words::LiveDescriptorWords;
+    struct PerWord<'a, W>(&'a W);
+    impl<W: LiveDescriptorWords> LiveDescriptorWords for PerWord<'_, W> {
+        fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+            self.0.load(pa)
+        }
+        fn compare_exchange(&self, pa: u64, c: u64, n: u64) -> Result<bool, DescriptorRefusal> {
+            self.0.compare_exchange(pa, c, n)
+        }
+        fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+            self.0.store_unlinked(pa, value)
+        }
+        fn publish_barrier(&self) {}
+        fn invalidate_range(&self, _va: u64, _len: u64) {}
+    }
+    let mut memory =
+        CarrierMemory::new(test_support::MemoryTestIo::new(TestMemoryIo::default())).unwrap();
+    let mut ram = GuestRam::new();
+    ram.add_window(
+        0x1000,
+        2 * PAGE as usize,
+        crate::guest_ram::WindowKind::Private,
+    )
+    .unwrap();
+    memory.install_bootstrap(Arc::new(ram)).unwrap();
+    let words = memory.words();
+    let both = |pa| {
+        let whole = words.table_page_is_zero(pa);
+        assert_eq!(
+            whole,
+            PerWord(&words).table_page_is_zero(pa),
+            "page {pa:#x}"
+        );
+        whole
+    };
+    assert_eq!(both(0x1000), Ok(true));
+    assert_eq!(both(0x2000), Ok(true));
+    for offset in [0, 8, PAGE - 8] {
+        let word = 0x8000_0000_0000_0001 | offset << 32;
+        words.store_unlinked(0x2000 + offset, word).unwrap();
+        assert_eq!(both(0x2000), Ok(false), "word at {offset:#x}");
+        assert_eq!(both(0x1000), Ok(true), "the other page is untouched");
+        words.store_unlinked(0x2000 + offset, 0).unwrap();
+        assert_eq!(both(0x2000), Ok(true));
+    }
+    assert_eq!(
+        words.table_page_is_zero(0x1008),
+        Err(DescriptorRefusal::BadRange)
+    );
+    assert_eq!(
+        words.table_page_is_zero(0x9000),
+        Err(DescriptorRefusal::MissingTable)
+    );
+}
+
+/// #3105: a reused vacated slot reads zero on every page, and the pages the
+/// host already held stay resident, so the hypervisor's stage-2 fill of
+/// them survives the reuse; pages it never held stay unallocated.
+#[test]
+fn zeroing_a_vacated_extent_keeps_resident_pages_resident() {
+    const PAGES: usize = 4;
+    let len = PAGES * PAGE as usize;
+    // SAFETY: a fresh private anonymous mapping, unmapped below.
+    let host = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(host, libc::MAP_FAILED);
+    // Page-granular residency: no (multi-size) huge page may back a touch.
+    // SAFETY: the mapping above.
+    assert_eq!(
+        unsafe { libc::madvise(host, len, libc::MADV_NOHUGEPAGE) },
+        0
+    );
+    let host = host.cast::<u8>();
+    let resident = || {
+        let mut state = [0u8; PAGES];
+        // SAFETY: the live mapping above, one byte per page.
+        assert_eq!(
+            unsafe { libc::mincore(host.cast(), len, state.as_mut_ptr()) },
+            0
+        );
+        state.map(|page| page & 1 != 0)
+    };
+    // Pages 0 and 2 hold distinct high-bit bytes; 1 and 3 were never touched.
+    for page in [0usize, 2] {
+        // SAFETY: inside the mapping.
+        unsafe {
+            std::ptr::write_bytes(
+                host.add(page * PAGE as usize),
+                0xa5 ^ page as u8,
+                PAGE as usize,
+            )
+        };
+    }
+    assert_eq!(resident(), [true, false, true, false]);
+    // SAFETY: the caller's contract: a live private anonymous mapping that
+    // nothing else touches.
+    unsafe { zero_vacated_extent(host, len) }.unwrap();
+    // Residency first: reading an untouched page maps the zero page.
+    assert_eq!(resident(), [true, false, true, false]);
+    // SAFETY: inside the mapping.
+    let bytes = unsafe { std::slice::from_raw_parts(host, len) };
+    assert!(
+        bytes.iter().all(|&byte| byte == 0),
+        "a reused page kept old bytes"
+    );
+    // SAFETY: the mapping above.
+    unsafe { libc::munmap(host.cast(), len) };
+}
