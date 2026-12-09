@@ -3480,3 +3480,22 @@ fn an_integer_block_does_not_chain_into_a_vector_block() {
     // `B -> A` is not linked either; nothing here chains.
     assert_eq!(machine.cpu().chained_block_count(), 0);
 }
+
+/// With supervisor chaining off (as the soft carrier runs its guest kernel
+/// for now), a CPL0 loop stays on the dispatcher: every block is a
+/// dispatcher entry and nothing is linked.
+#[test]
+fn supervisor_chaining_off_keeps_cpl0_on_the_dispatcher() {
+    let mut machine = spinning_machine();
+    assert_eq!(machine.context().cpl, 0);
+    machine.cpu_mut().set_supervisor_chaining(false);
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
+    assert_eq!(machine.context().gpr[reg::RCX], CHAIN_QUANTUM);
+    assert_eq!(machine.cpu().dispatch_count(), CHAIN_QUANTUM);
+    assert_eq!(machine.cpu().chained_block_count(), 0);
+    assert_eq!(machine.cpu().chain_link_count(), 0);
+}

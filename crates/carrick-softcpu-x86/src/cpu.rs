@@ -176,6 +176,9 @@ pub struct SoftCpu {
     chain_linked: Vec<ChainSlot>,
     chain_generation: Option<ChainGeneration>,
     jit_chaining: bool,
+    /// Whether launches at CPL0..2 chain too. See
+    /// [`SoftCpu::set_supervisor_chaining`].
+    chain_supervisor: bool,
     /// The link word the last launch left through and whether that launch
     /// ran with native SIMD state loaded.
     chain_site: Option<(ChainSlot, bool)>,
@@ -414,6 +417,7 @@ impl SoftCpu {
             chain_linked: Vec::new(),
             chain_generation: None,
             jit_chaining: true,
+            chain_supervisor: true,
             chain_site: None,
             chained_blocks: 0,
             chained_total: 0,
@@ -559,6 +563,16 @@ impl SoftCpu {
     /// link; blocks translated meanwhile carry no chained exits.
     pub fn set_jit_chaining(&mut self, enabled: bool) {
         self.jit_chaining = enabled;
+        self.chain_site = None;
+        self.unlink_all_chains();
+    }
+
+    /// Chain inside translated code at CPL0..2 as well as at CPL3 (the
+    /// default), or at CPL3 only. A launch never changes privilege level
+    /// inside translated code (every instruction that can is a dispatcher
+    /// exit), so this is decided once per dispatcher entry.
+    pub fn set_supervisor_chaining(&mut self, enabled: bool) {
+        self.chain_supervisor = enabled;
         self.chain_site = None;
         self.unlink_all_chains();
     }
@@ -763,7 +777,10 @@ impl SoftCpu {
         // below, under this generation. Whatever that validation reads is in
         // the generation, so a link made under it holds until it moves; when
         // it has moved, every link goes before any translated code runs.
-        let chainable = self.jit_chaining && !limits.2 && domain_code_epoch != 0;
+        let chainable = self.jit_chaining
+            && !limits.2
+            && domain_code_epoch != 0
+            && (self.chain_supervisor || self.ctx.cpl == 3);
         let generation = (
             domain_code_epoch,
             self.ctx.tlb.flush_generation(),
