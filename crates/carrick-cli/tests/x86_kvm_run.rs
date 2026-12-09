@@ -3760,7 +3760,12 @@ fn mounted_static_x86_threads_reused_first_touch_takes_no_stage2_fault_per_page(
     let soft = using_soft_vcpu();
     let dir = tempfile::tempdir().unwrap();
     let mut observed = Vec::new();
-    for rounds in [32u64, 64, 128] {
+    // The soft CPU runs only the zero-read check, over four rounds: it has
+    // no stage-2 to count, and at about 0.3 ms per first touch (a debug
+    // build takes longer) the scale points would meet the fixture's own
+    // ten-second bound.
+    let scale: &[u64] = if soft { &[4] } else { &[32, 64, 128] };
+    for &rounds in scale {
         let elf = dir
             .path()
             .join(format!("threads-reused-first-touch-{rounds}"));
