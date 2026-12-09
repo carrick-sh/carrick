@@ -212,10 +212,18 @@ where
     /// root across the switch; the settling crossing loads the successor's.
     pub(crate) fn finish(
         &self,
-        predecessor: Mm,
+        predecessor: carrick_el1_linux::native_process_runtime::NativeExecPredecessor,
         successor: Mm,
         effects: carrick_el1_abi::ExecCommitEffects,
     ) -> Result<(), NativeProcessError> {
+        // #3799 step 7: a borrowed predecessor is the lender's MM. This
+        // slot only leaves it: no close, no context retirement and no
+        // retired space, so the lender finds its MM exactly as it lent it.
+        let borrowed = matches!(
+            predecessor,
+            carrick_el1_linux::native_process_runtime::NativeExecPredecessor::Borrowed(_)
+        );
+        let predecessor = predecessor.address();
         let predecessor_mm = ReservationMm::new(predecessor.mm.raw().get())
             .ok_or(NativeProcessError::Quarantined)?;
         let successor_mm =
@@ -235,23 +243,27 @@ where
         if !self.machine.admit_context(successor) {
             return Err(NativeProcessError::Quarantined);
         }
-        // Nothing installs the predecessor again.
-        self.zone.spaces.close(predecessor_index);
+        // Nothing installs an owned predecessor again.
+        if !borrowed {
+            self.zone.spaces.close(predecessor_index);
+        }
         self.machine.park_on_maintenance_root();
         self.zone.release_space(self.slot);
         Venue::space_access(self.zone, self.slot).open(successor_index);
         self.zone
             .install_space(self.slot, successor_mm.raw())
             .ok_or(NativeProcessError::Quarantined)?;
-        if !self.machine.retire_context(predecessor) {
-            return Err(NativeProcessError::Quarantined);
+        if !borrowed {
+            if !self.machine.retire_context(predecessor) {
+                return Err(NativeProcessError::Quarantined);
+            }
+            self.retired.push(RetiredSpace {
+                carrier: self.carrier,
+                zone: core::ptr::from_ref(self.zone).addr(),
+                roots: core::ptr::from_ref(self.roots).addr(),
+                mm: predecessor_mm,
+            });
         }
-        self.retired.push(RetiredSpace {
-            carrier: self.carrier,
-            zone: core::ptr::from_ref(self.zone).addr(),
-            roots: core::ptr::from_ref(self.roots).addr(),
-            mm: predecessor_mm,
-        });
         // A refused drain keeps the entry queued for the next drain; the
         // switch itself is complete. Whatever it retired (a fork child's
         // closed space, not only the predecessor) crosses, so the carrier
@@ -587,7 +599,7 @@ mod tests {
             generation: carrick_guest_arch::ContextGeneration::new(NonZeroU64::MIN),
         };
         exec.finish(
-            predecessor,
+            carrick_el1_linux::native_process_runtime::NativeExecPredecessor::Owned(predecessor),
             adopted.address,
             carrick_el1_abi::ExecCommitEffects::COMPLETE,
         )
