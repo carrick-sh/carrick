@@ -2258,6 +2258,7 @@ fn assert_publication_reuses(
 
 /// An exec successor adopted through the production ARM service, up to the
 /// physical switch `finish_exec_successor` performs.
+#[cfg(test)]
 struct AdoptedFirstExec {
     fixture: &'static Fixture,
     service: Aarch64NativeProcessService<'static, TestStockCrossing>,
@@ -2275,6 +2276,7 @@ struct AdoptedFirstExec {
     >,
 }
 
+#[cfg(test)]
 fn adopt_first_exec_after_fork_exit() -> AdoptedFirstExec {
     use carrick_core_abi::service::{
         ExecAdoptionReceipt, ExecSuccessorBacking, ExecSuccessorEntry, ExecSuccessorManifest,
