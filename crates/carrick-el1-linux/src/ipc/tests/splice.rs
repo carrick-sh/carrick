@@ -594,6 +594,29 @@ fn x86_cpl0_splice_and_tee_between_ring_pipes_are_served_by_the_shared_body() {
         );
     }
     assert_no_pin_remains(&w, t, &[r1, w1, r2, w2]);
+    // The same body's case order: an empty, writerless source into a
+    // readerless pipe is EPIPE (not EOF), and an EOF source into a full
+    // pipe waits for room (EAGAIN under SPLICE_F_NONBLOCK, not 0).
+    let (r4, w4, _) = w.pipe(t, NONBLOCK);
+    let (r5, w5, _) = w.pipe(t, NONBLOCK);
+    let (r6, w6, _) = w.pipe(t, NONBLOCK);
+    w.host_close(t, w4);
+    w.host_close(t, r5);
+    fill_to_capacity(&mut w, w6);
+    assert_eq!(
+        x86(&w, 275, splice_nr, [fd(r4), 0, fd(w5), 0, 4, 0]),
+        (CompletionRoute::Served, linux::EPIPE)
+    );
+    assert_eq!(
+        x86(
+            &w,
+            275,
+            splice_nr,
+            [fd(r4), 0, fd(w6), 0, 4, SPLICE_F_NONBLOCK]
+        ),
+        (CompletionRoute::Served, linux::EAGAIN)
+    );
+    let _ = r6;
 }
 
 /// One trap with the native signal owner's flag reported: `(served,
