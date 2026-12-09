@@ -1602,20 +1602,49 @@ impl<'a> FsView<'a> {
         let Some(m) = self.fs.vfs_mounts.resolve(path) else {
             return VfsOpenAttempt::FallThrough;
         };
+        // A native caller has no task view: refuse task-relative trees or
+        // terminal attaches before locking process state or letting the mount
+        // act.
+        if let OpenSink::Native(native) = sink
+            && m.vfs.open_needs_caller_task(&m.full_path)
+        {
+            native.refuse();
+            return VfsOpenAttempt::Errno(LINUX_ENOSYS);
+        }
+        // Build the OpenContext only after a mount claims the path. Rootfs and
+        // overlay fallthrough opens are the hot path and do not need proc, fd,
+        // signal, or memory snapshots for VFS mounts.
+        let creds = self.cred_snapshot();
+        let is_native = matches!(sink, OpenSink::Native(_));
+        let (timerslack_ns, guest_arch, exec_path, argv, task_comm, env) = {
+            let proc = self.proc.lock();
+            if is_native {
+                (
+                    0,
+                    proc.reported_arch(),
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
+                    Vec::new(),
+                )
+            } else {
+                (
+                    proc.timerslack,
+                    proc.reported_arch(),
+                    proc.executable_path.clone(),
+                    proc.argv.clone(),
+                    linux_task_name_to_string(&proc.task_name),
+                    proc.env.clone(),
+                )
+            }
+        };
         let (context, registry) = match sink {
             OpenSink::Task {
                 context, registry, ..
             } => (*context, *registry),
-            // A native caller has no task view: a task-relative tree or a
-            // terminal attach is refused before the mount acts; any other
-            // mount sees only the caller's credentials.
-            OpenSink::Native(native) => {
-                if m.vfs.open_needs_caller_task(&m.full_path) {
-                    native.refuse();
-                    return VfsOpenAttempt::Errno(LINUX_ENOSYS);
-                }
-                let creds = self.cred_snapshot();
-                let guest_arch = self.proc.lock().reported_arch();
+            // A non-task mount sees only the caller's credentials and the
+            // run's reported guest ISA.
+            OpenSink::Native(_) => {
                 let ctx = carrick_vfs::OpenContext {
                     guest_arch,
                     ruid: creds.ruid,
@@ -1639,21 +1668,6 @@ impl<'a> FsView<'a> {
                 );
             }
         };
-        // Build the OpenContext only after a mount claims the path. Rootfs and
-        // overlay fallthrough opens are the hot path and do not need proc, fd,
-        // signal, or memory snapshots for VFS mounts.
-        let (timerslack_ns, guest_arch, exec_path, argv, task_comm, env) = {
-            let proc = self.proc.lock();
-            (
-                proc.timerslack,
-                proc.reported_arch(),
-                proc.executable_path.clone(),
-                proc.argv.clone(),
-                linux_task_name_to_string(&proc.task_name),
-                proc.env.clone(),
-            )
-        };
-        let creds = self.cred_snapshot();
         let native_guest_va = self.page_geometry().native_geometry().is_some();
         let runtime_endpoint_container = Some(context.container().id());
         let identity = self.synthetic_proc_identity(context);
