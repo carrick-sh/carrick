@@ -11273,3 +11273,174 @@ fn production_fork_reruns_when_a_live_sibling_faults_between_its_census_and_copy
          reran on a fresh loan: {loans_before} -> {loans}"
     );
 }
+
+/// #3836: a live sibling selects its first-touch fault window (claiming its
+/// transfer sequence) *before* the leader's fork census, and applies the
+/// host-supplied grant (linking a new page table and leaf into the parent)
+/// *after* the fork's census released the editor, while the leader is stopped
+/// at its real stock crossing. Because the selection preceded the census, the
+/// fork must still see the parent as moved when the grant is applied, answer
+/// `RebaseOutgrewLoan` ("not now"), rerun on a fresh census and loan, and
+/// return a child pid, never `-ENOMEM` (`-12`).
+#[test]
+fn production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_census() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf =
+        native_exit_fixture_with_flags("native_fork_sibling_grows.S", &["-DSIBLING_SYSCALL_TRAP"]);
+    let (parts, root_tid, dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let sibling_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let mut leader = factory.claim(0).expect("leader executor");
+    let mut sibling = factory.claim(1).expect("sibling executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+    run_to_marker(&mut leader, task, 1, &factory);
+    factory
+        .fixture_pin_native_thread(sibling_tid, carrick_guest_arch::CpuId::new(1))
+        .expect("pin sibling to peer vCPU");
+    let loans_before = factory
+        .fork_stock_counters()
+        .expect("fork stock counters")
+        .loans;
+
+    // 1. The sibling touches 4 MiB into the map, selects its fault window
+    //    (advancing `operation_sequence` before the fork census), and stops at
+    //    its first `OWNER_GRANT_PORT` doorbell. Serve that crossing so the
+    //    host prepares the grant in the slot, without resuming the sibling
+    //    into `apply_grant` yet.
+    let mut grant_prepared = false;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling selects fault window");
+        match exit {
+            exit @ CarrierRunExit::PhysicalDoorbell {
+                port: carrick_x86::cpl0_entry::OWNER_GRANT_PORT,
+                ..
+            } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("prepare sibling fault grant")
+                        .is_none()
+                );
+                grant_prepared = true;
+                break;
+            }
+            exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling doorbell before grant")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit before first grant crossing: {other:?}"),
+        }
+    }
+    assert!(
+        grant_prepared,
+        "the sibling selected its fault window and prepared its grant before the fork census"
+    );
+
+    // 2. The leader now censuses the parent (after the sibling's selection,
+    //    before the sibling applies its grant), releases its editor, and stops
+    //    at `FORK_STOCK_PORT`, which the host holds.
+    let mut held = None;
+    for _ in 0..128 {
+        let exit = leader.fixture_run_loaded(task).expect("leader forks").exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT =>
+            {
+                leader
+                    .service_root_fork_seed(Some(task), |record| {
+                        let root = dispatcher.capture_one_task_context().expect("root context");
+                        (
+                            carrick_kernel::dispatch::resources::HostRootResources::capture(&root)
+                                .seed_fork(record),
+                            dispatcher.root_executable_seed(),
+                        )
+                    })
+                    .expect("root fork seed");
+            }
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_el1_abi::FORK_STOCK_PORT =>
+            {
+                held = Some(exit);
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    leader
+                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .expect("leader doorbell")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit before its stock crossing: {other:?}"),
+        }
+    }
+    let held = held.expect("the fork reached its stock crossing");
+
+    // 3. Resume the sibling through its grant application and settlement
+    //    until the sibling finishes its `exit(0)` and its vCPU returns idle
+    //    (with no `getrandom` or other syscall calling `MmPortal::begin`).
+    let mut applied = false;
+    let mut step3_grants = 0usize;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling applies prepared grant");
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                applied = true;
+                break;
+            }
+            exit @ CarrierRunExit::PhysicalDoorbell { port, .. } => {
+                if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT {
+                    step3_grants += 1;
+                }
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling grant settlement")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit while applying grant: {other:?}"),
+        }
+    }
+    assert!(
+        applied,
+        "the sibling applied its preselected grant and exited cleanly"
+    );
+    assert_eq!(
+        step3_grants, 1,
+        "step 3 must only settle the preselected grant, not select a fresh fault"
+    );
+
+    // 4. Serve the leader's held stock crossing. The copy outgrows the census;
+    //    the fork must treat that as contention (rerunning on a fresh loan)
+    //    and return a child pid at marker 2, never -ENOMEM (-12).
+    assert!(
+        leader
+            .service_physical_doorbell(task, &held, |_, _| {})
+            .expect("held stock crossing")
+            .is_none()
+    );
+    run_to_marker(&mut leader, task, 2, &factory);
+    let loans = factory
+        .fork_stock_counters()
+        .expect("fork stock counters")
+        .loans;
+    assert!(
+        loans >= loans_before + 2,
+        "the grown parent's first copy was answered \"not now\" and the fork \
+         reran on a fresh loan: {loans_before} -> {loans}"
+    );
+}

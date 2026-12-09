@@ -694,6 +694,18 @@ fn authenticate_target<
         window.host_backing,
         window.fork_sequence,
     );
+    // An authenticated grant application links new page tables or leaves under
+    // this held editor. Its window may have been selected before a peer fork's
+    // census (either a user fault whose selection preceded the census, or a
+    // multi-window `TransferContinuation` reusing its `begin` sequence across
+    // `pread`/copy windows). Advancing `operation_sequence` here ensures that
+    // peer fork's `run_owner_fork_prepare` sees a moved parent and turns
+    // `ForkError::Outgrown` into `MmError::RebaseOutgrewLoan` ("not now"),
+    // never `MmError::NoMemory` (`ENOMEM`, #3836). A fork-authorized grant
+    // during `fork_pending` skips the advance so it never hits `Refusal::Busy`.
+    if authenticated && !root.fork_pending() {
+        root.next_transfer_sequence()?;
+    }
     let pages = root
         .node(window.fault_page)
         .map_or(GrantPages::Private, |(mapping, _)| {

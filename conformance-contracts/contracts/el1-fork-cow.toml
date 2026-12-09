@@ -1,3 +1,13 @@
+# #3836: authenticated grant application (carrick-core mm/frames.rs
+# authenticate_target, shared by ARM EL1 and x86 CPL0 user faults and
+# multi-window copy/pread backing supplies) advances root.operation_sequence()
+# when not fork_pending. A grant selected before a peer fork's census and
+# applied after it now marks the parent moved so run_owner_fork_prepare answers
+# RebaseOutgrewLoan ("not now") instead of NoMemory (ENOMEM). Witnesses:
+# carrick-vmm-kvm::cpl0_initial_mm::production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_census,
+# carrick-el1-linux::mm_portal::tests::arm_fork_rebases_when_preselected_grant_applies_after_census,
+# carrick-el1-linux::mm_portal::x86_tests::x86_fork_rebases_when_preselected_grant_applies_after_census.
+# Expectations and budgets are unchanged.
 # #3799 (plan B step 2): the ring Graph's vfork loan table
 # (carrick-el1-linux native_process_runtime::vfork_loans) replaces the
 # untyped vfork_parents row; it decides a lender MM's tenancy (Owned, or Lent
