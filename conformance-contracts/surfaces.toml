@@ -1241,6 +1241,7 @@ surfaces = [
   { path = "crates/carrick-runtime/src/lib.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-runtime/src/prepare.rs", contract = "diagnostics.syscall-refusal" },
   { path = "crates/carrick-runtime/src/prepare.rs", contract = "kernel.native.entropy" },
+  { path = "crates/carrick-runtime/src/prepare.rs", contract = "kernel.native.host-file-venue" },
   { path = "crates/carrick-runtime/src/prepare.rs", contract = "kernel.native.namespace-mutation" },
   { path = "crates/carrick-runtime/src/prepare.rs", contract = "runtime.image-entrypoint" },
   { path = "crates/carrick-runtime/src/runtime.rs", contract = "diagnostics.syscall-refusal" },
