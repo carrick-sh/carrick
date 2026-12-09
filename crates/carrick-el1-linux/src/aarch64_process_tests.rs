@@ -2256,8 +2256,26 @@ fn assert_publication_reuses(
     spaces.free(landed);
 }
 
-#[test]
-fn first_exec_after_fork_exit_reuses_the_slot_with_a_fresh_root_incarnation() {
+/// An exec successor adopted through the production ARM service, up to the
+/// physical switch `finish_exec_successor` performs.
+struct AdoptedFirstExec {
+    fixture: &'static Fixture,
+    service: Aarch64NativeProcessService<'static, TestStockCrossing>,
+    successor: AddressContext<RootGpa>,
+    successor_mm: ReservationMm,
+    notifications: carrick_sched_core::spaces::notification::SpaceNotificationLease<
+        'static,
+        Aarch64ParkedContext,
+    >,
+    before: u64,
+    predecessor_index: carrick_sched_core::spaces::SpaceIndex,
+    predecessor_notifications: carrick_sched_core::spaces::notification::SpaceNotificationLease<
+        'static,
+        Aarch64ParkedContext,
+    >,
+}
+
+fn adopt_first_exec_after_fork_exit() -> AdoptedFirstExec {
     use carrick_core_abi::service::{
         ExecAdoptionReceipt, ExecSuccessorBacking, ExecSuccessorEntry, ExecSuccessorManifest,
         ServiceBirth, ServiceIdentity,
@@ -2397,13 +2415,38 @@ fn first_exec_after_fork_exit_reuses_the_slot_with_a_fresh_root_incarnation() {
         .unwrap()
         .live_notifications()
         .unwrap();
+    AdoptedFirstExec {
+        fixture,
+        service,
+        successor: successor.address,
+        successor_mm,
+        notifications,
+        before,
+        predecessor_index,
+        predecessor_notifications,
+    }
+}
+
+#[test]
+fn first_exec_after_fork_exit_reuses_the_slot_with_a_fresh_root_incarnation() {
+    let AdoptedFirstExec {
+        fixture,
+        service,
+        successor,
+        successor_mm,
+        notifications,
+        before,
+        predecessor_index,
+        predecessor_notifications,
+    } = adopt_first_exec_after_fork_exit();
+    let cause = carrick_sched_core::spaces::notification::SpaceWaitCause::Gate;
     // Exercise the production physical switch with the admitted successor's
     // notification source. The test crossing deliberately refuses only the
     // final host settlement, after the real gate and install transitions.
     assert_eq!(
         service.finish_exec_successor(
             super::native_process_runtime::NativeExecPredecessor::Owned(fixture.address),
-            successor.address,
+            successor,
             carrick_el1_abi::ExecCommitEffects::COMPLETE,
         ),
         Err(NativeProcessError::Unsupported),
@@ -2434,6 +2477,59 @@ fn first_exec_after_fork_exit_reuses_the_slot_with_a_fresh_root_incarnation() {
         true,
         "the last borrower frees the index for reuse",
     );
+    assert!(fixture.zone.spaces.is_open(successor_mm.raw()));
+    assert_eq!(notifications.observe(cause).revision(), before + 1);
+    assert_eq!(
+        fixture.zone.installed_space(fixture.slot),
+        successor_mm.raw()
+    );
+}
+
+/// #3799 step 7, ARM: a borrowing vfork child's exec leaves its lender's MM
+/// exactly as it was lent. The production switch installs the successor on
+/// this slot and neither closes, unpublishes nor retires the predecessor,
+/// which the suspended lender resumes on.
+#[test]
+fn arm_borrowed_exec_leaves_the_lenders_space_open_published_and_unretired() {
+    let AdoptedFirstExec {
+        fixture,
+        service,
+        successor,
+        successor_mm,
+        notifications,
+        before,
+        predecessor_index,
+        predecessor_notifications,
+    } = adopt_first_exec_after_fork_exit();
+    let cause = carrick_sched_core::spaces::notification::SpaceWaitCause::Gate;
+    let lender = fixture.address.mm.raw();
+    // Drop the fixture's own borrow first: nothing but a retirement could
+    // then keep the lender's index from reuse.
+    drop(predecessor_notifications);
+    // As in the owned row, the test crossing refuses only the final host
+    // settlement, after the real gate and install transitions.
+    assert_eq!(
+        service.finish_exec_successor(
+            super::native_process_runtime::NativeExecPredecessor::Borrowed(fixture.address),
+            successor,
+            carrick_el1_abi::ExecCommitEffects::COMPLETE,
+        ),
+        Err(NativeProcessError::Unsupported),
+    );
+    assert!(
+        fixture.zone.spaces.is_open(lender.get()),
+        "a borrowed exec must not close its lender's space"
+    );
+    assert!(
+        fixture.zone.space_entry(lender).is_some(),
+        "a borrowed exec must not retire (unpublish) its lender's space"
+    );
+    assert_eq!(
+        fixture.zone.spaces.find(lender.get()),
+        Some(predecessor_index),
+        "the lender keeps its published index"
+    );
+    // The borrower itself did leave: its slot runs the successor.
     assert!(fixture.zone.spaces.is_open(successor_mm.raw()));
     assert_eq!(notifications.observe(cause).revision(), before + 1);
     assert_eq!(
