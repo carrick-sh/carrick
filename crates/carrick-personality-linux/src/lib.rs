@@ -14,6 +14,7 @@ pub mod mm;
 pub mod sched;
 pub mod signal;
 pub mod sleep;
+pub mod splice;
 mod time;
 
 pub mod pending_file;

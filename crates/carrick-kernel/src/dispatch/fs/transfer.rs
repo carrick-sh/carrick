@@ -972,39 +972,42 @@ impl<'a> FsView<'a> {
             // tee(2) duplicates up to `len` bytes of pipe data from fd_in to
             // fd_out WITHOUT consuming the source.
             let _ = cx;
-            // `from_bits` rejects exactly the historical `& !SUPPORTED` set:
-            // the type's full set IS the supported set.
-            let Some(splice_flags) = LinuxSpliceFlags::from_bits(flags) else {
-                return Ok(DispatchOutcome::errno(LINUX_EINVAL));
+            // The rules and their order are the personality's
+            // (`carrick_personality_linux::splice::check_tee`, #1790): bad
+            // flag bits, then ends that are not a pipe's read end and a
+            // pipe's write end, then one pipe named twice, then length 0.
+            use carrick_personality_linux::splice::{SpliceCheck, check_tee};
+            let host_in = this.host_pipe_end(fd_in.0, true);
+            let host_out = this.host_pipe_end(fd_out.0, false);
+            let memory_in = this.pipe_reader(fd_in.0);
+            let memory_out = this.pipe_writer(fd_out.0);
+            // A host source pairs only with a host destination, an in-memory
+            // source only with an in-memory one.
+            let (paired, same_pipe) = match (&host_in, &host_out, &memory_in, &memory_out) {
+                (Some((_, in_pipe)), Some((_, out_pipe)), _, _) => {
+                    (true, *in_pipe != 0 && in_pipe == out_pipe)
+                }
+                (Some(_), None, _, _) => (false, false),
+                (None, _, Some((in_pipe, _)), Some((out_pipe, _))) => (
+                    true,
+                    Arc::ptr_eq(in_pipe, out_pipe) || in_pipe.pipe_id() == out_pipe.pipe_id(),
+                ),
+                _ => (false, false),
             };
+            let splice_flags = match check_tee(flags, paired, same_pipe, len) {
+                SpliceCheck::Errno(errno) => return Ok(DispatchOutcome::errno(errno)),
+                SpliceCheck::Zero => return Ok(DispatchOutcome::Returned { value: 0 }),
+                SpliceCheck::Transfer { .. } => LinuxSpliceFlags::from_bits_truncate(flags),
+            };
+            let count = usize::try_from(len).map_err(|_| DispatchError::LengthTooLarge(len))?;
 
-            // Check if both ends are HostPipe
-            if let Some((in_fd, in_pipe)) = this.host_pipe_end(fd_in.0, true) {
-                let Some((out_fd, out_pipe)) = this.host_pipe_end(fd_out.0, false) else {
-                    return Ok(DispatchOutcome::errno(LINUX_EINVAL));
-                };
-                if in_pipe != 0 && in_pipe == out_pipe {
-                    return Ok(DispatchOutcome::errno(LINUX_EINVAL));
-                }
-                let count = usize::try_from(len).map_err(|_| DispatchError::LengthTooLarge(len))?;
-                if count == 0 {
-                    return Ok(DispatchOutcome::Returned { value: 0 });
-                }
+            if let (Some((in_fd, in_pipe)), Some((out_fd, _))) = (host_in, host_out) {
                 return this.host_tee(in_fd, in_pipe, out_fd, count, splice_flags);
             }
 
-            // Check if both ends are in-memory pipes
-            if let Some((in_pipe, in_status_flags)) = this.pipe_reader(fd_in.0) {
-                let Some((out_pipe, out_status_flags)) = this.pipe_writer(fd_out.0) else {
-                    return Ok(DispatchOutcome::errno(LINUX_EINVAL));
-                };
-                if Arc::ptr_eq(&in_pipe, &out_pipe) || in_pipe.pipe_id() == out_pipe.pipe_id() {
-                    return Ok(DispatchOutcome::errno(LINUX_EINVAL));
-                }
-                let count = usize::try_from(len).map_err(|_| DispatchError::LengthTooLarge(len))?;
-                if count == 0 {
-                    return Ok(DispatchOutcome::Returned { value: 0 });
-                }
+            if let (Some((in_pipe, in_status_flags)), Some((out_pipe, out_status_flags))) =
+                (memory_in, memory_out)
+            {
                 let outcome = this.in_memory_tee(
                     InMemoryTeeEndpoint {
                         fd: fd_in.0,
@@ -1035,67 +1038,36 @@ impl<'a> FsView<'a> {
             let count =
                 usize::try_from(len).map_err(|_| DispatchError::LengthTooLarge(len))?;
             let memory = &mut *cx.memory;
-            // `from_bits` rejects exactly the historical `& !SUPPORTED` set:
-            // the type's full set IS the supported set.
-            let Some(splice_flags) = LinuxSpliceFlags::from_bits(flags) else {
-                return Ok(DispatchOutcome::errno(LINUX_EINVAL));
+            // The argument rules and their order live in the personality
+            // (`carrick_personality_linux::splice`, #1790); this venue only
+            // supplies the facts. A closed/negative fd_in is EBADF before any
+            // routing (LTP splice03 badfd). A source not open for reading (an
+            // O_PATH descriptor, a write-only file, a pipe's write end) and a
+            // destination not open for writing are EBADF ahead of the
+            // one-end-must-be-a-pipe EINVAL (splice07). A char-device HostPipe
+            // (/dev/zero) is not a genuine pipe. An io_uring ring and a
+            // memfd_secret have no splice operations: EINVAL beside a pipe.
+            use carrick_personality_linux::splice::{SpliceCheck, SpliceEnd, check_splice_ends};
+            let unspliceable = |fd: i32| {
+                this.io_uring_description(fd).is_some() || this.fd_is_secretmem(fd)
             };
-            // A closed/negative fd_in is EBADF before any routing — the
-            // file→pipe fallthrough otherwise read an empty byte stream from
-            // the dead fd and "spliced" 0 bytes (LTP splice03 badfd case).
-            if in_fd.0 < 0 || (in_fd.0 > 2 && this.open_file(in_fd.0).is_none()) {
-                return Ok(DispatchOutcome::errno(LINUX_EBADF));
-            }
-            // splice(2) reads from fd_in, so a source not open for reading — an
-            // O_PATH descriptor, a write-only file, or the write end of a pipe —
-            // is EBADF, decided ahead of the pipe-vs-pipe routing (splice03's
-            // write-only fd_in, splice07's O_PATH / pipe-write-end sources).
-            if this.splice_source_not_readable(in_fd.0) {
-                return Ok(DispatchOutcome::errno(LINUX_EBADF));
-            }
-            // fd_out must be open for WRITING, and Linux decides that before
-            // the one-end-must-be-a-pipe rule: the oracle's splice07 matrix
-            // answers EBADF for every non-writable destination (O_PATH file,
-            // directory, /dev/zero, /proc/self/maps, a pipe READ end, an
-            // inotify fd) and EINVAL only for writable-but-unspliceable ones
-            // (eventfd/signalfd/timerfd/epoll/pidfd/memfd/sockets/regular
-            // file). carrick reached the pipe rule first and answered EINVAL
-            // for the whole tail.
-            if let Some(errno) = this.splice_output_errno(out_fd.0)
-                && errno == LINUX_EBADF
-            {
-                return Ok(DispatchOutcome::errno(LINUX_EBADF));
-            }
-            // splice(2) requires at least ONE end to be a genuine pipe; a
-            // char-device HostPipe (e.g. /dev/zero) does NOT count. When neither
-            // fd is a genuine pipe the call is EINVAL, resolved BEFORE any read so
-            // a char-device or socket source is never drained (splice07
-            // /dev/zero->file & socket->file/socket, splice03 file->file).
-            if !this.is_genuine_pipe(in_fd.0) && !this.is_genuine_pipe(out_fd.0) {
-                return Ok(DispatchOutcome::errno(LINUX_EINVAL));
-            }
-            // An `io_uring` ring is an anonymous inode with no splice file
-            // operations, so Linux answers EINVAL for either end. carrick backs
-            // the ring fd with a plain `SyntheticFile`, which
-            // `splice_source_not_readable` accepts: the call fell through to the
-            // file->pipe path, `sendfile_bytes` read the description's empty
-            // `contents`, and splice reported a successful 0-byte transfer
-            // (splice07 "splice() on io uring -> pipe write end succeeded").
-            if this.io_uring_description(in_fd.0).is_some()
-                || this.io_uring_description(out_fd.0).is_some()
-            {
-                return Ok(DispatchOutcome::errno(LINUX_EINVAL));
-            }
-            // memfd_secret cannot be a splice endpoint (secretmem has no
-            // splice_read/splice_write): EINVAL even when the other end IS a
-            // genuine pipe. Ordered after the EBADF/no-pipe checks so the
-            // splice07 "memfd secret" rows keep Linux's error precedence.
-            if this.fd_is_secretmem(in_fd.0) || this.fd_is_secretmem(out_fd.0) {
-                return Ok(DispatchOutcome::errno(LINUX_EINVAL));
-            }
-            if count == 0 {
-                return Ok(DispatchOutcome::Returned { value: 0 });
-            }
+            let source = SpliceEnd {
+                open: !(in_fd.0 < 0 || (in_fd.0 > 2 && this.open_file(in_fd.0).is_none())),
+                permitted: !this.splice_source_not_readable(in_fd.0),
+                pipe: this.is_genuine_pipe(in_fd.0),
+                spliceable: !unspliceable(in_fd.0),
+            };
+            let destination = SpliceEnd {
+                open: true,
+                permitted: this.splice_output_errno(out_fd.0) != Some(LINUX_EBADF),
+                pipe: this.is_genuine_pipe(out_fd.0),
+                spliceable: !unspliceable(out_fd.0),
+            };
+            let splice_flags = match check_splice_ends(flags, source, destination, len) {
+                SpliceCheck::Errno(errno) => return Ok(DispatchOutcome::errno(errno)),
+                SpliceCheck::Zero => return Ok(DispatchOutcome::Returned { value: 0 }),
+                SpliceCheck::Transfer { .. } => LinuxSpliceFlags::from_bits_truncate(flags),
+            };
             // A guest that did not ask for SPLICE_F_NONBLOCK still gets
             // non-blocking behaviour when the DESTINATION fd is O_NONBLOCK,
             // exactly like write(2) on the same fd.
