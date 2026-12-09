@@ -454,9 +454,17 @@ impl<'a> FsView<'a> {
                 crate::probes::path_open(&resolved, 0, 0);
 
                 let mut path = match &mut *sink {
-                    // A native caller has no task view of `/proc` or `/sys`.
+                    // A native caller has no task view of `/proc` or `/sys`:
+                    // refuse unless the claiming mount explicitly serves the
+                    // node without a caller task (e.g. `/proc/modules`, #3834).
                     super::open::OpenSink::Native(native) => {
-                        if crate::vfs::may_be_synthetic_virtual_path(&resolved) {
+                        if crate::vfs::may_be_synthetic_virtual_path(&resolved)
+                            && self
+                                .fs
+                                .vfs_mounts
+                                .resolve(&resolved)
+                                .is_none_or(|m| m.vfs.open_needs_caller_task(&m.full_path))
+                        {
                             return Ok(PathLookup {
                                 resolved_path: resolved,
                                 fast_path: FastPathKind::None,
