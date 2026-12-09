@@ -1710,7 +1710,8 @@ fn shared_anonymous_cycles(rounds: u64, forks: u64, run_id: &str) -> Option<Shar
 
 /// #3176: a shared anonymous object, its window slot, host mapping and
 /// inode lease go when its last mapping does. 10,000 sequential 4 KiB
-/// `mmap`+`munmap` cycles, then 32 whose forked child holds the last
+/// `mmap`+`munmap` cycles touching the page, 10,000 never touching it (no
+/// owed return settles their unmap), then 32 whose forked child holds the last
 /// mapping while the parent unmaps it, hold no more memslots or window
 /// slots than 2 cycles do, and the carrier reclaims one window per object:
 /// on the last child's retirement too, with no later map request.
@@ -1743,7 +1744,7 @@ fn mounted_static_x86_shared_anonymous_objects_go_with_their_last_mapping() {
     for (cycles, rounds, forks) in [(&few, 2, 2), (&unforked, 3, 0), (&many, 10_000, 32)] {
         assert_eq!(
             (cycles.live_windows, cycles.reclaimed_windows),
-            (2, rounds + forks),
+            (2, 2 * rounds + forks),
             "{rounds} rounds, {forks} forks: {cycles:?}"
         );
     }
