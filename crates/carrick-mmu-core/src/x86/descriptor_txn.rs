@@ -470,10 +470,12 @@ pub fn plan_descriptor_txn<W: LiveDescriptorWords + ?Sized>(
         if !valid_pa(pa) || pa == 0 || *grant == txn.root || txn.tables[..i].contains(grant) {
             return Err(DescriptorRefusal::BadTableGrant);
         }
-        for offset in (0..PAGE).step_by(8) {
-            if editor.read(pa + offset)? != 0 {
-                return Err(DescriptorRefusal::BadTableGrant);
-            }
+        // A fresh plan's overlay is empty, so the live page is what the
+        // plan would read: check it whole, counting its words as read.
+        debug_assert!(editor.overlay.is_empty());
+        editor.reads += (PAGE / 8) as usize;
+        if !words.table_page_is_zero(pa)? {
+            return Err(DescriptorRefusal::BadTableGrant);
         }
     }
     let size = match txn.op {

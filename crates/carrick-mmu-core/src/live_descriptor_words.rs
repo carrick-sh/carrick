@@ -2,6 +2,9 @@
 
 use crate::descriptor_refusal::DescriptorRefusal;
 
+/// The bytes of one stage-1 table page on every supported ISA.
+pub const TABLE_PAGE: u64 = 4096;
+
 /// Hardware access to one live stage-1 table graph by table physical address.
 pub trait LiveDescriptorWords {
     /// Load one descriptor; reject addresses outside the admitted table arena.
@@ -14,6 +17,21 @@ pub trait LiveDescriptorWords {
     fn publish_barrier(&self);
     /// Invalidate this MM's translation for `[va, va + len)`.
     fn invalidate_range(&self, va: u64, len: u64);
+
+    /// Whether every descriptor of the 4 KiB table page at `pa` is zero, as
+    /// a granted table page must be before a plan links it. The default
+    /// loads each word; a backend that resolves an address to its storage
+    /// once per page should resolve it once here (#3105: one resolution per
+    /// word made a grant's 512-word check most of the carrier's window
+    /// supply time).
+    fn table_page_is_zero(&self, pa: u64) -> Result<bool, DescriptorRefusal> {
+        for offset in (0..TABLE_PAGE).step_by(8) {
+            if self.load(pa + offset)? != 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 
     /// Opt in to scanning residency occupancy after a failed publication.
     fn observe_residency_failure(&self) -> bool {
@@ -42,6 +60,10 @@ impl<W: LiveDescriptorWords + ?Sized> LiveDescriptorWords for &W {
 
     fn invalidate_range(&self, va: u64, len: u64) {
         (**self).invalidate_range(va, len);
+    }
+
+    fn table_page_is_zero(&self, pa: u64) -> Result<bool, DescriptorRefusal> {
+        (**self).table_page_is_zero(pa)
     }
 
     fn observe_residency_failure(&self) -> bool {
