@@ -8251,6 +8251,71 @@ mod tests {
         );
     }
 
+    /// `MAP_SHARED|MAP_ANONYMOUS` (#3176): a `MapShared` record flagged
+    /// [`host_file::MAP_SHARED_ANONYMOUS`] names no descriptor. Each one
+    /// retains a fresh, zero-filled host object of the page-rounded length
+    /// as a window source. The flag binds only `fd == -1` at offset 0: a
+    /// record naming a descriptor, or an offset, is refused with no source,
+    /// and a zero length is EINVAL.
+    #[test]
+    fn native_shared_anonymous_map_retains_a_fresh_object_only_without_a_descriptor() {
+        let _window_guard = carrick_vfs::host_size::test_resize_hook::lock_window_tests();
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let fixture = fixture_with(SyscallDispatcher::default(), None);
+        let anonymous = |fd: i32, offset: u64, length: u64| {
+            let mut bytes = vec![
+                0u8;
+                host_file::record_len(0, host_file::MapSourceReply::BYTES).unwrap()
+            ];
+            host_file::encode(
+                &mut bytes,
+                HostFileHeader {
+                    op: HostFileOp::MapShared,
+                    table: fixture.table,
+                    fd,
+                    flags: host_file::MAP_SHARED_ANONYMOUS,
+                    args: [offset, length, 0, 0],
+                },
+                &[],
+                host_file::MapSourceReply::BYTES,
+            )
+            .unwrap();
+            let served = fixture
+                .dispatcher
+                .serve_native_host_file_in(&fixture.owner, &mut bytes, None);
+            (served, bytes)
+        };
+        let lent = |served: Result<NativeHostFileServed, NativeHostFileRefusal>| {
+            let source = served.unwrap().retained_source.expect("a window source");
+            std::fs::File::from(source.host_file().expect("a host object to map"))
+        };
+        let (served, map) = anonymous(-1, 0, 5000);
+        assert_eq!(host_file::reply(&map).unwrap().result, 0);
+        let mut first = lent(served);
+        let (served, _) = anonymous(-1, 0, 4096);
+        let second = lent(served);
+        let (a, b) = (first.metadata().unwrap(), second.metadata().unwrap());
+        assert_eq!((a.len(), b.len()), (8192, 4096), "page-rounded objects");
+        assert_ne!((a.dev(), a.ino()), (b.dev(), b.ino()), "one object per mapping");
+        let mut bytes = Vec::new();
+        first.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.len() == 8192 && bytes.iter().all(|byte| *byte == 0));
+
+        // Bad inputs: a descriptor or an offset is refused, with no source.
+        for (fd, offset) in [(3, 0), (-1, 4096), (0, 0)] {
+            let (served, map) = anonymous(fd, offset, 4096);
+            assert!(served.is_err(), "fd {fd} offset {offset} must be refused");
+            assert!(host_file::reply(&map).is_none(), "no reply was written");
+        }
+        let (served, map) = anonymous(-1, 0, 0);
+        assert!(served.unwrap().retained_source.is_none());
+        assert_eq!(
+            host_file::reply(&map).unwrap().result,
+            carrick_abi::LINUX_EINVAL.guest_retval()
+        );
+    }
+
     #[test]
     fn published_private_source_rechecks_eof_after_truncation() {
         use carrick_hal::fork_stock::HostBackingRead;
