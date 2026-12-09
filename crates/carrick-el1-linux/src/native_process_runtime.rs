@@ -429,6 +429,16 @@ impl LentVforkLifecycle {
             lifecycle,
         }))
     }
+    /// A host fixture's loan: its venue double lends heap storage, which
+    /// the wire record's aperture check would refuse.
+    #[cfg(all(not(target_os = "none"), any(test, feature = "host-test")))]
+    pub fn for_host_fixture(id: NonZeroU64, borrower: carrick_el1_abi::VforkBorrower) -> Self {
+        Self {
+            id,
+            borrower,
+            lifecycle: carrick_el1_abi::ForkLifecycleLoan::ARM_DEFAULT,
+        }
+    }
     /// The carrier's loan id: the word an exec adoption names the loan by.
     pub fn id(&self) -> NonZeroU64 {
         self.id
@@ -1862,7 +1872,7 @@ pub struct NativeResources<'a, M, C: ProcessContext> {
     /// While it is `Some`, `mm` is the lender's MM: the process returns the
     /// record at its exit and never retires `mm`. Its exec commit moves the
     /// record to its own MM and clears this.
-    vfork_lifecycle: Option<LentVforkLifecycle>,
+    vfork_lifecycle: Option<Box<LentVforkLifecycle>>,
     /// This process's `ITIMER_REAL` (#2876).
     real_timer: Option<RealTimer>,
 }
@@ -2211,7 +2221,11 @@ impl<'a, C: ProcessContext, S: NativeProcessService<'a, C>> BirthMm<'a, C, S>
 /// prepared, committed or settled. The child owns only the lifecycle record
 /// the carrier lent it. Constructible only by `fork_borrowed`, for a caller
 /// that suspends until the loan ends.
-pub(crate) struct BorrowedBirth<'a, M> {
+pub(crate) struct BorrowedBirth<'a, M>(Box<BorrowedBirthParts<'a, M>>);
+
+/// Boxed: `fork_publish` moves its birth through several frames, and the
+/// EL1 and CPL0 stacks are small (#705).
+struct BorrowedBirthParts<'a, M> {
     lender_mm: M,
     address: AddressContext<RootGpa>,
     loan: LentVforkLifecycle,
@@ -2233,19 +2247,19 @@ fn vfork_loan_mismatch() -> ! {
 impl<'a, C: ProcessContext, S: NativeProcessService<'a, C>> BirthMm<'a, C, S>
     for BorrowedBirth<'a, S::Mm>
 {
-    type Born = LentVforkLifecycle;
+    type Born = Self;
     fn context(&self, _: &S) -> AddressContext<RootGpa> {
-        self.address
+        self.0.address
     }
     fn lifecycle(&self, _: &S) -> NativeLifecycleResources<'a> {
-        self.lifecycle
+        self.0.lifecycle
     }
     #[inline(never)]
     fn child_context_boxed(&self, _: &S, parent: &C) -> Box<C> {
-        Box::new(parent.fork_child(self.address))
+        Box::new(parent.fork_child(self.0.address))
     }
     fn mm(&self, _: &S) -> S::Mm {
-        self.lender_mm.clone()
+        self.0.lender_mm.clone()
     }
     fn commit(
         self,
@@ -2253,28 +2267,29 @@ impl<'a, C: ProcessContext, S: NativeProcessService<'a, C>> BirthMm<'a, C, S>
         _: NonZeroU64,
         _: NonZeroU64,
         _: carrick_core_abi::EntryTaskKey,
-    ) -> Result<LentVforkLifecycle, (NativeProcessError, Self)> {
+    ) -> Result<Self, (NativeProcessError, Self)> {
         // The lender's MM is already committed and open; the loan names
         // the borrower since its lend crossing.
-        Ok(self.loan)
+        Ok(self)
     }
+    #[inline(never)]
     fn abort(self, service: &mut S) -> Result<(), (NativeProcessError, Self)> {
-        let Self {
+        let BorrowedBirthParts {
             lender_mm,
             address,
             loan,
             lifecycle,
-        } = self;
+        } = *self.0;
         service.return_vfork_lifecycle(loan).map_err(|(_, loan)| {
             // A refused return is never contention: the caller quarantines.
             (
                 NativeProcessError::Invalid,
-                Self {
+                Self(Box::new(BorrowedBirthParts {
                     lender_mm,
                     address,
                     loan,
                     lifecycle,
-                },
+                })),
             )
         })
     }
@@ -2288,13 +2303,14 @@ impl<'a, C: ProcessContext, S: NativeProcessService<'a, C>> BirthMm<'a, C, S>
     fn quarantine_fork(_: NativeForkPreparation<'a, S::Mm, Self, C>, _: &mut S) {
         vfork_loan_mismatch()
     }
+    #[inline(never)]
     fn settle(
-        born: LentVforkLifecycle,
+        born: Self,
         _: &mut S,
-    ) -> Result<Option<LentVforkLifecycle>, (NativeProcessError, LentVforkLifecycle)> {
-        Ok(Some(born))
+    ) -> Result<Option<LentVforkLifecycle>, (NativeProcessError, Self)> {
+        Ok(Some(born.0.loan))
     }
-    fn quarantine_born(_: LentVforkLifecycle, _: &mut S) {
+    fn quarantine_born(_: Self, _: &mut S) {
         vfork_loan_mismatch()
     }
 }
@@ -11000,16 +11016,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             && !root_exit
         {
             match lent {
-                // The return crosses while this CPU still runs on the
-                // lender's MM (the carrier authenticates that context),
-                // then the CPU leaves the space, which stays the lender's.
-                Some(loan) => {
-                    if self.service.return_vfork_lifecycle(loan).is_err() {
-                        vfork_loan_mismatch();
-                    }
-                    self.service.vacate_terminal_space(self.source)?;
-                    self.service.release_terminal_space(self.source);
-                }
+                Some(loan) => self.return_borrowed_mm(loan)?,
                 None => self.service.retire_mm(mm),
             }
         }
@@ -11206,6 +11213,36 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         };
         self.fork_publish(child_tid, reservation, CowBirth(prepared))
     }
+    /// #3799 step 6: a borrower's exit returns its lifecycle record and
+    /// leaves its lender's MM, which it never retires. The return crosses
+    /// while this CPU still runs on the lender's MM (the carrier
+    /// authenticates that context); then the CPU leaves the space, which
+    /// stays the lender's. A refused return is a broken invariant: fatal.
+    #[inline(never)]
+    fn return_borrowed_mm(&mut self, loan: Box<LentVforkLifecycle>) -> Result<(), NativeFailure> {
+        if self.service.return_vfork_lifecycle(*loan).is_err() {
+            vfork_loan_mismatch();
+        }
+        self.service.vacate_terminal_space(self.source)?;
+        self.service.release_terminal_space(self.source);
+        Ok(())
+    }
+    /// The published child's MM. A borrowed child's row takes its lifecycle
+    /// loan here, before the child is registered or runnable, so its exec
+    /// or exit always finds it.
+    #[inline(never)]
+    fn settled_child_mm(
+        &mut self,
+        child_key: TaskKey,
+        lent: Option<LentVforkLifecycle>,
+    ) -> Result<M, NativeProcessError> {
+        let mut graph = self.runtime.graph.lock();
+        let row = graph.owner.task_mut(child_key).map_err(|_| {
+            NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::ChildGraphLookup)
+        })?;
+        row.native_mut().resources_mut().vfork_lifecycle = lent.map(Box::new);
+        Ok(row.native().resources().mm.clone())
+    }
     /// Publish a vfork child on its caller's MM (#3799 step 5): one
     /// lifecycle-only lend crossing, no `prepare_mm`, no fork stock.
     #[inline(never)]
@@ -11222,12 +11259,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             });
         match lent {
             Ok((loan, lifecycle)) => {
-                let birth = BorrowedBirth {
+                let birth = BorrowedBirth(Box::new(BorrowedBirthParts {
                     lender_mm: reservation.parent_mm.clone(),
                     address: reservation.parent_address,
                     loan,
                     lifecycle,
-                };
+                }));
                 self.fork_publish(child_tid, reservation, birth)
             }
             Err(error) => {
@@ -12049,16 +12086,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ));
             }
         };
-        let child_mm = {
-            let mut graph = self.runtime.graph.lock();
-            let row = graph.owner.task_mut(child_key).map_err(|_| {
-                NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::ChildGraphLookup)
-            })?;
-            // The borrowed child is not yet registered or runnable: its row
-            // takes the loan before it can exec or exit.
-            row.native_mut().resources_mut().vfork_lifecycle = lent;
-            row.native().resources().mm.clone()
-        };
+        let child_mm = self.settled_child_mm(child_key, lent)?;
         let handle = self.service.service_mm_handle(&child_mm)?;
         service::bind_member_service(
             self.source.zone,
@@ -16180,7 +16208,7 @@ mod tests {
         let mut entry = runtime
             .enter(source, &tasks[0], words(addresses[0]), &mut service)
             .unwrap();
-        let reservation = entry.fork_reserve().unwrap();
+        let reservation = entry.fork_reserve(false).unwrap();
         let burned = reservation.child_mm;
         runtime
             .graph
@@ -16193,12 +16221,12 @@ mod tests {
         let population = runtime.graph.lock().owner.tasks().len();
         zone.mm_issuer()
             .observe_existing(MmGeneration::new(NonZeroU64::new(u64::MAX - 1).unwrap()));
-        let last = entry.fork_reserve().unwrap();
+        let last = entry.fork_reserve(false).unwrap();
         assert_eq!(last.child_mm.raw(), NonZeroU64::MAX);
         runtime.graph.lock().owner.rollback_birth(&last.permit);
         drop(last);
         assert!(matches!(
-            entry.fork_reserve(),
+            entry.fork_reserve(false),
             Err(NativeProcessError::Exhausted)
         ));
         assert_eq!(runtime.graph.lock().owner.tasks().len(), population);
@@ -16658,7 +16686,7 @@ mod tests {
             )
             .unwrap();
         if reserved_before_admission {
-            let reservation = leader_entry.fork_reserve().unwrap();
+            let reservation = leader_entry.fork_reserve(false).unwrap();
             // The native ticket has escaped the graph lock but is unpublished.
             // Later host pool supply must already observe its burned identities.
             let host_after_native = host_ids.thread_serial().unwrap();
@@ -16740,14 +16768,14 @@ mod tests {
         assert_eq!(signals.pending_count(), 0);
         if reserved_before_admission {
             let population = runtime.graph.lock().owner.tasks().len();
-            let aborted = leader_entry.fork_reserve().unwrap();
+            let aborted = leader_entry.fork_reserve(false).unwrap();
             let aborted_key = aborted.child_key;
             let aborted_thread = aborted.thread_serial;
             runtime.graph.lock().owner.rollback_birth(&aborted.permit);
             drop(aborted);
             let host_after_rollback = host_ids.thread_serial().unwrap();
             assert!(host_after_rollback.raw() > aborted_thread.get());
-            let successor = leader_entry.fork_reserve().unwrap();
+            let successor = leader_entry.fork_reserve(false).unwrap();
             assert!(runtime.graph.lock().owner.task(aborted_key).is_err());
             assert!(successor.child_key.serial.raw() > aborted_key.serial.raw());
             assert!(successor.thread_serial.get() > host_after_rollback.raw());
@@ -16759,7 +16787,7 @@ mod tests {
             // Task MAX is burned, then thread allocation refuses. No child,
             // namespace claim or prepared MM may escape partial allocation.
             assert!(matches!(
-                leader_entry.fork_reserve(),
+                leader_entry.fork_reserve(false),
                 Err(NativeProcessError::Exhausted)
             ));
             assert_eq!(runtime.graph.lock().owner.tasks().len(), population);

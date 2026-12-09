@@ -147,6 +147,28 @@ fn publish_test_fault_selection<C: ProcessContext>(
         .publish_selection(|| lane.publish_fault_selection(window.operation.sequence.get(), window))
 }
 
+/// What the `Physical` venue was asked for on this thread (#3799): the
+/// vfork count contract reads it. `prepares` counts `prepare_mm` (a fork
+/// stock reservation and its copy-on-write child), `retires` every
+/// `retire_mm`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VforkVenueLog {
+    pub prepares: usize,
+    pub lends: Vec<carrick_el1_abi::VforkBorrower>,
+    pub returns: Vec<carrick_el1_abi::VforkBorrower>,
+    pub retires: Vec<u64>,
+    pub exec_predecessors: Vec<NativeExecPredecessor>,
+}
+std::thread_local! {
+    static VFORK_VENUE: std::cell::RefCell<VforkVenueLog> =
+        std::cell::RefCell::new(VforkVenueLog::default());
+    static VFORK_LOAN_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0x8000_0000_0000_0100) };
+    static VFORK_REFUSE_RETURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub fn take_vfork_venue() -> VforkVenueLog {
+    VFORK_VENUE.with(|log| core::mem::take(&mut *log.borrow_mut()))
+}
+
 /// The commit effects each exec settlement carried, in order (#2305).
 #[cfg(test)]
 pub(super) fn take_exec_settle_effects() -> Vec<carrick_el1_abi::ExecCommitEffects> {
@@ -543,11 +565,14 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
     }
     fn finish_exec_successor(
         &self,
-        predecessor: AddressContext<RootGpa>,
+        predecessor: NativeExecPredecessor,
         successor: AddressContext<RootGpa>,
         effects: carrick_el1_abi::ExecCommitEffects,
     ) -> Result<(), NativeProcessError> {
         EXEC_SETTLE_EFFECTS.with(|recorded| recorded.borrow_mut().push(effects));
+        VFORK_VENUE.with(|log| log.borrow_mut().exec_predecessors.push(predecessor));
+        let borrowed = matches!(predecessor, NativeExecPredecessor::Borrowed(_));
+        let predecessor = predecessor.address();
         let old = self
             .zone
             .spaces
@@ -562,19 +587,24 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             .filter_map(SlotId::from_index)
             .find(|slot| self.zone.installed_space(*slot) == predecessor.mm.raw().get())
             .ok_or(NativeProcessError::Stale)?;
-        self.zone.spaces.close(old);
+        if !borrowed {
+            self.zone.spaces.close(old);
+        }
         self.zone.release_space(slot);
         // Production forks publish MM notification sources. Retire that exact
         // source through its release venue before recycling the predecessor;
         // source-free fixtures follow the same terminal entry transition.
-        self.zone
-            .space_entry(predecessor.mm.raw())
-            .ok_or(NativeProcessError::Stale)?
-            .retire_entry(
-                crate::sched::object_wait::space_access(self.zone, slot)
-                    .venue()
-                    .ok_or(NativeProcessError::Stale)?,
-            );
+        // A borrowed predecessor is the lender's: nothing of it retires.
+        if !borrowed {
+            self.zone
+                .space_entry(predecessor.mm.raw())
+                .ok_or(NativeProcessError::Stale)?
+                .retire_entry(
+                    crate::sched::object_wait::space_access(self.zone, slot)
+                        .venue()
+                        .ok_or(NativeProcessError::Stale)?,
+                );
+        }
         self.zone.spaces.open(new);
         self.zone
             .install_space(slot, successor.mm.raw().get())
@@ -672,6 +702,7 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         if let Some(error) = PREPARE_MM_ERRORS.with(|errors| errors.borrow_mut().pop_front()) {
             return Err(PrepareMmError::Refused(error));
         }
+        VFORK_VENUE.with(|log| log.borrow_mut().prepares += 1);
         let address = AddressContext {
             root: RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap(),
             mm: child,
@@ -687,6 +718,45 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             }
         }
         Ok(address)
+    }
+    fn lend_vfork_lifecycle(
+        &mut self,
+        _: &Self::Mm,
+        borrower: carrick_el1_abi::VforkBorrower,
+    ) -> Result<(LentVforkLifecycle, NativeLifecycleResources<'a>), NativeProcessError> {
+        #[cfg(test)]
+        if let Some(error) = PREPARE_MM_ERRORS.with(|errors| errors.borrow_mut().pop_front()) {
+            return Err(error);
+        }
+        let id = VFORK_LOAN_IDS.with(|ids| {
+            ids.set(ids.get() + 1);
+            ids.get()
+        });
+        let loan = LentVforkLifecycle::for_host_fixture(NonZeroU64::new(id).unwrap(), borrower);
+        VFORK_VENUE.with(|log| log.borrow_mut().lends.push(borrower));
+        Ok((
+            loan,
+            NativeLifecycleResources {
+                page: self.page,
+                controls: self.controls,
+            },
+        ))
+    }
+    fn return_vfork_lifecycle(
+        &mut self,
+        loan: LentVforkLifecycle,
+    ) -> Result<(), (NativeProcessError, LentVforkLifecycle)> {
+        let mut exchange = loan.return_request();
+        if VFORK_REFUSE_RETURN.with(std::cell::Cell::get) {
+            assert!(exchange.refuse(carrick_el1_abi::ForkStockRefusal::Stale));
+        } else {
+            assert!(exchange.accept_return());
+        }
+        let borrower = loan.borrower();
+        loan.returned(&exchange)
+            .map_err(|(_, loan)| (NativeProcessError::Stale, loan))?;
+        VFORK_VENUE.with(|log| log.borrow_mut().returns.push(borrower));
+        Ok(())
     }
     fn prepared_mm(&self, p: &Self::PreparedMm) -> Self::Mm {
         *p
@@ -1003,7 +1073,9 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
     fn quarantine_born(&mut self, _: Self::Born) {
         panic!("unexpected quarantine")
     }
-    fn retire_mm(&mut self, _: Self::Mm) {}
+    fn retire_mm(&mut self, mm: Self::Mm) {
+        VFORK_VENUE.with(|log| log.borrow_mut().retires.push(mm.mm.raw().get()));
+    }
     fn wake_effects(&mut self, effects: WakeEffects) {
         // Parent notification may request an SGI; the child's private
         // futex waiter is the only queued-on-this-slot wake in this test.
@@ -17179,7 +17251,7 @@ fn reap_refused_by_sibling_birth_parks_then_reaps() {
         if held_by_copy.borrow().is_none() {
             // SAFETY: the leaked sibling entry runs on its own slot; this
             // hook is its only user while the root's entry copies status.
-            let birth = unsafe { &mut *sibling_entry }.fork_reserve().unwrap();
+            let birth = unsafe { &mut *sibling_entry }.fork_reserve(false).unwrap();
             *held_by_copy.borrow_mut() = Some(birth);
         }
     }));
