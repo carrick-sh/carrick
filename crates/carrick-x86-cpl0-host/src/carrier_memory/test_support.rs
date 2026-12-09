@@ -1868,9 +1868,8 @@ pub fn released_window_revokes_only_once_unaliased_and_drained(_make: fn() -> Me
 
     // SAFETY (all calls): the fixture retains no source of the window.
     assert!(unsafe { fixture.memory.revoke_released_window(private, |_| false) }.is_err());
-    assert_eq!(
-        unsafe { fixture.memory.revoke_released_window(window, |_| false) }.unwrap(),
-        false,
+    assert!(
+        !unsafe { fixture.memory.revoke_released_window(window, |_| false) }.unwrap(),
         "MM 1 still aliases the window"
     );
     assert_eq!(
@@ -1888,14 +1887,13 @@ pub fn released_window_revokes_only_once_unaliased_and_drained(_make: fn() -> Me
         .unalias(window.slot, key, SlotDrain(context))
         .unwrap();
     fixture.memory.aliases.remove(&fixture.key(1));
-    assert_eq!(
-        unsafe {
+    assert!(
+        !unsafe {
             fixture
                 .memory
                 .revoke_released_window(window, |context| context == owing)
         }
         .unwrap(),
-        false,
         "MM 2's context still owes the shootdown of its unlinked alias"
     );
     assert_eq!(

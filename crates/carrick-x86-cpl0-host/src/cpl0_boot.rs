@@ -3609,18 +3609,27 @@ mod forward_execution_tests {
         );
         assert!(fx.custody.0.sources_mut(context).unwrap().is_window(id_a));
 
-        // 3. Releasing a previously committed holder via MapSourceReply::decode_releases
-        // marks chunk 0 committed so a later ReleaseWindow does not revoke it.
+        // 3. Releasing chunk 0's last holder via MapSourceReply::decode_releases
+        // reclaims its committed slot (#3176): no source of any MM names it,
+        // and no descriptor aliases it. The same request then installs chunk 0
+        // afresh for its own source, which its ReleaseWindow rolls back.
         let rel_bytes = MapSourceReply {
             handle: id_a.handle(),
             generation: id_a.generation(),
         }
         .encode();
         let id_c = install_map(&mut fx, 0, WINDOW_CHUNK_BYTES, 34, &rel_bytes);
-        send_release(&mut fx, id_c);
-        send_release(&mut fx, id_a);
+        assert_eq!(fx.custody.0.reclaimed_window_slots, 1);
         assert_eq!(fx.custody.0._vm.window_slots(), 1);
         assert_eq!(live_pins.load(std::sync::atomic::Ordering::Acquire), 1);
+        send_release(&mut fx, id_c);
+        send_release(&mut fx, id_a);
+        assert_eq!(fx.custody.0._vm.window_slots(), 0);
+        assert_eq!(live_pins.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(
+            fx.custody.0.anonymous_next_gpa,
+            FrameGpa::new(DYNAMIC_GRANT_GPA)
+        );
 
         drop(fx);
         assert_eq!(live_pins.load(std::sync::atomic::Ordering::Acquire), 0);
