@@ -3279,6 +3279,20 @@ fn a_kick_after_the_look_ends_the_chain_at_the_next_edge() {
         .unwrap();
     assert_eq!((launch.blocks, launch.exit), (stride + 1, None));
     assert_eq!(machine.context().gpr[reg::RCX], 8 + stride + 1);
+    // The kick was taken, so the attention word is clear again: the next
+    // launch chains as before instead of leaving on every edge.
+    let before = machine.cpu().dispatch_count();
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
+    assert!(
+        machine.cpu().dispatch_count() - before
+            <= 2 + CHAIN_QUANTUM / carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS,
+        "{} dispatcher entries after the kick was taken",
+        machine.cpu().dispatch_count() - before
+    );
 }
 
 /// The same window for an interrupt: a vector latched after the dispatcher
@@ -3601,4 +3615,204 @@ fn a_chained_block_that_folds_the_counter_keeps_its_own_exit() {
             assert_eq!(cpu.chained_block_count(), 0);
         }
     }
+}
+
+/// A write to code from inside a chained loop ends the chain at the next
+/// edge. `A` (`inc rcx`, load a pointer from a table, store an immediate
+/// through it, `jmp B`) and `B` (add an immediate to `rdx`, loop) run 200
+/// iterations as one chained loop: every edge is a link word. The table
+/// points at scratch memory except at iteration 100, where it points at
+/// `B`'s immediate. `B` must add the new immediate from that very iteration
+/// on: without leaving the chain, `A` would jump through its link into the
+/// old translation of `B` for the rest of the launch's fuel.
+#[test]
+fn a_code_write_inside_a_chained_loop_ends_the_chain_before_the_written_block() {
+    const LOOP_VA: u64 = 0xffff_8000_0005_0000;
+    const PATCHED_VA: u64 = LOOP_VA + 0x1000;
+    const TABLE_VA: u64 = 0xffff_8000_0007_0000;
+    const OLD: u64 = 0x1111_1111;
+    const NEW: u64 = 0x2222_2222;
+    const PATCH_AT: u64 = 100;
+    const ITERATIONS: u64 = 200;
+    #[rustfmt::skip]
+    let stable = [
+        // A:
+        0x48, 0xff, 0xc1,                         // inc rcx
+        0x4d, 0x8b, 0x14, 0xcc,                   // mov r10, [r12 + rcx*8]
+        0x41, 0xc7, 0x02, 0x22, 0x22, 0x22, 0x22, // mov dword ptr [r10], NEW
+        0xe9, 0xed, 0x0f, 0x00, 0x00,             // jmp B (next page)
+    ];
+    #[rustfmt::skip]
+    let patched = [
+        // B:
+        0xbb, 0x11, 0x11, 0x11, 0x11,       // mov ebx, OLD
+        0x48, 0x01, 0xda,                   // add rdx, rbx
+        0x4c, 0x39, 0xc1,                   // cmp rcx, r8
+        0x0f, 0x85, 0xef, 0xef, 0xff, 0xff, // jne A (previous page)
+        0xe6, 0x80,                         // out 0x80, al
+    ];
+    let (mut machine, _, _) = setup_apic_machine(0, &SPIN);
+    let frame = machine.mem_mut().map_page(LOOP_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame.raw(), &stable);
+    let frame = machine.mem_mut().map_page(
+        PATCHED_VA,
+        Perms {
+            writable: true,
+            executable: true,
+            user: false,
+        },
+    );
+    machine.mem_mut().write_gpa(frame.raw(), &patched);
+    let table = machine.mem_mut().map_page(TABLE_VA, Perms::KERNEL_RW);
+    let scratch = TABLE_VA + 0xff0;
+    let entries: Vec<u8> = (0..=ITERATIONS)
+        .flat_map(|i| {
+            if i == PATCH_AT {
+                PATCHED_VA + 1
+            } else {
+                scratch
+            }
+            .to_le_bytes()
+        })
+        .collect();
+    machine.mem_mut().write_gpa(table.raw(), &entries);
+    let ctx = machine.context_mut();
+    ctx.rip = LOOP_VA;
+    ctx.gpr[reg::RCX] = 0;
+    ctx.gpr[reg::RDX] = 0;
+    ctx.gpr[reg::R8] = ITERATIONS;
+    ctx.gpr[reg::R12] = TABLE_VA;
+    let mut blocks = 0;
+    loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks < 10_000, "the loop never left"),
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    assert_eq!(machine.context().gpr[reg::RCX], ITERATIONS);
+    assert_eq!(
+        machine.context().gpr[reg::RDX],
+        (PATCH_AT - 1) * OLD + (ITERATIONS - PATCH_AT + 1) * NEW,
+        "iteration {PATCH_AT} and every later one adds the new immediate"
+    );
+    // The loop was running inside translated code when it wrote: nearly
+    // every block was reached through a link word.
+    assert!(
+        machine.cpu().chained_block_count() + 32 >= blocks,
+        "{} chained of {blocks}",
+        machine.cpu().chained_block_count()
+    );
+}
+
+/// A local APIC read in a block reached through link words includes the
+/// blocks the launch chained before it. `A` (`inc rcx; jmp B`), `B` (read
+/// the timer's current count, `out 0x80`) and `C` (`jmp A`) run as
+/// `[A, B]`, then `[C, A, B]` three times; from the second pass on `B` is
+/// entered through a link. With a block floor far above host time, the
+/// count read in `B` falls by exactly three blocks' worth a pass.
+#[test]
+fn lapic_count_read_in_a_linked_block_includes_the_chained_blocks_before_it() {
+    let ccr = LAPIC_TIMER_CCR_OFFSET.to_le_bytes();
+    #[rustfmt::skip]
+    let code = [
+        // A:
+        0x48, 0xff, 0xc1,                           // inc rcx
+        0xeb, 0x00,                                 // jmp B
+        // B (offset 5):
+        0x8b, 0x86, ccr[0], ccr[1], 0x00, 0x00,     // mov eax, [rsi + CCR]
+        0xe6, 0x80,                                 // out 0x80, al
+        // C (offset 13):
+        0xeb, 0xf1,                                 // jmp A
+    ];
+    let mut machine = lapic_floor_machine(&code);
+    let initial = u32::try_from(120 * LAPIC_COUNTS_PER_BLOCK).unwrap();
+    machine
+        .context_mut()
+        .lapic_mmio_write(LAPIC_TIMER_ICR_OFFSET, &initial.to_le_bytes());
+    let mut counts = Vec::new();
+    for pass in 1..=4u64 {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        assert!(
+            matches!(launch.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })),
+            "pass {pass}: {launch:?}"
+        );
+        counts.push(machine.context().gpr[reg::RAX]);
+    }
+    assert_eq!(machine.cpu().chained_block_count(), 1 + 2 + 2);
+    for (pass, pair) in counts.windows(2).enumerate() {
+        assert_eq!(
+            pair[0] - pair[1],
+            3 * LAPIC_COUNTS_PER_BLOCK,
+            "between passes {} and {}: the count {:#x} then {:#x} must fall by the three \
+             blocks retired between the reads",
+            pass + 1,
+            pass + 2,
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+/// An xAPIC write that makes a latched interrupt deliverable ends the chain
+/// at that block's edge. The loop (`inc rcx`, load a value from a table,
+/// store it to TPR, `jmp`) keeps TPR at 0x50, which holds vector 0x41 back,
+/// until iteration 37 stores zero. The handler must run before iteration
+/// 38: with the write not ending the chain, the loop would keep running
+/// inside translated code until its fuel ran out.
+#[test]
+fn a_tpr_write_inside_a_chained_loop_is_followed_by_the_interrupt_it_unmasks() {
+    const TABLE_VA: u64 = 0xffff_8000_0007_0000;
+    const UNMASK_AT: u64 = 37;
+    #[rustfmt::skip]
+    let code = [
+        0x48, 0xff, 0xc1,                   // inc rcx
+        0x41, 0x8b, 0x04, 0x8c,             // mov eax, [r12 + rcx*4]
+        0x89, 0x86, 0x80, 0x00, 0x00, 0x00, // mov [rsi + 0x80], eax (TPR)
+        0xeb, 0xf1,                         // jmp to the top
+    ];
+    let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &code);
+    machine.mem_mut().write_gpa(isr_frame.raw(), &[0xe6, 0x81]);
+    machine.mem_mut().write_gpa(
+        data_frame.raw() + 0x100 + u64::from(CHAIN_VECTOR) * 16,
+        &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+    );
+    let table = machine.mem_mut().map_page(TABLE_VA, Perms::KERNEL_RW);
+    let entries: Vec<u8> = (0..256u64)
+        .flat_map(|i| if i == UNMASK_AT { 0u32 } else { 0x50 }.to_le_bytes())
+        .collect();
+    machine.mem_mut().write_gpa(table.raw(), &entries);
+    let ctx = machine.context_mut();
+    ctx.rflags |= 1 << 9;
+    ctx.gpr[reg::RSI] = LAPIC_DEFAULT_PHYS_BASE;
+    ctx.gpr[reg::R12] = TABLE_VA;
+    ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &(LAPIC_SVR_ENABLE | 0xff).to_le_bytes());
+    ctx.lapic_mmio_write(LAPIC_TPR_OFFSET, &0x50u32.to_le_bytes());
+    assert!(machine.apic_node().inject_interrupt(CHAIN_VECTOR));
+    let mut blocks = 0;
+    loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks < 200, "the interrupt was never taken"),
+            Some(SoftMachineExit::IoOut { port: 0x81, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    assert_eq!(
+        machine.context().gpr[reg::RCX],
+        UNMASK_AT,
+        "the handler runs right after the block that lowered TPR"
+    );
 }
