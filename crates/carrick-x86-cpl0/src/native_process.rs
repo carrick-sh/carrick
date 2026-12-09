@@ -1012,7 +1012,7 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
     }
     fn finish_exec_successor(
         &self,
-        predecessor: Mm,
+        predecessor: carrick_el1_linux::native_process_runtime::NativeExecPredecessor,
         successor: Mm,
         effects: carrick_el1_abi::ExecCommitEffects,
     ) -> Result<(), NativeProcessError> {
@@ -1380,6 +1380,87 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             child_mm,
             fork_intent,
         )
+    }
+    fn lend_vfork_lifecycle(
+        &mut self,
+        lender: &Mm,
+        borrower: carrick_el1_abi::VforkBorrower,
+    ) -> Result<
+        (
+            carrick_el1_linux::native_process_runtime::LentVforkLifecycle,
+            NativeLifecycleResources<'static>,
+        ),
+        NativeProcessError,
+    > {
+        use carrick_el1_linux::native_process_runtime::LentVforkLifecycle;
+        // The carrier lends against the execution it authenticates itself:
+        // this CPU, running on the lender's exact context.
+        if lender.mm.raw().get() != self.task.mm.key.load(Ordering::Acquire) {
+            return Err(NativeProcessError::Stale);
+        }
+        let parent_page = self.task.lifecycle_refs().ok_or(NativeProcessError::Stale)?.0;
+        let mut exchange = carrick_el1_abi::VforkLifecycleExchange::lend(borrower);
+        // SAFETY: aligned exclusive supervisor stack record remains live
+        // through stopped host authentication; DX is always the hardware port.
+        unsafe {
+            core::arch::asm!("out dx, eax", in("dx") FORK_STOCK_PORT, in("rax") &raw mut exchange, options(nostack));
+        }
+        let loan = LentVforkLifecycle::from_answer(borrower, &exchange)
+            .ok_or(NativeProcessError::Stale)?
+            .map_err(|reply| {
+                refused(
+                    NativeForkStage::StockCrossing,
+                    NativeForkCause::StockReservation(reply),
+                )
+            })?;
+        let lifecycle = loan.lifecycle();
+        // The carrier never lends a record a live MM uses: a custody fault,
+        // a broken invariant (as for a fork loan, #3250).
+        if lifecycle.page.raw() == self.task.metadata.lifecycle_page.load(Ordering::Acquire) {
+            fatal();
+        }
+        // SAFETY: the carrier lent this zeroed record and control window
+        // exclusively to this clone; the metadata aperture is mapped in
+        // every root, the lender's included.
+        unsafe {
+            ThreadLifecyclePage::initialize_fork_child_at(
+                lifecycle.page.raw() as *mut ThreadLifecyclePage,
+                parent_page,
+            );
+            let controls = lifecycle.controls.raw() as *mut ThreadControlSlot;
+            for index in 0..=carrick_el1_abi::THREAD_POOL_ENTRIES {
+                controls.add(index).write(ThreadControlSlot::new());
+            }
+            Ok((
+                loan,
+                NativeLifecycleResources {
+                    page: &*(lifecycle.page.raw() as *const ThreadLifecyclePage),
+                    controls: core::slice::from_raw_parts(
+                        lifecycle.controls.raw() as *const ThreadControlSlot,
+                        carrick_el1_abi::THREAD_POOL_ENTRIES + 1,
+                    ),
+                },
+            ))
+        }
+    }
+    fn return_vfork_lifecycle(
+        &mut self,
+        loan: carrick_el1_linux::native_process_runtime::LentVforkLifecycle,
+    ) -> Result<
+        (),
+        (
+            NativeProcessError,
+            carrick_el1_linux::native_process_runtime::LentVforkLifecycle,
+        ),
+    > {
+        let mut exchange = loan.return_request();
+        // SAFETY: as for the lend; the carrier clears the record itself and
+        // accepts the return only from the lender's exact context.
+        unsafe {
+            core::arch::asm!("out dx, eax", in("dx") FORK_STOCK_PORT, in("rax") &raw mut exchange, options(nostack));
+        }
+        loan.returned(&exchange)
+            .map_err(|(_, loan)| (NativeProcessError::Stale, loan))
     }
     fn prepared_mm(&self, p: &Box<Prepared>) -> Mm {
         p.address
