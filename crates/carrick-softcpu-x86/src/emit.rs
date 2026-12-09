@@ -169,7 +169,7 @@ pub(crate) fn emit_block_chained(
         BlockExit::InvalidOpcode { va } => (*va, *va, EXIT_REASON_EXCEPTION, false),
     };
     if chained {
-        emit_plain_exit(&mut code, next_rip, insn_va, chain.as_deref_mut());
+        emit_plain_exit(&mut code, next_rip, insn_va, chain);
     } else {
         emit_exit_stub(&mut code, next_rip, insn_va, reason);
     }
