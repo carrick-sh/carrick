@@ -398,14 +398,11 @@ pub struct CarrierVmCustody {
     /// Exec receipts reserved at claim, the prepared successors keyed by
     /// them, and the adopted execs awaiting settlement.
     pub(crate) native_exec_preparations: parking_lot::Mutex<NativeExecOwner>,
-    /// #3799 step 7: adopted execs of borrowing vfork children, as
-    /// (lender MM, successor MM). Each owes no predecessor release: its
-    /// settlement only retires this row.
+    /// #3799 step 7: adopted execs of borrowing vfork children, in the
+    /// ledger every carrier shares. Each owes no predecessor release: its
+    /// settlement only spends its row.
     pub(crate) native_borrowed_execs: parking_lot::Mutex<
-        Vec<(
-            carrick_el1_abi::ReservationMm,
-            carrick_el1_abi::ReservationMm,
-        )>,
+        carrick_hal::fork_stock::BorrowedExecSettlements<(), carrick_hal::asid::AsidGeneration>,
     >,
     pub(crate) native_exec_predecessors: parking_lot::Mutex<
         Vec<carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>>,
@@ -793,7 +790,7 @@ impl CarrierVmCustody {
             native_root_replies: parking_lot::Mutex::new(Default::default()),
             native_root_waits: Default::default(),
             native_exec_preparations: parking_lot::Mutex::new(NativeExecOwner::default()),
-            native_borrowed_execs: parking_lot::Mutex::new(Vec::new()),
+            native_borrowed_execs: parking_lot::Mutex::new(Default::default()),
             native_exec_predecessors: parking_lot::Mutex::new(Vec::new()),
             guest_capture: std::sync::Arc::new(crate::guest_capture::GuestCapture::new()),
         }

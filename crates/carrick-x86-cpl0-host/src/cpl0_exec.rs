@@ -1222,13 +1222,10 @@ struct AdoptedExecPredecessor {
 pub(in crate::cpl0_boot) struct ExecPredecessorCustody {
     adopted: Vec<AdoptedExecPredecessor>,
     release_permitted: Vec<carrick_hal::fork_stock::ExecPredecessorReceipt<()>>,
-    /// #3799: adopted execs of borrowing vfork children. Each names its
-    /// lender and owes no predecessor release, so it never reaches
-    /// `release_permitted`.
-    borrowed: Vec<(
-        ExecAdoptionReceipt,
-        carrick_hal::fork_stock::BorrowedExecCommit<()>,
-    )>,
+    /// #3799: adopted execs of borrowing vfork children, in the ledger
+    /// every carrier shares. Each names its lender and owes no predecessor
+    /// release, so it never reaches `release_permitted`.
+    borrowed: carrick_hal::fork_stock::BorrowedExecSettlements<ExecAdoptionReceipt, ()>,
 }
 
 impl ExecPredecessorCustody {
@@ -1237,22 +1234,16 @@ impl ExecPredecessorCustody {
         adoption: ExecAdoptionReceipt,
         commit: carrick_hal::fork_stock::BorrowedExecCommit<()>,
     ) {
-        self.borrowed.push((adoption, commit));
+        self.borrowed.adopt(adoption, commit);
     }
 
     /// Spend a borrowed exec's settlement once. True only for the exact
     /// adoption, lender and successor a borrowed commit recorded; anything
     /// else leaves the rows unchanged.
     pub(in crate::cpl0_boot) fn settle_borrowed(&mut self, settled: SettledExec) -> bool {
-        let Some(index) = self.borrowed.iter().position(|(adoption, commit)| {
-            *adoption == settled.receipt
-                && commit.lender() == settled.predecessor
-                && commit.successor() == settled.successor
-        }) else {
-            return false;
-        };
-        self.borrowed.swap_remove(index);
-        true
+        self.borrowed
+            .settle(&settled.receipt, settled.predecessor, settled.successor)
+            .is_some()
     }
 
     pub(in crate::cpl0_boot) fn adopt(
