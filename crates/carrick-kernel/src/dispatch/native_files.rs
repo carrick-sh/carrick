@@ -7452,6 +7452,61 @@ mod tests {
         );
     }
 
+    /// #3834: `/proc/modules` is a fixed empty kernel-wide blob that reads
+    /// nothing from the caller's task, so a native caller (x86 root/child or
+    /// ARM fork child) opens and reads it through the host-file venue the same
+    /// way a host task does, while task-relative `/proc/self/status` remains
+    /// refused before any side effect.
+    #[test]
+    fn native_open_and_read_proc_modules_matches_host_task_and_refuses_proc_self() {
+        let fixture = writable_fixture(Upper::Memory);
+        let authority = authority_of(&fixture.dispatcher);
+        let fd = fixture.venue_open(&authority, b"/proc/modules", carrick_abi::LINUX_O_RDONLY, 0);
+        assert!(fd >= 0, "native open /proc/modules must succeed: {fd}");
+        let (read, bytes) = fixture.result(
+            None,
+            record(
+                fixture.table,
+                HostFileOp::Read,
+                fd as i32,
+                [0; 4],
+                &[],
+                4096,
+            ),
+        );
+        assert_eq!(read, 0, "/proc/modules must read EOF (0 bytes)");
+        assert!(bytes.is_empty());
+        assert_eq!(
+            fixture.venue_open(&authority, b"/proc/modules", carrick_abi::LINUX_O_WRONLY, 0),
+            carrick_abi::LINUX_EACCES.guest_retval(),
+            "/proc/modules stays read-only"
+        );
+        assert_eq!(
+            fixture.venue_open(
+                &authority,
+                b"/proc/modules",
+                carrick_abi::LINUX_O_RDONLY | carrick_abi::LINUX_O_DIRECTORY,
+                0,
+            ),
+            carrick_abi::LINUX_ENOTDIR.guest_retval(),
+            "/proc/modules is not a directory"
+        );
+        // Negative witness: task-relative `/proc/self/status` stays refused.
+        let mut proc_self = record(
+            fixture.table,
+            HostFileOp::Openat,
+            FDCWD,
+            [carrick_abi::LINUX_O_RDONLY, 0, 0, 0],
+            b"/proc/self/status",
+            0,
+        );
+        assert_eq!(
+            fixture.serve(Some(&authority), &mut proc_self),
+            Err(NativeHostFileRefusal),
+            "task-relative /proc/self/status must stay refused for native callers"
+        );
+    }
+
     /// Two live processes: the root, opening through its host task and host
     /// fd table, and a native fork child whose descriptors live in its own
     /// ring table. Each opens through its own path. The child's descriptor

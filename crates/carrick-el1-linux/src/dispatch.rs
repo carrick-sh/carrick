@@ -8972,6 +8972,136 @@ mod tests {
         }
     }
 
+    /// #3834: ARM EL1 production staging (`native_host_file_stage`) answers
+    /// known-but-unserved socket address families with `EAFNOSUPPORT`,
+    /// unsupported protocols within served families (`AF_INET`, `AF_INET6`,
+    /// `AF_NETLINK`) with `EPROTONOSUPPORT`, unsupported `AF_NETLINK` socket
+    /// types with `ESOCKTNOSUPPORT`, and invalid socket types/flags with
+    /// `EINVAL`, while keeping `AF_UNIX`/`AF_PACKET` unrouted (`None`) and
+    /// valid carrier sockets crossing as `Request`.
+    #[test]
+    fn native_host_file_stage_answers_unsupported_socket_families_and_protocols() {
+        use carrick_abi::{
+            LINUX_AF_ALG, LINUX_AF_BLUETOOTH, LINUX_AF_CAN, LINUX_AF_INET, LINUX_AF_INET6,
+            LINUX_AF_NETLINK, LINUX_AF_PACKET, LINUX_AF_QIPCRTR, LINUX_AF_RDS, LINUX_AF_TIPC,
+            LINUX_AF_UNIX, LINUX_AF_UNSPEC, LINUX_AF_VSOCK, LINUX_EAFNOSUPPORT, LINUX_EINVAL,
+            LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT, LINUX_IPPROTO_SCTP, LINUX_IPPROTO_TCP,
+            LINUX_IPPROTO_UDP, LINUX_SOCK_CLOEXEC, LINUX_SOCK_DGRAM, LINUX_SOCK_NONBLOCK,
+            LINUX_SOCK_RAW, LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
+        };
+        use carrick_personality_linux::entry::SyscallResult;
+        use carrick_personality_linux::native_host_file::HostFileStage;
+        struct Resident;
+        impl file::MemoryValidator for Resident {
+            fn writable_bytes(&self, _user_va: u64, len: usize) -> usize {
+                len
+            }
+            fn readable_bytes(&self, _user_va: u64, len: usize) -> usize {
+                len
+            }
+        }
+        let stage = |domain: i32, sock_type: i32, proto: i32| {
+            let mut frame = TrapFrame {
+                esr: 0x15 << 26,
+                ..TrapFrame::default()
+            };
+            frame.x[8] = carrick_personality_linux::crossing::nr::SOCKET.raw();
+            frame.x[0] = domain as i64 as u64;
+            frame.x[1] = sock_type as i64 as u64;
+            frame.x[2] = proto as i64 as u64;
+            native_host_file_stage(
+                &frame,
+                &CurrentTask::new(),
+                &Resident,
+                [3, 4, 5],
+                carrick_core_abi::service::ServiceOrigin::Descendant,
+                |_| panic!("socket names no descriptor"),
+                &mut |_| 0,
+            )
+        };
+        // Known-but-unserved and invalid/out-of-range families -> EAFNOSUPPORT.
+        for (domain, sock_type, proto) in [
+            (LINUX_AF_UNSPEC, LINUX_SOCK_STREAM, 0),
+            (LINUX_AF_RDS, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_CAN, LINUX_SOCK_RAW, 1),
+            (LINUX_AF_TIPC, LINUX_SOCK_STREAM, 0),
+            (LINUX_AF_BLUETOOTH, LINUX_SOCK_STREAM, 3),
+            (LINUX_AF_ALG, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_VSOCK, LINUX_SOCK_STREAM, 0),
+            (LINUX_AF_QIPCRTR, LINUX_SOCK_DGRAM, 0),
+            (999, LINUX_SOCK_STREAM, 0),
+            (-1, LINUX_SOCK_STREAM, 0),
+        ] {
+            assert_eq!(
+                stage(domain, sock_type, proto),
+                Some(HostFileStage::Returned(SyscallResult::from_errno(
+                    LINUX_EAFNOSUPPORT
+                ))),
+                "domain={domain} type={sock_type} proto={proto}"
+            );
+        }
+        // Invalid socket type or unknown flags -> EINVAL before family check.
+        for (domain, sock_type, proto) in [
+            (LINUX_AF_CAN, 99, 0),
+            (LINUX_AF_INET, 99, 0),
+            (LINUX_AF_INET, LINUX_SOCK_STREAM | 0x0100_0000, 0),
+            (LINUX_AF_NETLINK, 99, 0),
+        ] {
+            assert_eq!(
+                stage(domain, sock_type, proto),
+                Some(HostFileStage::Returned(SyscallResult::from_errno(
+                    LINUX_EINVAL
+                ))),
+                "invalid type domain={domain} type={sock_type} proto={proto}"
+            );
+        }
+        // Unsupported protocols within served families -> EPROTONOSUPPORT.
+        for (domain, sock_type, proto) in [
+            (LINUX_AF_INET, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
+            (LINUX_AF_INET, LINUX_SOCK_DGRAM, LINUX_IPPROTO_TCP),
+            (LINUX_AF_INET, LINUX_SOCK_RAW, 0),
+            (LINUX_AF_INET6, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
+            (LINUX_AF_INET6, LINUX_SOCK_DGRAM, LINUX_IPPROTO_TCP),
+            (LINUX_AF_NETLINK, LINUX_SOCK_DGRAM, 99),
+            (LINUX_AF_NETLINK, LINUX_SOCK_RAW, -1),
+        ] {
+            assert_eq!(
+                stage(domain, sock_type, proto),
+                Some(HostFileStage::Returned(SyscallResult::from_errno(
+                    LINUX_EPROTONOSUPPORT
+                ))),
+                "bad proto domain={domain} type={sock_type} proto={proto}"
+            );
+        }
+        // Unsupported AF_NETLINK socket type -> ESOCKTNOSUPPORT.
+        assert_eq!(
+            stage(LINUX_AF_NETLINK, LINUX_SOCK_STREAM, 0),
+            Some(HostFileStage::Returned(SyscallResult::from_errno(
+                LINUX_ESOCKTNOSUPPORT
+            )))
+        );
+        // Valid carrier sockets still stage a venue request.
+        let flags = LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC;
+        for (domain, sock_type, proto) in [
+            (LINUX_AF_INET, LINUX_SOCK_STREAM | flags, 0),
+            (LINUX_AF_INET, LINUX_SOCK_STREAM, LINUX_IPPROTO_SCTP),
+            (LINUX_AF_INET6, LINUX_SOCK_DGRAM | flags, 0),
+            (LINUX_AF_NETLINK, LINUX_SOCK_DGRAM | flags, 0),
+        ] {
+            assert!(
+                matches!(
+                    stage(domain, sock_type, proto),
+                    Some(HostFileStage::Request { .. })
+                ),
+                "valid socket must stage request: domain={domain} type={sock_type} proto={proto}"
+            );
+        }
+        // Owned unrouted domains stay None (counted ENOSYS on native).
+        for domain in [LINUX_AF_UNIX, LINUX_AF_PACKET] {
+            assert_eq!(stage(domain, LINUX_SOCK_STREAM, 0), None);
+        }
+    }
+
     /// #2418: a fork child's resolver message calls are host network
     /// crossings. glibc sends its A and AAAA queries with one `sendmmsg`
     /// and reads answers with `recvmsg`-shaped calls; ARM's production

@@ -3984,4 +3984,89 @@ mod staged_splice_readiness_tests {
             0
         );
     }
+
+    /// #3834: the carrier host dispatcher (`SyscallDispatcher::dispatch` on
+    /// `nr::SOCKET`, ARM root's production path) shares the exact same family
+    /// and protocol validation as the native venue: unserved families return
+    /// `EAFNOSUPPORT`, invalid types return `EINVAL` (including on `AF_NETLINK`
+    /// and unserved families), `AF_NETLINK` stream sockets return
+    /// `ESOCKTNOSUPPORT`, and unsupported protocols in `AF_INET`, `AF_INET6`,
+    /// and `AF_NETLINK` return `EPROTONOSUPPORT`.
+    #[test]
+    fn host_socket_dispatch_validates_families_and_netlink_protocols() {
+        use crate::dispatch::{LinearMemory, SyscallArgs, SyscallRequest};
+        use carrick_abi::{
+            LINUX_AF_ALG, LINUX_AF_BLUETOOTH, LINUX_AF_CAN, LINUX_AF_INET, LINUX_AF_INET6,
+            LINUX_AF_NETLINK, LINUX_AF_QIPCRTR, LINUX_AF_RDS, LINUX_AF_UNSPEC, LINUX_EAFNOSUPPORT,
+            LINUX_EINVAL, LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT, LINUX_IPPROTO_TCP,
+            LINUX_IPPROTO_UDP, LINUX_SOCK_DGRAM, LINUX_SOCK_RAW, LINUX_SOCK_SEQPACKET,
+            LINUX_SOCK_STREAM,
+        };
+
+        let reporter = CompatReporter::default();
+        let mut dispatcher = SyscallDispatcher::new();
+        let mut memory = LinearMemory::new(0x1_0000, vec![0u8; 0x1000]);
+        let mut call = |domain: i32, sock_type: i32, proto: i32| {
+            let ctx = dispatcher.capture_one_task_context().unwrap();
+            dispatcher
+                .dispatch(
+                    &ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::SOCKET.raw(),
+                        SyscallArgs::from([
+                            domain as i64 as u64,
+                            sock_type as i64 as u64,
+                            proto as i64 as u64,
+                            0,
+                            0,
+                            0,
+                        ]),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("socket dispatch")
+        };
+
+        for (domain, sock_type, proto) in [
+            (LINUX_AF_UNSPEC, LINUX_SOCK_STREAM, 0),
+            (LINUX_AF_RDS, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_CAN, LINUX_SOCK_RAW, 1),
+            (LINUX_AF_BLUETOOTH, LINUX_SOCK_STREAM, 3),
+            (LINUX_AF_ALG, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_QIPCRTR, LINUX_SOCK_DGRAM, 0),
+            (999, LINUX_SOCK_STREAM, 0),
+        ] {
+            assert_eq!(
+                call(domain, sock_type, proto),
+                DispatchOutcome::errno(LINUX_EAFNOSUPPORT),
+                "domain={domain}"
+            );
+        }
+        assert_eq!(
+            call(LINUX_AF_CAN, 99, 0),
+            DispatchOutcome::errno(LINUX_EINVAL)
+        );
+        assert_eq!(
+            call(LINUX_AF_NETLINK, 99, 0),
+            DispatchOutcome::errno(LINUX_EINVAL)
+        );
+        assert_eq!(
+            call(LINUX_AF_NETLINK, LINUX_SOCK_STREAM, 0),
+            DispatchOutcome::errno(LINUX_ESOCKTNOSUPPORT)
+        );
+        for (domain, sock_type, proto) in [
+            (LINUX_AF_INET, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
+            (LINUX_AF_INET, LINUX_SOCK_DGRAM, LINUX_IPPROTO_TCP),
+            (LINUX_AF_INET6, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
+            (LINUX_AF_NETLINK, LINUX_SOCK_DGRAM, 99),
+            (LINUX_AF_NETLINK, LINUX_SOCK_RAW, -1),
+        ] {
+            assert_eq!(
+                call(domain, sock_type, proto),
+                DispatchOutcome::errno(LINUX_EPROTONOSUPPORT),
+                "domain={domain} type={sock_type} proto={proto}"
+            );
+        }
+    }
 }
