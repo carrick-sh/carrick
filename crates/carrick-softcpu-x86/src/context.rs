@@ -1244,19 +1244,20 @@ impl SoftCpuContext {
         }
     }
 
-    /// The launch left translated code: the chained blocks it retired beyond
-    /// those already folded, and the link word it left through, if it left
-    /// through a chained exit.
+    /// The launch left translated code: every chained block it ran (the
+    /// blocks beyond its first, folded already or not), and the link word it
+    /// left through, if it left through a chained exit. The blocks not yet
+    /// folded are added to the vCPU's retired total here.
     pub(crate) fn finish_chain(&mut self) -> (u64, Option<usize>) {
         let site = core::mem::take(&mut self.chain_site);
-        let taken = self.chain_meter.finish(self.chain_fuel, site != 0);
+        let edges = self.chain_meter.finish(self.chain_fuel, site != 0);
         self.chain_meter = carrick_softmmu::block_cache::ChainFuel::granted(1);
         self.chain_fuel = 1;
-        if taken != 0 {
+        if edges.unfolded != 0 {
             self.msrs
-                .set_retired_blocks(self.msrs.retired_blocks() + taken);
+                .set_retired_blocks(self.msrs.retired_blocks() + edges.unfolded);
         }
-        (taken, (site != 0).then_some(site as usize))
+        (edges.total, (site != 0).then_some(site as usize))
     }
 
     pub(crate) fn reset_bounce(&mut self) {
