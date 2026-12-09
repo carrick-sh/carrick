@@ -1182,9 +1182,10 @@ mod tests {
             observed.claim = claim;
             observed.claim_after = claim;
             // Every named reason, the longest included, and an unknown one.
-            for reason in (1..=48)
-                .chain(60..=186)
-                .chain([200, 201, 202, 203, 204, 205, 206, u64::MAX])
+            for reason in
+                (1..=48)
+                    .chain(60..=186)
+                    .chain([200, 201, 202, 203, 204, 205, 206, u64::MAX])
             {
                 capture.registers.reason = Some(reason);
                 let text = format!("{capture}");
