@@ -11218,6 +11218,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// while this CPU still runs on the lender's MM (the carrier
     /// authenticates that context); then the CPU leaves the space, which
     /// stays the lender's. A refused return is a broken invariant: fatal.
+    // Boxed in the row and passed boxed: `exit_with_status`'s frame is at
+    // its EL1 budget, and the loan by value would grow it.
+    #[allow(clippy::boxed_local)]
     #[inline(never)]
     fn return_borrowed_mm(&mut self, loan: Box<LentVforkLifecycle>) -> Result<(), NativeFailure> {
         if self.service.return_vfork_lifecycle(*loan).is_err() {
@@ -19800,7 +19803,14 @@ mod tests {
                 assert_eq!(graph.vfork_loans.len(), 1);
                 let row = graph.owner.task(child).unwrap();
                 let r = row.native().resources();
-                assert_ne!(r.address.mm, parent_address.mm, "the child owns its own MM");
+                assert_eq!(
+                    r.address, parent_address,
+                    "the vfork child runs on its lender's MM (#3799)"
+                );
+                assert!(
+                    r.vfork_lifecycle.is_some(),
+                    "the borrowing child's row holds its lifecycle loan"
+                );
                 // SAFETY: the queued child record is only read here.
                 let ctx = unsafe { *zone.record(r.record.id).ctx_mut() };
                 assert_eq!(ctx.frame[18], CHILD_STACK, "child runs on clone's stack");
