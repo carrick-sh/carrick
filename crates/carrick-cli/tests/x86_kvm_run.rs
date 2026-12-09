@@ -1627,6 +1627,123 @@ fn mounted_static_x86_shared_anonymous_mapping_matches_native() {
     );
 }
 
+/// What `x86_shared_anonymous_cycles.c` leaves in the carrier.
+#[derive(Debug)]
+struct SharedAnonymousCycles {
+    memslots: Memslots,
+    /// Shared window slots (one mapped host object chunk and its inode
+    /// lease each) still held when the run ended.
+    live_windows: u64,
+    /// Shared window slots reclaimed during the run.
+    reclaimed_windows: u64,
+}
+
+/// Run `x86_shared_anonymous_cycles.c` with `rounds` sequential 4 KiB
+/// shared anonymous map and unmap cycles and `forks` cycles whose child
+/// holds the object's last mapping, against the native oracle.
+fn shared_anonymous_cycles(rounds: u64, forks: u64, run_id: &str) -> Option<SharedAnonymousCycles> {
+    if skip_without_kvm() {
+        return None;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("shared-anonymous-cycles");
+    let rounds_flag = format!("-DROUNDS={rounds}");
+    let forks_flag = format!("-DFORKS={forks}");
+    compile_assembly_with_flags(
+        "x86_shared_anonymous_cycles.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+            rounds_flag.as_str(),
+            forks_flag.as_str(),
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("native shared anonymous cycles oracle");
+    assert_eq!(
+        (native.status.code(), native.stdout.as_slice()),
+        (Some(7), &b"A\n"[..])
+    );
+    let (observed, _) = run_mounted_binary_within(
+        &elf,
+        run_id,
+        true,
+        &empty_image_archive(),
+        None,
+        Duration::from_secs(120),
+        &[],
+    );
+    assert_eq!(
+        observed.status.code(),
+        Some(7),
+        "{rounds} rounds, {forks} forks: 98 = a fresh map read nonzero; 97 = an \
+         inherited page lost its store; 99 = a failed syscall (ENOSYS once the \
+         window slots ran out); stderr: {}",
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(
+        observed
+            .stdout
+            .strip_prefix(b"A\n")
+            .expect("shared anonymous cycles stdout"),
+    )
+    .unwrap();
+    let witness = &report["report"]["execution_witness"];
+    let count = |name: &str| {
+        witness[name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("execution witness reports {name}"))
+    };
+    Some(SharedAnonymousCycles {
+        memslots: Memslots {
+            peak: count("peak_memslots"),
+            live: count("live_memslots"),
+        },
+        live_windows: count("live_window_slots"),
+        reclaimed_windows: count("reclaimed_window_slots"),
+    })
+}
+
+/// #3176: a shared anonymous object, its window slot, host mapping and
+/// inode lease go when its last mapping does. 10,000 sequential 4 KiB
+/// `mmap`+`munmap` cycles, then 32 whose forked child holds the last
+/// mapping while the parent unmaps it, hold no more memslots or window
+/// slots than 2 cycles do, and the carrier reclaims one window per object:
+/// on the last child's retirement too, with no later map request.
+/// On the base every object kept its slot: soft x86 ran out of memslots
+/// after about 40 cycles and KVM after 2048 (exit 99, ENOSYS).
+#[test]
+fn mounted_static_x86_shared_anonymous_objects_go_with_their_last_mapping() {
+    let Some(few) = shared_anonymous_cycles(2, 2, "x86-shared-anonymous-cycles-2") else {
+        return;
+    };
+    let many = shared_anonymous_cycles(10_000, 32, "x86-shared-anonymous-cycles-10000")
+        .expect("a carrier ran the short cycles");
+    eprintln!("#3176 shared anonymous cycles: 2 {few:?}, 10000 {many:?}");
+    assert!(
+        many.memslots.peak <= few.memslots.peak
+            && many.memslots.live <= few.memslots.live
+            && many.live_windows <= few.live_windows,
+        "10000 cycles held {many:?} against {few:?} for two: a shared \
+         anonymous object outlived its last mapping"
+    );
+    // Exactly the two pages the fixture keeps are live at exit, and every
+    // other object was reclaimed: each sequential cycle's (released by the
+    // next map request) and each fork cycle's (the last one by its child's
+    // retirement alone).
+    for (cycles, rounds, forks) in [(&few, 2, 2), (&many, 10_000, 32)] {
+        assert_eq!(
+            (cycles.live_windows, cycles.reclaimed_windows),
+            (2, rounds + forks),
+            "{rounds} rounds, {forks} forks: {cycles:?}"
+        );
+    }
+}
+
 /// #3176 follow-up: `mremap(MREMAP_MAYMOVE)` growth of a shared anonymous
 /// mapping keeps its shared bytes, and a touch past the object is SIGBUS.
 /// A known gap: growth of a shared window is a counted ENOSYS.

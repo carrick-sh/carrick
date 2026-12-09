@@ -854,6 +854,24 @@ pub(super) fn broken_release_fatal(broken: BrokenRelease) -> TrapError {
 /// and the memslots admitted only for it. A retired MM goes through the
 /// core's two-phase release (#3061 PR 1b): the core hands back its grants,
 /// the steps here run, and their outcome settles the core's record.
+/// Whether the carrier's retained shootdown table holds an unserved request
+/// for a member running this exact address context (or the table is absent).
+fn owes_context_drain(
+    ram: &GuestRam,
+    context: carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+) -> bool {
+    let Some(pointer) = ram.host_ptr(
+        META_GPA + SHOOTDOWN_OFFSET,
+        std::mem::size_of::<ShootdownTable>(),
+    ) else {
+        return true;
+    };
+    // SAFETY: bootstrap initializes this retained, aligned atomic table
+    // before any CPU executes, and custody retains its RAM until teardown.
+    let table = unsafe { &*pointer.cast::<ShootdownTable>() };
+    table.owes_context_drain(context)
+}
+
 pub(super) fn release_retired_child<M: CarrierMemoryIo>(
     memory: &mut CarrierMemory<M>,
     children: &crate::carrier_cpu::CarrierChildBindings,
@@ -1585,7 +1603,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             })?;
         // An adopted exec's predecessor whose release was deferred settles
         // with the same drain.
-        self.settle_exec_predecessors()
+        self.settle_exec_predecessors()?;
+        // A retired child's inherited sources went with it: a window it was
+        // the last to map leaves the carrier now (#3176).
+        self.reclaim_released_windows().map(|_| ())
     }
 
     /// A fork child left the shared owner graph: quarantine its stock. The
@@ -3502,16 +3523,53 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &self,
         context: carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
     ) -> bool {
-        let Some(pointer) = self.ram.host_ptr(
-            META_GPA + SHOOTDOWN_OFFSET,
-            std::mem::size_of::<ShootdownTable>(),
-        ) else {
-            return true;
-        };
-        // SAFETY: bootstrap initializes this retained, aligned atomic table
-        // before any CPU executes, and custody retains its RAM until teardown.
-        let table = unsafe { &*pointer.cast::<ShootdownTable>() };
-        table.owes_context_drain(context)
+        owes_context_drain(&self.ram, context)
+    }
+
+    /// Reclaim every shared window slot whose last retained source is gone
+    /// (#3176): the host object's mapping and memslot, its window-inode
+    /// shrink fence, and its GPA when it is the tail. A file window chunk
+    /// mapped again later installs afresh. A slot some MM still names by a
+    /// descriptor, or whose unlinking context still owes a shootdown, stays
+    /// for a later release ("not now"): the next release that drops a
+    /// source, or the next child drain, reruns this. Returns how many went.
+    pub(super) fn reclaim_released_windows(&mut self) -> Result<usize, TrapError> {
+        use carrick_core::mm::window::WINDOW_CHUNK_BYTES;
+        let mut released: Vec<_> = self
+            .window_slots
+            .iter()
+            .filter(|(_, entry)| entry.released())
+            .map(|(key, entry)| (*key, entry.handle, entry.gpa))
+            .collect();
+        if released.is_empty() {
+            return Ok(0);
+        }
+        // Highest GPAs first, so a contiguous tail rewinds the cursor.
+        released.sort_by_key(|(_, _, gpa)| std::cmp::Reverse(gpa.raw()));
+        let ram = Arc::clone(&self.ram);
+        let owes_drain = |context| owes_context_drain(&ram, context);
+        let mut reclaimed = 0;
+        for (key, handle, gpa) in released {
+            // SAFETY: `released()` proved no retained source of any MM names
+            // this chunk (each MM's source custody, a fork child's inherited
+            // copy included, holds them strongly), so no fault can alias it
+            // again; every unlinked alias was retired by ring munmap, whose
+            // retirement invalidated the range on every CPU running its MM,
+            // and `owes_drain` checks each debt's context in the shootdown
+            // table.
+            if !unsafe { self._vm.revoke_released_window(handle, owes_drain) }
+                .map_err(|error| fail(error.to_string()))?
+            {
+                continue;
+            }
+            self.window_slots.remove(&key);
+            if gpa.raw() + WINDOW_CHUNK_BYTES == self.anonymous_next_gpa.raw() {
+                self.anonymous_next_gpa = gpa;
+            }
+            reclaimed += 1;
+        }
+        self.reclaimed_window_slots += reclaimed as u64;
+        Ok(reclaimed)
     }
 
     pub(super) fn prepare_native_backing_grant(
@@ -4310,6 +4368,10 @@ impl<I: CarrierCpuIo, M: CarrierMemoryIo> super::ForwardVenue<'_, I, M> {
             .sources_mut(self.execution.context)?
             .prepare_private_mapping(&mut bytes)
             .map_err(|_| fail("host file source admission"))?;
+        // The request's released sources are gone now: a window whose last
+        // source was among them leaves the carrier before this mapping
+        // admits its own (#3176).
+        self.custody.reclaim_released_windows()?;
         Ok(bytes)
     }
 
@@ -4459,6 +4521,7 @@ impl<I: CarrierCpuIo, M: CarrierMemoryIo> super::ForwardVenue<'_, I, M> {
                         .get_mut(&(device, inode, chunk_index))
                 {
                     entry.pending_holders.insert(source_id);
+                    entry.hold(&source);
                 }
             }
             return Ok(Some(source));
@@ -4529,6 +4592,7 @@ impl<I: CarrierCpuIo, M: CarrierMemoryIo> super::ForwardVenue<'_, I, M> {
                 .get_mut(&(device, inode, chunk_index))
             {
                 entry.pending_holders.insert(source_id);
+                entry.hold(&source);
             }
         }
         for ((key, base, identity), handle) in staged.into_iter().zip(handles) {
@@ -4543,6 +4607,7 @@ impl<I: CarrierCpuIo, M: CarrierMemoryIo> super::ForwardVenue<'_, I, M> {
                     _inode_lease: Arc::clone(&inode_lease),
                     committed: false,
                     pending_holders,
+                    sources: vec![Arc::downgrade(&source)],
                 },
             );
         }

@@ -2458,6 +2458,63 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         self.free.insert(handle.slot);
         Ok(())
     }
+    /// Revoke a shared window slot that no mapping can reach any more
+    /// (#3176, the #1338 window custody): its last retained source is gone,
+    /// so no reservation node of any MM can fault a page of it again. The
+    /// slot's admissions go with it; its drain debts must already be
+    /// served. `Ok(false)` is "not now", changing nothing: a descriptor of
+    /// some MM still names the slot (its owed return has not settled), or
+    /// `owes_drain` reports an unserved shootdown for a context that
+    /// unlinked an alias of it. The caller reruns at its next release.
+    ///
+    /// # Safety
+    /// No retained source of any MM names the slot's chunk, so no guest
+    /// fault can publish a new alias of it, and every alias an MM unlinked
+    /// was retired in ring (munmap's retirement invalidates the range on
+    /// every CPU running the MM before the owed return is journaled) or by
+    /// a host edit whose drain its caller ran; `owes_drain` reads the
+    /// carrier's retained shootdown table for each debt's exact context.
+    pub unsafe fn revoke_released_window(
+        &mut self,
+        handle: BackingHandle,
+        owes_drain: impl Fn(AddressContext<RootGpa>) -> bool,
+    ) -> Result<bool, MemoryError> {
+        self.admit()?;
+        let slot = self.record(handle)?;
+        if !slot.backing.extent.is_host_file_window() {
+            return Err(error("released window names a non-window slot"));
+        }
+        if self.holds.alias_count(handle.slot) != 0
+            || self
+                .holds
+                .drains(handle.slot)
+                .iter()
+                .any(|&SlotDrain(context)| owes_drain(context))
+        {
+            return Ok(false);
+        }
+        /// Every debt was checked served above, under the same `&mut`.
+        struct ServedDrain;
+        // SAFETY: `revoke_released_window`'s caller contract, checked per
+        // context against the shootdown table just before this revoke.
+        unsafe impl TranslationDrain for ServedDrain {
+            fn drain(&mut self, _: ShootdownPlan) -> Result<(), MemoryError> {
+                Ok(())
+            }
+        }
+        /// A window page has no frame-inventory row: nothing to retire.
+        struct WindowInventory;
+        impl InventoryRetirement for WindowInventory {
+            fn retire(&mut self, _: BackingIdentity) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn rollback(&mut self) -> Result<(), MemoryError> {
+                Ok(())
+            }
+        }
+        self.revoke(handle, &mut ServedDrain, &mut WindowInventory)?;
+        Ok(true)
+    }
     pub fn read(&self, pa: FrameGpa, len: usize) -> Result<Vec<u8>, MemoryError> {
         self.admit()?;
         let ptr = self

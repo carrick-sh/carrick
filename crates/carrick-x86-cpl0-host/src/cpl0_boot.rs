@@ -7438,6 +7438,25 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
         Ok(custody._vm.peak_slot_count() as u64)
     }
 
+    /// Shared window slots the carrier holds now, each one host object's
+    /// mapped chunk and window-inode lease (#1338, #3176).
+    pub fn live_window_slots(&self) -> Result<u64, TrapError> {
+        let custody = self
+            .custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?;
+        Ok(custody.window_slots.len() as u64)
+    }
+
+    /// Shared window slots reclaimed after their last source went (#3176).
+    pub fn reclaimed_window_slots(&self) -> Result<u64, TrapError> {
+        let custody = self
+            .custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?;
+        Ok(custody.reclaimed_window_slots)
+    }
+
     /// The KVM memslots the carrier holds now (#3099).
     pub fn live_memslots(&self) -> Result<u64, TrapError> {
         let custody = self
@@ -7788,6 +7807,25 @@ pub(crate) struct WindowSlotEntry {
     pub(crate) _inode_lease: Arc<dyn std::any::Any + Send + Sync>,
     pub(crate) committed: bool,
     pub(crate) pending_holders: std::collections::BTreeSet<(NonZeroU64, NonZeroU64)>,
+    /// Every source that mapped this chunk, held weakly: the MMs' source
+    /// custody (and a fork child's inherited copy) keeps each alive while a
+    /// reservation node of it lives. Once none is, no fault can reach the
+    /// chunk again and its slot is reclaimed (#3176).
+    pub(crate) sources: Vec<std::sync::Weak<dyn carrick_hal::fork_stock::HostBackingRetention>>,
+}
+
+impl WindowSlotEntry {
+    /// Whether no retained source of any MM still names this chunk.
+    pub(crate) fn released(&self) -> bool {
+        self.pending_holders.is_empty()
+            && self.sources.iter().all(|source| source.strong_count() == 0)
+    }
+
+    /// Record one more source mapping this chunk, dropping dead ones.
+    pub(crate) fn hold(&mut self, source: &Arc<dyn carrick_hal::fork_stock::HostBackingRetention>) {
+        self.sources.retain(|held| held.strong_count() != 0);
+        self.sources.push(Arc::downgrade(source));
+    }
 }
 
 /// One coordinator owns physical backing, grants and retained metadata.
@@ -7857,6 +7895,8 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     /// Declared after `_vm` so carrier teardown unmaps host extents before
     /// unregistering inodes (#2975 P0 2).
     window_slots: std::collections::BTreeMap<(u64, u64, u64), WindowSlotEntry>,
+    /// Window slots reclaimed after their last source went (#3176).
+    reclaimed_window_slots: u64,
     owner_grant_crossings: u64,
     /// Serializes every settlement of an MM's owed returns (#1369 slice 3).
     return_settlement: carrick_hal::return_settlement::SettlementLock,
@@ -9361,6 +9401,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             native_backing_pending: std::collections::BTreeMap::new(),
             cancelled_backing_pending: Vec::new(),
             window_slots: std::collections::BTreeMap::new(),
+            reclaimed_window_slots: 0,
             owner_grant_crossings: 0,
             return_settlement: carrick_hal::return_settlement::SettlementLock::new(),
             return_settlement_counters: Default::default(),

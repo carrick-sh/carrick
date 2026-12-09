@@ -303,6 +303,12 @@ fn retire_child_keeps_a_shared_file_window_slot_for_the_run() {
     });
 }
 #[test]
+fn released_window_revokes_only_once_unaliased_and_drained() {
+    test_support::released_window_revokes_only_once_unaliased_and_drained(|| {
+        test_support::MemoryTestIo::new(TestMemoryIo::default())
+    });
+}
+#[test]
 fn forked_shared_file_window_leaf_is_never_an_inventoried_frame() {
     test_support::forked_shared_file_window_leaf_is_never_an_inventoried_frame(|| {
         test_support::MemoryTestIo::new(TestMemoryIo::default())
