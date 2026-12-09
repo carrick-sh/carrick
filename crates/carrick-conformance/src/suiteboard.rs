@@ -382,6 +382,8 @@ mod tests {
             carrick_argv: vec![],
             docker_argv: vec![],
             pairs: BTreeMap::new(),
+            refusals: vec![],
+            diagnostics: None,
         }
     }
 
