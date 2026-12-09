@@ -18,3 +18,23 @@ orders, and the next page is admitted. On main before the correction, the
 512-page admission performed 5,120 size-class scans and failed the red
 work witness. The production x86 KVM `go-hello` row remains the runtime
 check; its total includes forking, compiler execution, and OCI setup.
+
+## COW faults on a growing table (#3855)
+
+A fork child's COW faults re-split its 2 MiB grants into one-page rows, so
+the residency table grows one 4096-slot segment after another. Each segment
+keeps a counting index of its live rows, by size class and by chain (MM,
+class, bucket), in its records' former tail padding: the record and table
+layouts do not change. A row is counted before it goes live and uncounted
+after it retires. Every chain walk (lookup, overlap admission) skips a
+segment whose index has no row on the chain, and a claim tries the newest
+segment first.
+
+`cow_fault_work_stays_bounded_as_residency_rows_grow` drives production
+`begin_replacement`, `commit` and `lookup`, growing the table on each
+capacity refusal, to 2 and 9 segments. At 9 segments it allows at most 64
+claim probes and 256 chain candidates per fault. Without the index the walk
+took 42,616 candidates per fault; with oldest-first claims, 1,021 claim
+probes; without uncounting on retirement, 4,574 candidates. On KVM the
+34,000-page fork child took 51 to 58 s before and 18 to 21 s after (debug
+build, interleaved runs on one host).
