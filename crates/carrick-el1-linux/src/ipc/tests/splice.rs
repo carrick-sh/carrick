@@ -404,3 +404,153 @@ fn retiring_a_woken_splice_releases_both_pinned_ends_and_refuses_a_foreign_task(
     assert_eq!(ends(&w), (0, 0), "both pins released: both ends are gone");
     let _ = r2;
 }
+
+/// The x86 CPL0 venue: a born-in-zone x86 task's `splice` (275) and `tee`
+/// (276) enter the shared dispatch with the x86 frame and parked-context
+/// shape, and the same ring body serves them between two ring pipes.
+#[test]
+fn x86_cpl0_splice_and_tee_between_ring_pipes_are_served_by_the_shared_body() {
+    type X86Zone = carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>;
+    let mut w = world();
+    // SAFETY: all-zero is a valid empty zone table.
+    let x86_zone: &X86Zone =
+        unsafe { &*std::alloc::alloc_zeroed(Layout::new::<X86Zone>()).cast::<X86Zone>() };
+    x86_zone
+        .bind_ipc_operation_slots(w.region.operation_slot_generation(), &HostWait, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+    x86_zone.spaces.set_idle_ttbr(IDLE_TTBR);
+    let mm_index = x86_zone
+        .spaces
+        .publish_closed(MM, TTBR_MM, TTBR_MM)
+        .unwrap();
+    x86_zone.spaces.open(mm_index);
+    let affinity = 1u64 << SLOT.raw();
+    x86_zone.drive(SLOT, 1, &carrick_sched_core::OwedPasses::new());
+    x86_zone.publish_slot(
+        SLOT,
+        MM,
+        Some(u32::from(SLOT.raw())),
+        affinity,
+        &carrick_sched_core::OwedPasses::new(),
+    );
+    let here = carrick_sched_core::ExecutionSlot::zone(SLOT);
+    x86_zone.occupancy.vacate_any(here);
+    assert!(x86_zone.occupancy.replace(here, 0, MM));
+    x86_zone.enter_guest(SLOT);
+    let record = x86_zone
+        .alloc_record(carrick_el1_abi::ThreadIdentity {
+            tid: w.a_tid,
+            serial: 1101,
+            mm: MM,
+            file_table: w.a_tid,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity,
+            lifecycle_page: 0,
+            control_slot: 0,
+        })
+        .unwrap();
+    assert!(x86_zone.mark_native_owned(record));
+    assert!(
+        x86_zone
+            .requeue_preempted(SLOT, record, &carrick_sched_core::OwedPasses::new())
+            .is_queued()
+    );
+    assert_eq!(
+        x86_zone.switch_in(SLOT, &carrick_sched_core::OwedPasses::new()),
+        Some(record)
+    );
+
+    // One table, published for the x86 task and for the ARM-framed helper
+    // calls that fill and drain the pipes.
+    let t = w.table(w.a_tid);
+    w.map.publish_owned(w.a_tid, t.to_raw()).unwrap();
+    let (r1, w1, _) = w.pipe(t, NONBLOCK);
+    let (r2, w2, _) = w.pipe(t, NONBLOCK);
+    let bytes = payload();
+    fill(&mut w, w1, &bytes);
+
+    let tables = delegated();
+    let x86 = |w: &World, native: u64, canonical, args: [u64; 6]| {
+        let venue = IpcVenue {
+            region: *w.region,
+            tables: &w.tables,
+        };
+        let task = CurrentTask::new();
+        task.set(
+            El1TaskId::from_linux_tid(w.a_tid as i32),
+            carrick_el1_abi::SnapshotGeneration::from_raw(1),
+            w.a_tid,
+        );
+        task.mm.key.store(MM, Ordering::Relaxed);
+        task.mm.thread_generation.store(1101, Ordering::Relaxed);
+        let mut process = X86PollProcess {
+            task: &task,
+            binding: crate::common_entry::execution_binding(&task),
+            handoff: None,
+        };
+        let mut frame = X86PollFrame::new(native, [0; 5]);
+        frame.canonical = canonical;
+        frame.frame.x[..6].copy_from_slice(&args);
+        let route = crate::dispatch::dispatch_syscall_with_native::<
+            _,
+            FakeCpu,
+            HardwareUserWord,
+            _,
+            carrick_sched_core::ParkedContextWords,
+        >(
+            &mut frame,
+            w.counters,
+            core::slice::from_ref(&task),
+            &tables.fd_map,
+            &tables.objects,
+            &tables.opens,
+            &[],
+            &tables.names,
+            None,
+            Some(&venue),
+            None,
+            Some(&mut process),
+            Some(carrick_el1_abi::BornInZoneSource {
+                zone: x86_zone,
+                slot: SLOT,
+            }),
+            None,
+            |_| core::ptr::null_mut(),
+        );
+        (route, frame.frame.x[0] as i64)
+    };
+    let splice_nr = carrick_personality_linux::crossing::nr::SPLICE;
+    let tee_nr = carrick_personality_linux::crossing::nr::TEE;
+    let fd = |fd: i32| fd as u32 as u64;
+    // tee first: the source keeps its bytes for the splice that follows.
+    assert_eq!(
+        x86(&w, 276, tee_nr, [fd(r1), fd(w2), 4097, 0, 0, 0]),
+        (CompletionRoute::Served, 4097)
+    );
+    assert_eq!(
+        drain(&mut w, r2, 2 * PAYLOAD).as_deref(),
+        Ok(&bytes[..4097])
+    );
+    assert_eq!(
+        x86(&w, 275, splice_nr, [fd(r1), 0, fd(w2), 0, 1 << 20, 0]),
+        (CompletionRoute::Served, PAYLOAD as i64)
+    );
+    assert_eq!(drain(&mut w, r2, 2 * PAYLOAD).as_deref(), Ok(&bytes[..]));
+    assert_eq!(drain(&mut w, r1, 16), Err(linux::EAGAIN), "source consumed");
+    // The rules are the same body's: a source offset on a pipe is ESPIPE,
+    // an unknown flag EINVAL, an empty source with SPLICE_F_NONBLOCK EAGAIN.
+    for (args, expected) in [
+        ([fd(r1), VA, fd(w2), 0, 4, 0], ESPIPE),
+        ([fd(r1), 0, fd(w2), 0, 4, 0x10], linux::EINVAL),
+        ([fd(r1), 0, fd(w2), 0, 4, SPLICE_F_NONBLOCK], linux::EAGAIN),
+    ] {
+        assert_eq!(
+            x86(&w, 275, splice_nr, args),
+            (CompletionRoute::Served, expected)
+        );
+    }
+    assert_no_pin_remains(&w, t, &[r1, w1, r2, w2]);
+}

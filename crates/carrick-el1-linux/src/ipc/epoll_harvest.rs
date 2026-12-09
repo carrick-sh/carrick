@@ -35,6 +35,9 @@ impl<C: carrick_el1_abi::EntryContext> IpcLockRelease for EpollLockRelease<'_, C
     }
 }
 
+// The owned operation record travels by value between two frames of one
+// entry (208 bytes since a splice pins two ends, #1790).
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Harvest {
     Ready(EpollHarvest),
     WaitForRelease(IpcOperation, ObjectWaitKey, ObjectStateSnapshot),
