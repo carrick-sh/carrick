@@ -533,9 +533,12 @@ type PoolCompletion = Result<super::super::forward::GuestTerminal, String>;
 /// Run `elf` as the root of a soft A64 carrier pool: the production
 /// `CarrierExecutor` and `ExecutorPool` over the soft seat, binding and exit
 /// service, assembled by the neutral `assemble_carrier_root_pool`. Returns
-/// how the run settled (bounded, so a lost wake fails instead of hanging)
-/// and the root's thread for its final state.
-fn run_root_pool(elf: &[u8]) -> (PoolCompletion, KernelContext) {
+/// how the run settled (bounded, so a lost wake fails instead of hanging),
+/// how the pool shut down, and the root's thread for its final state. The
+/// caller judges the settlement first: a lane error also fails the shutdown
+/// (the seat still holds the failed task), and that second report must not
+/// hide the first.
+fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelContext) {
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -617,8 +620,11 @@ fn run_root_pool(elf: &[u8]) -> (PoolCompletion, KernelContext) {
         .recv_timeout(Duration::from_secs(30))
         .map_err(|error| format!("the soft A64 root never settled: {error}"))
         .and_then(|settled| settled);
-    executors.shutdown().expect("clean pool shutdown");
-    (completion, context)
+    let shutdown = executors
+        .shutdown()
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"));
+    (completion, shutdown, context)
 }
 
 /// #3631 L3: a soft A64 root that sleeps parks on its owned continuation
@@ -633,12 +639,14 @@ fn soft_a64_root_sleep_parks_and_resumes_through_the_shared_executor() {
     use super::super::forward::{GuestExitStatus, GuestTerminal};
 
     let started = std::time::Instant::now();
-    let (completion, _context) = run_root_pool(&program_elf(&SLEEP_THEN_EXIT, &sleep_timespec()));
+    let (completion, shutdown, _context) =
+        run_root_pool(&program_elf(&SLEEP_THEN_EXIT, &sleep_timespec()));
     assert_eq!(
         completion,
         Ok(GuestTerminal::Exited(GuestExitStatus::from_linux_code(42))),
         "the sleeping soft A64 root did not park, wake and resume to its exit"
     );
+    assert_eq!(shutdown, Ok(()), "clean pool shutdown");
     assert!(
         started.elapsed() >= std::time::Duration::from_millis(3),
         "the root exited before its 3 ms sleep elapsed: the sleep never parked"

@@ -2,7 +2,8 @@
 # Mutants of #3631 L3: soft A64 blocking outcomes through the shared
 # executor (carrick-runtime executor/carrier/soft_a64.rs,
 # SoftA64ExitService). Each production site is broken alone, and the
-# root-pool sleep witness must go red at its own assertion.
+# root-pool sleep witness must go red at its own assertion, with the
+# mutant's own refusal as the run's settlement (the assertion's `left`).
 #
 #   M1 a blocking outcome is refused instead of parking (no
 #      block_bound_forward).
@@ -59,7 +60,7 @@ echo "PASS baseline $T1"
 
 failed=0
 mutant() {
-    local name=$1 test=$2 expected=$3 file=$4 from=$5 to=$6 log="$logs/$1.log" rc=0
+    local name=$1 test=$2 expected=$3 own=$4 file=$5 from=$6 to=$7 log="$logs/$1.log" rc=0
     replace "$from" "$to" "$file"
     witness "$test" > "$log" 2>&1 || rc=$?
     restore
@@ -69,27 +70,30 @@ mutant() {
     if ! grep -F -q -- "$expected" "$log"; then
         echo "WRONG-REASON $name ($test exited $rc without '$expected')"; tail -30 "$log"; failed=1; return
     fi
-    echo "KILLED $name: $test exited $rc with '$expected'"
+    if ! grep -F -A3 -- "$expected" "$log" | grep -F -q -- "$own"; then
+        echo "WRONG-REASON $name ($test failed '$expected' without its own '$own')"; tail -30 "$log"; failed=1; return
+    fi
+    echo "KILLED $name: $test exited $rc with '$expected' settled by '$own'"
     grep -F -m1 -A3 -- "$expected" "$log" || true
 }
 
-mutant M1 "$T1" "$REASON" "$seat" \
+mutant M1 "$T1" "$REASON" "M1: park refused" "$seat" \
     'return block_bound_forward::<SoftA64Seat, _>(' \
     'return Err(TrapError::Hypervisor("M1: park refused".into())); block_bound_forward::<SoftA64Seat, _>('
-mutant M2 "$T1" "$REASON" "$seat" \
+mutant M2 "$T1" "$REASON" "does not serve M2: resume" "$seat" \
     '        let host = self.host.host();
         resume_retained_forward(' \
     '        let host = self.host.host();
         return Err(Self::unserved("M2: resume")); resume_retained_forward('
-mutant M3 "$T1" "$REASON" "$seat" \
+mutant M3 "$T1" "$REASON" "blocked task lost its forward frame" "$seat" \
     '                    *outcome,
                     Some(frame),' \
     '                    *outcome,
                     { let _ = frame; None },'
-mutant M4 "$T1" "$REASON" "$seat" \
+mutant M4 "$T1" "$REASON" "a blocking wait needs the stopped task's own execution lease" "$seat" \
     'HostContextCrossing::Owner { may_park: true },' \
     'HostContextCrossing::Owner { may_park: false },'
-mutant M5 "$T1" "$REASON" "$seat" \
+mutant M5 "$T1" "$REASON" "does not serve M5: ingress" "$seat" \
     '        lane.seat().holding(task, "a host ingress")?;' \
     '        lane.seat().holding(task, "a host ingress")?; return Err(Self::unserved("M5: ingress"));'
 exit "$failed"
