@@ -19251,12 +19251,15 @@ mod tests {
         // The fourth case signals the suspended parent: a handled SIGUSR1
         // stays pending and the parent stays parked; a SIGKILL ends the
         // suspension (vfork(2), #3799 ruling 5).
-        for (exec_first, host_loaded, signal) in [
-            (false, false, None),
-            (true, false, None),
-            (false, true, None),
-            (false, false, Some(usr1)),
-            (false, false, Some(Signal::KILL)),
+        // The last case nests: the borrowing child vforks again on the same
+        // MM, and is then killed while suspended on its own borrower.
+        for (exec_first, host_loaded, signal, nested) in [
+            (false, false, None, false),
+            (true, false, None, false),
+            (false, true, None, false),
+            (false, false, Some(usr1), false),
+            (false, false, Some(Signal::KILL), false),
+            (false, false, None, true),
         ] {
             // SAFETY: the lazily committed mapping owns the complete zero-valid compact zone.
             let zone = unsafe {
@@ -19271,6 +19274,11 @@ mod tests {
             // The native-owned vfork parent (a fork child) gets its own page.
             let parent_page = Box::new(ThreadLifecyclePage::new());
             let parent_controls = Box::new(core::array::from_fn::<_, 9, _>(|_| {
+                ThreadControlSlot::new()
+            }));
+            // The nested borrower (the vfork child's own vfork child).
+            let nested_page = Box::new(ThreadLifecyclePage::new());
+            let nested_controls = Box::new(core::array::from_fn::<_, 9, _>(|_| {
                 ThreadControlSlot::new()
             }));
             let task = CurrentTask::new();
@@ -19465,6 +19473,128 @@ mod tests {
                 assert_eq!(ctx.frame[10], 0, "the child's clone returns zero");
                 (child, row.metadata().namespace_pid)
             };
+            if nested {
+                use carrick_personality_linux::signal::ProcessSignals;
+                // The borrowing child vforks again: the nested borrower
+                // borrows the same MM, `parent`'s, and holds it too.
+                activate(&runtime, source, &task, child);
+                let (child_address, _, _) = resources(child);
+                service.page = &nested_page;
+                service.controls = &*nested_controls;
+                let mut entry = runtime
+                    .enter(source, &task, words(child_address), &mut service)
+                    .unwrap();
+                assert!(
+                    matches!(
+                        entry.fork(ProcessForkChildTid::vfork(UserVa::new(
+                            CHILD_STACK - 0x1000
+                        ))),
+                        LifecycleOutcome::Transferred { .. }
+                    ),
+                    "the borrowing child suspends in its own vfork"
+                );
+                assert_eq!(entry.take_run_failure(), None);
+                assert!(entry.take_handoff_receipt().is_some());
+                drop(entry);
+                let two = NonZeroU32::new(2).unwrap();
+                let nested_child = {
+                    let graph = runtime.graph.lock();
+                    let nested_child = graph
+                        .vfork_loans
+                        .borrower_lent_by(child)
+                        .expect("the nested loan");
+                    assert!(graph.vfork_loans.lent_by(child, parent));
+                    assert!(graph.vfork_loans.lent_by(nested_child, child));
+                    // Both borrowers hold `parent`'s MM; the borrowing child
+                    // owns no MM of its own.
+                    assert_eq!(
+                        graph.vfork_loans.tenancy(parent),
+                        vfork_loans::MmTenancy::Lent { holders: two },
+                        "a nested vfork holds its lender's MM owner's MM"
+                    );
+                    assert_eq!(
+                        graph.vfork_loans.tenancy(child),
+                        vfork_loans::MmTenancy::Owned
+                    );
+                    nested_child
+                };
+                // The nested borrower SIGKILLs the suspended borrowing
+                // child, which dies at its signal checkpoint.
+                activate(&runtime, source, &task, nested_child);
+                let (nested_address, _, _) = resources(nested_child);
+                let mut entry = runtime
+                    .enter(source, &task, words(nested_address), &mut service)
+                    .unwrap();
+                entry
+                    .kill(
+                        carrick_personality_linux::signal::SignalProcessSelector::from_abi(
+                            child_pid as u64,
+                        ),
+                        carrick_personality_linux::signal::SignalRequest::Deliver(Signal::KILL),
+                        carrick_personality_linux::signal::SignalInfo::Generated(None),
+                    )
+                    .unwrap();
+                drop(entry);
+                let nested_record = zone.slot(slot).current().unwrap();
+                assert!(
+                    zone.requeue_preempted(
+                        slot,
+                        nested_record,
+                        &carrick_sched_core::OwedPasses::new()
+                    )
+                    .is_queued()
+                );
+                activate(&runtime, source, &task, child);
+                let mut entry = runtime
+                    .enter(source, &task, words(child_address), &mut service)
+                    .unwrap();
+                assert!(
+                    matches!(
+                        entry.resume_pending_wait(),
+                        Some(LifecycleOutcome::Returned { .. })
+                    ),
+                    "a fatal signal ends the borrowing child's own suspension"
+                );
+                assert!(matches!(
+                    entry.exit_with_signal(Signal::KILL),
+                    Ok(LifecycleOutcome::Transferred { .. })
+                ));
+                assert_eq!(entry.take_run_failure(), None);
+                drop(entry);
+                {
+                    // The killed borrower's loan ended, but the nested
+                    // borrower still runs on `parent`'s MM: one holder left.
+                    let graph = runtime.graph.lock();
+                    assert!(!graph.vfork_loans.lent_by(child, parent));
+                    assert!(graph.vfork_loans.lent_by(nested_child, child));
+                    assert_eq!(
+                        graph.vfork_loans.tenancy(parent),
+                        vfork_loans::MmTenancy::Lent {
+                            holders: NonZeroU32::MIN
+                        },
+                        "the killed borrower's end must not leave its lender's MM Owned \
+                         under a live nested borrower"
+                    );
+                }
+                // The nested borrower's exit ends the last loan.
+                activate(&runtime, source, &task, nested_child);
+                let mut entry = runtime
+                    .enter(source, &task, words(nested_address), &mut service)
+                    .unwrap();
+                assert!(matches!(
+                    entry.exit_group(29),
+                    LifecycleOutcome::Transferred { .. }
+                ));
+                assert_eq!(entry.take_run_failure(), None);
+                drop(entry);
+                let graph = runtime.graph.lock();
+                assert_eq!(
+                    graph.vfork_loans.tenancy(parent),
+                    vfork_loans::MmTenancy::Owned
+                );
+                assert!(graph.vfork_loans.is_empty());
+                continue;
+            }
             if let Some(signal) = signal {
                 use carrick_personality_linux::signal::ProcessSignals;
                 // The child signals its suspended parent, which the signal

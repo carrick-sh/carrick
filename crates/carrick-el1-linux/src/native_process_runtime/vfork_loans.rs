@@ -144,6 +144,22 @@ impl VforkLoans {
         self.by_borrower.len()
     }
 
+    /// The one borrower `lender` lent to, for a witness with exactly one.
+    #[cfg(test)]
+    pub(super) fn borrower_lent_by(&self, lender: TaskKey) -> Option<TaskKey> {
+        let mut borrowers = self
+            .by_borrower
+            .iter()
+            .filter(|(_, loan)| loan.lender == lender)
+            .map(|(borrower, _)| *borrower);
+        let first = borrowers.next();
+        if borrowers.next().is_some() {
+            None
+        } else {
+            first
+        }
+    }
+
     /// The single live loan, for a witness with exactly one.
     #[cfg(test)]
     pub(super) fn only(&self) -> Option<(TaskKey, VforkLoan)> {
