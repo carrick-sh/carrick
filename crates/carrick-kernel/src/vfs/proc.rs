@@ -2583,13 +2583,34 @@ impl Vfs for ProcVfs {
         Err(LINUX_ENOTDIR)
     }
 
-    /// Most `/proc` nodes render the opener's own task or namespace view.
-    /// `/proc/modules` is a fixed empty kernel-wide list that reads nothing
-    /// from the caller's task, so a native caller (x86 root/descendant or ARM
-    /// fork child) opens and reads it through the host-file venue the same way
-    /// a host task does (#3834).
+    /// True when `path` depends on the caller's task, PID/UTS/net/IPC
+    /// namespace, or per-process view; false when `ProcVfs::open` renders it
+    /// from kernel-wide state alone (plus `ctx.guest_arch`).
+    ///
+    /// `OpenSink::Native` consults this so every kernel-wide `/proc` node
+    /// opens and reads identically to a host task without a per-name
+    /// allow-list, while task- and namespace-relative subtrees stay refused
+    /// until the native task path serves them (#3834).
     fn open_needs_caller_task(&self, path: &str) -> bool {
-        path != "/proc/modules"
+        let Some(rest) = path.strip_prefix("/proc/") else {
+            // `/proc` itself lists the caller's visible processes (PID ns).
+            return true;
+        };
+        let head = rest.split('/').next().unwrap_or("");
+        // Per-task aliases and numeric `/proc/<pid>` subtrees.
+        if matches!(head, "self" | "thread-self" | "curproc" | "this")
+            || (!head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+        // Per-namespace subtrees that read the caller's net/IPC/UTS namespace:
+        // - `/proc/net` (symlink to `self/net` on Linux; reads `ctx.network_model`)
+        // - `/proc/sysvipc` (reads `ctx.sysvipc_{shm,sem,msg}`)
+        // - `/proc/sys/kernel/hostname` (reads `ctx.guest_hostname`, caller's UTS ns)
+        if matches!(head, "net" | "sysvipc") || path == "/proc/sys/kernel/hostname" {
+            return true;
+        }
+        false
     }
 
     fn open(
