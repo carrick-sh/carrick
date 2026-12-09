@@ -328,8 +328,12 @@ pub struct SpliceStep {
 /// all; only what the destination took is consumed (a tee consumes
 /// nothing). The step never waits: a call that moved bytes is complete.
 ///
-/// The order of the empty cases is the source's first: an empty source is
-/// EOF (no writer) or a wait for one, before the destination is looked at.
+/// The order of the cases is Linux's (pipe(7), splice(2); checked against
+/// the native kernel): an empty source that still has a writer waits for
+/// it first; then a destination with no reader is EPIPE (the caller raises
+/// SIGPIPE), even when the source is at EOF; then a full destination waits
+/// for room, even when the source is at EOF; only then is an empty source
+/// EOF.
 pub fn splice_pipes(
     source: &mut IpcObjectGuard<'_>,
     destination: &mut IpcObjectGuard<'_>,
@@ -343,18 +347,25 @@ pub fn splice_pipes(
         source: WakeSet::default(),
         destination: WakeSet::default(),
     };
-    {
+    let empty = {
         let from = source.pipe()?;
-        if from.unread_bytes() == 0 {
-            return Ok(quiet(if from.references(pipe::End::Writer) == 0 {
-                StepStatus::EndOfFile
-            } else {
-                StepStatus::Blocked(WaitFor::Readable)
-            }));
+        let empty = from.unread_bytes() == 0;
+        if empty && from.references(pipe::End::Writer) != 0 {
+            return Ok(quiet(StepStatus::Blocked(WaitFor::Readable)));
+        }
+        empty
+    };
+    {
+        let to = destination.pipe()?;
+        if to.references(pipe::End::Reader) == 0 {
+            return Ok(quiet(StepStatus::Broken));
+        }
+        if !to.readiness(pipe::End::Writer).writable {
+            return Ok(quiet(StepStatus::Blocked(WaitFor::Writable)));
         }
     }
-    if destination.pipe()?.references(pipe::End::Reader) == 0 {
-        return Ok(quiet(StepStatus::Broken));
+    if empty {
+        return Ok(quiet(StepStatus::EndOfFile));
     }
     // Lazy supply, as a pipe write's: stock or the shared extent allocator.
     destination.ensure_pipe_storage()?;

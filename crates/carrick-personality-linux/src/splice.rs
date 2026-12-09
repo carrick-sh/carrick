@@ -49,6 +49,27 @@ pub enum SpliceCheck {
     Transfer { count: u64, nonblock: bool },
 }
 
+/// splice(2)'s rules that need no fact about what an end is: unknown flag
+/// bits are EINVAL; then a source that is closed or not open for reading is
+/// EBADF, and so is a destination that is closed or not open for writing.
+/// A venue that cannot tell whether an open end is a pipe (a host-backed
+/// FIFO or inherited pipe) may answer only these, and must leave every
+/// later rule to the venue that can.
+pub fn check_splice_descriptors(
+    flags: u64,
+    source: SpliceEnd,
+    destination: SpliceEnd,
+) -> Result<LinuxSpliceFlags, LinuxErrno> {
+    let flags = LinuxSpliceFlags::from_bits(flags).ok_or(LINUX_EINVAL)?;
+    if !source.open || !source.permitted {
+        return Err(LINUX_EBADF);
+    }
+    if !destination.open || !destination.permitted {
+        return Err(LINUX_EBADF);
+    }
+    Ok(flags)
+}
+
 /// splice(2), through its descriptor rules: unknown flag bits are EINVAL;
 /// then a source that is closed or not open for reading is EBADF, and so is
 /// a destination that is closed or not open for writing; then a call with
@@ -60,15 +81,10 @@ pub fn check_splice_ends(
     destination: SpliceEnd,
     len: u64,
 ) -> SpliceCheck {
-    let Some(flags) = LinuxSpliceFlags::from_bits(flags) else {
-        return SpliceCheck::Errno(LINUX_EINVAL);
+    let flags = match check_splice_descriptors(flags, source, destination) {
+        Ok(flags) => flags,
+        Err(errno) => return SpliceCheck::Errno(errno),
     };
-    if !source.open || !source.permitted {
-        return SpliceCheck::Errno(LINUX_EBADF);
-    }
-    if !destination.open || !destination.permitted {
-        return SpliceCheck::Errno(LINUX_EBADF);
-    }
     if !source.pipe && !destination.pipe {
         return SpliceCheck::Errno(LINUX_EINVAL);
     }
@@ -150,6 +166,37 @@ mod tests {
 
     fn errno(e: LinuxErrno) -> SpliceCheck {
         SpliceCheck::Errno(e)
+    }
+
+    /// The descriptor rules decide only flags and EBADF, whatever the ends
+    /// are, and agree with `check_splice_ends` on every input they decide:
+    /// a venue that cannot see what an end is answers these and nothing
+    /// else.
+    #[test]
+    fn splice_descriptor_rules_are_the_prefix_of_the_end_rules() {
+        let ends = [SpliceEnd::CLOSED, WRONG_MODE, READ_END, FILE, NO_SPLICE_OPS];
+        for flags in [0, 0x10, 2] {
+            for source in ends {
+                for destination in ends {
+                    match check_splice_descriptors(flags, source, destination) {
+                        Err(e) => {
+                            assert_eq!(check_splice_ends(flags, source, destination, 4), errno(e));
+                        }
+                        Ok(_) => assert!(source.permitted && destination.permitted),
+                    }
+                }
+            }
+        }
+        // Two non-pipe ends pass the prefix: their verdict is not its own.
+        assert!(check_splice_descriptors(0, FILE, FILE).is_ok());
+        assert_eq!(
+            check_splice_descriptors(0x10, SpliceEnd::CLOSED, FILE),
+            Err(LINUX_EINVAL)
+        );
+        assert_eq!(
+            check_splice_descriptors(0, FILE, WRONG_MODE),
+            Err(LINUX_EBADF)
+        );
     }
 
     /// Each rule outranks every rule after it: the input of row N breaks
