@@ -1,7 +1,8 @@
 //! Level 0 `SoftCpu` execution engine and executable code-buffer management.
 
 use carrick_softmmu::block_cache::{
-    BlockCache, BlockLink, CodeBytes, ResidencyBudget, ResidencyCensus, ResidentBlocks,
+    BlockCache, BlockLink, ChainSlot, ChainSlots, CodeBytes, ResidencyBudget, ResidencyCensus,
+    ResidentBlocks,
 };
 use carrick_softmmu::{ExtentTable, InventoryTerminal, SoftRequester, SoftSeatError};
 use iced_x86::{Instruction, Mnemonic};
@@ -15,7 +16,7 @@ use crate::context::{
 };
 use crate::cpuid::CpuidAuthority;
 use crate::decode::SensitiveOp;
-use crate::emit::{EmitError, emit_block};
+use crate::emit::{ChainEmit, EmitError, emit_block_chained};
 use crate::mmu::{
     SoftAccessKind, SoftMmuMemory, is_canonical_va, read_guest_bytes, write_guest_bytes,
 };
@@ -81,7 +82,42 @@ struct CachedBlock {
     /// is validated on entry like any cached block.
     successors: [core::cell::Cell<(BlockKey, BlockLink)>; 2],
     next_successor: core::cell::Cell<bool>,
+    /// In-JIT chaining (#3863). `chain` is `Some` when the block was emitted
+    /// with a chained-entry prologue and chain tails: then `own` are the
+    /// link words its exits jump through, and `incoming` the link words that
+    /// were pointed at its entry. Both are given back when the block dies,
+    /// before its code is.
+    chain: Option<BlockChain>,
 }
+
+struct BlockChain {
+    slots: std::sync::Arc<ChainSlots>,
+    own: Vec<ChainSlot>,
+    incoming: core::cell::RefCell<Vec<ChainSlot>>,
+    entry: u64,
+}
+
+impl Drop for BlockChain {
+    fn drop(&mut self) {
+        // No link word may name this block's code once it is gone.
+        for &slot in self.incoming.get_mut().iter() {
+            self.slots.unlink_if(slot, self.entry);
+        }
+        for &slot in &self.own {
+            self.slots.release(slot);
+        }
+    }
+}
+
+/// Link words per soft x86 CPU: two chained exits for every resident block.
+const CHAIN_SLOTS: u32 = 2 * 16 * 1024;
+
+/// Everything a link's validity depends on (#3863): the domain's code epoch,
+/// this CPU's TLB flush count, its TLB tag bits (CPL, SMAP, AC) and the
+/// block limits (they are part of a block's key). Links made under one value
+/// are dropped under any other. CR3 is not here: the dispatcher validates a
+/// block through the TLB, so a root change counts when it flushes.
+type ChainGeneration = (u64, u64, u64, usize, usize);
 
 impl CachedBlock {
     #[inline(always)]
@@ -134,6 +170,19 @@ pub struct SoftCpu {
     cflow_resolutions: u64,
     last_exit_plain: bool,
     gateway_ready: bool,
+    /// In-JIT chaining (#3863): the link words, the ones linked since the
+    /// last unlink-all, and the generation they were linked under.
+    chain_slots: std::sync::Arc<ChainSlots>,
+    chain_linked: Vec<ChainSlot>,
+    chain_generation: Option<ChainGeneration>,
+    jit_chaining: bool,
+    /// The link word the last launch left through and whether that launch
+    /// ran with native SIMD state loaded.
+    chain_site: Option<(ChainSlot, bool)>,
+    chained_blocks: u64,
+    chained_total: u64,
+    dispatches: u64,
+    chain_unlinks: u64,
     pub max_block_insns: usize,
     pub max_block_span: usize,
 }
@@ -336,6 +385,14 @@ impl SoftCpu {
         ctx.lzcnt = cpuid.cpuid(0x8000_0001, 0).ecx & (1 << 5) != 0;
         ctx.bmi1 = cpuid.cpuid(7, 0).ebx & (1 << 3) != 0;
         ctx.lapic.set_apic_id(cpuid.apic_id());
+        let chain_slots = std::sync::Arc::new(ChainSlots::new(
+            if ctx.exit_trampoline() == 0 {
+                0
+            } else {
+                CHAIN_SLOTS
+            },
+            ctx.exit_trampoline(),
+        ));
         Ok(Self {
             ctx: Box::new(ctx),
             #[cfg(test)]
@@ -353,6 +410,15 @@ impl SoftCpu {
             cflow_resolutions: 0,
             last_exit_plain: false,
             gateway_ready: false,
+            chain_slots,
+            chain_linked: Vec::new(),
+            chain_generation: None,
+            jit_chaining: true,
+            chain_site: None,
+            chained_blocks: 0,
+            chained_total: 0,
+            dispatches: 0,
+            chain_unlinks: 0,
             max_block_insns: 64,
             max_block_span: 4096,
         })
@@ -488,6 +554,65 @@ impl SoftCpu {
         self.chain_pred = BlockLink::NONE;
     }
 
+    /// Chain blocks inside translated code (the default, #3863), or return
+    /// to the dispatcher on every block edge. Turning it off unlinks every
+    /// link; blocks translated meanwhile carry no chained exits.
+    pub fn set_jit_chaining(&mut self, enabled: bool) {
+        self.jit_chaining = enabled;
+        self.chain_site = None;
+        self.unlink_all_chains();
+    }
+
+    /// Block entries made by the dispatcher (the slow path). A launch that
+    /// chains inside translated code enters once and runs several blocks.
+    #[must_use]
+    pub fn dispatch_count(&self) -> u64 {
+        self.dispatches
+    }
+
+    /// Blocks entered from another block inside translated code, through a
+    /// link word, without the dispatcher (#3863).
+    #[must_use]
+    pub fn chained_block_count(&self) -> u64 {
+        self.chained_total
+    }
+
+    /// Times every in-JIT link was dropped because the chain generation
+    /// moved (a code write, a TLB flush, a mode or root change).
+    #[must_use]
+    pub fn chain_unlink_count(&self) -> u64 {
+        self.chain_unlinks
+    }
+
+    /// Link words that currently name a successor's entry.
+    #[must_use]
+    pub fn chain_link_count(&self) -> usize {
+        let exit = self.chain_slots.unlinked_value();
+        let mut linked: Vec<_> = self
+            .chain_linked
+            .iter()
+            .filter(|&&slot| self.chain_slots.target(slot).is_some_and(|t| t != exit))
+            .collect();
+        linked.sort_by_key(|slot| self.chain_slots.word_address(**slot));
+        linked.dedup();
+        linked.len()
+    }
+
+    /// Blocks the last dispatcher entry ran beyond its first, chained inside
+    /// translated code. Reading it clears it.
+    pub(crate) fn take_chained_blocks(&mut self) -> u64 {
+        core::mem::take(&mut self.chained_blocks)
+    }
+
+    fn unlink_all_chains(&mut self) {
+        if !self.chain_linked.is_empty() {
+            self.chain_unlinks += 1;
+        }
+        for slot in self.chain_linked.drain(..) {
+            self.chain_slots.unlink(slot);
+        }
+    }
+
     /// Whether the last block ended in plain control flow (a fallthrough or
     /// a resolved branch) rather than a sensitive instruction, a syscall, a
     /// restart or a fault. Only such a block may be followed without the
@@ -549,8 +674,9 @@ impl SoftCpu {
     pub(crate) unsafe fn step_block_in_run_polled<M: SoftMmuMemory>(
         &mut self,
         mem: &mut M,
+        fuel: u64,
     ) -> Result<SoftCpuExit, EmitError> {
-        unsafe { self.step_block_in_run_inner(mem, false) }
+        unsafe { self.step_block_in_run_inner(mem, false, fuel) }
     }
 
     /// One block on a running CPU. Block entry is the invalidation safe
@@ -563,14 +689,18 @@ impl SoftCpu {
         &mut self,
         mem: &mut M,
     ) -> Result<SoftCpuExit, EmitError> {
-        unsafe { self.step_block_in_run_inner(mem, true) }
+        unsafe { self.step_block_in_run_inner(mem, true, 1) }
     }
 
     unsafe fn step_block_in_run_inner<M: SoftMmuMemory>(
         &mut self,
         mem: &mut M,
         poll_timer: bool,
+        fuel: u64,
     ) -> Result<SoftCpuExit, EmitError> {
+        self.dispatches += 1;
+        self.chained_blocks = 0;
+        let chain_site = self.chain_site.take();
         self.last_exit_plain = false;
         let pred = core::mem::replace(&mut self.chain_pred, BlockLink::NONE);
         self.ctx.pending_exception = None;
@@ -628,6 +758,29 @@ impl SoftCpu {
         // TLB. Retirement/shootdown invalidates that TLB; writes/clears bump the
         // domain's code_epoch. No guest pointer or mapping authority is cached here.
         let domain_code_epoch = self.ctx.seat.code_epoch();
+        // The in-JIT links' generation check (#3863). The dispatcher is the
+        // only place links are made, and it validates the block it links to
+        // below, under this generation. Whatever that validation reads is in
+        // the generation, so a link made under it holds until it moves; when
+        // it has moved, every link goes before any translated code runs.
+        let chainable = self.jit_chaining && !limits.2 && domain_code_epoch != 0;
+        let generation = (
+            domain_code_epoch,
+            self.ctx.tlb.flush_generation(),
+            self.ctx.tlb_tag_bits,
+            max_i,
+            max_s,
+        );
+        let same_generation = self.chain_generation == Some(generation);
+        if !same_generation || !chainable {
+            self.unlink_all_chains();
+            self.chain_generation = Some(generation);
+        }
+        // An exit taken under another generation is not linked: its block
+        // may belong to other limits or another mode. It links the next
+        // time it is taken.
+        let chain_site =
+            chain_site.filter(|_| chainable && same_generation && self.chain_next_rip == rip);
         let key = (rip, limits);
         let key_hash = ((rip.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
         // A predecessor that flowed here by plain control flow names its
@@ -696,7 +849,26 @@ impl SoftCpu {
                         ));
                     }
                 };
-                let emitted = emit_block(&plan)?;
+                self.preparations += 1;
+                let prepared = self.ctx.prepare_block(&plan)?;
+                // A block prepared again on every entry has no fixed
+                // instruction table for a chained entry to publish.
+                let mut chain_emit = (chainable && !prepared.has_deferred_avx).then(|| ChainEmit {
+                    insns_ptr: prepared.insns.as_ptr() as u64,
+                    insns_len: prepared.insns.len() as u64,
+                    slots: &self.chain_slots,
+                    allocated: Vec::new(),
+                });
+                let emitted = emit_block_chained(&plan, chain_emit.as_mut());
+                // The link words belong to the block from here: an early
+                // return gives them back.
+                let mut chain = chain_emit.map(|emit| BlockChain {
+                    slots: std::sync::Arc::clone(&self.chain_slots),
+                    own: emit.allocated,
+                    incoming: core::cell::RefCell::new(Vec::new()),
+                    entry: 0,
+                });
+                let emitted = emitted?;
                 self.emissions += 1;
                 if emitted.code.len() > DEFAULT_JIT_CAPACITY {
                     return Err(EmitError::EncodeFailed {
@@ -704,8 +876,6 @@ impl SoftCpu {
                         detail: "translated block exceeds JIT buffer capacity".to_string(),
                     });
                 }
-                self.preparations += 1;
-                let prepared = self.ctx.prepare_block(&plan)?;
                 let code = self.arena.publish(&emitted.code).map_err(|refused| {
                     EmitError::EncodeFailed {
                         va: rip,
@@ -713,6 +883,9 @@ impl SoftCpu {
                     }
                 })?;
                 let entry = crate::mmu::HostVa::new(code.entry() as usize);
+                if let Some(chain) = chain.as_mut() {
+                    chain.entry = entry.raw() as u64;
+                }
                 let bytes = CodeBytes::new(code.slot_bytes());
                 this_link = self.blocks.insert_link(
                     key,
@@ -727,6 +900,7 @@ impl SoftCpu {
                         validated_epoch: core::cell::Cell::new(domain_code_epoch),
                         successors: Default::default(),
                         next_successor: core::cell::Cell::new(false),
+                        chain,
                     },
                     bytes,
                 );
@@ -745,16 +919,25 @@ impl SoftCpu {
         if !was_linked && let Some(from) = self.blocks.peek_linked(pred) {
             from.record_successor(key, this_link);
         }
+        // Link the exit the last launch left through to this block: it was
+        // validated above under the current generation. Only a block with a
+        // chained entry can be a target, and only from a launch with the
+        // same native SIMD state (the gateway loads XMM once per launch).
+        if let Some((slot, simd)) = chain_site
+            && let Some(chain) = block.chain.as_ref()
+            && block.prepared.uses_native_simd == simd
+            && let Some(newly) = self.chain_slots.link(slot, chain.entry)
+        {
+            if newly {
+                self.chain_linked.push(slot);
+            }
+            let mut incoming = chain.incoming.borrow_mut();
+            if !incoming.contains(&slot) {
+                incoming.push(slot);
+            }
+        }
         let single_step = self.ctx.rflags & (1 << 8) != 0;
         let had_sti_shadow = self.ctx.interrupt_shadow;
-        let block_exit = &block.plan.exit;
-        let is_iret = matches!(
-            block_exit,
-            BlockExit::Sensitive {
-                op: SensitiveOp::Iretq,
-                ..
-            }
-        );
         let deferred;
         let prepared = if block.prepared.has_deferred_avx && !translated {
             self.preparations += 1;
@@ -763,13 +946,54 @@ impl SoftCpu {
         } else {
             &block.prepared
         };
-        let result = Engine {
+        let launch_simd = prepared.uses_native_simd;
+        // Fuel above one lets translated code follow links: only where the
+        // links are valid (`chainable`) and the block has chained exits.
+        let fuel = if chainable && block.chain.is_some() {
+            fuel
+        } else {
+            1
+        };
+        self.ctx.arm_chain(fuel, domain_code_epoch);
+        let mut engine = Engine {
             ctx: &mut self.ctx,
             cpuid: &*self.cpuid,
             last_exit_plain: &mut self.last_exit_plain,
             cflow_resolutions: &mut self.cflow_resolutions,
-        }
-        .execute_block_at(&block.plan, prepared, mem, block.entry)?;
+        };
+        let launched = engine.launch_block_at(&block.plan, prepared, mem, block.entry);
+        // Chained blocks are counted before anything reads a counter.
+        let (chained, left_through) = engine.ctx.finish_chain();
+        self.chained_blocks = chained;
+        self.chained_total += chained;
+        let raw_exit = match launched? {
+            Launched::Left(raw_exit) => raw_exit,
+            Launched::Refused(exit) => return Ok(exit),
+        };
+        // The exit belongs to the last block the launch ran: the one whose
+        // chained entry stored its start, when the launch followed a link.
+        let last = if chained == 0 {
+            block
+        } else {
+            let last_key = (engine.ctx.block_start_va, limits);
+            let last_hash = ((last_key.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
+            let Some((link, last)) = self.blocks.get_hashed_link(&last_key, last_hash) else {
+                return Err(EmitError::EncodeFailed {
+                    va: last_key.0,
+                    detail: "chained block is not resident".to_string(),
+                });
+            };
+            this_link = link;
+            last
+        };
+        let is_iret = matches!(
+            last.plan.exit,
+            BlockExit::Sensitive {
+                op: SensitiveOp::Iretq,
+                ..
+            }
+        );
+        let result = engine.conclude_block(&last.plan, raw_exit, chained != 0, mem)?;
         if had_sti_shadow {
             self.ctx.interrupt_shadow = false;
         }
@@ -787,6 +1011,11 @@ impl SoftCpu {
         if self.last_exit_plain {
             self.chain_pred = this_link;
             self.chain_next_rip = self.ctx.rip;
+            if raw_exit == EXIT_REASON_CONTINUE {
+                self.chain_site = left_through
+                    .and_then(|word| self.chain_slots.slot_at(word))
+                    .map(|slot| (slot, launch_simd));
+            }
         }
         Ok(result)
     }
@@ -798,7 +1027,7 @@ impl SoftCpu {
         planned: &PlannedBlock,
         mem: &mut M,
     ) -> Result<SoftCpuExit, EmitError> {
-        let emitted = emit_block(planned)?;
+        let emitted = emit_block_chained(planned, None)?;
         let entry = self
             .jit
             .publish(&emitted.code)
@@ -809,13 +1038,28 @@ impl SoftCpu {
         crate::context::prepare_gateway(planned.start)?;
         self.preparations += 1;
         let prepared = self.ctx.prepare_block(planned)?;
-        self.engine().execute_block_at(
+        self.ctx.arm_chain(1, 0);
+        let mut engine = self.engine();
+        let launched = engine.launch_block_at(
             planned,
             &prepared,
             mem,
             crate::mmu::HostVa::new(entry as usize),
-        )
+        );
+        let _ = engine.ctx.finish_chain();
+        match launched? {
+            Launched::Left(raw_exit) => engine.conclude_block(planned, raw_exit, false, mem),
+            Launched::Refused(exit) => Ok(exit),
+        }
     }
+}
+
+/// What [`Engine::launch_block_at`] did.
+enum Launched {
+    /// Translated code ran and left with this raw exit reason.
+    Left(u64),
+    /// The first block was refused before entry (`CR0.EM`/`CR0.TS`).
+    Refused(SoftCpuExit),
 }
 
 /// One block's execution over the CPU's architectural state, apart from its
@@ -837,31 +1081,50 @@ impl Engine<'_> {
         Ok(SoftCpuExit::Exception(exc))
     }
 
-    fn execute_block_at<M: SoftMmuMemory>(
+    /// Enter translated code at `planned`'s entry. It returns when a block
+    /// of the launch (this one, or one it chained to) leaves.
+    fn launch_block_at<M: SoftMmuMemory>(
         &mut self,
         planned: &PlannedBlock,
         prepared: &crate::context::PreparedBlock,
         mem: &mut M,
         exec_addr: crate::mmu::HostVa,
-    ) -> Result<SoftCpuExit, EmitError> {
+    ) -> Result<Launched, EmitError> {
         if (self.ctx.cr0 & 0xc) != 0
             && prepared.first_is_legacy_xmm
             && let Some(first) = planned.insns.first()
         {
             if (self.ctx.cr0 & (1 << 2)) != 0 {
-                return self.raise(X86Exception::invalid_opcode(first.va));
+                return self
+                    .raise(X86Exception::invalid_opcode(first.va))
+                    .map(Launched::Refused);
             }
             if (self.ctx.cr0 & (1 << 3)) != 0 {
-                return self.raise(X86Exception::device_not_available(first.va));
+                return self
+                    .raise(X86Exception::device_not_available(first.va))
+                    .map(Launched::Refused);
             }
         }
         // SAFETY: entry belongs to an RX buffer owned by this CPU for this call
-        // and `prepared.insns` outlives the call.
-        let raw_exit = unsafe {
+        // and `prepared.insns` outlives the call. Every block a chain reaches
+        // is resident for the whole call (nothing can reach the cache) and
+        // publishes its own instruction table on entry.
+        unsafe {
             self.ctx
                 .execute(mem, exec_addr.raw() as u64, planned, prepared)
-        }?;
+        }
+        .map(Launched::Left)
+    }
 
+    /// Resolve the exit of `planned`, the last block the launch ran.
+    /// `chained` says the launch reached it through a link.
+    fn conclude_block<M: SoftMmuMemory>(
+        &mut self,
+        planned: &PlannedBlock,
+        raw_exit: u64,
+        chained: bool,
+        mem: &mut M,
+    ) -> Result<SoftCpuExit, EmitError> {
         self.ctx.fxsave.0[28..32].copy_from_slice(&GUEST_MXCSR_MASK.to_le_bytes());
         self.ctx.sync_tlb_tag_bits();
         if let Some(exc) = self.ctx.pending_exception.take() {
@@ -873,7 +1136,10 @@ impl Engine<'_> {
                 next_rip: self.ctx.rip,
             }),
             EXIT_REASON_CONTINUE => {
-                if let BlockExit::Continue { target } = planned.exit {
+                // Every exit that reports plain control flow stored its RIP.
+                // (A fallthrough's is restated for a block that was not
+                // reached through a link, as before chaining.)
+                if !chained && let BlockExit::Continue { target } = planned.exit {
                     self.ctx.rip = target;
                 }
                 *self.last_exit_plain = true;

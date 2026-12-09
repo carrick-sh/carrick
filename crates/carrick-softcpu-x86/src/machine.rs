@@ -374,17 +374,28 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
         let (last_rip, exit) = loop {
             let ctx = self.machine.cpu.context();
             let (rip, cpl_before) = (ctx.rip, ctx.cpl);
+            // Translated code may follow links for as many blocks as the
+            // launch has left, and never past the next TSC fold (#3863): it
+            // counts them in its fuel and leaves when the fuel is spent.
+            let fuel = budget
+                .saturating_sub(blocks)
+                .min(publish_at.saturating_sub(retired_total))
+                .max(1);
             // SAFETY: `RunningMachine::drop` parks the seat on every exit or unwind,
             // and `handle_cpu_exit` parks before blocking in `HLT`.
             let exit = unsafe {
                 self.machine
                     .cpu
-                    .step_block_in_run_polled(&mut self.machine.mem)
+                    .step_block_in_run_polled(&mut self.machine.mem, fuel)
             };
-            blocks += 1;
-            retired_total += 1;
-            // Before the successor runs: its counter reads include this block.
+            // The blocks this entry ran: its first, and those it chained to
+            // inside translated code, which the CPU already added to the
+            // vCPU's retired total (before any counter read of the launch).
+            let chained = self.machine.cpu.take_chained_blocks();
+            blocks += 1 + chained;
             let msrs = self.machine.cpu.context().msrs();
+            retired_total = msrs.retired_blocks() + 1;
+            // Before the successor runs: its counter reads include this block.
             msrs.set_retired_blocks(retired_total);
             if retired_total >= publish_at {
                 msrs.publish_blocks();
@@ -393,19 +404,36 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
             if cpl_before == 3 {
                 // A block ending in a syscall, software interrupt or fault also
                 // consumes the budget. Kernel execution and user returns cannot reload it.
-                self.machine.cpu.context_mut().lapic.account_user_block();
+                // Chained blocks run at the launch's privilege level.
+                self.machine
+                    .cpu
+                    .context_mut()
+                    .lapic
+                    .account_user_blocks(1 + chained);
             }
             let exit = exit?;
             let ctx = self.machine.cpu.context();
+            // The start of the last block that ran.
+            let last = if chained == 0 {
+                rip
+            } else {
+                ctx.block_start_va
+            };
+            // Clear, then look: a kick or a latched interrupt that lands
+            // after this store leaves the attention word set, and the next
+            // chained edge returns here. One that landed before it is seen
+            // by the look below. (A word left set from before the launch
+            // costs its first entry one refused edge, then is cleared here.)
+            ctx.lapic.node_ref().clear_attention();
             let follow = blocks < budget
                 && matches!(exit, SoftCpuExit::Continue { .. })
                 && self.machine.cpu.last_exit_plain()
                 && !interrupt_recognizable(ctx)
                 && !host_kicked();
             if !follow {
-                break (rip, exit);
+                break (last, exit);
             }
-            retired(rip, ctx.rip);
+            retired(last, ctx.rip);
         };
         Ok(ChainedLaunch {
             blocks,
