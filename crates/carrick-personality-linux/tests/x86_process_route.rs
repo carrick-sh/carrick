@@ -338,3 +338,37 @@ fn x86_sysv_ipc_routes_to_ring_and_zeroes_abi_padding_bytes() {
     ));
     assert_eq!(&sem_env.buf[28..32], &[0, 0, 0, 0]);
 }
+
+/// x86-64 `splice` (275) and `tee` (276) decode to the canonical ordinals
+/// the shared router gives to the ring's transfer family, with all six
+/// argument words intact (#1790).
+#[test]
+fn x86_splice_and_tee_decode_to_the_ring_transfer_family() {
+    use carrick_personality_linux::crossing::nr;
+    use carrick_personality_linux::dispatch::route_x86;
+    // Distinct words with high bits set: a truncated, sign-extended or
+    // reordered argument shows.
+    let args = [
+        0x8000_0000_0000_0003,
+        0x9111_2222_3333_4444,
+        0xa000_0000_0000_0005,
+        0xb555_6666_7777_8888,
+        0xc000_0000_0001_0000,
+        0xd000_0000_0000_0002,
+    ];
+    for (native, canonical) in [(275, nr::SPLICE), (276, nr::TEE)] {
+        let call = decode_x86_64(native, args, 0x7000);
+        assert_eq!(call.canonical, canonical, "native {native}");
+        assert_eq!(call.args, args, "native {native}");
+        assert_eq!(call.native.raw(), native);
+        assert_eq!(route_x86(call.canonical.raw(), u64::MAX), Family::Write);
+        assert_eq!(route_aarch64(call.canonical.raw(), u64::MAX), Family::Write);
+    }
+    // vmsplice is not served: it keeps its unported route on both ISAs.
+    let vmsplice = decode_x86_64(278, args, 0x7000);
+    assert_eq!(vmsplice.canonical, nr::VMSPLICE);
+    assert_eq!(
+        route_x86(vmsplice.canonical.raw(), u64::MAX),
+        Family::Unported
+    );
+}

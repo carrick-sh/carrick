@@ -10687,6 +10687,85 @@ mod tests {
         );
     }
 
+    /// The x86 CPL0 process owner of one born-in-zone task.
+    struct X86PollProcess<'a> {
+        task: &'a CurrentTask,
+        binding: carrick_el1_abi::ExecutionBinding,
+        handoff:
+            Option<carrick_el1_abi::EntryHandoffReceipt<carrick_sched_core::ParkedContextWords>>,
+    }
+    impl
+        carrick_personality_linux::lifecycle::ProcessNative<
+            '_,
+            carrick_sched_core::ParkedContextWords,
+        > for X86PollProcess<'_>
+    {
+        fn is_root_process(&self) -> bool {
+            true
+        }
+        fn binding(&self) -> carrick_el1_abi::ExecutionBinding {
+            self.binding
+        }
+        fn complete_copyout(
+            &mut self,
+            address: carrick_guest_arch::UserVa,
+            bytes: Vec<u8>,
+            result: carrick_personality_linux::abi::entry::SyscallResult,
+        ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            let mut copy = crate::file::ValidatedCopy {
+                task: self.task,
+                validator: &crate::file::HardwareValidator,
+            };
+            let result = if crate::file::UserCopy::copy_out(&mut copy, address.raw(), &bytes) {
+                result
+            } else {
+                carrick_personality_linux::abi::entry::SyscallResult::new(
+                    carrick_syscall_abi::LINUX_EFAULT.guest_retval(),
+                )
+            };
+            carrick_personality_linux::lifecycle::LifecycleOutcome::Returned {
+                result,
+                work: false,
+            }
+        }
+        fn take_handoff_receipt(
+            &mut self,
+        ) -> Option<carrick_el1_abi::EntryHandoffReceipt<carrick_sched_core::ParkedContextWords>>
+        {
+            self.handoff.take()
+        }
+        fn store_handoff_receipt(
+            &mut self,
+            receipt: carrick_el1_abi::EntryHandoffReceipt<carrick_sched_core::ParkedContextWords>,
+        ) {
+            self.handoff = Some(receipt);
+        }
+        fn wait_guest_copy(
+            &mut self,
+            _: carrick_core::user_copy::GuestCopyRequest,
+        ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            panic!("unexpected copy wait")
+        }
+        fn fork(
+            &mut self,
+            _: carrick_personality_linux::lifecycle::ProcessForkChildTid,
+        ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            panic!("unexpected fork")
+        }
+        fn wait4(
+            &mut self,
+            _: carrick_personality_linux::lifecycle::ProcessWaitPid,
+            _: carrick_guest_arch::UserVa,
+            _: carrick_personality_linux::lifecycle::LinuxWaitOptions,
+            _: carrick_guest_arch::UserVa,
+        ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            panic!("unexpected wait4")
+        }
+        fn exit_group(&mut self, _: u8) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
+            panic!("unexpected exit_group")
+        }
+    }
+
     #[test]
     fn x86_cpl0_zone_poll_parks_until_last_writer_closes() {
         for (native, timeout) in [
@@ -10775,91 +10854,6 @@ mod tests {
             w.map.publish_owned(w.a_tid, parent_table.to_raw()).unwrap();
             w.map.publish_owned(202, child_table.to_raw()).unwrap();
 
-            struct X86PollProcess<'a> {
-                task: &'a CurrentTask,
-                binding: carrick_el1_abi::ExecutionBinding,
-                handoff: Option<
-                    carrick_el1_abi::EntryHandoffReceipt<carrick_sched_core::ParkedContextWords>,
-                >,
-            }
-            impl
-                carrick_personality_linux::lifecycle::ProcessNative<
-                    '_,
-                    carrick_sched_core::ParkedContextWords,
-                > for X86PollProcess<'_>
-            {
-                fn is_root_process(&self) -> bool {
-                    true
-                }
-                fn binding(&self) -> carrick_el1_abi::ExecutionBinding {
-                    self.binding
-                }
-                fn complete_copyout(
-                    &mut self,
-                    address: carrick_guest_arch::UserVa,
-                    bytes: Vec<u8>,
-                    result: carrick_personality_linux::abi::entry::SyscallResult,
-                ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
-                    let mut copy = crate::file::ValidatedCopy {
-                        task: self.task,
-                        validator: &crate::file::HardwareValidator,
-                    };
-                    let result =
-                        if crate::file::UserCopy::copy_out(&mut copy, address.raw(), &bytes) {
-                            result
-                        } else {
-                            carrick_personality_linux::abi::entry::SyscallResult::new(
-                                carrick_syscall_abi::LINUX_EFAULT.guest_retval(),
-                            )
-                        };
-                    carrick_personality_linux::lifecycle::LifecycleOutcome::Returned {
-                        result,
-                        work: false,
-                    }
-                }
-                fn take_handoff_receipt(
-                    &mut self,
-                ) -> Option<
-                    carrick_el1_abi::EntryHandoffReceipt<carrick_sched_core::ParkedContextWords>,
-                > {
-                    self.handoff.take()
-                }
-                fn store_handoff_receipt(
-                    &mut self,
-                    receipt: carrick_el1_abi::EntryHandoffReceipt<
-                        carrick_sched_core::ParkedContextWords,
-                    >,
-                ) {
-                    self.handoff = Some(receipt);
-                }
-                fn wait_guest_copy(
-                    &mut self,
-                    _: carrick_core::user_copy::GuestCopyRequest,
-                ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
-                    panic!("unexpected copy wait")
-                }
-                fn fork(
-                    &mut self,
-                    _: carrick_personality_linux::lifecycle::ProcessForkChildTid,
-                ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
-                    panic!("unexpected fork")
-                }
-                fn wait4(
-                    &mut self,
-                    _: carrick_personality_linux::lifecycle::ProcessWaitPid,
-                    _: carrick_guest_arch::UserVa,
-                    _: carrick_personality_linux::lifecycle::LinuxWaitOptions,
-                    _: carrick_guest_arch::UserVa,
-                ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
-                    panic!("unexpected wait4")
-                }
-                fn exit_group(
-                    &mut self,
-                    _: u8,
-                ) -> carrick_personality_linux::lifecycle::LifecycleOutcome {
-                    panic!("unexpected exit_group")
-                }
-            }
             let tables = delegated();
             let venue = IpcVenue {
                 region: *w.region,

@@ -638,6 +638,9 @@ fn admit_wait<E: IpcExecution, M: UserCopy>(
 }
 
 /// How an events buffer the ring's copy refused was settled.
+// The owned operation record travels by value between two frames of one
+// entry (208 bytes since a splice pins two ends, #1790).
+#[allow(clippy::large_enum_variant)]
 enum Output {
     /// Harvest again with this operation (its pin kept); `true` when the
     /// owner prepared the buffer, so the next copy must succeed.
