@@ -594,6 +594,14 @@ pub struct ExecutionWitness {
     /// a retired MM's arena chunks must be gone by then.
     #[serde(default)]
     pub live_memslots: u64,
+    /// Shared window slots (one mapped host-object chunk and its inode
+    /// lease each) the carrier still held when the run ended (#3176).
+    #[serde(default)]
+    pub live_window_slots: u64,
+    /// Shared window slots reclaimed during the run after their last
+    /// retained source went (#3176).
+    #[serde(default)]
+    pub reclaimed_window_slots: u64,
     /// Last refused fork admission, including quarantine at that boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_admission_refusal: Option<ForkAdmissionRefusal>,

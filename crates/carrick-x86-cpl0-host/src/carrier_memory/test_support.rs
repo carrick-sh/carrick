@@ -1967,6 +1967,70 @@ pub fn retire_child_keeps_a_shared_file_window_slot_for_the_run(_make: fn() -> M
     assert!(!fixture.memory.is_quarantined());
 }
 
+/// #3176: a window slot whose last source went is revoked only once no
+/// descriptor of any MM names it and every context that unlinked an alias
+/// of it has drained. While a live MM still aliases it, or a context still
+/// owes its shootdown, the revoke is "not now" and changes nothing; a
+/// non-window slot is refused. Then it goes: one slot, one window, and its
+/// admissions with it.
+pub fn released_window_revokes_only_once_unaliased_and_drained(_make: fn() -> MemoryTestIo) {
+    let mut fixture = RetireFixture::new(2, _make);
+    let (_file, prepared) = window_backing(0x3_0000_0000, 95);
+    let window = fixture.slot_with(prepared, &[1, 2]);
+    let private = fixture.slot(0x4_0000_0000, 96, &[1]);
+    fixture.alias(1, window, 0x4000, None);
+    fixture.owe_drain(2, window);
+    let (slots, windows) = (fixture.memory.slot_count(), fixture.memory.window_slots());
+    let owing = fixture.context(2);
+
+    // SAFETY (all calls): the fixture retains no source of the window.
+    assert!(unsafe { fixture.memory.revoke_released_window(private, |_| false) }.is_err());
+    assert_eq!(
+        unsafe { fixture.memory.revoke_released_window(window, |_| false) }.unwrap(),
+        false,
+        "MM 1 still aliases the window"
+    );
+    assert_eq!(
+        (fixture.memory.slot_count(), fixture.memory.window_slots()),
+        (slots, windows)
+    );
+    assert_eq!(fixture.alias_count(window), 1);
+
+    // MM 1's unmap settles: its alias becomes a drain debt of its context.
+    let context = fixture.context(1);
+    let key = super::key(fixture.key(1));
+    fixture
+        .memory
+        .holds
+        .unalias(window.slot, key, SlotDrain(context))
+        .unwrap();
+    fixture.memory.aliases.remove(&fixture.key(1));
+    assert_eq!(
+        unsafe {
+            fixture
+                .memory
+                .revoke_released_window(window, |context| context == owing)
+        }
+        .unwrap(),
+        false,
+        "MM 2's context still owes the shootdown of its unlinked alias"
+    );
+    assert_eq!(
+        (fixture.memory.slot_count(), fixture.memory.window_slots()),
+        (slots, windows)
+    );
+    assert_eq!(fixture.allowed(window).len(), 2);
+
+    assert!(unsafe { fixture.memory.revoke_released_window(window, |_| false) }.unwrap());
+    assert_eq!(
+        (fixture.memory.slot_count(), fixture.memory.window_slots()),
+        (slots - 1, windows - 1)
+    );
+    assert!(fixture.allowed(window).is_empty());
+    assert!(fixture.memory.record(window).is_err());
+    assert!(!fixture.memory.is_quarantined());
+}
+
 /// #1338: fork keeps a parent's shared file window leaf in the child. The
 /// guest's custody row names the window slot's GPA with `shared`, and a
 /// window page has no frame-inventory row, so selecting it as an

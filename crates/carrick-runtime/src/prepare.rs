@@ -1424,6 +1424,8 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
         fork_admission_refusal: physical.fork_admission_refusal()?,
         peak_memslots: physical.peak_memslots()?,
         live_memslots: physical.live_memslots()?,
+        live_window_slots: physical.live_window_slots()?,
+        reclaimed_window_slots: physical.reclaimed_window_slots()?,
         fork_stock_families: physical
             .fork_stock_counters()?
             .families()
