@@ -616,6 +616,22 @@ impl HostFileCall {
         }
         Self::decode(canonical, args)
     }
+    /// The map-source call a window-installing venue stages for one `mmap`:
+    /// [`HostFileCall::MapSharedAnonymous`] for `MAP_SHARED|MAP_ANONYMOUS`
+    /// (#3176), [`HostFileCall::MapPrivate`] for a file mapping, and `None`
+    /// for any other call.
+    pub fn decode_map_source(canonical: CanonicalNr, args: &[u64; 6]) -> Option<Self> {
+        if canonical == LINUX_NR_MMAP
+            && args[3] & (LINUX_MAP_ANONYMOUS | LINUX_MAP_SHARED | LINUX_MAP_PRIVATE)
+                == LINUX_MAP_SHARED | LINUX_MAP_ANONYMOUS
+        {
+            return Some(Self::MapSharedAnonymous(NativeMapKey::of(args)));
+        }
+        match Self::decode(canonical, args)? {
+            call @ Self::MapPrivate(_) => Some(call),
+            _ => None,
+        }
+    }
 
     /// Decode a canonical syscall the venue may serve. `None` for every
     /// other call, which keeps its existing in-ring or unrouted handling.
