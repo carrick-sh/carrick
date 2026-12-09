@@ -455,8 +455,8 @@ impl<'a> FsView<'a> {
 
                 let mut path = match &mut *sink {
                     // A native caller has no task view of `/proc` or `/sys`:
-                    // refuse unless the claiming mount explicitly serves the
-                    // node without a caller task (e.g. `/proc/modules`, #3834).
+                    // refuse unless the claiming mount serves the node without
+                    // a caller task (`open_needs_caller_task`, #3834).
                     super::open::OpenSink::Native(native) => {
                         if crate::vfs::may_be_synthetic_virtual_path(&resolved)
                             && self

@@ -7063,10 +7063,13 @@ fn mounted_static_x86_netlink_sockets_match_native() {
 }
 
 /// #3834: both the run root and a fork child on x86 (KVM and soft-x86) open
-/// and read `/proc/modules` as an empty read-only file, get `EAFNOSUPPORT` for
-/// known-but-unserved socket address families, `EPROTONOSUPPORT` for
-/// unsupported protocols within `AF_INET`/`AF_INET6`/`AF_NETLINK`,
-/// `ESOCKTNOSUPPORT` for `AF_NETLINK` `SOCK_STREAM`, and `EINVAL` for invalid
+/// and read kernel-wide `/proc` nodes (`/proc/modules`, `/proc/version`,
+/// `/proc/filesystems`, `/proc/cpuinfo` as x86_64) identically to ARM while
+/// task-relative `/proc/self/status` stays refused (`ENOSYS`), get
+/// `EAFNOSUPPORT` for known-but-unserved socket address families,
+/// `EPROTONOSUPPORT` for unsupported protocols within
+/// `AF_INET`/`AF_INET6`/`AF_NETLINK`, `ESOCKTNOSUPPORT` for unsupported
+/// `AF_NETLINK`/`AF_INET`/`AF_INET6` socket types, and `EINVAL` for invalid
 /// socket types/flags, while `AF_UNIX` remains an unrouted counted `ENOSYS`
 /// (#2847).
 #[test]
@@ -7096,12 +7099,24 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
         "guest exited {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         guest.status.code()
     );
+    let version = format!(
+        "Linux version {} (carrick@bootstrap) (rustc) {}\n",
+        carrick_abi::CARRICK_KERNEL_RELEASE,
+        carrick_abi::CARRICK_KERNEL_VERSION,
+    );
+    let version_escaped = version.replace('\n', "\\n");
+    let filesystems = "nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\toverlay\n";
+    let filesystems_escaped = filesystems.replace('\n', "\\n").replace('\t', "\\t");
     let mut expected = String::new();
     for who in ["root", "child"] {
         expected.push_str(&format!(
-            "{who}.proc_modules.open_read fd 0\n\
+            "{who}.proc_modules fd 0 \n\
              {who}.proc_modules.wronly -13\n\
              {who}.proc_modules.dir -20\n\
+             {who}.proc_version fd {} {version_escaped}\n\
+             {who}.proc_filesystems fd {} {filesystems_escaped}\n\
+             {who}.proc_cpuinfo fd x86=1\n\
+             {who}.proc_self_status -38\n\
              {who}.sock.unspec -97\n\
              {who}.sock.rds -97\n\
              {who}.sock.can -97\n\
@@ -7121,9 +7136,15 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
              {who}.sock.inet6_stream_udp -93\n\
              {who}.sock.netlink_bad_proto -93\n\
              {who}.sock.netlink_stream -94\n\
+             {who}.sock.netlink_seqpacket -94\n\
+             {who}.sock.netlink_rdm -94\n\
+             {who}.sock.inet_rdm -94\n\
+             {who}.sock.inet6_rdm -94\n\
              {who}.sock.inet_sctp fd\n\
              {who}.sock.netlink_route fd\n\
-             {who}.sock.unix -38\n"
+             {who}.sock.unix -38\n",
+            version.len(),
+            filesystems.len(),
         ));
     }
     assert_eq!(stdout, expected, "guest stderr:\n{stderr}");
@@ -7154,12 +7175,13 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
             acc
         });
     // Only the two explicit AF_UNIX `socket(2)` calls (x86 nr 41, once in root
-    // and once in child) may be counted ENOSYS; zero `open`/`openat` (2/257)
-    // refusals and zero refusals on any EAFNOSUPPORT/EPROTONOSUPPORT/EINVAL
-    // socket call.
+    // and once in child) and the two explicit `/proc/self/status` `openat(2)`
+    // calls (x86 nr 257) may be counted ENOSYS; zero refusals on kernel-wide
+    // `/proc` reads and zero refusals on any EAFNOSUPPORT/EPROTONOSUPPORT/
+    // ESOCKTNOSUPPORT/EINVAL socket call.
     assert_eq!(
         refused_by_nr,
-        std::collections::BTreeMap::from([(41_u64, 2_u64)]),
+        std::collections::BTreeMap::from([(41_u64, 2_u64), (257_u64, 2_u64)]),
         "unexpected ENOSYS refusals on open/openat/socket: {refused_by_nr:?}"
     );
 }
