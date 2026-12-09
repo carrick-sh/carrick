@@ -116,7 +116,7 @@ impl SocketCall {
 
     /// Decode a canonical syscall of the family. `None` for every other
     /// call, and for a `socket` of an owned-but-unrouted domain
-    /// ([`Self::UNROUTED_OWNED_DOMAINS`]). Known-but-unserved and invalid
+    /// (`AF_UNIX`, `AF_PACKET`). Known-but-unserved and invalid
     /// address families are decoded here so staging answers `EAFNOSUPPORT`
     /// (after validating `type` for `EINVAL`) on both ISAs (#3834).
     pub fn decode(canonical: CanonicalNr, args: &[u64; 6]) -> Option<Self> {

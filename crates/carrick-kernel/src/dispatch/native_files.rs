@@ -6631,7 +6631,7 @@ mod tests {
             HostFileOp::Openat,
             FDCWD,
             [0; 4],
-            b"/proc/filesystems",
+            b"/proc/self/status",
             0,
         );
         assert_eq!(
@@ -7452,59 +7452,170 @@ mod tests {
         );
     }
 
-    /// #3834: `/proc/modules` is a fixed empty kernel-wide blob that reads
-    /// nothing from the caller's task, so a native caller (x86 root/child or
-    /// ARM fork child) opens and reads it through the host-file venue the same
-    /// way a host task does, while task-relative `/proc/self/status` remains
-    /// refused before any side effect.
+    /// #3834: `OpenSink::Native` serves every `/proc` node that
+    /// `ProcVfs::open_needs_caller_task` classifies as not task-relative
+    /// (with no per-name allow-list), so `/proc/modules`, `/proc/version`,
+    /// `/proc/filesystems`, `/proc/cpuinfo` (respecting `reported_arch()`),
+    /// and kernel-wide `/proc/sys/...` leaves open and read identically to a
+    /// host task, while task- and namespace-relative subtrees (`/proc`,
+    /// `/proc/self/status`, `/proc/1/status`, `/proc/net/tcp`,
+    /// `/proc/sysvipc/shm`, `/proc/sys/kernel/hostname`) stay refused.
     #[test]
     fn native_open_and_read_proc_modules_matches_host_task_and_refuses_proc_self() {
-        let fixture = writable_fixture(Upper::Memory);
-        let authority = authority_of(&fixture.dispatcher);
-        let fd = fixture.venue_open(&authority, b"/proc/modules", carrick_abi::LINUX_O_RDONLY, 0);
-        assert!(fd >= 0, "native open /proc/modules must succeed: {fd}");
-        let (read, bytes) = fixture.result(
-            None,
-            record(
-                fixture.table,
-                HostFileOp::Read,
-                fd as i32,
-                [0; 4],
-                &[],
-                4096,
-            ),
-        );
-        assert_eq!(read, 0, "/proc/modules must read EOF (0 bytes)");
-        assert!(bytes.is_empty());
-        assert_eq!(
-            fixture.venue_open(&authority, b"/proc/modules", carrick_abi::LINUX_O_WRONLY, 0),
-            carrick_abi::LINUX_EACCES.guest_retval(),
-            "/proc/modules stays read-only"
-        );
-        assert_eq!(
-            fixture.venue_open(
-                &authority,
-                b"/proc/modules",
-                carrick_abi::LINUX_O_RDONLY | carrick_abi::LINUX_O_DIRECTORY,
-                0,
-            ),
-            carrick_abi::LINUX_ENOTDIR.guest_retval(),
-            "/proc/modules is not a directory"
-        );
-        // Negative witness: task-relative `/proc/self/status` stays refused.
-        let mut proc_self = record(
-            fixture.table,
-            HostFileOp::Openat,
-            FDCWD,
-            [carrick_abi::LINUX_O_RDONLY, 0, 0, 0],
-            b"/proc/self/status",
-            0,
-        );
-        assert_eq!(
-            fixture.serve(Some(&authority), &mut proc_self),
-            Err(NativeHostFileRefusal),
-            "task-relative /proc/self/status must stay refused for native callers"
-        );
+        for native_x86 in [false, true] {
+            let mut fixture = writable_fixture(Upper::Memory);
+            fixture.dispatcher.proc.lock().native_x86_64 = native_x86;
+            let authority = authority_of(&fixture.dispatcher);
+            let files = fixture
+                .dispatcher
+                .capture_one_task_context()
+                .unwrap()
+                .resources()
+                .files();
+
+            let read_native = |fixture: &Fixture, path: &[u8]| -> Vec<u8> {
+                let fd = fixture.venue_open(&authority, path, carrick_abi::LINUX_O_RDONLY, 0);
+                let name = String::from_utf8_lossy(path);
+                assert!(fd >= 0, "native_x86={native_x86} open {name} failed: {fd}");
+                let (read, bytes) = fixture.result(
+                    None,
+                    record(
+                        fixture.table,
+                        HostFileOp::Read,
+                        fd as i32,
+                        [0; 4],
+                        &[],
+                        8192,
+                    ),
+                );
+                assert_eq!(read as usize, bytes.len(), "{name}: read length");
+                bytes
+            };
+
+            let read_host_task = |dispatcher: &mut SyscallDispatcher, path_nul: &[u8]| -> Vec<u8> {
+                let fd = root_openat(dispatcher, path_nul, carrick_abi::LINUX_O_RDONLY);
+                let name = String::from_utf8_lossy(&path_nul[..path_nul.len() - 1]);
+                assert!(fd >= 0, "host open {name} failed: {fd}");
+                let description = files
+                    .slot(FileSlotNumber::for_open_fd(fd as i32).unwrap())
+                    .unwrap()
+                    .description();
+                let mut host_bytes = Vec::new();
+                assert_eq!(
+                    description.inspect_kind(|open| {
+                        if let super::super::fd_table::OpenDescription::SyntheticFile {
+                            contents,
+                            ..
+                        } = open
+                        {
+                            host_bytes = contents.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    }),
+                    Some(true),
+                    "{name}: expected SyntheticFile description"
+                );
+                host_bytes
+            };
+
+            for (path, path_nul) in [
+                (&b"/proc/modules"[..], &b"/proc/modules\0"[..]),
+                (b"/proc/version", b"/proc/version\0"),
+                (b"/proc/filesystems", b"/proc/filesystems\0"),
+                (b"/proc/cpuinfo", b"/proc/cpuinfo\0"),
+                (
+                    b"/proc/sys/kernel/osrelease",
+                    b"/proc/sys/kernel/osrelease\0",
+                ),
+            ] {
+                let name = String::from_utf8_lossy(path);
+                let native_bytes = read_native(&fixture, path);
+                let host_bytes = read_host_task(&mut fixture.dispatcher, path_nul);
+                assert_eq!(
+                    native_bytes, host_bytes,
+                    "native_x86={native_x86} {name} bytes must match host task exactly"
+                );
+                if path == b"/proc/modules" {
+                    assert!(native_bytes.is_empty(), "/proc/modules is empty");
+                } else {
+                    assert!(!native_bytes.is_empty(), "{name} must be non-empty");
+                }
+                if path == b"/proc/cpuinfo" {
+                    let text = String::from_utf8_lossy(&native_bytes);
+                    if native_x86 {
+                        assert!(
+                            text.contains("vendor_id"),
+                            "x86 /proc/cpuinfo must report x86_64 block: {text}"
+                        );
+                    } else {
+                        assert!(
+                            text.contains("CPU implementer"),
+                            "arm64 /proc/cpuinfo must report aarch64 block: {text}"
+                        );
+                    }
+                }
+            }
+
+            assert_eq!(
+                fixture.venue_open(&authority, b"/proc/modules", carrick_abi::LINUX_O_WRONLY, 0),
+                carrick_abi::LINUX_EACCES.guest_retval(),
+                "/proc/modules stays read-only"
+            );
+            assert_eq!(
+                fixture.venue_open(&authority, b"/proc/version", carrick_abi::LINUX_O_WRONLY, 0),
+                carrick_abi::LINUX_EACCES.guest_retval(),
+                "/proc/version stays read-only"
+            );
+            assert_eq!(
+                fixture.venue_open(
+                    &authority,
+                    b"/proc/sys/kernel/osrelease",
+                    carrick_abi::LINUX_O_WRONLY,
+                    0,
+                ),
+                carrick_abi::LINUX_EROFS.guest_retval(),
+                "sysctl leaves stay EROFS"
+            );
+            assert_eq!(
+                fixture.venue_open(
+                    &authority,
+                    b"/proc/modules",
+                    carrick_abi::LINUX_O_RDONLY | carrick_abi::LINUX_O_DIRECTORY,
+                    0,
+                ),
+                carrick_abi::LINUX_ENOTDIR.guest_retval(),
+                "/proc/modules is not a directory"
+            );
+
+            // Negative witnesses: task- and namespace-relative `/proc` nodes
+            // stay refused before any side effect.
+            for refused_path in [
+                &b"/proc"[..],
+                b"/proc/self/status",
+                b"/proc/thread-self/status",
+                b"/proc/1/status",
+                b"/proc/net/tcp",
+                b"/proc/sysvipc/shm",
+                b"/proc/sys/kernel/hostname",
+            ] {
+                let mut open_rec = record(
+                    fixture.table,
+                    HostFileOp::Openat,
+                    FDCWD,
+                    [carrick_abi::LINUX_O_RDONLY, 0, 0, 0],
+                    refused_path,
+                    0,
+                );
+                assert_eq!(
+                    fixture.serve(Some(&authority), &mut open_rec),
+                    Err(NativeHostFileRefusal),
+                    "native_x86={native_x86} {} must stay refused for native callers",
+                    String::from_utf8_lossy(refused_path)
+                );
+            }
+        }
     }
 
     /// Two live processes: the root, opening through its host task and host

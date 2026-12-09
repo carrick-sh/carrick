@@ -8988,7 +8988,7 @@ mod tests {
             LINUX_AF_UNIX, LINUX_AF_UNSPEC, LINUX_AF_VSOCK, LINUX_EAFNOSUPPORT, LINUX_EINVAL,
             LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT, LINUX_IPPROTO_SCTP, LINUX_IPPROTO_TCP,
             LINUX_IPPROTO_UDP, LINUX_SOCK_CLOEXEC, LINUX_SOCK_DGRAM, LINUX_SOCK_NONBLOCK,
-            LINUX_SOCK_RAW, LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
+            LINUX_SOCK_RAW, LINUX_SOCK_RDM, LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
         };
         use carrick_personality_linux::entry::SyscallResult;
         use carrick_personality_linux::native_host_file::HostFileStage;
@@ -9074,13 +9074,22 @@ mod tests {
                 "bad proto domain={domain} type={sock_type} proto={proto}"
             );
         }
-        // Unsupported AF_NETLINK socket type -> ESOCKTNOSUPPORT.
-        assert_eq!(
-            stage(LINUX_AF_NETLINK, LINUX_SOCK_STREAM, 0),
-            Some(HostFileStage::Returned(SyscallResult::from_errno(
-                LINUX_ESOCKTNOSUPPORT
-            )))
-        );
+        // Unsupported socket types for served families -> ESOCKTNOSUPPORT.
+        for (domain, sock_type, proto) in [
+            (LINUX_AF_NETLINK, LINUX_SOCK_STREAM, 0),
+            (LINUX_AF_NETLINK, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_NETLINK, LINUX_SOCK_RDM, 0),
+            (LINUX_AF_INET, LINUX_SOCK_RDM, 0),
+            (LINUX_AF_INET6, LINUX_SOCK_RDM, 0),
+        ] {
+            assert_eq!(
+                stage(domain, sock_type, proto),
+                Some(HostFileStage::Returned(SyscallResult::from_errno(
+                    LINUX_ESOCKTNOSUPPORT
+                ))),
+                "bad socktype domain={domain} type={sock_type} proto={proto}"
+            );
+        }
         // Valid carrier sockets still stage a venue request.
         let flags = LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC;
         for (domain, sock_type, proto) in [
