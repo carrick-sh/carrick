@@ -19782,6 +19782,7 @@ mod tests {
                     .unwrap();
             }
             // The parent parks instead of returning the child's pid.
+            let _ = host_test_support::take_vfork_venue();
             let outcome = entry.fork(ProcessForkChildTid::vfork(UserVa::new(CHILD_STACK)));
             assert!(
                 matches!(
@@ -19811,6 +19812,16 @@ mod tests {
                 assert!(
                     r.vfork_lifecycle.is_some(),
                     "the borrowing child's row holds its lifecycle loan"
+                );
+                // #3799 step 9, the count contract: a vfork prepares no
+                // child MM (no fork-stock reservation, no copy-on-write
+                // child) and crosses once, for the borrower's record.
+                let venue = host_test_support::take_vfork_venue();
+                assert_eq!(venue.prepares, 0, "a vfork reserves no fork stock");
+                assert_eq!(
+                    venue.lends,
+                    [carrick_el1_abi::VforkBorrower::of(child).unwrap()],
+                    "one lifecycle lend, naming the exact borrower"
                 );
                 // SAFETY: the queued child record is only read here.
                 let ctx = unsafe { *zone.record(r.record.id).ctx_mut() };
@@ -19938,6 +19949,22 @@ mod tests {
                     vfork_loans::MmTenancy::Owned
                 );
                 assert!(graph.vfork_loans.is_empty());
+                // Each borrower returned its own record, the killed one
+                // first, and neither retired the MM it ran on.
+                let venue = host_test_support::take_vfork_venue();
+                assert_eq!(venue.prepares, 0);
+                assert_eq!(
+                    venue.lends,
+                    [carrick_el1_abi::VforkBorrower::of(nested_child).unwrap()]
+                );
+                assert_eq!(
+                    venue.returns,
+                    [
+                        carrick_el1_abi::VforkBorrower::of(child).unwrap(),
+                        carrick_el1_abi::VforkBorrower::of(nested_child).unwrap()
+                    ]
+                );
+                assert_eq!(venue.retires, [0u64; 0], "a borrower retires no MM");
                 continue;
             }
             if let Some(signal) = signal {
@@ -20012,6 +20039,16 @@ mod tests {
             assert!(entry.take_handoff_receipt().is_some());
             drop(entry);
             assert!(runtime.graph.lock().vfork_loans.is_empty());
+            // #3799 step 6: the borrower's exit returned its record and
+            // retired nothing: the MM it ran on is its lender's.
+            let venue = host_test_support::take_vfork_venue();
+            assert_eq!(
+                venue.returns,
+                [carrick_el1_abi::VforkBorrower::of(child).unwrap()],
+                "the borrower's exit returns exactly its own loan"
+            );
+            assert_eq!(venue.retires, [0u64; 0], "a borrower retires no MM");
+            assert_eq!(venue.prepares, 0);
             assert!(channel.generation.generation().raw() > before.raw());
             activate(&runtime, source, &task, parent);
             let mut entry = runtime
