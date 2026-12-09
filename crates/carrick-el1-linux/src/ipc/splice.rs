@@ -12,7 +12,8 @@
 use super::*;
 use carrick_el1::substrate::ipc::splice_pipes;
 use carrick_personality_linux::splice::{
-    SpliceCheck, SpliceEnd, check_splice_ends, check_splice_offsets, check_tee,
+    SpliceCheck, SpliceEnd, check_splice_descriptors, check_splice_ends, check_splice_offsets,
+    check_tee,
 };
 
 /// How resolving the two descriptors ended.
@@ -135,6 +136,16 @@ fn pin_ends<E: IpcExecution>(sched: &mut E, venue: &IpcVenue<'_>, op: &mut IpcOp
         }
         check_tee(flags, paired, same_pipe, len)
     } else {
+        if let Err(errno) = check_splice_descriptors(flags, source, destination) {
+            return Ends::Result(errno.guest_retval());
+        }
+        // Past the descriptor rules, every verdict needs to know what each
+        // end is. A host-backed end may be a host FIFO or an inherited host
+        // pipe the ring cannot see into: only two ring pipes are decided
+        // here, and any other pair declines before any effect.
+        if pipes.is_none() {
+            return Ends::Declined;
+        }
         check_splice_ends(flags, source, destination, len)
     };
     let (count, nonblock) = match check {
@@ -270,11 +281,11 @@ pub(super) fn run<E: IpcExecution, M: UserCopy>(
         } else {
             (destination, source)
         };
-        let busy = |object| match region.lock_holder(object) {
-            Some(IpcLockHolder::Host) => IpcLeave::ObjectBusyHost,
-            Some(IpcLockHolder::El1 { .. }) => IpcLeave::ObjectBusyEl1,
-            None => IpcLeave::ObjectBusy,
-        };
+        // `ObjectLockWait` gives up only on a holder it may not outwait (a
+        // host thread), so a refused lock is contention: not now, whoever
+        // holds it by the time anyone looks. The exit never depends on a
+        // second look at the holder, so a holder that moved on in between
+        // can never turn the wait into an errno.
         let first_guard = match region.lock(
             first,
             &ObjectLockWait {
@@ -283,7 +294,8 @@ pub(super) fn run<E: IpcExecution, M: UserCopy>(
             },
         ) {
             Ok(guard) => guard,
-            Err(_) => not_now!(token, busy(first)),
+            Err(IpcError::Contended) => not_now!(token, IpcLeave::ObjectBusyHost),
+            Err(_) => not_now!(token, IpcLeave::TransferRefused),
         };
         let second_guard = match region.lock(
             second,
@@ -293,9 +305,13 @@ pub(super) fn run<E: IpcExecution, M: UserCopy>(
             },
         ) {
             Ok(guard) => guard,
+            Err(IpcError::Contended) => {
+                drop(first_guard);
+                not_now!(token, IpcLeave::ObjectBusyHost)
+            }
             Err(_) => {
                 drop(first_guard);
-                not_now!(token, busy(second))
+                not_now!(token, IpcLeave::TransferRefused)
             }
         };
         let (mut from, mut to) = if source_first {
@@ -309,6 +325,11 @@ pub(super) fn run<E: IpcExecution, M: UserCopy>(
                 drop((from, to));
                 let enomem = carrick_syscall_abi::LINUX_ENOMEM.guest_retval();
                 return returned(sched, frame, token, enomem, false);
+            }
+            // A contended storage lock is not now, like a held object.
+            Err(IpcError::Contended | IpcError::Fd(FdError::Contended)) => {
+                drop((from, to));
+                not_now!(token, IpcLeave::ObjectBusyHost)
             }
             Err(_) => {
                 drop((from, to));
