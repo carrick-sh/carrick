@@ -71,15 +71,21 @@ macro_rules! admitted_layout {
 }
 
 /// The CPL0 zone's scheduler tables are shared in place; their fields are
-/// private to `carrick-sched-core`, so size and alignment stand for them.
+/// private to `carrick-sched-core`, so size, alignment, slot capacity and
+/// appended ABI field facts stand for them.
 impl SharedLayout for carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords> {
     const LAYOUT_HASH: u64 = fold_layout(
-        LAYOUT_SEED,
-        &[
-            core::mem::size_of::<Self>() as u64,
-            core::mem::align_of::<Self>() as u64,
-            carrick_sched_core::ZONE_SLOTS as u64,
-        ],
+        fold_layout(
+            LAYOUT_SEED,
+            &[
+                core::mem::size_of::<Self>() as u64,
+                core::mem::align_of::<Self>() as u64,
+                carrick_sched_core::ZONE_SLOTS as u64,
+                Self::carrier_capabilities_offset() as u64,
+                Self::process_alarm_offset() as u64,
+            ],
+        ),
+        &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
     );
 }
 
@@ -116,5 +122,52 @@ mod tests {
             fold_layout(LAYOUT_SEED, &[1, 2]),
             fold_layout(LAYOUT_SEED, &[2, 1])
         );
+    }
+
+    #[test]
+    fn zone_tables_layout_hash_includes_process_alarm_offset_and_facts() {
+        type X86Zone = carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>;
+        let actual = <X86Zone as SharedLayout>::LAYOUT_HASH;
+        let without_process_alarm = fold_layout(
+            LAYOUT_SEED,
+            &[
+                core::mem::size_of::<X86Zone>() as u64,
+                core::mem::align_of::<X86Zone>() as u64,
+                carrick_sched_core::ZONE_SLOTS as u64,
+            ],
+        );
+        assert_ne!(actual, without_process_alarm);
+
+        let shifted_offset = fold_layout(
+            fold_layout(
+                LAYOUT_SEED,
+                &[
+                    core::mem::size_of::<X86Zone>() as u64,
+                    core::mem::align_of::<X86Zone>() as u64,
+                    carrick_sched_core::ZONE_SLOTS as u64,
+                    X86Zone::carrier_capabilities_offset() as u64,
+                    (X86Zone::process_alarm_offset() + 8) as u64,
+                ],
+            ),
+            &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+        );
+        assert_ne!(actual, shifted_offset);
+
+        let mut reordered = carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS;
+        reordered.swap(2, 3);
+        let mutated_facts = fold_layout(
+            fold_layout(
+                LAYOUT_SEED,
+                &[
+                    core::mem::size_of::<X86Zone>() as u64,
+                    core::mem::align_of::<X86Zone>() as u64,
+                    carrick_sched_core::ZONE_SLOTS as u64,
+                    X86Zone::carrier_capabilities_offset() as u64,
+                    X86Zone::process_alarm_offset() as u64,
+                ],
+            ),
+            &reordered,
+        );
+        assert_ne!(actual, mutated_facts);
     }
 }
