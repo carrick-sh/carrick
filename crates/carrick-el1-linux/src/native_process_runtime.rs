@@ -1685,6 +1685,46 @@ fn ticks_to_nanos(ticks: u64, frequency: u64) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Arm this vCPU's hardware timer for the earliest deadline owed on `slot`:
+/// `zone.hardware_deadline(slot)` (timed parks and the carrier's earliest
+/// process alarm), any optional pending deadline not yet admitted to the timer
+/// index (`extra`), and any active preemption slice (`zone.slice_end`) while
+/// work is queued on `slot`. Never raises an earlier armed deadline recorded in
+/// `zone.slot(slot).timer_cval()`, and keeps `timer_cval()` synchronized on
+/// every write (#3821, #3820).
+fn arm_slot_hardware_timer<'a, C: ProcessContext, S: NativeProcessService<'a, C>>(
+    zone: &'a ZoneTables<C>,
+    slot: SlotId,
+    service: &mut S,
+    extra: Option<u64>,
+) -> Result<(), NativeFailure> {
+    let mut want = zone.hardware_deadline(slot);
+    if let Some(extra) = extra {
+        want = Some(want.map_or(extra, |current| current.min(extra)));
+    }
+    let slot_state = zone.slot(slot);
+    if slot_state.queued() != 0 {
+        let now = service.signal_now()?.raw();
+        let frequency = service.signal_frequency()?.raw().get();
+        let slice_ticks = nanos_to_ticks(carrick_sched_core::PREEMPT_SLICE_NS, frequency);
+        if let Some(slice_end) = zone.slice_end(slot, now, slice_ticks) {
+            want = Some(want.map_or(slice_end, |current| current.min(slice_end)));
+        }
+    }
+    let Some(cval) = want.map(|ticks| ticks.max(1)) else {
+        return Ok(());
+    };
+    let armed = slot_state.timer_cval();
+    if armed != 0 && cval >= armed {
+        return Ok(());
+    }
+    service.arm_signal_timer(carrick_guest_arch::Deadline(
+        carrick_guest_arch::CounterTick::new(cval),
+    ))?;
+    slot_state.set_timer_cval(cval);
+    Ok(())
+}
+
 #[derive(Default)]
 struct ProcessCpuState {
     retired_ticks: carrick_sched_core::CpuTickPair,
@@ -3956,6 +3996,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         let alarm = carrick_signal_core::policy::Signal::ALRM;
         let carrier = core::ptr::from_ref(zone).addr();
         let mut owed = Vec::new();
+        let mut republished = false;
         let state = self.state.lock();
         for (&(member_carrier, process), (_, keys)) in &state.by_process {
             if member_carrier != carrier {
@@ -3986,6 +4027,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             };
             if now < timer.due {
                 zone.publish_process_alarm(timer.due);
+                republished = true;
                 continue;
             }
             if !resources.page.gate().serves_ring() || resources.address != member.address {
@@ -3996,6 +4038,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             resources.real_timer = timer.after_expiry(now);
             if let Some(next) = resources.real_timer {
                 zone.publish_process_alarm(next.due);
+                republished = true;
             }
             if let Some(admitted) = Self::enqueue_member_signal(
                 &graph,
@@ -4012,6 +4055,10 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             }
         }
         drop(state);
+        if republished {
+            arm_slot_hardware_timer(zone, publishing_slot, service, None)
+                .map_err(|_| NativeProcessError::Stale)?;
+        }
         let raised = owed.len();
         for admitted in owed {
             Self::publish_admitted_signal(admitted, zone, publishing_slot, service)?;
@@ -7847,7 +7894,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return Ok(false);
         }
         let now = self.service.signal_now()?.raw();
-        let pid = {
+        let (pid, next_due) = {
             let mut graph = self.runtime.graph.lock();
             let row = graph
                 .owner
@@ -7862,11 +7909,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(false);
             }
             resources.real_timer = timer.after_expiry(now);
-            if let Some(next) = resources.real_timer {
-                self.source.zone.publish_process_alarm(next.due);
+            let next_due = resources.real_timer.map(|next| next.due);
+            if let Some(due) = next_due {
+                self.source.zone.publish_process_alarm(due);
             }
-            pid
+            (pid, next_due)
         };
+        if next_due.is_some() {
+            arm_slot_hardware_timer(self.source.zone, self.source.slot, self.service, None)?;
+        }
         let alarm = carrick_signal_core::policy::Signal::ALRM.number();
         let request = carrick_personality_linux::signal::SignalRequest::from_abi(alarm as u64)
             .map_err(|_| NativeFailure::Invalid)?;
@@ -7921,12 +7972,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         };
         if let Some(due) = due {
             // #3821: the due point is a real deadline. The zone word puts it
-            // in every vCPU's next hardware arm; this vCPU arms it now, so a
-            // member that keeps running here is preempted at it.
+            // in every vCPU's next hardware arm; this vCPU merges it against
+            // timed parks, earlier process alarms, any active preemption slice,
+            // and slot.timer_cval() without raising an earlier armed deadline.
             self.source.zone.publish_process_alarm(due);
-            self.service.arm_signal_timer(carrick_guest_arch::Deadline(
-                carrick_guest_arch::CounterTick::new(due),
-            ))?;
+            arm_slot_hardware_timer(self.source.zone, self.source.slot, self.service, None)?;
         }
         if let Some(channel) = channel {
             self.publish_channel(&channel)?;
@@ -8410,12 +8460,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
         zone.set_deadline(record, deadline.map_or(0, |deadline| deadline.0.raw()));
         if let Some(deadline) = deadline {
-            let earliest = zone
-                .timer_deadline(self.source.slot)
-                .map_or(deadline.0.raw(), |owned| owned.min(deadline.0.raw()));
-            self.service.arm_signal_timer(carrick_guest_arch::Deadline(
-                carrick_guest_arch::CounterTick::new(earliest),
-            ))?;
+            arm_slot_hardware_timer(zone, self.source.slot, self.service, Some(deadline.0.raw()))?;
             zone.arm_timer(self.source.slot, record, sequence)
                 .map_err(|_| NativeFailure::Exhausted)?;
         }

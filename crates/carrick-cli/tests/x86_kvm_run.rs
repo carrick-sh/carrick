@@ -2540,7 +2540,16 @@ fn itimer_real_deadline_matches_native(lines: ItimerDeadlineLines) {
     if lines == ItimerDeadlineLines::Semantics {
         // The filter must keep the semantics: every state reports its count
         // and its result, and the thread row names the taker.
-        for key in ["busy_alarms=1", "read_ret=-4", "thread_took_it=1"] {
+        for key in [
+            "busy_alarms=1",
+            "read_ret=-4",
+            "thread_took_it=1",
+            "repeat_busy_reached=1",
+            "pause_busy_reached=1",
+            "sleep_merge_done=1",
+            "itimer_merge_done=1",
+            "park_merge_alarms=1",
+        ] {
             assert!(
                 native_lines.lines().any(|line| line == key),
                 "native semantics lines lack {key}: {native_lines}"

@@ -2815,6 +2815,422 @@ fn native_fork_child_itimer_real_is_served_in_ring() {
     }
 }
 
+/// #3820 P0 #1 and #2 (ARM EL1): `swap_real_timer` merges to the earliest
+/// deadline (timed parks, earlier process alarms, active preemption slice, and
+/// `slot.timer_cval()`), never clobbers an earlier `slot.timer_cval()`, keeps
+/// `slot.timer_cval()` synchronized on every write, and both
+/// `serve_process_alarms` and `fire_due_real_timer` re-arm the hardware timer
+/// and `slot.timer_cval()` when republishing a due tick.
+#[test]
+fn native_fork_child_itimer_real_merges_deadlines_and_rearms_on_republish() {
+    use super::native_process_runtime::NativeProcessRegistry;
+    use carrick_guest_arch::{CounterFrequency, CounterTick};
+
+    let fixture: &'static Fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    fixture
+        .zone
+        .publish_counter_frequency(CounterFrequency::new(
+            NonZeroU64::new(1_000_000_000).unwrap(),
+        ));
+    let t0 = 1_000_000_000u64;
+    fixture
+        .zone
+        .cpu_enter_ring(fixture.slot, None, CounterTick::new(t0));
+
+    let words: &'static _ = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+    let crossing: &'static TestStockCrossing = Box::leak(Box::new(TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000, 0x28000, 0x29000,
+        0x2a000, 0x2b000, 0x2c000, 0x2d000, 0x2e000, 0x2f000,
+    ])));
+    let child_task: &'static CurrentTask = Box::leak(Box::new(CurrentTask::new()));
+    let zone = fixture.zone;
+    let source = BornInZoneSource {
+        zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let registry: &'static NativeProcessRegistry<'static, Mm, Aarch64ParkedContext> = Box::leak(
+        Box::new(NativeProcessRegistry::<Mm, Aarch64ParkedContext>::new()),
+    );
+    let runtime = Arc::new(
+        NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+            source,
+            &fixture.task,
+            fixture.page,
+            fixture.control,
+            fixture.address,
+            fixture.address,
+            parked,
+        )
+        .unwrap(),
+    );
+    registry
+        .register_root(Arc::clone(&runtime), source, &fixture.task, fixture.address)
+        .unwrap();
+
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        crossing,
+    )
+    .with_words(words);
+
+    let LifecycleOutcome::Returned { result, .. } = runtime
+        .enter_registered(
+            registry,
+            source,
+            &fixture.task,
+            fixture.address,
+            &parked,
+            &mut service,
+        )
+        .unwrap()
+        .fork(ProcessForkChildTid::NONE)
+    else {
+        panic!("native fork must return a child");
+    };
+    let parent_key = TaskKey {
+        id: carrick_personality_linux::identity::task_id_from_linux_pid(41).unwrap(),
+        serial: TaskSerial::from_raw_u64(11).unwrap(),
+    };
+    let child_key = runtime
+        .namespace_child_key(parent_key, result.raw() as u32)
+        .unwrap();
+    let child = runtime.task_binding(child_key).unwrap();
+    activate(source, child_task, &child);
+
+    let counters = Box::new(carrick_el1_abi::Counters::new());
+    let cache = Box::new(carrick_el1_abi::InotifyNameCache::new());
+    let call_syscall = |task: &'static CurrentTask,
+                        address: Mm,
+                        saved: Aarch64ParkedContext,
+                        svc: &mut Aarch64NativeProcessService<
+        'static,
+        &'static TestStockCrossing,
+    >,
+                        nr: carrick_abi::CanonicalNr,
+                        a0: u64,
+                        a1: u64| {
+        let mut entry = runtime
+            .enter_registered(registry, source, task, address, &saved, svc)
+            .unwrap();
+        let mut frame = carrick_el1_abi::TrapFrame {
+            esr: 0x15 << 26,
+            slot: fixture.slot.index() as u64,
+            ..Default::default()
+        };
+        frame.x[8] = nr.raw();
+        frame.x[0] = a0;
+        frame.x[1] = a1;
+        let route = super::dispatch::dispatch_syscall_with_native(
+            &mut frame,
+            &counters,
+            core::slice::from_ref(task),
+            &[],
+            &[],
+            &[],
+            &[],
+            &cache,
+            None::<crate::dispatch::Zone<'_, crate::sched::FakeCpu, crate::sched::HardwareUserWord>>,
+            None,
+            Some(fixture),
+            Some(&mut *entry),
+            Some(source),
+            None,
+            |_| core::ptr::null_mut(),
+        );
+        assert!(
+            matches!(
+                route,
+                carrick_personality_linux::dispatch::CompletionRoute::Served
+                    | carrick_personality_linux::dispatch::CompletionRoute::WithWork
+            ),
+            "expected in-ring completion, got {route:?}"
+        );
+        frame.x[0] as i64
+    };
+
+    let mut child_service = Aarch64NativeProcessService::with_crossing(
+        child_task,
+        fixture.slot,
+        zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        crossing,
+    )
+    .with_words(words);
+
+    // 1. Arming repeating ITIMER_REAL(50ms, 50ms) with queued()==0 updates
+    // both zone.hardware_deadline and slot.timer_cval() to t0 + 50ms.
+    let armed_50ms = carrick_test_support::GuestUserValue::new([0u64, 50_000, 0, 50_000]);
+    assert_eq!(
+        call_syscall(
+            child_task,
+            child.address,
+            child.words,
+            &mut child_service,
+            carrick_abi::syscall::nr::SETITIMER,
+            0,
+            armed_50ms.arg(),
+        ),
+        0
+    );
+    let due1 = t0 + 50_000_000;
+    assert_eq!(fixture.zone.hardware_deadline(fixture.slot), Some(due1));
+    assert_eq!(
+        fixture.zone.slot(fixture.slot).timer_cval(),
+        due1,
+        "ARM swap_real_timer must keep slot.timer_cval() synchronized"
+    );
+    assert_eq!(child_service.armed_signal_timers, vec![due1]);
+
+    // 2. P0 #2: a later setitimer(10s) must NOT overwrite the earlier due1
+    // in either arm_signal_timer or slot.timer_cval().
+    let armed_10s = carrick_test_support::GuestUserValue::new([0u64, 0, 10, 0]);
+    assert_eq!(
+        call_syscall(
+            child_task,
+            child.address,
+            child.words,
+            &mut child_service,
+            carrick_abi::syscall::nr::SETITIMER,
+            0,
+            armed_10s.arg(),
+        ),
+        0
+    );
+    assert_eq!(fixture.zone.hardware_deadline(fixture.slot), Some(due1));
+    assert_eq!(
+        fixture.zone.slot(fixture.slot).timer_cval(),
+        due1,
+        "a later setitimer(10s) must not raise slot.timer_cval()"
+    );
+    assert_eq!(
+        child_service.armed_signal_timers,
+        vec![due1],
+        "a later setitimer(10s) must not write 10s to arm_signal_timer"
+    );
+
+    // Restore repeating 50ms/50ms on child so we can test expiry + republish.
+    assert_eq!(
+        call_syscall(
+            child_task,
+            child.address,
+            child.words,
+            &mut child_service,
+            carrick_abi::syscall::nr::SETITIMER,
+            0,
+            armed_50ms.arg(),
+        ),
+        0
+    );
+
+    // 3. P0 #1: simulate ARM take_irqs() + expire_slot_timer() at due1:
+    // hardware timer is disarmed (timer_cval -> 0) and process_alarm is claimed
+    // (due -> 0, pending = 1). Then serve_process_alarms (via
+    // drain_external_ingress) must republish due2 AND re-arm hardware timer
+    // and slot.timer_cval() to due2.
+    fixture.zone.slot(fixture.slot).set_timer_cval(0);
+    fixture
+        .zone
+        .cpu_enter_ring(fixture.slot, None, CounterTick::new(due1));
+    let mut effects = carrick_sched_core::WakeEffects::default();
+    let _ = fixture.zone.expire_timer(
+        fixture.slot,
+        due1,
+        0,
+        &|_| {},
+        &carrick_sched_core::OwedPasses::new(),
+        &mut effects,
+    );
+    assert!(fixture.zone.process_alarm_pending());
+    assert_eq!(fixture.zone.hardware_deadline(fixture.slot), None);
+    assert_eq!(fixture.zone.slot(fixture.slot).timer_cval(), 0);
+
+    let ingress = Box::new(carrick_el1_abi::SharedSignalIngressQueue::new());
+    let raised = registry
+        .drain_external_ingress(zone, &ingress, fixture.slot, &mut child_service)
+        .unwrap();
+    assert_eq!(raised, 1);
+    let due2 = due1 + 50_000_000;
+    assert_eq!(fixture.zone.hardware_deadline(fixture.slot), Some(due2));
+    assert_eq!(
+        fixture.zone.slot(fixture.slot).timer_cval(),
+        due2,
+        "serve_process_alarms must re-arm slot.timer_cval() on republish"
+    );
+    assert_eq!(
+        child_service.armed_signal_timers.last().copied(),
+        Some(due2),
+        "serve_process_alarms must call arm_signal_timer on republish"
+    );
+
+    // 4. P0 #1 (fire_due_real_timer reload): advance clock to due2 with timer
+    // disarmed and zone word cleared; calling getitimer fires due2 via
+    // fire_due_real_timer, republishes due3, and re-arms hardware + timer_cval.
+    fixture.zone.slot(fixture.slot).set_timer_cval(0);
+    let _ = fixture.zone.expire_timer(
+        fixture.slot,
+        due2,
+        0,
+        &|_| {},
+        &carrick_sched_core::OwedPasses::new(),
+        &mut effects,
+    );
+    let _ = fixture.zone.take_process_alarm();
+    fixture
+        .zone
+        .cpu_enter_ring(fixture.slot, None, CounterTick::new(due2));
+    let cur = carrick_test_support::GuestUserValue::new([0u64; 4]);
+    assert_eq!(
+        call_syscall(
+            child_task,
+            child.address,
+            child.words,
+            &mut child_service,
+            carrick_abi::syscall::nr::GETITIMER,
+            0,
+            cur.arg(),
+        ),
+        0
+    );
+    let due3 = due2 + 50_000_000;
+    assert_eq!(fixture.zone.hardware_deadline(fixture.slot), Some(due3));
+    assert_eq!(
+        fixture.zone.slot(fixture.slot).timer_cval(),
+        due3,
+        "fire_due_real_timer must re-arm slot.timer_cval() on reload"
+    );
+    assert_eq!(
+        child_service.armed_signal_timers.last().copied(),
+        Some(due3),
+        "fire_due_real_timer must call arm_signal_timer on reload"
+    );
+
+    // 5. P0 #2 (active preemption slice): fork a grandchild so another task is
+    // queued on fixture.slot while child remains current. With timer_cval == 0,
+    // arming setitimer(10s) must arm slice_end (due2 + PREEMPT_SLICE_NS), not
+    // due2 + 10s.
+    let LifecycleOutcome::Returned { result: gc_pid, .. } = runtime
+        .enter_registered(
+            registry,
+            source,
+            child_task,
+            child.address,
+            &child.words,
+            &mut child_service,
+        )
+        .unwrap()
+        .fork(ProcessForkChildTid::NONE)
+    else {
+        panic!("child fork must return a grandchild");
+    };
+    assert!(gc_pid.raw() > 0);
+    assert_ne!(fixture.zone.slot(fixture.slot).queued(), 0);
+    let _ = child_task.linux.take_host_work_doorbell();
+    let _ = child_task.linux.take_served_boundary();
+    fixture.zone.slot(fixture.slot).set_timer_cval(0);
+    assert_eq!(
+        call_syscall(
+            child_task,
+            child.address,
+            child.words,
+            &mut child_service,
+            carrick_abi::syscall::nr::SETITIMER,
+            0,
+            armed_10s.arg(),
+        ),
+        0
+    );
+    let slice_end = due2 + carrick_sched_core::PREEMPT_SLICE_NS;
+    assert_eq!(
+        fixture.zone.slot(fixture.slot).timer_cval(),
+        slice_end,
+        "setitimer(10s) must merge with active preemption slice"
+    );
+    assert_eq!(
+        child_service.armed_signal_timers.last().copied(),
+        Some(slice_end)
+    );
+
+    // 6. P0 #2 (`arm_park_timer` merges against `hardware_deadline`, not only
+    // `timer_deadline`): switch `gc` in so `queued() == 0`,
+    // `timer_deadline(slot) == None`, and `process_alarm` still holds `due3`
+    // (50ms). `gc` has no `real_timer` of its own, so parking `gc` in
+    // `clock_nanosleep(3s)` must arm `due3` and synchronize
+    // `slot.timer_cval() == due3`, never `due2 + 3s`.
+    fixture.zone.clear_current(fixture.slot);
+    let gc_key = runtime
+        .namespace_child_key(child_key, gc_pid.raw() as u32)
+        .unwrap();
+    let gc = runtime.task_binding(gc_key).unwrap();
+    let gc_task: &'static CurrentTask = Box::leak(Box::new(CurrentTask::new()));
+    activate(source, gc_task, &gc);
+    assert_eq!(fixture.zone.slot(fixture.slot).queued(), 0);
+    let mut gc_service = Aarch64NativeProcessService::with_crossing(
+        gc_task,
+        fixture.slot,
+        zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        crossing,
+    )
+    .with_words(words);
+    fixture.zone.slot(fixture.slot).set_timer_cval(0);
+    let sleep_abs_4s = carrick_test_support::GuestUserValue::new([4u64, 0]);
+    {
+        let mut entry = runtime
+            .enter_registered(
+                registry,
+                source,
+                gc_task,
+                gc.address,
+                &gc.words,
+                &mut gc_service,
+            )
+            .unwrap();
+        let mut frame = carrick_el1_abi::TrapFrame {
+            esr: 0x15 << 26,
+            slot: fixture.slot.index() as u64,
+            ..Default::default()
+        };
+        frame.x[8] = carrick_abi::syscall::nr::CLOCK_NANOSLEEP.raw();
+        frame.x[0] = carrick_syscall_abi::LINUX_CLOCK_MONOTONIC;
+        frame.x[1] = 1; // TIMER_ABSTIME
+        frame.x[2] = sleep_abs_4s.arg();
+        let route = super::dispatch::dispatch_syscall_with_native(
+            &mut frame,
+            &counters,
+            core::slice::from_ref(gc_task),
+            &[],
+            &[],
+            &[],
+            &[],
+            &cache,
+            None::<crate::dispatch::Zone<'_, crate::sched::FakeCpu, crate::sched::HardwareUserWord>>,
+            None,
+            Some(fixture),
+            Some(&mut *entry),
+            Some(source),
+            None,
+            |_| core::ptr::null_mut(),
+        );
+        assert_eq!(
+            route,
+            carrick_personality_linux::dispatch::CompletionRoute::Suspended
+        );
+    }
+    assert_eq!(
+        fixture.zone.slot(fixture.slot).timer_cval(),
+        due3,
+        "arm_park_timer must merge against hardware_deadline (process_alarm), not clobber with 3s"
+    );
+    assert_eq!(gc_service.armed_signal_timers, vec![due3]);
+}
+
 #[test]
 fn native_fork_child_realtime_reads_the_zone_calibration() {
     use carrick_guest_arch::{CounterFrequency, CounterTick};
