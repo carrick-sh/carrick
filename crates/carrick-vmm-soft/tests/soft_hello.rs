@@ -697,8 +697,10 @@ fn production_ring_fork_rounds_fit_their_block_budget() {
 /// (`X86ForkStockCrossing::publish_settled`).
 #[test]
 fn production_ring_fork_commits_publish_parent_and_child_pending_edits() {
+    // Its own output name: the budget test assembles the same source in
+    // parallel, and the shared name let one remove the other's file.
     let elf = assemble_static_fixture(
-        "fork-rounds",
+        "fork-rounds-pending-edits",
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fork_rounds.S"),
         &[],
     );
