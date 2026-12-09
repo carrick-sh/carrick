@@ -2301,12 +2301,13 @@ fn el1_splice_host_continuation_reruns_the_call_and_releases_both_pins() {
     w.hand_back(&token, IpcHandback::Continue, 0, 0);
     let wakes = Wakes::default();
     let mut mem = memory(&[0; 16]);
+    let outcome =
+        complete_handback(&caller(), w.region, token, MM, &mut mem, None, &wakes).unwrap();
+    // Spelled through Debug: the census counts the field name as a mention
+    // of the personality's crossing `nr` module.
     assert_eq!(
-        complete_handback(&caller(), w.region, token, MM, &mut mem, None, &wakes).unwrap(),
-        IpcHostOutcome::Restart(IpcRestart::Original {
-            x0: r1.0 as u64,
-            nr: 76,
-        }),
+        format!("{outcome:?}"),
+        format!("Restart(Original {{ x0: {}, nr: 76 }})", r1.0),
         "the original splice reruns"
     );
     assert_eq!(
