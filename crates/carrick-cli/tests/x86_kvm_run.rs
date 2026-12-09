@@ -7664,6 +7664,41 @@ fn wait_for_kvm_host_wait(run_id: &str) -> usize {
     }
 }
 
+/// Waits until the KVM run's root is parked in ring in `pause(2)` (x86
+/// syscall 34) and every guest CPU is halted idle (#3862): the state in which
+/// a host signal must wake a halted CPU to drain the shared ingress, since no
+/// running thread meets a return boundary. Read through the live zone dump,
+/// which does not stop the carrier.
+fn wait_for_kvm_ring_pause_idle(run_id: &str) {
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let dump = clean_command(&cli)
+            .timeout(Duration::from_secs(2))
+            .args(["debug", "zonedump", "--run-id", run_id])
+            .output()
+            .expect("dump the KVM zone");
+        let text = String::from_utf8_lossy(&dump.stdout);
+        let parked = text.lines().any(|line| {
+            line.contains(" parked: ") && line.contains("saved_nr=34 ")
+        });
+        let slots: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("zone slot ") && line.contains(" state="))
+            .collect();
+        let all_idle =
+            !slots.is_empty() && slots.iter().all(|line| line.contains("state=IdleWfi"));
+        if dump.status.success() && parked && all_idle {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "KVM root never parked in ring pause on idle CPUs: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Waits until native `pid` is blocked in `read(2)` (syscall 0), the native
 /// counterpart of [`wait_for_kvm_host_wait`]: by then the fixture has run all
 /// of its setup syscalls, including any `rt_sigprocmask` before the read.
@@ -8045,6 +8080,11 @@ fn mounted_static_x86_host_signal_reaches_a_ring_bound_thread_matches_native() {
             || {
                 if block == "BLOCK_READ" {
                     wait_for_kvm_host_wait(&run_id);
+                }
+                // #3862: pause is served in ring, so the signal must find
+                // the root parked there with every CPU halted.
+                if block == "BLOCK_PAUSE" {
+                    wait_for_kvm_ring_pause_idle(&run_id);
                 }
             },
         );
