@@ -348,6 +348,8 @@ fn serial_host_metadata_window_reuses_released_chunks() {
 #[derive(Default)]
 struct VforkLifecycles {
     next: u64,
+    /// Fork-stock loans (a copy-on-write child's tables) on this thread.
+    stock_loans: usize,
     live: std::collections::BTreeMap<u64, carrick_el1_abi::VforkBorrower>,
     lends: Vec<carrick_el1_abi::VforkBorrower>,
     returns: Vec<carrick_el1_abi::VforkBorrower>,
@@ -780,6 +782,7 @@ impl ForkStockCrossing for TestStockCrossing {
                     hook();
                 }
                 let loans = self.loans_requested.fetch_add(1, Ordering::AcqRel) + 1;
+                VFORK_LIFECYCLES.with(|l| l.borrow_mut().stock_loans += 1);
                 let exchange = unsafe { &mut *(record_gpa as *mut ForkStockExchange) };
                 let req = exchange.request().ok_or(NativeProcessError::Invalid)?;
                 let child_pages = (req.child_bytes as usize).div_ceil(4096).max(1);
