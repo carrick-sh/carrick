@@ -368,6 +368,12 @@ pub enum HostFileCall {
     /// venue whose carrier installs windows asks for it explicitly when
     /// [`HostFileCall::MapPrivate`] leaves the mapping unrouted.
     MapShared(NativeMapKey),
+    /// `MAP_SHARED|MAP_ANONYMOUS` (#3176): a fresh anonymous shared object
+    /// served as a shared window, so a forked child and its parent store
+    /// into the same pages (mmap(2)). It names no descriptor, and
+    /// [`HostFileCall::decode`] never yields it: a venue whose carrier
+    /// installs windows asks for it explicitly.
+    MapSharedAnonymous(NativeMapKey),
     /// `chdir(2)`: one chdir lookup crossing, then the ring updates the
     /// caller's task row (#1392).
     Chdir {
@@ -2579,6 +2585,25 @@ fn stage_call(
                 stage_map_source(&mut staging, HostFileOp::MapShared, key)
             }
         },
+        HostFileCall::MapSharedAnonymous(key) => {
+            if key.flags & (LINUX_MAP_SHARED | LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS)
+                != LINUX_MAP_SHARED | LINUX_MAP_ANONYMOUS
+            {
+                return None;
+            }
+            if key.length == 0 || key.offset % PAGE_BYTES != 0 {
+                errno(carrick_syscall_abi::LINUX_EINVAL)
+            } else {
+                stage_map_source_with(
+                    &mut staging,
+                    HostFileOp::MapShared,
+                    key,
+                    -1,
+                    host_file::MAP_SHARED_ANONYMOUS,
+                    0,
+                )
+            }
+        }
         HostFileCall::Ppoll {
             fds,
             nfds,
@@ -2972,12 +2997,26 @@ fn stage_map_source(
     op: HostFileOp,
     key: NativeMapKey,
 ) -> HostFileStage {
+    stage_map_source_with(staging, op, key, key.fd, 0, key.offset)
+}
+
+/// [`stage_map_source`] with an explicit header descriptor, flags and source
+/// offset: a shared anonymous mapping names no descriptor and maps its fresh
+/// object from offset 0 (#3176).
+fn stage_map_source_with(
+    staging: &mut Staging<'_, '_>,
+    op: HostFileOp,
+    key: NativeMapKey,
+    fd: i32,
+    flags: u32,
+    offset: u64,
+) -> HostFileStage {
     let releases = staging.releases();
     let staged = staging.request_with_reply(
         op,
-        key.fd,
-        0,
-        [key.offset, key.length, 0, 0],
+        fd,
+        flags,
+        [offset, key.length, 0, 0],
         &releases,
         None,
         host_file::MapSourceReply::BYTES,

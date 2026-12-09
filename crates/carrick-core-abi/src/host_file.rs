@@ -146,6 +146,10 @@ pub enum HostFileOp {
     /// releases as input, a [`MapSourceReply`] as output), but the carrier
     /// maps the file's own pages for it rather than copying them, so a store
     /// reaches the file. Only a carrier that installs windows admits it.
+    /// With [`MAP_SHARED_ANONYMOUS`] in the header `flags` and `fd` `-1`, the
+    /// request names no descriptor: the venue creates a fresh anonymous
+    /// shared object of `args[1]` bytes and retains it as the window source
+    /// for a `MAP_SHARED|MAP_ANONYMOUS` mapping (#3176).
     MapShared = 41,
     /// Release a previously retained `MapPrivate` or `MapShared` source and
     /// roll back any unshared, uncommitted window slots before returning an
@@ -908,6 +912,11 @@ impl HostFileOp {
         )
     }
 }
+
+/// [`HostFileOp::MapShared`] header `flags`: the window source is a fresh
+/// anonymous shared object (`MAP_SHARED|MAP_ANONYMOUS`, #3176), not the
+/// descriptor's file. The header `fd` is `-1` and `args[0]` is `0`.
+pub const MAP_SHARED_ANONYMOUS: u32 = 1;
 
 /// Header fields chosen by the ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

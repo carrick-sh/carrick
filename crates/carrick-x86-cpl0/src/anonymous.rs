@@ -198,11 +198,24 @@ impl X86AnonymousVenue<'_> {
         use carrick_personality_linux::native_host_file::{
             self, HostFileCall, HostFileStage, NativeMapKey, NativeNamespace,
         };
-        let Some(HostFileCall::MapPrivate(key)) = HostFileCall::decode(
-            carrick_syscall_abi::CanonicalNr::new(self.frame.canonical().raw()),
-            &self.frame.arguments(),
-        ) else {
-            return Ok(None);
+        let canonical = carrick_syscall_abi::CanonicalNr::new(self.frame.canonical().raw());
+        let arguments = self.frame.arguments();
+        // `MAP_SHARED|MAP_ANONYMOUS` (#3176) is a window onto a fresh
+        // anonymous object; every other `mmap` keeps its file decode.
+        let anonymous_shared = canonical == native_host_file::LINUX_NR_MMAP
+            && arguments[3]
+                & (native_host_file::LINUX_MAP_SHARED
+                    | native_host_file::LINUX_MAP_PRIVATE
+                    | native_host_file::LINUX_MAP_ANONYMOUS)
+                == native_host_file::LINUX_MAP_SHARED | native_host_file::LINUX_MAP_ANONYMOUS;
+        let key = if anonymous_shared {
+            NativeMapKey::of(&arguments)
+        } else {
+            let Some(HostFileCall::MapPrivate(key)) = HostFileCall::decode(canonical, &arguments)
+            else {
+                return Ok(None);
+            };
+            key
         };
         let slot = self.frame.slot();
         let venue = carrick_el1_linux::ipc::guest_venue(slot.index() as u32).ok_or(
@@ -217,9 +230,27 @@ impl X86AnonymousVenue<'_> {
         // placement and offset alignment so `MAP_FIXED_NOREPLACE` over an
         // occupied VA answers `-EEXIST` even when the window slot budget is
         // exhausted (#2975 Codex P0 #3).
-        if let Some(carrick_personality_linux::native_host_file::NativeDescriptor::HostBacked {
-            access,
-        }) = resolve(key.fd)
+        let preflight_window = |is_window| match carrick_el1::memory::preflight_file_mmap(
+            &self.frame,
+            self.task,
+            carrick_core::wait::space_access(zone, slot, crate::native_process::release),
+            shared_x86_cpl0_guest(),
+            is_window,
+        ) {
+            carrick_el1::memory::FileMmapPreflight::Proceed => Ok(()),
+            carrick_el1::memory::FileMmapPreflight::Return(errno) => {
+                Err(FileSourceAbort::Returned(SyscallResult::new(errno)))
+            }
+            carrick_el1::memory::FileMmapPreflight::Park(cause) => {
+                Err(FileSourceAbort::Park(cause))
+            }
+            carrick_el1::memory::FileMmapPreflight::Settle => Err(FileSourceAbort::Settle),
+        };
+        if anonymous_shared {
+            preflight_window(true)?;
+        } else if let Some(
+            carrick_personality_linux::native_host_file::NativeDescriptor::HostBacked { access },
+        ) = resolve(key.fd)
         {
             let shared =
                 key.flags & carrick_personality_linux::native_host_file::LINUX_MAP_SHARED != 0;
@@ -229,25 +260,7 @@ impl X86AnonymousVenue<'_> {
                     && key.prot & carrick_personality_linux::native_host_file::LINUX_PROT_WRITE
                         != 0);
             if !eacces {
-                let is_window = shared && access.writable();
-                match carrick_el1::memory::preflight_file_mmap(
-                    &self.frame,
-                    self.task,
-                    carrick_core::wait::space_access(zone, slot, crate::native_process::release),
-                    shared_x86_cpl0_guest(),
-                    is_window,
-                ) {
-                    carrick_el1::memory::FileMmapPreflight::Proceed => {}
-                    carrick_el1::memory::FileMmapPreflight::Return(errno) => {
-                        return Err(FileSourceAbort::Returned(SyscallResult::new(errno)));
-                    }
-                    carrick_el1::memory::FileMmapPreflight::Park(cause) => {
-                        return Err(FileSourceAbort::Park(cause));
-                    }
-                    carrick_el1::memory::FileMmapPreflight::Settle => {
-                        return Err(FileSourceAbort::Settle);
-                    }
-                }
+                preflight_window(shared && access.writable())?;
             }
         }
         let mut releases = |out: &mut [carrick_core_abi::host_file::MapSourceReply]| {
@@ -284,7 +297,15 @@ impl X86AnonymousVenue<'_> {
         // A shared mapping of a description open for writing has no byte
         // source: this carrier serves it as a shared file window instead,
         // mapping the host file's own pages (#1338).
-        let (staged, pages) = match stage(HostFileCall::MapPrivate(key)) {
+        let window = carrick_el1::memory::NativeFileSource::Window
+            as fn(_) -> carrick_el1::memory::NativeFileSource;
+        let first = if anonymous_shared {
+            HostFileCall::MapSharedAnonymous(key)
+        } else {
+            HostFileCall::MapPrivate(key)
+        };
+        let (staged, pages) = match stage(first) {
+            staged if anonymous_shared => (staged, window),
             None => (
                 stage(HostFileCall::MapShared(key)),
                 carrick_el1::memory::NativeFileSource::Window

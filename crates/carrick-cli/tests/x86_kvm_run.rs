@@ -1536,6 +1536,69 @@ fn mounted_static_x86_shared_dev_zero_mapping_matches_native() {
     }
 }
 
+/// #3176: `mmap(MAP_SHARED|MAP_ANONYMOUS)` in the root and in a forked
+/// child, each with grandchildren. A child's stores reach its parent and the
+/// parent's reach the child while both live; a child's `munmap` leaves the
+/// parent's page shared with a second child; a 3 MiB mapping spans window
+/// chunks; `mremap` growth keeps the shared bytes and a touch past the
+/// object is SIGBUS. Every row must match the native run, and the census
+/// must show every `mmap` served in ring with none refused. On main the
+/// call is a counted ENOSYS (`anon_mmap ret=ffffffffffffffda`).
+#[test]
+fn mounted_static_x86_shared_anonymous_mapping_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("shared-anonymous");
+    compile_assembly_with_flags(
+        "x86_shared_anonymous.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native shared-anonymous oracle");
+    let native_rows = String::from_utf8_lossy(&native.stdout).into_owned();
+    assert_eq!(
+        native.status.code(),
+        Some(7),
+        "native oracle: {native_rows}"
+    );
+    assert!(
+        native_rows.lines().count() == 20 && !native_rows.contains("BAD"),
+        "native Linux shares every store: {native_rows}"
+    );
+    let census_dir = dir.path().join("census");
+    let (guest, _) = run_mounted_binary_in_archive_with_census(
+        &elf,
+        "shared-anonymous",
+        false,
+        &empty_image_archive(),
+        Some(&census_dir),
+    );
+    assert_eq!(
+        (
+            guest.status.code(),
+            String::from_utf8_lossy(&guest.stdout).into_owned()
+        ),
+        (Some(7), native_rows),
+        "rows after `child` are a forked child's; ret=ffffffffffffffda is a \
+         counted ENOSYS. stderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    let row = census_row(&census_dir, "mmap");
+    assert!(
+        row["el1_forwarded"] == 0 && row["refused"] == 0 && row["venue_refused"] == 0,
+        "every shared anonymous mmap is served in ring: {row}"
+    );
+}
+
 /// #1338 A3: `msync` of a shared file window answers as on Linux. A known
 /// gap until A3 lands it with the shrink revoke.
 #[test]
