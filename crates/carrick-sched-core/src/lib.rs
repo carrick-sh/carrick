@@ -2287,6 +2287,7 @@ pub struct CarrierCapabilitiesSlot {
 /// The mapped publication protocol is distinct from the decoded value's ABI
 /// row. Both layouts enter the ARM and x86 image hash.
 pub const CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS: [u64; 7] = [2, 32, 8, 0, 8, 16, 24];
+pub use process_alarm::PROCESS_ALARM_WORD_LAYOUT_FACTS;
 
 // Literal wire layout pinned for both image ABIs (ARM EL1 and x86 CPL0).
 #[cfg(not(feature = "loom"))]
@@ -3410,6 +3411,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     pub const fn carrier_capabilities_offset() -> usize {
         core::mem::offset_of!(Self, carrier_capabilities)
+    }
+
+    /// ABI fact for image/host layout authentication (#3821): folded into both
+    /// image ABI layout hashes so appending or moving `process_alarm` inside
+    /// `ZoneTables`'s 64-byte alignment padding cannot go unseen.
+    pub const fn process_alarm_offset() -> usize {
+        core::mem::offset_of!(Self, process_alarm)
     }
 
     /// Borrow the carrier's birth source for no longer than this actual zone.
@@ -8713,7 +8721,19 @@ mod layout_manifest {
             ),
             (16, 8)
         );
+        // Exhaustive pattern makes newly added fields require a manifest entry.
+        let _ = |ProcessAlarmWord { due: _, pending: _ }: ProcessAlarmWord| {};
+        field!(ProcessAlarmWord, due, AtomicU64, 0, 8, 8);
+        field!(ProcessAlarmWord, pending, AtomicU64, 8, 8, 8);
         assert_eq!(PROCESS_ALARM_WORD_LAYOUT_FACTS, [16, 8, 0, 8]);
+        assert_eq!(
+            ZoneTables::<ThreadCtx>::process_alarm_offset(),
+            ZoneTables::<ThreadCtx>::carrier_capabilities_offset() + 32
+        );
+        assert_eq!(
+            ZoneTables::<ParkedContextWords>::process_alarm_offset(),
+            ZoneTables::<ParkedContextWords>::carrier_capabilities_offset() + 32
+        );
     }
 
     #[test]

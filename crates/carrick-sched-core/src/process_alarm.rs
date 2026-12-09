@@ -15,9 +15,9 @@ use super::{AtomicU64, Ordering};
 #[repr(C)]
 pub struct ProcessAlarmWord {
     /// The earliest published due counter tick, or 0.
-    due: AtomicU64,
+    pub(super) due: AtomicU64,
     /// 1 while a claimed expiry waits for a drain to raise it.
-    pending: AtomicU64,
+    pub(super) pending: AtomicU64,
 }
 
 /// Literal wire layout, the same on both image ABIs (ARM EL1, x86 CPL0).
