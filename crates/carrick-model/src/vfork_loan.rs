@@ -323,11 +323,11 @@ pub(super) struct World {
 }
 
 impl World {
-    fn live(&self, loan: Loan) -> bool {
+    fn loan_open(&self, loan: Loan) -> bool {
         self.borrowers[loan.index()].child.on_lent_mm()
     }
-    fn any_live(&self) -> bool {
-        self.live(Loan::First) || self.live(Loan::Second)
+    fn any_loan_open(&self) -> bool {
+        self.loan_open(Loan::First) || self.loan_open(Loan::Second)
     }
     fn any_installed(&self) -> bool {
         self.borrowers.iter().any(|b| b.slot.installed())
@@ -408,7 +408,7 @@ impl VforkLoan {
         if s.owner == Owner::Present || s.inherited_early {
             return Ok(());
         }
-        let last = !s.live(loan.other());
+        let last = !s.loan_open(loan.other());
         if !last && !mutant::is(Mutant::FirstLoanEndRetires) {
             return Ok(());
         }
@@ -517,7 +517,7 @@ impl Protocol for VforkLoan {
         }
         // The window this protocol owns: the lender's group ends while it
         // lends. A group exit with no live loan is an ordinary exit.
-        if s.owner == Owner::Present && s.any_live() {
+        if s.owner == Owner::Present && s.any_loan_open() {
             out.push(Op::GroupExit);
             if !s.lender_exec_refused && !s.torn_down {
                 out.push(Op::LenderExec);
@@ -586,7 +586,7 @@ impl Protocol for VforkLoan {
                     // Retired by its terminal group: it never runs again.
                     s.lenders[l] = Lender::Gone;
                     Class::Done
-                } else if s.live(loan)
+                } else if s.loan_open(loan)
                     && !(loan == Loan::First
                         && s.signal_pending
                         && mutant::is(Mutant::InterruptReleasesLender))
@@ -618,7 +618,7 @@ impl Protocol for VforkLoan {
                 }
                 if mutant::is(Mutant::SettleBeforePermit)
                     && s.owner == Owner::Departed
-                    && !s.live(loan.other())
+                    && !s.loan_open(loan.other())
                     && !s.inherited_early
                 {
                     s.inherited_early = true;
@@ -673,7 +673,7 @@ impl Protocol for VforkLoan {
                 let observed = ledger.epoch(SPACE);
                 if s.any_installed() {
                     Class::NotNow(SPACE.at(observed))
-                } else if s.any_live() && !mutant::is(Mutant::ReclaimIgnoresLoan) {
+                } else if s.any_loan_open() && !mutant::is(Mutant::ReclaimIgnoresLoan) {
                     // Fatal in production: a lent MM reached quarantine.
                     return Err(Violation::LentQuarantined);
                 } else {
@@ -697,7 +697,7 @@ impl Protocol for VforkLoan {
                     };
                 }
                 Self::publish(&mut s.loan_revision, LOAN, ledger)?;
-                if !s.any_live() || mutant::is(Mutant::RetireAtLenderExit) {
+                if !s.any_loan_open() || mutant::is(Mutant::RetireAtLenderExit) {
                     Self::retire(s);
                 } else if mutant::is(Mutant::ReclaimIgnoresLoan) {
                     s.quarantined = true;
@@ -708,7 +708,7 @@ impl Protocol for VforkLoan {
                 Class::Done
             }
             Op::LenderExec => {
-                if s.any_live() && !mutant::is(Mutant::ExecReplacesLender) {
+                if s.any_loan_open() && !mutant::is(Mutant::ExecReplacesLender) {
                     s.lender_exec_refused = true;
                 } else {
                     s.torn_down = true;
@@ -730,20 +730,20 @@ impl Protocol for VforkLoan {
 
     fn check(&self, s: &World) -> Result<(), Violation> {
         for loan in [Loan::First, Loan::Second] {
-            if s.lenders[loan.index()] == Lender::Running && s.live(loan) {
+            if s.lenders[loan.index()] == Lender::Running && s.loan_open(loan) {
                 return Err(Violation::LenderRanOnLoan);
             }
         }
         if s.retired > 0 && s.any(Child::Staged) {
             return Err(Violation::RetiredUnderStagedExec);
         }
-        if s.retired > 0 && s.any_live() {
+        if s.retired > 0 && s.any_loan_open() {
             return Err(Violation::RetiredUnderBorrower);
         }
         if s.retired > 1 {
             return Err(Violation::RetiredTwice);
         }
-        if s.owner == Owner::Departed && !s.any_live() && s.retired == 0 {
+        if s.owner == Owner::Departed && !s.any_loan_open() && s.retired == 0 {
             return Err(Violation::RetirementLost);
         }
         for b in &s.borrowers {
@@ -757,7 +757,7 @@ impl Protocol for VforkLoan {
                 return Err(Violation::RecordLeaked);
             }
         }
-        if s.torn_down && s.any_live() {
+        if s.torn_down && s.any_loan_open() {
             return Err(Violation::TornDownUnderBorrower);
         }
         Ok(())
@@ -800,17 +800,17 @@ impl Protocol for VforkLoan {
                 coverage.note("orphaned MM inherited by its last borrower's exit");
             }
         }
-        if s.owner == Owner::Departed && s.live(Loan::First) && s.live(Loan::Second) {
+        if s.owner == Owner::Departed && s.loan_open(Loan::First) && s.loan_open(Loan::Second) {
             coverage.note("two loans on an orphaned MM");
         }
         if s.owner == Owner::Departed
             && s.retired == 0
             && s.borrowers.iter().any(|b| b.child.left())
-            && s.any_live()
+            && s.any_loan_open()
         {
             coverage.note("first of two loans ended without retiring");
         }
-        if s.owner == Owner::Departed && s.row && s.any_live() {
+        if s.owner == Owner::Departed && s.row && s.any_loan_open() {
             coverage.note("orphaned MM still serviceable");
         }
         if ledger.parked(STOCK).is_some() && s.quarantined && !s.torn_down {
@@ -819,16 +819,16 @@ impl Protocol for VforkLoan {
         if s.torn_down && s.owner == Owner::Departed {
             coverage.note("torn down after the last holder vacated");
         }
-        if s.lender_exec_refused && s.any_live() {
+        if s.lender_exec_refused && s.any_loan_open() {
             coverage.note("lender exec refused under the loan");
         }
-        if s.signal_pending && s.lenders[0] == Lender::Suspended && s.live(Loan::First) {
+        if s.signal_pending && s.lenders[0] == Lender::Suspended && s.loan_open(Loan::First) {
             coverage.note("signal held pending across the suspension");
         }
         if s.signalled && !s.signal_pending && s.lenders[0] == Lender::Running {
             coverage.note("signal taken at the release");
         }
-        if s.successor == Successor::Gone && s.retired == 0 && s.any_live() {
+        if s.successor == Successor::Gone && s.retired == 0 && s.any_loan_open() {
             coverage.note("successor gone while the MM stays lent");
         }
     }
