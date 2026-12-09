@@ -115,22 +115,19 @@ impl SoftA64SeatFactory {
         }
     }
 
-    /// Supply the carrier the seat claims.
+    /// Supply the carrier the seat claims; a factory that already holds
+    /// one (or is poisoned) hands `carrier` back.
     pub(crate) fn supply(
         &self,
         carrier: SoftSeatCarrier<HostBlockRunner>,
-    ) -> Result<(), TrapError> {
-        let mut slot = self
-            .carrier
-            .lock()
-            .map_err(|_| TrapError::Hypervisor("soft A64 seat factory poisoned".into()))?;
-        if slot.is_some() {
-            return Err(TrapError::Hypervisor(
-                "the soft A64 seat factory already holds a carrier".into(),
-            ));
+    ) -> Result<(), Box<SoftSeatCarrier<HostBlockRunner>>> {
+        match self.carrier.lock() {
+            Ok(mut slot) if slot.is_none() => {
+                *slot = Some(carrier);
+                Ok(())
+            }
+            _ => Err(Box::new(carrier)),
         }
-        *slot = Some(carrier);
-        Ok(())
     }
 
     /// Take the carrier back: from its retired seat, or unclaimed.
@@ -1143,13 +1140,18 @@ pub fn run_soft_a64_root(
         HostBlockRunner::new().map_err(|e| format!("HostBlockRunner::new failed: {e:?}"))?;
     let boot = boot_soft_root(config, executor, SoftRootTaskState::PublishedByPool)?;
     let root_namespaces = boot.root_namespaces();
+    // The engine maps the EL1 region the custody's retirement writes: on
+    // every path it outlives the custody, so it is held here, declared
+    // before it (and dropped after it).
+    let mut retained: Option<SoftAarch64Engine<HostBlockRunner>> = None;
     let SoftRootParts {
-        mut engine,
+        engine,
         dispatcher,
         root,
         zone: _,
         custody,
     } = boot.into_parts();
+    let engine = retained.insert(engine);
     // The frame inventory outlives the exiting task: hold the kernel so the
     // summary samples it after `exit_group` retires the root.
     let kernel = Arc::clone(root.kernel());
@@ -1195,11 +1197,11 @@ pub fn run_soft_a64_root(
         let dispatcher = dispatcher
             .lock()
             .map_err(|_| "soft A64 dispatcher poisoned".to_owned())?;
-        Some(SoftZone::start(&mut engine, &dispatcher, &root)?)
+        Some(SoftZone::start(engine, &dispatcher, &root)?)
     } else {
         None
     };
-    let host_signals = SoftHostSignalScope::bind(&engine);
+    let host_signals = SoftHostSignalScope::bind(engine);
     let super::CarrierRootPool {
         scheduler,
         generation,
@@ -1209,13 +1211,17 @@ pub fn run_soft_a64_root(
         factory,
         completed,
     } = pool;
-    seats
-        .supply(SoftSeatCarrier {
-            engine,
-            zone,
-            root: Some(Arc::clone(root.thread())),
-        })
-        .map_err(|error| error.to_string())?;
+    let engine = retained
+        .take()
+        .ok_or_else(|| "the soft A64 engine left before its seat".to_owned())?;
+    if let Err(refused) = seats.supply(SoftSeatCarrier {
+        engine,
+        zone,
+        root: Some(Arc::clone(root.thread())),
+    }) {
+        retained = Some(refused.engine);
+        return Err("the soft A64 seat factory already held a carrier".to_owned());
+    }
     let completion = (|| {
         let executors = ExecutorPool::start(
             ExecutorPoolConfig {
@@ -1270,6 +1276,7 @@ pub fn run_soft_a64_root(
     } = seats
         .take_back()
         .ok_or_else(|| "the soft A64 seat never returned its carrier".to_owned())?;
+    let engine = retained.insert(engine);
     drop(root_thread);
     // The root's executor leaves its slot, and its space retires, before
     // the kernel graph does.
@@ -1300,7 +1307,7 @@ pub fn run_soft_a64_root(
     };
     let census = report.reply_census;
     let summary = finish_single_process_summary(
-        &engine,
+        engine,
         &mut dispatcher,
         &kernel,
         reporter,
@@ -1315,6 +1322,9 @@ pub fn run_soft_a64_root(
     drop(dispatcher);
     drop(kernel);
     drop(custody);
+    let engine = retained
+        .take()
+        .ok_or_else(|| "the soft A64 engine left before its summary".to_owned())?;
     Ok((
         SoftProcessRun {
             exit_code: summary.exit_code,
