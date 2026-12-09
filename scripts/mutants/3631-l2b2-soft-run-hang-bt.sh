@@ -55,6 +55,22 @@ run_fixture() {
                 > "$logs/$name-bt-all.txt" 2>&1 || true
             # The frames, without gdb's symbol-loading noise.
             grep -E '^(Thread|#)' "$logs/$name-bt-all.txt" | cut -c1-220
+            # Real values: the pool's receipts and exit count (main thread,
+            # run_soft_a64_root and its pool closure) and the executor's
+            # locals (its seat's loaded task and idle-parked flag).
+            gdb_rust=$(command -v rust-gdb || command -v gdb)
+            sudo -n env PATH="$PATH" "$gdb_rust" -p "$pid" -batch -nx \
+                -ex 'set pagination off' -ex 'set print pretty on' \
+                -ex 'set print elements 400' \
+                -ex 'thread 1' -ex 'bt 20' \
+                -ex 'frame 15' -ex 'info locals' -ex 'print executors' \
+                -ex 'frame function run_soft_a64_root' -ex 'info locals' \
+                -ex 'print *factory.ptr.pointer' \
+                -ex 'thread 2' -ex 'bt 16' \
+                -ex 'frame 12' -ex 'info locals' -ex 'frame 13' -ex 'info locals' \
+                > "$logs/$name-values.txt" 2>&1 || true
+            grep -vE '^\[|^Reading|^Download|warning: (Unable|Could not)' "$logs/$name-values.txt" \
+                | cut -c1-220 | head -600
         fi
         kill -KILL "$pid" 2> /dev/null
         wait "$pid" 2> /dev/null
