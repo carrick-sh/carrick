@@ -336,6 +336,12 @@ impl StoppedSlotBackend for SoftStoppedSlot {
 }
 
 impl SoftZone {
+    /// The EL1 zone slot this zone's one vCPU leases: the slot whose guest
+    /// scheduler holds the root's records while the zone schedules it.
+    pub const fn slot(&self) -> SlotId {
+        SOFT_ZONE_SLOT
+    }
+
     /// Start the zone for the booted `root` on `engine`'s one slot.
     pub fn start<X>(
         engine: &mut SoftAarch64Engine<X>,
