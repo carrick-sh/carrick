@@ -1092,6 +1092,10 @@ fn run_prepared_x86_cpl0_carrier<C: carrick_x86_cpl0_host::cpl0_boot::Production
     max_traps: usize,
     debug_server: Option<PreparedKvmDebugServer>,
 ) -> Result<RunResult, RuntimeError> {
+    // Native x86_64 CPL0 carriers (both KVM and soft-x86) run x86_64 guests:
+    // mark the dispatcher so arch-dependent synthetic `/proc` files such as
+    // `/proc/cpuinfo` and `/proc/config.gz` report x86_64 instead of aarch64.
+    dispatcher.set_native_x86_64(true);
     {
         let owner = root_context
             .kernel()
