@@ -624,6 +624,13 @@
       "ceiling": 109,
       "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631)",
       "issue": 3816
+    },
+    {
+      "family": "personality_ref",
+      "crate_name": "carrick-x86-cpl0",
+      "ceiling": 979,
+      "reason": "#3799: the x86 CPL0 service implements the neutral vfork loan interface (NativeProcessService::{lend_vfork_lifecycle, return_vfork_lifecycle} and the typed NativeExecPredecessor in finish_exec_successor). The lend, return and record initialisation are the shared carrick-el1-linux fork_loan helpers; what the x86 crate adds is its fork-stock port crossing, its refusal census row and the borrowed arm of exec_successor::finish (ISA mechanics), which name the neutral types. It retires when the x86 service moves behind the #3592 lifecycle interface under the #3734 ratchets.",
+      "issue": 3734
     }
   ]
 }
