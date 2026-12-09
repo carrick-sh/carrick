@@ -8,13 +8,14 @@ semantic_authority = [
 ]
 fixture = "carrick-core-abi::mm::residency::tests::full_grant_publication_has_bounded_overlap_work"
 scale_points = [1, 16, 512]
-rationale = "A grant is one interval admission. For each grant-size class, overlap validation visits only the hash buckets that can intersect the interval, without repeating all classes for every covered page. The exact-MM editor excludes competing publications for that MM. The VM-free witness calls production try_publish and counts actual hash-chain candidates without changing its decisions; the 1, 16, and 512-page cases each allow at most 2 * pages + 32 visits on an empty segment. It also checks the first and last pages, overlap in both publication orders at the final page, and an adjacent non-overlapping grant. #3855: each segment counts its live rows by chain and size class, so chain walks skip segments that hold no row on the chain, and claims try the newest segment first. The second VM-free witness drives production begin_replacement, commit and lookup for one-page COW re-splits as the table grows to 9 segments; per fault it allows at most 64 claim probes and 256 chain candidates, where walking every segment took 42,616."
+rationale = "A grant is one interval admission. For each grant-size class, overlap validation visits only the hash buckets that can intersect the interval, without repeating all classes for every covered page. The exact-MM editor excludes competing publications for that MM. The VM-free witness calls production try_publish and counts actual hash-chain candidates without changing its decisions; the 1, 16, and 512-page cases each allow at most 2 * pages + 32 chain consultations and, on a segment populated with 1,025 rows across every size class, at most pages / 8 + 12 candidates walked (measured 6, 6 and 38; bypassing the index walks 34 or more, and a per-page rescan consults 206 chains at 16 pages). It also checks the first and last pages, overlap in both publication orders at the final page, and an adjacent non-overlapping grant. #3855: each segment counts its live rows by chain and size class, so chain walks skip segments that hold no row on the chain, and claims try the newest segment first. The second VM-free witness drives production begin_replacement, commit and lookup for one-page COW re-splits as the table grows to 9 segments; per fault it allows at most 64 claim probes and 256 chain candidates, where walking every segment took 42,616. A third witness, saturated_chain_counter_never_wraps_and_never_undercounts, holds 16 rows on one 4-bit counter: it saturates at 15 without carrying into its neighbour, and retiring 15 of the rows leaves it saturated, so the last live row is still found."
 structural_budgets = []
 
 [bindings]
 vm_free = [
   "carrick-core-abi::mm::residency::tests::full_grant_publication_has_bounded_overlap_work",
   "carrick-core-abi::mm::residency::tests::cow_fault_work_stays_bounded_as_residency_rows_grow",
+  "carrick-core-abi::mm::residency::tests::saturated_chain_counter_never_wraps_and_never_undercounts",
 ]
 
 [bindings.unresolved]
