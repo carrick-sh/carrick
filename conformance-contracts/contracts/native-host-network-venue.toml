@@ -147,7 +147,7 @@ vm_free = [
   "carrick-el1-linux::aarch64_process_tests::native_exec_poll_tests::serial_host_arm_fork_exec_child_polls_never_ready_host_socket_twenty_rounds",
   "carrick-el1-linux::aarch64_process_tests::native_exec_poll_tests::serial_host_arm_fork_exec_child_polls_ready_host_socket_twenty_rounds",
   "carrick-el1-linux::dispatch::tests::native_host_file_stage_answers_unsupported_socket_families_and_protocols",
-  "carrick-x86-cpl0::native_stage::tests::x86_socket_stage_answers_unsupported_families_and_protocols_for_root_and_child",
+  "carrick-personality-linux::native_host_file::tests::x86_socket_stage_answers_unsupported_families_and_protocols_for_root_and_child",
   "carrick-kernel::dispatch::net::support::staged_splice_readiness_tests::host_socket_dispatch_validates_families_and_netlink_protocols",
 ]
 embed = [
