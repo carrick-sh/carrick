@@ -35,7 +35,14 @@ use common::{bind_issued_root, inventory, static_elf};
 const FIXTURE: &[u8] = include_bytes!(env!("CARRICK_X86_CPL0_FIXTURE_IMAGE"));
 const PRODUCTION: &[u8] = include_bytes!(env!("CARRICK_X86_CPL0_IMAGE"));
 const FIXTURE_MAX_BLOCKS: u64 = 1_000;
-const MAX_BLOCKS: u64 = 8_000_000;
+/// The hang guard for a production fixture run, in blocks. It was 8,000,000
+/// while every block paid a dispatcher round trip (about two seconds of
+/// spinning). A block chained inside translated code (#3863) costs a few
+/// nanoseconds, so a guest that spins while its sibling vCPU's host thread
+/// does something slow (a fork, a wake) spent that many blocks in tens of
+/// milliseconds: `cow_break_of_an_executed_page_retranslates_on_two_live_cpus`
+/// stopped on `StepBudget` in 2 of 3 runs. No row expects the guard to fire.
+const MAX_BLOCKS: u64 = 400_000_000;
 const MAX_EXITS: usize = 512;
 const EXIT_SEVEN: &[u8] = &[
     0xbf, 7, 0, 0, 0, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b,
