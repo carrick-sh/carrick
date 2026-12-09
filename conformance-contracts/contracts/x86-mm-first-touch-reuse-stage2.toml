@@ -1,0 +1,45 @@
+schema_version = 1
+id = "x86.mm.first-touch-reuse-stage2"
+title = "An x86 first touch of a reused anonymous slot costs no hypervisor fault per page"
+guest_surfaces = ["vmm:kvm", "fault:first-touch", "kernel:stage2-mmu", "syscall:mmap", "syscall:munmap"]
+semantic_authority = [
+  "Linux mmap(2): a private anonymous mapping's pages are initialized to zero",
+  "Linux KVM API documentation (Documentation/virt/kvm/api.rst): KVM_GET_STATS_FD and its per-vCPU pf_taken counter",
+  "native x86_64 Linux execution of the identical static fixture",
+]
+fixture = "carrick-cli::x86_kvm_run::mounted_static_x86_threads_reused_first_touch_takes_no_stage2_fault_per_page (x86_threads_first_touch.c with -DPAGES=16 -DREUSE_ROUNDS=R: four CLONE_VM threads released together by a futex, each mapping, touching and unmapping 16 fresh private anonymous pages R times, checking each fresh page reads zero)"
+scale_points = [32, 128]
+rationale = """
+A fresh anonymous map takes back the MM's own vacated slot of the same size
+(#3623). The reuse must make every page read zero again, as mmap(2) does.
+It did so by discarding the slot's host pages (MADV_DONTNEED), which also
+zapped their stage-2 entries: every first touch of the reused slot then
+exited to the hypervisor, which faulted in and cleared a new host page.
+In a map, touch, unmap loop that was about three nested page faults per
+touch and 38 us per first touch against 1.1 us natively (#3105). The reuse
+now zeroes the slot's resident host pages in place and discards only pages
+the host does not hold (never touched, or swapped out, whose old bytes must
+not come back). The run's stage-2 faults therefore grow by far less than
+one per touch per round. The fixture checks that every page of every round
+reads zero before its first store (exit 97), so a reuse that skipped the
+zeroing cannot pass, and the run must have made every touched page a
+private leaf, so a run that faulted nothing cannot pass either.
+"""
+
+[bindings]
+embed = [
+  "KVM production carrier: carrick-cli::x86_kvm_run::mounted_static_x86_threads_reused_first_touch_takes_no_stage2_fault_per_page",
+]
+
+[bindings.unresolved]
+docker = "Docker is unavailable on this x86 KVM worker; native x86_64 Linux runs of the exact ELF provide the local oracle."
+runtime_ratio = "The per-fault time also carries the per-window crossing and the exact-MM editor (#3105); the ratio is measured by paired A/B on #3105, not asserted here."
+vm_free = "The stage-2 fill is the hypervisor's; only a live KVM carrier observes it. The soft carrier still runs the fixture's zero-read check."
+
+[[structural_budgets]]
+kind = "affine"
+metric = "host_stage2_faults"
+base = 1024
+per_unit = 96
+layers = ["embed-structural"]
+rationale = "ExecutionWitness.host_stage2_faults sums KVM's pf_taken over the carrier's vCPUs. The base covers the run's boot, image, stacks and page tables. Each round touches 4 x 16 fresh pages; a reuse that discards its host pages refaults every one of them (main: about 200 per round), while a fresh extent the reuse could not take costs at most one per touch (64 per round)."
