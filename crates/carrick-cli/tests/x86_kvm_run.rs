@@ -3367,6 +3367,48 @@ fn mounted_static_x86_vfork_beside_a_running_sibling_shares_the_mm() {
     vfork_shares_mm_matches_native(&["-DSIBLING", "-DEXEC"], "vfork-shares-mm-sibling");
 }
 
+/// #3799 step 8, two live processes: a vfork lender's worker thread calls
+/// `exit_group` while the vfork child still runs on the lender's MM. The
+/// child then faults sixteen untouched pages of that MM and reads its words
+/// back, so the MM must outlive its owner for its last holder. Linux
+/// answers `ok=1`, exit 7. A lender whose exit retired the MM under its
+/// borrower kills the child or the carrier (84, or no exit status).
+#[test]
+fn mounted_static_x86_vfork_child_outlives_its_lenders_exit_group_and_faults_its_mm() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("vfork-lender-exits");
+    compile_assembly_with_flags(
+        "x86_vfork_lender_exits.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native vfork-lender-exits oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"ok=1\n", "native oracle");
+
+    let guest = run_mounted_binary(&elf, "vfork-lender-exits", false);
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "83 the lender's wait status was not exit 5, 84 the child's report \
+         was not `k` (`b` a faulted page lost its word, `t` the lender never \
+         left, 0 the child died first), 85 no worker thread, 86 the lender's \
+         vfork returned. Stdout: {} Stderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// #3680: the vfork/exec fixture on carriers of `cpus` CPUs, set through the
 /// one neutral topology source (`CARRICK_EXPOSED_CPUS`), so the witness does
 /// not depend on the host's CPU count. Every non-boot CPU is an idle peer.
