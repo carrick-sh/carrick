@@ -1615,7 +1615,9 @@ impl<'a> FsView<'a> {
                     return VfsOpenAttempt::Errno(LINUX_ENOSYS);
                 }
                 let creds = self.cred_snapshot();
+                let guest_arch = self.proc.lock().reported_arch();
                 let ctx = carrick_vfs::OpenContext {
+                    guest_arch,
                     ruid: creds.ruid,
                     euid: creds.euid,
                     suid: creds.suid,

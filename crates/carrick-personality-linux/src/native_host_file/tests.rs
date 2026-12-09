@@ -3172,7 +3172,7 @@ fn x86_socket_stage_answers_unsupported_families_and_protocols_for_root_and_chil
         LINUX_AF_UNIX, LINUX_AF_UNSPEC, LINUX_AF_VSOCK, LINUX_EAFNOSUPPORT, LINUX_EINVAL,
         LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT, LINUX_IPPROTO_SCTP, LINUX_IPPROTO_TCP,
         LINUX_IPPROTO_UDP, LINUX_SOCK_CLOEXEC, LINUX_SOCK_DGRAM, LINUX_SOCK_NONBLOCK,
-        LINUX_SOCK_RAW, LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
+        LINUX_SOCK_RAW, LINUX_SOCK_RDM, LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
     };
 
     const X86_SYS_SOCKET: u64 = 41;
@@ -3256,13 +3256,21 @@ fn x86_socket_stage_answers_unsupported_families_and_protocols_for_root_and_chil
                 "origin={origin:?} bad proto domain={domain} proto={proto}"
             );
         }
-        assert_eq!(
-            stage_x86(LINUX_AF_NETLINK, LINUX_SOCK_STREAM, 0),
-            Some(HostFileStage::Returned(SyscallResult::from_errno(
-                LINUX_ESOCKTNOSUPPORT
-            ))),
-            "origin={origin:?} netlink stream"
-        );
+        for (domain, sock_type, proto) in [
+            (LINUX_AF_NETLINK, LINUX_SOCK_STREAM, 0),
+            (LINUX_AF_NETLINK, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_NETLINK, LINUX_SOCK_RDM, 0),
+            (LINUX_AF_INET, LINUX_SOCK_RDM, 0),
+            (LINUX_AF_INET6, LINUX_SOCK_RDM, 0),
+        ] {
+            assert_eq!(
+                stage_x86(domain, sock_type, proto),
+                Some(HostFileStage::Returned(SyscallResult::from_errno(
+                    LINUX_ESOCKTNOSUPPORT
+                ))),
+                "origin={origin:?} bad socktype domain={domain} type={sock_type}"
+            );
+        }
         let flags = LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC;
         for (domain, sock_type, proto) in [
             (LINUX_AF_INET, LINUX_SOCK_STREAM | flags, 0),

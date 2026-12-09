@@ -4876,7 +4876,8 @@ pub const LINUX_SOCKET_TYPE_SUPPORTED_MASK: u64 = LinuxSocketTypeFlags::SUPPORTE
 /// `address_families(7)`):
 /// - unknown socket type or unknown type flag bits -> [`LINUX_EINVAL`]
 /// - unserved or out-of-range address family -> [`LINUX_EAFNOSUPPORT`]
-/// - unsupported socket type for `AF_NETLINK` -> [`LINUX_ESOCKTNOSUPPORT`]
+/// - unsupported socket type for `AF_INET`/`AF_INET6` (`SOCK_RDM`) or
+///   `AF_NETLINK` -> [`LINUX_ESOCKTNOSUPPORT`]
 /// - unsupported protocol within `AF_INET`, `AF_INET6` or `AF_NETLINK` ->
 ///   [`LINUX_EPROTONOSUPPORT`] (or [`LINUX_EINVAL`] for out-of-range raw IP
 ///   protocols outside `0..=255`).
@@ -4926,6 +4927,7 @@ pub fn validate_socket_tuple(domain: i32, base_type: i32, protocol: i32) -> Resu
             LINUX_SOCK_RAW if protocol == 0 => {
                 return Err(LINUX_EPROTONOSUPPORT);
             }
+            LINUX_SOCK_RDM => return Err(LINUX_ESOCKTNOSUPPORT),
             _ => {}
         },
         LINUX_AF_NETLINK => {
