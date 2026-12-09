@@ -5131,17 +5131,17 @@ fn switched_affinity_change_prompts_only_the_exact_excluded_owner() {
     let reference = zone.record_ref(record);
     zone.record(record).set_affinity(1);
     let mut effects = WakeEffects::default();
-    zone.affinity_change_effects(reference, &mut effects);
+    zone.affinity_change_effects(reference, zone.record(record).affinity(), &mut effects);
     assert_eq!(effects.sgi_slots().collect::<Vec<_>>(), [SLOT]);
     zone.record(record).set_affinity(3);
     let mut effects = WakeEffects::default();
-    zone.affinity_change_effects(reference, &mut effects);
+    zone.affinity_change_effects(reference, zone.record(record).affinity(), &mut effects);
     assert_eq!(effects, WakeEffects::default());
     let _ = zone
         .running_record(SLOT, record)
         .is_some_and(|running| running.unswitch(&OwedPasses::new()));
     zone.record(record).set_affinity(1);
-    zone.affinity_change_effects(reference, &mut effects);
+    zone.affinity_change_effects(reference, zone.record(record).affinity(), &mut effects);
     assert_eq!(effects, WakeEffects::default());
 }
 
@@ -8121,6 +8121,148 @@ fn an_idle_pass_takes_queued_work_polls_or_leaves_before_sleeping() {
     );
     assert_eq!(venue.log, ["drain", "stop:after_drain", "leaves_for_host"]);
     assert_eq!(zone.slot(SLOT).state(), SlotState::Running);
+}
+
+fn expire_at(zone: &ZoneTables, slot: SlotId, now: u64) -> Result<bool, ()> {
+    zone.expire_timer(
+        slot,
+        now,
+        0xdead_beef,
+        &|owned| {
+            let _ = owned.into_parts();
+        },
+        &OwedPasses::new(),
+        &mut WakeEffects::default(),
+    )
+}
+
+/// #3563: when the vCPU of `SLOT` leaves the guest for its executor's host
+/// wait, the timed parks its timer served move to the carrier deadline heap;
+/// a peer adopts the one whose thread may run on its CPU and expires it on
+/// time, while the one pinned to the departed CPU is adopted only by it.
+#[test]
+fn a_departed_slot_lends_its_timed_parks_to_peers_that_may_run_them() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    // Two threads of the run parked on `SLOT`'s timer, neither its home.
+    let free = native_timer_park(&zone, 11, 500).id;
+    let pinned = native_timer_park(&zone, 12, 400).id;
+    assert_eq!(zone.slot(SLOT).host_record(), None);
+    // CPU 0 only: `SLOT` is bound to CPU 0, `OTHER` to CPU 1.
+    zone.record(pinned).set_affinity(1);
+    assert_eq!(zone.timer_deadline(SLOT), Some(400));
+    assert!(!zone.carrier_deadlines_pending());
+    assert_eq!(zone.adopt_carrier_deadlines(OTHER), 0);
+
+    assert_eq!(zone.lend_slot_timers(SLOT), 2);
+    assert_eq!(zone.timer_deadline(SLOT), None);
+    assert!(zone.carrier_deadlines_pending());
+    assert_eq!(zone.lend_slot_timers(SLOT), 0);
+
+    assert_eq!(zone.adopt_carrier_deadlines(OTHER), 1);
+    assert_eq!(zone.timer_deadline(OTHER), Some(500));
+    assert_eq!(expire_at(&zone, OTHER, 499), Ok(false));
+    assert_eq!(expire_at(&zone, OTHER, 500), Ok(true));
+    assert!(matches!(
+        zone.record(free).claim(),
+        Claim::Queued { slot: OTHER, .. }
+    ));
+    // The pinned park stays lent until its own CPU checks its timer.
+    assert!(zone.carrier_deadlines_pending());
+    assert_eq!(zone.adopt_carrier_deadlines(OTHER), 0);
+    assert!(matches!(zone.record(pinned).claim(), Claim::Parked { .. }));
+
+    assert_eq!(zone.adopt_carrier_deadlines(SLOT), 1);
+    assert!(!zone.carrier_deadlines_pending());
+    assert_eq!(zone.timer_deadline(SLOT), Some(400));
+    assert_eq!(expire_at(&zone, SLOT, 400), Ok(true));
+    assert!(matches!(
+        zone.record(pinned).claim(),
+        Claim::Queued { slot: SLOT, .. }
+    ));
+}
+
+/// #3843 P0-1: a thread born with no bound affinity source (x86 CPL0, whose
+/// guest-born controls are never aliased) keeps its affinity in the record's
+/// own word. `sched_setaffinity` reaches placement through the one shared
+/// change step, so a peer refuses to adopt a lent park pinned off its CPU.
+/// A stale reference (a later incarnation of the record) changes nothing.
+#[test]
+fn an_affinity_change_reaches_an_unbound_records_adoption() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    let pinned = native_timer_park(&zone, 12, 400);
+    assert!(!zone.record(pinned.id).affinity_source().is_bound());
+    assert_eq!(zone.record(pinned.id).affinity(), 0);
+    let stale = RecordRef {
+        incarnation: pinned.incarnation.wrapping_add(1),
+        ..pinned
+    };
+    let mut effects = WakeEffects::default();
+    zone.affinity_change_effects(stale, 0x8000_0000_0000_0002, &mut effects);
+    assert_eq!(
+        zone.record(pinned.id).affinity(),
+        0,
+        "a stale change is refused"
+    );
+    assert_eq!(effects, WakeEffects::default());
+    // `sched_setaffinity(tid, {CPU 0})` while the thread is parked.
+    zone.affinity_change_effects(pinned, 1, &mut effects);
+    assert_eq!(zone.record(pinned.id).affinity(), 1);
+    assert_eq!(zone.lend_slot_timers(SLOT), 1);
+    assert_eq!(zone.adopt_carrier_deadlines(OTHER), 0);
+    assert!(matches!(
+        zone.record(pinned.id).claim(),
+        Claim::Parked { .. }
+    ));
+    assert_eq!(zone.adopt_carrier_deadlines(SLOT), 1);
+    assert_eq!(zone.timer_deadline(SLOT), Some(400));
+}
+
+/// #3843 P0-2: a park pinned to the departed CPU waits in the carrier
+/// deadline heap, refused by every peer. Moving its affinity to a peer's CPU
+/// prompts that peer (and only the CPUs the new mask allows) to look again,
+/// so it adopts the park instead of leaving its timer stranded.
+#[test]
+fn an_affinity_change_rehomes_a_lent_park() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    let pinned = native_timer_park(&zone, 12, 400);
+    let mut effects = WakeEffects::default();
+    zone.affinity_change_effects(pinned, 1, &mut effects);
+    assert_eq!(effects, WakeEffects::default(), "nothing lent yet");
+    assert_eq!(zone.lend_slot_timers(SLOT), 1);
+    assert_eq!(zone.adopt_carrier_deadlines(OTHER), 0);
+    // Moved to CPU 1 while lent: OTHER is prompted, the departed SLOT not.
+    let mut effects = WakeEffects::default();
+    zone.affinity_change_effects(pinned, 2, &mut effects);
+    assert_eq!(effects.sgi_slots().collect::<Vec<_>>(), [OTHER]);
+    assert_eq!(zone.adopt_carrier_deadlines(SLOT), 0);
+    assert_eq!(zone.adopt_carrier_deadlines(OTHER), 1);
+    assert_eq!(zone.timer_deadline(OTHER), Some(400));
+    assert_eq!(expire_at(&zone, OTHER, 400), Ok(true));
+    assert!(matches!(
+        zone.record(pinned.id).claim(),
+        Claim::Queued { slot: OTHER, .. }
+    ));
+}
+
+/// #3563: the slot's own host record's timed park is its host continuation's
+/// wait, and stays on the slot when the slot lends its timer.
+#[test]
+fn a_departed_slot_keeps_its_home_records_timed_park() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    // EL1 parks the loaded thread into the slot's home record.
+    let home = el1_park(&zone, SLOT, 11, 0x3000, 300);
+    assert_eq!(zone.slot(SLOT).host_record(), Some(home));
+    assert_eq!(zone.lend_slot_timers(SLOT), 0);
+    assert_eq!(zone.timer_deadline(SLOT), Some(300));
+    assert!(!zone.carrier_deadlines_pending());
 }
 
 /// #3821: a process alarm's due tick is folded into every slot's hardware

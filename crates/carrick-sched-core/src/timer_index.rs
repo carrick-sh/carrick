@@ -384,6 +384,12 @@ impl Index {
     pub(super) fn heap_len(&self, slot: Serving) -> u32 {
         self.tree(slot).len.load(Ordering::Relaxed)
     }
+    /// A census read of `slot`'s earliest ticket, without the tree lock and
+    /// without discarding stale roots. Values may be torn.
+    pub(super) fn root_census(&self, slot: Serving) -> Option<Ticket> {
+        let node = self.tree(slot).root.load(Ordering::Relaxed);
+        (node != 0).then(|| self.key(slot, node))
+    }
     pub(super) fn minimum(&self, slot: Serving, live: impl Fn(Ticket) -> bool) -> Option<Ticket> {
         let guard = self.lock(slot);
         loop {
@@ -410,6 +416,53 @@ impl Index {
         }
         self.remove_locked(&guard, node);
         true
+    }
+    /// Move every live ticket of heap `from` that `movable` accepts into
+    /// heap `to`, keeping each ticket's node, record, sequence, deadline and
+    /// result: the same Parked claim, now served by `to`. Stale tickets met
+    /// on the way are dropped. Both trees are locked in index order (slot
+    /// owners before `CarrierDeadline`, as [`Self::take_foreign`] locks), so
+    /// two opposite moves cannot deadlock. Returns the tickets moved.
+    pub(super) fn lend(
+        &self,
+        from: Serving,
+        to: Serving,
+        live: impl Fn(Ticket) -> bool,
+        movable: impl Fn(Ticket) -> bool,
+    ) -> usize {
+        if from == to {
+            return 0;
+        }
+        let (first, second) = if from.index() < to.index() {
+            (from, to)
+        } else {
+            (to, from)
+        };
+        let first = self.lock(first);
+        let second = self.lock(second);
+        let source = if first.slot == from { &first } else { &second };
+        let mut moved = 0;
+        // Each detach or drop restarts the scan, so it ends within the
+        // heap's population of steps; tickets that stay are passed over.
+        let mut position = 1;
+        while position <= self.tree(from).len.load(Ordering::Relaxed) {
+            let node = self.at(from, position);
+            let key = self.key(from, node);
+            if !live(key) {
+                self.remove_locked(source, node);
+                position = 1;
+                continue;
+            }
+            if !movable(key) {
+                position += 1;
+                continue;
+            }
+            let (_, detached) = self.detach_locked(source, node);
+            self.insert_locked(detached, Ticket { slot: to, ..key });
+            moved += 1;
+            position = 1;
+        }
+        moved
     }
     pub(super) fn take_foreign(
         &self,

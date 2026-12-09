@@ -2407,6 +2407,305 @@ fn mounted_static_x86_root_and_its_thread_sleep_in_ring() {
     );
 }
 
+/// Run `command` with its stdin a pipe the harness writes one byte to only
+/// after the guest printed `lines` `S` lines, each one a timed park's
+/// expiry. When they have not all come by `give_up` the harness closes
+/// stdin instead, ending the guest's read with EOF. Returns stdout, the
+/// status and stderr.
+fn run_writing_stdin_after_timer_lines(
+    command: std::process::Command,
+    lines: usize,
+    give_up: Duration,
+) -> (Vec<u8>, std::process::ExitStatus, Vec<u8>) {
+    run_writing_stdin_after_lines(
+        command,
+        |so_far| {
+            so_far
+                .split(|&b| b == b'\n')
+                .filter(|line| *line == b"S")
+                .count()
+                >= lines
+        },
+        give_up,
+        false,
+    )
+}
+
+/// Run `command` with its stdin a pipe the harness writes one byte to once
+/// the guest's stdout so far satisfies `ready`. When it has not by
+/// `give_up`, the harness writes the byte anyway when `write_on_give_up`,
+/// and otherwise closes stdin, ending the guest's read with EOF. Returns
+/// stdout, the status and stderr.
+fn run_writing_stdin_after_lines(
+    mut command: std::process::Command,
+    ready: impl Fn(&[u8]) -> bool,
+    give_up: Duration,
+    write_on_give_up: bool,
+) -> (Vec<u8>, std::process::ExitStatus, Vec<u8>) {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn the timer-line guest");
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().expect("guest stdout");
+    let mut stderr = child.stderr.take().expect("guest stderr");
+    let (line_sent, seen) = std::sync::mpsc::channel::<Vec<u8>>();
+    let reader = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut byte = [0u8; 1];
+        while let Ok(1) = stdout.read(&mut byte) {
+            all.push(byte[0]);
+            if byte[0] == b'\n' {
+                let _ = line_sent.send(all.clone());
+            }
+        }
+        all
+    });
+    let errors = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = stderr.read_to_end(&mut all);
+        all
+    });
+    let start = Instant::now();
+    while let Some(remaining) = give_up.checked_sub(start.elapsed()) {
+        match seen.recv_timeout(remaining) {
+            Ok(so_far) if ready(&so_far) => {
+                if let Some(mut pipe) = stdin.take() {
+                    let _ = pipe.write_all(b"x");
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    if write_on_give_up && let Some(mut pipe) = stdin.take() {
+        let _ = pipe.write_all(b"x");
+    }
+    // Writing nothing and closing ends the root's read with EOF.
+    drop(stdin);
+    let status = match child
+        .wait_timeout(Duration::from_secs(60))
+        .expect("wait for the timer-line guest")
+    {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            panic!("the timer-line guest did not exit within 60 s of its stdin closing");
+        }
+    };
+    (
+        reader.join().expect("guest stdout reader"),
+        status,
+        errors.join().expect("guest stderr reader"),
+    )
+}
+
+/// #3563: timed parks on the boot CPU's slot expire on time while the run
+/// root waits on the host. The root, pinned to CPU 0, blocks in a host read
+/// of stdin, and its executor leaves vCPU 0 for the host run queue; a
+/// sleeper's 300 ms `nanosleep` parked on slot 0's timer was served by
+/// nothing until the root's read returned. The harness writes stdin only
+/// after every sleeper's line, so on main a sleeper parked there woke only
+/// after the harness gave up and closed stdin (`R0` before the last `S`).
+/// Linux prints the `S` lines, then `R1`. Runs on KVM and, under
+/// `CARRICK_VCPU=soft`, on the soft carrier, two CPUs each.
+fn boot_slot_timer_expires_while_root_waits_on_host(
+    defines: &[&str],
+    sleepers: usize,
+    label: &str,
+) {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join(label);
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/x86_root_host_wait_peer_timer.c");
+    let mut flags = vec!["-O2", "-pthread"];
+    flags.extend_from_slice(defines);
+    x86_process_entry::compile_static_fixture(&source, &elf, &flags);
+    // A long give-up keeps the verdict about ordering, not speed: on time,
+    // every sleeper's line comes 300 ms after its park.
+    let give_up = Duration::from_secs(if using_soft_vcpu() { 60 } else { 10 });
+    let mut expected = b"S\n".repeat(sleepers);
+    expected.extend_from_slice(b"R1\n");
+    let mut native = clean_std_command("taskset");
+    native.args(["-c", "0-1"]).arg(&elf);
+    let (native_stdout, native_status, _) =
+        run_writing_stdin_after_timer_lines(native, sleepers, give_up);
+    assert_eq!(
+        (native_status.code(), native_stdout.as_slice()),
+        (Some(7), expected.as_slice()),
+        "native oracle"
+    );
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let (mut command, _scope) = mounted_run_command(
+        &elf,
+        label,
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        &run_dir,
+    );
+    command.env("CARRICK_EXPOSED_CPUS", "2");
+    let (stdout, status, stderr) = run_writing_stdin_after_timer_lines(command, sleepers, give_up);
+    assert_eq!(
+        (status.code(), String::from_utf8_lossy(&stdout)),
+        (
+            native_status.code(),
+            String::from_utf8_lossy(&native_stdout)
+        ),
+        "`R0` before an `S`: a sleeper's park on slot 0 expired only after the \
+         root's host read ended. stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+}
+
+/// #3563: eight sleepers spread over both CPUs; those parked on slot 0's
+/// timer move to the idle peer, which adopts them at its idle pass.
+#[test]
+fn mounted_static_x86_boot_slot_timer_expires_while_root_waits_on_host() {
+    boot_slot_timer_expires_while_root_waits_on_host(&[], 8, "root-host-wait-peer-timer");
+}
+
+/// #3563: the peer never idles (a spinner pinned to CPU 1 holds it) and
+/// arms no timer of its own, so only the reschedule that announces the lent
+/// park makes it adopt the park.
+#[test]
+fn mounted_static_x86_boot_slot_timer_expires_on_a_busy_peer_while_root_waits_on_host() {
+    boot_slot_timer_expires_while_root_waits_on_host(
+        &["-DBUSY_PEER"],
+        1,
+        "root-host-wait-busy-peer-timer",
+    );
+}
+
+/// One side's exit status and stdout lines in a pinned-park run.
+type PinnedParkSide = (Option<i32>, Vec<String>);
+
+/// Run the pinned-park fixture natively (`taskset -c 0-<cpus-1>`) and on the
+/// mounted carrier with `cpus` exposed CPUs; the harness writes stdin once a
+/// `P` line came, or at `give_up` writes it anyway (`write_on_give_up`) or
+/// closes it. Returns each side's status and its stdout lines, sorted when
+/// `sort` (the order of the root's and the sleeper's lines is then not the
+/// claim).
+fn pinned_park_lines(
+    defines: &[&str],
+    cpus: usize,
+    label: &str,
+    give_up: Duration,
+    write_on_give_up: bool,
+    sort: bool,
+) -> (PinnedParkSide, PinnedParkSide, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join(label);
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/x86_root_host_wait_pinned_park.c");
+    let mut flags = vec!["-O2", "-pthread"];
+    flags.extend_from_slice(defines);
+    x86_process_entry::compile_static_fixture(&source, &elf, &flags);
+    let p_line = |so_far: &[u8]| {
+        so_far
+            .split(|&b| b == b'\n')
+            .any(|l| l.first() == Some(&b'P'))
+    };
+    let sorted = |out: &[u8]| {
+        let mut lines: Vec<String> = String::from_utf8_lossy(out)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        if sort {
+            lines.sort();
+        }
+        lines
+    };
+    let mut native = clean_std_command("taskset");
+    native.args(["-c", &format!("0-{}", cpus - 1)]).arg(&elf);
+    let (native_stdout, native_status, _) =
+        run_writing_stdin_after_lines(native, p_line, give_up, write_on_give_up);
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let (mut command, _scope) = mounted_run_command(
+        &elf,
+        label,
+        false,
+        &empty_image_archive(),
+        None,
+        &[],
+        &run_dir,
+    );
+    command.env("CARRICK_EXPOSED_CPUS", cpus.to_string());
+    let (stdout, status, stderr) =
+        run_writing_stdin_after_lines(command, p_line, give_up, write_on_give_up);
+    (
+        (native_status.code(), sorted(&native_stdout)),
+        (status.code(), sorted(&stdout)),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+/// #3843 P0-1: a thread pinned to CPU 0 with `sched_setaffinity` parks on
+/// CPU 0's timer, and the root's host read takes CPU 0 out of the guest. Its
+/// lent park may be adopted only by a CPU its live affinity allows: it runs
+/// on CPU 0 (`P0`), never on the busy peer. x86 CPL0 threads are born with
+/// no bound affinity source, so the peer read their birth mask and ran the
+/// pinned thread on CPU 1 (`P1`). Two live threads besides the root: the
+/// pinned sleeper and the spinner holding CPU 1.
+#[test]
+fn mounted_static_x86_lent_park_of_a_pinned_thread_stays_on_its_cpu() {
+    if skip_without_kvm() {
+        return;
+    }
+    let give_up = Duration::from_secs(if using_soft_vcpu() { 6 } else { 3 });
+    let (native, carrick, stderr) =
+        pinned_park_lines(&[], 2, "root-host-wait-pinned-park", give_up, true, true);
+    assert_eq!(
+        native,
+        (Some(7), vec!["P0".to_owned(), "R1".to_owned()]),
+        "native oracle"
+    );
+    assert_eq!(
+        carrick, native,
+        "`P1`: a peer adopted the park of a thread pinned to CPU 0. stderr: {stderr}"
+    );
+}
+
+/// #3843 P0-2: the pinned sleeper's lent park waits in the carrier deadline
+/// heap, refused by both peers. The spinner moves the sleeper's affinity to
+/// the third CPU while the park is lent; that CPU is idle with no timer, so
+/// only the change can prompt it to take the park over and run the sleeper
+/// when its 1 s nap ends, before the root's read returns (`PT`, then `R1`,
+/// as on Linux). A change that strands the park leaves the sleeper parked
+/// until the harness gives up. Two live threads besides the root.
+#[test]
+fn mounted_static_x86_affinity_change_rehomes_a_lent_park() {
+    if skip_without_kvm() {
+        return;
+    }
+    let give_up = Duration::from_secs(if using_soft_vcpu() { 30 } else { 10 });
+    let (native, carrick, stderr) = pinned_park_lines(
+        &["-DMOVE"],
+        3,
+        "root-host-wait-moved-park",
+        give_up,
+        false,
+        false,
+    );
+    assert_eq!(
+        native,
+        (Some(7), vec!["PT".to_owned(), "R1".to_owned()]),
+        "native oracle"
+    );
+    assert_eq!(
+        carrick, native,
+        "no `PT` line while the root waited: the moved park was stranded. stderr: {stderr}"
+    );
+}
+
 /// #2876: the interval-timer family is served in ring. `alarm` (x86 37),
 /// `setitimer`/`getitimer` (ITIMER_REAL) and `pause` (x86 34) answer as on
 /// native Linux for the run root, its fork child, its exec image and two

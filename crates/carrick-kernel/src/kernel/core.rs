@@ -1434,6 +1434,19 @@ impl Kernel {
         }
     }
 
+    /// The vCPU of carrier-zone `slot` is out of the guest while its executor
+    /// waits on the host run queue ([`crate::el1_zone::lend_carrier_slot_timers`]).
+    /// Nothing when no carrier zone is bound (ARM's process-global zone, or
+    /// before the x86 carrier binds its zone). Returns the parks lent.
+    pub fn lend_carrier_slot_timers(&self, slot: carrick_sched_core::SlotId) -> usize {
+        let Some(owner) = self.ipc.lock().clone() else {
+            return 0;
+        };
+        owner.carrier_zone().map_or(0, |carrier| {
+            crate::el1_zone::lend_carrier_slot_timers(carrier, slot)
+        })
+    }
+
     /// Settle the completions the ring deferred to this kernel's carrier
     /// zone (x86 CPL0), at the host boundary that consumed their doorbell.
     pub(crate) fn hand_back_carrier_completions(&self) {

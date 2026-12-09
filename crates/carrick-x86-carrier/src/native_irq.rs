@@ -145,7 +145,13 @@ pub unsafe fn carrier_receive_irq<P: Personality>(
     {
         zone.cpu_enter_ring(slot, zone.current_record_ref(slot), now);
     }
-    if vector == u32::from(interrupts::TIMER_VECTOR) {
+    // A reschedule while a stepped-away slot's timed parks wait in the
+    // carrier deadline heap is this CPU's cue to adopt them (#3563): its
+    // timer check takes them over and arms for the earliest.
+    let adopt = vector == u32::from(interrupts::RESCHED_VECTOR)
+        && crate::entry::current_slot_and_zone()
+            .is_some_and(|(_, zone, _)| zone.carrier_deadlines_pending());
+    if vector == u32::from(interrupts::TIMER_VECTOR) || adopt {
         let binding = carrick_el1::isa::x86::context::current_cpu_binding()
             .unwrap_or_else(|| crate::entry::halt());
         let slot = carrick_sched_core::SlotId::from_index(binding.cpu_slot as usize)

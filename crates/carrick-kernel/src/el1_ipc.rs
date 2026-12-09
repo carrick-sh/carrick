@@ -1643,6 +1643,12 @@ impl HostIpc {
         }
     }
 
+    /// The carrier-scoped zone this region's host releases wake into, once
+    /// a carrier bound it (x86 CPL0, #2031).
+    pub(crate) fn carrier_zone(&self) -> Option<&crate::el1_zone::CarrierZone> {
+        self.carrier_zone.get()
+    }
+
     /// Bind the carrier-scoped zone this region's host releases wake into.
     /// A carrier binds once; a second binding is refused, never replaced.
     pub fn bind_carrier_zone(

@@ -815,6 +815,14 @@ pub(crate) trait PersistentExecutor: 'static {
         None
     }
 
+    /// The carrier-zone slot (x86 CPL0) of a vCPU that has no guest idle
+    /// entry of its own and so leaves the guest while this executor waits on
+    /// the host run queue: the slot lends its timed parks for that wait
+    /// (#3563).
+    fn carrier_away_slot(&self) -> Option<carrick_el1_abi::SlotId> {
+        None
+    }
+
     #[cfg(test)]
     fn residency_generation(&self) -> super::residency::ResidencyGeneration {
         super::residency::ResidencyGeneration::INITIAL

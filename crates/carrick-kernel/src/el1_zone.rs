@@ -1776,6 +1776,30 @@ fn refuse_ring_occupant(
     }
 }
 
+/// The vCPU of carrier-zone `slot` (x86 CPL0) leaves the guest for as long
+/// as its executor waits on the host run queue, and has no guest idle entry
+/// of its own (the boot CPU). Nothing serves the slot's timer meanwhile, so
+/// a thread parked there with a deadline would sleep until the executor came
+/// back, however long its host wait lasts (#3563). The slot lends its timed
+/// parks to the carrier deadline heap, and every live peer is resched: each
+/// adopts, at its timer check, the parks whose threads may run on it.
+/// Returns the parks lent.
+pub(crate) fn lend_carrier_slot_timers(carrier: &CarrierZone, slot: SlotId) -> usize {
+    let zone = carrier.zone();
+    let lent = zone.lend_slot_timers(slot);
+    if lent != 0 {
+        for index in 0..carrick_sched_core::ZONE_SLOTS {
+            if let Some(peer) = SlotId::from_index(index)
+                && peer != slot
+                && zone.slot(peer).is_live()
+            {
+                carrier.resched(peer);
+            }
+        }
+    }
+    lent
+}
+
 /// Executor `driver` of `slot` is back from its blocking host wait.
 pub fn come_back_to_slot(slot: SlotId, driver: u64) {
     if let Some(zone) = zone() {

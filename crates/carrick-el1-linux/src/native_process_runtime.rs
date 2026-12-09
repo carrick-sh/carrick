@@ -12896,13 +12896,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         }
         let mut notification = RingAffinityNotification(WakeEffects::default());
         // Both venues publish and notify through this one shared operation.
-        // Placement reads the exact retained authority; no slot or record copy
-        // is rewritten by a guest-switched caller.
+        // Placement reads the exact retained authority when the record binds
+        // it; a record born unbound (x86 CPL0) takes the mask into its own
+        // word in the same shared step, so no venue places on a stale mask.
         control.change_affinity(effective, &mut notification);
         if let Some(record) = control.zone_record() {
-            self.source
-                .zone
-                .affinity_change_effects(record, &mut notification.0);
+            self.source.zone.affinity_change_effects(
+                record,
+                effective.words()[0],
+                &mut notification.0,
+            );
         }
         drop(graph);
         self.source.zone.probe_held(&mut notification.0);
