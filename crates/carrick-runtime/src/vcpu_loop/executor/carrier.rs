@@ -51,7 +51,7 @@ pub(crate) mod forward;
     target_os = "linux",
     target_arch = "aarch64"
 ))]
-pub(crate) mod soft_a64;
+pub mod soft_a64;
 #[cfg(test)]
 mod tests;
 

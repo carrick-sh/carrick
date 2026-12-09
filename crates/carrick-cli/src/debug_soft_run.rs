@@ -1,7 +1,7 @@
 //! `carrick debug soft-run`: one AArch64 Linux process on the soft AArch64
 //! CPU (#1236), from a rootfs directory, through the production EL1 image and
 //! the production kernel dispatcher, its root run by the shared
-//! `CarrierExecutor` pool (`carrick_runtime::soft_a64::run_soft_a64_root`,
+//! `CarrierExecutor` pool (`carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root`,
 //! #3631 L2b-2), as KVM x86 and soft x86 run theirs. Diagnostics only: it
 //! is the soft-a64 provider of `carrick debug discover` (#1906), so a parity
 //! row's first single-process command reaches ARM semantics on a Linux host.
@@ -194,11 +194,8 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         executor_entries: 0,
         soft_cpu: None,
     };
-    // The soft CPU executes translated blocks natively: only a Linux arm64
-    // host runs it, and anywhere else the block runner refuses the host.
-    #[cfg(target_arch = "aarch64")]
-    let status = match carrick_runtime::soft_a64::run_soft_a64_root(&config) {
-        Ok(run) => {
+    let status = match run_root(&config) {
+        Ok((run, executor_entries)) => {
             use std::io::Write as _;
             std::io::stdout().write_all(&run.stdout)?;
             std::io::stdout().flush()?;
@@ -213,7 +210,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                 .map(|&(nr, name, count)| (nr, name.to_owned(), count))
                 .collect();
             summary.census_published = publish_census(&run.engine)?;
-            summary.executor_entries = run.executor_entries;
+            summary.executor_entries = executor_entries;
             summary.soft_cpu = Some(run.engine.vcpu().run_work().into());
             match run.terminating_fault {
                 Some(fault) => {
@@ -233,15 +230,6 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             CARRIER_ERROR_STATUS
         }
     };
-    #[cfg(not(target_arch = "aarch64"))]
-    let status = {
-        let _ = &config;
-        summary.carrier_error = Some(match carrick_softcpu_aarch64_host::HostBlockRunner::new() {
-            Err(error) => format!("HostBlockRunner::new failed: {error:?}"),
-            Ok(_) => "the soft A64 executor pool runs only on a Linux arm64 host".to_owned(),
-        });
-        CARRIER_ERROR_STATUS
-    };
     eprintln!("{}", summary_line(&summary));
     if let Some(path) = options.summary_out {
         std::fs::write(path, serde_json::to_vec_pretty(&summary)?)
@@ -250,8 +238,39 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
     Ok(status)
 }
 
-/// Publish the terminal census when `CARRICK_EL1_CENSUS` asks for one.
+/// Run the root through the shared executor pool: the production soft A64
+/// path on a Linux arm64 host.
 #[cfg(target_arch = "aarch64")]
+fn run_root(
+    config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+) -> Result<
+    (
+        carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
+        u64,
+    ),
+    String,
+> {
+    carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(config)
+}
+
+/// Anywhere else the soft CPU's block runner refuses the host.
+#[cfg(not(target_arch = "aarch64"))]
+fn run_root(
+    _config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+) -> Result<
+    (
+        carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
+        u64,
+    ),
+    String,
+> {
+    Err(match carrick_softcpu_aarch64_host::HostBlockRunner::new() {
+        Err(error) => format!("HostBlockRunner::new failed: {error:?}"),
+        Ok(_) => "the soft A64 executor pool runs only on a Linux arm64 host".to_owned(),
+    })
+}
+
+/// Publish the terminal census when `CARRICK_EL1_CENSUS` asks for one.
 fn publish_census(
     engine: &carrick_softcpu_aarch64_host::SoftAarch64Engine<
         carrick_softcpu_aarch64_host::HostBlockRunner,
@@ -279,7 +298,6 @@ fn publish_census(
 
 /// The EL1 image's live counters in the engine's EL1 region, the record a
 /// carrier's terminal census is cut from. `None` when nothing is mapped there.
-#[cfg(target_arch = "aarch64")]
 fn el1_counters(
     engine: &carrick_softcpu_aarch64_host::SoftAarch64Engine<
         carrick_softcpu_aarch64_host::HostBlockRunner,

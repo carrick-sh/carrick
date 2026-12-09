@@ -616,9 +616,10 @@ fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelConte
         },
         |state, _generation| SoftA64TaskBinding::new(&context, state),
         |_| {
-            Ok(super::SoftA64ServiceShared::new(
+            Ok((
                 SharedForwardHost::new(Arc::clone(&dispatcher)),
                 capabilities,
+                Arc::default(),
             ))
         },
     )

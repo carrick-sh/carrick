@@ -1004,6 +1004,44 @@ where
     scope: El1ApertureScope,
 }
 
+/// The soft carrier a shared-executor seat drives (#3631 L2b-2): its
+/// engine, and, for a booted root, the root's in-guest zone and thread (a
+/// bare engine has neither).
+pub struct SoftSeatCarrier<X>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    pub engine: SoftAarch64Engine<X>,
+    pub zone: Option<SoftZone>,
+    pub root: Option<Arc<carrick_kernel::kernel::Thread>>,
+}
+
+impl<X> SoftSeatCarrier<X>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    /// A bare engine with no zone.
+    pub fn bare(engine: SoftAarch64Engine<X>) -> Self {
+        Self {
+            engine,
+            zone: None,
+            root: None,
+        }
+    }
+}
+
+/// What a soft run's exit services tallied, for its summary.
+#[derive(Clone, Debug, Default)]
+pub struct SoftRunTally {
+    pub reply_census: Hvc2ReplyCensus,
+    /// `(native nr, count)` the capability profile refused with ENOSYS.
+    pub refused_by_runner: std::collections::BTreeMap<u64, u64>,
+    /// The synchronous fault whose default action ended the run.
+    pub terminating_fault: Option<SoftFaultTermination>,
+}
+
 /// Who publishes the booted root's first image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoftRootTaskState {
