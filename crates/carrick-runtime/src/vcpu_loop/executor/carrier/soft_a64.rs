@@ -84,9 +84,11 @@ pub(crate) struct SoftA64Stop {
     pub(crate) exit: SoftZoneExit,
 }
 
-/// The idle peer's stop. The soft seat has no idle peer until the zone
-/// joins the pool (L2b), so no idle entry is ever made.
-pub(crate) enum SoftA64NoIdle {}
+/// The idle peer's stop: what the vCPU's run in EL1's idle loop ended on
+/// (`None`: EL1 left the loop for the host, or a kick).
+pub(crate) struct SoftA64IdleStop {
+    next: Result<Option<RawSyscall>, TrapError>,
+}
 
 /// Hands the carrier's one engine to the seat claimed for slot 0, and takes
 /// it back when that seat retires, so the run's driver reads the engine's
@@ -212,6 +214,17 @@ impl SoftA64Seat {
         Ok(&mut self.carrier_mut()?.engine)
     }
 
+    /// Refuse an idle-lane operation unless the seat is a zoned idle peer
+    /// holding no task: the idle entry overwrites the vCPU's registers.
+    fn idle_peer(&self, operation: &str) -> Result<(), TrapError> {
+        match (self.is_idle_peer_slot(), self.loaded) {
+            (true, None) => Ok(()),
+            (idle_peer, loaded) => Err(TrapError::Hypervisor(format!(
+                "soft A64 seat refused {operation}: idle peer {idle_peer}, holds {loaded:?}"
+            ))),
+        }
+    }
+
     /// Refuse an operation on a task the seat does not hold.
     fn holding(&self, task: SoftA64Task, operation: &str) -> Result<(), TrapError> {
         if self.loaded == Some(task) {
@@ -230,7 +243,7 @@ impl CarrierSeat for SoftA64Seat {
     type Cpu = SoftA64Cpu;
     type Factory = SoftA64SeatFactory;
     type Stopped = SoftA64Stop;
-    type IdleStopped = SoftA64NoIdle;
+    type IdleStopped = SoftA64IdleStop;
 
     fn physical_slot(&self) -> Option<CpuId> {
         Some(CpuId::new(SOFT_A64_SEAT_SLOT as u32))
@@ -293,8 +306,13 @@ impl CarrierSeat for SoftA64Seat {
         }
     }
 
+    /// A zoned seat waits in EL1's idle loop while it holds no task, as
+    /// an HVF executor does: a wake of the zone's root is a service record
+    /// in EL1's run queue, which a worker parked on the host run queue
+    /// never sees (#3631: sleep, pipe and first-touch roots never resumed).
+    /// A bare seat (no zone) has no guest scheduler to wait in.
     fn is_idle_peer_slot(&self) -> bool {
-        false
+        self.zone_slot().is_some()
     }
 
     /// With a zone, EL1's scheduler on the zone's slot holds the root's
@@ -311,19 +329,27 @@ impl CarrierSeat for SoftA64Seat {
             .map(SoftZone::slot)
     }
 
-    fn arm_idle_kick(&mut self, _kick: &SoftA64Kick) -> Result<ArmedKick<SoftA64Cpu>, TrapError> {
-        Err(TrapError::Hypervisor(
-            "the soft A64 seat has no idle peer to arm".into(),
-        ))
+    fn arm_idle_kick(&mut self, kick: &SoftA64Kick) -> Result<ArmedKick<SoftA64Cpu>, TrapError> {
+        self.idle_peer("an idle arm")?;
+        ArmedKick::arm(self.engine_mut()?.vcpu_mut(), kick)
     }
 
+    /// Run the vCPU in EL1's idle loop on the zone's slot until EL1 leaves
+    /// it for the host or the armed kick stops it, then settle the slot.
     fn run_idle_peer(
         &mut self,
-        _armed: &ArmedKick<SoftA64Cpu>,
-    ) -> Result<SoftA64NoIdle, TrapError> {
-        Err(TrapError::Hypervisor(
-            "the soft A64 seat has no idle peer to enter".into(),
-        ))
+        armed: &ArmedKick<SoftA64Cpu>,
+    ) -> Result<SoftA64IdleStop, TrapError> {
+        self.idle_peer("an idle entry")?;
+        let SoftSeatCarrier { engine, zone, .. } = self.carrier_mut()?;
+        let zone = zone
+            .as_ref()
+            .ok_or_else(|| TrapError::Hypervisor("the soft A64 idle peer has no zone".into()))?;
+        let next = zone
+            .run_idle(engine, |engine| engine.next_syscall_armed(armed))
+            .map_err(TrapError::Hypervisor)?;
+        zone.settle_idle_exit().map_err(TrapError::Hypervisor)?;
+        Ok(SoftA64IdleStop { next })
     }
 }
 
@@ -1075,9 +1101,21 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
     fn service_idle_stop(
         &mut self,
         _lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
-        stopped: SoftA64NoIdle,
+        stopped: SoftA64IdleStop,
     ) -> Result<IdleStop, TrapError> {
-        match stopped {}
+        match stopped.next {
+            // EL1 left its idle loop for the host (a service record, or
+            // host work), or a kick: the pool probes the zone again.
+            Ok(None) => Ok(IdleStop::Idle),
+            // EL1 ran a thread at EL0 on the idle vCPU. The soft carrier
+            // runs one root, which a host executor always loads; a native
+            // owner's idle service is not served here.
+            Ok(Some(raw)) => Err(Self::unserved(&format!(
+                "a native syscall {} on the idle peer",
+                raw.native_number.0
+            ))),
+            Err(error) => Err(error),
+        }
     }
 
     fn retarget_loaded_exec(
