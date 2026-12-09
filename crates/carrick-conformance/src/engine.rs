@@ -15,7 +15,7 @@
 use crate::manifest::Suite;
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,6 +24,9 @@ pub struct RunOutput {
     pub stdout_path: PathBuf,
     pub stderr_path: PathBuf,
     pub exit_code: i32,
+    /// Terminating Unix signal when the subprocess died by signal (distinct
+    /// from normal exit codes and harness-enforced timeouts).
+    pub exit_signal: Option<i32>,
     pub timed_out: bool,
     pub elapsed_ms: u64,
     pub run_id: String,
@@ -718,9 +721,9 @@ pub(crate) fn run_one(
     // growing transcript at the kill is the only positive proof that the run
     // was progressing rather than stuck.
     let mut transcript = TranscriptGrowth::new(&stdout_path, &stderr_path);
-    let exit_code = loop {
+    let (exit_code, exit_signal) = loop {
         match child.try_wait()? {
-            Some(status) => break status.code().unwrap_or(-1),
+            Some(status) => break (status.code().unwrap_or(-1), status.signal()),
             None => {
                 if start.elapsed() >= deadline {
                     timed_out = true;
@@ -748,7 +751,7 @@ pub(crate) fn run_one(
                     }
                     // Reap whatever is left.
                     let _ = child.wait();
-                    break -1;
+                    break (-1, None);
                 }
                 transcript.sample();
                 std::thread::sleep(Duration::from_millis(200));
@@ -780,6 +783,7 @@ pub(crate) fn run_one(
         stdout_path,
         stderr_path,
         exit_code,
+        exit_signal,
         timed_out,
         elapsed_ms: elapsed_ms(start.elapsed()),
         run_id: run_id.to_string(),

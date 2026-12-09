@@ -1344,3 +1344,309 @@ fn soft_x86_cli_refuses_timeout_scale_one_without_explicit_opt_in() {
         "expected soft-x86 timeout scale refusal in stderr: {stderr}"
     );
 }
+
+#[test]
+fn suiteboard_diagnostics_transcripts_refusals_and_failures_md() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    let shard_dir = dir.path().join("shard-out");
+    let transcripts_dir = shard_dir.join("transcripts");
+    fs::create_dir_all(&shard_dir).unwrap();
+    let shard1 = shard_dir.join("shard-1.jsonl");
+    let merged = dir.path().join("merged.jsonl");
+    let failures_md = dir.path().join("failures.md");
+
+    let (lane, isa, platform, extra_flags): (&str, &str, &str, Vec<String>) =
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => ("soft-x86", "x86_64", "linux/amd64", Vec::new()),
+            ("linux", "aarch64") => {
+                let fake_elf = dir.path().join("carrick-el1");
+                fs::write(&fake_elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+                let root_dir = dir.path().join("rootfs");
+                fs::create_dir(&root_dir).unwrap();
+                let digest = "0".repeat(64);
+                let image = format!("localhost:5005/fixture@sha256:{digest}");
+                let rootfs_map = dir.path().join("rootfs-map.json");
+                fs::write(
+                    &rootfs_map,
+                    serde_json::to_vec(&serde_json::json!({
+                        &image: {
+                            "root": root_dir,
+                            "image_digest": format!("sha256:{digest}"),
+                            "env": [],
+                            "entrypoint": [],
+                            "cmd": [],
+                            "workdir": "/"
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                (
+                    "soft-a64",
+                    "aarch64",
+                    "linux/arm64",
+                    vec![
+                        "--el1-elf".to_string(),
+                        fake_elf.to_string_lossy().into_owned(),
+                        "--soft-rootfs-map".to_string(),
+                        rootfs_map.to_string_lossy().into_owned(),
+                    ],
+                )
+            }
+            _ => return,
+        };
+
+    // Fake carrick fixture exercising all 4 diagnostic shapes through the real CLI:
+    // - fixture-match: clean pass -> no transcript written, absent from failures.md
+    // - fixture-fail: >64 KiB stdout, OSError on stderr, >70 KiB census blob with refusals, exit 1
+    // - fixture-fatal: CARRICK_LAST_FATAL line without leading newline + SIGABRT
+    // - fixture-hang: declared 1s timeout (2s at scale 2.0) -> hung + timed_out transcript
+    let fake_bin = dir.path().join("fake-carrick");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  *fixture-match*)
+    printf 'TAP version 13\n1..1\nok 1 - passes\n'
+    printf '%s\n' 'CARRICK_SYSCALL_CENSUS {{"refusal_evidence":{{"schema":1,"isa":"{isa}","complete":true,"rows":[]}}}}' >&2
+    exit 0
+    ;;
+  *fixture-fail*)
+    python3 -c 'import sys; sys.stdout.write("A" * 70000 + "\nTAIL-STDOUT-MARKER\n")'
+    printf 'Traceback (most recent call last):\n  File "test_socket.py", line 1\nOSError: [Errno 38] Function not implemented\n' >&2
+    python3 -c 'import json, sys; pad = "z" * 72000; doc = {{"refusal_evidence": {{"schema": 1, "isa": "{isa}", "complete": True, "rows": [{{"nr": 257, "caller": "native_child", "refused": 12, "venue_refused": 0, "allowlisted": True}}, {{"nr": 275, "caller": "root", "refused": 4, "venue_refused": 1, "allowlisted": False}}]}}, "pad": pad}}; sys.stderr.write("CARRICK_SYSCALL_CENSUS " + json.dumps(doc) + "\n")'
+    exit 1
+    ;;
+  *fixture-fatal*)
+    printf 'partial-guest-stderrcarrick fatal [hvpatch::mm]: bad slot 0xdead\n' >&2
+    kill -ABRT $$
+    ;;
+  *fixture-hang*)
+    printf 'still waiting on futex\n'
+    exec sleep 10
+    ;;
+esac
+exit 2
+"#
+    );
+    fs::write(&fake_bin, script).unwrap();
+    let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_bin, perms).unwrap();
+
+    let digest = "0".repeat(64);
+    let image = format!("localhost:5005/fixture@sha256:{digest}");
+    let manifest = dir.path().join("suites.toml");
+    let cache = dir.path().join("oracle.jsonl");
+    let mut specs = String::new();
+    let mut rows = String::new();
+    for &(name, timeout_s) in &[
+        ("fixture-match", 30u64),
+        ("fixture-fail", 30u64),
+        ("fixture-fatal", 30u64),
+        ("fixture-hang", 1u64),
+    ] {
+        specs.push_str(&format!(
+            r#"
+[[suite]]
+name = "{name}"
+ecosystem = "node"
+image = "{image}"
+cmd = ["{name}"]
+verdict = "tap"
+tier = "full"
+weight = "light"
+timeout_s = {timeout_s}
+carrick_flags = ["--fs", "host"]
+"#
+        ));
+        let key = format!(
+            r#"{{"docker_platform":"{platform}","image":"{image}","cmd":["{name}"],"docker_flags":[],"entrypoint":null,"bind_mounts":[],"env":[],"workdir":null,"verdict":"tap","parser_profile":"suiteboard-v1","timeout_s":{timeout_s}}}"#
+        );
+        rows.push_str(
+            &serde_json::json!({
+                "name": name,
+                "key": key,
+                "elapsed_ms": 200,
+                "served_ordinals": [],
+                "result": {
+                    "result": "success",
+                    "totals": {"n": 1, "passed": 1, "failed": 0, "broken": 0, "skipped": 0},
+                    "ids": {"tap:1:passes#1": "ok"}
+                }
+            })
+            .to_string(),
+        );
+        rows.push('\n');
+    }
+    fs::write(&manifest, specs).unwrap();
+    fs::write(&cache, rows).unwrap();
+
+    let shard_out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args([
+            "--lane",
+            lane,
+            "--local-timeout-scale",
+            "2.0",
+            "--tier",
+            "full",
+            "--runs",
+            "1",
+            "--shard",
+            "1/1",
+            "--workers",
+            "1",
+            "--no-image-refresh",
+            "--require-cached-oracle",
+        ])
+        .args(&extra_flags)
+        .arg("--carrick-bin")
+        .arg(&fake_bin)
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--oracle-cache")
+        .arg(&cache)
+        .arg("--jsonl")
+        .arg(&shard1)
+        .arg("--transcript-dir")
+        .arg(&transcripts_dir)
+        .output()
+        .unwrap();
+    let shard_stderr = String::from_utf8_lossy(&shard_out.stderr);
+    assert_eq!(shard_out.status.code(), Some(1), "stderr: {shard_stderr}");
+
+    // Match row must NOT produce a transcript artifact.
+    assert!(
+        !transcripts_dir.join("fixture-match.json").exists(),
+        "match row must not write a transcript artifact"
+    );
+
+    // Non-match rows must each produce a bounded transcript artifact.
+    let fail_art: Value = serde_json::from_slice(
+        &fs::read(transcripts_dir.join("fixture-fail.json")).expect("fixture-fail transcript"),
+    )
+    .unwrap();
+    assert_eq!(fail_art["schema"], "carrick.transcript.v1");
+    assert_eq!(fail_art["exit_code"], 1);
+    assert!(fail_art["signal"].is_null());
+    assert_eq!(fail_art["timed_out"], false);
+    assert_eq!(fail_art["stdout"]["truncated"], true);
+    let stdout_tail = fail_art["stdout"]["tail"].as_str().unwrap();
+    assert_eq!(
+        stdout_tail.len(),
+        carrick_conformance::diagnostics::MAX_TRANSCRIPT_TAIL_BYTES
+    );
+    assert!(stdout_tail.ends_with("TAIL-STDOUT-MARKER\n"));
+    // The 72 KiB CARRICK_SYSCALL_CENSUS line must have been stripped before
+    // tail bounding, leaving guest stderr untruncated and readable.
+    assert_eq!(fail_art["stderr"]["truncated"], false);
+    let stderr_tail = fail_art["stderr"]["tail"].as_str().unwrap();
+    assert!(stderr_tail.contains("OSError: [Errno 38] Function not implemented"));
+    assert!(!stderr_tail.contains("CARRICK_SYSCALL_CENSUS"));
+    let fail_refusals = fail_art["refusals"].as_array().unwrap();
+    assert_eq!(fail_refusals.len(), 2);
+    assert_eq!(fail_refusals[0]["nr"], 257);
+    assert_eq!(fail_refusals[0]["total"], 12);
+    assert_eq!(fail_refusals[1]["nr"], 275);
+    assert_eq!(fail_refusals[1]["total"], 5);
+    assert_eq!(fail_refusals[1]["venue_refused"], 1);
+
+    let fatal_art: Value = serde_json::from_slice(
+        &fs::read(transcripts_dir.join("fixture-fatal.json")).expect("fixture-fatal transcript"),
+    )
+    .unwrap();
+    assert!(fatal_art["exit_code"].is_null());
+    assert_eq!(fatal_art["signal"], libc::SIGABRT);
+    assert_eq!(fatal_art["signal_name"], "SIGABRT");
+    assert_eq!(fatal_art["fatal"]["domain"], "hvpatch::mm");
+    assert_eq!(fatal_art["fatal"]["message"], "bad slot 0xdead");
+
+    let hang_art: Value = serde_json::from_slice(
+        &fs::read(transcripts_dir.join("fixture-hang.json")).expect("fixture-hang transcript"),
+    )
+    .unwrap();
+    assert_eq!(hang_art["verdict"], "hung");
+    assert_eq!(hang_art["timed_out"], true);
+    assert!(
+        hang_art["stdout"]["tail"]
+            .as_str()
+            .unwrap()
+            .contains("still waiting on futex")
+    );
+
+    // Run `--merge-shards --failures-md` and verify both merged JSONL and failures.md.
+    let merge_out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args(["--allow-partial-shards", "--merge-shards"])
+        .arg(&shard1)
+        .arg("--jsonl")
+        .arg(&merged)
+        .arg("--failures-md")
+        .arg(&failures_md)
+        .output()
+        .unwrap();
+    let merge_stderr = String::from_utf8_lossy(&merge_out.stderr);
+    assert_eq!(merge_out.status.code(), Some(1), "stderr: {merge_stderr}");
+
+    let observations: Vec<Value> = fs::read_to_string(&merged)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(observations.len(), 4);
+    let m_row = observations
+        .iter()
+        .find(|r| r["name"] == "fixture-match")
+        .unwrap();
+    assert_eq!(m_row["verdict"], "match");
+    assert!(m_row.get("diagnostics").is_none());
+    assert!(m_row.get("refusals").is_none());
+
+    let f_row = observations
+        .iter()
+        .find(|r| r["name"] == "fixture-fail")
+        .unwrap();
+    assert_eq!(f_row["verdict"], "incomplete");
+    assert_eq!(
+        f_row["diagnostics"]["transcript_path"],
+        "transcripts/fixture-fail.json"
+    );
+    assert_eq!(f_row["refusals"][0]["nr"], 257);
+
+    let md = fs::read_to_string(&failures_md).expect("failures.md written");
+    assert!(md.contains("Non-match rows: **3 / 4**"), "{md}");
+    assert!(md.contains("Rows with `CARRICK_LAST_FATAL`: **1**"), "{md}");
+    assert!(md.contains("Rows with syscall refusals: **1**"), "{md}");
+    assert!(
+        md.contains(&format!("| {isa} | 257 | native_child | 1 | 12 | yes |")),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!("| {isa} | 275 | root | 1 | 5 | no |")),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!(
+            "| `fixture-fail` | `incomplete` (none, exit 1) | `OSError: [Errno 38] Function not implemented` | {isa}:257(child)x12, {isa}:275(root)x5(v=1) |"
+        )),
+        "{md}"
+    );
+    assert!(
+        md.contains(
+            "| `fixture-fatal` | `carrick_crash` (none, fatal, SIGABRT) | `carrick fatal [hvpatch::mm]: bad slot 0xdead` | — |"
+        ),
+        "{md}"
+    );
+    assert!(
+        md.contains("| `fixture-hang` | `hung` (truncated, timeout) |"),
+        "{md}"
+    );
+    assert!(
+        !md.contains("fixture-match"),
+        "Match row must not appear in failures.md: {md}"
+    );
+}

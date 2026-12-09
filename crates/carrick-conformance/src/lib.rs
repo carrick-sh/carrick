@@ -1,6 +1,7 @@
 //! Shared manifest and launch rules.
 pub mod argv;
 pub mod census;
+pub mod diagnostics;
 pub mod engine;
 pub mod lane;
 pub mod manifest;

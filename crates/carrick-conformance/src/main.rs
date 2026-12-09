@@ -12,6 +12,7 @@
 
 use carrick_conformance::argv;
 mod closure;
+use carrick_conformance::diagnostics;
 use carrick_conformance::engine;
 mod generate;
 mod images;
@@ -151,6 +152,16 @@ struct Args {
     /// cannot destroy an expensive one's data.
     #[arg(long)]
     jsonl: Option<PathBuf>,
+    /// Directory for bounded per-row failure transcript artifacts (last 64 KiB
+    /// of stdout and stderr, exit/signal, `CARRICK_LAST_FATAL`, and refusals).
+    /// Defaults to `<results-dir>/transcripts` whenever `--shard` is used.
+    #[arg(long, value_name = "DIR")]
+    transcript_dir: Option<PathBuf>,
+    /// Write a merged Markdown failure-diagnostics summary (`failures.md`:
+    /// row, status, first error line, top refusals) to this path. Defaults to
+    /// `<results-dir>/failures.md` during `--merge-shards`.
+    #[arg(long, value_name = "PATH")]
+    failures_md: Option<PathBuf>,
     /// Rewrite baseline.jsonl + support-matrix.md from this run (guarded).
     #[arg(long)]
     bless: bool,
@@ -518,6 +529,8 @@ fn run() -> anyhow::Result<ExitCode> {
                     carrick_argv: Vec::new(),
                     docker_argv: Vec::new(),
                     pairs: std::collections::BTreeMap::new(),
+                    refusals: Vec::new(),
+                    diagnostics: None,
                 });
             }
             for missing in partial.shard_crashes {
@@ -549,6 +562,8 @@ fn run() -> anyhow::Result<ExitCode> {
                     carrick_argv: Vec::new(),
                     docker_argv: Vec::new(),
                     pairs: std::collections::BTreeMap::new(),
+                    refusals: Vec::new(),
+                    diagnostics: None,
                 });
             }
             completed.sort_by(|a, b| a.name.cmp(&b.name));
@@ -561,7 +576,17 @@ fn run() -> anyhow::Result<ExitCode> {
                 .collect::<Result<_, _>>()?
         };
         reports.sort_by(|a, b| a.name.cmp(&b.name));
-        write_reports(&args.results_path(), &reports)?;
+        let merged_path = args.results_path();
+        write_reports(&merged_path, &reports)?;
+        let failures_path = args.failures_md.clone().unwrap_or_else(|| {
+            merged_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("failures.md")
+        });
+        let md = diagnostics::render_failures_markdown(&reports);
+        shard::write_bytes_atomic(&failures_path, md.as_bytes())?;
         print_summary(&reports);
         return Ok(if reports.iter().any(|report| report.gating) {
             ExitCode::FAILURE
@@ -1172,10 +1197,20 @@ fn run() -> anyhow::Result<ExitCode> {
     if let Some(header) = &shard_header {
         shard::write_header(&args.results_path(), header)?;
     }
-    if let Some(parent) = args.results_path().parent() {
+    let results_path = args.results_path();
+    let transcript_dir: Option<PathBuf> = args.transcript_dir.clone().or_else(|| {
+        args.shard.as_ref().map(|_| {
+            results_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("transcripts")
+        })
+    });
+    if let Some(parent) = results_path.parent() {
         std::fs::create_dir_all(parent)?; // nosemgrep
     }
-    let stream = Mutex::new(Some(std::fs::File::create(args.results_path())?));
+    let stream = Mutex::new(Some(std::fs::File::create(&results_path)?));
     let streamed_reports = Mutex::new(Vec::new());
     let fail_fast_stop = AtomicBool::new(false);
     let phase1_gating = AtomicUsize::new(0);
@@ -1243,12 +1278,19 @@ fn run() -> anyhow::Result<ExitCode> {
                 timed_out: false,
             };
             let cout = out.as_ref().ok();
-            let rep = build_report(
+            let mut rep = build_report(
                 s,
                 cout,
                 &docker,
                 classification,
                 lane.emits_syscall_census(),
+            );
+            save_transcript_for_report(
+                transcript_dir.as_deref(),
+                &results_path,
+                &mut rep,
+                cout,
+                runs > 1,
             );
             if rep.gating {
                 let gating = phase1_gating.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1309,6 +1351,10 @@ fn run() -> anyhow::Result<ExitCode> {
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
         write_reports(&args.results_path(), &reports)?;
+        if let Some(failures_path) = &args.failures_md {
+            let md = diagnostics::render_failures_markdown(&reports);
+            shard::write_bytes_atomic(failures_path, md.as_bytes())?;
+        }
         if let Some(spec) = shard_spec {
             shard::write_sentinel(
                 &args.results_path(),
@@ -1637,10 +1683,18 @@ fn run() -> anyhow::Result<ExitCode> {
                 classification,
                 lane.emits_syscall_census(),
             );
-            match confirmations.get(&i) {
+            let mut report = match confirmations.get(&i) {
                 Some(confirmation) => adopt_serial_confirmation(report, confirmation.clone()),
                 None => report,
-            }
+            };
+            save_transcript_for_report(
+                transcript_dir.as_deref(),
+                &results_path,
+                &mut report,
+                cout,
+                runs > 1,
+            );
+            report
         })
         .collect();
 
@@ -1651,6 +1705,10 @@ fn run() -> anyhow::Result<ExitCode> {
     let gating_before = reports.iter().filter(|r| r.gating).count();
     if fail_fast.should_abort(gating_before) {
         write_reports(&args.results_path(), &reports)?;
+        if let Some(failures_path) = &args.failures_md {
+            let md = diagnostics::render_failures_markdown(&reports);
+            shard::write_bytes_atomic(failures_path, md.as_bytes())?;
+        }
         print_summary(&reports);
         eprintln!(
             "\nFAIL-FAST: {gating_before} gating verdict(s) exceeded max {}; \
@@ -1684,12 +1742,19 @@ fn run() -> anyhow::Result<ExitCode> {
                     soft_ctx_for(s),
                 )
                 .ok();
-                let rep = build_report(
+                let mut rep = build_report(
                     s,
                     cout.as_ref(),
                     &docker_sides[i],
                     classification,
                     lane.emits_syscall_census(),
+                );
+                save_transcript_for_report(
+                    transcript_dir.as_deref(),
+                    &results_path,
+                    &mut rep,
+                    cout.as_ref(),
+                    runs > 1,
                 );
                 eprintln!(
                     "  [retry] {} attempt {attempt}/{retries} -> {}{}",
@@ -1705,6 +1770,10 @@ fn run() -> anyhow::Result<ExitCode> {
     }
 
     write_reports(&args.results_path(), &reports)?;
+    if let Some(failures_path) = &args.failures_md {
+        let md = diagnostics::render_failures_markdown(&reports);
+        shard::write_bytes_atomic(failures_path, md.as_bytes())?;
+    }
     print_summary(&reports);
 
     let write_shard_sentinel = |exit_status: i32| -> anyhow::Result<()> {
@@ -1954,6 +2023,35 @@ fn build_report(
         cl.new_diffs.push(format!("syscall census: {error}"));
     }
 
+    let refusals = diagnostics::extract_refusals(&c_raw.stderr);
+    let diagnostics = if cl.verdict != Verdict::Match {
+        let (stdout_bytes, stderr_bytes, exit_code, exit_signal) = match cout {
+            Some(o) => {
+                let stdout_bytes = std::fs::read(&o.stdout_path).unwrap_or_default();
+                let stderr_bytes = std::fs::read(&o.stderr_path).unwrap_or_default();
+                let code = if o.timed_out || o.exit_signal.is_some() || o.exit_code < 0 {
+                    None
+                } else {
+                    Some(o.exit_code)
+                };
+                let sig = if o.timed_out { None } else { o.exit_signal };
+                (stdout_bytes, stderr_bytes, code, sig)
+            }
+            None => (Vec::new(), c_raw.stderr.as_bytes().to_vec(), None, None),
+        };
+        let (diag, _, _) = diagnostics::build_row_diagnostics(
+            exit_code,
+            exit_signal,
+            c_timed,
+            &stdout_bytes,
+            &stderr_bytes,
+            &cl.new_diffs,
+        );
+        Some(diag)
+    } else {
+        None
+    };
+
     SuiteReport {
         name: s.name.clone(),
         ecosystem: s.ecosystem.as_str().to_string(),
@@ -1979,6 +2077,64 @@ fn build_report(
         carrick_argv: c_argv,
         docker_argv: docker.argv.clone(),
         pairs: cl.pairs,
+        refusals,
+        diagnostics,
+    }
+}
+
+fn save_transcript_for_report(
+    transcript_dir: Option<&Path>,
+    results_path: &Path,
+    report: &mut SuiteReport,
+    cout: Option<&engine::RunOutput>,
+    disambiguate_samples: bool,
+) {
+    let Some(dir) = transcript_dir else {
+        return;
+    };
+    let sample_suffix = disambiguate_samples.then_some(report.carrick_run_id.as_str());
+    if report.verdict == Verdict::Match {
+        let stale = dir.join(diagnostics::transcript_filename(
+            &report.name,
+            sample_suffix,
+        ));
+        let _ = std::fs::remove_file(stale);
+        return;
+    }
+    let (stdout_bytes, stderr_bytes) = match cout {
+        Some(o) => (
+            std::fs::read(&o.stdout_path).unwrap_or_default(),
+            std::fs::read(&o.stderr_path).unwrap_or_default(),
+        ),
+        None => (Vec::new(), b"carrick run failed to spawn".to_vec()),
+    };
+    match diagnostics::write_transcript_artifact(
+        dir,
+        report,
+        &stdout_bytes,
+        &stderr_bytes,
+        sample_suffix,
+    ) {
+        Ok(Some(file_name)) => {
+            let results_dir = results_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let rel = dir
+                .strip_prefix(results_dir)
+                .map(|prefix| prefix.join(&file_name))
+                .unwrap_or_else(|_| dir.join(&file_name));
+            if let Some(diag) = report.diagnostics.as_mut() {
+                diag.transcript_path = Some(rel.to_string_lossy().into_owned());
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!(
+                "warning: failed to write transcript for {}: {error}",
+                report.name
+            );
+        }
     }
 }
 
@@ -3101,6 +3257,8 @@ fn write_baseline_reports(path: &Path, reports: &[SuiteReport]) -> anyhow::Resul
     let mut sanitized = reports.to_vec();
     for report in &mut sanitized {
         report.perf = None;
+        report.refusals.clear();
+        report.diagnostics = None;
     }
     write_reports(path, &sanitized)
 }
@@ -3578,6 +3736,7 @@ mod tests {
             stdout_path,
             stderr_path,
             exit_code: 0,
+            exit_signal: None,
             timed_out: false,
             elapsed_ms: 1,
             run_id: "closure-parser-test".into(),
@@ -4047,6 +4206,8 @@ mod tests {
             carrick_argv: vec!["carrick".to_string()],
             docker_argv: vec!["docker".to_string()],
             pairs: Default::default(),
+            refusals: Vec::new(),
+            diagnostics: None,
         }
     }
 
@@ -4091,6 +4252,7 @@ mod tests {
             stdout_path: PathBuf::from("/dev/null"),
             stderr_path: PathBuf::from("/dev/null"),
             exit_code: if timed_out { -1 } else { 0 },
+            exit_signal: None,
             timed_out,
             elapsed_ms: 14_181,
             run_id: "conf-test-c00".to_string(),
@@ -4303,6 +4465,28 @@ mod tests {
             carrick_argv: vec!["carrick".to_string()],
             docker_argv: vec!["docker".to_string()],
             pairs: Default::default(),
+            refusals: vec![diagnostics::RefusalSummaryEntry {
+                isa: carrick_spec::syscall_census::CensusIsa::X86_64,
+                nr: 257,
+                caller: carrick_spec::syscall_census::CallerClass::NativeChild,
+                refused: 3,
+                venue_refused: 0,
+                total: 3,
+                allowlisted: true,
+            }],
+            diagnostics: Some(diagnostics::RowDiagnostics {
+                exit_code: Some(1),
+                signal: None,
+                signal_name: None,
+                timed_out: false,
+                fatal: None,
+                first_error_line: Some("boom".to_string()),
+                transcript_path: Some("transcripts/suite.json".to_string()),
+                stdout_bytes: 10,
+                stdout_truncated: false,
+                stderr_bytes: 4,
+                stderr_truncated: false,
+            }),
         };
         let path = std::env::temp_dir().join(format!(
             "carrick-conformance-baseline-perf-{}.jsonl",
@@ -4313,6 +4497,15 @@ mod tests {
         write_baseline_reports(&path, &[report]).expect("write sanitized baseline");
 
         let text = std::fs::read_to_string(&path).expect("read sanitized baseline");
+        let parsed: serde_json::Value = serde_json::from_str(text.trim()).expect("parse baseline");
+        assert!(
+            parsed.get("refusals").is_none(),
+            "baseline must strip refusals: {text}"
+        );
+        assert!(
+            parsed.get("diagnostics").is_none(),
+            "baseline must strip diagnostics: {text}"
+        );
         assert!(
             !text.contains("\"perf\""),
             "baseline must not carry wall-clock observations: {text}"
@@ -4688,6 +4881,8 @@ mod tests {
             carrick_argv: Vec::new(),
             docker_argv: Vec::new(),
             pairs: std::collections::BTreeMap::new(),
+            refusals: Vec::new(),
+            diagnostics: None,
         };
         write_reports(&path, std::slice::from_ref(&report)).unwrap();
         let read_back = read_reports(&path).unwrap();
