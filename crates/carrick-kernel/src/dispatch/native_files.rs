@@ -1980,20 +1980,19 @@ impl SyscallDispatcher {
             },
             writable: true,
         };
-        // The description is held by one transient slot only while its
-        // mapping reference is taken, as `open`, `mmap`, `close` would.
-        let slot = crate::kernel::FileSlot::from_open_description_with_status_flags(
+        // One transient descriptor reference admits the mapping and is then
+        // dropped, as `open`, `mmap`, `close` would leave it: the mapping
+        // reference alone keeps the object.
+        let file = super::fd_table::kernel_file_description(
             Arc::new(parking_lot::RwLock::new(description)),
             carrick_abi::LINUX_O_RDWR,
-            0,
         );
-        let Some(reference) = slot
-            .description()
-            .retain_mapping(crate::kernel::objects::MappingAdmission::Descriptor)
-        else {
+        file.retain_fd_ref();
+        let reference = file.retain_mapping(crate::kernel::objects::MappingAdmission::Descriptor);
+        file.release_fd_ref();
+        let Some(reference) = reference else {
             return Served::errno(carrick_abi::LINUX_ENOMEM);
         };
-        drop(slot);
         self.native_map_reference(reference, NativeMapRoute::Window)
     }
 
