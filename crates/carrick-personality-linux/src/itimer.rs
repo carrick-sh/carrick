@@ -64,11 +64,18 @@ impl TimerValue {
         bytes
     }
 
-    /// `alarm(2)`'s answer: the seconds left on the previous timer, rounded
-    /// up, so a pending sub-second alarm reports 1 (native probe: an
-    /// `alarm(0)` 20 ms after arming 20 ms answers 1).
+    /// `alarm(2)`'s answer: the seconds left on the previous timer, rounded to
+    /// the nearest second (`>= 0.5s` rounds up, `< 0.5s` rounds down), with a
+    /// floor of 1 whenever any non-zero remainder is armed.
     pub fn alarm_seconds(self) -> u64 {
-        self.value_ns.div_ceil(NANOS_PER_SECOND)
+        if self.value_ns == 0 {
+            return 0;
+        }
+        let whole = self.value_ns / NANOS_PER_SECOND;
+        let rem = self.value_ns % NANOS_PER_SECOND;
+        whole
+            .saturating_add(u64::from(rem >= NANOS_PER_SECOND / 2))
+            .max(1)
     }
 }
 
@@ -254,8 +261,20 @@ mod tests {
         };
         assert_eq!(at(0).alarm_seconds(), 0);
         assert_eq!(at(1).alarm_seconds(), 1);
+        assert_eq!(at(200_000_000).alarm_seconds(), 1);
+        assert_eq!(at(499_999_999).alarm_seconds(), 1);
+        assert_eq!(at(500_000_000).alarm_seconds(), 1);
+        assert_eq!(at(1_499_999_999).alarm_seconds(), 1);
+        assert_eq!(at(1_500_000_000).alarm_seconds(), 2);
         assert_eq!(at(4_999_999_999).alarm_seconds(), 5);
         assert_eq!(at(5_000_000_000).alarm_seconds(), 5);
+        assert_eq!(at(5_200_000_000).alarm_seconds(), 5);
+        assert_eq!(at(5_499_999_999).alarm_seconds(), 5);
+        assert_eq!(at(5_500_000_000).alarm_seconds(), 6);
+        assert_eq!(
+            at(u64::MAX).alarm_seconds(),
+            u64::MAX / NANOS_PER_SECOND + 1
+        );
     }
 
     #[test]

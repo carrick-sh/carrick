@@ -152,11 +152,22 @@ void start_c(long *sp) {
     struct kernel_sigaction act = {(void *)on_alarm, 0x04000000 /* SA_RESTORER */, (void *)restorer, 0};
     if (sc(SYS_rt_sigaction, SIGALRM, (long)&act, 0, 8, 0, 0) != 0) finish(90);
 
-    // alarm: nothing armed, then the remaining seconds rounded up.
+    // alarm: nothing armed, then the remaining seconds rounded to nearest
+    // with a floor of 1 for any non-zero remainder (alarm(2)).
     line("alarm_first", sc(SYS_alarm, 5, 0, 0, 0, 0, 0));
     line("alarm_remaining", sc(SYS_alarm, 3, 0, 0, 0, 0, 0));
     line("alarm_cancel", sc(SYS_alarm, 0, 0, 0, 0, 0, 0));
     line("alarm_after_cancel", sc(SYS_alarm, 0, 0, 0, 0, 0, 0));
+
+    // Rounding boundaries with >=100 ms margin from .500 s so jitter cannot flip a line.
+    set_real(5200000, 0, 0);
+    line("alarm_round_5200ms", sc(SYS_alarm, 0, 0, 0, 0, 0, 0));
+    set_real(5400000, 0, 0);
+    line("alarm_round_5400ms", sc(SYS_alarm, 0, 0, 0, 0, 0, 0));
+    set_real(5600000, 0, 0);
+    line("alarm_round_5600ms", sc(SYS_alarm, 0, 0, 0, 0, 0, 0));
+    set_real(1400000, 0, 0);
+    line("alarm_round_1400ms", sc(SYS_alarm, 0, 0, 0, 0, 0, 0));
 
     // A cancelled alarm never fires.
     set_real(200000, 0, 0);
