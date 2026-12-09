@@ -38,7 +38,7 @@ pub mod preemption;
 pub use preemption::*;
 
 /// The shared carrier executor. Public only for the production soft A64
-/// entry ([`carrier::soft_a64::run_soft_a64_root`]); its seat, binding and
+/// entry (`carrier::soft_a64::run_soft_a64_root`); its seat, binding and
 /// service traits stay crate-private.
 pub mod carrier;
 
