@@ -3406,6 +3406,7 @@ mod tests {
     //! real shared IPC records, the real scheduler tables and a fake CPU.
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     extern crate std;
+    mod splice;
 
     use super::*;
     use carrick_el1::substrate::sched::{FakeCpu, HardwareUserWord};
