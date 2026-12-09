@@ -2534,6 +2534,34 @@ fn service_native_exec_adopt(
     let predecessor = {
         let mut stock = custody.fork_stock.lock();
         let predecessor_mm = carrick_core_abi::ReservationMm::new(execution.binding.mm.raw());
+        // #3799 step 7: a borrowing vfork child's predecessor is its
+        // lender's MM. The stock's own loan record says so; the commit
+        // moves only the lent record to the successor and owes no
+        // predecessor settlement.
+        if let Some((id, borrower)) = stock.owner.lifecycle_loan_of(execution) {
+            return match stock.owner.replace_borrowed_for_exec_with_tag(
+                id,
+                borrower,
+                execution,
+                successor_handle,
+                successor.root,
+                asid,
+                physical,
+            ) {
+                Ok(commit) => {
+                    custody
+                        .native_borrowed_execs
+                        .lock()
+                        .push((commit.lender(), commit.successor()));
+                    request.accept();
+                    Ok([METADATA_GRANT_SUCCESS, 0, 0, 0])
+                }
+                Err((_error, _physical)) => {
+                    request.refuse();
+                    Ok(refused)
+                }
+            };
+        }
         let child = predecessor_mm
             .and_then(|mm| stock.owner.child_owner(mm))
             .is_some();
@@ -2653,7 +2681,23 @@ fn service_native_exec_settle(
         })
     };
     let Some(receipt) = receipt else {
-        return denied;
+        // #3799 step 7: a borrowed exec settles with nothing to release.
+        // Only the exact lender and successor its adoption recorded do.
+        let mut borrowed = custody.native_borrowed_execs.lock();
+        let Some(index) = borrowed
+            .iter()
+            .position(|row| *row == (predecessor, successor))
+        else {
+            return denied;
+        };
+        if custody
+            .route_native_exec_settlement(predecessor, successor, effects)
+            .is_none()
+        {
+            return denied;
+        }
+        borrowed.swap_remove(index);
+        return [METADATA_GRANT_SUCCESS, 0, 0, 0];
     };
     if custody
         .route_native_exec_settlement(predecessor, successor, effects)
