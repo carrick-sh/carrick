@@ -152,6 +152,46 @@ const DELEGATED_MMAP_FLAGS: u64 = MAP_PRIVATE
     | 0x0800 // MAP_DENYWRITE
     | 0x1000; // MAP_EXECUTABLE
 
+/// Where an `mmap(2)` call's pages come from, decided once from its flags
+/// (#3176). A private anonymous mapping is ring-owned zero fill; a file
+/// mapping and a `MAP_SHARED|MAP_ANONYMOUS` mapping both map a host object
+/// (the file, or the fresh shared object its venue creates), so both are
+/// window sources that wait on the reservation root exactly alike.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MmapSource {
+    /// `MAP_ANONYMOUS` without `MAP_SHARED`: no host object.
+    Anonymous,
+    /// `MAP_SHARED|MAP_ANONYMOUS`: a fresh shared object mapped from its
+    /// first page; mmap(2) ignores the call's offset for it.
+    SharedAnonymous,
+    /// A descriptor's file at the call's offset.
+    File,
+}
+
+impl MmapSource {
+    fn of(flags: u64) -> Self {
+        match flags & (MAP_ANONYMOUS | MAP_PRIVATE | MAP_SHARED) {
+            sharing if sharing == MAP_ANONYMOUS | MAP_SHARED => Self::SharedAnonymous,
+            sharing if sharing & MAP_ANONYMOUS != 0 => Self::Anonymous,
+            _ => Self::File,
+        }
+    }
+
+    /// Whether the call maps a host object, so a parked reprobe (which
+    /// carries no source) must read the root as a file mapping's would.
+    fn maps_host_object(self) -> bool {
+        !matches!(self, Self::Anonymous)
+    }
+
+    /// The source offset of the call's first page.
+    fn offset(self, args: [u64; 6]) -> u64 {
+        match self {
+            Self::File => args[5],
+            Self::Anonymous | Self::SharedAnonymous => 0,
+        }
+    }
+}
+
 fn private_anonymous_mmap(flags: u64) -> bool {
     flags & (MAP_ANONYMOUS | MAP_PRIVATE | MAP_SHARED) == MAP_ANONYMOUS | MAP_PRIVATE
         && flags & !DELEGATED_MMAP_FLAGS == 0
@@ -294,7 +334,8 @@ pub fn preflight_file_mmap<G: ReservationGeometry, C: Copy + Send + Sync + zeroc
     ) {
         return FileMmapPreflight::Proceed;
     }
-    if !args[5].is_multiple_of(PAGE_SIZE) || args[5].checked_add(args[1]).is_none() {
+    let offset = MmapSource::of(args[3]).offset(args);
+    if !offset.is_multiple_of(PAGE_SIZE) || offset.checked_add(args[1]).is_none() {
         return FileMmapPreflight::Return(-EINVAL);
     }
     let Some((mm, index)) = delegated_anonymous_root(nr, current, spaces, table) else {
@@ -545,11 +586,7 @@ pub fn decide_reservation_syscall_for_origin<
             let placement = mmap_placement(args);
             // A shared anonymous object starts at the mapping's first page:
             // mmap(2) gives it no file offset.
-            let source_offset = if flags & MAP_ANONYMOUS != 0 {
-                0
-            } else {
-                frame.arguments()[5]
-            };
+            let source_offset = MmapSource::of(flags).offset(frame.arguments());
             match file {
                 Some((source, sharing)) => match source.advance(source_offset) {
                     Some(source) => model.mmap_private_file(
@@ -1835,7 +1872,11 @@ pub fn probe_parked_anonymous_edit<
     // root preflight checks (`PendingEdit`, `PreparedOverlap`, and active return
     // settlement) directly rather than letting `decide_reservation_syscall_for_origin`
     // treat the call as `Forward` (#2975 r30/r31 P0 #2).
-    if frame.canonical().raw() == SYS_MMAP && frame.arguments()[3] & MAP_ANONYMOUS == 0 {
+    // A shared anonymous mapping is a window onto a host object too, so it
+    // parks here exactly as a file mapping does (#3176).
+    if frame.canonical().raw() == SYS_MMAP
+        && MmapSource::of(frame.arguments()[3]).maps_host_object()
+    {
         let args = frame.arguments();
         if matches!(
             MmapProtectionRoute::decode(args[2]),
@@ -6710,36 +6751,36 @@ mod tests {
             let mm_id =
                 carrick_el1_abi::ReservationMm::new(delegated.task.mm.key.load(Ordering::Acquire))
                     .unwrap();
-            let shared_frame = AnonymousCall::new(
-                carrick_core::CallOrdinal::from_raw(SYS_MMAP),
-                [
-                    ARENA,
-                    0x1000,
-                    PROT_READ | PROT_WRITE,
-                    MAP_SHARED | MAP_FIXED_NOREPLACE,
-                    3,
+            // A shared anonymous mapping is a window too (#3176): it parks
+            // exactly as the file mapping does, never reruns into the edit.
+            for (flags, fd) in [
+                (MAP_SHARED | MAP_FIXED_NOREPLACE, 3),
+                (MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, u64::MAX),
+            ] {
+                let shared_frame = AnonymousCall::new(
+                    carrick_core::CallOrdinal::from_raw(SYS_MMAP),
+                    [ARENA, 0x1000, PROT_READ | PROT_WRITE, flags, fd, 0],
                     0,
-                ],
-                0,
-                carrick_sched_core::SlotId::from_index(0).unwrap(),
-                UserVa::new(0x4000),
-            );
-            let probe = probe_parked_anonymous_edit(
-                &shared_frame,
-                &delegated.task,
-                access,
-                &table,
-                index,
-                mm_id,
-                0,
-                ServiceOrigin::Initial,
-                &crate::alloc::GLOBAL_ALLOCATOR,
-            );
-            assert_eq!(
-                probe,
-                Some(Some(SpaceWaitCause::PendingEdit)),
-                "parked MAP_SHARED file mmap must stay parked while pending edit is unsettled (#2975 r30 P0 #2)"
-            );
+                    carrick_sched_core::SlotId::from_index(0).unwrap(),
+                    UserVa::new(0x4000),
+                );
+                let probe = probe_parked_anonymous_edit(
+                    &shared_frame,
+                    &delegated.task,
+                    access,
+                    &table,
+                    index,
+                    mm_id,
+                    0,
+                    ServiceOrigin::Initial,
+                    &crate::alloc::GLOBAL_ALLOCATOR,
+                );
+                assert_eq!(
+                    probe,
+                    Some(Some(SpaceWaitCause::PendingEdit)),
+                    "parked MAP_SHARED mmap (flags {flags:#x}) must stay parked while pending edit is unsettled (#2975 r30 P0 #2, #3176)"
+                );
+            }
             let _ = request;
         }
 
@@ -6906,40 +6947,43 @@ mod tests {
             let permit = unsafe { guard.prepare_copy_for_fixture(request, None) }.unwrap();
             drop(guard);
 
-            let overlap_frame = AnonymousCall::new(
-                carrick_core::CallOrdinal::from_raw(SYS_MMAP),
-                [
-                    ARENA,
-                    0x1000,
-                    PROT_READ | PROT_WRITE,
-                    MAP_SHARED | MAP_FIXED,
-                    3,
+            // The file mapping and the shared anonymous one (#3176): both
+            // map a host object, so both wait on the prepared copy.
+            let frames = [
+                (MAP_SHARED | MAP_FIXED, 3),
+                (MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, u64::MAX),
+            ]
+            .map(|(flags, fd)| {
+                AnonymousCall::new(
+                    carrick_core::CallOrdinal::from_raw(SYS_MMAP),
+                    [ARENA, 0x1000, PROT_READ | PROT_WRITE, flags, fd, 0],
                     0,
-                ],
-                0,
-                carrick_sched_core::SlotId::from_index(0).unwrap(),
-                UserVa::new(0x4000),
-            );
+                    carrick_sched_core::SlotId::from_index(0).unwrap(),
+                    UserVa::new(0x4000),
+                )
+            });
 
-            assert_eq!(
-                preflight_file_mmap(&overlap_frame, &delegated.task, access, &table, true),
-                FileMmapPreflight::Park(SpaceWaitCause::PreparedOverlap)
-            );
-            assert_eq!(
-                probe_parked_anonymous_edit(
-                    &overlap_frame,
-                    &delegated.task,
-                    access,
-                    &table,
-                    index,
-                    mm_id,
-                    0,
-                    ServiceOrigin::Initial,
-                    &crate::alloc::GLOBAL_ALLOCATOR,
-                ),
-                Some(Some(SpaceWaitCause::PreparedOverlap)),
-                "parked file mmap overlapping prepared copy must stay parked (#2975 r31 P0 #2)"
-            );
+            for frame in &frames {
+                assert_eq!(
+                    preflight_file_mmap(frame, &delegated.task, access, &table, true),
+                    FileMmapPreflight::Park(SpaceWaitCause::PreparedOverlap)
+                );
+                assert_eq!(
+                    probe_parked_anonymous_edit(
+                        frame,
+                        &delegated.task,
+                        access,
+                        &table,
+                        index,
+                        mm_id,
+                        0,
+                        ServiceOrigin::Initial,
+                        &crate::alloc::GLOBAL_ALLOCATOR,
+                    ),
+                    Some(Some(SpaceWaitCause::PreparedOverlap)),
+                    "parked shared mmap overlapping prepared copy must stay parked (#2975 r31 P0 #2, #3176)"
+                );
+            }
 
             assert!(
                 table
@@ -6949,24 +6993,26 @@ mod tests {
                     .unwrap()
                     .release()
             );
-            assert_eq!(
-                probe_parked_anonymous_edit(
-                    &overlap_frame,
-                    &delegated.task,
-                    access,
-                    &table,
-                    index,
-                    mm_id,
-                    0,
-                    ServiceOrigin::Initial,
-                    &crate::alloc::GLOBAL_ALLOCATOR,
-                ),
-                Some(None)
-            );
-            assert_eq!(
-                preflight_file_mmap(&overlap_frame, &delegated.task, access, &table, true),
-                FileMmapPreflight::Proceed
-            );
+            for frame in &frames {
+                assert_eq!(
+                    probe_parked_anonymous_edit(
+                        frame,
+                        &delegated.task,
+                        access,
+                        &table,
+                        index,
+                        mm_id,
+                        0,
+                        ServiceOrigin::Initial,
+                        &crate::alloc::GLOBAL_ALLOCATOR,
+                    ),
+                    Some(None)
+                );
+                assert_eq!(
+                    preflight_file_mmap(frame, &delegated.task, access, &table, true),
+                    FileMmapPreflight::Proceed
+                );
+            }
         }
 
         /// Codex r33 P0 2 (#2975): when `serve_delegated_mapping` rejects a
