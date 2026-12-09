@@ -1113,17 +1113,21 @@ carrick_core_abi::shared_layout!(Counters {
 });
 
 const fn image_layout_hash(ipc_layout_hash: u64) -> u64 {
-    image_layout_hash_with_process_alarm(
+    image_layout_hash_with(
         ipc_layout_hash,
         ZoneTables::process_alarm_offset() as u64,
         &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+        &FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS,
     )
 }
 
-const fn image_layout_hash_with_process_alarm(
+/// [`image_layout_hash`] over the given facts for the records that fit in
+/// existing padding, so a test can perturb each one and see the hash move.
+const fn image_layout_hash_with(
     ipc_layout_hash: u64,
     process_alarm_offset: u64,
     process_alarm_facts: &[u64; 4],
+    residency_index_facts: &[u64; 12],
 ) -> u64 {
     let facts: &[u64] = &[
         // Keep the ARM EL1 layout hash stable across x86-only boot-header bumps (was X86_INITIAL_BOOT_VERSION = 8).
@@ -1394,6 +1398,7 @@ const fn image_layout_hash_with_process_alarm(
         &carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
         process_alarm_facts,
         &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
+        residency_index_facts,
         &EL1_ABI_BOUNDARY_FACTS,
     ])
 }
@@ -1430,7 +1435,33 @@ const _: () = {
         &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
         &[1, 8, 4, 0, 4],
     ));
+    assert!(eq_words(
+        &FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS,
+        &EL1_PINNED_RESIDENCY_INDEX_LAYOUT_FACTS,
+    ));
+    assert!(FRAME_GRANT_PROTOCOL_VERSION == 6);
+    assert!(core::mem::size_of::<FrameGrantResidencyRecord>() == 192);
 };
+
+/// The residency segment index's layout as this image ABI pins it
+/// literally (#3855): `index` at 144, `class_rows` at 152, sixteen 4-bit
+/// counters per word (65,536 per segment) saturating at 15, ten size
+/// classes, and the chain-counter hash.
+#[cfg(not(feature = "loom"))]
+const EL1_PINNED_RESIDENCY_INDEX_LAYOUT_FACTS: [u64; 12] = [
+    144,
+    152,
+    4,
+    65_536,
+    15,
+    10,
+    0xd6e8_feb8_6659_fd93,
+    0xa076_1d64_78bd_642f,
+    0xe703_7ed1_a0b4_28db,
+    0x9e37_79b9_7f4a_7c15,
+    32,
+    29,
+];
 
 /// Host/image protocol facts no record layout shows: encodings, reply
 /// states and crossing ports whose meaning one side must share with the
@@ -7803,20 +7834,69 @@ mod layout_manifest {
         reordered_alarm.swap(2, 3);
         assert_ne!(
             EL1_ABI_LAYOUT_HASH,
-            image_layout_hash_with_process_alarm(
+            image_layout_hash_with(
                 ipc::IPC_LAYOUT_HASH,
                 ZoneTables::process_alarm_offset() as u64,
                 &reordered_alarm,
+                &FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS,
             )
         );
         assert_ne!(
             EL1_ABI_LAYOUT_HASH,
-            image_layout_hash_with_process_alarm(
+            image_layout_hash_with(
                 ipc::IPC_LAYOUT_HASH,
                 ZoneTables::process_alarm_offset() as u64 + 8,
                 &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+                &FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS,
             )
         );
+        // #3855: the residency segment index fits in the record's former
+        // tail padding, so no size moves. Each of its facts is pinned and
+        // moves the identity: an image that disagrees on any is refused.
+        assert_eq!(
+            FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS,
+            [
+                144,
+                152,
+                4,
+                65_536,
+                15,
+                10,
+                0xd6e8_feb8_6659_fd93,
+                0xa076_1d64_78bd_642f,
+                0xe703_7ed1_a0b4_28db,
+                0x9e37_79b9_7f4a_7c15,
+                32,
+                29,
+            ]
+        );
+        assert_eq!(FRAME_GRANT_PROTOCOL_VERSION, 6);
+        assert_eq!(
+            image_layout_hash_with(
+                ipc::IPC_LAYOUT_HASH,
+                ZoneTables::process_alarm_offset() as u64,
+                &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+                &FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS,
+            ),
+            EL1_ABI_LAYOUT_HASH
+        );
+        for fact in 0..FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS.len() {
+            let mut perturbed = FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS;
+            perturbed[fact] ^= 8;
+            let perturbed_hash = image_layout_hash_with(
+                ipc::IPC_LAYOUT_HASH,
+                ZoneTables::process_alarm_offset() as u64,
+                &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+                &perturbed,
+            );
+            assert_ne!(EL1_ABI_LAYOUT_HASH, perturbed_hash, "index fact {fact}");
+            image[40..48].copy_from_slice(&perturbed_hash.to_le_bytes());
+            assert!(matches!(
+                check_image_abi(&image),
+                Err(ImageAbiError::LayoutMismatch { expected, found })
+                    if expected == EL1_ABI_LAYOUT_HASH && found == perturbed_hash
+            ));
+        }
         let stale_hash = EL1_ABI_LAYOUT_HASH ^ 1;
         image[40..48].copy_from_slice(&stale_hash.to_le_bytes());
         assert!(matches!(

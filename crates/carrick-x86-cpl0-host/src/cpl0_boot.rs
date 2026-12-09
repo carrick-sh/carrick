@@ -3081,6 +3081,27 @@ mod forward_execution_tests {
             carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
             [1, 8, 4, 0, 4]
         );
+        // #3855: the residency segment index, in the record's former tail
+        // padding, is pinned on this image ABI too; EL1_ABI_LAYOUT_HASH,
+        // which this identity folds, hashes every fact.
+        assert_eq!(
+            carrick_core_abi::mm::FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS,
+            [
+                144,
+                152,
+                4,
+                65_536,
+                15,
+                10,
+                0xd6e8_feb8_6659_fd93,
+                0xa076_1d64_78bd_642f,
+                0xe703_7ed1_a0b4_28db,
+                0x9e37_79b9_7f4a_7c15,
+                32,
+                29,
+            ]
+        );
+        assert_eq!(carrick_core_abi::mm::FRAME_GRANT_PROTOCOL_VERSION, 6);
         validate_layout_hash(carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH)
             .expect("current CPL0 layout hash is accepted");
         let stale = carrick_x86::cpl0_entry::X86_CPL0_LAYOUT_HASH ^ 1;

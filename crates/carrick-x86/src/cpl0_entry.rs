@@ -648,6 +648,29 @@ const _: () = {
             == carrick_sched_core::ZoneTables::<carrick_sched_core::ParkedContextWords>::carrier_capabilities_offset()
                 + 32
     );
+    // #3855: the residency segment index's layout and encoding, folded into
+    // this identity through `EL1_ABI_LAYOUT_HASH`, pinned literally here.
+    let index = carrick_core_abi::mm::FRAME_GRANT_RESIDENCY_INDEX_LAYOUT_FACTS;
+    let pinned: [u64; 12] = [
+        144,
+        152,
+        4,
+        65_536,
+        15,
+        10,
+        0xd6e8_feb8_6659_fd93,
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x9e37_79b9_7f4a_7c15,
+        32,
+        29,
+    ];
+    let mut fact = 0;
+    while fact < pinned.len() {
+        assert!(index[fact] == pinned[fact]);
+        fact += 1;
+    }
+    assert!(carrick_core_abi::mm::FRAME_GRANT_PROTOCOL_VERSION == 6);
 };
 
 #[cfg(test)]
