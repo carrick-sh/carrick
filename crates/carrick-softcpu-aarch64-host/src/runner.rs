@@ -518,6 +518,58 @@ impl SoftZone {
             .map_err(|e| format!("return the soft vCPU to the idle entry: {e}"))
     }
 
+    /// Wait in EL1's idle loop on the zone's slot while the executor holds
+    /// no task: the pool's idle peer, as an HVF executor waits in the guest.
+    /// A wake of a thread the guest schedules is a service record in EL1's
+    /// run queue, never a host queue row; only a vCPU in the idle loop sees
+    /// it (EL1 leaves the loop for the host) and only the slot's kick
+    /// reaches it. The slot keeps its task record (the soft carrier runs
+    /// one root, which the next load restores in full); only the frame is
+    /// the idle entry's. `run` enters the vCPU through the executor's armed
+    /// kick.
+    pub fn run_idle<X, R>(
+        &self,
+        engine: &mut SoftAarch64Engine<X>,
+        run: impl FnOnce(&mut SoftAarch64Engine<X>) -> R,
+    ) -> Result<R, String>
+    where
+        X: SpawnExecutor + Send + 'static,
+        X::Error: core::fmt::Debug,
+    {
+        let Some(zone) = carrick_kernel::el1_zone::zone() else {
+            return Err("the soft carrier's zone turned off under its idle wait".to_owned());
+        };
+        let frame = carrick_el1_abi::prepare_idle_frame(SOFT_ZONE_SLOT.index())
+            .ok_or("the soft idle entry has no EL1 region")?;
+        engine
+            .enter_idle_entry(frame)
+            .map_err(|e| format!("enter the soft vCPU's idle entry: {e}"))?;
+        self.in_guest.enter_guest();
+        let result = run_guest(None, Some((zone, SOFT_ZONE_SLOT)), || run(engine));
+        self.in_guest.leave_guest();
+        Ok(result)
+    }
+
+    /// Settle slot 0 after an idle wait ([`Self::run_idle`]): no thread may
+    /// stay switched in and no address space installed, since the idle
+    /// entry ran on the maintenance root.
+    pub fn settle_idle_exit(&self) -> Result<(), String> {
+        let Some(zone) = carrick_kernel::el1_zone::zone() else {
+            return Err("the soft carrier's zone turned off under its idle wait".to_owned());
+        };
+        let installed = zone.installed_space(SOFT_ZONE_SLOT);
+        match settle_zone_exit(zone, SOFT_ZONE_SLOT) {
+            ZoneExitSettlement::Released | ZoneExitSettlement::Held { current: None, .. }
+                if installed == 0 =>
+            {
+                Ok(())
+            }
+            other => Err(format!(
+                "the soft idle slot settled into {other:?} with space {installed:#x} installed"
+            )),
+        }
+    }
+
     /// Close the zone in order: the root's address space retires, its
     /// executor leaves its slot and registry, and slot 0 is left undriven.
     /// The root's executor participation in its address space, the one
