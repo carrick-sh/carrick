@@ -33,6 +33,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The most blocks one chained launch runs before the dispatcher polls for
 /// asynchronous work again (timers, and whatever a per-link check does not
@@ -377,9 +378,286 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
     }
 }
 
+/// Whether an owner chains blocks inside translated code (#3863): on, or off
+/// under exactly `CARRICK_SOFT_JIT_CHAIN=0`. Off keeps every block edge on
+/// the dispatcher, which stays the slow path either way.
+#[cfg(feature = "std")]
+pub fn jit_chain_for_owner() -> bool {
+    std::env::var_os("CARRICK_SOFT_JIT_CHAIN").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
+/// One exit site's entry in a [`ChainSlots`] table.
+///
+/// Only a table hands one out, so a slot always names a word of the table
+/// that produced it or misses its bounds check:
+///
+/// ```compile_fail,E0423
+/// let slot = carrick_softmmu::block_cache::ChainSlot(0);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainSlot(u32);
+
+const NO_SLOT: u32 = u32::MAX;
+
+/// The link words of one soft CPU's translated code (#3863).
+///
+/// A translated block's chainable exit jumps through one word of this table
+/// instead of returning to the dispatcher. An *unlinked* word holds the
+/// owner's exit (the address translated code leaves through anyway), so a
+/// site that was never linked, or was unlinked, behaves exactly as an exit.
+/// A *linked* word holds the successor's translated entry.
+///
+/// Linking and unlinking are stores into this table. Translated code is
+/// never patched, so nothing has to be made writable and no executable
+/// memory outlives the link that names it as long as the owner follows two
+/// rules, which the table's shape makes cheap:
+///
+/// - a block that dies releases its own slots ([`Self::release`]) and
+///   unlinks every slot that points at it ([`Self::unlink`]);
+/// - whatever a link's validity depended on changing (the owner's *chain
+///   generation*) unlinks every linked slot before translated code runs
+///   again.
+///
+/// The table holds addresses as plain words and gives no way to execute one:
+/// only the owner's emitter gives a word meaning. All methods take `&self`
+/// and are single-owner operations (one soft CPU's thread); the words are
+/// atomics only so that the owner stays `Send` while blocks share the table.
+#[derive(Debug)]
+pub struct ChainSlots {
+    words: alloc::boxed::Box<[AtomicU64]>,
+    next_free: alloc::boxed::Box<[AtomicU32]>,
+    free_head: AtomicU32,
+    unlinked: u64,
+}
+
+impl ChainSlots {
+    /// A table of `capacity` slots, all free, whose unlinked value is
+    /// `unlinked`.
+    #[must_use]
+    pub fn new(capacity: u32, unlinked: u64) -> Self {
+        let capacity = capacity.min(NO_SLOT - 1);
+        Self {
+            words: (0..capacity).map(|_| AtomicU64::new(unlinked)).collect(),
+            next_free: (0..capacity)
+                .map(|at| AtomicU32::new(if at + 1 < capacity { at + 1 } else { NO_SLOT }))
+                .collect(),
+            free_head: AtomicU32::new(if capacity == 0 { NO_SLOT } else { 0 }),
+            unlinked,
+        }
+    }
+
+    /// The value an unlinked slot holds.
+    #[must_use]
+    pub const fn unlinked_value(&self) -> u64 {
+        self.unlinked
+    }
+
+    /// Take a free slot, unlinked, or `None` when the table is full (the
+    /// site then stays a plain exit).
+    pub fn allocate(&self) -> Option<ChainSlot> {
+        let at = self.free_head.load(Ordering::Relaxed);
+        let next = self.next_free.get(at as usize)?;
+        self.free_head
+            .store(next.load(Ordering::Relaxed), Ordering::Relaxed);
+        // In use: not on the free list.
+        next.store(at, Ordering::Relaxed);
+        self.words[at as usize].store(self.unlinked, Ordering::Relaxed);
+        Some(ChainSlot(at))
+    }
+
+    /// Return a slot: it is unlinked first, so a stale jump through it exits.
+    /// Releasing a slot that is already free does nothing.
+    pub fn release(&self, slot: ChainSlot) {
+        let Some(next) = self.next_free.get(slot.0 as usize) else {
+            return;
+        };
+        if next.load(Ordering::Relaxed) != slot.0 {
+            return;
+        }
+        self.words[slot.0 as usize].store(self.unlinked, Ordering::Relaxed);
+        next.store(self.free_head.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.free_head.store(slot.0, Ordering::Relaxed);
+    }
+
+    fn in_use(&self, slot: ChainSlot) -> bool {
+        self.next_free
+            .get(slot.0 as usize)
+            .is_some_and(|next| next.load(Ordering::Relaxed) == slot.0)
+    }
+
+    /// The address of the slot's word, for the emitter to jump through.
+    #[must_use]
+    pub fn word_address(&self, slot: ChainSlot) -> Option<usize> {
+        self.words
+            .get(slot.0 as usize)
+            .map(|word| core::ptr::from_ref(word) as usize)
+    }
+
+    /// The slot whose word is at `address`, if it is one of this table's.
+    #[must_use]
+    pub fn slot_at(&self, address: usize) -> Option<ChainSlot> {
+        let base = self.words.as_ptr() as usize;
+        let offset = address.checked_sub(base)?;
+        let at = offset / core::mem::size_of::<AtomicU64>();
+        (offset.is_multiple_of(core::mem::size_of::<AtomicU64>()) && at < self.words.len())
+            .then_some(ChainSlot(at as u32))
+    }
+
+    /// Point an allocated slot at `target`. Returns whether the slot was
+    /// unlinked before (the owner then records it for the next unlink-all).
+    /// A free slot is refused and stays unlinked: its site died.
+    pub fn link(&self, slot: ChainSlot, target: u64) -> Option<bool> {
+        if !self.in_use(slot) {
+            return None;
+        }
+        let previous = self.words[slot.0 as usize].swap(target, Ordering::Relaxed);
+        Some(previous == self.unlinked)
+    }
+
+    /// Make the slot an exit again.
+    pub fn unlink(&self, slot: ChainSlot) {
+        if let Some(word) = self.words.get(slot.0 as usize) {
+            word.store(self.unlinked, Ordering::Relaxed);
+        }
+    }
+
+    /// Unlink the slot only if it still points at `target` (a dying block
+    /// unlinking what points at it, without disturbing a slot that has since
+    /// been reused for another successor).
+    pub fn unlink_if(&self, slot: ChainSlot, target: u64) {
+        if let Some(word) = self.words.get(slot.0 as usize) {
+            let _ =
+                word.compare_exchange(target, self.unlinked, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    /// What the slot holds now.
+    #[must_use]
+    pub fn target(&self, slot: ChainSlot) -> Option<u64> {
+        self.words
+            .get(slot.0 as usize)
+            .map(|word| word.load(Ordering::Relaxed))
+    }
+}
+
+/// Chained-block accounting for one launch (#3863).
+///
+/// The dispatcher loads a launch's *fuel*: the number of blocks it may run.
+/// Translated code decrements the fuel on every chained edge and leaves
+/// when it reaches zero, without taking that edge. An edge that decremented
+/// the fuel can also be refused for another reason (the link word is
+/// unlinked, or the vCPU has work pending). The blocks a launch ran beyond
+/// its first are therefore `base - left`, less one when the launch left
+/// through a refused edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainFuel {
+    /// The fuel level the count is taken from.
+    base: u64,
+}
+
+impl ChainFuel {
+    /// A launch granted `fuel` blocks (at least one).
+    #[must_use]
+    pub const fn granted(fuel: u64) -> Self {
+        Self { base: fuel }
+    }
+
+    /// Edges taken so far, read while a block of the launch is running
+    /// (`left` is then at least one), and counted only once: the next read
+    /// counts from `left`.
+    pub const fn fold_running(&mut self, left: u64) -> u64 {
+        let taken = self.base.saturating_sub(left);
+        self.base = left;
+        taken
+    }
+
+    /// Cut the launch short: the next edge leaves. Returns the fuel to
+    /// store. The edges already taken stay counted.
+    pub const fn cut(&mut self, left: u64) -> u64 {
+        if left > 1 {
+            self.base = self.base.saturating_sub(left - 1);
+            1
+        } else {
+            left
+        }
+    }
+
+    /// Edges taken that were not yet folded, once the launch has left
+    /// translated code with `left` fuel. `refused_edge` says it left through
+    /// a chained exit, whose decrement took no edge.
+    #[must_use]
+    pub const fn finish(self, left: u64, refused_edge: bool) -> u64 {
+        self.base
+            .saturating_sub(left)
+            .saturating_sub(refused_edge as u64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chain_slots_link_unlink_and_recycle() {
+        const EXIT: u64 = 0xdead_0000_0000_0001;
+        let slots = ChainSlots::new(2, EXIT);
+        let a = slots.allocate().unwrap();
+        let b = slots.allocate().unwrap();
+        assert_ne!(a, b);
+        assert!(slots.allocate().is_none(), "a full table refuses");
+        assert_eq!(slots.target(a), Some(EXIT));
+        assert_eq!(slots.link(a, 0x8000_0000_1234_5678), Some(true));
+        assert_eq!(slots.link(a, 0x8000_0000_1234_9999), Some(false));
+        assert_eq!(slots.target(a), Some(0x8000_0000_1234_9999));
+        // A dying block unlinks only what still points at it.
+        slots.unlink_if(a, 0x8000_0000_1234_5678);
+        assert_eq!(slots.target(a), Some(0x8000_0000_1234_9999));
+        slots.unlink_if(a, 0x8000_0000_1234_9999);
+        assert_eq!(slots.target(a), Some(EXIT));
+        // The word address round-trips; a foreign or misaligned one misses.
+        let address = slots.word_address(b).unwrap();
+        assert_eq!(slots.slot_at(address), Some(b));
+        assert_eq!(slots.slot_at(address + 1), None);
+        assert_eq!(slots.slot_at(address + 8), None);
+        assert_eq!(slots.slot_at(0), None);
+        // Release unlinks; a released slot refuses a link and stays an exit.
+        assert_eq!(slots.link(b, 7), Some(true));
+        slots.release(b);
+        assert_eq!(slots.target(b), Some(EXIT));
+        assert_eq!(slots.link(b, 9), None);
+        assert_eq!(slots.target(b), Some(EXIT));
+        slots.release(b); // a second release is refused: no double free
+        let again = slots.allocate().unwrap();
+        assert_eq!(again, b);
+        assert!(slots.allocate().is_none());
+        assert_eq!(slots.target(again), Some(EXIT));
+    }
+
+    #[test]
+    fn chain_fuel_counts_edges_taken() {
+        // No edge reached: one block.
+        assert_eq!(ChainFuel::granted(1).finish(1, false), 0);
+        // A fuel of one refuses the first edge.
+        assert_eq!(ChainFuel::granted(1).finish(0, true), 0);
+        // Three edges taken, then a non-chain exit.
+        assert_eq!(ChainFuel::granted(8).finish(5, false), 3);
+        // Three taken, the fourth refused with fuel to spare (unlinked).
+        assert_eq!(ChainFuel::granted(8).finish(4, true), 3);
+        // Seven taken, the eighth refused.
+        assert_eq!(ChainFuel::granted(8).finish(0, true), 7);
+        // Folded mid-launch after three edges, then two more.
+        let mut fuel = ChainFuel::granted(0x1_0000_0008);
+        assert_eq!(fuel.fold_running(0x1_0000_0005), 3);
+        assert_eq!(fuel.fold_running(0x1_0000_0005), 0);
+        assert_eq!(fuel.finish(0x1_0000_0003, false), 2);
+        // Cut after three edges: the next edge leaves, three stay counted.
+        let mut fuel = ChainFuel::granted(8);
+        assert_eq!(fuel.cut(5), 1);
+        assert_eq!(fuel.finish(0, true), 3);
+        let mut fuel = ChainFuel::granted(8);
+        assert_eq!(fuel.cut(1), 1);
+        assert_eq!(fuel.finish(1, false), 7);
+    }
 
     fn budget(blocks: usize, bytes: usize) -> ResidencyBudget {
         ResidencyBudget::use_aware(
