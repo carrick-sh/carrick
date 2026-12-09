@@ -2579,9 +2579,13 @@ impl Vfs for ProcVfs {
         Err(LINUX_ENOTDIR)
     }
 
-    /// Every node renders the opener's own task view.
-    fn open_needs_caller_task(&self, _path: &str) -> bool {
-        true
+    /// Most `/proc` nodes render the opener's own task or namespace view.
+    /// `/proc/modules` is a fixed empty kernel-wide list that reads nothing
+    /// from the caller's task, so a native caller (x86 root/descendant or ARM
+    /// fork child) opens and reads it through the host-file venue the same way
+    /// a host task does (#3834).
+    fn open_needs_caller_task(&self, path: &str) -> bool {
+        path != "/proc/modules"
     }
 
     fn open(

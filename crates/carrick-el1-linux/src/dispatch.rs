@@ -8936,8 +8936,9 @@ mod tests {
             None
         );
         // A netlink socket is the carrier's too (#1906): the run's
-        // synthetic netlink view.
+        // synthetic netlink view (netlink accepts SOCK_DGRAM / SOCK_RAW).
         frame.x[0] = 16;
+        frame.x[1] = 2;
         let staged = native_host_file_stage(
             &frame,
             &task,

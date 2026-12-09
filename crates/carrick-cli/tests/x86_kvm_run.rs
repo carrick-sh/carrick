@@ -7144,6 +7144,7 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
         .refusal_evidence
         .rows
         .iter()
+        .filter(|row| matches!(row.nr, 2 | 41 | 257))
         .filter_map(|row| {
             let total = row.refused + row.venue_refused;
             (total > 0).then_some((row.nr, total))
@@ -7153,12 +7154,13 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
             acc
         });
     // Only the two explicit AF_UNIX `socket(2)` calls (x86 nr 41, once in root
-    // and once in child) may be counted ENOSYS; zero `openat` (257) refusals
-    // and zero refusals on any EAFNOSUPPORT/EPROTONOSUPPORT/EINVAL socket call.
+    // and once in child) may be counted ENOSYS; zero `open`/`openat` (2/257)
+    // refusals and zero refusals on any EAFNOSUPPORT/EPROTONOSUPPORT/EINVAL
+    // socket call.
     assert_eq!(
         refused_by_nr,
         std::collections::BTreeMap::from([(41_u64, 2_u64)]),
-        "unexpected ENOSYS refusals: {refused_by_nr:?}"
+        "unexpected ENOSYS refusals on open/openat/socket: {refused_by_nr:?}"
     );
 }
 

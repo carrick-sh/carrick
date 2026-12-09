@@ -2135,6 +2135,19 @@ impl<'a> NetView<'a> {
             let family = domain as i32;
             let type_ = socket_type as i32;
             let protocol = protocol as i32;
+            if family == LINUX_AF_PACKET {
+                return Ok(this.packet_socket(cx.kernel, type_, protocol));
+            }
+            // Reject Linux-invalid (family,type,protocol) tuples with the
+            // canonical errno first: protocol selection precedes the
+            // capability check on Linux, so a raw socket naming no protocol
+            // is EPROTONOSUPPORT for root and non-root alike (socket01), and
+            // AF_NETLINK shares the same family/type/protocol validation as
+            // the native venue (#3834).
+            let base_type = type_ & !LinuxSocketTypeFlags::SUPPORTED_MASK;
+            if let Some(errno) = canonical_socket_errno(family, base_type, protocol) {
+                return Ok(DispatchOutcome::errno(errno));
+            }
             // AF_NETLINK has no macOS equivalent, so we can't back it with a
             // host socket. Model a synthetic netlink fd instead (see the
             // `OpenDescription::Netlink` docs) so glibc's __check_pf /
@@ -2142,17 +2155,6 @@ impl<'a> NetView<'a> {
             // EAFNOSUPPORT.
             if family == LINUX_AF_NETLINK {
                 return Ok(this.netlink_socket(type_, protocol));
-            }
-            if family == LINUX_AF_PACKET {
-                return Ok(this.packet_socket(cx.kernel, type_, protocol));
-            }
-            // Reject Linux-invalid (family,type,protocol) tuples with the
-            // canonical errno first: protocol selection precedes the
-            // capability check on Linux, so a raw socket naming no protocol
-            // is EPROTONOSUPPORT for root and non-root alike (socket01).
-            let base_type = type_ & !LinuxSocketTypeFlags::SUPPORTED_MASK;
-            if let Some(errno) = canonical_socket_errno(family, base_type, protocol) {
-                return Ok(DispatchOutcome::errno(errno));
             }
             // A packet-crafting socket needs CAP_NET_RAW (socket(2),
             // capabilities(7)). Docker's default set grants it, so container

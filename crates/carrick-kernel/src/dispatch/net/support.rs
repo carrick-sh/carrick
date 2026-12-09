@@ -88,7 +88,6 @@ use crate::linux_abi::{
     LINUX_RTA_GATEWAY, LINUX_RTA_OIF, LINUX_RTM_GETNEIGH, LINUX_RTM_GETROUTE, LINUX_RTM_NEWROUTE,
     LINUX_RTN_UNICAST, LINUX_RTPROT_KERNEL, LinuxRtMsg,
 };
-use carrick_abi::LINUX_SOCK_RDM;
 
 pub(super) fn read_epoll_event(
     memory: &impl CurrentMmMemory,
@@ -482,72 +481,8 @@ pub(super) fn canonical_socket_errno(
     base_type: i32,
     protocol: i32,
 ) -> Option<LinuxErrno> {
-    // IPPROTO numbers with no named ABI constant. IPPROTO_TCP == LINUX_SOL_TCP
-    // (6) and IPPROTO_UDP == LINUX_SOL_UDP (17); ICMP/ICMPv6 are the datagram
-    // "ping socket" protocols Linux permits on SOCK_DGRAM.
-    const IPPROTO_ICMP: i32 = 1;
-    const IPPROTO_ICMPV6: i32 = 58;
-
-    // An unknown socket type is EINVAL on Linux (macOS returns EPROTONOSUPPORT).
-    if !matches!(
-        base_type,
-        LINUX_SOCK_STREAM
-            | LINUX_SOCK_DGRAM
-            | LINUX_SOCK_RAW
-            | LINUX_SOCK_RDM
-            | LINUX_SOCK_SEQPACKET
-    ) {
-        return Some(LINUX_EINVAL);
-    }
-
-    // Protocol validation only applies to the INET families; AF_UNIX (and any
-    // other family) proceeds to the host, which validates the pair itself.
-    if family == LINUX_AF_INET || family == LINUX_AF_INET6 {
-        match base_type {
-            // Stream sockets accept only the default (0) or TCP protocol; UDP,
-            // ICMP, etc. on a stream socket are EPROTONOSUPPORT (macOS: the less
-            // specific EPROTOTYPE).
-            LINUX_SOCK_STREAM => {
-                // SCTP is accepted here because LINUX accepts it: a guest asking
-                // for `AF_INET/SOCK_STREAM/IPPROTO_SCTP` gets a socket on Linux,
-                // and rejecting it made CPython's `test_socket` SKIP 42 tests the
-                // oracle RUNS (`RecvmsgSCTPStreamTest`, `RecvmsgIntoSCTPStreamTest`,
-                // `SendmsgSCTPStreamTest` — the generic sendmsg/recvmsg mixins,
-                // not SCTP protocol specifics). The EPROTONOSUPPORT was carrick's
-                // own, not the host's.
-                if !matches!(protocol, 0 | LINUX_SOL_TCP | LINUX_IPPROTO_SCTP) {
-                    return Some(crate::linux_abi::LINUX_EPROTONOSUPPORT);
-                }
-            }
-            // Datagram sockets accept the default (0), UDP, UDP-Lite, or the
-            // ICMP/ICMPv6 ping-socket protocols; a TCP protocol on a datagram
-            // socket is EPROTONOSUPPORT.
-            LINUX_SOCK_DGRAM => {
-                if !matches!(
-                    protocol,
-                    0 | LINUX_SOL_UDP | LINUX_IPPROTO_UDPLITE | IPPROTO_ICMP | IPPROTO_ICMPV6
-                ) {
-                    return Some(crate::linux_abi::LINUX_EPROTONOSUPPORT);
-                }
-            }
-            // Linux accepts an 8-bit IP protocol for raw sockets (subject to
-            // CAP_NET_RAW). Carrick virtualizes the capability boundary and
-            // retains that guest protocol over an unprivileged datagram carrier.
-            LINUX_SOCK_RAW if !(0..=u8::MAX as i32).contains(&protocol) => {
-                return Some(LINUX_EINVAL);
-            }
-            // The unspecified protocol selects no raw transport, and Linux
-            // refuses it during protocol selection — before the CAP_NET_RAW
-            // check, so even container root sees EPROTONOSUPPORT (LTP
-            // `socket01` "raw open as non-root", `socketpair01`). Darwin would
-            // instead hand root a wildcard raw socket and everyone else EPERM.
-            LINUX_SOCK_RAW if protocol == 0 => {
-                return Some(crate::linux_abi::LINUX_EPROTONOSUPPORT);
-            }
-            _ => {}
-        }
-    }
-    None
+    carrick_personality_linux::native_host_file::validate_socket_tuple(family, base_type, protocol)
+        .err()
 }
 
 const HOST_STREAM_BUF_TARGET: libc::c_int = 16 * 1024 * 1024;
