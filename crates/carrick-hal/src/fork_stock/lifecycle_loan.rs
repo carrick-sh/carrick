@@ -425,8 +425,18 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 /// once, and only for the exact adoption key, lender and successor the
 /// commit recorded. `K` is whatever else the carrier authenticates a
 /// settlement by (x86: its exec adoption receipt; a carrier with nothing
-/// more uses `()`). A row is built only from a [`BorrowedExecCommit`], which
-/// only the stock's own commit issues.
+/// more uses `()`). A row is built only from a
+/// [`BorrowedExecCommit`](super::BorrowedExecCommit), which only the stock's
+/// own commit issues: no other crate can forge one to adopt.
+///
+/// ```compile_fail,E0451
+/// let mm = carrick_el1_abi::ReservationMm::new(7).unwrap();
+/// let _forged = carrick_hal::fork_stock::BorrowedExecCommit::<()> {
+///     lender: mm,
+///     successor: mm,
+///     successor_tag: (),
+/// };
+/// ```
 #[derive(Debug)]
 pub struct BorrowedExecSettlements<K, T> {
     rows: Vec<(K, super::BorrowedExecCommit<T>)>,
