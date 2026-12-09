@@ -81,10 +81,8 @@ mutant M1 "$T1" "$REASON" "M1: park refused" "$seat" \
     'return block_bound_forward::<SoftA64Seat, _>(' \
     'return Err(TrapError::Hypervisor("M1: park refused".into())); block_bound_forward::<SoftA64Seat, _>('
 mutant M2 "$T1" "$REASON" "does not serve M2: resume" "$seat" \
-    '        let host = self.host.host();
-        resume_retained_forward(' \
-    '        let host = self.host.host();
-        return Err(Self::unserved("M2: resume")); resume_retained_forward('
+    'let host = self.host.host();' \
+    'let host = self.host.host(); return Err(Self::unserved("M2: resume"));'
 mutant M3 "$T1" "$REASON" "blocked task lost its forward frame" "$seat" \
     '                    *outcome,
                     Some(frame),' \
