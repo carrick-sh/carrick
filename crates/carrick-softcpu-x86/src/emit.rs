@@ -1,7 +1,8 @@
 //! Level 0 x86_64 block translator and soft-TLB probe emitter.
 
 use iced_x86::{
-    Code, Encoder, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+    Code, ConditionCode, Encoder, Instruction, InstructionInfoFactory, MemoryOperand, Mnemonic,
+    OpAccess, OpKind, Register,
 };
 
 use crate::block::{BlockExit, PlannedBlock};
@@ -13,7 +14,8 @@ use crate::context::{
     CTX_VIRT_SPILL0_OFF, CTX_VIRT_SPILL1_OFF, EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE,
     EXIT_REASON_EXCEPTION, EXIT_REASON_SENSITIVE, EXIT_REASON_SYSCALL, pack_slow_path_meta,
 };
-use crate::decode::{gpr_index, is_fp_arithmetic, is_memory_kind, supported_body};
+use crate::decode::{CflowKind, gpr_index, is_fp_arithmetic, is_memory_kind, supported_body};
+use crate::mmu::is_canonical_va;
 
 /// Failed host JIT operation, distinct from a guest architectural exception.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +73,16 @@ pub fn emit_block(block: &PlannedBlock) -> Result<EmittedBlock, EmitError> {
             break;
         }
         let raw_bytes = &block.insn_bytes[idx][..decoded.len];
-        if is_routed_to_complex_helper(insn) {
+        if let Some(stack_op) = InlineStackOp::of(insn) {
+            emit_inline_stack_op(
+                &mut code,
+                stack_op,
+                decoded.va,
+                block.start,
+                &mut info_factory,
+                &mut cold_paths,
+            )?;
+        } else if is_routed_to_complex_helper(insn) {
             emit_complex_call(&mut code, idx as u32);
         } else if matches!(
             insn.mnemonic(),
@@ -99,7 +110,23 @@ pub fn emit_block(block: &PlannedBlock) -> Result<EmittedBlock, EmitError> {
 
     let (next_rip, insn_va, reason) = match &block.exit {
         BlockExit::Syscall { va, resume, .. } => (*resume, *va, EXIT_REASON_SYSCALL),
-        BlockExit::ControlFlow { va, .. } => (*va, *va, EXIT_REASON_CFLOW),
+        BlockExit::ControlFlow { va, kind, raw } => match native_direct_branch(raw, *kind) {
+            Some(NativeBranch::Jump { target }) => (target, *va, EXIT_REASON_CONTINUE),
+            Some(NativeBranch::Conditional {
+                opcode2,
+                target,
+                fallthrough,
+            }) => {
+                // The guest's arithmetic flags are the host's here, so the
+                // host evaluates the condition. Each arm stores its own RIP.
+                let taken = emit_jcc_rel32(&mut code, opcode2);
+                emit_exit_stub(&mut code, fallthrough, *va, EXIT_REASON_CONTINUE);
+                let taken_entry = code.len();
+                patch_rel32(&mut code, taken, taken_entry);
+                (target, *va, EXIT_REASON_CONTINUE)
+            }
+            None => (*va, *va, EXIT_REASON_CFLOW),
+        },
         BlockExit::Sensitive { va, resume, .. } => (*resume, *va, EXIT_REASON_SENSITIVE),
         BlockExit::Continue { target } => (*target, *target, EXIT_REASON_CONTINUE),
         BlockExit::InvalidOpcode { va } => (*va, *va, EXIT_REASON_EXCEPTION),
@@ -130,6 +157,139 @@ pub fn emit_block(block: &PlannedBlock) -> Result<EmittedBlock, EmitError> {
         }
     }
     Ok(EmittedBlock { code })
+}
+
+/// A direct near branch the translated block resolves itself.
+enum NativeBranch {
+    Jump {
+        target: u64,
+    },
+    Conditional {
+        /// Second opcode byte of the host `Jcc rel32` (`0F 8x`).
+        opcode2: u8,
+        target: u64,
+        fallthrough: u64,
+    },
+}
+
+/// A direct `JMP` or `Jcc` whose destinations are canonical needs nothing
+/// from the resolver: its exit stores the destination RIP and reports plain
+/// control flow, exactly the state [`crate::cflow::resolve_cflow`] leaves.
+/// Everything else stays with the resolver: a non-canonical destination
+/// (`#GP`), `JRCXZ`/`LOOP*` (they read or write RCX), calls and returns
+/// (stack access) and indirect branches.
+fn native_direct_branch(raw: &Instruction, kind: CflowKind) -> Option<NativeBranch> {
+    match kind {
+        CflowKind::DirectJump { target } if is_canonical_va(target) => {
+            Some(NativeBranch::Jump { target })
+        }
+        CflowKind::ConditionalBranch {
+            target,
+            fallthrough,
+        } if raw.is_jcc_short_or_near()
+            && is_canonical_va(target)
+            && is_canonical_va(fallthrough) =>
+        {
+            let cc: u8 = match raw.condition_code() {
+                ConditionCode::None => return None,
+                ConditionCode::o => 0x0,
+                ConditionCode::no => 0x1,
+                ConditionCode::b => 0x2,
+                ConditionCode::ae => 0x3,
+                ConditionCode::e => 0x4,
+                ConditionCode::ne => 0x5,
+                ConditionCode::be => 0x6,
+                ConditionCode::a => 0x7,
+                ConditionCode::s => 0x8,
+                ConditionCode::ns => 0x9,
+                ConditionCode::p => 0xa,
+                ConditionCode::np => 0xb,
+                ConditionCode::l => 0xc,
+                ConditionCode::ge => 0xd,
+                ConditionCode::le => 0xe,
+                ConditionCode::g => 0xf,
+            };
+            Some(NativeBranch::Conditional {
+                opcode2: 0x80 | cc,
+                target,
+                fallthrough,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `PUSH r64` / `POP r64` translated in line as the `MOV` and `LEA` they are
+/// made of, so they use the block's own soft-TLB probe instead of leaving
+/// translated code for [`crate::context`]'s complex-step helper.
+#[derive(Clone, Copy)]
+enum InlineStackOp {
+    Push(Register),
+    Pop(Register),
+}
+
+impl InlineStackOp {
+    /// Only the 64-bit register forms without RSP as the operand: `PUSH RSP`
+    /// stores the old RSP and `POP RSP` does not increment it, and the 16-bit,
+    /// immediate and memory forms are rare. Those stay with the helper.
+    fn of(insn: &Instruction) -> Option<Self> {
+        let register = match insn.code() {
+            Code::Push_r64 | Code::Pop_r64 => insn.op0_register(),
+            _ => return None,
+        };
+        if register == Register::RSP || !register.is_gpr64() {
+            return None;
+        }
+        Some(if insn.code() == Code::Push_r64 {
+            Self::Push(register)
+        } else {
+            Self::Pop(register)
+        })
+    }
+}
+
+fn emit_inline_stack_op(
+    code: &mut Vec<u8>,
+    op: InlineStackOp,
+    va: u64,
+    block_start: u64,
+    info_factory: &mut InstructionInfoFactory,
+    cold_paths: &mut Vec<ColdSlowPath>,
+) -> Result<(), EmitError> {
+    let synth = |result: Result<Instruction, iced_x86::IcedError>| {
+        result.map_err(|e| EmitError::EncodeFailed {
+            va,
+            detail: e.to_string(),
+        })
+    };
+    // The memory access comes first: when it faults, RSP and the register
+    // are untouched and the instruction restarts whole (SDM Vol. 2B PUSH/POP).
+    let (access, displacement) = match op {
+        InlineStackOp::Push(register) => (
+            synth(Instruction::with2(
+                Code::Mov_rm64_r64,
+                MemoryOperand::with_base_displ(Register::RSP, -8),
+                register,
+            ))?,
+            -8,
+        ),
+        InlineStackOp::Pop(register) => (
+            synth(Instruction::with2(
+                Code::Mov_r64_rm64,
+                register,
+                MemoryOperand::with_base(Register::RSP),
+            ))?,
+            8,
+        ),
+    };
+    emit_mem_insn(code, &access, va, block_start, info_factory, cold_paths)?;
+    // LEA moves RSP without touching the flags PUSH/POP preserve.
+    let adjust = synth(Instruction::with2(
+        Code::Lea_r64_m,
+        Register::RSP,
+        MemoryOperand::with_base_displ(Register::RSP, displacement),
+    ))?;
+    emit_lea(code, &adjust, va, info_factory)
 }
 
 fn is_routed_to_complex_helper(insn: &Instruction) -> bool {
