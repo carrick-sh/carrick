@@ -398,7 +398,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
             let follow = blocks < budget
                 && matches!(exit, SoftCpuExit::Continue { .. })
                 && self.machine.cpu.last_exit_plain()
-                && !ctx.lapic().has_pending_interrupt(ctx.apic_hw_enabled())
+                && !interrupt_recognizable(ctx)
                 && !host_kicked();
             if !follow {
                 break (rip, exit);
@@ -448,6 +448,20 @@ impl<M: SoftMmuMemory> Drop for RunningMachine<'_, M> {
         self.machine.cpu.context().msrs().publish_blocks();
         self.machine.cpu.park_seat();
     }
+}
+
+/// Whether the CPU would recognize an `IRR` request at the next boundary:
+/// `IF` set and a request that outranks `PPR`.
+///
+/// A launch ends its chain only on this, not on any pending request. A
+/// request held back by `IF = 0` or `PPR` cannot be taken until an
+/// instruction changes one of them, and each such change is seen here before
+/// the successor runs: `STI`, `POPF` and `IRETQ` end their block, and a `TPR`,
+/// `CR8` or `EOI` write lands in the APIC before this check (#3828). An
+/// interrupt shadow is not tested: it ends with the next instruction, so at
+/// most it costs a one-block launch.
+fn interrupt_recognizable(ctx: &SoftCpuContext) -> bool {
+    (ctx.rflags & RFLAGS_IF) != 0 && ctx.has_deliverable_apic_interrupt()
 }
 
 fn wait_for_apic_event(
