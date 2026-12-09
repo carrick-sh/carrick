@@ -715,6 +715,14 @@ impl ForkStockCrossing for TestStockCrossing {
             let exchange =
                 unsafe { &mut *(record_gpa as *mut carrick_el1_abi::VforkLifecycleExchange) };
             let borrower = exchange.borrower().ok_or(NativeProcessError::Invalid)?;
+            if kind == carrick_el1_abi::VforkLifecycleKind::Lend {
+                // The lend is the vfork's one stock crossing: a sibling CPU
+                // runs during it exactly as during a fork loan's.
+                let on_loan = self.on_loan.lock().unwrap().take();
+                if let Some(hook) = on_loan {
+                    hook();
+                }
+            }
             return VFORK_LIFECYCLES.with(|lifecycles| {
                 let mut lifecycles = lifecycles.borrow_mut();
                 match kind {
