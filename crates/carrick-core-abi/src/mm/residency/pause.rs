@@ -25,6 +25,10 @@ pub(super) enum Point {
     Scanned { class: u32 },
     /// One hashed residency-row candidate was inspected.
     Probe { class: u32 },
+    /// A chain walk read its segment's index counter.
+    Indexed { class: u32 },
+    /// One slot was tried for a reservation.
+    Claim,
     /// `is_guest_committed` has found the page's row and not yet read its
     /// bit.
     Found { slot: usize },
