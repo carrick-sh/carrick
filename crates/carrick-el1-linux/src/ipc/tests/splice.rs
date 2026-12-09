@@ -227,18 +227,59 @@ fn splice_with_a_host_or_eventfd_end_is_declined_before_any_effect() {
         .unwrap()
         .0;
     let event = w.eventfd(t, 1, EventMode::Counter, NONBLOCK);
+    // A second host-backed end: a host FIFO or an inherited host pipe looks
+    // like this to the ring, which cannot tell it from a host file.
+    let fifo = w
+        .host()
+        .open(
+            t,
+            Fd(0),
+            Description::new(
+                IpcBacking::Host(carrick_el1_abi::ipc::HostResourceToken::new(78).unwrap())
+                    .encode(),
+                AccessMode::ReadWrite,
+                BLOCK,
+            ),
+            false,
+        )
+        .unwrap()
+        .0;
+    let mut frames = Vec::new();
     for other in [host, event] {
-        for frame in [
+        frames.extend([
             splice(r1, 0, other, 0, 4, 0),
             splice(other, 0, w1, 0, 4, 0),
             tee(r1, other, 4, 0),
             tee(other, w1, 4, 0),
-        ] {
+        ]);
+    }
+    // No ring pipe at all: two host ends (FIFO into a file, inherited stdin
+    // into a host pipe) and a host end paired with an eventfd. Linux's
+    // answer depends on what the host ends are, so none is the ring's.
+    frames.extend([
+        splice(fifo, 0, host, 0, 4, 0),
+        splice(host, 0, fifo, 0, 4, 0),
+        splice(fifo, 0, event, 0, 4, 0),
+        splice(event, 0, fifo, 0, 4, 0),
+        splice(fifo, 0, host, 0, 0, 0),
+        tee(fifo, host, 4, 0),
+    ]);
+    for native in [false, true] {
+        for &frame in &frames {
             let mut f = frame;
-            assert_eq!(w.call(&mut f), IpcServed::Forward);
+            assert_eq!(
+                w.call_with_owner(&mut f, native),
+                IpcServed::Forward,
+                "native={native} {:?}",
+                &frame.x[..6]
+            );
             assert_eq!(f.x, frame.x, "a declined call is unchanged");
         }
     }
+    // The descriptor rules need no fact about what an end is: a closed fd
+    // beside a host end is still the ring's EBADF.
+    let mut f = splice(fifo, 0, 60, 0, 4, 0);
+    assert_eq!((w.call(&mut f), f.x[0] as i64), (RETURNED, linux::EBADF));
     assert_eq!(drain(&mut w, r1, 16).as_deref(), Ok(&b"kept"[..]));
     assert_no_pin_remains(&w, t, &[r1, w1]);
 }
@@ -551,6 +592,470 @@ fn x86_cpl0_splice_and_tee_between_ring_pipes_are_served_by_the_shared_body() {
             x86(&w, 275, splice_nr, args),
             (CompletionRoute::Served, expected)
         );
+    }
+    assert_no_pin_remains(&w, t, &[r1, w1, r2, w2]);
+}
+
+/// One trap with the native signal owner's flag reported: `(served,
+/// sigpipe_owed)`.
+fn call_sigpipe(w: &mut World, frame: &mut TrapFrame, native: bool) -> (IpcServed, bool) {
+    let zone: &ZoneTables = &w.zone;
+    let mut sched = Sched {
+        handoff: None,
+        zone,
+        slot: SLOT,
+        task: &w.task,
+        cpu: &mut w.cpu,
+        user: &HardwareUserWord,
+        counters: w.counters,
+    };
+    let venue = IpcVenue {
+        region: *w.region,
+        tables: &w.tables,
+    };
+    let mut user = User {
+        task: &w.task,
+        mem: &w.mem,
+    };
+    serve_ipc_with_signals(&mut sched, frame, &venue, &mut user, native, &mut || false)
+}
+
+/// Fill a pipe's write end to its sixteen-page capacity with `0x5a` pages.
+fn fill_to_capacity(w: &mut World, fd: i32) {
+    let page = std::vec![0x5au8; PAGE as usize];
+    for _ in 0..16 {
+        fill(w, fd, &page);
+    }
+}
+
+/// No reader on the destination is EPIPE and SIGPIPE (splice(2), pipe(7)),
+/// whether the source holds bytes or is at EOF: the native kernel answers
+/// `splice`/`tee` from an empty, writerless pipe into a readerless one with
+/// EPIPE and SIGPIPE, never 0. Nothing is consumed. The native owner raises
+/// the SIGPIPE itself; the host-task venue leaves the first EPIPE (no
+/// progress) to the host, which raises it, with the frame unchanged.
+#[test]
+fn splice_and_tee_into_a_readerless_destination_are_epipe_with_sigpipe_even_at_eof() {
+    for eof in [false, true] {
+        for native in [false, true] {
+            let mut w = world();
+            let t = w.table(w.a_tid);
+            let (r1, w1, _) = w.pipe(t, BLOCK);
+            let (r2, w2, _) = w.pipe(t, BLOCK);
+            if eof {
+                w.host_close(t, w1);
+            } else {
+                fill(&mut w, w1, b"\xc3\x01\x7e");
+            }
+            w.host_close(t, r2);
+            for frame in [splice(r1, 0, w2, 0, 64, 0), tee(r1, w2, 64, 0)] {
+                let mut f = frame;
+                let (served, sigpipe) = call_sigpipe(&mut w, &mut f, native);
+                if native {
+                    assert_eq!(
+                        (served, f.x[0] as i64, sigpipe),
+                        (RETURNED, linux::EPIPE, true),
+                        "eof={eof}"
+                    );
+                } else {
+                    assert_eq!((served, sigpipe), (IpcServed::Forward, false), "eof={eof}");
+                    assert_eq!(f.x, frame.x, "left to the host unchanged");
+                }
+            }
+            if !eof {
+                assert_eq!(
+                    drain(&mut w, r1, 16).as_deref(),
+                    Ok(&b"\xc3\x01\x7e"[..]),
+                    "nothing consumed"
+                );
+            }
+            assert_eq!(host_calls(&w), 0);
+            let open: &[i32] = if eof { &[r1, w2] } else { &[r1, w1, w2] };
+            assert_no_pin_remains(&w, t, open);
+        }
+    }
+}
+
+/// An EOF source with a full destination waits for room before it is EOF
+/// (the native kernel blocks there, and answers SPLICE_F_NONBLOCK or an
+/// O_NONBLOCK end with EAGAIN): EAGAIN, never 0.
+#[test]
+fn nonblocking_splice_from_an_eof_source_into_a_full_destination_is_eagain() {
+    for native in [false, true] {
+        let mut w = world();
+        let t = w.table(w.a_tid);
+        let (r1, w1, _) = w.pipe(t, BLOCK);
+        let (r2, w2, _) = w.pipe(t, BLOCK);
+        w.host_close(t, w1);
+        fill_to_capacity(&mut w, w2);
+        for mut f in [
+            splice(r1, 0, w2, 0, 4, SPLICE_F_NONBLOCK),
+            tee(r1, w2, 4, SPLICE_F_NONBLOCK),
+        ] {
+            assert_eq!(
+                (w.call_with_owner(&mut f, native), f.x[0] as i64),
+                (RETURNED, linux::EAGAIN),
+                "native={native}"
+            );
+        }
+        // With room, the same EOF source is EOF.
+        drain(&mut w, r2, PAGE as usize).unwrap();
+        let mut f = splice(r1, 0, w2, 0, 4, SPLICE_F_NONBLOCK);
+        assert_eq!((w.call_with_owner(&mut f, native), f.x[0]), (RETURNED, 0));
+        assert_no_pin_remains(&w, t, &[r1, r2, w2]);
+    }
+}
+
+/// Two live processes: A's blocking splice finds its destination full and
+/// parks on the destination's writable lane; B drains a page, which wakes
+/// A, and A's rerun moves exactly the source's bytes behind the drained
+/// destination's remaining fifteen pages.
+#[test]
+fn two_live_process_splice_parks_on_a_full_destination_and_resumes_when_drained() {
+    let mut w = world();
+    let a = w.table(w.a_tid);
+    let (r1, w1, _) = w.pipe(a, BLOCK);
+    let (r2, w2, _) = w.pipe(a, BLOCK);
+    let (r3, _w3, _) = w.pipe(a, BLOCK);
+    let bytes = b"\x93\x00\xfe\x41\x07";
+    fill(&mut w, w1, bytes);
+    fill_to_capacity(&mut w, w2);
+    w.fork_table(a, 202);
+    w.mem.map(OTHER_MM, VA, PAGE);
+    let b_drain = syscall(SYS_READ, r2, VA, PAGE, B_SVC);
+    w.queue(202, OTHER_MM, &b_drain, B_SVC);
+    let mut f = splice(r1, 0, w2, 0, 64, 0);
+    let a_regs = f.x;
+    assert_eq!(w.call(&mut f), SWITCHED, "A parks on its destination");
+    f = b_drain;
+    assert_eq!(
+        (w.call(&mut f), f.x[0]),
+        (RETURNED, PAGE),
+        "B drains a page"
+    );
+    let mut g = syscall(SYS_READ, r3, VA, 16, B_SVC);
+    assert_eq!(w.call(&mut g), SWITCHED, "B blocks; the drain woke A");
+    assert_eq!(g.x, a_regs, "A's original arguments");
+    reenter(&mut g, A_SVC);
+    assert_eq!((w.call(&mut g), g.x[0]), (RETURNED, 5), "A's splice moves");
+    assert_eq!(host_calls(&w), 0);
+    let mut rest = Vec::new();
+    while rest.len() < 15 * PAGE as usize + 5 {
+        rest.extend(drain(&mut w, r2, 4 * PAGE as usize).unwrap());
+    }
+    assert_eq!(rest.len(), 15 * PAGE as usize + 5);
+    assert!(rest[..15 * PAGE as usize].iter().all(|&b| b == 0x5a));
+    assert_eq!(&rest[15 * PAGE as usize..], bytes);
+}
+
+/// Two live processes: A blocks reading the empty destination; B's splice
+/// fills it, and that splice's own wake of the destination's readers is
+/// what runs A again with exactly B's bytes.
+#[test]
+fn two_live_process_splice_wakes_a_reader_parked_on_its_destination() {
+    for tee_it in [false, true] {
+        let mut w = world();
+        let a = w.table(w.a_tid);
+        let (r1, w1, _) = w.pipe(a, BLOCK);
+        let (r2, w2, _) = w.pipe(a, BLOCK);
+        let (r3, _w3, _) = w.pipe(a, BLOCK);
+        let bytes = b"\x11\xee\x02\xdd\x33\xcc";
+        fill(&mut w, w1, bytes);
+        w.fork_table(a, 202);
+        w.mem.map(OTHER_MM, VA, PAGE);
+        let b_move = if tee_it {
+            tee(r1, w2, 64, 0)
+        } else {
+            splice(r1, 0, w2, 0, 64, 0)
+        };
+        let b_move = TrapFrame {
+            elr: B_SVC + 4,
+            ..b_move
+        };
+        w.queue(202, OTHER_MM, &b_move, B_SVC);
+        w.mem.map(MM, VA + 16 * PAGE, PAGE);
+        let mut f = syscall(SYS_READ, r2, VA + 16 * PAGE, 64, A_SVC);
+        let a_regs = f.x;
+        assert_eq!(w.call(&mut f), SWITCHED, "A parks reading the destination");
+        f = b_move;
+        assert_eq!((w.call(&mut f), f.x[0]), (RETURNED, 6), "tee={tee_it}");
+        let mut g = syscall(SYS_READ, r3, VA, 16, B_SVC);
+        assert_eq!(
+            w.call(&mut g),
+            SWITCHED,
+            "tee={tee_it}: B blocks; its splice woke A"
+        );
+        assert_eq!(g.x, a_regs);
+        reenter(&mut g, A_SVC);
+        assert_eq!((w.call(&mut g), g.x[0]), (RETURNED, 6));
+        assert_eq!(w.mem.read(MM, VA + 16 * PAGE, 6), bytes);
+        assert_eq!(host_calls(&w), 0);
+    }
+}
+
+/// Two live processes: A blocks writing into its full source pipe; B's
+/// splice drains that pipe, and that splice's own wake of the source's
+/// writers is what runs A again.
+#[test]
+fn two_live_process_splice_wakes_a_writer_parked_on_its_full_source() {
+    let mut w = world();
+    let a = w.table(w.a_tid);
+    let (r1, w1, _) = w.pipe(a, BLOCK);
+    let (_r2, w2, _) = w.pipe(a, BLOCK);
+    let (r3, _w3, _) = w.pipe(a, BLOCK);
+    fill_to_capacity(&mut w, w1);
+    w.fork_table(a, 202);
+    w.mem.map(OTHER_MM, VA, PAGE);
+    let b_splice = splice(r1, 0, w2, 0, 4 * PAGE, 0);
+    let b_splice = TrapFrame {
+        elr: B_SVC + 4,
+        ..b_splice
+    };
+    w.queue(202, OTHER_MM, &b_splice, B_SVC);
+    w.mem.map(MM, VA, PAGE);
+    w.mem.write(MM, VA, b"\x7f\x80\x01");
+    let mut f = syscall(SYS_WRITE, w1, VA, 3, A_SVC);
+    let a_regs = f.x;
+    assert_eq!(w.call(&mut f), SWITCHED, "A parks on its full pipe");
+    f = b_splice;
+    assert_eq!((w.call(&mut f), f.x[0]), (RETURNED, 4 * PAGE));
+    let mut g = syscall(SYS_READ, r3, VA, 16, B_SVC);
+    assert_eq!(w.call(&mut g), SWITCHED, "B blocks; its splice woke A");
+    assert_eq!(g.x, a_regs);
+    reenter(&mut g, A_SVC);
+    assert_eq!((w.call(&mut g), g.x[0]), (RETURNED, 3), "A's write lands");
+    assert_eq!(host_calls(&w), 0);
+}
+
+/// A splice parked on its source whose destination loses its last reader
+/// while it waits: the woken rerun is EPIPE. The native owner returns it
+/// and owes SIGPIPE; the host-task venue hands the operation back for the
+/// host to raise SIGPIPE.
+#[test]
+fn a_parked_splice_whose_destination_loses_its_readers_is_epipe_on_resume() {
+    for native in [false, true] {
+        let mut w = world();
+        let a = w.table(w.a_tid);
+        let (r1, w1, _) = w.pipe(a, BLOCK);
+        let (r2, w2, _) = w.pipe(a, BLOCK);
+        let (r3, _w3, _) = w.pipe(a, BLOCK);
+        let b = w.fork_table(a, 202);
+        w.mem.map(MM, VA, PAGE);
+        w.mem.write(OTHER_MM, VA, b"\x5c");
+        let b_write = syscall(SYS_WRITE, w1, VA, 1, B_SVC);
+        w.queue(202, OTHER_MM, &b_write, B_SVC);
+        let mut f = splice(r1, 0, w2, 0, 64, 0);
+        assert_eq!(call_sigpipe(&mut w, &mut f, native), (SWITCHED, false));
+        w.host_close(a, r2);
+        w.host_close(b, r2);
+        f = b_write;
+        assert_eq!((w.call(&mut f), f.x[0]), (RETURNED, 1));
+        let mut g = syscall(SYS_READ, r3, VA, 16, B_SVC);
+        assert_eq!(w.call(&mut g), SWITCHED);
+        reenter(&mut g, A_SVC);
+        let (served, sigpipe) = call_sigpipe(&mut w, &mut g, native);
+        if native {
+            assert_eq!(
+                (served, g.x[0] as i64, sigpipe),
+                (RETURNED, linux::EPIPE, true)
+            );
+        } else {
+            assert_eq!((served, sigpipe), (IpcServed::Handback, false));
+            let op = handed_back(&w, &g);
+            assert_eq!(
+                (op.handback, op.nr, op.progress.written),
+                (IpcHandback::Sigpipe, SYS_SPLICE as u32, 0)
+            );
+        }
+        assert_eq!(drain(&mut w, r1, 16).as_deref(), Ok(&b"\x5c"[..]), "kept");
+    }
+}
+
+/// Both locks are taken in handle order whichever way the bytes move: a
+/// splice from the later-created pipe into the earlier one locks its
+/// destination first, and still moves the bytes source → destination.
+#[test]
+fn splice_against_handle_order_moves_the_bytes_the_right_way() {
+    for native in [false, true] {
+        let mut w = world();
+        let t = w.table(w.a_tid);
+        let (r1, w1, low) = w.pipe(t, NONBLOCK);
+        let (r2, w2, high) = w.pipe(t, NONBLOCK);
+        assert!(low.index() < high.index());
+        let bytes = payload();
+        fill(&mut w, w2, &bytes);
+        let mut f = splice(r2, 0, w1, 0, 1 << 20, 0);
+        assert_eq!(
+            (w.call_with_owner(&mut f, native), f.x[0]),
+            (RETURNED, PAYLOAD as u64)
+        );
+        assert_eq!(drain(&mut w, r1, 2 * PAYLOAD).as_deref(), Ok(&bytes[..]));
+        assert_eq!(drain(&mut w, r2, 16), Err(linux::EAGAIN));
+        assert_no_pin_remains(&w, t, &[r1, w1, r2, w2]);
+    }
+}
+
+/// Reverse lock order, live: another vCPU's EL1 runs the opposite splice
+/// (B → A) and holds pipe A, then wants pipe B, while this vCPU splices
+/// A' ... B → A. Taking locks in handle order, this splice waits for A
+/// before it touches B, so the other side gets B and both finish; taking
+/// the source first would hold B while waiting for A: the AB-BA deadlock
+/// (seen here as the other side's bounded wait for B failing).
+#[test]
+fn opposite_splices_on_two_vcpus_take_both_locks_in_one_order() {
+    struct Bounded;
+    impl<C: carrick_el1_abi::EntryContext> LockWait<C> for Bounded {
+        fn wait(&self, attempt: u32) -> bool {
+            core::hint::spin_loop();
+            attempt < 200_000_000
+        }
+    }
+    let mut w = world();
+    let t = w.table(w.a_tid);
+    let (r1, w1, low) = w.pipe(t, NONBLOCK);
+    let (r2, w2, high) = w.pipe(t, NONBLOCK);
+    fill(&mut w, w2, b"\x01\xf2\x03");
+    let region = w.region;
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let calling = std::sync::atomic::AtomicBool::new(false);
+    let got_high = std::thread::scope(|s| {
+        let calling = &calling;
+        let other = s.spawn(move || {
+            let vcpu = region.for_el1_slot(5);
+            let first = vcpu.lock(low, &HostWait).unwrap();
+            held_tx.send(()).unwrap();
+            while !calling.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            // Long enough for this vCPU's splice to take whatever it takes
+            // before waiting.
+            for _ in 0..20_000_000u64 {
+                core::hint::spin_loop();
+            }
+            let second = vcpu.lock(high, &Bounded);
+            let got = second.is_ok();
+            drop(second);
+            drop(first);
+            got
+        });
+        held_rx.recv().unwrap();
+        calling.store(true, Ordering::Release);
+        let mut f = splice(r2, 0, w1, 0, 64, 0);
+        assert_eq!((w.call(&mut f), f.x[0]), (RETURNED, 3));
+        other.join().unwrap()
+    });
+    assert!(got_high, "the opposite splice got its second lock");
+    assert_eq!(drain(&mut w, r1, 16).as_deref(), Ok(&b"\x01\xf2\x03"[..]));
+    assert_no_pin_remains(&w, t, &[r1, w1, r2, w2]);
+}
+
+/// Contention is not now: a host thread holds the destination's lock (as a
+/// host holder waiting for this vCPU would), so the native splice yields
+/// its owned operation once through the carrier boundary — no errno, no
+/// ENOSYS, nothing moved — and the rerun after the holder lets go moves
+/// the bytes. Busy once, then success.
+#[test]
+fn native_splice_on_a_host_held_pipe_lock_yields_once_then_succeeds() {
+    use carrick_core::mm::transaction::OwnedOperationYield;
+    use carrick_sched_core::object_wait::OperationToken;
+    struct Yielding<'a> {
+        inner: User<'a>,
+        held: Option<carrick_el1_abi::ipc::IpcObjectGuard<'a>>,
+        yields: usize,
+    }
+    impl UserCopy for Yielding<'_> {
+        fn copy_in(&mut self, dst: &mut [u8], at: u64) -> bool {
+            self.inner.copy_in(dst, at)
+        }
+        fn copy_out(&mut self, at: u64, bytes: &[u8]) -> bool {
+            self.inner.copy_out(at, bytes)
+        }
+        fn yield_owned_operation(&mut self, operation: OperationToken) -> OwnedOperationYield {
+            self.yields += 1;
+            assert!(self.held.take().is_some(), "yielded only while held");
+            OwnedOperationYield::Ready(operation)
+        }
+    }
+    for hold_source in [false, true] {
+        let mut w = world();
+        let t = w.table(w.a_tid);
+        let (r1, w1, source) = w.pipe(t, NONBLOCK);
+        let (r2, w2, destination) = w.pipe(t, NONBLOCK);
+        fill(&mut w, w1, b"\xab\x00\xcd");
+        let held = if hold_source { source } else { destination };
+        let mut user = Yielding {
+            inner: User {
+                task: &w.task,
+                mem: &w.mem,
+            },
+            held: Some(w.region.lock(held, &HostWait).unwrap()),
+            yields: 0,
+        };
+        let mut f = splice(r1, 0, w2, 0, 64, 0);
+        {
+            let mut sched = Sched {
+                handoff: None,
+                zone: &w.zone,
+                slot: SLOT,
+                task: &w.task,
+                cpu: &mut w.cpu,
+                user: &HardwareUserWord,
+                counters: w.counters,
+            };
+            let venue = IpcVenue {
+                region: *w.region,
+                tables: &w.tables,
+            };
+            let (served, sigpipe) =
+                serve_ipc_with_signals(&mut sched, &mut f, &venue, &mut user, true, &mut || false);
+            assert_eq!((served, f.x[0], sigpipe), (RETURNED, 3, false));
+        }
+        assert_eq!(user.yields, 1, "hold_source={hold_source}: busy once");
+        drop(user);
+        assert_eq!(leaves(&w, IpcLeave::ObjectBusyHost), 1);
+        assert_eq!(drain(&mut w, r2, 16).as_deref(), Ok(&b"\xab\x00\xcd"[..]));
+        assert_no_pin_remains(&w, t, &[r1, w1, r2, w2]);
+    }
+}
+
+/// The native owner's finish (`finish_native`, the exit of a native
+/// structural refusal) drops a splice's destination pin with its source
+/// pin. Its only splice callers are refusals of a broken invariant, which
+/// no well-formed call reaches, so this drives the owner itself over a
+/// record holding the two real pins `splice::run` records.
+#[test]
+fn native_finish_of_a_splice_releases_both_pinned_ends() {
+    let mut w = world();
+    let t = w.table(w.a_tid);
+    let (r1, w1, source) = w.pipe(t, BLOCK);
+    let (r2, w2, destination) = w.pipe(t, BLOCK);
+    let (pin_in, _) = w.host().pin(t, Fd(r1)).unwrap();
+    let (pin_out, _) = w.host().pin(t, Fd(w2)).unwrap();
+    let token = w
+        .region
+        .begin_operation(IpcOperation {
+            kind: IpcOpKind::PipeSplice,
+            pin: pin_in.into_raw(),
+            object: source.to_raw(),
+            peer_pin: pin_out.into_raw(),
+            peer_object: destination.to_raw(),
+            task: task_key(&w.task),
+            mm: mm_key(&w.task),
+            nr: SYS_SPLICE as u32,
+            ..IpcOperation::EMPTY
+        })
+        .unwrap();
+    {
+        let mut sched = Sched {
+            handoff: None,
+            zone: &w.zone,
+            slot: SLOT,
+            task: &w.task,
+            cpu: &mut w.cpu,
+            user: &HardwareUserWord,
+            counters: w.counters,
+        };
+        finish_native(&mut sched, token, w.region);
     }
     assert_no_pin_remains(&w, t, &[r1, w1, r2, w2]);
 }
