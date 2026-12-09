@@ -1,6 +1,6 @@
 schema = "carrick.conformance-exemption.v1"
-base = "40ecaefdfa2c70f77abb67050f3fca820fe7c5c4"
-head = "a9b4ce9590448cebeca11a7c439dae5bbf60565d"
+base = "a26e0e9cd74c4d76a994ac84eab2cb2cc0e51bc3"
+head = "8721b6a212a3bfde9508da0edee38f55188b4129"
 contracts = [
   "kernel.el1.epoll-zone",
   "kernel.el1.fault-entry",
