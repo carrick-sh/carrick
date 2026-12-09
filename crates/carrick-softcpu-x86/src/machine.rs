@@ -279,9 +279,11 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
     /// - `budget` blocks ran (the caller bounds it by
     ///   [`carrick_softmmu::block_cache::CHAIN_QUANTUM`], so an armed timer
     ///   is polled at least that often);
-    /// - `host_kicked` reports a kick, or the local APIC has a request in
-    ///   `IRR` (an IPI or an injected interrupt): both are read before every
-    ///   successor, so neither waits for the budget;
+    /// - `host_kicked` reports a kick, or the CPU would recognize a request
+    ///   in `IRR` (an IPI, an injected interrupt or an expired timer) with
+    ///   `IF` set and above `PPR`: both are read before every successor, so
+    ///   neither waits for the budget. A request `IF` or `PPR` holds back
+    ///   does not end the chain (#3828, `interrupt_recognizable`);
     /// - the block did not end in plain control flow: a syscall, a sensitive
     ///   instruction (`MOV CR3`, `WRMSR`, `STI`, `IRETQ`, `HLT`, ...), a
     ///   restart, a fault, or any exit other than `Continue`. Plain control
@@ -398,7 +400,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
             let follow = blocks < budget
                 && matches!(exit, SoftCpuExit::Continue { .. })
                 && self.machine.cpu.last_exit_plain()
-                && !ctx.lapic().has_pending_interrupt(ctx.apic_hw_enabled())
+                && !interrupt_recognizable(ctx)
                 && !host_kicked();
             if !follow {
                 break (rip, exit);
@@ -448,6 +450,20 @@ impl<M: SoftMmuMemory> Drop for RunningMachine<'_, M> {
         self.machine.cpu.context().msrs().publish_blocks();
         self.machine.cpu.park_seat();
     }
+}
+
+/// Whether the CPU would recognize an `IRR` request at the next boundary:
+/// `IF` set and a request that outranks `PPR`.
+///
+/// A launch ends its chain only on this, not on any pending request. A
+/// request held back by `IF = 0` or `PPR` cannot be taken until an
+/// instruction changes one of them, and each such change is seen here before
+/// the successor runs: `STI`, `POPF` and `IRETQ` end their block, and a `TPR`,
+/// `CR8` or `EOI` write lands in the APIC before this check (#3828). An
+/// interrupt shadow is not tested: it ends with the next instruction, so at
+/// most it costs a one-block launch.
+fn interrupt_recognizable(ctx: &SoftCpuContext) -> bool {
+    (ctx.rflags & RFLAGS_IF) != 0 && ctx.has_deliverable_apic_interrupt()
 }
 
 fn wait_for_apic_event(

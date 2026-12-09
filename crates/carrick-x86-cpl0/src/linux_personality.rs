@@ -857,7 +857,9 @@ pub fn signal_irq_return(
                 fatal_boot!();
             }
             suspended = true;
-        } else if source.zone.slot(slot).queued() != 0 {
+        } else if source.zone.slot(slot).queued() != 0
+            || source.zone.hardware_deadline(slot).is_some()
+        {
             native_execution::rearm_slice(source.zone, slot);
         }
     }

@@ -636,6 +636,20 @@ carrick_core_abi::admitted_layout! {
 pub const X86_CPL0_LAYOUT_HASH: u64 =
     <X86Cpl0SharedLayout as carrick_core_abi::SharedLayout>::LAYOUT_HASH;
 
+const _: () = {
+    let actual = carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS;
+    let expected = [16u64, 8, 0, 8];
+    assert!(actual[0] == expected[0]);
+    assert!(actual[1] == expected[1]);
+    assert!(actual[2] == expected[2]);
+    assert!(actual[3] == expected[3]);
+    assert!(
+        carrick_sched_core::ZoneTables::<carrick_sched_core::ParkedContextWords>::process_alarm_offset()
+            == carrick_sched_core::ZoneTables::<carrick_sched_core::ParkedContextWords>::carrier_capabilities_offset()
+                + 32
+    );
+};
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

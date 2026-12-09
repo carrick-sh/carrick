@@ -6262,7 +6262,7 @@ fn exec_succeeds_when_task_keys_are_not_namespace_tids() {
     );
 }
 
-/// #3799: a vfork parent's release row (`Graph::vfork_parents`) survives
+/// #3799: a vfork parent's loan (`Graph::vfork_loans`) survives
 /// the exec's staging and is removed only by the exec commit, through the
 /// production `begin_exec_service` and `resume_checkpoint` entries on both
 /// ISAs. clone(2) keeps the parent suspended until the child "calls
@@ -6312,8 +6312,9 @@ fn vfork_release_at_exec_commit_for<
         .runtime
         .graph
         .lock()
-        .vfork_parents
-        .insert(child, parent);
+        .vfork_loans
+        .lend(parent, child)
+        .expect("a fresh borrower");
     let mut service = fixture.service();
     {
         let mut entry = fixture
@@ -6341,8 +6342,14 @@ fn vfork_release_at_exec_commit_for<
         assert!(entry.take_handoff_receipt().is_some());
     }
     assert_eq!(
-        fixture.runtime.graph.lock().vfork_parents.get(&child),
-        Some(&parent),
+        fixture
+            .runtime
+            .graph
+            .lock()
+            .vfork_loans
+            .loan_of(child)
+            .map(|loan| loan.lender()),
+        Some(parent),
         "a staged exec must not release its vfork parent"
     );
     let successor_mm =
@@ -6378,7 +6385,7 @@ fn vfork_release_at_exec_commit_for<
         "the exec committed its successor"
     );
     assert!(
-        fixture.runtime.graph.lock().vfork_parents.is_empty(),
+        fixture.runtime.graph.lock().vfork_loans.is_empty(),
         "the exec commit releases the vfork parent"
     );
 }

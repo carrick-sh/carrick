@@ -1113,6 +1113,18 @@ carrick_core_abi::shared_layout!(Counters {
 });
 
 const fn image_layout_hash(ipc_layout_hash: u64) -> u64 {
+    image_layout_hash_with_process_alarm(
+        ipc_layout_hash,
+        ZoneTables::process_alarm_offset() as u64,
+        &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+    )
+}
+
+const fn image_layout_hash_with_process_alarm(
+    ipc_layout_hash: u64,
+    process_alarm_offset: u64,
+    process_alarm_facts: &[u64; 4],
+) -> u64 {
     let facts: &[u64] = &[
         // Keep the ARM EL1 layout hash stable across x86-only boot-header bumps (was X86_INITIAL_BOOT_VERSION = 8).
         8,
@@ -1313,6 +1325,7 @@ const fn image_layout_hash(ipc_layout_hash: u64) -> u64 {
         carrick_sched_core::object_wait::OBJECT_WAIT_LAYOUT_HASH,
         core::mem::size_of::<ZoneTables>() as u64,
         ZoneTables::carrier_capabilities_offset() as u64,
+        process_alarm_offset,
         core::mem::align_of::<ZoneTables>() as u64,
         core::mem::size_of::<ZoneRecord>() as u64,
         core::mem::size_of::<carrick_sched_core::ZoneSlot>() as u64,
@@ -1379,6 +1392,7 @@ const fn image_layout_hash(ipc_layout_hash: u64) -> u64 {
         &THREAD_LIFECYCLE_LAYOUT_FACTS,
         &carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
         &carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
+        process_alarm_facts,
         &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
         &EL1_ABI_BOUNDARY_FACTS,
     ])
@@ -1407,6 +1421,11 @@ const _: () = {
         &carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
         &[2, 32, 8, 0, 8, 16, 24],
     ));
+    assert!(eq_words(
+        &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+        &[16, 8, 0, 8],
+    ));
+    assert!(ZoneTables::process_alarm_offset() == ZoneTables::carrier_capabilities_offset() + 32);
     assert!(eq_words(
         &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
         &[1, 8, 4, 0, 4],
@@ -7741,6 +7760,14 @@ mod layout_manifest {
             [2, 32, 8, 0, 8, 16, 24]
         );
         assert_eq!(
+            carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+            [16, 8, 0, 8]
+        );
+        assert_eq!(
+            ZoneTables::process_alarm_offset(),
+            ZoneTables::carrier_capabilities_offset() + 32
+        );
+        assert_eq!(
             carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
             [1, 8, 4, 0, 4]
         );
@@ -7752,9 +7779,12 @@ mod layout_manifest {
         image[40..48].copy_from_slice(&EL1_ABI_LAYOUT_HASH.to_le_bytes());
         assert!(check_image_abi(&image).is_ok());
 
+        let offset = [ZoneTables::process_alarm_offset() as u64];
         let baseline = hash_layout_facts(&[
             &carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
             &carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
+            &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+            &offset,
             &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
         ]);
         let mut reordered_slot = carrick_sched_core::CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS;
@@ -7764,8 +7794,28 @@ mod layout_manifest {
             hash_layout_facts(&[
                 &carrick_core_abi::carrier_capabilities::CARRIER_CAPABILITIES_LAYOUT_FACTS,
                 &reordered_slot,
+                &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+                &offset,
                 &carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
             ])
+        );
+        let mut reordered_alarm = carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS;
+        reordered_alarm.swap(2, 3);
+        assert_ne!(
+            EL1_ABI_LAYOUT_HASH,
+            image_layout_hash_with_process_alarm(
+                ipc::IPC_LAYOUT_HASH,
+                ZoneTables::process_alarm_offset() as u64,
+                &reordered_alarm,
+            )
+        );
+        assert_ne!(
+            EL1_ABI_LAYOUT_HASH,
+            image_layout_hash_with_process_alarm(
+                ipc::IPC_LAYOUT_HASH,
+                ZoneTables::process_alarm_offset() as u64 + 8,
+                &carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+            )
         );
         let stale_hash = EL1_ABI_LAYOUT_HASH ^ 1;
         image[40..48].copy_from_slice(&stale_hash.to_le_bytes());

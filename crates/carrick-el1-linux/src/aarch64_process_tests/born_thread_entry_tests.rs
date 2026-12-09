@@ -1650,6 +1650,222 @@ fn arm_vfork_while_sibling_parked_in_wait4_suspends_parent_until_release() {
     );
 }
 
+/// #3799 ruling 5 (vfork(2)): a non-fatal signal to a suspended vfork
+/// parent stays pending until its child releases it. A native child of the
+/// root, with a SIGUSR1 handler, vforks; its vfork child sends it SIGUSR1
+/// and yields. The woken parent re-checks its loan, finds it live and parks
+/// again: it never returns from its clone on the child's MM. The child's
+/// exit then releases it with the child's pid.
+#[test]
+fn arm_vfork_parent_keeps_a_non_fatal_signal_pending_until_release() {
+    let mut harness = ProductionProcessHarness::new();
+    let mut cpu = crate::sched::FakeCpu::default();
+    let vfork_stack = carrick_test_support::GuestUserBuffer::zeroed(4096);
+    let (parent_pid, parent) = harness.fork_child(&mut cpu);
+    let status = carrick_test_support::GuestUserBuffer::from_value(-1i32);
+
+    // The root parks in wait4(parent), switching to the native parent.
+    let mut wait_frame = carrick_el1_abi::TrapFrame::default();
+    wait_frame.x[8] = 260;
+    wait_frame.x[0] = u64::from(parent_pid);
+    wait_frame.x[1] = status.arg();
+    harness.call_current(&mut wait_frame, &mut cpu);
+    assert_eq!(
+        harness.fixture.zone.slot(harness.fixture.slot).current(),
+        Some(parent)
+    );
+
+    // rt_sigaction(SIGUSR1, handler) in the parent.
+    let action = carrick_test_support::GuestUserBuffer::from_values(&[
+        0x70_0000_u64,
+        0x0400_0000,
+        0x71_0000,
+        0,
+    ]);
+    let mut frame = carrick_el1_abi::TrapFrame::default();
+    frame.x[8] = 134;
+    frame.x[0] = 10;
+    frame.x[1] = action.arg();
+    frame.x[3] = 8;
+    harness.call_current(&mut frame, &mut cpu);
+    assert_eq!(frame.x[0], 0, "rt_sigaction(SIGUSR1)");
+
+    // clone(CLONE_VM | CLONE_VFORK | SIGCHLD): the parent parks.
+    let mut vfork_frame = carrick_el1_abi::TrapFrame::default();
+    vfork_frame.x[8] = 220;
+    vfork_frame.x[0] = 0x4111;
+    vfork_frame.x[1] = vfork_stack.arg() + 4096;
+    harness.call_current(&mut vfork_frame, &mut cpu);
+    assert!(
+        matches!(
+            harness.fixture.zone.record(parent).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ),
+        "vfork caller returned unsuspended (x0 = {})",
+        vfork_frame.x[0] as i64
+    );
+    let vfork_child = harness
+        .fixture
+        .zone
+        .slot(harness.fixture.slot)
+        .current()
+        .expect("the vfork child runs");
+    assert_ne!(vfork_child, parent);
+    let vfork_child_pid = harness.fixture.zone.record(vfork_child).identity().tid as u32;
+
+    // The child sends kill(parent, SIGUSR1), which wakes the parent, and
+    // yields to it.
+    let mut kill_frame = carrick_el1_abi::TrapFrame::default();
+    kill_frame.x[8] = 129;
+    kill_frame.x[0] = u64::from(parent_pid);
+    kill_frame.x[1] = 10;
+    harness.call_current(&mut kill_frame, &mut cpu);
+    assert_eq!(kill_frame.x[0], 0, "kill(parent, SIGUSR1)");
+    assert_eq!(
+        harness.fixture.zone.slot(harness.fixture.slot).current(),
+        Some(vfork_child)
+    );
+    assert!(
+        harness
+            .fixture
+            .zone
+            .requeue_preempted(
+                harness.fixture.slot,
+                vfork_child,
+                &carrick_sched_core::OwedPasses::new()
+            )
+            .is_queued()
+    );
+    let mut switched = carrick_el1_abi::TrapFrame::default();
+    harness.switch_next(&mut cpu, &mut switched);
+    // The signal kept the parent suspended: it re-parked on its live loan
+    // and the child runs again, never the parent on the child's MM.
+    assert!(
+        matches!(
+            harness.fixture.zone.record(parent).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ),
+        "a non-fatal signal released the suspended vfork parent (x0 = {})",
+        switched.x[0] as i64
+    );
+    if harness.fixture.zone.slot(harness.fixture.slot).current() != Some(vfork_child) {
+        assert_eq!(
+            harness.switch_next(&mut cpu, &mut switched),
+            carrick_el1_abi::Action::Served
+        );
+    }
+    assert_eq!(
+        harness.fixture.zone.slot(harness.fixture.slot).current(),
+        Some(vfork_child)
+    );
+
+    // The child's exit releases the parent with the child's pid.
+    let mut exit_frame = carrick_el1_abi::TrapFrame::default();
+    harness.exit_current_child(31, &mut cpu, &mut exit_frame);
+    if harness.fixture.zone.slot(harness.fixture.slot).current() != Some(parent) {
+        assert_eq!(
+            harness.switch_next(&mut cpu, &mut switched),
+            carrick_el1_abi::Action::Served
+        );
+    } else {
+        switched = exit_frame;
+    }
+    assert_eq!(
+        harness.fixture.zone.slot(harness.fixture.slot).current(),
+        Some(parent)
+    );
+    assert_eq!(switched.x[0], u64::from(vfork_child_pid));
+}
+
+/// #3837 review P0-1, through the production ARM vector adapter: a vfork
+/// child that vforks again lends its nested borrower the MM it borrowed, so
+/// both hold the vfork parent's MM (clone 220 with 0x4111 twice). Each
+/// borrower's exit (94) returns one holder. The x86 runtime witness drives
+/// the middle child's death by SIGKILL under a live nested borrower.
+#[test]
+fn arm_nested_vfork_holds_its_mm_owner_mm_until_each_borrower_exits() {
+    let mut harness = ProductionProcessHarness::new();
+    let mut cpu = crate::sched::FakeCpu::default();
+    let first_stack = carrick_test_support::GuestUserBuffer::zeroed(4096);
+    let nested_stack = carrick_test_support::GuestUserBuffer::zeroed(4096);
+    let (parent_pid, parent) = harness.fork_child(&mut cpu);
+    let status = carrick_test_support::GuestUserBuffer::from_value(-1i32);
+    let zone = harness.fixture.zone;
+    let holders = || {
+        registry()
+            .vfork_holders_for_test(zone, zone.record_ref(parent))
+            .expect("the vfork parent is registered and live")
+    };
+
+    // The root parks in wait4(parent), switching to the native parent.
+    let mut wait_frame = carrick_el1_abi::TrapFrame::default();
+    wait_frame.x[8] = 260;
+    wait_frame.x[0] = u64::from(parent_pid);
+    wait_frame.x[1] = status.arg();
+    harness.call_current(&mut wait_frame, &mut cpu);
+    assert_eq!(
+        harness.fixture.zone.slot(harness.fixture.slot).current(),
+        Some(parent)
+    );
+
+    let vfork = |harness: &mut ProductionProcessHarness,
+                 cpu: &mut crate::sched::FakeCpu,
+                 caller: RecordId,
+                 stack: &carrick_test_support::GuestUserBuffer| {
+        let mut frame = carrick_el1_abi::TrapFrame::default();
+        frame.x[8] = 220;
+        frame.x[0] = 0x4111;
+        frame.x[1] = stack.arg() + 4096;
+        harness.call_current(&mut frame, cpu);
+        assert!(
+            matches!(
+                harness.fixture.zone.record(caller).claim(),
+                carrick_sched_core::Claim::Parked { .. }
+            ),
+            "vfork caller returned unsuspended (x0 = {})",
+            frame.x[0] as i64
+        );
+        let child = harness
+            .fixture
+            .zone
+            .slot(harness.fixture.slot)
+            .current()
+            .expect("the vfork child runs");
+        assert_ne!(child, caller);
+        child
+    };
+    let first = vfork(&mut harness, &mut cpu, parent, &first_stack);
+    assert_eq!(holders(), 1);
+    let nested = vfork(&mut harness, &mut cpu, first, &nested_stack);
+    assert_eq!(
+        holders(),
+        2,
+        "a nested vfork holds its lender's MM owner's MM"
+    );
+
+    // The nested borrower's exit ends its loan and releases the middle
+    // child, which runs on the parent's MM again: one holder left.
+    assert_eq!(
+        harness.fixture.zone.slot(harness.fixture.slot).current(),
+        Some(nested)
+    );
+    let mut exit_frame = carrick_el1_abi::TrapFrame::default();
+    harness.exit_current_child(37, &mut cpu, &mut exit_frame);
+    assert_eq!(
+        harness.fixture.zone.slot(harness.fixture.slot).current(),
+        Some(first)
+    );
+    assert_eq!(
+        holders(),
+        1,
+        "the nested borrower's end must leave the parent's MM lent to the \
+         middle child"
+    );
+    // The middle child's exit ends the last loan.
+    harness.exit_current_child(38, &mut cpu, &mut exit_frame);
+    assert_eq!(holders(), 0, "the last holder's exit returns the MM");
+}
+
 /// #2276: a host-loaded root's zero-stack vfork leaves a child live while a
 /// host-born sibling crosses for `clock_gettime` into the root's armed
 /// private L2 block.  The real owner-copyout path must resolve that COW, its

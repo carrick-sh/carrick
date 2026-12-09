@@ -127,6 +127,18 @@ pub type ForkTryResult<C, U, N, M, B, E> = Result<
     ForkTryError<E, PreparedFork<C, U, N, M>, <N as NativeProcessCustody>::Error>,
 >;
 impl<C: Copy + Ord, U: Clone, N: NativeProcessCustody, M> PreparedFork<C, U, N, M> {
+    /// The same prepared fork carrying its MM in another form: a birth's
+    /// own wrapper handing the service back the MM it prepared (#3799).
+    pub(crate) fn map_mm<M2>(self, map: impl FnOnce(M) -> M2) -> PreparedFork<C, U, N, M2> {
+        PreparedFork {
+            caller: self.caller,
+            parent: self.parent,
+            child: self.child,
+            mm: map(self.mm),
+            attachment: self.attachment,
+            permit: self.permit,
+        }
+    }
     pub fn prepare<F: GuestProcessFailure>(
         owner: &mut GuestProcessOwner<C, U, N, F>,
         caller: TaskKey,

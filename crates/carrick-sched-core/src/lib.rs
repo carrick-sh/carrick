@@ -93,6 +93,7 @@ pub mod affinity;
 pub mod affinity_source;
 pub use affinity_source::AffinitySource;
 pub mod process;
+pub mod process_alarm;
 pub use carrick_guest_arch::{CounterTick, NativeReturnWord};
 pub mod lock_order;
 mod timer_index;
@@ -2268,6 +2269,9 @@ pub struct ZoneTables<C: Copy + Send + Sync + zerocopy::FromZeros = ThreadCtx> {
     realtime_offset_ns: AtomicU64,
     /// One immutable carrier-lifetime ABI record, shared by every process.
     carrier_capabilities: CarrierCapabilitiesSlot,
+    /// The earliest in-ring process alarm and its claimed expiry (#3821).
+    /// Appended ABI field.
+    process_alarm: process_alarm::ProcessAlarmWord,
 }
 
 /// Zero is the unstamped state. The writer owns state 1 until it publishes
@@ -2283,6 +2287,7 @@ pub struct CarrierCapabilitiesSlot {
 /// The mapped publication protocol is distinct from the decoded value's ABI
 /// row. Both layouts enter the ARM and x86 image hash.
 pub const CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS: [u64; 7] = [2, 32, 8, 0, 8, 16, 24];
+pub use process_alarm::PROCESS_ALARM_WORD_LAYOUT_FACTS;
 
 // Literal wire layout pinned for both image ABIs (ARM EL1 and x86 CPL0).
 #[cfg(not(feature = "loom"))]
@@ -3406,6 +3411,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     pub const fn carrier_capabilities_offset() -> usize {
         core::mem::offset_of!(Self, carrier_capabilities)
+    }
+
+    /// ABI fact for image/host layout authentication (#3821): folded into both
+    /// image ABI layout hashes so appending or moving `process_alarm` inside
+    /// `ZoneTables`'s 64-byte alignment padding cannot go unseen.
+    pub const fn process_alarm_offset() -> usize {
+        core::mem::offset_of!(Self, process_alarm)
     }
 
     /// Borrow the carrier's birth source for no longer than this actual zone.
@@ -6653,6 +6665,34 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             .map(|ticket| ticket.deadline)
     }
 
+    /// The deadline a vCPU's hardware timer is armed for: the earliest of
+    /// `slot`'s timed parks and the carrier's earliest process alarm
+    /// (#3821). Every ISA arms its timer from this one value, so a process
+    /// alarm preempts a running member and wakes an idle vCPU alike.
+    pub fn hardware_deadline(&self, slot: SlotId) -> Option<u64> {
+        match (self.timer_deadline(slot), self.process_alarm.due()) {
+            (Some(park), Some(alarm)) => Some(park.min(alarm)),
+            (park, alarm) => park.or(alarm),
+        }
+    }
+
+    /// Publish a process alarm's due point; the published word only ever
+    /// moves earlier until an expiry claims it (#3821).
+    pub fn publish_process_alarm(&self, due: u64) {
+        self.process_alarm.publish(due);
+    }
+
+    /// A claimed process alarm waits for a signal-ingress drain.
+    pub fn process_alarm_pending(&self) -> bool {
+        self.process_alarm.pending()
+    }
+
+    /// Take a claimed process alarm: the caller raises every due timer and
+    /// republishes the ones still armed.
+    pub fn take_process_alarm(&self) -> bool {
+        self.process_alarm.take()
+    }
+
     /// Expire an owned timer and choose the next hardware deadline. A busy
     /// wake bucket retains its ticket and retries without terminating a task.
     #[allow(clippy::too_many_arguments)]
@@ -6667,7 +6707,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         effects: &mut WakeEffects,
     ) -> Option<u64> {
         match self.expire_timer(slot, now, result, completion, passes, effects) {
-            Ok(_) => self.timer_deadline(slot),
+            Ok(_) => self.hardware_deadline(slot),
             Err(()) => Some(now.saturating_add(retry_ticks.max(1))),
         }
     }
@@ -6693,6 +6733,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         passes: &OwedPasses,
         effects: &mut WakeEffects,
     ) -> Result<bool, ()> {
+        // A due process alarm leaves the hardware deadline here, on every
+        // ISA's expiry path, and waits for this vCPU's next ingress drain.
+        self.process_alarm.claim(now);
         let Some(ticket) = self
             .timers
             .minimum(timer_index::Serving::SlotTimer(slot), |ticket| {
@@ -8666,6 +8709,31 @@ mod layout_manifest {
     #[test]
     fn zone_record() {
         record::assert_zone_record_abi_layout();
+    }
+
+    #[test]
+    fn process_alarm_word() {
+        use process_alarm::{PROCESS_ALARM_WORD_LAYOUT_FACTS, ProcessAlarmWord};
+        assert_eq!(
+            (
+                size_of::<ProcessAlarmWord>(),
+                align_of::<ProcessAlarmWord>()
+            ),
+            (16, 8)
+        );
+        // Exhaustive pattern makes newly added fields require a manifest entry.
+        let _ = |ProcessAlarmWord { due: _, pending: _ }: ProcessAlarmWord| {};
+        field!(ProcessAlarmWord, due, AtomicU64, 0, 8, 8);
+        field!(ProcessAlarmWord, pending, AtomicU64, 8, 8, 8);
+        assert_eq!(PROCESS_ALARM_WORD_LAYOUT_FACTS, [16, 8, 0, 8]);
+        assert_eq!(
+            ZoneTables::<ThreadCtx>::process_alarm_offset(),
+            ZoneTables::<ThreadCtx>::carrier_capabilities_offset() + 32
+        );
+        assert_eq!(
+            ZoneTables::<ParkedContextWords>::process_alarm_offset(),
+            ZoneTables::<ParkedContextWords>::carrier_capabilities_offset() + 32
+        );
     }
 
     #[test]

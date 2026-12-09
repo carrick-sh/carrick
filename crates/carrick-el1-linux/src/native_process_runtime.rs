@@ -4,6 +4,7 @@
 extern crate alloc;
 mod futex;
 mod service;
+mod vfork_loans;
 pub use futex::private_anonymous_futex_mapping;
 pub(crate) mod thread_stock;
 use super::{
@@ -1643,6 +1644,88 @@ impl MapStash {
     }
 }
 
+/// #2876: a process's armed `ITIMER_REAL`, on the guest signal counter.
+/// Per process, never per thread: a fork child starts without one (its
+/// resources are fresh) and an exec survivor keeps its resources, so the
+/// timer survives exec as setitimer(2) requires.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RealTimer {
+    /// The counter tick of the next expiry.
+    due: u64,
+    /// The reload, in ticks; zero is a one-shot timer.
+    interval_ticks: u64,
+    /// The reload as set, so `getitimer` reads back the exact interval.
+    interval_ns: u64,
+}
+
+impl RealTimer {
+    /// The timer after an expiry observed at `now`: a one-shot timer ends,
+    /// an interval timer moves to its first due point after `now` (missed
+    /// periods coalesce into the one pending SIGALRM).
+    fn after_expiry(self, now: u64) -> Option<Self> {
+        if self.interval_ticks == 0 {
+            return None;
+        }
+        let missed = now.saturating_sub(self.due) / self.interval_ticks;
+        Some(Self {
+            due: self
+                .due
+                .saturating_add(self.interval_ticks.saturating_mul(missed.saturating_add(1))),
+            ..self
+        })
+    }
+}
+
+fn nanos_to_ticks(nanos: u64, frequency: u64) -> u64 {
+    u64::try_from((u128::from(nanos) * u128::from(frequency)).div_ceil(1_000_000_000))
+        .unwrap_or(u64::MAX)
+}
+
+fn ticks_to_nanos(ticks: u64, frequency: u64) -> u64 {
+    u64::try_from((u128::from(ticks) * 1_000_000_000).div_ceil(u128::from(frequency)))
+        .unwrap_or(u64::MAX)
+}
+
+/// Arm this vCPU's hardware timer for the earliest deadline owed on `slot`:
+/// `zone.hardware_deadline(slot)` (timed parks and the carrier's earliest
+/// process alarm), any optional pending deadline not yet admitted to the timer
+/// index (`extra`), and any active preemption slice (`zone.slice_end`) while
+/// work is queued on `slot`. Never raises an earlier armed deadline recorded in
+/// `zone.slot(slot).timer_cval()`, and keeps `timer_cval()` synchronized on
+/// every write (#3821, #3820).
+fn arm_slot_hardware_timer<'a, C: ProcessContext, S: NativeProcessService<'a, C>>(
+    zone: &'a ZoneTables<C>,
+    slot: SlotId,
+    service: &mut S,
+    extra: Option<u64>,
+) -> Result<(), NativeFailure> {
+    let mut want = zone.hardware_deadline(slot);
+    if let Some(extra) = extra {
+        want = Some(want.map_or(extra, |current| current.min(extra)));
+    }
+    let slot_state = zone.slot(slot);
+    if slot_state.queued() != 0 {
+        let now = service.signal_now()?.raw();
+        let frequency = service.signal_frequency()?.raw().get();
+        let slice_ticks = nanos_to_ticks(carrick_sched_core::PREEMPT_SLICE_NS, frequency);
+        if let Some(slice_end) = zone.slice_end(slot, now, slice_ticks) {
+            want = Some(want.map_or(slice_end, |current| current.min(slice_end)));
+        }
+    }
+    let Some(cval) = want.map(|ticks| ticks.max(1)) else {
+        return Ok(());
+    };
+    let armed = slot_state.timer_cval();
+    if armed != 0 && cval >= armed {
+        return Ok(());
+    }
+    service.arm_signal_timer(carrick_guest_arch::Deadline(
+        carrick_guest_arch::CounterTick::new(cval),
+    ))?;
+    slot_state.set_timer_cval(cval);
+    Ok(())
+}
+
 #[derive(Default)]
 struct ProcessCpuState {
     retired_ticks: carrick_sched_core::CpuTickPair,
@@ -1679,6 +1762,8 @@ pub struct NativeResources<'a, M, C: ProcessContext> {
     /// owes its abort: the next fork of any of its threads runs it first,
     /// exactly once, and its exit runs it before the MM retires.
     owed_fork_abort: Option<OwedForkAbort>,
+    /// This process's `ITIMER_REAL` (#2876).
+    real_timer: Option<RealTimer>,
 }
 
 /// Refusal from [`NativeProcessService::prepare_mm`].
@@ -1907,6 +1992,111 @@ pub type NativeForkPreparation<'a, M, P, C> = PreparedFork<
     RetainedProcessCustody<NativeResources<'a, M, C>>,
     P,
 >;
+
+mod birth_seal {
+    /// Only this runtime names a fork's birth form.
+    pub trait Sealed {}
+}
+
+/// How a fork's child gets its MM (#3799 plan B step 3). `fork_publish`
+/// reaches the child's MM only through this trait, so a second birth form
+/// (a vfork child borrowing its lender's MM) is one more implementation,
+/// never a second publication path. Sealed: only this module implements it.
+/// Today's one implementation, [`CowBirth`], is the service's own prepared
+/// copy-on-write MM, moved unchanged.
+pub(crate) trait BirthMm<'a, C: ProcessContext, S: NativeProcessService<'a, C>>:
+    birth_seal::Sealed + Sized
+{
+    /// The committed birth `settle` and `quarantine_born` take.
+    type Born;
+    fn context(&self, service: &S) -> AddressContext<RootGpa>;
+    fn lifecycle(&self, service: &S) -> NativeLifecycleResources<'a>;
+    fn child_context_boxed(&self, service: &S, parent: &C) -> Box<C>;
+    fn mm(&self, service: &S) -> S::Mm;
+    fn commit(
+        self,
+        service: &mut S,
+        child_task: NonZeroU64,
+        child_execution: NonZeroU64,
+        child_entry_task: carrick_core_abi::EntryTaskKey,
+    ) -> Result<Self::Born, (NativeProcessError, Self)>;
+    fn abort(self, service: &mut S) -> Result<(), (NativeProcessError, Self)>;
+    /// The abort contention deferred, owed by `parent` (#3250).
+    fn owe(self, parent: TaskKey) -> OwedForkAbort;
+    fn quarantine(self, service: &mut S);
+    fn quarantine_fork(prepared: NativeForkPreparation<'a, S::Mm, Self, C>, service: &mut S);
+    fn settle(born: Self::Born, service: &mut S) -> Result<(), (NativeProcessError, Self::Born)>;
+    fn quarantine_born(born: Self::Born, service: &mut S);
+}
+
+/// A fork child's own copy-on-write MM, prepared by the service.
+pub(crate) struct CowBirth<P>(P);
+
+impl<P> birth_seal::Sealed for CowBirth<P> {}
+
+impl<'a, C: ProcessContext, S: NativeProcessService<'a, C>> BirthMm<'a, C, S>
+    for CowBirth<S::PreparedMm>
+{
+    // Every delegation inlines: the move keeps the service's own frames
+    // (the EL1 frame budget names `settle_mm`) exactly where they were.
+    type Born = S::Born;
+    #[inline(always)]
+    fn context(&self, service: &S) -> AddressContext<RootGpa> {
+        service.prepared_context(&self.0)
+    }
+    #[inline(always)]
+    fn lifecycle(&self, service: &S) -> NativeLifecycleResources<'a> {
+        service.child_lifecycle(&self.0)
+    }
+    #[inline(always)]
+    fn child_context_boxed(&self, service: &S, parent: &C) -> Box<C> {
+        service.fork_child_context_boxed(parent, &self.0)
+    }
+    #[inline(always)]
+    fn mm(&self, service: &S) -> S::Mm {
+        service.prepared_mm(&self.0)
+    }
+    #[inline(always)]
+    fn commit(
+        self,
+        service: &mut S,
+        child_task: NonZeroU64,
+        child_execution: NonZeroU64,
+        child_entry_task: carrick_core_abi::EntryTaskKey,
+    ) -> Result<S::Born, (NativeProcessError, Self)> {
+        service
+            .commit_child(self.0, child_task, child_execution, child_entry_task)
+            .map_err(|(error, prepared)| (error, Self(prepared)))
+    }
+    #[inline(always)]
+    fn abort(self, service: &mut S) -> Result<(), (NativeProcessError, Self)> {
+        service
+            .abort_mm(self.0)
+            .map_err(|(error, prepared)| (error, Self(prepared)))
+    }
+    #[inline(always)]
+    fn owe(self, parent: TaskKey) -> OwedForkAbort {
+        // The owed abort reruns as the service's own prepared type
+        // (`run_owed_fork_abort`'s `take_as::<S::PreparedMm>`).
+        OwedForkAbort::owe(parent, self.0)
+    }
+    #[inline(always)]
+    fn quarantine(self, service: &mut S) {
+        service.quarantine_prepared(self.0);
+    }
+    #[inline(always)]
+    fn quarantine_fork(prepared: NativeForkPreparation<'a, S::Mm, Self, C>, service: &mut S) {
+        service.quarantine_fork(prepared.map_mm(|birth| birth.0));
+    }
+    #[inline(always)]
+    fn settle(born: S::Born, service: &mut S) -> Result<(), (NativeProcessError, S::Born)> {
+        service.settle_mm(born)
+    }
+    #[inline(always)]
+    fn quarantine_born(born: S::Born, service: &mut S) {
+        service.quarantine_born(born);
+    }
+}
 impl<'a, M: Clone, C: ProcessContext> ProcessResources for NativeResources<'a, M, C> {
     type Context = C;
     type Claim = NativeClaim<'a>;
@@ -2226,8 +2416,8 @@ enum PendingContinuation {
 }
 
 /// A vfork(2) parent suspended until its exact child execs or exits. The
-/// child's release (exec commit or exit) removes its `Graph::vfork_parents`
-/// row and publishes this parent's channel; the parent then returns `pid`.
+/// child's release (exec commit or exit) ends its `Graph::vfork_loans` loan
+/// and publishes this parent's channel; the parent then returns `pid`.
 struct PendingVfork {
     child: TaskKey,
     pid: u32,
@@ -2573,10 +2763,11 @@ struct Graph<'a, M: Clone, C: ProcessContext> {
     _root_roles: NativeClaim<'a>,
     uts: carrick_personality_linux::sysinfo::LinuxUtsname,
     ipc: Arc<SpinLock<IpcNamespace>>,
-    /// vfork children whose parent is still suspended, keyed by the exact
-    /// child and naming the parent. The child's exec commit or exit removes
-    /// its row before publishing the parent's channel.
-    vfork_parents: SmallMap<TaskKey, TaskKey>,
+    /// Live vfork loans, keyed by the exact borrowing child and naming the
+    /// suspended lender: the one decider of a lender MM's tenancy (#3799).
+    /// The child's exec commit or exit ends its loan before publishing the
+    /// lender's channel.
+    vfork_loans: vfork_loans::VforkLoans,
     /// Processes whose child wait found their own birth reservation held by
     /// a sibling's in-flight fork and parked on the process channel (#2095).
     /// The fork owner removes its row after releasing or rolling back the
@@ -2931,6 +3122,28 @@ impl<'a, M: Clone, C: ProcessContext> Clone for NativeOwnerMember<'a, M, C> {
             control: self.control.clone(),
         }
     }
+}
+
+/// One signal admitted to a registered member (#3821 shares this with
+/// external ingress).
+struct MemberSignal {
+    signal: carrick_signal_core::policy::Signal,
+    info: Option<carrick_syscall_abi::LinuxSiginfo>,
+    /// Thread-directed rather than process-directed.
+    thread_scope: bool,
+    /// The observing member claimed the wait this signal interrupts.
+    claimed_by_member: bool,
+    /// A host fault is never init-protected.
+    host_fault: bool,
+}
+
+/// The wake work an admitted signal owes once the guards are dropped.
+struct AdmittedSignal<'a, M: Clone, C: ProcessContext> {
+    runtime: Arc<NativeProcessRuntime<'a, M, C>>,
+    record: RecordRef,
+    interrupt: bool,
+    ipc_channels: Vec<Arc<WaitChannel>>,
+    channel: Option<Arc<WaitChannel>>,
 }
 
 struct NativeRegistryState<'a, M: Clone, C: ProcessContext> {
@@ -3446,6 +3659,29 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         state.members.get(key).map(|member| member.runtime.clone())
     }
 
+    /// How many live vfork loans hold the MM of `record`'s process: zero
+    /// while it is `Owned`.
+    #[cfg(test)]
+    pub(crate) fn vfork_holders_for_test(
+        &self,
+        zone: &ZoneTables<C>,
+        record: RecordRef,
+    ) -> Option<u32> {
+        let state = self.state.lock();
+        let key = state.records.get(&Self::record_key(zone, record))?;
+        let member = state.members.get(key)?;
+        let tenancy = member
+            .runtime
+            .graph
+            .lock()
+            .vfork_loans
+            .tenancy(member.process);
+        Some(match tenancy {
+            vfork_loans::MmTenancy::Owned => 0,
+            vfork_loans::MmTenancy::Lent { holders } => holders.get(),
+        })
+    }
+
     /// Classify a retained record against its own graph, including roots whose
     /// visible PID is not 1. An unregistered record is not a native child.
     pub fn record_is_fork_child(&self, zone: &ZoneTables<C>, record: RecordRef) -> bool {
@@ -3725,10 +3961,6 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         if !resources.page.gate().serves_ring() || resources.address != member.address {
             return Ok(false);
         }
-        let signals = resources.signals().clone();
-        let channel = resources.channel.clone();
-        let wake_record = member.record;
-        let service_runtime = member.runtime.clone();
         let info = match event.source() {
             carrick_el1_abi::ExternalSignalSource::IntervalTimer => Some(
                 carrick_syscall_abi::LinuxSiginfo::kernel(event.signal().number()),
@@ -3746,33 +3978,65 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             | carrick_el1_abi::ExternalSignalSource::HostFault
             | carrick_el1_abi::ExternalSignalSource::InZoneIpc => None,
         };
+        let Some(admitted) = Self::enqueue_member_signal(
+            &graph,
+            member,
+            MemberSignal {
+                signal: event.signal(),
+                info,
+                thread_scope: event.scope() == carrick_el1_abi::ExternalSignalScope::Thread,
+                claimed_by_member,
+                host_fault: event.source() == carrick_el1_abi::ExternalSignalSource::HostFault,
+            },
+        )?
+        else {
+            return Ok(false);
+        };
+        drop(graph);
+        drop(state);
+        Self::publish_admitted_signal(admitted, zone, publishing_slot, service)?;
+        Ok(true)
+    }
+
+    /// Enqueue one signal for `member`'s process (or thread), under the
+    /// registry and graph guards the caller holds, so a recycled member can
+    /// never receive it. `None`: the init process's default action protects
+    /// it. The wake work the enqueue owes is returned for
+    /// [`Self::publish_admitted_signal`] once both guards are dropped.
+    fn enqueue_member_signal(
+        graph: &Graph<'a, M, C>,
+        member: &NativeOwnerMember<'a, M, C>,
+        admitted: MemberSignal,
+    ) -> Result<Option<AdmittedSignal<'a, M, C>>, NativeProcessError> {
+        let row = graph
+            .owner
+            .task(member.process)
+            .map_err(|_| NativeProcessError::Stale)?;
+        let resources = row.native().resources();
+        let signals = resources.signals().clone();
+        let channel = resources.channel.clone();
+        let signal = admitted.signal;
         let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
             carrick_signal_core::SignalSet::from_bits(member.control.blocked().0),
         );
-        let action = signals.action(event.signal());
+        let action = signals.action(signal);
         if row.metadata().namespace_pid == 1
-            && !blocked.contains(event.signal())
+            && !blocked.contains(signal)
             && action.disposition == carrick_signal_core::policy::Disposition::Default
-            && event.source() != carrick_el1_abi::ExternalSignalSource::HostFault
-            && carrick_signal_core::policy::is_init_protected_default_signal(
-                event.signal().number(),
-            )
+            && !admitted.host_fault
+            && carrick_signal_core::policy::is_init_protected_default_signal(signal.number())
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let reserve_for_claimed_member = claimed_by_member
-            && !blocked.contains(event.signal())
-            && carrick_signal_core::policy::action_interrupts_wait(event.signal(), action);
-        match event.scope() {
-            carrick_el1_abi::ExternalSignalScope::Process if !reserve_for_claimed_member => {
-                signals
-                    .enqueue(member.process, event.signal(), info)
-                    .map_err(|_| NativeProcessError::Stale)?;
-            }
-            carrick_el1_abi::ExternalSignalScope::Process
-            | carrick_el1_abi::ExternalSignalScope::Thread => {
-                signals.enqueue_thread(member.record, event.signal(), info);
-            }
+        let reserve_for_claimed_member = admitted.claimed_by_member
+            && !blocked.contains(signal)
+            && carrick_signal_core::policy::action_interrupts_wait(signal, action);
+        if admitted.thread_scope || reserve_for_claimed_member {
+            signals.enqueue_thread(member.record, signal, admitted.info);
+        } else {
+            signals
+                .enqueue(member.process, signal, admitted.info)
+                .map_err(|_| NativeProcessError::Stale)?;
         }
         let interrupt = signals.has_deliverable_with_init(
             member.record,
@@ -3784,9 +4048,24 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         } else {
             Vec::new()
         };
-        drop(graph);
-        drop(state);
-        for channel in ipc_channels {
+        Ok(Some(AdmittedSignal {
+            runtime: member.runtime.clone(),
+            record: member.record,
+            interrupt,
+            ipc_channels,
+            channel,
+        }))
+    }
+
+    /// The wake work of one admitted signal, with no registry or graph guard
+    /// held: its IPC waits, the chosen member's wait, the process channel.
+    fn publish_admitted_signal<S: NativeProcessService<'a, C, Mm = M>>(
+        admitted: AdmittedSignal<'a, M, C>,
+        zone: &'a ZoneTables<C>,
+        publishing_slot: SlotId,
+        service: &mut S,
+    ) -> Result<(), NativeProcessError> {
+        for channel in admitted.ipc_channels {
             publish_signal_channel(
                 zone,
                 publishing_slot,
@@ -3796,18 +4075,18 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 None,
             )?;
         }
-        if interrupt {
+        if admitted.interrupt {
             interrupt_member_wait(
-                &service_runtime,
+                &admitted.runtime,
                 zone,
                 publishing_slot,
                 service,
-                wake_record,
+                admitted.record,
                 #[cfg(test)]
                 None,
             )?;
         }
-        if let Some(channel) = channel {
+        if let Some(channel) = admitted.channel {
             publish_signal_channel(
                 zone,
                 publishing_slot,
@@ -3817,7 +4096,104 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 None,
             )?;
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Raise SIGALRM for every process on `zone` whose in-ring `ITIMER_REAL`
+    /// is due, once a timer expiry claimed the carrier's process alarm
+    /// (#3821). This is what delivers the alarm on time to a process whose
+    /// members all run user code or wait outside a signal wait (`read`,
+    /// `futex`, `epoll_wait`, `wait4`, ...): the vCPU whose timer fired drains
+    /// it here, at its next ingress drain. Each expiry and reload commits
+    /// under the process graph's lock, as a member's own signal-wait
+    /// decision commits it, so one due point raises one SIGALRM. Every timer
+    /// still armed is republished, so the zone word stays the earliest.
+    /// The signal is process-directed and goes to a member that does not
+    /// block it, as an external interval-timer event does.
+    pub fn serve_process_alarms<S: NativeProcessService<'a, C, Mm = M>>(
+        &self,
+        zone: &'a ZoneTables<C>,
+        publishing_slot: SlotId,
+        service: &mut S,
+    ) -> Result<usize, NativeProcessError> {
+        if !zone.take_process_alarm() {
+            return Ok(0);
+        }
+        let now = service
+            .signal_now()
+            .map_err(|_| NativeProcessError::Stale)?
+            .raw();
+        let alarm = carrick_signal_core::policy::Signal::ALRM;
+        let carrier = core::ptr::from_ref(zone).addr();
+        let mut owed = Vec::new();
+        let mut republished = false;
+        let state = self.state.lock();
+        for (&(member_carrier, process), (_, keys)) in &state.by_process {
+            if member_carrier != carrier {
+                continue;
+            }
+            let mut fallback = None;
+            let mut chosen = None;
+            for member in keys.iter().filter_map(|key| state.members.get(key)) {
+                fallback.get_or_insert(member);
+                let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
+                    carrick_signal_core::SignalSet::from_bits(member.control.blocked().0),
+                );
+                if !blocked.contains(alarm) {
+                    chosen = Some(member);
+                    break;
+                }
+            }
+            let Some(member) = chosen.or(fallback) else {
+                continue;
+            };
+            let mut graph = member.runtime.graph.lock();
+            let Ok(row) = graph.owner.task_mut(process) else {
+                continue;
+            };
+            let resources = row.native_mut().resources_mut();
+            let Some(timer) = resources.real_timer else {
+                continue;
+            };
+            if now < timer.due {
+                zone.publish_process_alarm(timer.due);
+                republished = true;
+                continue;
+            }
+            if !resources.page.gate().serves_ring() || resources.address != member.address {
+                // Not served in ring at this address now: its next ring
+                // entry's own decision raises it.
+                continue;
+            }
+            resources.real_timer = timer.after_expiry(now);
+            if let Some(next) = resources.real_timer {
+                zone.publish_process_alarm(next.due);
+                republished = true;
+            }
+            if let Some(admitted) = Self::enqueue_member_signal(
+                &graph,
+                member,
+                MemberSignal {
+                    signal: alarm,
+                    info: Some(carrick_syscall_abi::LinuxSiginfo::kernel(alarm.number())),
+                    thread_scope: false,
+                    claimed_by_member: false,
+                    host_fault: false,
+                },
+            )? {
+                owed.push(admitted);
+            }
+        }
+        drop(state);
+        if republished {
+            arm_slot_hardware_timer(zone, publishing_slot, service, None)
+                .map_err(|_| NativeProcessError::Stale)?;
+        }
+        let raised = owed.len();
+        for admitted in owed {
+            Self::publish_admitted_signal(admitted, zone, publishing_slot, service)?;
+        }
+        Ok(raised)
     }
 
     /// Drain the one shared transport at a guest boundary. Every published
@@ -3844,6 +4220,8 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         if drained && queue.backpressure_waiting() {
             service.request_ingress_producer_boundary();
         }
+        // A claimed process alarm is ingress the carrier raised itself.
+        admitted += self.serve_process_alarms(zone, publishing_slot, service)?;
         Ok(admitted)
     }
 
@@ -5359,6 +5737,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             file_table,
             execution_generation: binding.generation,
             owed_fork_abort: None,
+            real_timer: None,
         };
         let mut owner = Owner::new();
         let mut initial = GuestTask::new(
@@ -5441,7 +5820,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 _root_roles: root_roles,
                 uts,
                 ipc,
-                vfork_parents: SmallMap::new(),
+                vfork_loans: vfork_loans::VforkLoans::new(),
                 birth_waiters: SmallSet::new(),
             }),
             zone: source.zone,
@@ -7093,7 +7472,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .clone()
                     .ok_or(NativeFailure::Stale)?;
                 let observed = channel.generation.generation();
-                if graph.vfork_parents.get(&child) != Some(&self.key) {
+                if !graph.vfork_loans.lent_by(child, self.key) {
                     return Ok(returned(i64::from(pid)));
                 }
                 (channel, observed)
@@ -7107,10 +7486,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             )?;
             match parked {
                 ContinuationPark::Rescan => continue,
-                // Linux defers a non-fatal signal until the child releases
-                // the parent. Here the parent returns the child's pid first
-                // and takes the signal at its user return: an early,
-                // never-restarted resume rather than a lost or hung signal.
+                // Only a fatal signal ends the suspension early: the parent
+                // takes it at its signal checkpoint before any user code
+                // runs. A non-fatal one stays pending and the parent parks
+                // (`park_continuation`).
                 ContinuationPark::Interrupted => return Ok(returned(i64::from(pid))),
                 ContinuationPark::Parked => {
                     return Ok(LifecycleOutcome::Transferred {
@@ -7129,40 +7508,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Only native-owned parents suspend (see `fork`), so this EL1 slot can
     /// place the parked parent like every other process-channel wake.
     pub(super) fn release_vfork_parent(&mut self) -> Result<(), NativeFailure> {
-        let parent = self
-            .runtime
-            .graph
-            .lock()
-            .vfork_parents
-            .get(&self.key)
-            .copied();
-        let result = self.publish_vfork_release();
-        if result.is_err()
-            && let Some(parent) = parent
-        {
-            // A refused publication leaves the parent parked: keep its row
-            // so the child's exit still releases it.
-            self.runtime
-                .graph
-                .lock()
-                .vfork_parents
-                .insert(self.key, parent);
-        }
-        result
-    }
-    fn publish_vfork_release(&mut self) -> Result<(), NativeFailure> {
-        let channel = {
+        let (verdict, channel) = {
             let mut graph = self.runtime.graph.lock();
-            let Some(parent) = graph.vfork_parents.remove(&self.key) else {
+            let Some(verdict) = graph
+                .vfork_loans
+                .end(self.key, vfork_loans::LoanEnd::ExecCommit)
+            else {
                 return Ok(());
             };
-            graph
+            let channel = graph
                 .owner
-                .task(parent)
+                .task(verdict.loan().lender())
                 .ok()
-                .and_then(|row| row.native().resources().channel.clone())
+                .and_then(|row| row.native().resources().channel.clone());
+            (verdict, channel)
         };
-        match channel {
+        let result = match channel {
             Some(channel) => publish_signal_channel(
                 self.source.zone,
                 self.source.slot,
@@ -7172,7 +7533,24 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 self.publication_wait_probe,
             ),
             None => Ok(()),
+        };
+        if result.is_err() {
+            // A refused publication leaves the lender parked: reopen its
+            // loan so the child's exit still releases it. The child's slot
+            // is single-entry, so it cannot have opened another loan since:
+            // a refusal is a broken invariant, fatal.
+            let restored = self.runtime.graph.lock().vfork_loans.restore(verdict);
+            if restored.is_err() {
+                super::dispatch::invalid_completion(
+                    super::dispatch::NativeInvariant::PhysicalCustody(
+                        super::dispatch::PhysicalCustodyInvariant::NativeRunFailure(
+                            carrick_core_abi::NativeRunFailureReason::NativeInvalid,
+                        ),
+                    ),
+                );
+            }
         }
+        result
     }
     /// Publish a synchronous fault payload through this exact process owner.
     #[inline(never)]
@@ -7438,6 +7816,23 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if self.runtime.graph.lock().has_member_wait(&self.record) {
             return Err(NativeFailure::Quarantined);
         }
+        // #2876: a signal wait is where the process's ITIMER_REAL comes due.
+        // One already due raises SIGALRM now (publishing the channel), and
+        // the decision reruns to see it; otherwise the park's timer lease
+        // also covers the itimer's due point, and the woken member's rerun
+        // raises it. The wait keeps its own deadline for its own answer.
+        if self.fire_due_real_timer()? {
+            return Ok(SignalPark::Rerun);
+        }
+        let lease_deadline = match (deadline, self.real_timer_due()?) {
+            (Some(own), Some(due)) => Some(carrick_guest_arch::Deadline(
+                carrick_guest_arch::CounterTick::new(own.0.raw().min(due)),
+            )),
+            (None, Some(due)) => Some(carrick_guest_arch::Deadline(
+                carrick_guest_arch::CounterTick::new(due),
+            )),
+            (own, None) => own,
+        };
         let zone = self.source.zone;
         let record = zone
             .slot(self.source.slot)
@@ -7467,7 +7862,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return Ok(SignalPark::Rerun);
         }
         let sequence = zone.next_seq(record);
-        self.arm_park_timer(record, sequence, deadline)?;
+        self.arm_park_timer(record, sequence, lease_deadline)?;
         zone.enqueue(&guard, record, sequence, channel.mm, address, u32::MAX, 0)
             .map_err(|_| {
                 zone.cancel_timer_admission(self.record);
@@ -7606,6 +8001,116 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
             }
         }
+    }
+    /// The counter tick this process's `ITIMER_REAL` next comes due, if armed.
+    fn real_timer_due(&self) -> Result<Option<u64>, NativeFailure> {
+        let graph = self.runtime.graph.lock();
+        let row = graph
+            .owner
+            .task(self.key)
+            .map_err(|_| NativeFailure::Stale)?;
+        Ok(row.native().resources().real_timer.map(|timer| timer.due))
+    }
+    /// Raise SIGALRM for this process if its `ITIMER_REAL` is due (#2876).
+    /// The expiry and its reload commit under the graph lock, so of two
+    /// members that observe one due point only one raises it. The signal
+    /// goes through the process-directed `kill` path: the process inbox,
+    /// then a kick to each member that does not block it. `true` when it
+    /// raised one.
+    fn fire_due_real_timer(&mut self) -> Result<bool, NativeFailure> {
+        // A process with no timer pays no clock read on its waits.
+        if self.real_timer_due()?.is_none() {
+            return Ok(false);
+        }
+        let now = self.service.signal_now()?.raw();
+        let (pid, next_due) = {
+            let mut graph = self.runtime.graph.lock();
+            let row = graph
+                .owner
+                .task_mut(self.key)
+                .map_err(|_| NativeFailure::Stale)?;
+            let pid = row.metadata().namespace_pid;
+            let resources = row.native_mut().resources_mut();
+            let Some(timer) = resources.real_timer else {
+                return Ok(false);
+            };
+            if now < timer.due {
+                return Ok(false);
+            }
+            resources.real_timer = timer.after_expiry(now);
+            let next_due = resources.real_timer.map(|next| next.due);
+            if let Some(due) = next_due {
+                self.source.zone.publish_process_alarm(due);
+            }
+            (pid, next_due)
+        };
+        if next_due.is_some() {
+            arm_slot_hardware_timer(self.source.zone, self.source.slot, self.service, None)?;
+        }
+        let alarm = carrick_signal_core::policy::Signal::ALRM.number();
+        let request = carrick_personality_linux::signal::SignalRequest::from_abi(alarm as u64)
+            .map_err(|_| NativeFailure::Invalid)?;
+        carrick_personality_linux::signal::ProcessSignals::kill(
+            self,
+            carrick_personality_linux::signal::SignalProcessSelector::from_abi(u64::from(pid)),
+            request,
+            carrick_personality_linux::signal::SignalInfo::Generated(Some(
+                carrick_personality_linux::abi::signal::LinuxSiginfo::kernel(alarm),
+            )),
+        )
+        .map_err(|_| NativeFailure::Stale)?;
+        Ok(true)
+    }
+    /// Swap (`Some`) or read (`None`) this process's `ITIMER_REAL`. A due
+    /// timer fires first, so the old value is never an overdue one. Arming
+    /// publishes the process's signal channel: a member already parked in a
+    /// signal wait re-decides and re-parks with a lease that covers the new
+    /// due point.
+    fn swap_real_timer(
+        &mut self,
+        new: Option<carrick_personality_linux::itimer::TimerValue>,
+    ) -> Result<carrick_personality_linux::itimer::TimerValue, NativeFailure> {
+        use carrick_personality_linux::itimer::TimerValue;
+        self.fire_due_real_timer()?;
+        let now = self.service.signal_now()?.raw();
+        let frequency = self.service.signal_frequency()?.raw().get();
+        let (old, channel, due) = {
+            let mut graph = self.runtime.graph.lock();
+            let resources = graph
+                .owner
+                .task_mut(self.key)
+                .map_err(|_| NativeFailure::Stale)?
+                .native_mut()
+                .resources_mut();
+            let old = resources
+                .real_timer
+                .map_or(TimerValue::DISARMED, |timer| TimerValue {
+                    value_ns: ticks_to_nanos(timer.due.saturating_sub(now).max(1), frequency),
+                    interval_ns: timer.interval_ns,
+                });
+            let Some(new) = new else {
+                return Ok(old);
+            };
+            resources.real_timer = (new.value_ns != 0).then(|| RealTimer {
+                due: now.saturating_add(nanos_to_ticks(new.value_ns, frequency)),
+                interval_ticks: nanos_to_ticks(new.interval_ns, frequency),
+                interval_ns: new.interval_ns,
+            });
+            let due = resources.real_timer.map(|timer| timer.due);
+            (old, due.and(resources.channel.clone()), due)
+        };
+        if let Some(due) = due {
+            // #3821: the due point is a real deadline. The zone word puts it
+            // in every vCPU's next hardware arm; this vCPU merges it against
+            // timed parks, earlier process alarms, any active preemption slice,
+            // and slot.timer_cval() without raising an earlier armed deadline.
+            self.source.zone.publish_process_alarm(due);
+            arm_slot_hardware_timer(self.source.zone, self.source.slot, self.service, None)?;
+        }
+        if let Some(channel) = channel {
+            self.publish_channel(&channel)?;
+        }
+        Ok(old)
     }
     /// One complete nanosleep/clock_nanosleep decision, shared by the entry
     /// and every resume of the same sleep. In order: a passed deadline returns
@@ -7823,13 +8328,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Err(NativeFailure::Stale);
             }
         }
-        if !matches!(continuation, PendingChildContinuation::Fork)
-            && self.signal_interrupts_current()
-        {
-            // The clone already succeeded: a vfork parent is never restarted.
-            if matches!(continuation, PendingChildContinuation::Vfork(_)) {
+        // vfork(2): the suspended parent's non-fatal signals stay pending
+        // until its child releases it; only a fatal one ends the suspension
+        // (the parent dies at its signal checkpoint, never running user code
+        // on the child's MM). The clone already succeeded: it is never
+        // restarted.
+        if matches!(continuation, PendingChildContinuation::Vfork(_)) {
+            if self.fatal_signal_interrupts_current() {
                 return Ok(ContinuationPark::Interrupted);
             }
+        } else if !matches!(continuation, PendingChildContinuation::Fork)
+            && self.signal_interrupts_current()
+        {
             let thread = NativeThreadIdentity::from_binding(self.binding)?;
             let mut graph = self.runtime.graph.lock();
             let resources = graph
@@ -7940,6 +8450,27 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .ok_or(NativeFailure::Quarantined)?,
         );
         Ok(())
+    }
+
+    /// A signal whose default action terminates the process is deliverable
+    /// to this member now: the one interruption a suspended vfork parent
+    /// takes (vfork(2)).
+    fn fatal_signal_interrupts_current(&self) -> bool {
+        let graph = self.runtime.graph.lock();
+        let Ok(row) = graph.owner.task(self.key) else {
+            return false;
+        };
+        let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
+            carrick_signal_core::SignalSet::from_bits(self.control.blocked().0),
+        );
+        row.native()
+            .resources()
+            .signals()
+            .has_default_terminating_deliverable_with_init(
+                self.record,
+                blocked,
+                row.metadata().namespace_pid == 1,
+            )
     }
 
     fn signal_interrupts_current(&self) -> bool {
@@ -8084,12 +8615,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
         zone.set_deadline(record, deadline.map_or(0, |deadline| deadline.0.raw()));
         if let Some(deadline) = deadline {
-            let earliest = zone
-                .timer_deadline(self.source.slot)
-                .map_or(deadline.0.raw(), |owned| owned.min(deadline.0.raw()));
-            self.service.arm_signal_timer(carrick_guest_arch::Deadline(
-                carrick_guest_arch::CounterTick::new(earliest),
-            ))?;
+            arm_slot_hardware_timer(zone, self.source.slot, self.service, Some(deadline.0.raw()))?;
             zone.arm_timer(self.source.slot, record, sequence)
                 .map_err(|_| NativeFailure::Exhausted)?;
         }
@@ -10294,7 +10820,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let target = graph.owner.select_exit_parent(&permit);
             // A vfork child's exit releases its suspended parent (exit_mm
             // before exit_notify): remove the release row before publishing.
-            let vfork_parent = graph.vfork_parents.remove(&self.key);
+            let vfork_parent = graph
+                .vfork_loans
+                .end(self.key, vfork_loans::LoanEnd::Return)
+                .map(|verdict| verdict.loan().lender());
             let mut channels = Vec::new();
             for key in [parent, published.adopter, vfork_parent]
                 .into_iter()
@@ -10446,11 +10975,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .lock()
                     .owner
                     .rollback_birth(&reservation.permit);
-                self.store_owed_fork_abort(prepared);
+                self.store_owed_fork_abort(OwedForkAbort::owe(self.key, prepared));
                 return Err(contention);
             }
         };
-        self.fork_publish(child_tid, reservation, prepared)
+        self.fork_publish(child_tid, reservation, CowBirth(prepared))
     }
     /// A host-served root's cwd and root, read from its host task by one
     /// crossing, as the child's own values.
@@ -10470,8 +10999,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Record `prepared` as this process's single owed fork abort (#3250).
     /// A second owed abort, or a missing parent row, is a broken invariant.
     #[inline(never)]
-    fn store_owed_fork_abort(&mut self, prepared: S::PreparedMm) {
-        let owed = OwedForkAbort::owe(self.key, prepared);
+    fn store_owed_fork_abort(&mut self, owed: OwedForkAbort) {
         let refused = {
             let mut graph = self.runtime.graph.lock();
             match graph.owner.task_mut(self.key) {
@@ -10502,12 +11030,20 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// broken invariant: the service quarantines the child (fatal).
     #[inline(never)]
     fn abort_unpublished(&mut self, prepared: S::PreparedMm) -> Option<NativeProcessError> {
-        let (error, prepared) = self.service.abort_mm(prepared).err()?;
+        self.abort_unpublished_birth(CowBirth(prepared))
+    }
+    /// Abort an unpublished birth: a refused abort is quarantined, and a
+    /// contended one is owed by this process and answered "not now" (#3250).
+    fn abort_unpublished_birth<B: BirthMm<'a, C, S>>(
+        &mut self,
+        birth: B,
+    ) -> Option<NativeProcessError> {
+        let (error, birth) = birth.abort(self.service).err()?;
         if error.failure().is_ok() {
-            self.service.quarantine_prepared(prepared);
+            birth.quarantine(self.service);
             return None;
         }
-        self.store_owed_fork_abort(prepared);
+        self.store_owed_fork_abort(birth.owe(self.key));
         Some(error)
     }
     /// Run the abort this process owes, if any (#3250), exactly once, on
@@ -10814,11 +11350,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// copied into `fork_owned`'s frame, which is live across `prepare_mm`.
     #[allow(clippy::boxed_local)]
     #[inline(never)]
-    fn fork_publish(
+    fn fork_publish<B: BirthMm<'a, C, S>>(
         &mut self,
         child_tid: ProcessForkChildTid,
         reservation: Box<ForkReservation<'a, M>>,
-        prepared: S::PreparedMm,
+        prepared: B,
     ) -> Result<u32, NativeProcessError> {
         let ForkReservation {
             snapshot,
@@ -10859,22 +11395,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Ok(fs) => fs,
                 Err(error) => {
                     self.runtime.graph.lock().owner.rollback_birth(&permit);
-                    if let Some(not_now) = self.abort_unpublished(prepared) {
+                    if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                         return Err(not_now);
                     }
                     return Err(error);
                 }
             },
         };
-        let address = self.service.prepared_context(&prepared);
+        let address = prepared.context(self.service);
         if address.mm != child_mm {
             self.runtime.graph.lock().owner.rollback_birth(&permit);
-            if let Some(not_now) = self.abort_unpublished(prepared) {
+            if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                 return Err(not_now);
             }
             return Err(NativeProcessError::Stale);
         }
-        let lifecycle = self.service.child_lifecycle(&prepared);
+        let lifecycle = prepared.lifecycle(self.service);
         let page = lifecycle.page;
         let signals = signals.admit(page);
         let metadata = (|| {
@@ -10992,7 +11528,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 // abort, which returns the loan's lifecycle page to be
                 // cleared, and the fork reruns.
                 if error.failure().is_err() {
-                    if let Some(not_now) = self.abort_unpublished(prepared) {
+                    if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                         return Err(not_now);
                     }
                     return Err(error);
@@ -11000,7 +11536,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 // Any other refusal leaves the exact prepared MM with
                 // partially admitted metadata. It must never be published or
                 // reused after refusal.
-                self.service.quarantine_prepared(prepared);
+                prepared.quarantine(self.service);
                 return Err(error);
             }
         };
@@ -11022,7 +11558,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Ok(retained) => retained,
             Err(error) => {
                 self.runtime.graph.lock().owner.rollback_birth(&permit);
-                if let Some(not_now) = self.abort_unpublished(prepared) {
+                if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                     return Err(not_now);
                 }
                 return Err(error);
@@ -11051,7 +11587,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 drop(pending);
                 drop(member_custody);
                 drop(leader_custody);
-                if let Some(not_now) = self.abort_unpublished(prepared) {
+                if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                     return Err(not_now);
                 }
                 return Err(NativeProcessError::Exhausted);
@@ -11066,14 +11602,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             drop(pending);
             drop(member_custody);
             drop(leader_custody);
-            if let Some(not_now) = self.abort_unpublished(prepared) {
+            if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                 return Err(not_now);
             }
             return Err(at_busy_site(NativeForkStage::ForkFileTable, error));
         }
-        let mut child_words = self
-            .service
-            .fork_child_context_boxed(&self.words, &prepared);
+        let mut child_words = prepared.child_context_boxed(self.service, &self.words);
         if let Some(stack) = child_tid.stack {
             child_words.set_user_stack(stack.raw());
         }
@@ -11093,7 +11627,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 drop(member_custody);
                 drop(leader_custody);
                 self.service.retire_fd_table(child_file_table);
-                if let Some(not_now) = self.abort_unpublished(prepared) {
+                if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                     return Err(not_now);
                 }
                 return Err(error);
@@ -11119,7 +11653,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 host_loaded: false,
             }],
             thread_stock: Some(thread_stock),
-            mm: self.service.prepared_mm(&prepared),
+            mm: prepared.mm(self.service),
             address,
             interrupted_child_waits: SmallMap::new(),
             pending_signal_deliveries: SmallMap::new(),
@@ -11133,6 +11667,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             file_table: child_file_table,
             execution_generation: carrick_core_abi::SnapshotGeneration::INITIAL,
             owed_fork_abort: None,
+            real_timer: None,
         };
         let mut child = GuestTask::new(
             GuestTaskMetadata {
@@ -11173,8 +11708,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let result = {
             let mut graph = self.runtime.graph.lock();
             prep.try_publish_with(&mut graph.owner, |prepared| {
-                self.service
-                    .commit_child(prepared, child_task, child_execution, child_entry_task)
+                prepared.commit(self.service, child_task, child_execution, child_entry_task)
             })
         };
         let published = match result {
@@ -11206,12 +11740,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         self.source.zone.free_record(record);
                         drop(child);
                         self.service.retire_fd_table(child_file_table);
-                        if let Some(not_now) = self.abort_unpublished(prepared) {
+                        if let Some(not_now) = self.abort_unpublished_birth(prepared) {
                             return Err(not_now);
                         }
                     }
                     Err(prepared) => {
-                        self.service.quarantine_fork(*prepared);
+                        B::quarantine_fork(*prepared, self.service);
                         return Err(NativeProcessError::ServiceQuarantined(
                             NativeServiceQuarantine::ForkPublicationAbort,
                         ));
@@ -11228,13 +11762,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .release_birth(&published.reservation)
             .is_err()
         {
-            self.service.quarantine_born(published.born);
+            B::quarantine_born(published.born, self.service);
             return Err(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::BirthReservationRelease,
             ));
         }
-        if let Err((_, born)) = self.service.settle_mm(published.born) {
-            self.service.quarantine_born(born);
+        if let Err((_, born)) = B::settle(published.born, self.service) {
+            B::quarantine_born(born, self.service);
             return Err(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::BirthMmSettle,
             ));
@@ -11267,15 +11801,32 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // publication removes it again.
         let vfork = child_tid.parent == ProcessForkParent::SuspendedUntilExecOrExit;
         if vfork {
-            self.runtime
+            // A fresh child already holding a loan is a broken invariant:
+            // fatal, never an errno (the child is already bound).
+            let lent = self
+                .runtime
                 .graph
                 .lock()
-                .vfork_parents
-                .insert(child_key, self.key);
+                .vfork_loans
+                .lend(self.key, child_key);
+            if lent.is_err() {
+                super::dispatch::invalid_completion(
+                    super::dispatch::NativeInvariant::PhysicalCustody(
+                        super::dispatch::PhysicalCustodyInvariant::NativeRunFailure(
+                            carrick_core_abi::NativeRunFailureReason::NativeInvalid,
+                        ),
+                    ),
+                );
+            }
         }
         let unrow = |runtime: &NativeProcessRuntime<'a, M, C>| {
             if vfork {
-                runtime.graph.lock().vfork_parents.remove(&child_key);
+                // The unpublished clone never ran: its loan ends unreleased.
+                let _ = runtime
+                    .graph
+                    .lock()
+                    .vfork_loans
+                    .end(child_key, vfork_loans::LoanEnd::Return);
             }
         };
         if let Some(registry) = self.runtime.registry.get()
@@ -14051,6 +14602,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             }
         }
     }
+    fn real_timer(
+        &mut self,
+        new: Option<carrick_personality_linux::itimer::TimerValue>,
+    ) -> Option<
+        Result<carrick_personality_linux::itimer::TimerValue, carrick_syscall_abi::LinuxErrno>,
+    > {
+        Some(
+            self.swap_real_timer(new)
+                .map_err(|failure| carrick_syscall_abi::LinuxErrno::new(-failure.errno() as i32)),
+        )
+    }
     fn sleeps_in_ring(&self) -> bool {
         // The run root keeps its host continuation; every other process in
         // this graph has none, so its sleep is served here or not at all.
@@ -15837,7 +16399,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 leader_entry
-                    .fork_publish(ProcessForkChildTid::NONE, reservation, prepared)
+                    .fork_publish(ProcessForkChildTid::NONE, reservation, CowBirth(prepared))
                     .unwrap(),
                 43
             );
@@ -18714,7 +19276,21 @@ mod tests {
     #[test]
     fn vfork_parent_stays_suspended_until_child_execs_or_exits() {
         const CHILD_STACK: u64 = 0x7ffe_f000;
-        for (exec_first, host_loaded) in [(false, false), (true, false), (false, true)] {
+        use carrick_signal_core::policy::Signal;
+        let usr1 = Signal::from_number(10).unwrap();
+        // The fourth case signals the suspended parent: a handled SIGUSR1
+        // stays pending and the parent stays parked; a SIGKILL ends the
+        // suspension (vfork(2), #3799 ruling 5).
+        // The last case nests: the borrowing child vforks again on the same
+        // MM, and is then killed while suspended on its own borrower.
+        for (exec_first, host_loaded, signal, nested) in [
+            (false, false, None, false),
+            (true, false, None, false),
+            (false, true, None, false),
+            (false, false, Some(usr1), false),
+            (false, false, Some(Signal::KILL), false),
+            (false, false, None, true),
+        ] {
             // SAFETY: the lazily committed mapping owns the complete zero-valid compact zone.
             let zone = unsafe {
                 carrick_zeroed_pages::ZeroedBox::<ZoneTables<ParkedContextWords>>::new_zeroed()
@@ -18728,6 +19304,11 @@ mod tests {
             // The native-owned vfork parent (a fork child) gets its own page.
             let parent_page = Box::new(ThreadLifecyclePage::new());
             let parent_controls = Box::new(core::array::from_fn::<_, 9, _>(|_| {
+                ThreadControlSlot::new()
+            }));
+            // The nested borrower (the vfork child's own vfork child).
+            let nested_page = Box::new(ThreadLifecyclePage::new());
+            let nested_controls = Box::new(core::array::from_fn::<_, 9, _>(|_| {
                 ThreadControlSlot::new()
             }));
             let task = CurrentTask::new();
@@ -18830,7 +19411,7 @@ mod tests {
                 assert_eq!(entry.take_run_failure(), None);
                 drop(entry);
                 let graph = runtime.graph.lock();
-                assert!(graph.vfork_parents.is_empty());
+                assert!(graph.vfork_loans.is_empty());
                 assert!(!graph.pending.contains_key(&root));
                 let child = graph
                     .owner
@@ -18852,6 +19433,7 @@ mod tests {
             else {
                 panic!("fork")
             };
+            let parent_pid = result.raw();
             let parent = runtime
                 .namespace_child_key(root, result.raw() as u32)
                 .unwrap();
@@ -18878,6 +19460,19 @@ mod tests {
                 entry.owns_descriptor_namespace(),
                 "native child owns its descriptor namespace"
             );
+            if signal == Some(usr1) {
+                use carrick_personality_linux::signal::ProcessSignals;
+                use carrick_signal_core::policy::{Action, Disposition, HandlerAddress};
+                entry
+                    .rt_sigaction(
+                        usr1,
+                        Some(Action {
+                            disposition: Disposition::Handler(HandlerAddress(0x4000)),
+                            ..Action::default()
+                        }),
+                    )
+                    .unwrap();
+            }
             // The parent parks instead of returning the child's pid.
             let outcome = entry.fork(ProcessForkChildTid::vfork(UserVa::new(CHILD_STACK)));
             assert!(
@@ -18895,9 +19490,10 @@ mod tests {
             drop(entry);
             let (child, child_pid) = {
                 let graph = runtime.graph.lock();
-                let (&child, &owner) = graph.vfork_parents.iter().next().expect("release row");
+                let (child, loan) = graph.vfork_loans.only().expect("one live loan");
+                let owner = loan.lender();
                 assert_eq!(owner, parent);
-                assert_eq!(graph.vfork_parents.len(), 1);
+                assert_eq!(graph.vfork_loans.len(), 1);
                 let row = graph.owner.task(child).unwrap();
                 let r = row.native().resources();
                 assert_ne!(r.address.mm, parent_address.mm, "the child owns its own MM");
@@ -18907,6 +19503,179 @@ mod tests {
                 assert_eq!(ctx.frame[10], 0, "the child's clone returns zero");
                 (child, row.metadata().namespace_pid)
             };
+            if nested {
+                use carrick_personality_linux::signal::ProcessSignals;
+                // The borrowing child vforks again: the nested borrower
+                // borrows the same MM, `parent`'s, and holds it too.
+                activate(&runtime, source, &task, child);
+                let (child_address, _, _) = resources(child);
+                service.page = &nested_page;
+                service.controls = &*nested_controls;
+                let mut entry = runtime
+                    .enter(source, &task, words(child_address), &mut service)
+                    .unwrap();
+                assert!(
+                    matches!(
+                        entry.fork(ProcessForkChildTid::vfork(UserVa::new(
+                            CHILD_STACK - 0x1000
+                        ))),
+                        LifecycleOutcome::Transferred { .. }
+                    ),
+                    "the borrowing child suspends in its own vfork"
+                );
+                assert_eq!(entry.take_run_failure(), None);
+                assert!(entry.take_handoff_receipt().is_some());
+                drop(entry);
+                let two = NonZeroU32::new(2).unwrap();
+                let nested_child = {
+                    let graph = runtime.graph.lock();
+                    let nested_child = graph
+                        .vfork_loans
+                        .borrower_lent_by(child)
+                        .expect("the nested loan");
+                    assert!(graph.vfork_loans.lent_by(child, parent));
+                    assert!(graph.vfork_loans.lent_by(nested_child, child));
+                    // Both borrowers hold `parent`'s MM; the borrowing child
+                    // owns no MM of its own.
+                    assert_eq!(
+                        graph.vfork_loans.tenancy(parent),
+                        vfork_loans::MmTenancy::Lent { holders: two },
+                        "a nested vfork holds its lender's MM owner's MM"
+                    );
+                    assert_eq!(
+                        graph.vfork_loans.tenancy(child),
+                        vfork_loans::MmTenancy::Owned
+                    );
+                    nested_child
+                };
+                // The nested borrower SIGKILLs the suspended borrowing
+                // child, which dies at its signal checkpoint.
+                activate(&runtime, source, &task, nested_child);
+                let (nested_address, _, _) = resources(nested_child);
+                let mut entry = runtime
+                    .enter(source, &task, words(nested_address), &mut service)
+                    .unwrap();
+                entry
+                    .kill(
+                        carrick_personality_linux::signal::SignalProcessSelector::from_abi(
+                            child_pid as u64,
+                        ),
+                        carrick_personality_linux::signal::SignalRequest::Deliver(Signal::KILL),
+                        carrick_personality_linux::signal::SignalInfo::Generated(None),
+                    )
+                    .unwrap();
+                drop(entry);
+                let nested_record = zone.slot(slot).current().unwrap();
+                assert!(
+                    zone.requeue_preempted(
+                        slot,
+                        nested_record,
+                        &carrick_sched_core::OwedPasses::new()
+                    )
+                    .is_queued()
+                );
+                activate(&runtime, source, &task, child);
+                let mut entry = runtime
+                    .enter(source, &task, words(child_address), &mut service)
+                    .unwrap();
+                assert!(
+                    matches!(
+                        entry.resume_pending_wait(),
+                        Some(LifecycleOutcome::Returned { .. })
+                    ),
+                    "a fatal signal ends the borrowing child's own suspension"
+                );
+                assert!(matches!(
+                    entry.exit_with_signal(Signal::KILL),
+                    Ok(LifecycleOutcome::Transferred { .. })
+                ));
+                assert_eq!(entry.take_run_failure(), None);
+                drop(entry);
+                {
+                    // The killed borrower's loan ended, but the nested
+                    // borrower still runs on `parent`'s MM: one holder left.
+                    let graph = runtime.graph.lock();
+                    assert!(!graph.vfork_loans.lent_by(child, parent));
+                    assert!(graph.vfork_loans.lent_by(nested_child, child));
+                    assert_eq!(
+                        graph.vfork_loans.tenancy(parent),
+                        vfork_loans::MmTenancy::Lent {
+                            holders: NonZeroU32::MIN
+                        },
+                        "the killed borrower's end must not leave its lender's MM Owned \
+                         under a live nested borrower"
+                    );
+                }
+                // The nested borrower's exit ends the last loan.
+                activate(&runtime, source, &task, nested_child);
+                let mut entry = runtime
+                    .enter(source, &task, words(nested_address), &mut service)
+                    .unwrap();
+                assert!(matches!(
+                    entry.exit_group(29),
+                    LifecycleOutcome::Transferred { .. }
+                ));
+                assert_eq!(entry.take_run_failure(), None);
+                drop(entry);
+                let graph = runtime.graph.lock();
+                assert_eq!(
+                    graph.vfork_loans.tenancy(parent),
+                    vfork_loans::MmTenancy::Owned
+                );
+                assert!(graph.vfork_loans.is_empty());
+                continue;
+            }
+            if let Some(signal) = signal {
+                use carrick_personality_linux::signal::ProcessSignals;
+                // The child signals its suspended parent, which the signal
+                // wakes: its resumed clone re-checks the loan.
+                activate(&runtime, source, &task, child);
+                let (child_address, _, _) = resources(child);
+                let mut entry = runtime
+                    .enter(source, &task, words(child_address), &mut service)
+                    .unwrap();
+                entry
+                    .kill(
+                        carrick_personality_linux::signal::SignalProcessSelector::from_abi(
+                            parent_pid as u64,
+                        ),
+                        carrick_personality_linux::signal::SignalRequest::Deliver(signal),
+                        carrick_personality_linux::signal::SignalInfo::Generated(None),
+                    )
+                    .unwrap();
+                drop(entry);
+                // The child is preempted behind its woken parent.
+                let child_record = zone.slot(slot).current().unwrap();
+                assert!(
+                    zone.requeue_preempted(
+                        slot,
+                        child_record,
+                        &carrick_sched_core::OwedPasses::new()
+                    )
+                    .is_queued()
+                );
+                activate(&runtime, source, &task, parent);
+                let mut entry = runtime
+                    .enter(source, &task, words(parent_address), &mut service)
+                    .unwrap();
+                let resumed = entry.resume_pending_wait();
+                assert_eq!(entry.take_run_failure(), None);
+                assert!(runtime.graph.lock().vfork_loans.lent_by(child, parent));
+                if signal == Signal::KILL {
+                    // A fatal signal ends the suspension: the parent dies at
+                    // its signal checkpoint before any user code runs.
+                    let Some(LifecycleOutcome::Returned { result, .. }) = resumed else {
+                        panic!("a fatal signal ends the vfork suspension")
+                    };
+                    assert_eq!(result.raw(), i64::from(child_pid));
+                    continue;
+                }
+                assert!(
+                    matches!(resumed, Some(LifecycleOutcome::Transferred { .. })),
+                    "a non-fatal signal must not release a suspended vfork parent"
+                );
+                drop(entry);
+            }
             let before = channel.generation.generation();
             activate(&runtime, source, &task, child);
             let (child_address, _, _) = resources(child);
@@ -18917,7 +19686,7 @@ mod tests {
                 // Exec admission releases the parent while the child runs on.
                 entry.release_vfork_parent().unwrap();
                 assert_eq!(channel.generation.generation().raw(), before.raw() + 1);
-                assert!(runtime.graph.lock().vfork_parents.is_empty());
+                assert!(runtime.graph.lock().vfork_loans.is_empty());
                 assert!(runtime.graph.lock().owner.task(child).is_ok());
             }
             assert!(matches!(
@@ -18927,7 +19696,7 @@ mod tests {
             assert_eq!(entry.take_run_failure(), None);
             assert!(entry.take_handoff_receipt().is_some());
             drop(entry);
-            assert!(runtime.graph.lock().vfork_parents.is_empty());
+            assert!(runtime.graph.lock().vfork_loans.is_empty());
             assert!(channel.generation.generation().raw() > before.raw());
             activate(&runtime, source, &task, parent);
             let mut entry = runtime

@@ -245,7 +245,7 @@ impl ReturnWork {
 
     /// The return work owed to `control`'s thread, on top of the ISA's
     /// own `isa` bits. `ingress_empty` is the shared signal ingress queue's
-    /// state at this boundary.
+    /// state at this boundary; a claimed process alarm owes the same drain.
     pub fn owed<M: Clone, C: ProcessContext>(
         registry: &super::native_process_runtime::NativeProcessRegistry<'_, M, C>,
         zone: &carrick_sched_core::ZoneTables<C>,
@@ -265,7 +265,11 @@ impl ReturnWork {
                     && record.is_some_and(|record| registry.signal_checkpoint_needed(zone, record)),
             )
             .with_if(Self::IN_ZONE_SIGNAL, control.has_in_zone_standard_signal())
-            .with_if(Self::INGRESS, !ingress_empty)
+            // A claimed process alarm (#3821) is drained with the ingress.
+            .with_if(
+                Self::INGRESS,
+                !ingress_empty || zone.process_alarm_pending(),
+            )
             .with_if(Self::UNREGISTERED, record.is_none())
     }
 }

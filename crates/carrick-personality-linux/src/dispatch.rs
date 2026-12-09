@@ -854,6 +854,12 @@ const fn route_shared(ordinal: u64, allocator_control: u64) -> Family {
         nr if nr == crate::crossing::nr::CLOCK_NANOSLEEP.raw() => {
             Family::Sleep(crate::sleep::SleepCall::ClockNanosleep)
         }
+        nr if nr == carrick_syscall_abi::nr::GETITIMER.raw() => Family::Signal(
+            crate::signal::SignalCall::Itimer(crate::itimer::ItimerCall::Getitimer),
+        ),
+        nr if nr == carrick_syscall_abi::nr::SETITIMER.raw() => Family::Signal(
+            crate::signal::SignalCall::Itimer(crate::itimer::ItimerCall::Setitimer),
+        ),
         nr if nr == crate::crossing::nr::CLOCK_GETRES.raw() => Family::ClockGetres,
         nr if nr == crate::crossing::nr::CLOCK_GETTIME.raw() => Family::ClockGettime,
         nr if nr == crate::crossing::nr::GETTIMEOFDAY.raw() => Family::RealtimeAlias,
@@ -992,6 +998,12 @@ const fn route_shared(ordinal: u64, allocator_control: u64) -> Family {
 pub const fn route_x86(ordinal: u64, allocator_control: u64) -> Family {
     match ordinal {
         carrick_syscall_abi::CARRICK_PRIVATE_X86_TIME => Family::RealtimeAlias,
+        carrick_syscall_abi::CARRICK_PRIVATE_X86_ALARM => Family::Signal(
+            crate::signal::SignalCall::Itimer(crate::itimer::ItimerCall::Alarm),
+        ),
+        carrick_syscall_abi::CARRICK_PRIVATE_X86_PAUSE => {
+            Family::Signal(crate::signal::SignalCall::Pause)
+        }
         nr if nr == carrick_syscall_abi::nr::MSGGET.raw() => Family::Ipc(IpcCall::MsgGet),
         nr if nr == carrick_syscall_abi::nr::MSGCTL.raw() => Family::Ipc(IpcCall::MsgCtl),
         nr if nr == carrick_syscall_abi::nr::MSGRCV.raw() => Family::Ipc(IpcCall::MsgRcv),
@@ -1483,8 +1495,8 @@ pub const fn owner_ordinal(ordinal: CanonicalNr) -> CanonicalNr {
     use carrick_syscall_abi::{
         CARRICK_PRIVATE_X86_ALARM, CARRICK_PRIVATE_X86_DUP2, CARRICK_PRIVATE_X86_EPOLL_CREATE,
         CARRICK_PRIVATE_X86_FSTAT, CARRICK_PRIVATE_X86_LSTAT, CARRICK_PRIVATE_X86_NEWFSTATAT,
-        CARRICK_PRIVATE_X86_POLL, CARRICK_PRIVATE_X86_SELECT, CARRICK_PRIVATE_X86_STAT,
-        CARRICK_PRIVATE_X86_TIME,
+        CARRICK_PRIVATE_X86_PAUSE, CARRICK_PRIVATE_X86_POLL, CARRICK_PRIVATE_X86_SELECT,
+        CARRICK_PRIVATE_X86_STAT, CARRICK_PRIVATE_X86_TIME,
     };
     match ordinal.raw() {
         CARRICK_PRIVATE_X86_STAT | CARRICK_PRIVATE_X86_LSTAT | CARRICK_PRIVATE_X86_NEWFSTATAT => {
@@ -1495,6 +1507,7 @@ pub const fn owner_ordinal(ordinal: CanonicalNr) -> CanonicalNr {
         CARRICK_PRIVATE_X86_SELECT => nr::PSELECT6,
         CARRICK_PRIVATE_X86_EPOLL_CREATE => nr::EPOLL_CREATE1,
         CARRICK_PRIVATE_X86_ALARM => carrick_syscall_abi::nr::SETITIMER,
+        CARRICK_PRIVATE_X86_PAUSE => carrick_syscall_abi::nr::RT_SIGSUSPEND,
         CARRICK_PRIVATE_X86_TIME => nr::GETTIMEOFDAY,
         CARRICK_PRIVATE_X86_DUP2 => nr::DUP3,
         _ => ordinal,
@@ -3255,10 +3268,14 @@ mod service_owner_tests {
         use carrick_syscall_abi::{
             CARRICK_PRIVATE_X86_ALARM, CARRICK_PRIVATE_X86_DUP2, CARRICK_PRIVATE_X86_EPOLL_CREATE,
             CARRICK_PRIVATE_X86_FSTAT, CARRICK_PRIVATE_X86_LSTAT, CARRICK_PRIVATE_X86_NEWFSTATAT,
-            CARRICK_PRIVATE_X86_POLL, CARRICK_PRIVATE_X86_SELECT, CARRICK_PRIVATE_X86_STAT,
-            CARRICK_PRIVATE_X86_TIME,
+            CARRICK_PRIVATE_X86_PAUSE, CARRICK_PRIVATE_X86_POLL, CARRICK_PRIVATE_X86_SELECT,
+            CARRICK_PRIVATE_X86_STAT, CARRICK_PRIVATE_X86_TIME,
         };
         for (alias, canonical) in [
+            (
+                CARRICK_PRIVATE_X86_PAUSE,
+                carrick_syscall_abi::nr::RT_SIGSUSPEND,
+            ),
             (CARRICK_PRIVATE_X86_STAT, nr::NEWFSTATAT),
             (CARRICK_PRIVATE_X86_FSTAT, nr::FSTAT),
             (CARRICK_PRIVATE_X86_LSTAT, nr::NEWFSTATAT),

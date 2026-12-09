@@ -403,6 +403,14 @@ impl IdleVenue for X86Idle {
 
     fn expire_timers(&mut self) {
         expire_timers(self.slot);
+        // A process alarm this expiry claimed (#3821) is raised here, before
+        // the pass scans for work: the members it interrupts are queued and
+        // the scan below takes them, so an all-parked process wakes on time.
+        if self.source.zone.process_alarm_pending() {
+            let mut service = native_process::Service::new(self.current, self.slot);
+            native_process::drain_external_ingress(self.source, &mut service)
+                .unwrap_or_else(|_| fatal_boot!());
+        }
     }
 
     fn deliver(&mut self, passes: carrick_sched_core::OwedPasses) {
@@ -428,11 +436,10 @@ impl IdleVenue for X86Idle {
         }
         settle_current_work(self.current);
         leave_space(source);
-        self.deadline = source.zone.timer_deadline(slot);
+        self.deadline = source.zone.hardware_deadline(slot);
         if let Some(dl) = self.deadline {
-            use carrick_guest_arch::{CounterTick, Deadline, InterruptBackend};
-            let _ =
-                carrick_el1::isa::x86::X86Backend.arm_timer(Some(Deadline(CounterTick::new(dl))));
+            let mut backend = carrick_el1::isa::x86::X86Backend;
+            set_slot_timer(source.zone, slot, &mut backend, Some(dl));
         }
     }
 
@@ -467,8 +474,9 @@ impl IdleVenue for X86Idle {
 
     fn end_pass(&mut self) {
         if self.deadline.take().is_some() {
-            use carrick_guest_arch::InterruptBackend;
-            let _ = carrick_el1::isa::x86::X86Backend.arm_timer(None);
+            let next = self.source.zone.hardware_deadline(self.slot);
+            let mut backend = carrick_el1::isa::x86::X86Backend;
+            set_slot_timer(self.source.zone, self.slot, &mut backend, next);
         }
     }
 
@@ -521,7 +529,7 @@ pub fn expire_signal_timer(slot: SlotId) {
 }
 
 fn expire_timers(slot: SlotId) {
-    use carrick_guest_arch::{CounterTick, Deadline, InterruptBackend};
+    use carrick_guest_arch::InterruptBackend;
     if !native_process::is_admitted() {
         return;
     }
@@ -548,9 +556,21 @@ fn expire_timers(slot: SlotId) {
     if effects != carrick_sched_core::WakeEffects::default() {
         carrick_el1::substrate::sched::object_wait::deliver_wake_effects(zone, slot, effects);
     }
+    set_slot_timer(zone, slot, &mut backend, deadline);
+}
+
+fn set_slot_timer(
+    zone: &carrick_el1::memory::reservations::X86Cpl0Zone,
+    slot: SlotId,
+    backend: &mut x86::X86Backend,
+    deadline: Option<u64>,
+) {
+    use carrick_guest_arch::{CounterTick, Deadline, InterruptBackend};
+    let cval = deadline.map(|ticks| ticks.max(1));
     backend
-        .arm_timer(deadline.map(|ticks| Deadline(CounterTick::new(ticks))))
+        .arm_timer(cval.map(|ticks| Deadline(CounterTick::new(ticks))))
         .unwrap_or_else(|_| fatal_boot!());
+    zone.slot(slot).set_timer_cval(cval.unwrap_or(0));
 }
 
 /// A thread has completed return preparation on `slot`: start its slice when
@@ -578,22 +598,31 @@ fn program_slice(
     slot: SlotId,
     restart: bool,
 ) {
-    use carrick_guest_arch::{CounterTick, Deadline, InterruptBackend};
-    if zone.slot(slot).queued() == 0 {
+    use carrick_guest_arch::InterruptBackend;
+    let queued = zone.slot(slot).queued() != 0;
+    let timer_deadline = zone.hardware_deadline(slot);
+    if !queued && timer_deadline.is_none() {
         return;
     }
     let mut backend = x86::X86Backend;
-    let timer_deadline = zone.timer_deadline(slot);
-    let slice_ticks = ticks(&mut backend, carrick_sched_core::PREEMPT_SLICE_NS);
-    let retry_ticks = ticks(&mut backend, TIMER_RETRY_NS);
     let now = backend.counter().unwrap_or_else(|_| fatal_boot!()).raw();
-    if restart {
-        zone.slot(slot).restart_slice(now);
-    }
-    let deadline = with_slice(zone, slot, now, slice_ticks, retry_ticks, timer_deadline);
-    backend
-        .arm_timer(deadline.map(|ticks| Deadline(CounterTick::new(ticks))))
-        .unwrap_or_else(|_| fatal_boot!());
+    let retry_ticks = ticks(&mut backend, TIMER_RETRY_NS);
+    let deadline = if queued {
+        let slice_ticks = ticks(&mut backend, carrick_sched_core::PREEMPT_SLICE_NS);
+        if restart {
+            zone.slot(slot).restart_slice(now);
+        }
+        with_slice(zone, slot, now, slice_ticks, retry_ticks, timer_deadline)
+    } else {
+        timer_deadline.map(|cval| {
+            if cval <= now {
+                now.saturating_add(retry_ticks)
+            } else {
+                cval
+            }
+        })
+    };
+    set_slot_timer(zone, slot, &mut backend, deadline);
 }
 
 /// `deadline`, or the running thread's slice end when that is earlier. A

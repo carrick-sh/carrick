@@ -2638,6 +2638,167 @@ fn mounted_static_x86_root_and_its_thread_sleep_in_ring() {
     );
 }
 
+/// #2876: the interval-timer family is served in ring. `alarm` (x86 37),
+/// `setitimer`/`getitimer` (ITIMER_REAL) and `pause` (x86 34) answer as on
+/// native Linux for the run root, its fork child, its exec image and two
+/// live threads (one blocks SIGALRM, the other takes it in `pause`). On main
+/// every one of these calls was a counted ENOSYS (-38).
+#[test]
+fn mounted_static_x86_itimer_alarm_pause_match_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("itimer-alarm-pause");
+    compile_assembly_with_flags(
+        "x86_itimer_alarm_pause.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(30))
+        .output()
+        .expect("run native itimer-alarm-pause oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+
+    let guest = run_mounted_binary(&elf, "itimer-alarm-pause", false);
+    assert_eq!(
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&native.stdout),
+        "guest lines differ from native. Stderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(guest.status.code(), native.status.code(), "exit status");
+}
+
+/// #3821: an in-ring `ITIMER_REAL` comes due in every state, not only at a
+/// signal-wait decision. A member running user code is preempted; one
+/// blocked in `read`, `epoll_wait`, `futex` or `wait4` is interrupted with
+/// EINTR; with two live threads, the one blocked in `read` takes it while
+/// the other blocks SIGALRM in a futex wait.
+///
+/// This row is the semantics half, required on KVM and on soft x86: every
+/// fixture line except the `*_on_time=` lines (alarm counts, EINTR results,
+/// the right thread) matches native. The on-time half is
+/// [`mounted_static_x86_itimer_real_due_on_time_in_every_state_on_kvm`].
+#[test]
+fn mounted_static_x86_itimer_real_due_in_every_state_matches_native() {
+    if skip_without_kvm() {
+        return;
+    }
+    itimer_real_deadline_matches_native(ItimerDeadlineLines::Semantics);
+}
+
+/// #3821: each handler of
+/// [`mounted_static_x86_itimer_real_due_in_every_state_matches_native`] runs
+/// no earlier than its due point and within the fixture's `BOUND_MS` after
+/// it, as natively: the full fixture output, `*_on_time=` lines included.
+///
+/// This row is the KVM half. On soft x86, SIGALRM reaches a busy or
+/// `read`-blocked member late under load (#3828, a soft-CPU timer-delivery
+/// defect), so the soft half is its own row below, ignored with that reason
+/// until #3828 lands; this row defers to it there.
+#[test]
+fn mounted_static_x86_itimer_real_due_on_time_in_every_state_on_kvm() {
+    if using_soft_vcpu() || skip_without_kvm() {
+        return;
+    }
+    itimer_real_deadline_matches_native(ItimerDeadlineLines::All);
+}
+
+/// The soft x86 half of
+/// [`mounted_static_x86_itimer_real_due_on_time_in_every_state_on_kvm`]:
+/// the same on-time witness under `CARRICK_VCPU=soft`. Remove the ignore in
+/// #3828's fix.
+#[test]
+#[ignore = "#3828: soft x86 SIGALRM lateness under load"]
+fn mounted_static_x86_itimer_real_due_on_time_in_every_state_on_soft_x86() {
+    if skip_without_kvm() {
+        return;
+    }
+    itimer_real_deadline_matches_native(ItimerDeadlineLines::All);
+}
+
+/// Which `x86_itimer_deadline.c` lines a row compares against native.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItimerDeadlineLines {
+    /// Every line: the semantics and the `*_on_time=` deadline lines.
+    All,
+    /// Every line except the `*_on_time=` deadline lines.
+    Semantics,
+}
+
+impl ItimerDeadlineLines {
+    fn select(self, stdout: &[u8]) -> String {
+        let text = String::from_utf8_lossy(stdout);
+        match self {
+            Self::All => text.into_owned(),
+            Self::Semantics => text
+                .lines()
+                .filter(|line| {
+                    !line
+                        .split_once('=')
+                        .is_some_and(|(name, _)| name.ends_with("_on_time"))
+                })
+                .map(|line| format!("{line}\n"))
+                .collect(),
+        }
+    }
+}
+
+fn itimer_real_deadline_matches_native(lines: ItimerDeadlineLines) {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("itimer-deadline");
+    compile_assembly_with_flags(
+        "x86_itimer_deadline.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(30))
+        .output()
+        .expect("run native itimer-deadline oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    let native_lines = lines.select(&native.stdout);
+    if lines == ItimerDeadlineLines::Semantics {
+        // The filter must keep the semantics: every state reports its count
+        // and its result, and the thread row names the taker.
+        for key in [
+            "busy_alarms=1",
+            "read_ret=-4",
+            "thread_took_it=1",
+            "repeat_busy_reached=1",
+            "pause_busy_reached=1",
+            "sleep_merge_done=1",
+            "itimer_merge_done=1",
+            "park_merge_alarms=1",
+        ] {
+            assert!(
+                native_lines.lines().any(|line| line == key),
+                "native semantics lines lack {key}: {native_lines}"
+            );
+        }
+        assert!(!native_lines.contains("_on_time="), "{native_lines}");
+    }
+
+    let guest = run_mounted_binary(&elf, "itimer-deadline", false);
+    assert_eq!(
+        lines.select(&guest.stdout),
+        native_lines,
+        "guest lines differ from native. Stderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert_eq!(guest.status.code(), native.status.code(), "exit status");
+}
+
 /// #3703: `clock_gettime(CLOCK_MONOTONIC)` never steps back between two live
 /// threads taking strict turns, whichever vCPU each read runs on. The soft
 /// carrier's vCPUs share one block-floor counter and publish their blocks to

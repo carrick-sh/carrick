@@ -2986,6 +2986,15 @@ mod forward_execution_tests {
             [2, 32, 8, 0, 8, 16, 24]
         );
         assert_eq!(
+            carrick_sched_core::PROCESS_ALARM_WORD_LAYOUT_FACTS,
+            [16, 8, 0, 8]
+        );
+        assert_eq!(
+            carrick_sched_core::ZoneTables::<carrick_sched_core::ParkedContextWords>::process_alarm_offset(),
+            carrick_sched_core::ZoneTables::<carrick_sched_core::ParkedContextWords>::carrier_capabilities_offset()
+                + 32
+        );
+        assert_eq!(
             carrick_core_abi::carrier_capabilities::ROOT_IDENTITY_LAYOUT_FACTS,
             [1, 8, 4, 0, 4]
         );
