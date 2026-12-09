@@ -39,9 +39,21 @@ use crate::memory::{SoftCarrierMemory, SoftVm};
 /// Soft TSC frequency published to the CPUID view and the CPU binding.
 pub const SOFT_TSC_HZ: u64 = 2_000_000_000;
 
-/// The single-vCPU clock has a progress floor of 100 ns per executed block.
-pub(crate) const SOFT_TSC_TICKS_PER_BLOCK: NonZeroU64 =
-    NonZeroU64::new(SOFT_TSC_HZ / 10_000_000).unwrap();
+/// The clock's progress floor: one tick (half a nanosecond at
+/// [`SOFT_TSC_HZ`]) per executed block.
+///
+/// The counter is `host time.max(floor)`, so the floor's worth must stay
+/// below what the cheapest block costs the host, or guest time runs ahead of
+/// host time and every host-driven deadline looks late to the guest. It was
+/// 100 ns while every block paid a dispatcher round trip of about 265 ns. A
+/// block chained inside translated code (#3863) costs a few nanoseconds:
+/// with 100 ns a block a spinning guest's clock ran many times faster than
+/// the host's, and its five-second watchdogs fired in a fraction of a second
+/// (`mounted_static_x86_host_file_reads_into_fresh_maps_beside_a_vfork`,
+/// "timeout rounds 06"). A chained block still costs more than one tick: its
+/// chain tail alone is a load, an add and a store of the fuel word that the
+/// next edge reloads.
+pub(crate) const SOFT_TSC_TICKS_PER_BLOCK: NonZeroU64 = NonZeroU64::new(1).unwrap();
 
 /// The CPUID view a soft carrier CPU presents for `apic_id`.
 pub fn soft_cpuid_for(apic_id: u8) -> GuestCpuidView {
