@@ -6682,6 +6682,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         self.process_alarm.publish(due);
     }
 
+    /// Whether a CPU owes the shared signal ingress a drain: a host signal
+    /// waits in the queue (`ingress_empty` false), or a claimed process
+    /// alarm (#3821), which is raised with the ingress, is pending. The one
+    /// rule for every drain point on either ISA: a return boundary, and an
+    /// idle CPU a host publication woke (#3862).
+    pub fn signal_ingress_owed(&self, ingress_empty: bool) -> bool {
+        !ingress_empty || self.process_alarm_pending()
+    }
+
     /// A claimed process alarm waits for a signal-ingress drain.
     pub fn process_alarm_pending(&self) -> bool {
         self.process_alarm.pending()

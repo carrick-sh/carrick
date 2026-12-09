@@ -265,21 +265,9 @@ impl ReturnWork {
                     && record.is_some_and(|record| registry.signal_checkpoint_needed(zone, record)),
             )
             .with_if(Self::IN_ZONE_SIGNAL, control.has_in_zone_standard_signal())
-            .with_if(Self::INGRESS, ingress_drain_owed(zone, ingress_empty))
+            .with_if(Self::INGRESS, zone.signal_ingress_owed(ingress_empty))
             .with_if(Self::UNREGISTERED, record.is_none())
     }
-}
-
-/// Whether the shared signal ingress owes a drain on this CPU: a host
-/// signal waits in the queue, or a claimed process alarm (#3821), which is
-/// raised with the ingress, is pending. The one rule for every ingress drain
-/// point: a return boundary ([`ReturnWork::owed`]), and an idle CPU a host
-/// publication woke, on either ISA (#3862).
-pub fn ingress_drain_owed<C: ProcessContext>(
-    zone: &carrick_sched_core::ZoneTables<C>,
-    ingress_empty: bool,
-) -> bool {
-    !ingress_empty || zone.process_alarm_pending()
 }
 
 pub fn deliver_signal_on_syscall_return<'a, M, C, S, A>(

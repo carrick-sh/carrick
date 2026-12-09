@@ -1,7 +1,7 @@
 //! Re-export of the shared host signal ingress producer from `carrick-kernel`,
 //! plus runtime-local helpers for x86 CPL0 retained metadata and tests.
 
-#[cfg(any(test, all(feature = "platform-linux", target_arch = "x86_64")))]
+#[cfg(test)]
 pub(crate) use carrick_kernel::signal_ingress_producer::HostIngressStep;
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) use carrick_kernel::signal_ingress_producer::RingOwnerControl;

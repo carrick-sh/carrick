@@ -408,10 +408,11 @@ impl IdleVenue for X86Idle {
         // is raised here, before the pass scans for work: the members it
         // interrupts are queued and the scan below takes them, so an
         // all-parked process wakes on time.
-        if carrick_el1_linux::signal_delivery::ingress_drain_owed(
-            self.source.zone,
-            carrick_el1::isa::signal_ingress_guest().is_empty(),
-        ) {
+        if self
+            .source
+            .zone
+            .signal_ingress_owed(carrick_el1::isa::signal_ingress_guest().is_empty())
+        {
             let mut service = native_process::Service::new(self.current, self.slot);
             native_process::drain_external_ingress(self.source, &mut service)
                 .unwrap_or_else(|_| fatal_boot!());
