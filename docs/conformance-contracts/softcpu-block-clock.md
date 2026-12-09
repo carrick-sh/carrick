@@ -3,9 +3,22 @@
 `x86.softcpu.block-clock` covers the counter every soft x86 vCPU of one
 machine reads through `RDTSC`, `IA32_TSC` and the local APIC timer, and so the
 guest's `clock_gettime(CLOCK_MONOTONIC)`. The counter is host monotonic time
-with a floor: each retired block is worth a fixed number of ticks (100 ns a
-block in production), so guest time moves even when the host clock is slow
-relative to guest work.
+with a floor: each retired block is worth a fixed number of ticks, so guest
+time moves even when the host clock is slow relative to guest work.
+
+The worth must stay below what the cheapest block costs the host, or the
+floor overtakes host time and every host-driven deadline looks late to the
+guest. Production used 100 ns a block while every block paid a dispatcher
+round trip of about 265 ns. Since blocks chain inside translated code (#3863)
+a block can cost a few nanoseconds, and production uses one tick (half a
+nanosecond at the soft 2 GHz TSC): with 100 ns a block, a spinning guest's
+clock ran many times faster than the host's, and the five-second watchdogs
+of `mounted_static_x86_host_file_reads_into_fresh_maps_beside_a_vfork` and
+`mounted_static_x86_host_file_reads_beside_vfork_bounds_editor_reruns_by_intent`
+fired in a fraction of a second of host time ("timeout rounds 06").
+Blocks reached through a link word are retired blocks like any other: they
+are counted from the launch's fuel before any counter read, and a launch's
+fuel never reaches past the next fold.
 
 ## What changed in #3703
 
