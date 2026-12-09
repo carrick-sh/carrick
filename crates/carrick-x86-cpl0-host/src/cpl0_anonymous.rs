@@ -854,11 +854,6 @@ pub(super) fn broken_release_fatal(broken: BrokenRelease) -> TrapError {
     ))
 }
 
-/// Release a reclaimed child's carrier-wide state: its frame-inventory rows
-/// and COW residency (shared composition), then its CR3/alias registrations
-/// and the memslots admitted only for it. A retired MM goes through the
-/// core's two-phase release (#3061 PR 1b): the core hands back its grants,
-/// the steps here run, and their outcome settles the core's record.
 /// Whether the carrier's retained shootdown table holds an unserved request
 /// for a member running this exact address context (or the table is absent).
 fn owes_context_drain(
@@ -877,6 +872,11 @@ fn owes_context_drain(
     table.owes_context_drain(context)
 }
 
+/// Release a reclaimed child's carrier-wide state: its frame-inventory rows
+/// and COW residency (shared composition), then its CR3/alias registrations
+/// and the memslots admitted only for it. A retired MM goes through the
+/// core's two-phase release (#3061 PR 1b): the core hands back its grants,
+/// the steps here run, and their outcome settles the core's record.
 pub(super) fn release_retired_child<M: CarrierMemoryIo>(
     memory: &mut CarrierMemory<M>,
     children: &crate::carrier_cpu::CarrierChildBindings,
