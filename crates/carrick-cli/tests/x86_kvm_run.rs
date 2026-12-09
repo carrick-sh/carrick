@@ -3266,7 +3266,7 @@ fn mounted_static_x86_threads_reused_first_touch_takes_no_stage2_fault_per_page(
     let soft = using_soft_vcpu();
     let dir = tempfile::tempdir().unwrap();
     let mut observed = Vec::new();
-    for rounds in [32u64, 128] {
+    for rounds in [32u64, 64, 128] {
         let elf = dir
             .path()
             .join(format!("threads-reused-first-touch-{rounds}"));
