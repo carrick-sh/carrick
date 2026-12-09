@@ -7079,7 +7079,11 @@ fn simd_block_switches_every_xmm_and_mxcsr_and_leaves_x87_alone() {
     };
     // A guest MXCSR that differs from the host's: round up, all masked.
     const GUEST_MXCSR: u32 = 0x5f80;
-    let host_before = host_mxcsr();
+    // A host MXCSR that is neither the guest's nor the power-on default, so
+    // a gateway that reloads a stale or default value is caught.
+    let host_default = host_mxcsr();
+    let host_before = host_default | 0x40;
+    assert_ne!(host_before, host_default);
     assert_ne!(host_before, GUEST_MXCSR);
     let x87_pattern: Vec<u8> = (0u8..128).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
     {
@@ -7093,11 +7097,17 @@ fn simd_block_switches_every_xmm_and_mxcsr_and_leaves_x87_alone() {
         }
     }
     let fcw_before = cpu.context().fxsave.0[..2].to_vec();
-    step_ok(
-        &mut cpu,
-        &mut mem,
-        SoftCpuExit::Continue { next_rip: va + end },
-    );
+    // SAFETY: SSE is mandatory on x86_64; the value sets only DAZ over the
+    // thread's own MXCSR, and the default is put back before any assertion.
+    #[allow(deprecated)]
+    let (exit, host_after) = unsafe {
+        core::arch::x86_64::_mm_setcsr(host_before);
+        let exit = cpu.step_block(&mut mem);
+        let host_after = host_mxcsr();
+        core::arch::x86_64::_mm_setcsr(host_default);
+        (exit, host_after)
+    };
+    assert_eq!(exit.unwrap(), SoftCpuExit::Continue { next_rip: va + end });
     assert_eq!(
         cpu.complex_step_count(),
         1,
@@ -7119,5 +7129,5 @@ fn simd_block_switches_every_xmm_and_mxcsr_and_leaves_x87_alone() {
     assert_eq!(image[24..28], GUEST_MXCSR.to_le_bytes(), "guest MXCSR");
     assert_eq!(image[32..160], x87_pattern[..], "emulated x87 image");
     assert_eq!(image[..2], fcw_before[..]);
-    assert_eq!(host_mxcsr(), host_before, "guest MXCSR reached the host");
+    assert_eq!(host_after, host_before, "the host MXCSR did not survive");
 }
