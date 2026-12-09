@@ -1,3 +1,8 @@
+# #3855: the residency table counts its live rows per segment so chain
+# walks skip segments without the chain, and claims try the newest segment
+# first. Replacement order (publish kept rows, then retire) and its lookups'
+# answers are unchanged; the bounded work is witnessed under
+# kernel.mm.grant-publication-work.
 # #3389 (PR #3473): x86 CarrierCpu::run_loaded admits NATIVE_RUN_FAILURE_PORT
 # on maintenance_root, and Cpl0HostCustody::service_run_failure walks
 # maintenance_root to decode the NativeRunFailure report instead of refusing
