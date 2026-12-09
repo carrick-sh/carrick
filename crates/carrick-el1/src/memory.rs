@@ -182,6 +182,9 @@ fn delegated_file_mmap_sharing(
         // A window maps the file's own pages, so the mapping may
         // store now or after an `mprotect` (#1338).
         (true, MAP_SHARED) => FileMapSharing::Shared,
+        // A shared anonymous mapping is a window onto the fresh object its
+        // venue created for this call (#3176): the same shared pages.
+        (true, sharing) if sharing == MAP_SHARED | MAP_ANONYMOUS => FileMapSharing::Shared,
         _ => return None,
     };
     // MAP_POPULATE only prefaults (mmap(2)): a window page is the
@@ -540,8 +543,15 @@ pub fn decide_reservation_syscall_for_origin<
                 return ReservationDisposition::Return(-EINVAL);
             }
             let placement = mmap_placement(args);
+            // A shared anonymous object starts at the mapping's first page:
+            // mmap(2) gives it no file offset.
+            let source_offset = if flags & MAP_ANONYMOUS != 0 {
+                0
+            } else {
+                frame.arguments()[5]
+            };
             match file {
-                Some((source, sharing)) => match source.advance(frame.arguments()[5]) {
+                Some((source, sharing)) => match source.advance(source_offset) {
                     Some(source) => model.mmap_private_file(
                         placement,
                         frame.arguments()[1],
