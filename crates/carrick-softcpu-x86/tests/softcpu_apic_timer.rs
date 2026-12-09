@@ -1705,6 +1705,15 @@ fn hotpath_simd_block_swaps_guest_and_host_fp_at_every_gateway_crossing() {
 
 use carrick_softmmu::block_cache::CHAIN_QUANTUM;
 
+/// [`spinning_machine`] with every block edge on the dispatcher (#3863): for
+/// the witnesses that observe the dispatcher's own successor links, or that
+/// act between two blocks through the launch's per-block callbacks.
+fn dispatcher_spinning_machine() -> SoftMachine<ApicTestMemory> {
+    let mut machine = spinning_machine();
+    machine.cpu_mut().set_jit_chaining(false);
+    machine
+}
+
 /// `inc rcx; jmp $-3`: one block that is its own successor.
 const SPIN: [u8; 5] = [0x48, 0xff, 0xc1, 0xeb, 0xfb];
 const CHAIN_VECTOR: u8 = 0x41;
@@ -1732,7 +1741,7 @@ fn spinning_machine() -> SoftMachine<ApicTestMemory> {
 #[test]
 fn a_chained_loop_runs_its_budget_through_successor_links() {
     for links in [true, false] {
-        let mut machine = spinning_machine();
+        let mut machine = dispatcher_spinning_machine();
         machine.cpu_mut().set_chain_links(links);
         let mut followed = Vec::new();
         let launch = machine
@@ -1758,7 +1767,7 @@ fn a_chained_loop_runs_its_budget_through_successor_links() {
 /// budget. The predicate reports the kick on its fifth evaluation.
 #[test]
 fn a_host_kick_ends_a_chained_loop_at_the_next_block() {
-    let mut machine = spinning_machine();
+    let mut machine = dispatcher_spinning_machine();
     let calls = std::cell::Cell::new(0u64);
     let kicked = || {
         calls.set(calls.get() + 1);
@@ -1779,7 +1788,7 @@ fn a_host_kick_ends_a_chained_loop_at_the_next_block() {
 /// evaluation, after the seventh block; the eighth block's boundary sees it.
 #[test]
 fn an_injected_interrupt_ends_a_chained_loop_and_is_delivered_next() {
-    let mut machine = spinning_machine();
+    let mut machine = dispatcher_spinning_machine();
     let node = machine.apic_node();
     let calls = std::cell::Cell::new(0u64);
     let inject = || {
@@ -2055,9 +2064,9 @@ fn code_rewritten_after_chaining_runs_the_new_code() {
     assert_eq!(machine.cpu().translation_count(), 6);
     // The loop really was chained: nearly every entry followed a link.
     assert!(
-        machine.cpu().linked_entry_count() + 16 >= blocks,
+        machine.cpu().linked_entry_count() + machine.cpu().chained_block_count() + 16 >= blocks,
         "{} linked of {blocks}",
-        machine.cpu().linked_entry_count()
+        machine.cpu().linked_entry_count() + machine.cpu().chained_block_count()
     );
 }
 
@@ -2156,7 +2165,7 @@ fn unmapping_a_linked_target_with_invlpg_faults_at_its_va() {
     );
     assert_eq!(machine.context().gpr[reg::RCX], 51);
     assert!(
-        machine.cpu().linked_entry_count() >= 100,
+        machine.cpu().linked_entry_count() + machine.cpu().chained_block_count() >= 100,
         "expected chained loop to follow successor links before unmap, got {} linked entries",
         machine.cpu().linked_entry_count()
     );
@@ -2267,7 +2276,7 @@ fn switching_cr3_past_a_linked_target_faults_at_its_va() {
     assert_eq!(machine.context().gpr[reg::RDX], 49);
     assert_eq!(machine.context().gpr[reg::RCX], 51);
     assert!(
-        machine.cpu().linked_entry_count() >= 100,
+        machine.cpu().linked_entry_count() + machine.cpu().chained_block_count() >= 100,
         "expected chained loop to follow successor links before CR3 switch, got {} linked entries",
         machine.cpu().linked_entry_count()
     );
@@ -2544,7 +2553,7 @@ fn guest_tsc_reads_stay_monotonic_across_two_running_vcpus() {
 #[test]
 fn chained_launch_keeps_the_shared_floor_inside_the_registry_budgets() {
     let clock = shared_floor_clock();
-    let mut machine = spinning_machine();
+    let mut machine = dispatcher_spinning_machine();
     machine.set_shared_block_tsc_clock(Arc::clone(&clock));
     let mut session = machine.running();
 
@@ -2675,7 +2684,7 @@ fn counter_read_inside_a_chain_includes_the_blocks_the_chain_retired() {
 fn sibling_read_trails_a_vcpu_mid_chain_by_at_most_the_skew_budget() {
     let clock = shared_floor_clock();
     let budget = held_blocks_budget();
-    let mut runner = spinning_machine();
+    let mut runner = dispatcher_spinning_machine();
     runner.set_shared_block_tsc_clock(Arc::clone(&clock));
     let (mut reader, _, _) = setup_apic_machine(1, &spin_then_rdtsc_loop(3));
     reader.set_shared_block_tsc_clock(Arc::clone(&clock));
@@ -3175,4 +3184,299 @@ fn block_clock_throughput_report() {
         total as f64 / secs / vcpus as f64,
         secs * 1e9 * vcpus as f64 / total as f64,
     );
+}
+
+// ---- Chaining inside translated code (#3863) ----
+
+/// A hot loop runs inside translated code: one launch of the production
+/// quantum enters through the dispatcher a handful of times (the first
+/// entry, the entry that links the loop's exit to its own entry, and one per
+/// TSC fold), and every other block is reached through a link word. With
+/// in-JIT chaining off, every block is a dispatcher entry.
+#[test]
+fn a_hot_loop_chains_inside_translated_code() {
+    for jit in [true, false] {
+        let mut machine = spinning_machine();
+        machine.cpu_mut().set_jit_chaining(jit);
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
+        assert_eq!(launch.last_rip, CODE_VA);
+        assert_eq!(machine.context().gpr[reg::RCX], CHAIN_QUANTUM);
+        assert_eq!(machine.context().rip, CODE_VA);
+        let cpu = machine.cpu();
+        assert_eq!(cpu.translation_count(), 1);
+        if jit {
+            assert!(
+                cpu.dispatch_count()
+                    <= 2 + CHAIN_QUANTUM / carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS,
+                "{} dispatcher entries for {CHAIN_QUANTUM} blocks",
+                cpu.dispatch_count()
+            );
+            assert_eq!(cpu.chain_link_count(), 1);
+        } else {
+            assert_eq!(cpu.dispatch_count(), CHAIN_QUANTUM);
+            assert_eq!(cpu.chain_link_count(), 0);
+        }
+        assert_eq!(
+            cpu.dispatch_count() + cpu.chained_block_count(),
+            CHAIN_QUANTUM,
+            "every block is a dispatcher entry or a chained one"
+        );
+    }
+}
+
+/// How many blocks a warmed spinning machine runs inside translated code
+/// before its launch first looks for asynchronous work: the launch whose
+/// predicate reports a kick on its first evaluation.
+fn warmed_spinning_machine() -> (SoftMachine<ApicTestMemory>, u64) {
+    let warm = |machine: &mut SoftMachine<ApicTestMemory>| {
+        let launch = machine
+            .running()
+            .run_chain(8, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!((launch.blocks, launch.exit), (8, None));
+    };
+    let mut control = spinning_machine();
+    warm(&mut control);
+    let stride = control
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+        .unwrap()
+        .blocks;
+    assert!(
+        stride > 8 && stride < CHAIN_QUANTUM,
+        "the control launch must chain inside translated code: {stride}"
+    );
+    let mut machine = spinning_machine();
+    warm(&mut machine);
+    (machine, stride)
+}
+
+/// A kick that arrives after the dispatcher looked ends the chain at the
+/// very next edge, not at the fuel bound. The predicate raises the kick
+/// during its first evaluation, which reports the state before it: exactly
+/// the window between the dispatcher's look and the next block. The launch
+/// then runs one more block (whose edge sees the attention word) and ends.
+#[test]
+fn a_kick_after_the_look_ends_the_chain_at_the_next_edge() {
+    let (mut machine, stride) = warmed_spinning_machine();
+    let node = machine.apic_node();
+    let kicked = std::cell::Cell::new(false);
+    let kick = || {
+        let was = kicked.get();
+        if !was {
+            kicked.set(true);
+            node.kick();
+        }
+        was
+    };
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &kick, |_, _| {})
+        .unwrap();
+    assert_eq!((launch.blocks, launch.exit), (stride + 1, None));
+    assert_eq!(machine.context().gpr[reg::RCX], 8 + stride + 1);
+}
+
+/// The same window for an interrupt: a vector latched after the dispatcher
+/// looked is recognized after one more block, and the next launch delivers
+/// it. `IRR` is untouched by the chain.
+#[test]
+fn an_interrupt_latched_after_the_look_is_taken_after_one_block() {
+    let (mut machine, stride) = warmed_spinning_machine();
+    let node = machine.apic_node();
+    let injected = std::cell::Cell::new(false);
+    let inject = || {
+        if !injected.replace(true) {
+            assert!(node.inject_interrupt(CHAIN_VECTOR));
+        }
+        false
+    };
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &inject, |_, _| {})
+        .unwrap();
+    assert_eq!((launch.blocks, launch.exit), (stride + 1, None));
+    assert!(machine.context().lapic().irr_bit(CHAIN_VECTOR));
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert!(
+        matches!(launch.exit, Some(SoftMachineExit::IoOut { port: 0x81, .. })),
+        "the handler runs next: {launch:?}"
+    );
+    assert_eq!(machine.context().gpr[reg::RCX], 8 + stride + 1);
+}
+
+/// Translated code never holds more retired blocks back from the shared
+/// clock than one fold: its fuel ends at the next publication. The floor is
+/// sampled every time the launch returns to the dispatcher; it never runs
+/// ahead of the blocks retired, and never moves by more than one fold.
+#[test]
+fn translated_chains_publish_their_blocks_every_fold() {
+    let clock = shared_floor_clock();
+    let mut machine = spinning_machine();
+    machine.set_shared_block_tsc_clock(Arc::clone(&clock));
+    let mut session = machine.running();
+    let (mut floor, mut max_step, mut retired) = (0u64, 0u64, 0u64);
+    for _ in 0..3 {
+        let mut sample = || {
+            let published = published_tsc(&clock) / FLOOR_TICKS_PER_BLOCK;
+            max_step = max_step.max(published - floor);
+            floor = published;
+        };
+        let launch = session
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| sample())
+            .unwrap();
+        assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
+        retired += launch.blocks;
+        sample();
+        assert!(
+            floor <= retired,
+            "the floor ({floor}) is ahead of {retired}"
+        );
+        assert!(
+            retired - floor < carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS,
+            "{} blocks held after a launch",
+            retired - floor
+        );
+    }
+    drop(session);
+    assert!(
+        (1..=carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS).contains(&max_step),
+        "the floor moved {max_step} blocks at once"
+    );
+    assert!(machine.cpu().chained_block_count() > 3 * CHAIN_QUANTUM - 32);
+}
+
+/// A block that dies takes the links to it with it. Ring `A` (9,000
+/// five-byte blocks, `inc rdx; jmp next`) runs twice, so its second pass is
+/// chained inside translated code; then ring `B` (9,000 blocks of
+/// `inc rbx; jmp next`) is translated. Together they exceed the residency
+/// budget, so translating `B` evicts blocks of `A` whose predecessors stay
+/// resident and linked to them, and the evicted code is given back and
+/// reused. Three rounds: every block still runs exactly when the guest's
+/// control flow reaches it.
+#[test]
+fn an_evicted_block_is_unlinked_from_its_predecessors() {
+    const RING_VA: u64 = 0xffff_8000_0010_0000;
+    const BLOCKS: u64 = 9_000;
+    const ROUNDS: u64 = 3;
+    let mut code = Vec::new();
+    for _ in 0..BLOCKS {
+        code.extend_from_slice(&[0x48, 0xff, 0xc2, 0xeb, 0x00]); // inc rdx; jmp +0
+    }
+    // inc rcx; test cl, 1; jnz A: `A` runs twice a round.
+    code.extend_from_slice(&[0x48, 0xff, 0xc1, 0xf6, 0xc1, 0x01, 0x0f, 0x85]);
+    let back = -(code.len() as i32 + 4);
+    code.extend_from_slice(&back.to_le_bytes());
+    for _ in 0..BLOCKS {
+        code.extend_from_slice(&[0x48, 0xff, 0xc3, 0xeb, 0x00]); // inc rbx; jmp +0
+    }
+    // inc rsi; cmp rsi, r8; jne A; out 0x80, al
+    code.extend_from_slice(&[0x48, 0xff, 0xc6, 0x4c, 0x39, 0xc6, 0x0f, 0x85]);
+    let back = -(code.len() as i32 + 4);
+    code.extend_from_slice(&back.to_le_bytes());
+    code.extend_from_slice(&[0xe6, 0x80]);
+    let (mut machine, _, _) = setup_apic_machine(0, &SPIN);
+    for (page, chunk) in code.chunks(4096).enumerate() {
+        let frame = machine
+            .mem_mut()
+            .map_page(RING_VA + page as u64 * 4096, Perms::KERNEL_RX);
+        machine.mem_mut().write_gpa(frame.raw(), chunk);
+    }
+    let ctx = machine.context_mut();
+    ctx.rip = RING_VA;
+    for register in [reg::RCX, reg::RDX, reg::RBX, reg::RSI] {
+        ctx.gpr[register] = 0;
+    }
+    ctx.gpr[reg::R8] = ROUNDS;
+    let round = 3 * BLOCKS + 3;
+    let mut blocks = 0u64;
+    loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks <= ROUNDS * round, "the rings never left"),
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    let ctx = machine.context();
+    assert_eq!(
+        (ctx.gpr[reg::RDX], ctx.gpr[reg::RBX]),
+        (2 * ROUNDS * BLOCKS, ROUNDS * BLOCKS)
+    );
+    assert_eq!((ctx.gpr[reg::RCX], ctx.gpr[reg::RSI]), (2 * ROUNDS, ROUNDS));
+    // Every round runs `A` and its tail twice and `B` and its tail once; the
+    // last falls into `out`.
+    assert_eq!(blocks, ROUNDS * round + 1);
+    let cpu = machine.cpu();
+    assert!(
+        cpu.translation_count() > 2 * BLOCKS + 3,
+        "no block was evicted and translated again: {}",
+        cpu.translation_count()
+    );
+    assert!(
+        cpu.chained_block_count() > ROUNDS * BLOCKS / 2,
+        "the rings were not chained: {} of {blocks}",
+        cpu.chained_block_count()
+    );
+}
+
+/// A link is never made between a block that runs on native vector state
+/// and one that does not: the gateway loads and saves guest XMM once per
+/// launch, for the block it enters. `A` (`inc rcx; jmp B`) is integer-only;
+/// `B` moves RCX into XMM0. If `A` chained into `B`, the store would land in
+/// a host register the gateway never saves.
+#[test]
+fn an_integer_block_does_not_chain_into_a_vector_block() {
+    const MIX_VA: u64 = 0xffff_8000_0005_0000;
+    #[rustfmt::skip]
+    let code = [
+        // A:
+        0x48, 0xff, 0xc1,                   // inc rcx
+        0xeb, 0x00,                         // jmp B
+        // B (offset 5):
+        0x66, 0x48, 0x0f, 0x6e, 0xc1,       // movq xmm0, rcx
+        0x4c, 0x39, 0xc1,                   // cmp rcx, r8
+        0x75, 0xf1,                         // jne A
+        0xe6, 0x80,                         // out 0x80, al
+    ];
+    let (mut machine, _, _) = setup_apic_machine(0, &SPIN);
+    let frame = machine.mem_mut().map_page(MIX_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame.raw(), &code);
+    let ctx = machine.context_mut();
+    ctx.rip = MIX_VA;
+    ctx.gpr[reg::RCX] = 0;
+    ctx.gpr[reg::R8] = 0x8000_0000_0000_0123;
+    ctx.gpr[reg::RCX] = 0x8000_0000_0000_0000;
+    let mut blocks = 0u64;
+    loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks < 10_000, "the loop never left"),
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    assert_eq!(machine.context().gpr[reg::RCX], 0x8000_0000_0000_0123);
+    assert_eq!(
+        machine.context().read_xmm(0),
+        0x8000_0000_0000_0123,
+        "the last MOVQ never reached the guest's XMM0"
+    );
+    // `B -> A` is not linked either; nothing here chains.
+    assert_eq!(machine.cpu().chained_block_count(), 0);
 }
