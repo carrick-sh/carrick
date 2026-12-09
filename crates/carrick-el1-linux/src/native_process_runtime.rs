@@ -11662,13 +11662,23 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // publication removes it again.
         let vfork = child_tid.parent == ProcessForkParent::SuspendedUntilExecOrExit;
         if vfork {
-            // A fresh child already holding a loan is a broken invariant.
-            self.runtime
+            // A fresh child already holding a loan is a broken invariant:
+            // fatal, never an errno (the child is already bound).
+            let lent = self
+                .runtime
                 .graph
                 .lock()
                 .vfork_loans
-                .lend(self.key, child_key)
-                .map_err(|_| NativeFailure::Invalid)?;
+                .lend(self.key, child_key);
+            if lent.is_err() {
+                super::dispatch::invalid_completion(
+                    super::dispatch::NativeInvariant::PhysicalCustody(
+                        super::dispatch::PhysicalCustodyInvariant::NativeRunFailure(
+                            carrick_core_abi::NativeRunFailureReason::NativeInvalid,
+                        ),
+                    ),
+                );
+            }
         }
         let unrow = |runtime: &NativeProcessRuntime<'a, M, C>| {
             if vfork {
