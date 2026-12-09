@@ -131,6 +131,7 @@ pub struct SoftCpu {
     chain_next_rip: u64,
     chain_links: bool,
     linked_entries: u64,
+    cflow_resolutions: u64,
     last_exit_plain: bool,
     gateway_ready: bool,
     pub max_block_insns: usize,
@@ -349,6 +350,7 @@ impl SoftCpu {
             chain_next_rip: 0,
             chain_links: true,
             linked_entries: 0,
+            cflow_resolutions: 0,
             last_exit_plain: false,
             gateway_ready: false,
             max_block_insns: 64,
@@ -464,6 +466,21 @@ impl SoftCpu {
         self.linked_entries
     }
 
+    /// Block exits whose branch the Rust resolver evaluated
+    /// ([`crate::cflow::resolve_cflow`]): calls, returns, indirect branches,
+    /// `JRCXZ`/`LOOP*` and non-canonical destinations. A direct `JMP` or `Jcc`
+    /// resolves inside its translated block and is not counted.
+    #[must_use]
+    pub fn cflow_resolution_count(&self) -> u64 {
+        self.cflow_resolutions
+    }
+
+    /// Instructions that left translated code for the complex-step helper.
+    #[must_use]
+    pub fn complex_step_count(&self) -> u64 {
+        self.ctx.complex_step_count()
+    }
+
     /// Follow successor links on block entry (the default), or look every
     /// block up by key. Either way each entry validates the block it found.
     pub fn set_chain_links(&mut self, enabled: bool) {
@@ -504,6 +521,7 @@ impl SoftCpu {
             ctx: &mut self.ctx,
             cpuid: &*self.cpuid,
             last_exit_plain: &mut self.last_exit_plain,
+            cflow_resolutions: &mut self.cflow_resolutions,
         }
     }
 
@@ -749,6 +767,7 @@ impl SoftCpu {
             ctx: &mut self.ctx,
             cpuid: &*self.cpuid,
             last_exit_plain: &mut self.last_exit_plain,
+            cflow_resolutions: &mut self.cflow_resolutions,
         }
         .execute_block_at(&block.plan, prepared, mem, block.entry)?;
         if had_sti_shadow {
@@ -805,6 +824,7 @@ struct Engine<'a> {
     ctx: &'a mut SoftCpuContext,
     cpuid: &'a dyn CpuidAuthority,
     last_exit_plain: &'a mut bool,
+    cflow_resolutions: &'a mut u64,
 }
 
 impl Engine<'_> {
@@ -877,6 +897,7 @@ impl Engine<'_> {
             }
             EXIT_REASON_CFLOW => match &planned.exit {
                 BlockExit::ControlFlow { va, kind, raw, .. } => {
+                    *self.cflow_resolutions += 1;
                     match resolve_cflow(raw, *va, *kind, self.ctx, mem) {
                         Ok(target) => {
                             *self.last_exit_plain = true;

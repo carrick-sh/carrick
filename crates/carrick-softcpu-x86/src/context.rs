@@ -498,6 +498,8 @@ pub struct SoftCpuContext {
     avx_leaves: HashMap<Vec<u8>, crate::avx::Leaf>,
     host_fxsave: FxsaveArea,
     helper_resume: u64,
+    /// Instructions the complex-step helper ran for this CPU.
+    complex_steps: u64,
     virt_rsp_spill: u64,
     /// Non-zero when the active translated block may touch host XMM/x87/MXCSR
     /// registers; `0` lets the gateway skip `FXSAVE`/`FXRSTOR`/`MOVDQU` on
@@ -695,6 +697,7 @@ impl SoftCpuContext {
             avx_leaves: HashMap::new(),
             host_fxsave: FxsaveArea::default(),
             helper_resume: 0,
+            complex_steps: 0,
             virt_rsp_spill: 0,
             block_uses_simd: 1,
             x87_code_selector: 0,
@@ -1160,6 +1163,12 @@ impl SoftCpuContext {
             first_is_legacy_xmm,
             uses_native_simd,
         })
+    }
+
+    /// Instructions that left translated code for the complex-step helper.
+    #[must_use]
+    pub const fn complex_step_count(&self) -> u64 {
+        self.complex_steps
     }
 
     pub(crate) fn reset_bounce(&mut self) {
@@ -1632,6 +1641,7 @@ fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
 /// Execute a complex body instruction (`div`/`idiv`, string ops, `push`/`pop`, etc.).
 #[unsafe(no_mangle)]
 extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64) -> u64 {
+    ctx.complex_steps = ctx.complex_steps.wrapping_add(1);
     let active = if ctx.active_block_insns_ptr.is_null() {
         &[][..]
     } else {
