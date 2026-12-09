@@ -585,3 +585,21 @@ fn a_carrier_without_a_slot_table_registers_past_any_hardware_table() {
     assert_eq!(slots.first(), Some(&0));
     assert_eq!(slots.last(), Some(&(pages as u32 - 1)));
 }
+
+/// #3751: the lazily minted id namespace answers as the enumerated one did:
+/// lowest free id first, nothing past the limit, a released id reused.
+#[test]
+fn slot_ids_hand_out_the_lowest_free_id_and_stop_at_the_limit() {
+    let mut ids = SlotIds::new(2);
+    assert_eq!((ids.first(), ids.len()), (Some(0), 2));
+    ids.remove(0);
+    assert_eq!((ids.first(), ids.len()), (Some(1), 1));
+    ids.remove(1);
+    assert_eq!((ids.first(), ids.len()), (None, 0));
+    ids.insert(0);
+    assert_eq!((ids.first(), ids.len()), (Some(0), 1));
+    ids.remove(0);
+    assert_eq!((ids.first(), ids.len()), (None, 0));
+    let whole = SlotIds::new(u32::MAX);
+    assert_eq!((whole.first(), whole.len()), (Some(0), u32::MAX as usize));
+}
