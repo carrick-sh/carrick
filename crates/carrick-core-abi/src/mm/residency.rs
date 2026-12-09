@@ -117,7 +117,7 @@ pub struct FrameGrantResidencyRecord {
 impl FrameGrantResidencyRecord {
     pub const COMMITTED_OFFSET: usize = core::mem::offset_of!(Self, committed);
     pub const TRANSFER_PINS_OFFSET: usize = core::mem::offset_of!(Self, transfer_pins);
-    /// The record's word of its segment's [`SegmentIndex`] chain counters.
+    /// The record's word of its segment's chain-counter index (see the `index` field).
     pub const INDEX_OFFSET: usize = core::mem::offset_of!(Self, index);
     /// The record's word of its segment's per-class live-row counts.
     pub const CLASS_ROWS_OFFSET: usize = core::mem::offset_of!(Self, class_rows);
