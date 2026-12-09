@@ -1854,6 +1854,112 @@ fn a_chained_loop_stops_at_its_budget_and_then_takes_the_timer() {
     assert_eq!(machine.context().gpr[reg::RCX], CHAIN_QUANTUM);
 }
 
+/// #3828: a request the CPU cannot take yet does not end a chained loop.
+/// With `IF` clear, a vector held in `IRR` is not recognizable until an
+/// instruction sets `IF`, and every such instruction ends its block; so the
+/// launch runs its whole budget. Before the fix each such launch ran one
+/// block: a soft CPL0 path running with `IF` clear behind a pending request
+/// paid a launch per block, which put a due SIGALRM tens of ms late.
+///
+/// The deadline-notice bound holds across it: a timer due at the third
+/// block fires at the next launch's start, one budget later, and the held
+/// vector and the timer are both delivered once `IF` is set.
+#[test]
+fn a_request_held_back_by_if_does_not_end_a_chained_loop() {
+    let mut machine = spinning_machine();
+    let clock = Arc::new(ManualTscClock::new(1_000));
+    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_softcpu_x86::TscClock>);
+    let ctx = machine.context_mut();
+    ctx.lapic_mmio_write(
+        LAPIC_LVT_TIMER_OFFSET,
+        &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
+    );
+    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+        &GuestCpuidView::default()
+            .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
+    );
+    ctx.write_msr(MSR_IA32_TSC_DEADLINE, 5_000, caps).unwrap();
+    ctx.rflags &= !(1 << 9);
+    assert!(machine.apic_node().inject_interrupt(CHAIN_VECTOR));
+    let calls = std::cell::Cell::new(0u64);
+    let advance = || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 3 {
+            clock.set(6_000);
+        }
+        calls.get() > 4 * CHAIN_QUANTUM
+    };
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &advance, |_, _| {})
+        .unwrap();
+    assert_eq!(
+        (launch.blocks, launch.exit),
+        (CHAIN_QUANTUM, None),
+        "a request held back by IF=0 ended the chain"
+    );
+    assert!(machine.context().lapic().irr_bit(CHAIN_VECTOR));
+    assert_eq!(machine.context().lapic().timer_fire_count(), 0);
+
+    // The next launch notices the deadline at its start and, with IF still
+    // clear, runs its budget again with both requests held.
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
+    assert_eq!(machine.context().lapic().timer_fire_count(), 1);
+    assert!(machine.context().lapic().irr_bit(0xef));
+    assert_eq!(machine.context().gpr[reg::RCX], 2 * CHAIN_QUANTUM);
+
+    // Setting IF makes them recognizable: the next launch delivers the timer
+    // (the higher vector) before running a block.
+    machine.context_mut().rflags |= 1 << 9;
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert!(
+        matches!(launch.exit, Some(SoftMachineExit::IoOut { port: 0x81, .. })),
+        "the timer handler runs once IF is set: {launch:?}"
+    );
+    assert_eq!(machine.context().gpr[reg::RCX], 2 * CHAIN_QUANTUM);
+}
+
+/// #3828: a request that `PPR` holds back does not end a chained loop, with
+/// `IF` set. `TPR = 0xf0` masks `CHAIN_VECTOR` (`0x41`). Lowering `TPR`
+/// makes it recognizable, and the next launch delivers it.
+#[test]
+fn a_request_held_back_by_tpr_does_not_end_a_chained_loop() {
+    let mut machine = spinning_machine();
+    machine
+        .context_mut()
+        .lapic_mmio_write(LAPIC_TPR_OFFSET, &0xf0u32.to_le_bytes());
+    assert!(machine.apic_node().inject_interrupt(CHAIN_VECTOR));
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!(
+        (launch.blocks, launch.exit),
+        (CHAIN_QUANTUM, None),
+        "a request held back by PPR ended the chain"
+    );
+    assert!(machine.context().lapic().irr_bit(CHAIN_VECTOR));
+    machine
+        .context_mut()
+        .lapic_mmio_write(LAPIC_TPR_OFFSET, &0u32.to_le_bytes());
+    let launch = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert!(
+        matches!(launch.exit, Some(SoftMachineExit::IoOut { port: 0x81, .. })),
+        "the handler runs once TPR is lowered: {launch:?}"
+    );
+    assert_eq!(machine.context().gpr[reg::RCX], CHAIN_QUANTUM);
+}
+
 /// Negative witness for "only plain control flow is followed": a block that
 /// ends in a sensitive instruction (`cli`) ends its launch, so whatever the
 /// instruction changed is polled before the next block. `inc rcx; cli` is
