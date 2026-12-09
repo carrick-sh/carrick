@@ -297,6 +297,20 @@ impl CarrierSeat for SoftA64Seat {
         false
     }
 
+    /// With a zone, EL1's scheduler on the zone's slot holds the root's
+    /// records: the root's activation is a zone record, never a host queue
+    /// row. Naming the slot sends the pool's runnable probe there
+    /// (`probe_zone_runnable`), as an HVF executor's does. Without it the
+    /// worker waited on the host queue for a row that never comes, and
+    /// every zoned soft run hung before its first entry (run 48257669292:
+    /// receipts `Created`, `AuditPassed` only; zero exits).
+    fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
+        self.carrier
+            .as_ref()
+            .and_then(|carrier| carrier.zone.as_ref())
+            .map(SoftZone::slot)
+    }
+
     fn arm_idle_kick(&mut self, _kick: &SoftA64Kick) -> Result<ArmedKick<SoftA64Cpu>, TrapError> {
         Err(TrapError::Hypervisor(
             "the soft A64 seat has no idle peer to arm".into(),
