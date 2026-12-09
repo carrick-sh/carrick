@@ -6804,14 +6804,29 @@ fn chained_direct_branch_loop_never_reaches_the_resolver() {
 fn branches_that_need_the_resolver_still_reach_it() {
     // jrcxz reads RCX, loop writes it, call and ret touch the stack, and an
     // indirect jump reads a register: one resolution each.
+    // ZF is set throughout: loope takes its branch on it, loopne does not.
     for (snippet, rcx, want_off, want_rcx) in [
         (&[0xe3, 0x35][..], 0u64, 2 + 0x35u64, 0u64),
         (&[0xe3, 0x35][..], 0x1_0000_0000, 2, 0x1_0000_0000),
         (&[0xe2, 0x35][..], 2, 2 + 0x35, 1),
         (&[0xe2, 0x35][..], 1, 2, 0),
+        (
+            &[0xe1, 0x35][..],
+            0x8000_0000_0000_0002,
+            2 + 0x35,
+            0x8000_0000_0000_0001,
+        ),
+        (&[0xe1, 0x35][..], 1, 2, 0),
+        (
+            &[0xe0, 0x35][..],
+            0x8000_0000_0000_0002,
+            2,
+            0x8000_0000_0000_0001,
+        ),
     ] {
         let (mut cpu, mut mem, va) = setup_snippet(snippet);
         cpu.context_mut().gpr[reg::RCX] = rcx;
+        cpu.context_mut().rflags = 2 | 0x40;
         step_ok(
             &mut cpu,
             &mut mem,
@@ -6856,18 +6871,21 @@ fn direct_branch_to_a_non_canonical_target_faults_through_the_resolver() {
     // The last user page: a short branch from its end leaves the canonical
     // lower half. `#GP(0)` names the branch and nothing moves.
     let page = 0x0000_7fff_ffff_f000u64;
-    for (bytes, flags) in [
-        (&[0xeb, 0x7f][..], 2u64),        // jmp
-        (&[0x74, 0x7f][..], 2 | 0x40u64), // je, taken
+    for (offset, bytes, flags, bad_destination) in [
+        (0xff0u64, &[0xeb, 0x7f][..], 2u64, 0x0000_8000_0000_0071u64), // jmp
+        (0xff0, &[0x74, 0x7f][..], 2 | 0x40, 0x0000_8000_0000_0071),   // je, taken
+        // jne, not taken: the fall-through is the first non-canonical address.
+        (0xffe, &[0x75, 0xf0][..], 2 | 0x40, 0x0000_8000_0000_0000),
     ] {
-        let va = page + 0xff0;
+        let va = page + offset;
         let mut mem = TestSoftMmuMemory::new();
         mem.map_range(page, 4096, PagePerms::USER_RX);
         mem.write_direct(va, bytes);
         let mut cpu = SoftCpu::new(mem.extents()).expect("SoftCpu");
         cpu.context_mut().rip = va;
         cpu.context_mut().rflags = flags;
-        assert_eq!(va + 2 + 0x7f, 0x0000_8000_0000_0071);
+        let taken = (va + 2).wrapping_add(i64::from(bytes[1] as i8) as u64);
+        assert!(bad_destination == taken || bad_destination == va + 2);
         step_ok(&mut cpu, &mut mem, gp(va));
         assert_eq!(cpu.context().rip, va);
         assert_eq!(cpu.cflow_resolution_count(), 1);
