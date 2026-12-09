@@ -2549,10 +2549,7 @@ fn service_native_exec_adopt(
                 physical,
             ) {
                 Ok(commit) => {
-                    custody
-                        .native_borrowed_execs
-                        .lock()
-                        .push((commit.lender(), commit.successor()));
+                    custody.native_borrowed_execs.lock().adopt((), commit);
                     request.accept();
                     Ok([METADATA_GRANT_SUCCESS, 0, 0, 0])
                 }
@@ -2684,19 +2681,16 @@ fn service_native_exec_settle(
         // #3799 step 7: a borrowed exec settles with nothing to release.
         // Only the exact lender and successor its adoption recorded do.
         let mut borrowed = custody.native_borrowed_execs.lock();
-        let Some(index) = borrowed
-            .iter()
-            .position(|row| *row == (predecessor, successor))
-        else {
+        if !borrowed.owes(&(), predecessor, successor) {
             return denied;
-        };
+        }
         if custody
             .route_native_exec_settlement(predecessor, successor, effects)
             .is_none()
         {
             return denied;
         }
-        borrowed.swap_remove(index);
+        let _spent = borrowed.settle(&(), predecessor, successor);
         return [METADATA_GRANT_SUCCESS, 0, 0, 0];
     };
     if custody

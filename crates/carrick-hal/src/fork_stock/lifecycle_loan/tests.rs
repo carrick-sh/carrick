@@ -892,3 +892,110 @@ fn two_sibling_threads_vfork_children_both_exec() {
         Some(mm(LENDER_MM))
     );
 }
+
+// --- Step 7: the carrier's own view of a borrowed exec ---
+
+/// A borrower's execution whose entry task key is the borrowing child's
+/// task id: the low half of [`child`]'s wire word.
+fn borrowing_task(borrower: GrantExecution) -> GrantExecution {
+    let mut binding = borrower.binding;
+    binding.task = carrick_el1_abi::EntryTaskKey::from_raw(0x7fff_fff1);
+    GrantExecution::new(borrower.cpu, binding, borrower.context)
+}
+
+/// The carrier picks an exec's borrowed form from its own loan record: only
+/// the borrowing task, stopped on the lender's exact context, has one.
+#[test]
+fn only_the_borrowing_task_on_the_lenders_context_has_a_lifecycle_loan() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let on = borrowing_task(borrower);
+    assert_eq!(stock.lifecycle_loan_of(on), None, "nothing lent yet");
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let before = stock.counters();
+    assert_eq!(stock.lifecycle_loan_of(on), Some((grant.id, child())));
+    for (why, other) in [
+        ("the lender's own task", lender),
+        ("another task on the lender's MM", borrower),
+        ("another root incarnation", reincarnated(on)),
+        ("another root", rerooted(on)),
+        ("an unissued binding", unbound(on)),
+        ("a binding issued for another MM", misbound(on)),
+        ("another MM", foreign()),
+    ] {
+        assert_eq!(stock.lifecycle_loan_of(other), None, "{why}");
+    }
+    assert_eq!(stock.lent_lifecycles(), 1, "a lookup spends nothing");
+    assert_eq!(stock.counters(), before);
+    // A returned loan is no longer anyone's.
+    stock
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .unwrap();
+    assert_eq!(stock.lifecycle_loan_of(on), None);
+}
+
+/// Two live loans naming one task on one context are a broken invariant:
+/// the lookup answers neither, so the exec takes the owner's form and is
+/// refused instead of spending a guessed loan.
+#[test]
+fn two_loans_naming_one_task_answer_no_lifecycle_loan() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let on = borrowing_task(borrower);
+    let first = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    assert_eq!(stock.lifecycle_loan_of(on), Some((first.id, child())));
+    // Same task id, another serial.
+    stock
+        .lend_lifecycle(lender, other_child(), |_| true)
+        .unwrap();
+    assert_eq!(stock.lifecycle_loan_of(on), None);
+    assert_eq!(stock.lent_lifecycles(), 2);
+}
+
+/// The shared settlement ledger spends a borrowed exec once, and only for
+/// the exact adoption key, lender and successor its commit recorded.
+#[test]
+fn a_borrowed_exec_settles_once_for_its_exact_key_lender_and_successor() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let ExecCommit::Borrowed(commit) = borrowed_exec(&mut stock, grant.id, borrower).unwrap()
+    else {
+        panic!("a borrowed exec replaced its lender");
+    };
+    // Asymmetric high-bit keys: a truncated compare would confuse them.
+    const KEY: u64 = 0x8000_0000_0000_0007;
+    const OTHER_KEY: u64 = 0x0000_0000_0000_0007;
+    let mut owed = BorrowedExecSettlements::<u64, ()>::default();
+    assert!(owed.is_empty());
+    owed.adopt(KEY, commit);
+    for (why, key, from, to) in [
+        (
+            "another adoption",
+            OTHER_KEY,
+            mm(LENDER_MM),
+            mm(SUCCESSOR_MM),
+        ),
+        ("another lender", KEY, mm(SUCCESSOR_MM), mm(SUCCESSOR_MM)),
+        ("another successor", KEY, mm(LENDER_MM), mm(LENDER_MM)),
+        (
+            "lender and successor swapped",
+            KEY,
+            mm(SUCCESSOR_MM),
+            mm(LENDER_MM),
+        ),
+    ] {
+        assert!(!owed.owes(&key, from, to), "{why}");
+        assert_eq!(owed.settle(&key, from, to), None, "{why}");
+        assert_eq!(owed.len(), 1, "{why}: a refusal leaves the row");
+    }
+    assert!(owed.owes(&KEY, mm(LENDER_MM), mm(SUCCESSOR_MM)));
+    assert_eq!(owed.len(), 1, "owes only reads");
+    assert_eq!(
+        owed.settle(&KEY, mm(LENDER_MM), mm(SUCCESSOR_MM)),
+        Some(commit)
+    );
+    assert!(owed.is_empty());
+    assert_eq!(
+        owed.settle(&KEY, mm(LENDER_MM), mm(SUCCESSOR_MM)),
+        None,
+        "spent once"
+    );
+}

@@ -250,13 +250,13 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         &self,
         execution: GrantExecution,
     ) -> Option<(LifecycleLoanId, VforkBorrower)> {
-        let on = bound_mm(execution)?;
+        // An execution whose binding is unissued or names another MM has
+        // no loan, whatever its context says.
+        bound_mm(execution)?;
         let task = execution.binding.task.raw();
         let mut found = self.lent_lifecycles.iter().filter(|(_, lent)| {
             let wire = lent.borrower.wire();
-            lent.lender_key == on
-                && lent.lender == execution.context
-                && (wire >> 32 == task || wire & 0xffff_ffff == task)
+            lent.lender == execution.context && (wire >> 32 == task || wire & 0xffff_ffff == task)
         });
         let (id, lent) = found.next()?;
         found.next().is_none().then_some((*id, lent.borrower))
@@ -416,6 +416,75 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             successor: successor_mm,
             successor_tag,
         }))
+    }
+}
+
+/// Adopted execs of borrowing vfork children that still await the ring's
+/// settlement (#3799 step 7), shared by every carrier. A borrowed commit
+/// owes no predecessor release: its settlement only spends its row here,
+/// once, and only for the exact adoption key, lender and successor the
+/// commit recorded. `K` is whatever else the carrier authenticates a
+/// settlement by (x86: its exec adoption receipt; a carrier with nothing
+/// more uses `()`). A row is built only from a [`BorrowedExecCommit`], which
+/// only the stock's own commit issues.
+#[derive(Debug)]
+pub struct BorrowedExecSettlements<K, T> {
+    rows: Vec<(K, super::BorrowedExecCommit<T>)>,
+}
+
+impl<K, T> Default for BorrowedExecSettlements<K, T> {
+    fn default() -> Self {
+        Self { rows: Vec::new() }
+    }
+}
+
+impl<K: PartialEq, T: Copy> BorrowedExecSettlements<K, T> {
+    /// Record a committed borrowed exec under its adoption `key`.
+    pub fn adopt(&mut self, key: K, commit: super::BorrowedExecCommit<T>) {
+        self.rows.push((key, commit));
+    }
+
+    fn position(
+        &self,
+        key: &K,
+        lender: carrick_el1_abi::ReservationMm,
+        successor: carrick_el1_abi::ReservationMm,
+    ) -> Option<usize> {
+        self.rows.iter().position(|(adopted, commit)| {
+            adopted == key && commit.lender() == lender && commit.successor() == successor
+        })
+    }
+
+    /// Whether exactly this settlement is owed. Reads only.
+    pub fn owes(
+        &self,
+        key: &K,
+        lender: carrick_el1_abi::ReservationMm,
+        successor: carrick_el1_abi::ReservationMm,
+    ) -> bool {
+        self.position(key, lender, successor).is_some()
+    }
+
+    /// Spend the settlement of the borrowed exec adopted under `key` from
+    /// `lender` to `successor`. Anything else answers `None` and leaves
+    /// every row as it was.
+    pub fn settle(
+        &mut self,
+        key: &K,
+        lender: carrick_el1_abi::ReservationMm,
+        successor: carrick_el1_abi::ReservationMm,
+    ) -> Option<super::BorrowedExecCommit<T>> {
+        let index = self.position(key, lender, successor)?;
+        Some(self.rows.swap_remove(index).1)
+    }
+
+    /// Borrowed execs still awaiting settlement.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
     }
 }
 
