@@ -53,6 +53,12 @@ pub fn decode_x86_64(native: u64, mut args: [u64; 6], stack: u64) -> CanonicalCa
         args[4] = 0;
         args[5] = 0;
         crate::crossing::nr::EPOLL_PWAIT.raw()
+    } else if native == 257 {
+        // x86_64 openat(2) keeps canonical argument slots, but O_DIRECTORY/O_DIRECT
+        // and O_NOFOLLOW/O_LARGEFILE sit at swapped bit positions relative to
+        // asm-generic; translate them just as legacy open(2) does.
+        args[2] = carrick_syscall_abi::syscall_x86_64::translate_x86_open_flags(args[2]);
+        crate::crossing::nr::OPENAT.raw()
     } else {
         carrick_syscall_abi::syscall_x86_64::canonical_x86_64(carrick_syscall_abi::NativeNr(native))
             .map_or(u64::MAX, carrick_syscall_abi::CanonicalNr::raw)
@@ -149,6 +155,31 @@ mod decode_tests {
         assert_eq!(call.canonical, crate::crossing::nr::EPOLL_PWAIT);
         assert_eq!(call.args, [7, 0x1000, 3, u64::MAX, 0, 0]);
         assert_eq!(call.native.raw(), 232);
+    }
+
+    #[test]
+    fn x86_openat_translates_open_flags_to_canonical() {
+        const X86_O_DIRECTORY: u64 = 0x10000;
+        const X86_O_NOFOLLOW: u64 = 0x20000;
+        let call = decode_x86_64(
+            257,
+            [
+                carrick_syscall_abi::LINUX_AT_FDCWD,
+                0x1000,
+                X86_O_DIRECTORY | X86_O_NOFOLLOW | carrick_abi::LINUX_O_CLOEXEC,
+                0,
+                0,
+                0,
+            ],
+            0x8000,
+        );
+        assert_eq!(call.canonical, crate::crossing::nr::OPENAT);
+        assert_eq!(
+            call.args[2],
+            carrick_abi::LINUX_O_DIRECTORY
+                | carrick_abi::LINUX_O_NOFOLLOW
+                | carrick_abi::LINUX_O_CLOEXEC
+        );
     }
 
     #[test]

@@ -42,7 +42,7 @@ const IOVEC_BYTES: usize = 16;
 mod socket;
 pub use socket::{
     NetTransfer, NetTransferStep, SocketCall, is_net_transfer, net_caller, net_transfer_record,
-    net_transfer_step, stamp_net_caller,
+    net_transfer_step, stamp_net_caller, validate_socket_create, validate_socket_tuple,
 };
 const PAGE_BYTES: u64 = 4096;
 
