@@ -2225,10 +2225,17 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
     #[inline(never)]
     fn finish_exec_successor(
         &self,
-        predecessor: AddressContext<RootGpa>,
+        predecessor: super::native_process_runtime::NativeExecPredecessor,
         successor: AddressContext<RootGpa>,
         effects: carrick_el1_abi::ExecCommitEffects,
     ) -> Result<(), NativeProcessError> {
+        // #3799 step 7: a borrowed predecessor is the lender's MM. This CPU
+        // only leaves it: no close, no ASID invalidation, no retirement.
+        let borrowed = matches!(
+            predecessor,
+            super::native_process_runtime::NativeExecPredecessor::Borrowed(_)
+        );
+        let predecessor = predecessor.address();
         let predecessor_mm = ReservationMm::new(predecessor.mm.raw().get()).ok_or(
             NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::ExecPredecessorMm),
         )?;
@@ -2248,7 +2255,9 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
             .ok_or(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::ExecPredecessorGrant,
             ))?;
-        self.zone.spaces.close(predecessor_index);
+        if !borrowed {
+            self.zone.spaces.close(predecessor_index);
+        }
 
         #[cfg(all(target_os = "none", target_arch = "aarch64"))]
         {
@@ -2275,20 +2284,24 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
                 successor_grant.ttbr0,
                 successor_grant.ttbr1,
             );
-            crate::sched::ThreadCpu::invalidate_asid(
-                &mut crate::sched::HardwareCpu,
-                predecessor_grant.ttbr0,
-            );
+            if !borrowed {
+                crate::sched::ThreadCpu::invalidate_asid(
+                    &mut crate::sched::HardwareCpu,
+                    predecessor_grant.ttbr0,
+                );
+            }
         }
         #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
         let _ = (successor_grant, predecessor_grant);
 
-        RETIRED_SPACES.push(super::retired_spaces::RetiredSpace {
-            carrier: self.carrier,
-            zone: core::ptr::from_ref(self.zone).addr(),
-            roots: core::ptr::from_ref(self.roots).addr(),
-            mm: predecessor_mm,
-        });
+        if !borrowed {
+            RETIRED_SPACES.push(super::retired_spaces::RetiredSpace {
+                carrier: self.carrier,
+                zone: core::ptr::from_ref(self.zone).addr(),
+                roots: core::ptr::from_ref(self.roots).addr(),
+                mm: predecessor_mm,
+            });
+        }
         {
             let owner = self.portal().map_err(|_| {
                 NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::ExecPortal)
@@ -2978,6 +2991,100 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         prepared.address
     }
 
+    fn lend_vfork_lifecycle(
+        &mut self,
+        lender: &Mm,
+        borrower: carrick_el1_abi::VforkBorrower,
+    ) -> Result<
+        (
+            super::native_process_runtime::LentVforkLifecycle,
+            NativeLifecycleResources<'a>,
+        ),
+        NativeProcessError,
+    > {
+        use super::native_process_runtime::LentVforkLifecycle;
+        let _ = lender;
+        let parent_page = self.task.lifecycle_refs().map(|(page, _)| page);
+        #[cfg(all(not(target_os = "none"), any(test, feature = "host-test")))]
+        let parent_page = parent_page.or_else(|| {
+            let address = self.task.metadata.lifecycle_page.load(Ordering::Acquire);
+            // SAFETY: every host fixture owns and retains this live page for
+            // the service call; zero denotes an unbound task.
+            (address != 0).then(|| unsafe { &*(address as *const ThreadLifecyclePage) })
+        });
+        let parent_page = parent_page.ok_or(NativeProcessError::Stale)?;
+        let mut exchange = carrick_el1_abi::VforkLifecycleExchange::lend(borrower);
+        let crossed = self
+            .crossing
+            .cross_fork_stock(&raw mut exchange as u64, u64::from(self.worker()));
+        let loan = match LentVforkLifecycle::from_answer(borrower, &exchange) {
+            Some(Ok(loan)) => {
+                crossed?;
+                loan
+            }
+            // No record or window to lend is the fork-stock capacity limit.
+            Some(Err(_)) => return Err(NativeProcessError::Exhausted),
+            None => {
+                crossed?;
+                return Err(NativeProcessError::Stale);
+            }
+        };
+        let lifecycle = loan.lifecycle();
+        // The carrier never lends a record a live MM uses: a custody fault.
+        if lifecycle.page.raw() == self.task.metadata.lifecycle_page.load(Ordering::Acquire) {
+            super::dispatch::invalid_completion(super::dispatch::NativeInvariant::PhysicalCustody(
+                super::dispatch::PhysicalCustodyInvariant::VforkLoanMismatch,
+            ));
+        }
+        // SAFETY: the carrier lent this zeroed record and control window
+        // exclusively to this clone; both are mapped in every root.
+        let reset = unsafe {
+            ThreadLifecyclePage::initialize_fork_child_at(
+                lifecycle.page.raw() as *mut ThreadLifecyclePage,
+                parent_page,
+            );
+            let controls = lifecycle.controls.raw() as *const ThreadControlSlot;
+            (0..=carrick_el1_abi::THREAD_POOL_ENTRIES).all(|index| {
+                (&*controls.add(index))
+                    .reset_for_host_birth(carrick_el1_abi::BlockedMask(0))
+                    .is_ok()
+            })
+        };
+        if !reset {
+            let _ = self.return_vfork_lifecycle(loan);
+            return Err(NativeProcessError::Stale);
+        }
+        // SAFETY: as above; the record outlives the loan the runtime holds.
+        let resources = unsafe {
+            NativeLifecycleResources {
+                page: &*(lifecycle.page.raw() as *const ThreadLifecyclePage),
+                controls: core::slice::from_raw_parts(
+                    lifecycle.controls.raw() as *const ThreadControlSlot,
+                    carrick_el1_abi::THREAD_POOL_ENTRIES + 1,
+                ),
+            }
+        };
+        Ok((loan, resources))
+    }
+    fn return_vfork_lifecycle(
+        &mut self,
+        loan: super::native_process_runtime::LentVforkLifecycle,
+    ) -> Result<
+        (),
+        (
+            NativeProcessError,
+            super::native_process_runtime::LentVforkLifecycle,
+        ),
+    > {
+        let mut exchange = loan.return_request();
+        let crossed = self
+            .crossing
+            .cross_fork_stock(&raw mut exchange as u64, u64::from(self.worker()));
+        match loan.returned(&exchange) {
+            Ok(()) => Ok(()),
+            Err((_, loan)) => Err((crossed.err().unwrap_or(NativeProcessError::Stale), loan)),
+        }
+    }
     fn prepared_context(&self, prepared: &Self::PreparedMm) -> AddressContext<RootGpa> {
         prepared.address
     }

@@ -4487,6 +4487,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         resources.execution_generation = next_generation;
         resources.mm = successor.mm.clone();
         resources.address = successor.address;
+        // #3799 step 7: the carrier's adoption moved a borrower's record to
+        // its own successor MM. The row now owns that MM like a fork child.
+        drop(resources.vfork_lifecycle.take());
         resources.interrupted_child_waits.clear();
         resources.pending_signal_deliveries.clear();
         let mut effects = ExecCommitEffects::DELIVERIES_CLEARED;
@@ -4925,7 +4928,20 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let _ = self.release_service_claim(pending.claim);
             return Ok(self.exec_past_no_return());
         }
-        let predecessor = self.caller_address;
+        // #3799 step 7: a borrower's predecessor is its lender's MM, typed
+        // so no venue can close or retire it.
+        let borrowed = self
+            .runtime
+            .graph
+            .lock()
+            .owner
+            .task(self.key)
+            .is_ok_and(|row| row.native().resources().vfork_lifecycle.is_some());
+        let predecessor = if borrowed {
+            NativeExecPredecessor::Borrowed(self.caller_address)
+        } else {
+            NativeExecPredecessor::Owned(self.caller_address)
+        };
         let successor_address = successor.address;
         let (table_custody, releases) = carrick_fd_core::exec::commit(prepared_fds);
         drop(releases);
