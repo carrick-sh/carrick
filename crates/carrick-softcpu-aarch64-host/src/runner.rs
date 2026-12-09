@@ -2472,7 +2472,6 @@ fn default_signal_death(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments, reason = "one finished run's whole record")]
 pub fn finish_single_process_summary<X>(
     engine: &SoftAarch64Engine<X>,
