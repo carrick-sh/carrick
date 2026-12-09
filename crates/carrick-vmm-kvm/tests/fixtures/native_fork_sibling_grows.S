@@ -64,11 +64,20 @@ sibling:
     mov region(%rip), %rax
     add $4194304, %rax
     movq $0x62, (%rax)
+#ifdef SIBLING_SYSCALL_TRAP
+    /* Forwarded syscall (SyscallTrap) that never calls MmPortal::begin. */
+    mov $1, %edi
+    lea marker(%rip), %rsi
+    mov $1, %edx
+    mov $1, %eax
+    syscall
+#else
     lea entropy(%rip), %rdi
     mov $8, %esi
     xor %edx, %edx
     mov $318, %eax
     syscall
+#endif
     mov $60, %eax
     xor %edi, %edi
     syscall

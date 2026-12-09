@@ -3541,6 +3541,320 @@ fn owner_fork_refuses_unmoved_outgrown_tables_without_busy() {
     unpublished.abort(&portal, &words, 0).unwrap();
 }
 
+/// #3836 (ARM): a sibling's `TransferContinuation` (`MmPortal::begin` +
+/// `select`) selects a backing window *before* the fork's census, and
+/// production `serve_grant` applies that grant *after* the fork's census
+/// (adding a new leaf to the parent's page tables). Because `grant_target`
+/// advances `operation_sequence` on an authenticated grant, `run_owner_fork_prepare`
+/// sees a moved parent and converts `ForkError::Outgrown` into
+/// `MmError::RebaseOutgrewLoan` ("not now") instead of `MmError::NoMemory`
+/// (`ENOMEM`). Also covers three concurrency & negative boundaries:
+/// 1. An unauthenticated (stale `mapping_incarnation`) grant refuses with
+///    `DescriptorRefusal::StaleRoot` and leaves `operation_sequence` unchanged.
+/// 2. A concurrent sibling fault selected before the first grant's sequence
+///    advance still authenticates and applies cleanly without being starved
+///    or reordered.
+/// 3. During `fork_pending`, an unauthorized grant (`fork_sequence: None`)
+///    still refuses with `DescriptorRefusal::StaleRoot` without moving
+///    `operation_sequence`, while a fork-authorized grant is accepted (never
+///    refused with `MmError::Busy`).
+#[test]
+fn arm_fork_rebases_when_preselected_grant_applies_after_census() {
+    use carrick_mmu_core::aarch64::descriptor_txn::{
+        BackingIdentity, DescriptorOp, DescriptorOutcome, DescriptorRefusal, DescriptorTxn,
+        DescriptorTxnId, PageSpan, TableGrants,
+    };
+    use carrick_mmu_core::aarch64::{GuestLeafPublication, SubstrateGpa};
+
+    let region = Region::new();
+    let spaces = AddressSpaces::new();
+    let parent = admit(&region, &spaces, 77, ROOT, 1, 0);
+    let view = nodes(&region);
+    let portal = MmPortal::new(NonZeroU64::new(1).unwrap(), region.table(), &spaces, &view);
+    // Reserve a second disjoint page at `VA + 8192` for a concurrent sibling fault.
+    {
+        use carrick_el1::memory::reservations::{Decision, Placement};
+        let mut root = portal.root(parent, 0).unwrap();
+        if let Decision::Work(req) = root
+            .mmap(
+                Placement::Fixed(VA + 8192),
+                4096,
+                ReservationProtection::READ_WRITE,
+            )
+            .unwrap()
+        {
+            // SAFETY: test-only mapping with no descriptor or backing state.
+            let completion = unsafe {
+                carrick_el1_abi::ReservationCompletion::after_descriptor_and_backing_commit(
+                    req,
+                    carrick_el1_abi::ReservationBackingReceipt {
+                        receipt: req.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            root.complete(completion).unwrap();
+        }
+    }
+    let parent_tables = Tables::new(ROOT, IPA, 1);
+    // Both pages (`VA` at index 1536 and `VA + 8192` at index 1538) are
+    // initially absent so the fork census counts `custody = 0`.
+    parent_tables.words[1536].store(0, Ordering::Release);
+    parent_tables.words[1538].store(0, Ordering::Release);
+    let child = Tables::new(ROOT + 0x100000, 0, 0);
+    let supply = Tables::new(ROOT + 0x200000, 0, 0);
+    let arenas = [&parent_tables, &child, &supply];
+    let words = ForkWords {
+        arenas: &arenas,
+        loads: core::cell::Cell::new(0),
+    };
+    let residency = residency();
+
+    // 1. Two siblings start transfers and select backing windows for disjoint
+    //    pages BEFORE the fork's census (claiming sequences S and S+1).
+    let transfer = portal
+        .begin(
+            portal.admitted_handle(parent, 0).unwrap(),
+            GuestVa::new(VA),
+            4096,
+            TransferIntent::UserWrite,
+            0,
+        )
+        .unwrap();
+    let TransferStep::Supply(window) = portal
+        .select(
+            &transfer,
+            &words,
+            carrick_core::mm::transaction::SelectionVenues {
+                prepared: &mut NoopPreparedResolver,
+                cow: &mut NoopCowResolver,
+                residency: &residency,
+                slot: 0,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("absent page must select a backing window");
+    };
+    let concurrent_transfer = portal
+        .begin(
+            portal.admitted_handle(parent, 0).unwrap(),
+            GuestVa::new(VA + 8192),
+            4096,
+            TransferIntent::UserWrite,
+            0,
+        )
+        .unwrap();
+    let TransferStep::Supply(concurrent_window) = portal
+        .select(
+            &concurrent_transfer,
+            &words,
+            carrick_core::mm::transaction::SelectionVenues {
+                prepared: &mut NoopPreparedResolver,
+                cow: &mut NoopCowResolver,
+                residency: &residency,
+                slot: 0,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("concurrent absent page must select a backing window");
+    };
+
+    // 2. Fork censuses the parent AFTER the sibling's selection (claiming
+    //    sequence S+1) and BEFORE the grant is applied: census counts `custody = 0`.
+    let request = fork_request(&region, &spaces, parent, 78, &child, &supply);
+    let seq_at_census = portal.root(parent, 0).unwrap().operation_sequence();
+    assert_eq!(seq_at_census, request.operation.sequence.get());
+    let scratch = portal.census_fork(request, &words, 0).unwrap();
+
+    let nz = |n| NonZeroU64::new(n).unwrap();
+    let txn = DescriptorTxn {
+        id: DescriptorTxnId {
+            mm_key: nz(parent.raw()),
+            generation: nz(1),
+        },
+        root: SubstrateGpa(ROOT),
+        op: DescriptorOp::Prepare {
+            publication: GuestLeafPublication {
+                va: VA,
+                ipa: IPA,
+                len: 4096,
+                writable: true,
+                executable: false,
+            },
+            resident: PageSpan::new(VA, 4096),
+            backing: BackingIdentity {
+                frame_id: nz(21),
+                mapping_id: nz(22),
+                owner_generation: nz(23),
+                inventory_revision: nz(24),
+            },
+        },
+        tables: TableGrants::new(&[]).unwrap(),
+    };
+    let slot = carrick_el1_abi::PortalGrantSlot::new();
+
+    // Negative 1: an unauthenticated grant (stale mapping incarnation) refuses
+    // with StaleRoot and must NOT advance `operation_sequence`.
+    let stale_window = carrick_el1_abi::PortalGrantWindow {
+        mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(
+            window.mapping_incarnation.raw() + 1,
+        )
+        .unwrap(),
+        ..window
+    };
+    assert!(slot.submit(stale_window, &txn));
+    let stale_receipt = serve_grant(&portal, &slot, &words, &residency, 0, || {})
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stale_receipt.outcome,
+        DescriptorOutcome::Refused(DescriptorRefusal::StaleRoot)
+    );
+    assert!(slot.take_receipt(stale_window, &txn).is_some());
+    assert_eq!(
+        portal.root(parent, 0).unwrap().operation_sequence(),
+        seq_at_census,
+        "an unauthenticated grant must leave operation_sequence unchanged"
+    );
+
+    // 3. Sibling applies the preselected grant through production `serve_grant`.
+    assert!(slot.submit(window, &txn));
+    let receipt = serve_grant(&portal, &slot, &words, &residency, 0, || {})
+        .unwrap()
+        .unwrap();
+    assert!(matches!(receipt.outcome, DescriptorOutcome::Applied(_)));
+    assert!(slot.take_receipt(window, &txn).is_some());
+
+    // 4. Fork prepares with its pre-grant census-sized scratch: the copy
+    //    outgrows `custody` and MUST answer `RebaseOutgrewLoan` (contention),
+    //    never `MmError::NoMemory` (ENOMEM).
+    let mut intent = carrick_sched_core::ForkIntentSlot::none();
+    assert_eq!(
+        portal
+            .prepare_and_publish_loaned_fork_with_intent(
+                request,
+                scratch,
+                &words,
+                no_cow(),
+                0,
+                &mut intent,
+            )
+            .err(),
+        Some(LoanedForkError::Prepare(MmError::RebaseOutgrewLoan)),
+        "a grant applied after census must surface as RebaseOutgrewLoan, never NoMemory"
+    );
+    let seq_after_first = portal.root(parent, 0).unwrap().operation_sequence();
+    assert!(
+        seq_after_first > seq_at_census,
+        "an authenticated grant application must advance operation_sequence"
+    );
+
+    // 4b. The concurrent sibling's preselected fault for `VA + 8192` must NOT
+    //     be invalidated, starved, or reordered by the first grant's sequence
+    //     advance.
+    let concurrent_txn = DescriptorTxn {
+        id: DescriptorTxnId {
+            mm_key: nz(parent.raw()),
+            generation: nz(1),
+        },
+        root: SubstrateGpa(ROOT),
+        op: DescriptorOp::Prepare {
+            publication: GuestLeafPublication {
+                va: VA + 8192,
+                ipa: IPA + 8192,
+                len: 4096,
+                writable: true,
+                executable: false,
+            },
+            resident: PageSpan::new(VA + 8192, 4096),
+            backing: BackingIdentity {
+                frame_id: nz(25),
+                mapping_id: nz(26),
+                owner_generation: nz(27),
+                inventory_revision: nz(28),
+            },
+        },
+        tables: TableGrants::new(&[]).unwrap(),
+    };
+    assert!(slot.submit(concurrent_window, &concurrent_txn));
+    let concurrent_receipt = serve_grant(&portal, &slot, &words, &residency, 0, || {})
+        .expect("concurrent fault after sequence advance must succeed")
+        .expect("receipt");
+    assert!(
+        matches!(concurrent_receipt.outcome, DescriptorOutcome::Applied(_)),
+        "sequence advance must not invalidate or reorder a legitimate concurrent fault: {:?}",
+        concurrent_receipt.outcome
+    );
+    assert!(
+        slot.take_receipt(concurrent_window, &concurrent_txn)
+            .is_some()
+    );
+    assert!(
+        portal.root(parent, 0).unwrap().operation_sequence() > seq_after_first,
+        "second authenticated grant must advance operation_sequence monotonically"
+    );
+
+    // 5. Re-census on a fresh sequence (as the rerun does) and publish
+    //    (`fork_pending == true`), then check both `fork_pending` boundaries:
+    //    - Negative 2: an unauthorized grant (`fork_sequence: None`) still
+    //      refuses with `StaleRoot` without advancing `operation_sequence`.
+    //    - Negative 3: a fork-authorized grant during `fork_pending` must NOT
+    //      fail with `MmError::Busy` from `next_transfer_sequence`.
+    let mut fresh_request = request;
+    fresh_request.operation.sequence = portal
+        .root(parent, 0)
+        .unwrap()
+        .next_transfer_sequence()
+        .unwrap();
+    let fresh_scratch = portal.census_fork(fresh_request, &words, 0).unwrap();
+    let mut unpublished = portal
+        .prepare_and_publish_loaned_fork_with_intent(
+            fresh_request,
+            fresh_scratch,
+            &words,
+            no_cow(),
+            0,
+            &mut intent,
+        )
+        .expect("fresh census after grant must publish");
+    let fork_seq = unpublished.completion().request.operation.sequence;
+    let seq_during_fork = portal.root(parent, 0).unwrap().operation_sequence();
+    assert!(slot.submit(window, &txn));
+    let unauth_fork_receipt = serve_grant(&portal, &slot, &words, &residency, 0, || {})
+        .expect("unauthorized grant during fork_pending must refuse as StaleRoot, not Busy")
+        .expect("receipt");
+    assert_eq!(
+        unauth_fork_receipt.outcome,
+        DescriptorOutcome::Refused(DescriptorRefusal::StaleRoot),
+        "an unauthorized grant during fork_pending must refuse as before"
+    );
+    assert!(slot.take_receipt(window, &txn).is_some());
+    assert_eq!(
+        portal.root(parent, 0).unwrap().operation_sequence(),
+        seq_during_fork,
+        "an unauthorized grant during fork_pending must leave operation_sequence unchanged"
+    );
+    let fork_auth_window = carrick_el1_abi::PortalGrantWindow {
+        fork_sequence: Some(fork_seq),
+        ..window
+    };
+    assert!(slot.submit(fork_auth_window, &txn));
+    let fork_receipt = serve_grant(&portal, &slot, &words, &residency, 0, || {})
+        .expect("fork-authorized grant during fork_pending must not fail with Busy")
+        .expect("receipt");
+    assert_ne!(
+        fork_receipt.outcome,
+        DescriptorOutcome::Refused(DescriptorRefusal::StaleRoot),
+        "fork-authorized grant must remain authenticated during fork_pending"
+    );
+    assert!(slot.take_receipt(fork_auth_window, &txn).is_some());
+    unpublished.abort(&portal, &words, 0).unwrap();
+}
+
 #[test]
 fn owner_fork_refuses_stale_unchanged_shared_leaf_during_custody() {
     let region = Region::new();
