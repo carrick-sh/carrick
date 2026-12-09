@@ -188,7 +188,7 @@ fn soft_sequential_carriers_each_expose_their_own_cpu_count() {
     assert_eq!(first.guest_cpu_count(), 1);
     assert_eq!(
         run(&first),
-        "cpus=1\n",
+        "cpus=1 online=0\n",
         "the first carrier's guest sees one CPU"
     );
     first.shutdown_wait().expect("retire the first carrier");
@@ -205,7 +205,7 @@ fn soft_sequential_carriers_each_expose_their_own_cpu_count() {
     );
     assert_eq!(
         run(&second),
-        "cpus=2\n",
+        "cpus=2 online=0-1\n",
         "the second carrier's guest sees its own two CPUs, not the first carrier's one"
     );
     second.shutdown_wait().expect("retire the second carrier");
@@ -217,7 +217,7 @@ fn compile_affinity_count_fixture(dir: &std::path::Path) -> &'static str {
     let source = dir.join("affinity-count.c");
     std::fs::write(
         &source,
-        "#define _GNU_SOURCE\n#include <sys/syscall.h>\n#include <unistd.h>\nint main(void) { unsigned long mask = 0; if (syscall(SYS_sched_getaffinity, 0, sizeof mask, &mask) < 0) return 80; char out[7] = {'c','p','u','s','=','0','\\n'}; out[5] = (char)('0' + __builtin_popcountl(mask)); return write(1, out, 7) == 7 ? 0 : 81; }\n",
+        "#define _GNU_SOURCE\n#include <fcntl.h>\n#include <stdio.h>\n#include <sys/syscall.h>\n#include <unistd.h>\nint main(void) { unsigned long mask = 0; if (syscall(SYS_sched_getaffinity, 0, sizeof mask, &mask) < 0) return 80; char online[32] = {0}; int fd = open(\"/sys/devices/system/cpu/online\", O_RDONLY); if (fd < 0) return 82; ssize_t n = read(fd, online, sizeof online - 1); if (n <= 0) return 83; online[n] = 0; char out[64]; int len = snprintf(out, sizeof out, \"cpus=%d online=%s\", __builtin_popcountl(mask), online); return write(1, out, len) == len ? 0 : 81; }\n",
     )
     .expect("write fixture");
     let compile = std::process::Command::new("cc")
