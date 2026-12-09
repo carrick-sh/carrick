@@ -134,20 +134,20 @@ impl VforkLoans {
         let _ = self.by_borrower.insert(borrower, verdict.loan);
     }
 
-    #[cfg(any(test, feature = "host-test"))]
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.by_borrower.0.is_empty()
+        self.by_borrower.is_empty()
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.by_borrower.0.len()
+        self.by_borrower.len()
     }
 
     /// The single live loan, for a witness with exactly one.
     #[cfg(test)]
     pub(super) fn only(&self) -> Option<(TaskKey, VforkLoan)> {
-        let mut loans = self.by_borrower.0.iter();
+        let mut loans = self.by_borrower.iter();
         let first = loans.next().map(|(borrower, loan)| (*borrower, *loan));
         if loans.next().is_some() { None } else { first }
     }
