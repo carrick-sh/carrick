@@ -481,8 +481,7 @@ pub(super) fn canonical_socket_errno(
     base_type: i32,
     protocol: i32,
 ) -> Option<LinuxErrno> {
-    carrick_personality_linux::native_host_file::validate_socket_tuple(family, base_type, protocol)
-        .err()
+    carrick_abi::validate_socket_tuple(family, base_type, protocol).err()
 }
 
 const HOST_STREAM_BUF_TARGET: libc::c_int = 16 * 1024 * 1024;
@@ -3938,6 +3937,7 @@ mod staged_splice_readiness_tests {
             LINUX_SOCK_STREAM,
         };
 
+        const SYS_SOCKET: u64 = 198;
         let reporter = CompatReporter::default();
         let mut dispatcher = SyscallDispatcher::new();
         let mut memory = LinearMemory::new(0x1_0000, vec![0u8; 0x1000]);
@@ -3947,7 +3947,7 @@ mod staged_splice_readiness_tests {
                 .dispatch(
                     &ctx,
                     SyscallRequest::new(
-                        carrick_abi::syscall::nr::SOCKET.raw(),
+                        SYS_SOCKET,
                         SyscallArgs::from([
                             domain as i64 as u64,
                             sock_type as i64 as u64,
