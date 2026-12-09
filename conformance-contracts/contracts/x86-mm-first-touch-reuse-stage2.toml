@@ -8,7 +8,7 @@ semantic_authority = [
   "native x86_64 Linux execution of the identical static fixture",
 ]
 fixture = "carrick-cli::x86_kvm_run::mounted_static_x86_threads_reused_first_touch_takes_no_stage2_fault_per_page (x86_threads_first_touch.c with -DPAGES=16 -DREUSE_ROUNDS=R: four CLONE_VM threads released together by a futex, each mapping, touching and unmapping 16 fresh private anonymous pages R times, checking each fresh page reads zero)"
-scale_points = [32, 128]
+scale_points = [32, 64, 128]
 rationale = """
 A fresh anonymous map takes back the MM's own vacated slot of the same size
 (#3623). The reuse must make every page read zero again, as mmap(2) does.
