@@ -599,6 +599,13 @@
       "ceiling": 2791,
       "reason": "#1790: step 2 moves Linux splice(2) and tee(2) argument validation out of carrick-kernel into carrick-personality-linux::splice so the ring and host venues share one validator instead of duplicating Linux rules. The rise is transfer.rs calling those shared validator items; it retires when host-side splice/tee dispatch leaves carrick-kernel under #1790 / #3734.",
       "issue": 1790
+    },
+    {
+      "family": "personality_ref",
+      "crate_name": "carrick-x86-cpl0",
+      "ceiling": 979,
+      "reason": "#3799: the x86 CPL0 service implements the neutral vfork loan interface (NativeProcessService::{lend_vfork_lifecycle, return_vfork_lifecycle} and the typed NativeExecPredecessor in finish_exec_successor). The lend, return and record initialisation are the shared carrick-el1-linux fork_loan helpers; what the x86 crate adds is its fork-stock port crossing, its refusal census row and the borrowed arm of exec_successor::finish (ISA mechanics), which name the neutral types. It retires when the x86 service moves behind the #3592 lifecycle interface under the #3734 ratchets.",
+      "issue": 3734
     }
   ]
 }
