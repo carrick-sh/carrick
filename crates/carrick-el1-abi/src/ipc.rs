@@ -731,6 +731,8 @@ const LAYOUT_FACTS: &[u64] = &[
     core::mem::offset_of!(IpcOperation, result) as u64,
     core::mem::offset_of!(IpcOperation, deadline) as u64,
     core::mem::offset_of!(IpcOperation, select) as u64,
+    core::mem::offset_of!(IpcOperation, peer_pin) as u64,
+    core::mem::offset_of!(IpcOperation, peer_object) as u64,
     IPC_HANDBACK_NR,
     core::mem::size_of::<RawOfdPin>() as u64,
     core::mem::size_of::<RawTableId>() as u64,
@@ -833,6 +835,19 @@ pub enum IpcOpKind {
     /// A single-description select wait. It shares the poll readiness owner,
     /// but only its native syscall frame carries the output bitmap addresses.
     SelectWait = 12,
+    /// splice(2) between two ring pipes (#1790): `pin`/`object` are the
+    /// source's read end, `peer_pin`/`peer_object` the destination's write
+    /// end. One call moves at most one pipe-load, so it owns no progress
+    /// across a wait: a parked splice has moved nothing. Until its ends are
+    /// pinned (`pin.authority == 0`) the record keeps the call's own words:
+    /// `orig_x0` the source descriptor, `buf` the destination descriptor,
+    /// `value` the flags, `park_seq` which offset pointers were non-null
+    /// (bit 0 the source's, bit 1 the destination's) and `progress.len` the
+    /// length.
+    PipeSplice = 13,
+    /// tee(2) between two ring pipes: [`Self::PipeSplice`] that leaves the
+    /// source's bytes queued.
+    PipeTee = 14,
 }
 
 impl IpcOpKind {
@@ -862,6 +877,10 @@ impl IpcOpKind {
             self,
             Self::PipeRead | Self::StreamFirstRead | Self::StreamSecondRead
         )
+    }
+    /// A pipe-to-pipe splice or tee: the one kind that pins two descriptions.
+    pub const fn splices(self) -> bool {
+        matches!(self, Self::PipeSplice | Self::PipeTee)
     }
     /// A byte-stream write (a pipe's or a stream end's).
     pub const fn writes_bytes(self) -> bool {
@@ -973,6 +992,11 @@ pub struct IpcOperation {
     /// `struct flock` in once). Unused by other kinds.
     pub lock: fd::record_lock::RawLockRequest,
     pub select: IpcSelectOutput,
+    /// A splice or tee's destination: its pinned write-end description and
+    /// that pipe's object ([`IpcOpKind::splices`]). Zero for every other
+    /// kind. Every owner that drops `pin` drops this pin with it.
+    pub peer_pin: RawOfdPin,
+    pub peer_object: RawIpcObject,
 }
 
 /// The per-call flags of a stream socket transfer (`sendto`/`recvfrom`):
@@ -1083,6 +1107,15 @@ impl IpcOperation {
         deadline: IpcCounterDeadline::NONE,
         lock: fd::record_lock::RawLockRequest::NONE,
         select: IpcSelectOutput::EMPTY,
+        peer_pin: RawOfdPin {
+            authority: 0,
+            index: 0,
+            generation: 0,
+        },
+        peer_object: RawIpcObject {
+            index: 0,
+            generation: 0,
+        },
     };
 }
 

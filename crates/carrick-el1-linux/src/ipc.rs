@@ -69,6 +69,8 @@ mod linux {
     pub const SYS_SENDTO: usize = carrick_personality_linux::crossing::nr::SENDTO.raw() as usize;
     pub const SYS_RECVFROM: usize =
         carrick_personality_linux::crossing::nr::RECVFROM.raw() as usize;
+    pub const SYS_SPLICE: usize = carrick_personality_linux::crossing::nr::SPLICE.raw() as usize;
+    pub const SYS_TEE: usize = carrick_personality_linux::crossing::nr::TEE.raw() as usize;
     pub const EBADF: i64 = -9;
     pub const EAGAIN: i64 = -11;
     pub const EINVAL: i64 = -22;
@@ -82,6 +84,7 @@ mod linux {
 pub use linux::{SYS_READ, SYS_WRITE};
 
 mod epoll;
+mod splice;
 pub use epoll::{SYS_EPOLL_PWAIT, SYS_EPOLL_PWAIT2};
 mod execution;
 pub use execution::{IpcExecution, NativeIpcExecution};
@@ -574,6 +577,8 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
         && nr != linux::SYS_WRITEV
         && nr != linux::SYS_SENDTO
         && nr != linux::SYS_RECVFROM
+        && nr != linux::SYS_SPLICE
+        && nr != linux::SYS_TEE
         && !matches!(nr, SYS_EPOLL_PWAIT | SYS_EPOLL_PWAIT2)
     {
         return (IpcServed::Forward, false);
@@ -670,6 +675,16 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
         Ok(None) if matches!(nr, SYS_EPOLL_PWAIT | SYS_EPOLL_PWAIT2) => {
             return (epoll::serve(sched, frame, venue, user, interrupt), false);
         }
+        Ok(None) if matches!(nr, linux::SYS_SPLICE | linux::SYS_TEE) => {
+            match admit_splice(sched, frame, venue) {
+                Admission::Admitted(token, op) => (token, op, false),
+                Admission::Immediate(result) => {
+                    set_result(frame, result as u64);
+                    return (IpcServed::Returned { switched: false }, false);
+                }
+                _ => return (IpcServed::Forward, false),
+            }
+        }
         Ok(None) => match admit(sched, frame, venue, user) {
             Admission::Admitted(token, op) => (token, op, false),
             Admission::Immediate(result) => {
@@ -703,6 +718,19 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
             }
         },
     };
+    if op.kind.splices() {
+        return splice::run(
+            sched,
+            frame,
+            venue,
+            user,
+            token,
+            op,
+            resumed,
+            native_signals,
+            interrupt,
+        );
+    }
     run(
         sched,
         frame,
@@ -714,6 +742,53 @@ pub fn serve_ipc_with_signals<E: IpcExecution, M: UserCopy>(
         native_signals,
         interrupt,
     )
+}
+
+/// Take the operation record of a splice(2) or tee(2) before any descriptor
+/// lookup, so a contended table or object has an owner to wait with. The
+/// record keeps the call's own words (see [`IpcOpKind::PipeSplice`]) until
+/// [`splice::run`] pins its two ends. Only the first rule needs no table:
+/// unknown flag bits are EINVAL whatever the descriptors name.
+#[inline(never)]
+fn admit_splice<E: IpcExecution>(
+    sched: &mut E,
+    frame: &E::Frame,
+    venue: &IpcVenue<'_>,
+) -> Admission {
+    use carrick_personality_linux::splice::{SpliceCheck, check_tee};
+    let tee = ordinal(frame) == linux::SYS_TEE;
+    let (destination, length) = if tee { (1, 2) } else { (2, 4) };
+    let flags = argument_word(frame, length + 1);
+    if matches!(check_tee(flags, true, false, 1), SpliceCheck::Errno(_)) {
+        return Admission::Immediate(linux::EINVAL);
+    }
+    let task = sched.task();
+    let offsets = if tee {
+        0
+    } else {
+        u64::from(argument_word(frame, 1) != 0) | u64::from(argument_word(frame, 3) != 0) << 1
+    };
+    let op = IpcOperation {
+        kind: if tee {
+            IpcOpKind::PipeTee
+        } else {
+            IpcOpKind::PipeSplice
+        },
+        task: task_key(task),
+        mm: mm_key(task),
+        // Linux takes a descriptor as an int: the upper half is ignored.
+        buf: IpcUserVa(u64::from(argument_word(frame, destination) as u32)),
+        orig_x0: argument_word(frame, 0),
+        nr: frame.native_number().raw() as u32,
+        value: IpcEventValue(flags),
+        park_seq: offsets,
+        progress: WriteProgress::new(argument_word(frame, length)),
+        ..IpcOperation::EMPTY
+    };
+    match venue.region.begin_operation(op) {
+        Ok(token) => Admission::Admitted(token, op),
+        Err(_) => refuse(sched, IpcLeave::NoOperationRecord),
+    }
 }
 
 /// A readiness decision is final before output preparation. The native
@@ -3058,6 +3133,10 @@ fn finish<E: IpcExecution>(sched: &mut E, token: IpcOpToken, region: &IpcRegion<
         notify_operation_release(region, sched.zone(), sched.slot())
     }) {
         release_pin(sched, OfdPin::from_raw(op.pin), region);
+        // A splice's destination leaves with its source, whoever finishes it.
+        if op.peer_pin.authority != 0 {
+            release_pin(sched, OfdPin::from_raw(op.peer_pin), region);
+        }
     }
 }
 
@@ -3122,12 +3201,21 @@ pub fn retire_native_operation<C: carrick_el1_abi::EntryContext>(
     let op = region
         .finish_operation(token, || notify_operation_release(region, zone, slot))
         .map_err(|_| NativeProcessError::Stale)?;
-    let release = unpin_in_ring(region, OfdPin::from_raw(op.pin)).map_err(|_| {
-        NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::IpcOperationUnpin)
-    })?;
-    settle_native_release(region, release, Some((zone, slot)), task).map_err(|_| {
-        NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::IpcOperationRelease)
-    })?;
+    // A splice pins two descriptions, and none until its ends resolve.
+    for pin in [op.pin, op.peer_pin] {
+        if pin.authority == 0 && op.kind.splices() {
+            continue;
+        }
+        let release = unpin_in_ring(region, OfdPin::from_raw(pin)).map_err(|_| {
+            NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::IpcOperationUnpin)
+        })?;
+        settle_native_release(region, release, Some((zone, slot)), task).map_err(|_| {
+            NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::IpcOperationRelease)
+        })?;
+        if !op.kind.splices() {
+            break;
+        }
+    }
     usize::try_from(op.progress.written).map_err(|_| {
         NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::IpcProgressOverflow)
     })
@@ -3266,18 +3354,27 @@ fn finish_native<E: IpcExecution>(sched: &mut E, token: IpcOpToken, region: &Ipc
         .unwrap_or_else(|_| {
             crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
         });
-    let release = unpin_in_ring(region, OfdPin::from_raw(op.pin)).unwrap_or_else(|_| {
-        crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
-    });
-    settle_native_release(
-        region,
-        release,
-        Some((sched.zone(), sched.slot())),
-        sched.task(),
-    )
-    .unwrap_or_else(|_| {
-        crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
-    });
+    // A splice pins two descriptions, and none until its ends resolve.
+    for pin in [op.pin, op.peer_pin] {
+        if pin.authority == 0 && op.kind.splices() {
+            continue;
+        }
+        let release = unpin_in_ring(region, OfdPin::from_raw(pin)).unwrap_or_else(|_| {
+            crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
+        });
+        settle_native_release(
+            region,
+            release,
+            Some((sched.zone(), sched.slot())),
+            sched.task(),
+        )
+        .unwrap_or_else(|_| {
+            crate::dispatch::invalid_completion(crate::dispatch::NativeInvariant::EntryBinding)
+        });
+        if !op.kind.splices() {
+            break;
+        }
+    }
 }
 
 /// Hand the owned operation to the host: the record says what to do; the

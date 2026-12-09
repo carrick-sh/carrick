@@ -299,7 +299,9 @@ fn el1_ipc_layout_is_frozen_and_fits_one_metadata_extent() {
     assert_eq!(core::mem::size_of::<IpcObjectRecord>() % 64, 0);
     // Includes the decoded lock request and the retained select output.
     assert_eq!(core::mem::size_of::<IpcSelectOutput>(), 32);
-    assert_eq!(core::mem::size_of::<IpcOperation>(), 176);
+    assert_eq!(core::mem::size_of::<IpcOperation>(), 208);
+    assert_eq!(core::mem::offset_of!(IpcOperation, peer_pin), 176);
+    assert_eq!(core::mem::offset_of!(IpcOperation, peer_object), 200);
     assert_eq!(core::mem::size_of::<IpcPipeStorage>(), 24);
     assert!(
         core::mem::size_of::<IpcDirectory>() <= crate::EL1_DYNAMIC_METADATA_EXTENT_SIZE,

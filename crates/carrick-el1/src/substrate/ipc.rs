@@ -301,11 +301,100 @@ pub fn transfer_with_io<U: UserCopy>(
         | IpcOpKind::EpollWait
         | IpcOpKind::PollWait
         | IpcOpKind::SelectWait
-        | IpcOpKind::FileLockWait => {
+        | IpcOpKind::FileLockWait
+        // Two objects: `splice_pipes` runs it under both locks.
+        | IpcOpKind::PipeSplice
+        | IpcOpKind::PipeTee => {
             return Err(IpcError::Corrupt);
         }
     };
     Ok((status, wake))
+}
+
+/// What one splice or tee step did, and the wakes each pipe is owed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpliceStep {
+    /// `Blocked(Readable)` waits on the source, `Blocked(Writable)` on the
+    /// destination; `Complete` and `EndOfFile` carry `op.progress.written`.
+    pub status: StepStatus,
+    pub source: WakeSet,
+    pub destination: WakeSet,
+}
+
+/// One splice(2) or tee(2) step between two ring pipes, under both object
+/// locks: move at most one pipe-load of `op.progress.remaining()` bytes
+/// from `source`'s ring into `destination`'s, in ring order. Each source
+/// chunk is at most one page, so the destination takes it whole or not at
+/// all; only what the destination took is consumed (a tee consumes
+/// nothing). The step never waits: a call that moved bytes is complete.
+///
+/// The order of the empty cases is the source's first: an empty source is
+/// EOF (no writer) or a wait for one, before the destination is looked at.
+pub fn splice_pipes(
+    source: &mut IpcObjectGuard<'_>,
+    destination: &mut IpcObjectGuard<'_>,
+    op: &mut IpcOperation,
+) -> Result<SpliceStep, IpcError> {
+    if !op.kind.splices() || source.handle() == destination.handle() {
+        return Err(IpcError::Corrupt);
+    }
+    let quiet = |status| SpliceStep {
+        status,
+        source: WakeSet::default(),
+        destination: WakeSet::default(),
+    };
+    {
+        let from = source.pipe()?;
+        if from.unread_bytes() == 0 {
+            return Ok(quiet(if from.references(pipe::End::Writer) == 0 {
+                StepStatus::EndOfFile
+            } else {
+                StepStatus::Blocked(WaitFor::Readable)
+            }));
+        }
+    }
+    if destination.pipe()?.references(pipe::End::Reader) == 0 {
+        return Ok(quiet(StepStatus::Broken));
+    }
+    // Lazy supply, as a pipe write's: stock or the shared extent allocator.
+    destination.ensure_pipe_storage()?;
+    let mut from = source.pipe()?;
+    let mut to = destination.pipe()?;
+    let mut wake_destination = WakeSet::default();
+    let mut refused = None;
+    let moved = from.peek_with(op.progress.remaining(), |chunk| {
+        let step = to.try_write(chunk);
+        wake_destination.readers |= step.wake.readers;
+        wake_destination.writers |= step.wake.writers;
+        match step.result {
+            Ok(n) => n,
+            Err(e) => {
+                refused = Some(e);
+                0
+            }
+        }
+    });
+    let moved = match (moved, refused) {
+        (Ok(n), _) => n,
+        // Nothing fit: the destination's own refusal is the status.
+        (Err(pipe::Error::Fault), Some(e)) => return Ok(quiet(blocked_or(e)?)),
+        (Err(e), _) => return Err(IpcError::Object(e)),
+    };
+    let wake_source = if op.kind == IpcOpKind::PipeSplice {
+        let step = from.consume(moved);
+        match step.result {
+            Ok(n) if n == moved => step.wake,
+            _ => return Err(IpcError::Corrupt),
+        }
+    } else {
+        WakeSet::default()
+    };
+    op.progress.written += moved as u64;
+    Ok(SpliceStep {
+        status: StepStatus::Complete,
+        source: wake_source,
+        destination: wake_destination,
+    })
 }
 
 /// A stream pair's two ends share the object's two wait lanes, so a change

@@ -841,6 +841,10 @@ const fn route_shared(ordinal: u64, allocator_control: u64) -> Family {
         // and read (#2361); a host socket's decline crosses as before.
         nr if nr == crate::crossing::nr::RECVFROM.raw() => Family::Read,
         nr if nr == crate::crossing::nr::SENDTO.raw() => Family::Write,
+        // splice and tee between two ring pipes are a transfer the IPC
+        // authority serves whole (#1790); any other pair is its decline.
+        nr if nr == crate::crossing::nr::SPLICE.raw() => Family::Write,
+        nr if nr == crate::crossing::nr::TEE.raw() => Family::Write,
         20 | 21 => Family::Descriptor,
         22 | 441 => Family::EpollWait,
         62 => Family::FileSeek,

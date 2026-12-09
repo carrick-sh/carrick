@@ -470,6 +470,23 @@ pub fn finish(
             }
         }
     }
+    // A splice's destination pin leaves with its source pin.
+    if op.peer_pin.authority != 0 {
+        let fd = region.fd(HostIpcWait);
+        if let Some(description) = fd
+            .unpin(OfdPin::from_raw(op.peer_pin))
+            .map_err(IpcError::Fd)?
+        {
+            match region.release_backing(description.backing, &HostIpcWait)? {
+                IpcReleased::Object {
+                    wake: w,
+                    freed: false,
+                } => wake.wake(w),
+                IpcReleased::Host(token) => wake.release_host(token)?,
+                IpcReleased::Object { freed: true, .. } | IpcReleased::Epoll => {}
+            }
+        }
+    }
     Ok(op)
 }
 
@@ -989,6 +1006,15 @@ pub fn complete_handback<M: carrick_guest_mem::CurrentMmMemory>(
         let clock = wake.counter();
         let op = finish(region, token, wake)?;
         return Ok(epoll_rerun(&op, clock));
+    }
+    if op.kind.splices() {
+        // A splice or tee that waited has moved nothing: drop both pins and
+        // run the original call again, where the ring serves it.
+        let op = finish(region, token, wake)?;
+        return Ok(IpcHostOutcome::Restart(IpcRestart::Original {
+            x0: op.orig_x0,
+            nr: op.nr,
+        }));
     }
     let object = IpcObjectHandle::from_raw(op.object);
     let nonblock = {
