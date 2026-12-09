@@ -4,6 +4,7 @@
 extern crate alloc;
 mod futex;
 mod service;
+mod vfork_loans;
 pub use futex::private_anonymous_futex_mapping;
 pub(crate) mod thread_stock;
 use super::{
@@ -2310,8 +2311,8 @@ enum PendingContinuation {
 }
 
 /// A vfork(2) parent suspended until its exact child execs or exits. The
-/// child's release (exec commit or exit) removes its `Graph::vfork_parents`
-/// row and publishes this parent's channel; the parent then returns `pid`.
+/// child's release (exec commit or exit) ends its `Graph::vfork_loans` loan
+/// and publishes this parent's channel; the parent then returns `pid`.
 struct PendingVfork {
     child: TaskKey,
     pid: u32,
@@ -2657,10 +2658,11 @@ struct Graph<'a, M: Clone, C: ProcessContext> {
     _root_roles: NativeClaim<'a>,
     uts: carrick_personality_linux::sysinfo::LinuxUtsname,
     ipc: Arc<SpinLock<IpcNamespace>>,
-    /// vfork children whose parent is still suspended, keyed by the exact
-    /// child and naming the parent. The child's exec commit or exit removes
-    /// its row before publishing the parent's channel.
-    vfork_parents: SmallMap<TaskKey, TaskKey>,
+    /// Live vfork loans, keyed by the exact borrowing child and naming the
+    /// suspended lender: the one decider of a lender MM's tenancy (#3799).
+    /// The child's exec commit or exit ends its loan before publishing the
+    /// lender's channel.
+    vfork_loans: vfork_loans::VforkLoans,
     /// Processes whose child wait found their own birth reservation held by
     /// a sibling's in-flight fork and parked on the process channel (#2095).
     /// The fork owner removes its row after releasing or rolling back the
@@ -5690,7 +5692,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 _root_roles: root_roles,
                 uts,
                 ipc,
-                vfork_parents: SmallMap::new(),
+                vfork_loans: vfork_loans::VforkLoans::new(),
                 birth_waiters: SmallSet::new(),
             }),
             zone: source.zone,
@@ -7342,7 +7344,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .clone()
                     .ok_or(NativeFailure::Stale)?;
                 let observed = channel.generation.generation();
-                if graph.vfork_parents.get(&child) != Some(&self.key) {
+                if !graph.vfork_loans.lent_by(child, self.key) {
                     return Ok(returned(i64::from(pid)));
                 }
                 (channel, observed)
@@ -7356,10 +7358,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             )?;
             match parked {
                 ContinuationPark::Rescan => continue,
-                // Linux defers a non-fatal signal until the child releases
-                // the parent. Here the parent returns the child's pid first
-                // and takes the signal at its user return: an early,
-                // never-restarted resume rather than a lost or hung signal.
+                // Only a fatal signal ends the suspension early: the parent
+                // takes it at its signal checkpoint before any user code
+                // runs. A non-fatal one stays pending and the parent parks
+                // (`park_continuation`).
                 ContinuationPark::Interrupted => return Ok(returned(i64::from(pid))),
                 ContinuationPark::Parked => {
                     return Ok(LifecycleOutcome::Transferred {
@@ -7378,40 +7380,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Only native-owned parents suspend (see `fork`), so this EL1 slot can
     /// place the parked parent like every other process-channel wake.
     pub(super) fn release_vfork_parent(&mut self) -> Result<(), NativeFailure> {
-        let parent = self
-            .runtime
-            .graph
-            .lock()
-            .vfork_parents
-            .get(&self.key)
-            .copied();
-        let result = self.publish_vfork_release();
-        if result.is_err()
-            && let Some(parent) = parent
-        {
-            // A refused publication leaves the parent parked: keep its row
-            // so the child's exit still releases it.
-            self.runtime
-                .graph
-                .lock()
-                .vfork_parents
-                .insert(self.key, parent);
-        }
-        result
-    }
-    fn publish_vfork_release(&mut self) -> Result<(), NativeFailure> {
-        let channel = {
+        let (verdict, channel) = {
             let mut graph = self.runtime.graph.lock();
-            let Some(parent) = graph.vfork_parents.remove(&self.key) else {
+            let Some(verdict) = graph
+                .vfork_loans
+                .end(self.key, vfork_loans::LoanEnd::ExecCommit)
+            else {
                 return Ok(());
             };
-            graph
+            let channel = graph
                 .owner
-                .task(parent)
+                .task(verdict.loan.lender())
                 .ok()
-                .and_then(|row| row.native().resources().channel.clone())
+                .and_then(|row| row.native().resources().channel.clone());
+            (verdict, channel)
         };
-        match channel {
+        let result = match channel {
             Some(channel) => publish_signal_channel(
                 self.source.zone,
                 self.source.slot,
@@ -7421,7 +7405,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 self.publication_wait_probe,
             ),
             None => Ok(()),
+        };
+        if result.is_err() {
+            // A refused publication leaves the lender parked: reopen its
+            // loan so the child's exit still releases it.
+            self.runtime
+                .graph
+                .lock()
+                .vfork_loans
+                .restore(self.key, verdict);
         }
+        result
     }
     /// Publish a synchronous fault payload through this exact process owner.
     #[inline(never)]
@@ -8199,13 +8193,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Err(NativeFailure::Stale);
             }
         }
-        if !matches!(continuation, PendingChildContinuation::Fork)
-            && self.signal_interrupts_current()
-        {
-            // The clone already succeeded: a vfork parent is never restarted.
-            if matches!(continuation, PendingChildContinuation::Vfork(_)) {
+        // vfork(2): the suspended parent's non-fatal signals stay pending
+        // until its child releases it; only a fatal one ends the suspension
+        // (the parent dies at its signal checkpoint, never running user code
+        // on the child's MM). The clone already succeeded: it is never
+        // restarted.
+        if matches!(continuation, PendingChildContinuation::Vfork(_)) {
+            if self.fatal_signal_interrupts_current() {
                 return Ok(ContinuationPark::Interrupted);
             }
+        } else if !matches!(continuation, PendingChildContinuation::Fork)
+            && self.signal_interrupts_current()
+        {
             let thread = NativeThreadIdentity::from_binding(self.binding)?;
             let mut graph = self.runtime.graph.lock();
             let resources = graph
@@ -8316,6 +8315,27 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .ok_or(NativeFailure::Quarantined)?,
         );
         Ok(())
+    }
+
+    /// A signal whose default action terminates the process is deliverable
+    /// to this member now: the one interruption a suspended vfork parent
+    /// takes (vfork(2)).
+    fn fatal_signal_interrupts_current(&self) -> bool {
+        let graph = self.runtime.graph.lock();
+        let Ok(row) = graph.owner.task(self.key) else {
+            return false;
+        };
+        let blocked = carrick_signal_core::policy::SigBlockMask::blocking_all_of(
+            carrick_signal_core::SignalSet::from_bits(self.control.blocked().0),
+        );
+        row.native()
+            .resources()
+            .signals()
+            .has_default_terminating_deliverable_with_init(
+                self.record,
+                blocked,
+                row.metadata().namespace_pid == 1,
+            )
     }
 
     fn signal_interrupts_current(&self) -> bool {
@@ -10665,7 +10685,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let target = graph.owner.select_exit_parent(&permit);
             // A vfork child's exit releases its suspended parent (exit_mm
             // before exit_notify): remove the release row before publishing.
-            let vfork_parent = graph.vfork_parents.remove(&self.key);
+            let vfork_parent = graph
+                .vfork_loans
+                .end(self.key, vfork_loans::LoanEnd::Return)
+                .map(|verdict| verdict.loan.lender());
             let mut channels = Vec::new();
             for key in [parent, published.adopter, vfork_parent]
                 .into_iter()
@@ -11639,15 +11662,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // publication removes it again.
         let vfork = child_tid.parent == ProcessForkParent::SuspendedUntilExecOrExit;
         if vfork {
+            // A fresh child already holding a loan is a broken invariant.
             self.runtime
                 .graph
                 .lock()
-                .vfork_parents
-                .insert(child_key, self.key);
+                .vfork_loans
+                .lend(self.key, child_key)
+                .map_err(|_| NativeFailure::Invalid)?;
         }
         let unrow = |runtime: &NativeProcessRuntime<'a, M, C>| {
             if vfork {
-                runtime.graph.lock().vfork_parents.remove(&child_key);
+                // The unpublished clone never ran: its loan ends unreleased.
+                let _ = runtime
+                    .graph
+                    .lock()
+                    .vfork_loans
+                    .end(child_key, vfork_loans::LoanEnd::Return);
             }
         };
         if let Some(registry) = self.runtime.registry.get()
@@ -19097,7 +19127,18 @@ mod tests {
     #[test]
     fn vfork_parent_stays_suspended_until_child_execs_or_exits() {
         const CHILD_STACK: u64 = 0x7ffe_f000;
-        for (exec_first, host_loaded) in [(false, false), (true, false), (false, true)] {
+        use carrick_signal_core::policy::Signal;
+        let usr1 = Signal::from_number(10).unwrap();
+        // The fourth case signals the suspended parent: a handled SIGUSR1
+        // stays pending and the parent stays parked; a SIGKILL ends the
+        // suspension (vfork(2), #3799 ruling 5).
+        for (exec_first, host_loaded, signal) in [
+            (false, false, None),
+            (true, false, None),
+            (false, true, None),
+            (false, false, Some(usr1)),
+            (false, false, Some(Signal::KILL)),
+        ] {
             // SAFETY: the lazily committed mapping owns the complete zero-valid compact zone.
             let zone = unsafe {
                 carrick_zeroed_pages::ZeroedBox::<ZoneTables<ParkedContextWords>>::new_zeroed()
@@ -19213,7 +19254,7 @@ mod tests {
                 assert_eq!(entry.take_run_failure(), None);
                 drop(entry);
                 let graph = runtime.graph.lock();
-                assert!(graph.vfork_parents.is_empty());
+                assert!(graph.vfork_loans.is_empty());
                 assert!(!graph.pending.contains_key(&root));
                 let child = graph
                     .owner
@@ -19235,6 +19276,7 @@ mod tests {
             else {
                 panic!("fork")
             };
+            let parent_pid = result.raw();
             let parent = runtime
                 .namespace_child_key(root, result.raw() as u32)
                 .unwrap();
@@ -19261,6 +19303,19 @@ mod tests {
                 entry.owns_descriptor_namespace(),
                 "native child owns its descriptor namespace"
             );
+            if signal == Some(usr1) {
+                use carrick_personality_linux::signal::ProcessSignals;
+                use carrick_signal_core::policy::{Action, Disposition, HandlerAddress};
+                entry
+                    .rt_sigaction(
+                        usr1,
+                        Some(Action {
+                            disposition: Disposition::Handler(HandlerAddress(0x4000)),
+                            ..Action::default()
+                        }),
+                    )
+                    .unwrap();
+            }
             // The parent parks instead of returning the child's pid.
             let outcome = entry.fork(ProcessForkChildTid::vfork(UserVa::new(CHILD_STACK)));
             assert!(
@@ -19278,9 +19333,10 @@ mod tests {
             drop(entry);
             let (child, child_pid) = {
                 let graph = runtime.graph.lock();
-                let (&child, &owner) = graph.vfork_parents.iter().next().expect("release row");
+                let (child, loan) = graph.vfork_loans.only().expect("one live loan");
+                let owner = loan.lender();
                 assert_eq!(owner, parent);
-                assert_eq!(graph.vfork_parents.len(), 1);
+                assert_eq!(graph.vfork_loans.len(), 1);
                 let row = graph.owner.task(child).unwrap();
                 let r = row.native().resources();
                 assert_ne!(r.address.mm, parent_address.mm, "the child owns its own MM");
@@ -19290,6 +19346,57 @@ mod tests {
                 assert_eq!(ctx.frame[10], 0, "the child's clone returns zero");
                 (child, row.metadata().namespace_pid)
             };
+            if let Some(signal) = signal {
+                use carrick_personality_linux::signal::ProcessSignals;
+                // The child signals its suspended parent, which the signal
+                // wakes: its resumed clone re-checks the loan.
+                activate(&runtime, source, &task, child);
+                let (child_address, _, _) = resources(child);
+                let mut entry = runtime
+                    .enter(source, &task, words(child_address), &mut service)
+                    .unwrap();
+                entry
+                    .kill(
+                        carrick_personality_linux::signal::SignalProcessSelector::from_abi(
+                            parent_pid as u64,
+                        ),
+                        carrick_personality_linux::signal::SignalRequest::Deliver(signal),
+                        carrick_personality_linux::signal::SignalInfo::Generated(None),
+                    )
+                    .unwrap();
+                drop(entry);
+                // The child is preempted behind its woken parent.
+                let child_record = zone.slot(slot).current().unwrap();
+                assert!(
+                    zone.requeue_preempted(
+                        slot,
+                        child_record,
+                        &carrick_sched_core::OwedPasses::new()
+                    )
+                    .is_queued()
+                );
+                activate(&runtime, source, &task, parent);
+                let mut entry = runtime
+                    .enter(source, &task, words(parent_address), &mut service)
+                    .unwrap();
+                let resumed = entry.resume_pending_wait();
+                assert_eq!(entry.take_run_failure(), None);
+                assert!(runtime.graph.lock().vfork_loans.lent_by(child, parent));
+                if signal == Signal::KILL {
+                    // A fatal signal ends the suspension: the parent dies at
+                    // its signal checkpoint before any user code runs.
+                    let Some(LifecycleOutcome::Returned { result, .. }) = resumed else {
+                        panic!("a fatal signal ends the vfork suspension")
+                    };
+                    assert_eq!(result.raw(), i64::from(child_pid));
+                    continue;
+                }
+                assert!(
+                    matches!(resumed, Some(LifecycleOutcome::Transferred { .. })),
+                    "a non-fatal signal must not release a suspended vfork parent"
+                );
+                drop(entry);
+            }
             let before = channel.generation.generation();
             activate(&runtime, source, &task, child);
             let (child_address, _, _) = resources(child);
@@ -19300,7 +19407,7 @@ mod tests {
                 // Exec admission releases the parent while the child runs on.
                 entry.release_vfork_parent().unwrap();
                 assert_eq!(channel.generation.generation().raw(), before.raw() + 1);
-                assert!(runtime.graph.lock().vfork_parents.is_empty());
+                assert!(runtime.graph.lock().vfork_loans.is_empty());
                 assert!(runtime.graph.lock().owner.task(child).is_ok());
             }
             assert!(matches!(
@@ -19310,7 +19417,7 @@ mod tests {
             assert_eq!(entry.take_run_failure(), None);
             assert!(entry.take_handoff_receipt().is_some());
             drop(entry);
-            assert!(runtime.graph.lock().vfork_parents.is_empty());
+            assert!(runtime.graph.lock().vfork_loans.is_empty());
             assert!(channel.generation.generation().raw() > before.raw());
             activate(&runtime, source, &task, parent);
             let mut entry = runtime
