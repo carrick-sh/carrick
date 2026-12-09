@@ -146,6 +146,9 @@ vm_free = [
   "carrick-el1-linux::native_process_runtime::host_test_support::republished_host_file_park_skips_host_work_mark_with_physical_doorbell",
   "carrick-el1-linux::aarch64_process_tests::native_exec_poll_tests::serial_host_arm_fork_exec_child_polls_never_ready_host_socket_twenty_rounds",
   "carrick-el1-linux::aarch64_process_tests::native_exec_poll_tests::serial_host_arm_fork_exec_child_polls_ready_host_socket_twenty_rounds",
+  "carrick-el1-linux::dispatch::tests::native_host_file_stage_answers_unsupported_socket_families_and_protocols",
+  "carrick-x86-cpl0::native_stage::tests::x86_socket_stage_answers_unsupported_families_and_protocols_for_root_and_child",
+  "carrick-kernel::dispatch::net::support::staged_splice_readiness_tests::host_socket_dispatch_validates_families_and_netlink_protocols",
 ]
 embed = [
   "KVM production: carrick-vmm-kvm::cpl0_initial_mm::native_child_inet_tcp_and_udp_cross_to_the_host_network (fork child: blocking TCP connect/send/recv/shutdown/EOF, UDP sendto + poll + recvfrom, poll timeout, non-blocking connect + poll(POLLOUT) + SO_ERROR, TCP over ::1)",
@@ -155,6 +158,7 @@ embed = [
   "KVM production: carrick-vmm-kvm::cpl0_initial_mm::native_child_inet_repoll_after_eintr_waits_its_own_timeout (fork child: a SIGUSR1-interrupted poll is EINTR; the same poll after its deadline passed waits its own timeout; a blocking recvfrom interrupted under SA_RESTART restarts and receives)",
   "KVM production: carrick-vmm-kvm::cpl0_initial_mm::native_fork_exec_child_polls_never_ready_host_socket_twenty_rounds (#2620 part A x86 twin: parent forks, child execs 20x poll(fd, POLLIN, 50ms) on a never-ready UDP socket then _exit(7), parent wait4(-1) returns 7 within 2s)",
   "KVM production: carrick-vmm-kvm::cpl0_initial_mm::native_fork_exec_child_polls_ready_host_socket_twenty_rounds (#2620 part A x86 readiness twin: parent forks, child execs 20x readiness-woken poll(fd, POLLIN) + recvfrom then _exit(7), parent wait4(-1) returns 7 within 2s)",
+  "KVM CLI root + fork child: carrick-cli::x86_kvm_run::mounted_static_x86_proc_modules_and_socket_errnos (#3834: root and fork child receive EAFNOSUPPORT for unserved families, EPROTONOSUPPORT for unsupported AF_INET/AF_INET6/AF_NETLINK protocols, ESOCKTNOSUPPORT for AF_NETLINK stream, EINVAL for invalid socket types/flags, and counted ENOSYS only for unrouted AF_UNIX)",
 ]
 
 [bindings.unresolved]
