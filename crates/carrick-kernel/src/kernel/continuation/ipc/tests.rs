@@ -2261,3 +2261,64 @@ fn host_complete_readiness_mixed_poll_set_handles_aliases_and_pollnval() {
         "mixed set must count slot 1 (dup POLLIN), slot 3 (host POLLIN), and slot 4 (POLLNVAL)"
     );
 }
+
+/// A splice (#1790) owns two pins: its source's (`pin`) and its
+/// destination's (`peer_pin`). The host continuation of one that waited
+/// has moved nothing, so it drops both and reruns the original call; a
+/// plain `finish` drops both too. Asymmetric descriptor numbers, so a rerun
+/// that named the wrong end shows.
+#[test]
+fn el1_splice_host_continuation_reruns_the_call_and_releases_both_pins() {
+    let w = world();
+    let (r1, _w1, _) = w.pipe();
+    let (_r2, w2, destination) = w.pipe();
+    // Pins other than a probe's own on `fd`'s description.
+    let pins = |w: &World, fd: Fd| {
+        let fds = w.region.fd(HostIpcWait);
+        let (probe, _) = fds.pin(w.table, fd).unwrap();
+        let (_, pins) = fds.holds(&probe).unwrap();
+        let _ = fds.unpin(probe);
+        pins - 1
+    };
+    let (before_in, before_out) = (pins(&w, r1), pins(&w, w2));
+    assert_eq!((before_in, before_out), (0, 0));
+    let splice = |w: &World| {
+        let token = w.operation(r1, IpcOpKind::PipeSplice, 64, 76);
+        let (peer, _) = w.region.fd(HostIpcWait).pin(w.table, w2).unwrap();
+        let mut op = w.region.operation(&token).unwrap();
+        op.peer_pin = peer.into_raw();
+        op.peer_object = destination.to_raw();
+        op.buf = IpcUserVa(w2.0 as u64);
+        w.region.update_operation(&token, op).unwrap();
+        assert_eq!(
+            (pins(w, r1), pins(w, w2)),
+            (before_in + 1, before_out + 1),
+            "both ends pinned"
+        );
+        token
+    };
+    let token = splice(&w);
+    w.hand_back(&token, IpcHandback::Continue, 0, 0);
+    let wakes = Wakes::default();
+    let mut mem = memory(&[0; 16]);
+    assert_eq!(
+        complete_handback(&caller(), w.region, token, MM, &mut mem, None, &wakes).unwrap(),
+        IpcHostOutcome::Restart(IpcRestart::Original {
+            x0: r1.0 as u64,
+            nr: 76,
+        }),
+        "the original splice reruns"
+    );
+    assert_eq!(
+        (pins(&w, r1), pins(&w, w2)),
+        (before_in, before_out),
+        "the continuation released both pins"
+    );
+    let token = splice(&w);
+    finish(w.region, token, &wakes).unwrap();
+    assert_eq!(
+        (pins(&w, r1), pins(&w, w2)),
+        (before_in, before_out),
+        "finish released both pins"
+    );
+}
