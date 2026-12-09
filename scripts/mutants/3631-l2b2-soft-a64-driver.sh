@@ -6,6 +6,8 @@
 # production site is broken alone, and its witness must go red at its own
 # assertion.
 #
+#   M0 `debug soft-run` runs the root in the legacy single-process loop
+#      (run_single_process), as on main: the production fix reverted.
 #   M1 the driver reports no executor entry (the pool's accounting).
 #   M2 a blocking outcome is refused instead of parking.
 #   M3 EL1's idle exit with the root parked is refused.
@@ -17,14 +19,15 @@ set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 seat=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
+cli=crates/carrick-cli/src/debug_soft_run.rs
 logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
 
-if [ -n "$(git status --porcelain --untracked-files=no -- "$seat")" ]; then
+if [ -n "$(git status --porcelain --untracked-files=no -- "$seat" "$cli")" ]; then
     echo "refusing to mutate a dirty tree" >&2
     exit 2
 fi
-restore() { git checkout -- "$seat"; }
+restore() { git checkout -- "$seat" "$cli"; }
 trap restore EXIT
 
 witness() {
@@ -77,6 +80,11 @@ mutant() {
     grep -F -m1 -A3 -- "$expected" "$log" || true
 }
 
+for t in "$T_EXIT:$R_POOL" "$T_SLEEP:$R_SLEEP" "$T_PIPE:$R_PIPE"; do
+    mutant M0 "${t%%:*}" "${t#*:}" "$cli" \
+        'carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(config)' \
+        'carrick_softcpu_aarch64_host::run_single_process(config).map(|run| (run, 0))'
+done
 mutant M1 "$T_EXIT" "$R_POOL" "$seat" \
     'let executor_entries = factory.total_exits() as u64;' \
     'let executor_entries = 0u64; let _ = factory.total_exits();'
