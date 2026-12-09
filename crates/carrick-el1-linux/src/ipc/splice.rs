@@ -23,8 +23,9 @@ enum Ends {
     Result(i64),
     /// Not two ring pipes: declined before any effect.
     Declined,
-    /// The table is held by another party: not now.
-    Busy(IpcLeave),
+    /// The table is held by another party: not now. The caller keeps the
+    /// owned operation and leaves through its venue's yield, never an errno.
+    NotNow(IpcLeave),
     /// The table changed under the lookup: look again.
     Again,
 }
@@ -33,7 +34,7 @@ enum Ends {
 enum Seen {
     Closed,
     Open(carrick_el1_abi::ipc::fd::Description),
-    Busy,
+    Held,
     Refused,
 }
 
@@ -41,7 +42,7 @@ fn see(region: &IpcRegion<'_>, table: TableId, fd: Fd) -> Seen {
     match region.fd(EL1_WAIT).get(table, fd) {
         Ok(description) => Seen::Open(description),
         Err(FdError::BadFd) => Seen::Closed,
-        Err(FdError::Contended) => Seen::Busy,
+        Err(FdError::Contended) => Seen::Held,
         Err(_) => Seen::Refused,
     }
 }
@@ -86,7 +87,7 @@ fn pin_end<E: IpcExecution>(
             Err(Ends::Again)
         }
         Err(FdError::BadFd) => Err(Ends::Again),
-        Err(FdError::Contended) => Err(Ends::Busy(IpcLeave::PinContended)),
+        Err(FdError::Contended) => Err(Ends::NotNow(IpcLeave::PinContended)),
         // The pin landed on a reused record the descriptor did not name.
         Err(FdError::PinRaced(raw)) => {
             release_pin(sched, OfdPin::from_raw(raw), region);
@@ -111,8 +112,8 @@ fn pin_ends<E: IpcExecution>(sched: &mut E, venue: &IpcVenue<'_>, op: &mut IpcOp
     let table = TableId::from_raw(table);
     let (fd_in, fd_out) = (Fd(op.orig_x0 as i32), Fd(op.buf.0 as i32));
     let (seen_in, seen_out) = (see(region, table, fd_in), see(region, table, fd_out));
-    if matches!(seen_in, Seen::Busy) || matches!(seen_out, Seen::Busy) {
-        return Ends::Busy(IpcLeave::TableContended);
+    if matches!(seen_in, Seen::Held) || matches!(seen_out, Seen::Held) {
+        return Ends::NotNow(IpcLeave::TableContended);
     }
     if matches!(seen_in, Seen::Refused) || matches!(seen_out, Seen::Refused) {
         note(sched, IpcLeave::TableRefused);
@@ -250,7 +251,7 @@ pub(super) fn run<E: IpcExecution, M: UserCopy>(
                     finish(sched, token, region);
                     return (IpcServed::Forward, false);
                 }
-                Ends::Busy(why) => {
+                Ends::NotNow(why) => {
                     note(sched, why);
                     not_now!(token, IpcLeave::ObjectBusyHost)
                 }
