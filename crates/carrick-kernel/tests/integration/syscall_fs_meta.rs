@@ -2379,6 +2379,35 @@ fn synthetic_cpu_files_render_each_carriers_own_published_count() {
             ncpu,
             "/proc/cpuinfo: {cpuinfo}"
         );
+        // `sched_setaffinity` to CPU 2 only: a CPU of the three-CPU carrier,
+        // and outside the one-CPU carrier.
+        let mut memory = LinearMemory::new(0x4000, vec![0; 0x100]);
+        memory
+            .write_bytes(0x4000, &(1_u64 << 2).to_ne_bytes())
+            .unwrap();
+        let set = dispatcher
+            .dispatch(
+                &dispatcher.capture_one_task_context().unwrap(),
+                SyscallRequest::new(122, SyscallArgs::from([0, 8, 0x4000, 0, 0, 0])),
+                &mut memory,
+                &CompatReporter::default(),
+            )
+            .unwrap();
+        if ncpu > 2 {
+            assert_eq!(
+                set,
+                DispatchOutcome::Returned { value: 0 },
+                "CPU 2 is this carrier's"
+            );
+        } else {
+            assert_eq!(
+                set,
+                DispatchOutcome::Errno {
+                    errno: LinuxErrno::new(22)
+                },
+                "CPU 2 is not this carrier's"
+            );
+        }
         let stat = String::from_utf8(read_synthetic_file(dispatcher, "/proc/stat")).unwrap();
         assert_eq!(
             stat.lines()
