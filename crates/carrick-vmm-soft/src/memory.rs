@@ -21,7 +21,7 @@ use carrick_softcpu_x86::{
     ApicCluster, ExtentRecord, ExtentTable, FrameGpa, LinearPlacement, MmioHoles, OwnerGeneration,
     RootGpa, SoftMmuMemory,
 };
-use carrick_softmmu::{HostWriteError, MAX_PLACEMENT_SEGMENTS, PAGE_SIZE_4K, PlacementSegment};
+use carrick_softmmu::{HostWriteError, PAGE_SIZE_4K, PlacementSegment};
 use carrick_x86_cpl0_host::carrier_memory::{BackingExtent, CarrierMemoryIo, CarrierMemoryRegion};
 use carrick_x86_cpl0_host::cpl0_boot::retained_slots::RetainedCarrierSlots;
 use carrick_x86_cpl0_host::cpl0_boot::{ProductionCpuFactory, fail};
@@ -269,8 +269,12 @@ pub fn publish_worker_backings(
 }
 
 impl CarrierMemoryIo for SoftVm {
+    /// A soft carrier has no hardware memslot table (#3751): a registration
+    /// is one host-heap row here and one [`LinearPlacement`] segment, neither
+    /// of which has a fixed capacity. The slot-id domain is the whole
+    /// namespace; host memory is the only bound on how many are live.
     fn carrier_slot_limit(&self) -> Result<u32, OsError> {
-        u32::try_from(MAX_PLACEMENT_SEGMENTS).map_err(|_| OsError::new("soft slot limit"))
+        Ok(u32::MAX)
     }
 
     unsafe fn set_user_memory_region(&self, region: CarrierMemoryRegion) -> Result<(), OsError> {

@@ -755,6 +755,57 @@ impl WindowSlotBudget {
     }
 }
 
+/// The carrier's slot-id namespace `0..limit`, handed out lowest first.
+///
+/// Ids are minted on first use rather than enumerated up front (#3751): a
+/// software carrier has no hardware memslot table, so its limit is the whole
+/// `u32` id domain and only host memory bounds how many slots are live.
+/// A hardware carrier's limit is the table size its hypervisor reports.
+struct SlotIds {
+    /// Ids released below `next`, reused lowest first.
+    released: BTreeSet<u32>,
+    /// The lowest id never handed out.
+    next: u32,
+    limit: u32,
+}
+
+impl SlotIds {
+    fn new(limit: u32) -> Self {
+        Self {
+            released: BTreeSet::new(),
+            next: 0,
+            limit,
+        }
+    }
+
+    /// How many ids are free.
+    fn len(&self) -> usize {
+        (self.limit - self.next) as usize + self.released.len()
+    }
+
+    /// The lowest free id.
+    fn first(&self) -> Option<u32> {
+        self.released
+            .first()
+            .copied()
+            .or((self.next < self.limit).then_some(self.next))
+    }
+
+    /// Take `slot`, which [`Self::first`] returned.
+    fn remove(&mut self, slot: u32) {
+        if !self.released.remove(&slot) && slot == self.next {
+            self.next += 1;
+        }
+    }
+
+    /// Return `slot` to the namespace.
+    fn insert(&mut self, slot: u32) {
+        if slot < self.next {
+            self.released.insert(slot);
+        }
+    }
+}
+
 /// Drops VM before all registered backing. It exclusively owns its slot
 /// namespace; legacy HvVm::map_memory is never called on this VM.
 pub struct CarrierMemory<M: CarrierMemoryIo> {
@@ -762,7 +813,7 @@ pub struct CarrierMemory<M: CarrierMemoryIo> {
     vm: Arc<M>,
     slots: BTreeMap<u32, Slot>,
     by_gpa: BTreeMap<u64, u32>,
-    free: BTreeSet<u32>,
+    free: SlotIds,
     window_slots: usize,
     aliases: BTreeMap<NonZeroU64, BTreeMap<u64, Alias>>,
     alias_visits: usize,
@@ -826,7 +877,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             vm: Arc::new(vm),
             slots: BTreeMap::new(),
             by_gpa: BTreeMap::new(),
-            free: (0..limit).collect(),
+            free: SlotIds::new(limit),
             window_slots: 0,
             aliases: BTreeMap::new(),
             alias_visits: 0,
@@ -1020,7 +1071,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             .ok_or_else(|| error("carrier slot generation exhausted"))?;
         let mut installed = Vec::new();
         for b in backings {
-            let Some(slot) = self.free.first().copied() else {
+            let Some(slot) = self.free.first() else {
                 return Err(error("carrier memslot capacity"));
             };
             self.generation = self
@@ -1058,7 +1109,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                 return Err(hold_error(reason));
             }
             self.by_gpa.insert(b.extent.base.raw(), slot);
-            self.free.remove(&slot);
+            self.free.remove(slot);
             self.peak_slots = self.peak_slots.max(self.slots.len());
             installed.push(handle);
         }
