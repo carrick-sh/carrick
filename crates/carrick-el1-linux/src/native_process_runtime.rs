@@ -3659,6 +3659,29 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         state.members.get(key).map(|member| member.runtime.clone())
     }
 
+    /// How many live vfork loans hold the MM of `record`'s process: zero
+    /// while it is `Owned`.
+    #[cfg(test)]
+    pub(crate) fn vfork_holders_for_test(
+        &self,
+        zone: &ZoneTables<C>,
+        record: RecordRef,
+    ) -> Option<u32> {
+        let state = self.state.lock();
+        let key = state.records.get(&Self::record_key(zone, record))?;
+        let member = state.members.get(key)?;
+        let tenancy = member
+            .runtime
+            .graph
+            .lock()
+            .vfork_loans
+            .tenancy(member.process);
+        Some(match tenancy {
+            vfork_loans::MmTenancy::Owned => 0,
+            vfork_loans::MmTenancy::Lent { holders } => holders.get(),
+        })
+    }
+
     /// Classify a retained record against its own graph, including roots whose
     /// visible PID is not 1. An unregistered record is not a native child.
     pub fn record_is_fork_child(&self, zone: &ZoneTables<C>, record: RecordRef) -> bool {
