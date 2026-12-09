@@ -997,11 +997,14 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    engine: SoftAarch64Engine<X>,
+    // Fields drop in order: the dispatcher leaves before the aperture, and
+    // the engine, which maps the EL1 region the aperture's retirement
+    // writes, leaves last.
     dispatcher: SyscallDispatcher,
     root: carrick_kernel::kernel::KernelContext,
     wake_slot: Arc<SingleCarrierHandbackWait>,
     scope: El1ApertureScope,
+    engine: SoftAarch64Engine<X>,
 }
 
 /// The soft carrier a shared-executor seat drives (#3631 L2b-2): its
