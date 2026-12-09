@@ -1834,8 +1834,29 @@ fn arm_nested_vfork_holds_its_mm_owner_mm_until_each_borrower_exits() {
         assert_ne!(child, caller);
         child
     };
+    // #3799 steps 4-6 and 9 through the ARM vector adapter: each vfork
+    // crosses once for a lifecycle record and takes no fork-stock loan, and
+    // each borrower's exit returns exactly its own record.
+    let stock_loans = || super::VFORK_LIFECYCLES.with(|l| l.borrow().stock_loans);
+    let loans_before = stock_loans();
+    let lifecycles = || super::VFORK_LIFECYCLES.with(|l| {
+        let l = l.borrow();
+        (l.lends.clone(), l.returns.clone(), l.live.len())
+    });
+    let (lends_before, returns_before, _) = lifecycles();
     let first = vfork(&mut harness, &mut cpu, parent, &first_stack);
     assert_eq!(holders(), 1);
+    assert_eq!(
+        stock_loans(),
+        loans_before,
+        "a vfork takes no fork-stock loan: its child runs on the lender's MM"
+    );
+    assert_eq!(lifecycles().0.len(), lends_before.len() + 1);
+    assert_eq!(
+        harness.fixture.zone.record(first).identity().mm,
+        harness.fixture.zone.record(parent).identity().mm,
+        "the vfork child's record names its lender's MM"
+    );
     let nested = vfork(&mut harness, &mut cpu, first, &nested_stack);
     assert_eq!(
         holders(),
@@ -1861,9 +1882,27 @@ fn arm_nested_vfork_holds_its_mm_owner_mm_until_each_borrower_exits() {
         "the nested borrower's end must leave the parent's MM lent to the \
          middle child"
     );
+    {
+        let (lends, returns, live) = lifecycles();
+        assert_eq!(
+            returns[returns_before.len()..],
+            lends[lends_before.len() + 1..],
+            "the nested borrower's exit returned its own record, not the              middle child's"
+        );
+        assert_eq!(live, 1, "the middle child still holds its record");
+    }
     // The middle child's exit ends the last loan.
     harness.exit_current_child(38, &mut cpu, &mut exit_frame);
     assert_eq!(holders(), 0, "the last holder's exit returns the MM");
+    let (lends, returns, live) = lifecycles();
+    assert_eq!(lends.len(), lends_before.len() + 2);
+    assert_eq!(
+        returns[returns_before.len()..],
+        [lends[lends_before.len() + 1], lends[lends_before.len()]],
+        "each borrower returned its own lifecycle record, nested first"
+    );
+    assert_eq!(live, 0, "no lifecycle loan outlives its borrower");
+    assert_eq!(stock_loans(), loans_before, "no vfork round took fork stock");
 }
 
 /// #2276: a host-loaded root's zero-stack vfork leaves a child live while a
