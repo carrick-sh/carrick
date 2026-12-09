@@ -4127,7 +4127,7 @@ impl<T> ReservedLoan<T> {
 
 pub mod crossing;
 mod lifecycle_loan;
-pub use lifecycle_loan::{LentLifecycleGrant, LifecycleLoanId};
+pub use lifecycle_loan::{BorrowedExecSettlements, LentLifecycleGrant, LifecycleLoanId};
 
 #[cfg(test)]
 mod tests;
