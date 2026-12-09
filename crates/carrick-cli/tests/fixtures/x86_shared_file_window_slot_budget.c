@@ -1,8 +1,9 @@
 // Exhausting the carrier shared-window slot budget across successive mappings
 // (#1338 A1, #2975 P0 3).
 //
-// Maps, touches, and unmaps successive 2 MiB file chunks while keeping only one
-// mapping live at a time. Before WindowSlotBudget moved slot admission and
+// Maps and touches successive 2 MiB file chunks, keeping every mapping live:
+// an unmapped chunk's slot is reclaimed once its last source goes (#3176), so
+// only live mappings exhaust the budget. Before WindowSlotBudget moved slot admission and
 // installation to mmap time, mmap always succeeded and touching the first chunk
 // past the carrier slot limit crashed the run with a TrapError.
 //
@@ -111,7 +112,6 @@ void _start(void) {
     }
     volatile unsigned char *b0 = (volatile unsigned char *)p0;
     b0[0] = 0x42;
-    sc(MUNMAP, p0, CHUNK, 0, 0, 0, 0);
 
     unsigned long off = CHUNK;
     unsigned long total_chunks = 1;
@@ -126,7 +126,6 @@ void _start(void) {
         for (unsigned long i = 0; i < BATCH_CHUNKS; i++) {
             bytes[i * CHUNK] = (unsigned char)(0x10 + (i & 0x3f));
         }
-        sc(MUNMAP, p, BATCH_BYTES, 0, 0, 0, 0);
         off += BATCH_BYTES;
         total_chunks += BATCH_CHUNKS;
     }
@@ -144,7 +143,6 @@ void _start(void) {
         }
         volatile unsigned char *bytes = (volatile unsigned char *)p;
         bytes[0] = 0x77;
-        sc(MUNMAP, p, CHUNK, 0, 0, 0, 0);
         off += CHUNK;
         total_chunks += 1;
     }
