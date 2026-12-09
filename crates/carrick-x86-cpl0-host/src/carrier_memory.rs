@@ -2011,12 +2011,8 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         // mapping of exactly `len` bytes; no guest descriptor names it (the
         // caller's contract), and the memslot stays registered: the host's
         // next touch, or the guest's, reads a zero-filled page.
-        if unsafe { libc::madvise(host.cast(), extent.len, libc::MADV_DONTNEED) } != 0 {
-            return Err(error(format!(
-                "reclaimed slot discard: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        unsafe { zero_vacated_extent(host, extent.len) }
+            .map_err(|e| error(format!("reclaimed slot discard: {e}")))?;
         // A carrier that caches decoded guest code per page (the soft CPU)
         // must forget the old bytes; KVM ignores it.
         self.vm.host_wrote_ram(extent.base, extent.len);
@@ -2575,6 +2571,51 @@ impl<M: CarrierMemoryIo> DescriptorWords<'_, M> {
         Ok(unsafe { &*ptr.cast::<AtomicU64>() })
     }
 }
+/// Make every page of a vacated private extent read zero for its reuse
+/// (#3105), keeping the host residency it already has.
+///
+/// A host page still resident is zeroed in place. Discarding it instead
+/// (`MADV_DONTNEED`) also zaps its stage-2 entry, so the reuse's first
+/// guest touch of every page exits to the hypervisor, which faults in and
+/// clears a new host page: on nested KVM that refault was most of a
+/// first-touch fault's cost in a map, touch, unmap loop. A page not resident
+/// (never touched, or swapped out) is discarded as before, so a swapped
+/// page's old bytes never come back and an untouched one stays unallocated.
+///
+/// # Safety
+/// `host` is the start of a live private anonymous host mapping of `len`
+/// bytes, page aligned, that nothing else reads or writes during the call.
+unsafe fn zero_vacated_extent(host: *mut u8, len: usize) -> std::io::Result<()> {
+    const PAGE: usize = 4096;
+    let pages = len.div_ceil(PAGE);
+    let mut resident = vec![0u8; pages];
+    // SAFETY: `host..host + len` is a live mapping (the caller's contract)
+    // and `resident` holds one byte per page of it.
+    if unsafe { libc::mincore(host.cast(), len, resident.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut page = 0;
+    while page < pages {
+        let in_core = resident[page] & 1 != 0;
+        let run = resident[page..]
+            .iter()
+            .take_while(|&&state| (state & 1 != 0) == in_core)
+            .count();
+        let start = page * PAGE;
+        let bytes = (run * PAGE).min(len - start);
+        // SAFETY: `start..start + bytes` lies inside the caller's mapping.
+        let at = unsafe { host.add(start) };
+        if in_core {
+            // SAFETY: as above; nothing else accesses the mapping.
+            unsafe { std::ptr::write_bytes(at, 0, bytes) };
+        } else if unsafe { libc::madvise(at.cast(), bytes, libc::MADV_DONTNEED) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        page += run;
+    }
+    Ok(())
+}
+
 impl<M: CarrierMemoryIo> LiveDescriptorWords for DescriptorWords<'_, M> {
     fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
         Ok(self.atomic(pa)?.load(Ordering::Acquire))
