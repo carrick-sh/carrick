@@ -546,6 +546,8 @@ surfaces = [
   { path = "crates/carrick-el1-linux/src/native_process_runtime/tests/terminal_park.rs", contract = "process.native.terminal-child" },
   { path = "crates/carrick-el1-linux/src/native_process_runtime/thread_stock.rs", contract = "core.lifecycle.publication" },
   { path = "crates/carrick-el1-linux/src/native_process_runtime/thread_stock.rs", contract = "kernel.el1.thread-lifecycle" },
+  { path = "crates/carrick-el1-linux/src/native_process_runtime/vfork_loans.rs", contract = "kernel.el1.fork-cow" },
+  { path = "crates/carrick-el1-linux/src/native_process_runtime/vfork_loans.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-el1-linux/src/native_process_signals.rs", contract = "kernel.copyout.owner-refusal" },
   { path = "crates/carrick-el1-linux/src/native_process_signals.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-el1-linux/src/native_process_signals.rs", contract = "kernel.el1.thread-lifecycle" },

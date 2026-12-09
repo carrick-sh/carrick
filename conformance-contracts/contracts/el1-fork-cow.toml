@@ -1,3 +1,12 @@
+# #3799 (plan B step 2): the ring Graph's vfork loan table
+# (carrick-el1-linux native_process_runtime::vfork_loans) replaces the
+# untyped vfork_parents row; it decides a lender MM's tenancy (Owned, or Lent
+# with its holder count). A suspended vfork parent is interrupted only by a
+# fatal signal; a non-fatal one stays pending until release (vfork(2)).
+# Witnesses: vfork_parent_stays_suspended_until_child_execs_or_exits
+# (SIGUSR1 and SIGKILL cases), arm_vfork_parent_keeps_a_non_fatal_signal_
+# pending_until_release, vfork_loans::tests. The child still runs on its COW
+# MM: fork expectations and budgets are unchanged.
 # #3799 (step 1): a CLONE_VM|CLONE_VFORK child's lifecycle-only stock loan
 # (carrick-hal ForkStock::lend_lifecycle / return_lent_lifecycle /
 # lent_lifecycle_id, wire record carrick-el1-abi VforkLifecycleExchange).
