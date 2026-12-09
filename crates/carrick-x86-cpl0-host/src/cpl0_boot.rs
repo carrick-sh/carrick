@@ -7628,7 +7628,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
 
     /// Read-only: each live MM's notification revision for `cause`, so a
     /// fixture can witness which MMs a crossing's release published.
-    #[cfg(feature = "test-support")]
+    #[cfg(feature = "fixture-observe")]
     pub fn fixture_space_notification_revisions(
         &self,
         cause: carrick_sched_core::spaces::notification::SpaceWaitCause,
