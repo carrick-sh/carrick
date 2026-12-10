@@ -1,13 +1,18 @@
-// #3153: two live threads in one MM race a first fault on a shared-file
-// window against munmap plus a disjoint remap of that window. The fault may
-// read the old mapping or take SIGSEGV after munmap, but descriptor settlement
-// must stay ordered with the sibling edit. Linux prints `R` and exits 7.
+// #3153: two live threads in one MM race a first touch of a shared-file
+// window page against a sibling edit of that page. The touch is a hardware
+// load (`movb`), or with -DNATIVE_TOUCH a pread(2) copy-out into the page
+// (the native-service path). The sibling edit is munmap, or with
+// -DSIBLING_MPROTECT an mprotect(PROT_READ) followed by the munmap that
+// resets the round. The touch may complete, take SIGSEGV (hardware) or
+// EFAULT (pread) after the unmap or protect, but descriptor publication must
+// stay ordered with the sibling edit. Linux prints `R` and exits 7.
 //
 // No libc.
 #ifndef ROUNDS
 #define ROUNDS 3000
 #endif
 #define PAGE 4096L
+#define PROT_READ 1L
 #define PROT_RW 3L
 #define MAP_SHARED_FIXED_NOREPLACE 0x100001L
 #define CLONE_THREAD_FLAGS 0x50f00L
@@ -70,6 +75,7 @@ static volatile long finished = -1;
 static volatile long stop;
 static volatile long touches;
 static volatile long segvs;
+static long window_fd = -1;
 
 static void on_segv(int sig, void *info, void *context) {
     (void)info;
@@ -87,8 +93,20 @@ static void toucher(void *unused) {
         while (posted < round)
             sc(24, 0, 0, 0, 0, 0, 0);
         touching = round;
+#ifdef NATIVE_TOUCH
+        long read = sc(17, window_fd, OLD_ADDR, 1, 0, 0, 0);
+        if (read == 1)
+            touches++;
+        else if (read == -14)
+            segvs++;
+        else
+            quit(95);
+#else
+        long before = segvs;
         (void)probe_byte((volatile unsigned char *)OLD_ADDR);
-        touches++;
+        if (segvs == before)
+            touches++;
+#endif
         finished = round;
     }
     stop = 1;
@@ -108,6 +126,7 @@ void start_c(void) {
                  0600, 0, 0);
     if (fd < 0 || sc(77, fd, PAGE, 0, 0, 0, 0) != 0)
         quit(99);
+    window_fd = fd;
     // Keep the file source live independently of the raced reservation. This
     // isolates descriptor publication ordering from #3838's separate source-
     // retention fix while still driving the same Map/unmap interleaving.
@@ -134,14 +153,23 @@ void start_c(void) {
             sc(24, 0, 0, 0, 0, 0, 0);
         for (long spin = 0; spin < (round & 31); spin++)
             __asm__ volatile("pause" ::: "memory");
+#ifdef SIBLING_MPROTECT
+        if (sc(10, OLD_ADDR, PAGE, PROT_READ, 0, 0, 0) != 0)
+            quit(98);
+        while (finished < round)
+            sc(24, 0, 0, 0, 0, 0, 0);
+        if (sc(11, OLD_ADDR, PAGE, 0, 0, 0, 0) != 0)
+            quit(99);
+#else
         if (sc(11, OLD_ADDR, PAGE, 0, 0, 0, 0) != 0)
             quit(99);
         while (finished < round)
             sc(24, 0, 0, 0, 0, 0, 0);
+#endif
     }
     while (!stop)
         sc(24, 0, 0, 0, 0, 0, 0);
-    if (touches + segvs < ROUNDS)
+    if (touches + segvs != ROUNDS)
         quit(96);
     sc(1, 1, (long)"R\n", 2, 0, 0, 0);
     quit(7);
