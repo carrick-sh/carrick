@@ -737,3 +737,241 @@ fn soft_a64_native_root_reports_its_death_signal() {
     assert_eq!(run.exit_code, 137);
     assert_eq!(run.reply_census.kernel_dispatched, 0, "kill stays in EL1");
 }
+
+/// A root that exits at once with status 42.
+#[cfg(feature = "carrier-pool-test-control")]
+fn exit_42_elf() -> Vec<u8> {
+    program_elf(
+        &[
+            0xd280_0540, // movz x0, #42
+            0xd280_0bc8, // movz x8, #94 (exit_group)
+            0xd400_0001, // svc #0
+            0x1400_0000, // b .
+        ],
+        &[],
+    )
+}
+
+/// What one production root run came to.
+#[cfg(feature = "carrier-pool-test-control")]
+#[derive(Debug, PartialEq, Eq)]
+enum RootRun {
+    Exited(i32),
+    Refused(String),
+    Unwound(String),
+}
+
+/// Run the production root driver (`execute_root`) on its own thread,
+/// stopped at `fault` if one is given. The harness bounds the wait, so a
+/// teardown that never finishes is a failure with a name, not a hung run.
+#[cfg(feature = "carrier-pool-test-control")]
+fn run_root_stopped_at(
+    fault: Option<(
+        super::root_driver_fault::Stage,
+        super::root_driver_fault::Exit,
+    )>,
+) -> (
+    RootRun,
+    Vec<carrick_softcpu_aarch64_host::SoftRetirementStep>,
+) {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use carrick_softcpu_aarch64_host::{SoftSingleProcessConfig, take_soft_retirement_trace};
+
+    let _ = take_soft_retirement_trace();
+    let (done, outcome) = mpsc::channel();
+    let driver = std::thread::spawn(move || {
+        let elf = exit_42_elf();
+        let mut config = SoftSingleProcessConfig::new(&elf, "/exit-42");
+        let el1 = std::env::var_os("CARRICK_A64_ELF")
+            .map(|path| std::fs::read(path).expect("read the production EL1 image"));
+        config.el1_elf_override = el1.as_deref();
+        config.max_syscalls = 128;
+        if let Some((stage, exit)) = fault {
+            super::root_driver_fault::arm(stage, exit);
+        }
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The run (and the engine it hands back) is dropped in here.
+            super::execute_root(&config).map(|(run, _, _)| run.exit_code)
+        }));
+        let _ = done.send(match run {
+            Ok(Ok(code)) => RootRun::Exited(code),
+            Ok(Err(refused)) => RootRun::Refused(refused),
+            Err(payload) => RootRun::Unwound(
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| "a foreign panic".to_owned()),
+            ),
+        });
+    });
+    let run = outcome
+        .recv_timeout(Duration::from_secs(120))
+        .unwrap_or_else(|_| panic!("the root driver stopped at {fault:?} never came back"));
+    driver.join().expect("join the root driver");
+    (run, take_soft_retirement_trace())
+}
+
+/// The one order, as a dropped carrier takes it. A retired carrier takes
+/// the same steps and hands its engine to the run instead of dropping it.
+#[cfg(feature = "carrier-pool-test-control")]
+const RETIREMENT_ORDER: [carrick_softcpu_aarch64_host::SoftRetirementStep; 7] = {
+    use carrick_softcpu_aarch64_host::SoftRetirementStep as Step;
+    [
+        Step::Zone,
+        Step::RootThread,
+        Step::RootContext,
+        Step::Dispatcher,
+        Step::Kernel,
+        Step::Aperture,
+        Step::Engine,
+    ]
+};
+
+/// #3839 review P0 3: a completed production run retires its carrier in the
+/// one order, through `SoftSeatCarrier::retire`.
+#[cfg(feature = "carrier-pool-test-control")]
+#[test]
+fn soft_a64_root_retires_its_carrier_in_order_after_a_completed_run() {
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let (run, steps) = run_root_stopped_at(None);
+    assert_eq!(
+        steps,
+        RETIREMENT_ORDER[..6],
+        "a completed run closes the zone, releases the kernel graph, then retires the aperture \
+         (the run: {run:?})"
+    );
+    assert_eq!(run, RootRun::Exited(42));
+}
+
+/// #3839 review P0 3: every early `Err` return of the production root
+/// driver retires the carrier in the one order, wherever the carrier is at
+/// that point (held by the driver, unclaimed in the seat factory, on the
+/// worker's seat, handed back), and leaves the host able to run the next
+/// root: the carrier lease is released and nothing is stranded.
+#[cfg(feature = "carrier-pool-test-control")]
+#[test]
+fn soft_a64_root_early_return_retires_its_carrier_in_order() {
+    use super::root_driver_fault::{Exit, Stage};
+
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    // Before the zone starts there is no zone to close. Once the driver
+    // took the carrier back, it retires it (the engine goes to the run);
+    // before that, the carrier is dropped where it is.
+    let cases: [(Stage, &[_]); 6] = [
+        (Stage::Booted, &RETIREMENT_ORDER[1..]),
+        (Stage::ZoneStarted, &RETIREMENT_ORDER),
+        (Stage::Supplied, &RETIREMENT_ORDER[..6]),
+        (Stage::PoolRunning, &RETIREMENT_ORDER[..6]),
+        (Stage::PoolStopped, &RETIREMENT_ORDER[..6]),
+        (Stage::Reclaimed, &RETIREMENT_ORDER[..6]),
+    ];
+    for (stage, order) in cases {
+        let (run, steps) = run_root_stopped_at(Some((stage, Exit::Return)));
+        assert_eq!(
+            steps, order,
+            "retirement after an early return at {stage:?} (the run: {run:?})"
+        );
+        assert_eq!(
+            run,
+            RootRun::Refused(format!("root driver stopped at {stage:?}")),
+            "the driver's own stop is the run's error"
+        );
+        let (next, steps) = run_root_stopped_at(None);
+        assert_eq!(
+            next,
+            RootRun::Exited(42),
+            "the next root runs after an early return at {stage:?}"
+        );
+        assert_eq!(steps, RETIREMENT_ORDER[..6]);
+    }
+}
+
+/// #3839 review P0 3: a panic unwinding through the production root driver
+/// retires the carrier in the one order too. While the pool runs, its
+/// worker holds the carrier on its seat: the unwind stops and joins the
+/// pool first, so the carrier is back before it is dropped.
+#[cfg(feature = "carrier-pool-test-control")]
+#[test]
+fn soft_a64_root_unwind_retires_its_carrier_in_order() {
+    use super::root_driver_fault::{Exit, Stage};
+
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let cases: [(Stage, &[_]); 6] = [
+        (Stage::Booted, &RETIREMENT_ORDER[1..]),
+        (Stage::ZoneStarted, &RETIREMENT_ORDER),
+        (Stage::Supplied, &RETIREMENT_ORDER),
+        (Stage::PoolRunning, &RETIREMENT_ORDER),
+        (Stage::PoolStopped, &RETIREMENT_ORDER),
+        (Stage::Reclaimed, &RETIREMENT_ORDER),
+    ];
+    for (stage, order) in cases {
+        let (run, steps) = run_root_stopped_at(Some((stage, Exit::Unwind)));
+        assert_eq!(
+            steps, order,
+            "retirement after an unwind at {stage:?} (the run: {run:?})"
+        );
+        assert_eq!(
+            run,
+            RootRun::Unwound(format!("root driver unwound at {stage:?}"))
+        );
+        let (next, steps) = run_root_stopped_at(None);
+        assert_eq!(
+            next,
+            RootRun::Exited(42),
+            "the next root runs after an unwind at {stage:?}"
+        );
+        assert_eq!(steps, RETIREMENT_ORDER[..6]);
+    }
+}
+
+/// #3839 review P0 3, path 4: a seat hands its carrier back through a
+/// poisoned return slot, and the driver takes it back through one. The
+/// worker never drops the carrier itself.
+#[test]
+fn soft_a64_seat_returns_its_carrier_through_a_poisoned_slot() {
+    let factory = SoftA64SeatFactory::new(engine());
+    let seat = factory.claim(0).expect("slot 0 is the seat");
+    let returned = Arc::clone(&factory.returned);
+    let poisoner = std::thread::spawn(move || {
+        let _held = returned.lock().expect("lock the return slot");
+        std::panic::resume_unwind(Box::new("poison the return slot"));
+    });
+    assert!(poisoner.join().is_err());
+    assert!(
+        factory.returned.is_poisoned(),
+        "the return slot is poisoned"
+    );
+    drop(seat);
+    let carrier = factory
+        .take_back()
+        .expect("a poisoned return slot still hands the carrier back");
+    assert!(carrier.engine().is_some(), "the carrier came back whole");
+    assert!(
+        factory.take_back().is_none(),
+        "one carrier, taken back once"
+    );
+}
+
+/// A supply to a factory that already holds a carrier is refused, and the
+/// refused carrier stays with its owner.
+#[test]
+fn soft_a64_seat_factory_refuses_a_second_carrier_and_leaves_it_with_its_owner() {
+    use carrick_softcpu_aarch64_host::SoftSeatCarrier;
+
+    let factory = SoftA64SeatFactory::new(engine());
+    let mut second = Some(SoftSeatCarrier::bare(engine()));
+    let refused = factory.supply(&mut second).expect_err("one carrier only");
+    assert!(refused.contains("already held a carrier"), "{refused}");
+    assert!(second.is_some(), "the refused carrier is still its owner's");
+    let empty = SoftA64SeatFactory::unsupplied();
+    empty
+        .supply(&mut second)
+        .expect("an empty factory takes it");
+    assert!(second.is_none(), "the supplied carrier left its owner");
+    assert!(
+        empty.claim(0).is_ok(),
+        "the seat claims the supplied carrier"
+    );
+}
