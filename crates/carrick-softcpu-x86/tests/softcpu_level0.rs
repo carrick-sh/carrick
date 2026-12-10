@@ -6973,7 +6973,11 @@ fn direct_call_pushes_its_return_address_inside_translated_code() {
             cpu.context_mut().gpr[reg::RSP] = rsp;
             cpu.context_mut().gpr[reg::RAX] = RAX;
             cpu.context_mut().rflags = FLAGS;
-            step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip: target });
+            step_ok(
+                &mut cpu,
+                &mut mem,
+                SoftCpuExit::Continue { next_rip: target },
+            );
             assert_eq!(cpu.context().rip, target);
             assert_eq!(cpu.context().gpr[reg::RSP], rsp - 8, "rsp={rsp:#x}");
             assert_eq!(cpu.context().gpr[reg::RAX], RAX, "RAX carried the push");
