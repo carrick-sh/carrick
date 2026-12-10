@@ -229,10 +229,12 @@ impl VforkLoans {
     /// Whether `mm_owner` exited while loans held its MM.
     #[cfg(test)]
     pub(super) fn is_orphaned(&self, mm_owner: TaskKey) -> bool {
-        self.orphaned.contains_key(&MmOwner {
-            task: mm_owner,
-            mm: test_mm(mm_owner),
-        })
+        self.is_orphaned_on(mm_owner, test_mm(mm_owner))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_orphaned_on(&self, task: TaskKey, mm: ReservationMm) -> bool {
+        self.orphaned.contains_key(&MmOwner { task, mm })
     }
 
     /// Open `borrower`'s loan from `lender`. The MM it borrows is the one
