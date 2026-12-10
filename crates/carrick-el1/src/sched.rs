@@ -319,10 +319,11 @@ pub trait ThreadCpu {
 /// underflow, names no instruction to rerun: a broken invariant.
 #[track_caller]
 fn corrupt_frame_position() -> ! {
-    #[cfg(target_os = "none")]
-    hw::fatal_entry_binding(carrick_el1_abi::EntryBindingFatalReason::EntryBinding);
-    #[cfg(not(target_os = "none"))]
-    panic!("loaded frame has no syscall instruction to rerun (#2900)")
+    crate::ring_fatal!(
+        carrick_el1_abi::EntryBindingFatalReason::EntryBinding,
+        "el1::sched",
+        "loaded frame has no syscall instruction to rerun (#2900)"
+    )
 }
 
 /// Scheduler effect of the native owner resume checkpoint.
@@ -1477,10 +1478,11 @@ impl ExitWord {
 #[inline(never)]
 #[track_caller]
 fn idle_exit_without_slot() -> ! {
-    #[cfg(target_os = "none")]
-    hw::fatal_entry_binding(carrick_el1_abi::EntryBindingFatalReason::EntryBinding);
-    #[cfg(not(target_os = "none"))]
-    panic!("an idle exit names no zone slot to vacate")
+    crate::ring_fatal!(
+        carrick_el1_abi::EntryBindingFatalReason::EntryBinding,
+        "el1::sched",
+        "an idle exit names no zone slot to vacate"
+    )
 }
 
 /// Whether a switch-in may keep the installed `mm`: the shared
@@ -1525,13 +1527,9 @@ fn keeps_installed_root(zone: &ZoneTables, slot: SlotId, mm: u64, live: Option<u
 #[inline(never)]
 #[track_caller]
 fn stale_root(slot: SlotId, mm: u64, live: u64, expected: u64) -> ! {
-    #[cfg(target_os = "none")]
-    {
-        let _ = (slot, mm, live, expected);
-        hw::fatal_entry_binding(carrick_el1_abi::EntryBindingFatalReason::SwitchInStaleRoot);
-    }
-    #[cfg(not(target_os = "none"))]
-    panic!(
+    crate::ring_fatal!(
+        carrick_el1_abi::EntryBindingFatalReason::SwitchInStaleRoot,
+        "el1::sched",
         "switch-in on a stale root: slot={} mm={mm} live={live:#x} expected={expected:#x}",
         slot.raw()
     )
@@ -1728,6 +1726,10 @@ impl ThreadCpu for FakeCpu {
         }
         match self.timer {
             Some(cval) => self.now = self.now.max(cval),
+            #[expect(
+                clippy::panic,
+                reason = "host-test FakeCpu double fails fast on deadlock instead of hanging the test runner"
+            )]
             None => panic!("WFI with no timer and no interrupt: the vCPU would sleep forever"),
         }
     }

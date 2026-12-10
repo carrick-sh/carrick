@@ -1,4 +1,5 @@
 //! VM-free fixtures of the real reservation, descriptor, scheduler and transfer owners.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use carrick_el1::fault::{NoopCowResolver, NoopPreparedResolver};
 use carrick_el1::memory::reservations::{Layout, ResolvedReservationNodes, SharedReservations};

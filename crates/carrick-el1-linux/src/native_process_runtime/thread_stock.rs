@@ -952,6 +952,7 @@ pub(crate) fn claim_counts<M: Clone, C: ProcessContext>(
         .with_view(&carrick_sched_core::ShortLockSpin, |ns| ns.counts())
 }
 #[cfg(all(test, not(target_os = "macos")))]
+#[allow(clippy::expect_used)]
 pub(crate) fn retain_signal_snapshot<'a, M: Clone, C: ProcessContext>(
     runtime: &NativeProcessRuntime<'a, M, C>,
     record: carrick_el1_abi::RecordRef,
@@ -972,6 +973,7 @@ pub(crate) fn retain_signal_snapshot<'a, M: Clone, C: ProcessContext>(
         .expect("registered signal projection")
 }
 #[cfg(all(test, not(target_os = "macos")))]
+#[allow(clippy::expect_used)]
 pub(crate) fn retain_transient_control_pin<'a, M: Clone, C: ProcessContext>(
     runtime: &NativeProcessRuntime<'a, M, C>,
     record: carrick_el1_abi::RecordRef,
@@ -989,6 +991,7 @@ pub(crate) fn retain_transient_control_pin<'a, M: Clone, C: ProcessContext>(
 }
 
 #[cfg(all(test, not(target_os = "macos")))]
+#[allow(clippy::unwrap_used, clippy::panic)]
 pub(crate) fn claim_sibling_births<M: Clone, C: ProcessContext>(
     runtime: &NativeProcessRuntime<'_, M, C>,
     record: RecordRef,
