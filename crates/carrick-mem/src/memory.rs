@@ -7725,6 +7725,30 @@ mod loader_tests {
     }
 
     #[test]
+    fn arm_elf_load_reports_aggregate_payload_exhaustion() {
+        const PAYLOAD: usize = 8 * 1024 * 1024;
+        let mut elf = synthetic_elf(ET_EXEC_TYPE, 183, 0x400000, 0x400000, None);
+        elf.resize(0x1000 + PAYLOAD, 0x5a);
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[56..58].copy_from_slice(&4_u16.to_le_bytes());
+        for index in 0..4 {
+            let ph = 64 + index * 56;
+            if index != 0 {
+                elf.copy_within(64..120, ph);
+            }
+            let address = 0x400000_u64 + index as u64 * 0x200_0000;
+            elf[ph + 16..ph + 24].copy_from_slice(&address.to_le_bytes());
+            elf[ph + 24..ph + 32].copy_from_slice(&address.to_le_bytes());
+            elf[ph + 32..ph + 40].copy_from_slice(&(PAYLOAD as u64).to_le_bytes());
+            elf[ph + 40..ph + 48].copy_from_slice(&(PAYLOAD as u64).to_le_bytes());
+        }
+        assert!(matches!(
+            AddressSpace::load_elf_bytes(&elf),
+            Err(AddressSpaceError::LoadPayloadTooLarge(size)) if size == PAYLOAD as u64
+        ));
+    }
+
+    #[test]
     fn x86_elf_load_refuses_an_unbounded_initial_mapping_extent() {
         let start = 0x400000;
         let mut elf = synthetic_elf(ET_EXEC_TYPE, EM_X86_64, start, start, None);
