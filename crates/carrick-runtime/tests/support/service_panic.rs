@@ -7,7 +7,8 @@ use std::time::Duration;
 use camino::Utf8PathBuf;
 use carrick_kernel::dispatch::{PipedOutput, StdioSink};
 use carrick_kernel::kernel::container::LaunchContext;
-use carrick_runtime::{CarrierRuntime, Runtime, RuntimeError, RuntimeExtensions, prepare_on};
+use carrick_kernel::run_result::RuntimeError;
+use carrick_runtime::{CarrierRuntime, Runtime, RuntimeExtensions, prepare_on};
 use carrick_spec::{Mount, PidMode, RunSpec, StdioMode};
 use wait_timeout::ChildExt;
 
