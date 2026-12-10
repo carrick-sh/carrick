@@ -300,6 +300,39 @@ impl PendingPrepare {
     }
 }
 
+/// A native reply whose applied grant an exclusion settled ahead of its
+/// owner's own settlement crossing (#3153): what that crossing must still
+/// name to collect the verdict.
+pub(super) struct SettledNativeReply {
+    execution: GrantExecution,
+    window: PortalGrantWindow,
+    generation: NonZeroU64,
+}
+
+impl SettledNativeReply {
+    fn of(pending: &PendingPrepare) -> Self {
+        Self {
+            execution: pending.execution,
+            window: pending.window,
+            generation: pending.txn.id.generation,
+        }
+    }
+    fn authenticates(
+        &self,
+        execution: GrantExecution,
+        owner: carrick_el1_abi::El1MmHandle,
+        generation: NonZeroU64,
+    ) -> bool {
+        execution.context == self.execution.context
+            && execution.binding.task == self.execution.binding.task
+            && execution.binding.thread_generation == self.execution.binding.thread_generation
+            && owner.carrier() == self.window.operation.carrier
+            && owner.mm() == self.window.operation.mm
+            && owner.incarnation() == self.window.operation.incarnation
+            && generation == self.generation
+    }
+}
+
 /// One copy-on-write replacement grant the carrier published in an MM's pool
 /// and has not settled. The grant is the MM's: any member holding the MM's
 /// editor may claim it, for any of the MM's copy-on-write pages, from either
@@ -1813,9 +1846,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 address,
             )
         }?;
-        let native_reply = settlement
-            .request()
-            .filter(|(_, _, address)| self.native_backing_pending.contains_key(address));
+        let native_reply = settlement.request().filter(|(_, _, address)| {
+            self.native_backing_pending.contains_key(address)
+                || self.native_backing_settled.contains_key(address)
+        });
         let accepted = if let Some((owner, generation, reply_address)) = native_reply {
             self.settle_native_backing_reply(execution, owner, generation, reply_address)?
         } else {
@@ -3144,7 +3178,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             };
             match self.settled_pause(release, pending.window.operation.mm)? {
                 Ok((pause, _)) => {
-                    self.settle_backing_grant(pending, reply, Some(&pause))?;
+                    self.settle_backing_grant(pending, reply, Some(pause.proof()))?;
                     drop(pause);
                 }
                 Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => {
@@ -3236,6 +3270,14 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         generation: core::num::NonZeroU64,
         address: KernelVa,
     ) -> Result<bool, TrapError> {
+        if !self.native_backing_pending.contains_key(&address) {
+            // An earlier exclusion of this MM settled the applied grant in
+            // edit order (#3153); this crossing only collects that verdict.
+            return match self.native_backing_settled.remove(&address) {
+                Some(settled) if settled.authenticates(execution, owner, generation) => Ok(true),
+                _ => Err(fail("native backing reply owner changed")),
+            };
+        }
         if !self
             .native_backing_pending
             .get(&address)
@@ -3279,20 +3321,110 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             }
             Err(_) => return Err(fail("native backing settlement MM changed")),
         };
-        let pending = self
-            .native_backing_pending
-            .remove(&address)
-            .ok_or_else(|| fail("native fault retained reply absent"))?;
-        self.settle_backing_grant(pending, reply, Some(&pause))?;
+        // The exclusion's own sequence settled this grant if its receipt is
+        // applied (`settle_applied_backing_for_excluded`, #3153). A refused
+        // or withdrawn reply names no leaf and settles here.
+        if self.native_backing_settled.remove(&address).is_none() {
+            let pending = self
+                .native_backing_pending
+                .remove(&address)
+                .ok_or_else(|| fail("native fault retained reply absent"))?;
+            self.settle_backing_grant(pending, reply, Some(pause.proof()))?;
+        }
         drop(pause);
         wake.finish()?;
         Ok(true)
+    }
+
+    /// Settle every backing grant of the excluded MM that its ring already
+    /// applied (#3153), before this exclusion settles the MM's owed returns
+    /// ([`carrick_hal::return_settlement::ExclusionSettlement::settle_applied_grants`]).
+    ///
+    /// The ring applies a grant under the MM's editor, releases the editor,
+    /// and only then crosses with the receipt. In that gap a sibling thread
+    /// may `munmap` pages of the grant's window; its retired leaves are an
+    /// owed return, and any CPU's next exclusion would clear them and drop
+    /// their alias edges before the grant recorded its own. The grant's
+    /// settlement would then find leaves it never stored (cleared, or a
+    /// later grant's) and quarantine the carrier, and its late alias would
+    /// name a span no descriptor holds. Settling the grant first keeps the
+    /// carrier's alias book in the ring's edit order.
+    ///
+    /// The editor is excluded and the ring completes its receipt before it
+    /// releases the editor, so a pending grant with no applied receipt has
+    /// stored no leaf: it stays pending for its own crossing.
+    pub(super) fn settle_applied_backing_for_excluded(
+        &mut self,
+        excluded: &carrick_el1_abi::ExcludedEditor<'_>,
+    ) -> Result<(), TrapError> {
+        use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome;
+        let applied = |reply: &carrick_el1_abi::PortalGrantSlot, pending: &PendingPrepare| {
+            pending.window.operation.mm.raw() == excluded.key()
+                && reply
+                    .inspect_receipt(pending.window, &pending.txn)
+                    .is_some_and(|receipt| matches!(receipt.outcome, DescriptorOutcome::Applied(_)))
+        };
+        // A CPU lane's grant: its reply is that CPU's portal slot.
+        for index in 0..self.anonymous_pending.len() {
+            let Some(pending) = &self.anonymous_pending[index] else {
+                continue;
+            };
+            let reply = self
+                .grant_portal()?
+                .grant(index)
+                .ok_or_else(|| fail("owner grant slot"))?
+                as *const carrick_el1_abi::PortalGrantSlot;
+            // SAFETY: the carrier retains this initialized physical reply.
+            let reply = unsafe { &*reply };
+            if !applied(reply, pending) {
+                continue;
+            }
+            let Some(pending) = self.anonymous_pending[index].take() else {
+                continue;
+            };
+            if !self.settle_backing_grant(pending, reply, Some(excluded))? {
+                return Err(fail("owner grant refused"));
+            }
+        }
+        // A native service's grant: its reply is the request's own slot.
+        let addresses: Vec<KernelVa> = self
+            .native_backing_pending
+            .iter()
+            .filter(|(_, pending)| pending.window.operation.mm.raw() == excluded.key())
+            .map(|(address, _)| *address)
+            .collect();
+        for address in addresses {
+            let Some(pending) = self.native_backing_pending.get(&address) else {
+                continue;
+            };
+            let pointer = self.native_service_pointer(
+                pending.execution.context,
+                address,
+                size_of::<carrick_el1_abi::PortalGrantSlot>(),
+                align_of::<carrick_el1_abi::PortalGrantSlot>(),
+            )?;
+            // SAFETY: the ring retains this initialized reply slot until its
+            // receipt is settled, and this pending record names it.
+            let reply = unsafe { &*pointer.cast::<carrick_el1_abi::PortalGrantSlot>() };
+            if !applied(reply, pending) {
+                continue;
+            }
+            let Some(pending) = self.native_backing_pending.remove(&address) else {
+                continue;
+            };
+            let settled = SettledNativeReply::of(&pending);
+            if !self.settle_backing_grant(pending, reply, Some(excluded))? {
+                return Err(fail("owner grant refused"));
+            }
+            self.native_backing_settled.insert(address, settled);
+        }
+        Ok(())
     }
     fn settle_backing_grant(
         &mut self,
         mut pending: PendingPrepare,
         reply: &carrick_el1_abi::PortalGrantSlot,
-        exclusion: Option<&CowPause<'_>>,
+        exclusion: Option<&carrick_el1_abi::ExcludedEditor<'_>>,
     ) -> Result<bool, TrapError> {
         use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome;
         let (receipt, trace) = reply
@@ -3343,8 +3475,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     )
                     .map_err(|error| fail(format!("Prepare table withdrawal: {error:?}")))?;
             }
-            if let Some(pause) = exclusion {
-                self.cancel_withdrawn_backing(pending, pause.proof())?;
+            if let Some(excluded) = exclusion {
+                self.cancel_withdrawn_backing(pending, excluded)?;
             } else {
                 self.cancelled_backing_pending.push(pending);
             }
@@ -5651,7 +5783,6 @@ pub(super) mod native_service;
 
 #[path = "cpl0_return_settlement.rs"]
 mod return_settlement;
-use return_settlement::CowPause;
 pub use return_settlement::ReturnSettlementCounters;
 #[cfg(feature = "test-support")]
 pub use return_settlement::{OwedReturnHolderHold, OwedReturnHolderRelease};
