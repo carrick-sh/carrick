@@ -6863,6 +6863,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
                             .unavailable
                             .push("zone census formatting failed".to_owned());
                     }
+                    write_owner_lifecycle_census(&custody.ram, &mut capture.zone_census);
                 } else {
                     capture.unavailable.push("zone backing absent".to_owned());
                 }
@@ -12191,5 +12192,69 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             .store(binding.thread_generation.raw(), Ordering::Release);
         task.publish_lifecycle(METADATA_VA + page_offset, METADATA_VA + slot_offset);
         Ok(())
+    }
+}
+
+/// For a hang census: each distinct lifecycle page a zone record's owner
+/// names (`lifecycle_page=` in the zone census), as its Closing readiness
+/// and the owner's last recorded not-ready verdict (#3778).
+fn write_owner_lifecycle_census(ram: &GuestRam, out: &mut String) {
+    use std::fmt::Write as _;
+    let mut pages: Vec<u64> = out
+        .lines()
+        .filter_map(|line| line.split("lifecycle_page=0x").nth(1))
+        .filter_map(|rest| u64::from_str_radix(rest.split(' ').next()?, 16).ok())
+        .filter(|page| *page != 0)
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    for page in pages {
+        let size = size_of::<ThreadLifecyclePage>();
+        let Some(pointer) = page
+            .checked_sub(METADATA_VA)
+            .and_then(|offset| ram.host_ptr(META_GPA + offset, size))
+        else {
+            let _ = writeln!(out, "lifecycle page {page:#x}: not in carrier metadata");
+            continue;
+        };
+        // SAFETY: a retained, initialized lifecycle page in carrier metadata;
+        // the census only loads its atomics.
+        let page_ref = unsafe { &*pointer.cast::<ThreadLifecyclePage>() };
+        let _ = writeln!(
+            out,
+            "lifecycle page {page:#x}: exit_wait={:?} {} {}",
+            page_ref.exit_wait(),
+            page_ref.closing_readiness(&[]),
+            page_ref.closing_verdict(),
+        );
+        for index in 0..carrick_core::lifecycle::Lifecycle::entry_count(page_ref) {
+            let Some((generation, state)) = page_ref.state(index) else {
+                continue;
+            };
+            if matches!(state, carrick_core::lifecycle::EntryState::Vacant | carrick_core::lifecycle::EntryState::Stocking | carrick_core::lifecycle::EntryState::Reserved) {
+                continue;
+            }
+            let entry = carrick_el1_abi::EntryRef::new(index as u32, generation);
+            let control = page_ref
+                .control_address(entry)
+                .and_then(|address| address.checked_sub(METADATA_VA))
+                .and_then(|offset| ram.host_ptr(META_GPA + offset, size_of::<ThreadControlSlot>()))
+                // SAFETY: a retained control slot in carrier metadata.
+                .map(|pointer| unsafe { &*pointer.cast::<ThreadControlSlot>() });
+            let _ = writeln!(
+                out,
+                "  entry {index}: state={state:?} gen={generation} control={}",
+                control.map_or("unreachable".to_owned(), |control| format!(
+                    "tid={:?} entry={:?} record={:?} kind={:?} host_retirement={:?} host_exit_requested={} terminal_requested={}",
+                    control.visible_tid(),
+                    control.entry(),
+                    control.zone_record(),
+                    carrick_core::lifecycle::recorded_member_exit_kind(control, Some(entry)),
+                    carrick_core::lifecycle::MemberControl::host_retirement(control),
+                    control.host_exit_requested(),
+                    control.terminal_requested(page_ref),
+                ))
+            );
+        }
     }
 }

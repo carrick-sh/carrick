@@ -3639,7 +3639,7 @@ fn exit_group_beside_host_file_readers_answers_its_status() {
             let run_dir = dir.path().join(format!("run-{cpus}-{run}"));
             std::fs::create_dir_all(&run_dir).unwrap();
             let label = format!("threads-readers-exit-group-{cpus}cpu-{run}");
-            let (mut command, _scope) = mounted_run_command(
+            let (mut command, scope) = mounted_run_command(
                 &elf,
                 &label,
                 false,
@@ -3657,11 +3657,14 @@ fn exit_group_beside_host_file_readers_answers_its_status() {
                 .expect("wait for x86_threads_vfork_exec")
                 .is_none()
             {
+                // #3778: keep the live zone state of a hung close before the
+                // kill, so the record the close waits on is named.
+                let zonedump = live_zonedump_beside_deadline(&scope);
                 let _ = child.kill();
                 let output = child.wait_with_output().expect("collect hung run");
                 panic!(
                     "cpus={cpus} run={run}: exit_group beside readers hung past {deadline:?}; \
-                     stderr={}",
+                     zonedump={zonedump}; stderr={}",
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
@@ -6307,6 +6310,39 @@ fn mounted_run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     (command, scoped_run_id)
+}
+
+/// Keep a live carrier's `carrick debug capture` and `carrick debug zonedump`
+/// beside the KVM deadline captures and name the zone dump, so a hung row's
+/// failure says where its state is (#3778).
+fn live_zonedump_beside_deadline(scoped_run_id: &str) -> String {
+    let capture_dir = std::env::var_os("CARRICK_KVM_CAPTURE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("carrick-kvm-deadlines"));
+    std::fs::create_dir_all(&capture_dir).expect("create KVM capture directory");
+    let capture_dir = tempfile::Builder::new()
+        .prefix("kvm-hang-")
+        .tempdir_in(&capture_dir)
+        .expect("reserve KVM capture directory")
+        .keep();
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
+    // The post-mortem names each task's lifecycle census and the closing
+    // owner's last readiness verdict; the zone dump names the parked records.
+    let _ = clean_command(&cli)
+        .timeout(Duration::from_secs(4))
+        .args(["debug", "capture", "--run-id", scoped_run_id, "--output-dir"])
+        .arg(&capture_dir)
+        .output();
+    let zonedump = clean_command(&cli)
+        .timeout(Duration::from_secs(4))
+        .args(["debug", "zonedump", "--run-id", scoped_run_id])
+        .output()
+        .expect("run live KVM zonedump");
+    let path = capture_dir.join("zonedump.txt");
+    let mut text = zonedump.stdout;
+    text.extend_from_slice(&zonedump.stderr);
+    std::fs::write(&path, &text).expect("keep live zonedump");
+    path.display().to_string()
 }
 
 fn run_mounted_binary_within(
@@ -9286,4 +9322,27 @@ fn mounted_static_x86_root_select_host_descriptors_match_native() {
         guest_stdout, native_stdout,
         "the root's select over host descriptors differed from the native oracle"
     );
+}
+
+#[test]
+#[ignore = "throwaway probe"]
+fn zz_probe_readers_midflight_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("threads-readers-exit-group");
+    compile_assembly_with_flags(
+        "x86_threads_vfork_exec.c",
+        &elf,
+        &["-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-O1", "-DREADERS", "-DEXIT_MID_READ"],
+    );
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let (mut command, scope) =
+        mounted_run_command(&elf, "probe-mid", false, &empty_image_archive(), None, &[], &run_dir);
+    command.env("CARRICK_EXPOSED_CPUS", "2");
+    let mut child = command.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    let path = live_zonedump_beside_deadline(&scope);
+    eprintln!("PROBE {path}");
+    let _ = child.wait_timeout(Duration::from_secs(10));
+    let _ = child.kill();
 }

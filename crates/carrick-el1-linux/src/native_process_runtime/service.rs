@@ -896,7 +896,14 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             && let Some(census) = member.object_wait_census()
             && census.is_anonymous_edit()
         {
-            let terminal = {
+            // A native-owned member has no host thread to retire it: only
+            // its own native checkpoint retires it from the closing group
+            // (`resume_pending_lifecycle`). `Cancelled` means the host retired
+            // the thread, so the ring would skip its record and the executor's
+            // sweep free it with its lifecycle entry still live, leaving the
+            // closing owner parked forever (#3862, #3778). Interrupt it like a
+            // caught signal instead: placed, it reaches that checkpoint.
+            let terminal = !member.is_native_owned() && {
                 let graph = self.graph.lock();
                 graph.owner.tasks().values().any(|row| {
                     let resources = row.native().resources();
