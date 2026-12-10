@@ -4831,7 +4831,7 @@ mod anonymous_wait_cancellation_tests {
     /// thread": the ring skipped it and the executor's sweep freed it, so its
     /// lifecycle entry stayed live and the closing owner parked forever on
     /// its exit channel (KVM x86 and soft x86 hung 3/10 under load). A
-    /// native-owned member has no host thread to retire it: the close must
+    /// ring-born member has no host execution lane to retire it: the close must
     /// interrupt it to its own checkpoint, which retires its entry so the
     /// owner can settle.
     #[test]
@@ -4843,7 +4843,7 @@ mod anonymous_wait_cancellation_tests {
     }
 
     /// The same close on the ARM lane's context and MMU: the neutral owner
-    /// interrupts a native-owned member whichever ISA parked it.
+    /// interrupts a ring-born member whichever ISA parked it.
     #[test]
     fn arm_exit_group_retires_a_parked_edit_member_through_its_own_checkpoint() {
         parked_edit_member_retires_on_close::<
@@ -4906,7 +4906,7 @@ mod anonymous_wait_cancellation_tests {
         // member's lifecycle entry still live.
         assert!(
             fixture.zone.live(sibling.record).is_some() && !member.is_cancelled(),
-            "a native-owned member must reach its own checkpoint, not be discarded \
+            "a ring-born member must reach its own checkpoint, not be discarded \
              as host-retired: live={:?} claim={:?} handback={:?} cancelled={} page live={} (before {live_before})",
             fixture.zone.live(sibling.record).is_some(),
             member.claim(),
