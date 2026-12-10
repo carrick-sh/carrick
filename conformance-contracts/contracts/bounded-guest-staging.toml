@@ -19,7 +19,7 @@ vm_free = [
   "carrick-kernel::exec_helpers::tests::exec_image_format_and_missing_file_have_distinct_errno",
   "carrick-kernel::dispatch::ioring::tests::{ring_file_reads_return_short_counts_at_the_staging_limit,ring_receive_staging_refusal_preserves_the_next_datagram}",
   "carrick-kernel::integration::syscall_fs_open::open_o_tmpfile_materializes_via_proc_self_fd_linkat",
-  "carrick-kernel::dispatch::overlay_dispatch_tests::{linkat_tmpfile_keeps_trailing_holes_and_bytes,linkat_tmpfile_serializes_with_a_sibling_sequential_read}",
+  "carrick-kernel::dispatch::overlay_dispatch_tests::{linkat_tmpfile_keeps_trailing_holes_and_bytes,linkat_tmpfile_serializes_with_a_sibling_sequential_read,linkat_tmpfile_leaves_a_sibling_vectored_cursor_untouched,linkat_tmpfile_without_read_permission_copies_the_whole_range}",
 ]
 
 [bindings.unresolved]
