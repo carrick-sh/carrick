@@ -1288,8 +1288,7 @@ fn run_soft_a64_root_with_terminal(
         // Boot has installed the root's address space on the seat. Publish
         // its runnable ownership before a worker can enter the maintenance
         // root as an idle peer and vacate that installation.
-        root
-            .thread()
+        root.thread()
             .take_opened_start_gate(generation)
             .ok_or_else(|| "the soft root has no opened start gate".to_owned())
             .and_then(|gate| {
