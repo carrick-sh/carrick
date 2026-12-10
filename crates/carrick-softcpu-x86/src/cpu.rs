@@ -59,16 +59,23 @@ pub use carrick_host_jit::JitCodeBuffer;
 
 type BlockKey = (u64, (usize, usize, bool));
 
-/// The x86 soft CPU's resident code budget (#2717): use-aware eviction
-/// within the same bound as the AArch64 soft CPU. Each block owns one slot of
-/// the CPU's shared code arena (#3710), and `CodeBytes` counts that slot: the
-/// block's code rounded up to a host cache line, no longer a whole page. The
-/// byte bound is unchanged, so it now binds on real code rather than on page
-/// rounding; the block bound is what a working set of small blocks reaches.
+/// The x86 soft CPU's resident code budget (#2717): use-aware eviction.
+/// Each block owns one slot of the CPU's shared code arena (#3710), and
+/// `CodeBytes` counts that slot: the block's code rounded up to a host cache
+/// line.
+///
+/// The block bound is sized to a language runtime's working set (#3863). An
+/// x86 block ends at every branch, so the same code needs several times the
+/// blocks an AArch64 translation does: one CPython regrtest row
+/// (`test_fnmatch`) translates about 93,000 distinct blocks. Under the
+/// earlier 16,384-block bound that row translated 1.85 million times, about
+/// half its wall time. The byte bound keeps the earlier 4 KiB a block.
 pub const X86_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
-    ResidentBlocks::new(core::num::NonZeroUsize::new(16 * 1024).unwrap()),
-    CodeBytes::new(64 << 20),
+    ResidentBlocks::new(core::num::NonZeroUsize::new(X86_RESIDENT_BLOCKS).unwrap()),
+    CodeBytes::new(X86_RESIDENT_BLOCKS * 4096),
 );
+
+const X86_RESIDENT_BLOCKS: usize = 64 * 1024;
 
 struct CachedBlock {
     plan: PlannedBlock,
@@ -110,7 +117,7 @@ impl Drop for BlockChain {
 }
 
 /// Link words per soft x86 CPU: two chained exits for every resident block.
-const CHAIN_SLOTS: u32 = 2 * 16 * 1024;
+const CHAIN_SLOTS: u32 = 2 * X86_RESIDENT_BLOCKS as u32;
 
 /// Everything a link's validity depends on (#3863): the domain's code epoch,
 /// this CPU's TLB flush count, its TLB tag bits (CPL, SMAP, AC) and the
