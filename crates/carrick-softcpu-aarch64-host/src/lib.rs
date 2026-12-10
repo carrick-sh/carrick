@@ -22,11 +22,11 @@ pub use facade::{
 pub use memory::SoftMemory;
 pub use runner::{
     El1RouteCensus, Hvc2ReplyCensus, SingleProcessSummary, SoftCarrierActiveError,
-    SoftEl0FaultVerdict, SoftFaultTermination, SoftHostSignalScope, SoftProcessRun, SoftRootBoot,
-    SoftRootCustody, SoftRootEnd, SoftRootParts, SoftRootPublication, SoftRootTaskState,
-    SoftRunTally, SoftSeatCarrier, SoftSingleProcessConfig, SoftZone, SoftZoneExit, boot_soft_root,
-    drive_single_process_engine, finalize_soft_root_image, finish_single_process_summary,
-    run_single_process, run_single_process_with_executor,
+    SoftEl0FaultVerdict, SoftFaultTermination, SoftHostSignalScope, SoftProcessRun,
+    SoftRetirementStep, SoftRootBoot, SoftRootEnd, SoftRootPublication, SoftRootTaskState,
+    SoftRootView, SoftRunTally, SoftSeatCarrier, SoftSeatView, SoftSingleProcessConfig, SoftZone,
+    SoftZoneExit, boot_soft_root, drive_single_process_engine, finalize_soft_root_image,
+    finish_single_process_summary, run_single_process, run_single_process_with_executor,
     run_single_process_with_executor_and_setup, sample_el1_counted_enosys,
     sample_el1_lifecycle_declines, sample_el1_process_entries, sample_el1_routes,
     sample_el1_served, sample_root_publication, serve_soft_el0_fault, soft_capability_refusal,
@@ -35,6 +35,7 @@ pub use runner::{
 #[cfg(any(test, feature = "test-support"))]
 pub use runner::{
     SoftSignalPublishSite, run_single_process_with_executor_setup_and_signal_publish_hook,
+    take_soft_retirement_trace,
 };
 
 use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, SpawnExecutor};

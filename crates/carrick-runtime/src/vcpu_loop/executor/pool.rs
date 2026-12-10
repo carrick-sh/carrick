@@ -1083,6 +1083,56 @@ impl ExecutorPoolShutdownError {
     }
 }
 
+/// A started pool that is stopped and joined wherever its driver leaves
+/// scope: an early return or an unwind between [`ExecutorPool::start`] and
+/// the driver's own stop would otherwise detach the workers (a dropped
+/// `JoinHandle`) while they still hold their seats.
+#[cfg_attr(
+    not(all(feature = "platform-linux", target_arch = "aarch64")),
+    allow(dead_code, reason = "the soft A64 root driver is its first adopter")
+)]
+pub(crate) struct ExecutorPoolScope<F, R>(Option<ExecutorPool<F, R>>)
+where
+    F: PersistentExecutorFactory,
+    R: TaskBindingResolver<
+        <<F as PersistentExecutorFactory>::Executor as PersistentExecutor>::TaskBinding,
+    >;
+
+impl<F, R> ExecutorPoolScope<F, R>
+where
+    F: PersistentExecutorFactory,
+    R: TaskBindingResolver<
+        <<F as PersistentExecutorFactory>::Executor as PersistentExecutor>::TaskBinding,
+    >,
+{
+    #[cfg_attr(
+        not(all(feature = "platform-linux", target_arch = "aarch64")),
+        allow(dead_code, reason = "the soft A64 root driver is its first adopter")
+    )]
+    pub const fn new(pool: ExecutorPool<F, R>) -> Self {
+        Self(Some(pool))
+    }
+
+    /// Stop and join the pool now ([`ExecutorPool::shutdown`]). `None`: it
+    /// was already stopped.
+    pub fn stop(&mut self) -> Option<Result<ExecutorPoolReport, ExecutorPoolShutdownError>> {
+        self.0.take().map(ExecutorPool::shutdown)
+    }
+}
+
+impl<F, R> Drop for ExecutorPoolScope<F, R>
+where
+    F: PersistentExecutorFactory,
+    R: TaskBindingResolver<
+        <<F as PersistentExecutorFactory>::Executor as PersistentExecutor>::TaskBinding,
+    >,
+{
+    fn drop(&mut self) {
+        // An unwinding or failed driver: the report has no one to go to.
+        let _ = self.stop();
+    }
+}
+
 impl<F, R> ExecutorPool<F, R>
 where
     F: PersistentExecutorFactory,
