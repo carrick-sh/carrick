@@ -29,14 +29,18 @@ use carrick_vfs::{SparseBuffer, SyntheticDeviceKind};
 /// zeroes would hand the guest predictable "randomness"), so it is fatal.
 pub(crate) fn random_device_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
-    if let Err(error) = getrandom::fill(&mut buf) {
-        tracing::error!(%error, len, "host CSPRNG refused to fill a random-device read");
+    fill_random_device_bytes(&mut buf);
+    buf
+}
+
+pub(super) fn fill_random_device_bytes(buf: &mut [u8]) {
+    if let Err(error) = getrandom::fill(buf) {
+        tracing::error!(%error, len = buf.len(), "host CSPRNG refused to fill a random-device read");
         carrick_fatal!(
             "dispatch::random_device",
             "host CSPRNG refused to fill a random-device read"
         );
     }
-    buf
 }
 
 pub(crate) fn read_u64(memory: &impl CurrentMmMemory, address: u64) -> Result<u64, LinuxErrno> {
@@ -69,6 +73,16 @@ pub(crate) fn read_iovecs(
     address: u64,
     count: usize,
 ) -> Result<Vec<LinuxIovec>, LinuxErrno> {
+    read_iovecs_with_len(memory, address, count).map(|(iovs, _)| iovs)
+}
+
+/// Import the array once and return the validated transfer length separately
+/// from its individual elements. Linux bounds the transfer after validation.
+pub(super) fn read_iovecs_with_len(
+    memory: &impl CurrentMmMemory,
+    address: u64,
+    count: usize,
+) -> Result<(Vec<LinuxIovec>, super::GuestLen), LinuxErrno> {
     if count > LINUX_IOV_MAX {
         return Err(LINUX_EINVAL);
     }
@@ -97,7 +111,8 @@ pub(crate) fn read_iovecs(
         }
         iovecs.push(iovec);
     }
-    Ok(iovecs)
+    let len = total.min(super::MAX_RW_COUNT as u64) as usize;
+    Ok((iovecs, super::GuestLen(len)))
 }
 
 pub(crate) fn read_from_contents_at(
@@ -197,14 +212,19 @@ fn copy_read_bytes(memory: &mut impl CurrentMmMemory, address: u64, bytes: &[u8]
 /// each bounded chunk before preparing its destination, then commit only the
 /// bytes actually read. The caller owns the file offset and advances it by
 /// `copied` even when the next chunk needs an owner supply or wait.
-pub(in crate::dispatch) fn read_from_repeatable_owner_at(
-    context: &crate::kernel::KernelContext,
+pub(in crate::dispatch) fn read_from_repeatable_at(
+    context: Option<&crate::kernel::KernelContext>,
     memory: &mut impl CurrentMmMemory,
     address: u64,
     length: usize,
     offset: &mut usize,
     mut read_at: impl FnMut(usize, &mut [u8]) -> Result<usize, LinuxErrno>,
 ) -> Result<(usize, Option<super::DispatchOutcome>), DispatchError> {
+    let owner = if memory.user_memory_venue() == carrick_guest_mem::UserMemoryVenue::Owner {
+        Some(context.ok_or_else(super::fs::carrier_buffer_is_not_owner_memory)?)
+    } else {
+        None
+    };
     let mut scratch = [0u8; 4096];
     let mut copied = 0usize;
     while copied < length {
@@ -218,6 +238,20 @@ pub(in crate::dispatch) fn read_from_repeatable_owner_at(
             Ok(read_len) => read_len,
             Err(_errno) if copied > 0 => break,
             Err(errno) => return Err(DispatchError::Errno(errno)),
+        };
+        let Some(context) = owner else {
+            if let Err(error) = memory.write_bytes(at, &scratch[..read_len]) {
+                if copied == 0 {
+                    return Err(error.into());
+                }
+                break;
+            }
+            copied += read_len;
+            *offset += read_len;
+            if read_len < step {
+                break;
+            }
+            continue;
         };
         let range = GuestWriteRange::new(GuestVa::new(at), read_len)
             .ok_or(DispatchError::LengthTooLarge(u64::MAX))?;
@@ -459,10 +493,12 @@ mod owner_repeatable_read_tests {
             bytes[..count].copy_from_slice(&source[..count]);
             Ok(count)
         };
-        let (prefix, refusal) = read_from_repeatable_owner_at(
-            &crate::dispatch::SyscallDispatcher::new()
-                .capture_one_task_context()
-                .unwrap(),
+        let (prefix, refusal) = read_from_repeatable_at(
+            Some(
+                &crate::dispatch::SyscallDispatcher::new()
+                    .capture_one_task_context()
+                    .unwrap(),
+            ),
             &mut memory,
             address,
             payload.len(),
@@ -479,10 +515,12 @@ mod owner_repeatable_read_tests {
         assert_eq!(&memory.bytes.lock().unwrap()[100..1100], &payload[..1000]);
 
         memory.refuse_at = None;
-        let (remaining, refusal) = read_from_repeatable_owner_at(
-            &crate::dispatch::SyscallDispatcher::new()
-                .capture_one_task_context()
-                .unwrap(),
+        let (remaining, refusal) = read_from_repeatable_at(
+            Some(
+                &crate::dispatch::SyscallDispatcher::new()
+                    .capture_one_task_context()
+                    .unwrap(),
+            ),
             &mut memory,
             address + prefix as u64,
             payload.len() - prefix,

@@ -1817,6 +1817,79 @@ mod overlay_dispatch_tests {
     }
 
     #[test]
+    fn zero_device_read_and_pread_commit_a_writable_prefix() {
+        let mut h = Harness::new();
+        let path = h.put_str("/dev/zero");
+        let fd = returned(h.call(56, [LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
+        let output = MEM_BASE + MEM_LEN as u64 - 4096;
+        for nr in [63, 67] {
+            h.memory.write_bytes(output, &[0x79; 32]).unwrap();
+            assert_eq!(returned(h.call(nr, [fd, output, 8192, 0, 0, 0])), 4096);
+            assert_eq!(h.memory.read_bytes(output, 32).unwrap(), [0; 32]);
+        }
+    }
+
+    #[test]
+    fn self_pagemap_read_advances_by_the_writable_prefix() {
+        let mut h = Harness::new();
+        let path = h.put_str("/proc/self/pagemap");
+        let fd = returned(h.call(56, [LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
+        let output = MEM_BASE + MEM_LEN as u64 - 4096;
+        assert_eq!(returned(h.call(63, [fd, output, 8192, 0, 0, 0])), 4096);
+        assert_eq!(
+            h.memory.read_bytes(output + 4088, 8).unwrap(),
+            (1u64 << 63).to_le_bytes()
+        );
+        assert_eq!(returned(h.call(62, [fd, 0, 1, 0, 0, 0])), 4096);
+    }
+
+    #[test]
+    fn linkat_tmpfile_keeps_trailing_holes_and_bytes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
+        let mut h = Harness::new();
+        h.dispatcher.set_fs_backend(Box::new(backend));
+        let dir = h.put_str(".");
+        let fd = returned(h.call(
+            56,
+            [
+                LINUX_AT_FDCWD,
+                dir,
+                carrick_abi::LINUX_O_TMPFILE | LINUX_O_RDWR,
+                0o640,
+                0,
+                0,
+            ],
+        )) as u64;
+        let payload = h.put_bytes(b"not zero");
+        assert_eq!(returned(h.call(68, [fd, payload, 8, 131_075, 0, 0])), 8);
+        assert_eq!(returned(h.call(46, [fd, 262_144, 0, 0, 0, 0])), 0);
+        let empty = h.put_str("");
+        let target = h.put_str("/linked");
+        assert_eq!(
+            returned(h.call(
+                37,
+                [fd, empty, LINUX_AT_FDCWD, target, LINUX_AT_EMPTY_PATH, 0,]
+            )),
+            0
+        );
+
+        let path = scratch.path().join("linked");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 262_144);
+        assert_eq!(&bytes[131_075..131_083], b"not zero");
+        assert!(
+            bytes[..131_075]
+                .iter()
+                .chain(&bytes[131_083..])
+                .all(|byte| *byte == 0)
+        );
+        assert!(path.metadata().unwrap().blocks() * 512 < 262_144);
+    }
+
+    #[test]
     fn io_uring_fd_generic_operations_match_linux_anonymous_inode_semantics() {
         let mut h = Harness::new();
         let params = h.reserve(core::mem::size_of::<crate::linux_abi::LinuxIoUringParams>());
