@@ -2094,6 +2094,254 @@ mod overlay_dispatch_tests {
         });
     }
 
+    /// A sibling thread loops `writev`/`lseek`/`readv` on the guest's shared
+    /// cursor while another thread publishes the same `O_TMPFILE` 200 times.
+    /// The publication discovers sparse extents on a private host
+    /// description, so the sibling never sees its cursor move and never reads
+    /// or writes at a foreign offset, and every published copy keeps the
+    /// sparse extents outside the sibling's region byte-exact.
+    #[test]
+    fn linkat_tmpfile_leaves_a_sibling_vectored_cursor_untouched() {
+        use std::os::unix::fs::FileExt;
+
+        const LINKS: usize = 200;
+        const BLOCK: usize = 4096;
+        const BLOCKS: usize = 256;
+        const EXTENT: usize = 64 * 1024;
+        const EXTENT_BASE: usize = 2 * 1024 * 1024;
+        const EXTENT_STRIDE: usize = 1024 * 1024;
+        const EXTENTS: usize = 6;
+        const FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
+        let mut h = Harness::new();
+        h.dispatcher.set_fs_backend(Box::new(backend));
+        let dir = h.put_str(".");
+        let fd = returned(h.call(
+            56,
+            [
+                carrick_abi::LINUX_AT_FDCWD,
+                dir,
+                carrick_abi::LINUX_O_TMPFILE | carrick_abi::LINUX_O_RDWR,
+                0o640,
+                0,
+                0,
+            ],
+        )) as u64;
+        let extent_byte = |k: usize| 0xa5 ^ (k as u8 + 1);
+        h.memory.bytes.resize(MEM_LEN + EXTENT + 64 * 1024, 0);
+        let payload = h.reserve(EXTENT);
+        for k in 0..EXTENTS {
+            h.memory.write_bytes(payload, &vec![extent_byte(k); EXTENT]).unwrap();
+            let offset = EXTENT_BASE + k * EXTENT_STRIDE;
+            assert_eq!(
+                returned(h.call(68, [fd, payload, EXTENT as u64, offset as u64, 0, 0])),
+                EXTENT as i64,
+            );
+        }
+        assert_eq!(returned(h.call(46, [fd, FILE_BYTES, 0, 0, 0, 0])), 0);
+        assert_eq!(
+            returned(h.call(62, [fd, 0, carrick_abi::LINUX_SEEK_SET, 0, 0, 0])),
+            0,
+        );
+        let write_buffer = h.reserve(BLOCK);
+        let read_buffer = h.reserve(BLOCK);
+        let mut iovecs = Vec::new();
+        for (base, len) in [(write_buffer, BLOCK as u64), (read_buffer, BLOCK as u64)] {
+            iovecs.extend_from_slice(&base.to_le_bytes());
+            iovecs.extend_from_slice(&len.to_le_bytes());
+        }
+        let write_iov = h.put_bytes(&iovecs);
+        let read_iov = write_iov + 16;
+        let empty = h.put_str("");
+        let targets: Vec<u64> = (0..LINKS)
+            .map(|n| h.put_str(&format!("/linked-vectored-{n}")))
+            .collect();
+        let mut link_memory = h.memory.clone();
+        let mut io_memory = h.memory.clone();
+        let context = h.dispatcher.capture_one_task_context().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let linked = std::sync::atomic::AtomicBool::new(false);
+        let dispatcher = &h.dispatcher;
+
+        let iterations = std::thread::scope(|scope| {
+            let link = scope.spawn(|| {
+                let tid = crate::thread::ThreadId::from_guest_supplied_tid(1);
+                let registry = crate::thread::ThreadRegistry::new(tid);
+                let futex = crate::thread::FutexTable::new();
+                barrier.wait();
+                for target in &targets {
+                    let outcome = dispatcher
+                        .dispatch_threaded(
+                            &context,
+                            SyscallRequest::new(
+                                37,
+                                SyscallArgs::from([
+                                    fd,
+                                    empty,
+                                    carrick_abi::LINUX_AT_FDCWD,
+                                    *target,
+                                    carrick_abi::LINUX_AT_EMPTY_PATH,
+                                    0,
+                                ]),
+                            ),
+                            &mut link_memory,
+                            &CompatReporter::default(),
+                            crate::dispatch::ThreadCtx::new(tid, &registry, &futex),
+                        )
+                        .unwrap();
+                    assert_eq!(outcome, DispatchOutcome::Returned { value: 0 });
+                }
+                linked.store(true, std::sync::atomic::Ordering::Release);
+            });
+            let tid = crate::thread::ThreadId::from_guest_supplied_tid(2);
+            let registry = crate::thread::ThreadRegistry::new(tid);
+            let futex = crate::thread::FutexTable::new();
+            let call = |memory: &mut _, number: u64, args: [u64; 6]| {
+                returned(
+                    dispatcher
+                        .dispatch_threaded(
+                            &context,
+                            SyscallRequest::new(number, SyscallArgs::from(args)),
+                            memory,
+                            &CompatReporter::default(),
+                            crate::dispatch::ThreadCtx::new(tid, &registry, &futex),
+                        )
+                        .unwrap(),
+                )
+            };
+            barrier.wait();
+            let mut iteration = 0usize;
+            while !linked.load(std::sync::atomic::Ordering::Acquire) {
+                let block = iteration % BLOCKS;
+                let start = (block * BLOCK) as i64;
+                let pattern = vec![(iteration % 251) as u8 + 1; BLOCK];
+                io_memory.write_bytes(write_buffer, &pattern).unwrap();
+                assert_eq!(
+                    call(&mut io_memory, 62, [fd, 0, carrick_abi::LINUX_SEEK_CUR, 0, 0, 0]),
+                    start,
+                    "linkat moved the sibling cursor before writev {iteration}",
+                );
+                assert_eq!(call(&mut io_memory, 66, [fd, write_iov, 1, 0, 0, 0]), BLOCK as i64);
+                assert_eq!(
+                    call(&mut io_memory, 62, [fd, 0, carrick_abi::LINUX_SEEK_CUR, 0, 0, 0]),
+                    start + BLOCK as i64,
+                    "writev {iteration} advanced a cursor linkat had moved",
+                );
+                assert_eq!(
+                    call(
+                        &mut io_memory,
+                        62,
+                        [fd, (-(BLOCK as i64)) as u64, carrick_abi::LINUX_SEEK_CUR, 0, 0, 0],
+                    ),
+                    start,
+                );
+                assert_eq!(call(&mut io_memory, 65, [fd, read_iov, 1, 0, 0, 0]), BLOCK as i64);
+                assert_eq!(
+                    io_memory.read_bytes(read_buffer, BLOCK).unwrap(),
+                    pattern,
+                    "readv {iteration} read at an offset linkat had moved",
+                );
+                if block + 1 == BLOCKS {
+                    assert_eq!(
+                        call(&mut io_memory, 62, [fd, 0, carrick_abi::LINUX_SEEK_SET, 0, 0, 0]),
+                        0,
+                    );
+                }
+                iteration += 1;
+            }
+            link.join().unwrap();
+            iteration
+        });
+        assert!(iterations > 0, "the sibling never overlapped a publication");
+
+        let mut extent = vec![0; EXTENT];
+        let mut hole = [0x55; 1];
+        for n in 0..LINKS {
+            let file = std::fs::File::open(scratch.path().join(format!("linked-vectored-{n}")))
+                .unwrap();
+            assert_eq!(file.metadata().unwrap().len(), FILE_BYTES);
+            for k in 0..EXTENTS {
+                let offset = (EXTENT_BASE + k * EXTENT_STRIDE) as u64;
+                file.read_exact_at(&mut extent, offset).unwrap();
+                assert!(
+                    extent.iter().all(|byte| *byte == extent_byte(k)),
+                    "copy {n} tore extent {k}",
+                );
+                file.read_exact_at(&mut hole, offset + EXTENT as u64).unwrap();
+                assert_eq!(hole, [0], "copy {n} filled the hole after extent {k}");
+                file.read_exact_at(&mut hole, offset - 1).unwrap();
+                assert_eq!(hole, [0], "copy {n} filled the hole before extent {k}");
+            }
+        }
+    }
+
+    /// A guest `O_TMPFILE` without read permission cannot be reopened through
+    /// `/proc/self/fd` by an unprivileged host, so publication falls back to
+    /// treating the file as one extent. The copy stays byte-exact and the
+    /// guest cursor stays where the guest left it.
+    #[test]
+    fn linkat_tmpfile_without_read_permission_copies_the_whole_range() {
+        use std::os::unix::fs::FileExt;
+
+        const PAYLOAD_OFFSET: u64 = 3 * 1024 * 1024 + 5;
+        const FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
+        let mut h = Harness::new();
+        h.dispatcher.set_fs_backend(Box::new(backend));
+        let dir = h.put_str(".");
+        let fd = returned(h.call(
+            56,
+            [
+                carrick_abi::LINUX_AT_FDCWD,
+                dir,
+                carrick_abi::LINUX_O_TMPFILE | carrick_abi::LINUX_O_RDWR,
+                0o200,
+                0,
+                0,
+            ],
+        )) as u64;
+        let payload = h.put_bytes(b"write only");
+        assert_eq!(returned(h.call(68, [fd, payload, 10, PAYLOAD_OFFSET, 0, 0])), 10);
+        assert_eq!(returned(h.call(46, [fd, FILE_BYTES, 0, 0, 0, 0])), 0);
+        assert_eq!(
+            returned(h.call(62, [fd, 17, carrick_abi::LINUX_SEEK_SET, 0, 0, 0])),
+            17,
+        );
+        let empty = h.put_str("");
+        let target = h.put_str("/linked-write-only");
+        assert_eq!(
+            returned(h.call(
+                37,
+                [
+                    fd,
+                    empty,
+                    carrick_abi::LINUX_AT_FDCWD,
+                    target,
+                    carrick_abi::LINUX_AT_EMPTY_PATH,
+                    0,
+                ],
+            )),
+            0,
+        );
+        assert_eq!(
+            returned(h.call(62, [fd, 0, carrick_abi::LINUX_SEEK_CUR, 0, 0, 0])),
+            17,
+        );
+        let path = scratch.path().join("linked-write-only");
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), FILE_BYTES);
+        let mut bytes = [0x55; 12];
+        file.read_exact_at(&mut bytes, PAYLOAD_OFFSET - 1).unwrap();
+        assert_eq!(&bytes, b"\0write only\0");
+    }
+
     #[test]
     fn io_uring_fd_generic_operations_match_linux_anonymous_inode_semantics() {
         let mut h = Harness::new();
