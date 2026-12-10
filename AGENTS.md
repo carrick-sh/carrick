@@ -1,8 +1,7 @@
 # AGENTS.md
 
 The rules every agent and human in **Carrick** follows, each stated once,
-under 12 KiB (tools truncate; an unread rule doesn't bind). Depth lives in
-`docs/`, `.agents/skills/` and the `justfile`. Owner decisions are logged on
+in at most 12 KiB: an unread rule doesn't bind. Depth lives in `docs/`, `.agents/skills/` and the `justfile`. Owner decisions are logged on
 #231 and change this file the same day.
 
 ## Non-negotiables
@@ -27,8 +26,8 @@ under 12 KiB (tools truncate; an unread rule doesn't bind). Depth lives in
 5. **Never run carrick and Docker at once on one Mac or VM.** They starve
    each other and the verdicts are wrong.
 6. **Be honest about status.** Carrick is experimental, coverage is partial
-   (`grep -c 'SupportLevel::BringUp' crates/carrick-abi/src/syscall.rs`), and
-   there has been no adversarial security review. Never run untrusted code;
+   (`SupportLevel::BringUp` in `carrick-abi`), and there has been no
+   adversarial security review. Never run untrusted code;
    never say "complete" or "production-ready".
 7. **Fix forward.** Never `git revert`, reset or force-push `main`.
 8. **Reap by run id.** Stamp `CARRICK_RUN_ID`; reap with
@@ -72,8 +71,8 @@ languages' own suites against the Docker oracle.
 - **The compat zone is ours.** Guest AF_UNIX, ptys, pipes, futexes, pgrps,
   sessions, signals, identity, rlimits and the netns view live in Carrick's
   kernel; host objects serve only real crossings (files, network, the CLI
-  terminal, CPU, clock). For an in-zone object, enrol on its wait queue and
-  probe once. → `docs/host-facility-boundary.md`.
+  terminal, CPU, clock). No host readiness pipe for an in-zone object: enrol
+  on its wait queue, then probe once. → `docs/host-facility-boundary.md`.
 - **Ring-first.** A routed call is served exactly in ring or left unrouted (a
   counted ENOSYS). Forward-only arms are a second path; personalities never
   Forward. The crossing allowlist (`crossing.rs`, `arm-ring-first-flip.tsv`)
@@ -87,7 +86,7 @@ languages' own suites against the Docker oracle.
   `*-core` crates). Search before writing; move code, never copy it. No
   shims, no V2 beside V3, no fake backends (doubles stay in `cfg(test)`).
   New work is ON with an exact `=0` opt-out; delete what measures worse. New
-  tooling is Rust: a `carrick trace` profile or `carrick debug` subcommand.
+  tooling is Rust (`carrick trace` profile, `carrick debug` subcommand).
 - **Contention is "not now",** never fatal or an errno. On `Busy`: keep the
   owned operation, release the lease, enrol on the holder's release, probe
   once, rerun. Only `Stale`, `Invalid` or `Quarantined` is fatal. Witness
@@ -126,7 +125,8 @@ languages' own suites against the Docker oracle.
   exact binary; rebuild after every merge you claim.
 - **One signed result, one artifact.** Record HEAD, SHA-256, CDHash, LC_UUID,
   the entitlement and `__dof_carrick`; attach the `just smoke-signed`
-  receipt. Compare populations, not failure names.
+  receipt. Compare populations, not failure names. HVF cadence and
+  required-job headroom: `docs/director-playbook.md#landing-mechanics`.
 - **Pre-existing means it fails on current GitHub main,** not the PR's base.
 - **Tooling passes a known-answer run** before anything relies on it; a
   workflow PR records `Known-answer run: <id>`.
@@ -162,8 +162,7 @@ never copy them. Deliberate load needs `CARRICK_ALLOW_LOAD=1`; bound every
   `<details>`.
 - **Seam ledger (#3866).** Shared layers land in its order, bottom-up;
   nothing lands above an unlanded lower seam on its track. Every lane names
-  its `Seam: <id>`. Each track names the code it retires (old drivers,
-  duplicate backend modules, legacy paths); the sharing report counts net
+  its `Seam: <id>`. Each track names the code it retires; the sharing report counts net
   deletions, and a track isn't done until its deletions land.
 - **One PR per issue, against `main`.** Only a deliberate `gh stack` bases
   elsewhere; it lands collapsed, never as a merge commit (skill
@@ -176,8 +175,7 @@ never copy them. Deliberate load needs `CARRICK_ALLOW_LOAD=1`; bound every
   `chore`, `ci`), with a body: why, what, how verified. One
   `Co-Authored-By:` per agent (`noreply@anthropic.com`, `@openai.com`,
   `@google.com`); preserve others'.
-- **Hooks:** pre-commit `fmt-check`, pre-push `clippy`; unrelated fmt churn
-  is toolchain skew. Run `just ci` in full before pushing.
+- **Hooks:** pre-commit `fmt-check`, pre-push `clippy`. Run `just ci` in full before pushing.
 
 ## Review and landing
 
@@ -191,15 +189,16 @@ never copy them. Deliberate load needs `CARRICK_ALLOW_LOAD=1`; bound every
 - **Only P0s block:** a wrong guest-visible result, crash or hang, data loss,
   security hole, broken invariant, or no witness for the PR's own claim. P1s
   and P2s become linked `follow-up` issues; a P1 blocks only on evidence.
-- **Follow-ups are bounded.** One naming no guest-visible defect, idle 14
-  days, is closed with a note; a real defect becomes tracked work.
+- **Follow-ups are bounded.** A review nit idle 14 days is closed with a
+  note; a real defect (leak, wrong semantics, hang, pathological cost)
+  becomes tracked work.
 - **Flaky or crash fixes land on population evidence:** 10 runs base vs head,
   one signed artifact each, plus a signed A/B showing the crash gone.
 - **Land through the merge queue:** `ci-ok` and **Signed queue gate**
   (`docs/ci/signed-gate.md`). **Admin merges** need a published review, green
   `ci-ok` on the exact head rebased on main, a #231 note naming lanes to
   watch, and a gap between merge groups; never for a flaky or crash fix.
-  Standing cases: `docs/director-playbook.md#landing-mechanics`.
+  Standing cases and after-evidence: same `#landing-mechanics`.
 - **WIP limit: 12 open PRs** (`worker start` enforces it). Above it only
   finishing work starts, bar a logged override that fixes the project.
 - **Personality split.** The shared kernel is personality-neutral and names

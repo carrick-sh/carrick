@@ -98,7 +98,9 @@ and the director audits them (owner, 2026-11-14; see below).
   using `just test` features and serial partitions),
   `just check-contract-change <main-sha> HEAD` (for files added or moved
   under `crates/`),
-  `just xtask authority-debt --source-only` and the pre-push clippy hook,
+  `just xtask authority-debt --source-only` and the pre-push clippy hook
+  (fmt churn in files the change didn't touch is toolchain skew: check those
+  files out rather than commit it),
   plus the checks their change calls for:
   - `just cross-check-macos` for `cfg(target_os = "macos")` or HVF-adjacent code;
   - `just check-linux` (aarch64-Linux KVM crates) and
