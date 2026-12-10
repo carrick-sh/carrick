@@ -13,11 +13,8 @@ use crate::dispatch::read_kernel_struct;
 use crate::linux_abi::LinuxErrno;
 use carrick_vfs::{SparseBuffer, SyntheticDeviceKind};
 
-// Host file operations can return a short count when this workspace fills.
-pub(in crate::dispatch) const IO_STAGING_BYTES: usize = 1024 * 1024;
-
 pub(in crate::dispatch) fn bounded_staging_len(len: super::GuestLen) -> usize {
-    len.0.min(super::MAX_RW_COUNT).min(IO_STAGING_BYTES)
+    carrick_mem::HostStagingLen::from_guest(len.0.min(super::MAX_RW_COUNT)).get()
 }
 
 /// `len` fresh bytes from the host CSPRNG, for a guest read of `/dev/random` or
@@ -285,37 +282,47 @@ pub(crate) fn read_from_synthetic_device_iovecs(
     kind: SyntheticDeviceKind,
     iovecs: &[LinuxIovec],
 ) -> Result<usize, DispatchError> {
+    if kind == SyntheticDeviceKind::Null {
+        return Ok(0);
+    }
+    let largest = iovecs
+        .iter()
+        .filter_map(|iov| usize::try_from(iov.iov_len).ok())
+        .max()
+        .unwrap_or(0);
+    let mut scratch = vec![
+        0u8;
+        carrick_mem::HostStagingLen::from_guest(largest)
+            .get()
+            .min(4096)
+    ];
+    let random = matches!(
+        kind,
+        SyntheticDeviceKind::Random | SyntheticDeviceKind::Urandom
+    );
     let mut total = 0usize;
-    match kind {
-        SyntheticDeviceKind::Null => {}
-        SyntheticDeviceKind::Zero | SyntheticDeviceKind::Full => {
-            for iovec in iovecs {
-                let iov_len = usize::try_from(iovec.iov_len)
-                    .map_err(|_| DispatchError::LengthTooLarge(iovec.iov_len))?;
-                if iov_len == 0 {
-                    continue;
-                }
-                let zeroes = vec![0u8; iov_len];
-                if memory.write_bytes(iovec.iov_base, &zeroes).is_err() {
-                    return Ok(total);
-                }
-                total += iov_len;
+    for iovec in iovecs {
+        let iov_len = usize::try_from(iovec.iov_len)
+            .map_err(|_| DispatchError::LengthTooLarge(iovec.iov_len))?;
+        let mut done = 0usize;
+        while done < iov_len {
+            let step = scratch.len().min(iov_len - done);
+            if step == 0 {
+                break;
             }
-        }
-        SyntheticDeviceKind::Random | SyntheticDeviceKind::Urandom => {
-            for iovec in iovecs {
-                let iov_len = usize::try_from(iovec.iov_len)
-                    .map_err(|_| DispatchError::LengthTooLarge(iovec.iov_len))?;
-                if iov_len == 0 {
-                    continue;
-                }
-                let mut buf = vec![0; iov_len];
-                random_device_bytes(&mut buf);
-                if memory.write_bytes(iovec.iov_base, &buf).is_err() {
-                    return Ok(total);
-                }
-                total += iov_len;
+            if random {
+                random_device_bytes(&mut scratch[..step]);
             }
+            let Some(address) = iovec.iov_base.checked_add(done as u64) else {
+                return Ok(total);
+            };
+            if memory.write_bytes(address, &scratch[..step]).is_err() {
+                return Ok(total);
+            }
+            done += step;
+            total = total
+                .checked_add(step)
+                .ok_or(DispatchError::LengthTooLarge(u64::MAX))?;
         }
     }
     Ok(total)

@@ -535,7 +535,7 @@ pub(crate) fn read_host_pipe(
     }
     // Clamp to Linux's MAX_RW_COUNT before staging a host buffer; a huge guest
     // count would otherwise be a one-syscall OOM-abort of the runtime.
-    let length = length.min(MAX_RW_COUNT);
+    let length = carrick_mem::HostStagingLen::from_guest(length.min(MAX_RW_COUNT)).get();
     if memory.user_memory_venue() == carrick_guest_mem::UserMemoryVenue::Owner {
         if length <= SMALL_HOST_READ_BUF {
             let mut buf = [0u8; SMALL_HOST_READ_BUF];
@@ -564,7 +564,7 @@ pub(crate) fn read_host_pipe_unowned(
     if length == 0 {
         return Ok(DispatchOutcome::Returned { value: 0 });
     }
-    let length = length.min(MAX_RW_COUNT);
+    let length = carrick_mem::HostStagingLen::from_guest(length.min(MAX_RW_COUNT)).get();
     if memory.user_memory_venue() == carrick_guest_mem::UserMemoryVenue::Owner {
         return Err(super::fs::carrier_buffer_is_not_owner_memory());
     }

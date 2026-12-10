@@ -569,19 +569,67 @@ impl<'a> FsView<'a> {
                     let mut scratch = vec![0; size.min(CHUNK_BYTES)];
                     let mut offset = 0;
                     while offset < size {
-                        let count = scratch.len().min(size - offset);
+                        // Host anonymous files retain sparse extents. Seek to
+                        // populated data instead of walking a huge ftruncate'd
+                        // hole one 64 KiB read at a time.
+                        let extent_end = match &source {
+                            Source::Host(fd) => {
+                                let data = loop {
+                                    let next = carrick_portable::lseek_sparse(
+                                        fd.raw(),
+                                        offset as libc::off_t,
+                                        carrick_portable::SparseSeek::Data,
+                                    );
+                                    match next.host_syscall_errno() {
+                                        Ok(next) => break Some(next as usize),
+                                        Err(errno) if errno == LINUX_EINTR => continue,
+                                        Err(errno) if errno == carrick_abi::LINUX_ENXIO => {
+                                            break None;
+                                        }
+                                        Err(errno) => return Err(errno),
+                                    }
+                                };
+                                let Some(data) = data else { break };
+                                offset = data;
+                                loop {
+                                    let next = carrick_portable::lseek_sparse(
+                                        fd.raw(),
+                                        offset as libc::off_t,
+                                        carrick_portable::SparseSeek::Hole,
+                                    );
+                                    match next.host_syscall_errno() {
+                                        Ok(next) => break (next as usize).min(size),
+                                        Err(errno) if errno == LINUX_EINTR => continue,
+                                        Err(errno) => return Err(errno),
+                                    }
+                                }
+                            }
+                            // In-memory anonymous files are already capped by
+                            // MAX_IN_MEMORY_FILE_SIZE and do not retain sparse
+                            // extent metadata.
+                            Source::Memory(_) => size,
+                        };
+                        if offset >= extent_end {
+                            break;
+                        }
+                        let count = scratch.len().min(extent_end - offset);
                         let bytes = &mut scratch[..count];
                         let read = match &source {
-                            Source::Host(fd) => unsafe {
-                                libc::pread(
-                                    fd.raw(),
-                                    bytes.as_mut_ptr().cast(),
-                                    bytes.len(),
-                                    offset as libc::off_t,
-                                )
-                            }
-                            .host_syscall_errno()?
-                                as usize,
+                            Source::Host(fd) => loop {
+                                let read = unsafe {
+                                    libc::pread(
+                                        fd.raw(),
+                                        bytes.as_mut_ptr().cast(),
+                                        bytes.len(),
+                                        offset as libc::off_t,
+                                    )
+                                };
+                                match read.host_syscall_errno() {
+                                    Ok(read) => break read as usize,
+                                    Err(errno) if errno == LINUX_EINTR => continue,
+                                    Err(errno) => return Err(errno),
+                                }
+                            },
                             Source::Memory(contents) => contents.read_at(offset as u64, bytes)?,
                         };
                         if read == 0 {
