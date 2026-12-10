@@ -300,6 +300,40 @@ impl PendingPrepare {
     }
 }
 
+/// A native-service grant that an exclusion settled before its owner's
+/// descriptor-settlement crossing. The crossing must still authenticate the
+/// exact execution, MM incarnation and generation before collecting success.
+pub(super) struct SettledNativeReply {
+    execution: GrantExecution,
+    window: PortalGrantWindow,
+    generation: NonZeroU64,
+}
+
+impl SettledNativeReply {
+    fn of(pending: &PendingPrepare) -> Self {
+        Self {
+            execution: pending.execution,
+            window: pending.window,
+            generation: pending.txn.id.generation,
+        }
+    }
+
+    fn authenticates(
+        &self,
+        execution: GrantExecution,
+        owner: carrick_el1_abi::El1MmHandle,
+        generation: NonZeroU64,
+    ) -> bool {
+        execution.context == self.execution.context
+            && execution.binding.task == self.execution.binding.task
+            && execution.binding.thread_generation == self.execution.binding.thread_generation
+            && owner.carrier() == self.window.operation.carrier
+            && owner.mm() == self.window.operation.mm
+            && owner.incarnation() == self.window.operation.incarnation
+            && generation == self.generation
+    }
+}
+
 /// One copy-on-write replacement grant the carrier published in an MM's pool
 /// and has not settled. The grant is the MM's: any member holding the MM's
 /// editor may claim it, for any of the MM's copy-on-write pages, from either
@@ -1813,9 +1847,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 address,
             )
         }?;
-        let native_reply = settlement
-            .request()
-            .filter(|(_, _, address)| self.native_backing_pending.contains_key(address));
+        let native_reply = settlement.request().filter(|(_, _, address)| {
+            self.native_backing_pending.contains_key(address)
+                || self.native_backing_settled.contains_key(address)
+        });
         let accepted = if let Some((owner, generation, reply_address)) = native_reply {
             self.settle_native_backing_reply(execution, owner, generation, reply_address)?
         } else {
@@ -3239,6 +3274,15 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         generation: core::num::NonZeroU64,
         address: KernelVa,
     ) -> Result<bool, TrapError> {
+        if !self.native_backing_pending.contains_key(&address) {
+            // An earlier exclusion settled the applied grant before any owed
+            // return could clear its leaf. This crossing only authenticates
+            // and collects that exact verdict; it takes no second exclusion.
+            return match self.native_backing_settled.remove(&address) {
+                Some(settled) if settled.authenticates(execution, owner, generation) => Ok(true),
+                _ => Err(fail("native backing reply owner changed")),
+            };
+        }
         if !self
             .native_backing_pending
             .get(&address)
@@ -3292,7 +3336,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         Ok(true)
     }
 
-    /// Settle every CPU lane's backing grant of the excluded MM that its
+    /// Settle every backing grant of the excluded MM that its
     /// ring already applied (#3153), before this exclusion settles the MM's
     /// owed returns
     /// ([`carrick_hal::return_settlement::ExclusionSettlement::settle_applied_grants`]).
@@ -3311,9 +3355,6 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
     /// releases the editor, so a pending grant with no applied receipt has
     /// stored no leaf: it stays pending for its own crossing.
     ///
-    /// A native service's grant (`native_backing_pending`, a fault taken
-    /// inside a ring service) is not settled here yet: it still settles at
-    /// its owner's crossing, after that crossing's own exclusion sequence.
     pub(super) fn settle_applied_backing_for_excluded(
         &mut self,
         excluded: &carrick_el1_abi::ExcludedEditor<'_>,
@@ -3345,6 +3386,41 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             if !self.settle_backing_grant(pending, reply, Some(excluded))? {
                 return Err(fail("owner grant refused"));
             }
+        }
+        // A fault taken inside a native service owns a reply in retained
+        // supervisor storage rather than a CPU portal slot. It participates
+        // in the same edit order: publish its applied receipt before this
+        // exclusion settles any owed return from a later sibling edit.
+        let addresses: Vec<KernelVa> = self
+            .native_backing_pending
+            .iter()
+            .filter(|(_, pending)| pending.window.operation.mm.raw() == excluded.key())
+            .map(|(address, _)| *address)
+            .collect();
+        for address in addresses {
+            let Some(pending) = self.native_backing_pending.get(&address) else {
+                continue;
+            };
+            let pointer = self.native_service_pointer(
+                pending.execution.context,
+                address,
+                size_of::<carrick_el1_abi::PortalGrantSlot>(),
+                align_of::<carrick_el1_abi::PortalGrantSlot>(),
+            )?;
+            // SAFETY: the outstanding native service retains this initialized
+            // slot until its exact receipt or withdrawal is settled.
+            let reply = unsafe { &*pointer.cast::<carrick_el1_abi::PortalGrantSlot>() };
+            if !applied(reply, pending) {
+                continue;
+            }
+            let Some(pending) = self.native_backing_pending.remove(&address) else {
+                continue;
+            };
+            let settled = SettledNativeReply::of(&pending);
+            if !self.settle_backing_grant(pending, reply, Some(excluded))? {
+                return Err(fail("owner grant refused"));
+            }
+            self.native_backing_settled.insert(address, settled);
         }
         Ok(())
     }

@@ -49,6 +49,12 @@ fn carrier_publication_requires_an_already_applied_guest_edit() {
     });
 }
 #[test]
+fn released_window_map_accepts_only_an_absent_superseding_edit() {
+    test_support::released_window_map_accepts_only_an_absent_superseding_edit(|| {
+        test_support::MemoryTestIo::new(TestMemoryIo::default())
+    });
+}
+#[test]
 fn failed_second_memslot_install_restores_custody_and_reuses_slot_zero() {
     test_support::failed_second_memslot_install_restores_custody_and_reuses_slot_zero(|| {
         test_support::MemoryTestIo::new(TestMemoryIo::default())

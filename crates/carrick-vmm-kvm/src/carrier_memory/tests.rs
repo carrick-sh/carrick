@@ -13,6 +13,11 @@ fn carrier_publication_requires_an_already_applied_guest_edit() {
     test_support::carrier_publication_requires_an_already_applied_guest_edit(real_memory_io);
 }
 #[test]
+fn released_window_map_accepts_only_an_absent_superseding_edit() {
+    carrick_test_support::require_kvm!();
+    test_support::released_window_map_accepts_only_an_absent_superseding_edit(real_memory_io);
+}
+#[test]
 fn failed_second_memslot_install_restores_custody_and_reuses_slot_zero() {
     carrick_test_support::require_kvm!();
     test_support::failed_second_memslot_install_restores_custody_and_reuses_slot_zero(

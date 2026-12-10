@@ -1822,6 +1822,136 @@ fn window_backing(base: u64, tag: u64) -> (std::fs::File, PreparedBacking) {
     )
 }
 
+/// #3153: host publication revalidates a shared-window Map after the ring
+/// released the editor. A sibling's later unmap may make the whole span
+/// absent, in which case there is no alias to publish. A nonzero replacement
+/// is not that case and remains a fatal descriptor mismatch.
+pub fn released_window_map_accepts_only_an_absent_superseding_edit(make: fn() -> MemoryTestIo) {
+    let settle = |replacement: bool| {
+        let mut memory = CarrierMemory::new(make()).unwrap();
+        memory.install(&[backing(0x1000, 0x4000, 90)]).unwrap();
+        let context = AddressContext {
+            root: root(0x1000),
+            mm: MmGeneration::new(nz(1)),
+            generation: ContextGeneration::new(nz(1)),
+        };
+        memory.install_root(nz(1), context).unwrap();
+        let (_first_file, first) = window_backing(0x3_0000_0000, 91);
+        let first_identity = first.identity;
+        let first_handle = memory.install(&[first]).unwrap()[0];
+        let first_edge = memory.share(first_handle).unwrap();
+        memory.attach_shared(nz(1), &first_edge).unwrap();
+        let first = DescriptorTxn {
+            id: DescriptorTxnId {
+                mm_key: nz(1),
+                generation: nz(1),
+            },
+            root: context.root,
+            tables: &[root(0x2000), root(0x3000), root(0x4000)],
+            op: DescriptorOp::Map {
+                span: PageSpan::new(0x4000, PAGE),
+                output: FrameGpa::new(0x3_0000_0000),
+                permissions: Permissions {
+                    writable: true,
+                    executable: false,
+                    user: true,
+                },
+                size: LeafSize::Page,
+                resident: true,
+                backing: first_identity,
+            },
+        };
+        let first_receipt = execute_descriptor_txn(
+            &memory.words(),
+            &first,
+            context.root,
+            &mut InlineJournal::new(),
+        );
+        let publication = GuestMmuPublication::from_x86_receipt(&first, &first_receipt).unwrap();
+        let unmap = DescriptorTxn {
+            id: DescriptorTxnId {
+                mm_key: nz(1),
+                generation: nz(2),
+            },
+            root: context.root,
+            tables: &[],
+            op: DescriptorOp::UnmapWindow(PageSpan::new(0x4000, PAGE)),
+        };
+        let unmap_receipt = execute_descriptor_txn(
+            &memory.words(),
+            &unmap,
+            context.root,
+            &mut InlineJournal::new(),
+        );
+        assert!(matches!(
+            unmap_receipt.outcome,
+            DescriptorOutcome::Applied { .. }
+        ));
+        let mut _second_file = None;
+        if replacement {
+            let (file, second) = window_backing(0x3_0000_1000, 92);
+            _second_file = Some(file);
+            let identity = second.identity;
+            let handle = memory.install(&[second]).unwrap()[0];
+            let edge = memory.share(handle).unwrap();
+            memory.attach_shared(nz(1), &edge).unwrap();
+            let second = DescriptorTxn {
+                id: DescriptorTxnId {
+                    mm_key: nz(1),
+                    generation: nz(3),
+                },
+                root: context.root,
+                tables: &[],
+                op: DescriptorOp::Map {
+                    span: PageSpan::new(0x4000, PAGE),
+                    output: FrameGpa::new(0x3_0000_1000),
+                    permissions: Permissions {
+                        writable: true,
+                        executable: false,
+                        user: true,
+                    },
+                    size: LeafSize::Page,
+                    resident: true,
+                    backing: identity,
+                },
+            };
+            let receipt = execute_descriptor_txn(
+                &memory.words(),
+                &second,
+                context.root,
+                &mut InlineJournal::new(),
+            );
+            assert!(matches!(receipt.outcome, DescriptorOutcome::Applied { .. }));
+        }
+        let mut inventory = Inventory {
+            live: true,
+            fail_publish: false,
+            fail_commit: false,
+            fail_rollback: false,
+        };
+        let result = memory.publish(
+            &first,
+            publication,
+            SettlementCustody::EditorReleased,
+            &mut inventory,
+        );
+        (result, memory)
+    };
+
+    let (absent, memory) = settle(false);
+    assert!(
+        absent.is_ok(),
+        "a later unmap supersedes the Map: {absent:?}"
+    );
+    assert!(!memory.is_quarantined());
+    assert!(memory.aliases.get(&nz(1)).is_none_or(BTreeMap::is_empty));
+
+    let (replaced, memory) = settle(true);
+    assert!(replaced.is_err(), "a foreign live Map is not superseded");
+    assert!(memory.is_quarantined());
+    assert!(memory.aliases.get(&nz(1)).is_none_or(BTreeMap::is_empty));
+}
+
 /// #1338: a shared file window slot is kept for the run (one slot per file
 /// chunk, reused by every later fault), so retiring the last MM admitted to
 /// it leaves the slot installed rather than revoking it under the window's
