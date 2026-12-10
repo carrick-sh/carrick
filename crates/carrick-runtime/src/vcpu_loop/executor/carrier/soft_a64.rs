@@ -1195,7 +1195,7 @@ impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64Tas
 pub fn run_soft_a64_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
 ) -> Result<(SoftProcessRun<HostBlockRunner>, u64), String> {
-    let (run, entries, _) = execute_root(config)?;
+    let (run, entries, _) = execute_root(config, RootDriverStop::default())?;
     Ok((run, entries))
 }
 
@@ -1204,8 +1204,6 @@ pub fn run_soft_a64_root(
 /// (`carrier-pool-test-control` only; a product build has no such stop).
 #[cfg(feature = "carrier-pool-test-control")]
 pub(crate) mod root_driver_fault {
-    use std::cell::Cell;
-
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Stage {
         /// The carrier is booted and held by the driver; no zone yet.
@@ -1231,49 +1229,49 @@ pub(crate) mod root_driver_fault {
         Unwind,
     }
 
-    thread_local! {
-        static ARMED: Cell<Option<(Stage, Exit)>> = const { Cell::new(None) };
-    }
-
-    /// Make this thread's next root driver leave at `stage` by `exit`.
-    pub(crate) fn arm(stage: Stage, exit: Exit) {
-        ARMED.with(|armed| armed.set(Some((stage, exit))));
-    }
-
-    pub(super) fn at(stage: Stage) -> Result<(), String> {
-        match ARMED.with(Cell::get) {
-            Some((armed, exit)) if armed == stage => {
-                ARMED.with(|armed| armed.set(None));
-                match exit {
-                    Exit::Return => Err(format!("root driver stopped at {stage:?}")),
-                    Exit::Unwind => std::panic::resume_unwind(Box::new(format!(
-                        "root driver unwound at {stage:?}"
-                    ))),
-                }
+    pub(super) fn at(armed: Option<(Stage, Exit)>, stage: Stage) -> Result<(), String> {
+        match armed {
+            Some((armed, Exit::Return)) if armed == stage => {
+                Err(format!("root driver stopped at {stage:?}"))
+            }
+            Some((armed, Exit::Unwind)) if armed == stage => {
+                std::panic::resume_unwind(Box::new(format!("root driver unwound at {stage:?}")))
             }
             _ => Ok(()),
         }
     }
 }
 
+/// The one stop a witness asked of this run of the root driver. A product
+/// build cannot ask for one: the value is empty.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RootDriverStop {
+    #[cfg(feature = "carrier-pool-test-control")]
+    pub(crate) armed: Option<(root_driver_fault::Stage, root_driver_fault::Exit)>,
+}
+
 /// A witness's stop of the root driver; nothing in a product build.
 macro_rules! root_driver_stage {
-    ($stage:ident) => {
+    ($stop:ident, $stage:ident) => {
         #[cfg(feature = "carrier-pool-test-control")]
-        root_driver_fault::at(root_driver_fault::Stage::$stage)?;
+        root_driver_fault::at($stop.armed, root_driver_fault::Stage::$stage)?;
     };
 }
 
 /// What the root's pool left for the run's summary.
 struct SoftRootDriven {
     terminal: GuestTerminal,
-    reporter: carrick_kernel::compat::CompatReporter,
+    /// The pool's forward host: its reporter, and the one handle on the
+    /// carrier's dispatcher that leaves the pool's driver. The summary
+    /// drops that handle before it samples, so before the carrier retires.
+    host: SharedForwardHost,
     report: SoftRunTally,
     executor_entries: u64,
 }
 
 fn execute_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+    stop: RootDriverStop,
 ) -> Result<(SoftProcessRun<HostBlockRunner>, u64, GuestTerminal), String> {
     use carrick_softcpu_aarch64_host::{
         SoftRootTaskState, SoftRootView, boot_soft_root, finish_single_process_summary,
@@ -1288,7 +1286,7 @@ fn execute_root(
         HostBlockRunner::new().map_err(|e| format!("HostBlockRunner::new failed: {e:?}"))?;
     let boot = boot_soft_root(config, executor, SoftRootTaskState::PublishedByPool)?;
     let root_namespaces = boot.root_namespaces();
-    let driven = drive_root_pool(config, &seats, Some(boot.into_carrier()));
+    let driven = drive_root_pool(config, stop, &seats, Some(boot.into_carrier()));
     let Some(mut carrier) = seats.take_back() else {
         // The driver failed before it supplied the carrier and retired it
         // on its way out; or the pool's seat never came back.
@@ -1303,6 +1301,14 @@ fn execute_root(
     // and the delegated root answers `Stale` (run 48265247928: every hello
     // run died on "refused a program break observation: Refused(Stale)").
     let summary = driven.and_then(|driven| {
+        let SharedForwardHost {
+            dispatcher: host_dispatcher,
+            reporter,
+            ..
+        } = driven.host;
+        drop(host_dispatcher);
+        let reporter = Arc::try_unwrap(reporter)
+            .map_err(|_| "the soft A64 reporter outlived its pool".to_owned())?;
         let SoftRootView {
             engine,
             dispatcher,
@@ -1323,7 +1329,7 @@ fn execute_root(
             engine,
             &mut dispatcher,
             kernel,
-            driven.reporter,
+            reporter,
             &driven.report.refused_by_runner,
             exit_code,
             census.total(),
@@ -1333,7 +1339,9 @@ fn execute_root(
         Ok((summary, driven.terminal, driven.executor_entries))
     });
     #[cfg(feature = "carrier-pool-test-control")]
-    let stopped = root_driver_fault::at(root_driver_fault::Stage::Reclaimed);
+    let stopped = root_driver_fault::at(stop.armed, root_driver_fault::Stage::Reclaimed);
+    #[cfg(not(feature = "carrier-pool-test-control"))]
+    let RootDriverStop {} = stop;
     // The one release: no `?` stands between the take-back and it, and an
     // unwind drops the carrier through the same order.
     let retired = carrier.retire();
@@ -1366,9 +1374,12 @@ fn execute_root(
 /// shares the carrier's dispatcher (the forward host, the pool's exit
 /// services, the pool itself) is a local of this function and is gone
 /// before the carrier is, on a return, a `?` and an unwind alike. Once
-/// supplied, the carrier is the seats', and the caller takes it back.
+/// supplied, the carrier is the seats', and the caller takes it back. A
+/// settled run hands the forward host back for its reporter; the caller
+/// drops that host's dispatcher handle before it samples the summary.
 fn drive_root_pool(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+    stop: RootDriverStop,
     seats: &Arc<SoftA64SeatFactory>,
     mut carrier: Option<SoftSeatCarrier<HostBlockRunner>>,
 ) -> Result<SoftRootDriven, String> {
@@ -1380,8 +1391,10 @@ fn drive_root_pool(
         PersistentTaskBinding, TaskActivationProof,
     };
 
+    #[cfg(not(feature = "carrier-pool-test-control"))]
+    let RootDriverStop {} = stop;
     let no_root = || "the booted soft A64 carrier has no root".to_owned();
-    root_driver_stage!(Booted);
+    root_driver_stage!(stop, Booted);
     {
         // The frame inventory outlives the exiting task: the carrier holds
         // the kernel so the summary samples it after `exit_group` retires
@@ -1403,7 +1416,7 @@ fn drive_root_pool(
     // gives the root its process ASID (TTBR0, TCR.AS), which every load of
     // the published image restores.
     carrier.as_mut().ok_or_else(no_root)?.start_zone()?;
-    root_driver_stage!(ZoneStarted);
+    root_driver_stage!(stop, ZoneStarted);
     let SoftRootView {
         engine,
         context: root,
@@ -1472,7 +1485,7 @@ fn drive_root_pool(
                 .map_err(|error| format!("activate the soft root: {error:?}"))
         })?;
     seats.supply(&mut carrier)?;
-    root_driver_stage!(Supplied);
+    root_driver_stage!(stop, Supplied);
     // Stopped and joined on every way out of here: a worker never outlives
     // this function holding the carrier.
     let mut running = ExecutorPoolScope::new(
@@ -1490,7 +1503,7 @@ fn drive_root_pool(
         )
         .map_err(|error| format!("start the soft A64 executor pool: {error}"))?,
     );
-    root_driver_stage!(PoolRunning);
+    root_driver_stage!(stop, PoolRunning);
     let completion = completed
         .recv()
         .map_err(|error| format!("the soft A64 root never settled: {error}"))
@@ -1503,27 +1516,19 @@ fn drive_root_pool(
                 .map_err(|error| format!("soft A64 executor pool shutdown: {error}"))
         },
     );
-    root_driver_stage!(PoolStopped);
+    root_driver_stage!(stop, PoolStopped);
     let terminal = completion.and_then(|terminal| shutdown.map(|()| terminal))?;
     let executor_entries = factory.total_exits() as u64;
     drop((scheduler, binding, directory, factory, completed));
     drop(host_signals);
     let (host, _, report) = shared;
-    let SharedForwardHost {
-        dispatcher: host_dispatcher,
-        reporter,
-        ..
-    } = host;
-    drop(host_dispatcher);
     let report = Arc::try_unwrap(report)
         .map_err(|_| "the soft A64 run report outlived its pool".to_owned())?
         .into_inner()
         .map_err(|_| "soft A64 run report poisoned".to_owned())?;
-    let reporter = Arc::try_unwrap(reporter)
-        .map_err(|_| "the soft A64 reporter outlived its pool".to_owned())?;
     Ok(SoftRootDriven {
         terminal,
-        reporter,
+        host,
         report,
         executor_entries,
     })

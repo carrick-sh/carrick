@@ -169,6 +169,6 @@ mutant R "$T_SUPPLY" 'one carrier only' "$seat" \
 ' \
     ''
 mutant X "$T_DONE" 'the soft A64 dispatcher outlived its carrier' "$seat" \
-    '    drop(host_dispatcher);' \
-    '    std::mem::forget(host_dispatcher);'
+    '        drop(host_dispatcher);' \
+    '        std::mem::forget(host_dispatcher);'
 exit "$failed"
