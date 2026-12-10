@@ -2751,6 +2751,8 @@ impl Drop for FdMapMutationGuard<'_> {
 
 enum FdMapLockOp {
     Read,
+    /// The word read as held: the waiter is about to spin once more.
+    Wait,
     CompareExchange,
 }
 
@@ -2766,6 +2768,7 @@ fn acquire_fd_map(
             observe(FdMapLockOp::Read);
             word.load(Ordering::Relaxed) != 0
         } {
+            observe(FdMapLockOp::Wait);
             core::hint::spin_loop();
         }
         observe(FdMapLockOp::CompareExchange);
@@ -2780,6 +2783,26 @@ fn acquire_fd_map(
 
 pub fn lock_fd_map(fd_map: &[FdMapSlot]) -> Option<FdMapMutationGuard<'_>> {
     Some(acquire_fd_map(&fd_map.first()?.mutation_lock, |_| {}))
+}
+
+/// [`lock_fd_map`] for a waiter that owes other CPUs work while it spins:
+/// `relax` runs once for every read that found the lock held, before the
+/// next read. A guest CPU waits here with interrupts masked, and the
+/// holder may be waiting for that CPU's acknowledgement (an exec that
+/// builds its successor while it holds the descriptor stage, #3860), so
+/// the ring passes the wait step that keeps acknowledging.
+pub fn lock_fd_map_relaxing(
+    fd_map: &[FdMapSlot],
+    mut relax: impl FnMut(),
+) -> Option<FdMapMutationGuard<'_>> {
+    Some(acquire_fd_map(
+        &fd_map.first()?.mutation_lock,
+        |operation| {
+            if matches!(operation, FdMapLockOp::Wait) {
+                relax();
+            }
+        },
+    ))
 }
 
 impl FdMapSlot {
@@ -5716,6 +5739,10 @@ mod tests {
             let held = word.load(super::Ordering::Relaxed) != 0;
             match operation {
                 super::FdMapLockOp::Read => held_reads += usize::from(held),
+                super::FdMapLockOp::Wait => {
+                    assert!(held, "a waiter relaxes only after reading the lock held");
+                    return;
+                }
                 super::FdMapLockOp::CompareExchange => {
                     held_rmw += usize::from(held);
                     attempts += 1;
@@ -5734,6 +5761,42 @@ mod tests {
         assert_eq!(word.load(super::Ordering::Relaxed), 1);
         drop(guard);
         assert_eq!(word.load(super::Ordering::Relaxed), 0);
+    }
+
+    /// #3860: a waiter on the descriptor lock runs its relax step once for
+    /// every read that found the lock held, and never once the lock is
+    /// free. The holder here releases only from the waiter's third relax,
+    /// as an exec waiting for the waiter's acknowledgement does: a waiter
+    /// that spins without relaxing never gets the lock.
+    #[test]
+    fn fd_map_waiter_relaxes_on_every_held_read_until_the_holder_releases() {
+        let map = [super::FdMapSlot::new(), super::FdMapSlot::new()];
+        let held = super::lock_fd_map(&map).unwrap();
+        let word = &map[0].mutation_lock;
+        core::mem::forget(held);
+        let mut relaxed = 0_u32;
+        let spins = core::cell::Cell::new(0_u32);
+        let guard = super::lock_fd_map_relaxing(&map, || {
+            assert_eq!(word.load(super::Ordering::Relaxed), 1);
+            relaxed += 1;
+            // The holder releases once this waiter has done its owed work
+            // three times.
+            if relaxed == 3 {
+                word.store(0, super::Ordering::Release);
+            }
+            spins.set(spins.get() + 1);
+            assert!(spins.get() < 1000, "the waiter spins without relaxing");
+        })
+        .unwrap();
+        assert_eq!(relaxed, 3);
+        assert!(map[0].mutation_active());
+        drop(guard);
+        assert!(!map[0].mutation_active());
+        // An uncontended acquisition owes nothing.
+        let mut idle = 0_u32;
+        drop(super::lock_fd_map_relaxing(&map, || idle += 1).unwrap());
+        assert_eq!(idle, 0);
+        assert!(super::lock_fd_map_relaxing(&[], || {}).is_none());
     }
 
     #[test]
