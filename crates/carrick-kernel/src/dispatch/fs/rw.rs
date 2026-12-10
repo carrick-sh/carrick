@@ -884,7 +884,7 @@ fn read_synthetic_device(
                 SyntheticDeviceKind::Null => return Ok(0),
                 SyntheticDeviceKind::Zero | SyntheticDeviceKind::Full => bytes.fill(0),
                 SyntheticDeviceKind::Random | SyntheticDeviceKind::Urandom => {
-                    crate::dispatch::io_buffers::fill_random_device_bytes(bytes);
+                    bytes.copy_from_slice(&random_device_bytes(bytes.len()));
                 }
             }
             Ok(bytes.len())

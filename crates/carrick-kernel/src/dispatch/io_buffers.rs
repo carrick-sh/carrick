@@ -36,18 +36,14 @@ pub(in crate::dispatch) fn bounded_staging_len(len: super::GuestLen) -> usize {
 /// zeroes would hand the guest predictable "randomness"), so it is fatal.
 pub(crate) fn random_device_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
-    fill_random_device_bytes(&mut buf);
-    buf
-}
-
-pub(super) fn fill_random_device_bytes(buf: &mut [u8]) {
-    if let Err(error) = getrandom::fill(buf) {
-        tracing::error!(%error, len = buf.len(), "host CSPRNG refused to fill a random-device read");
+    if let Err(error) = getrandom::fill(&mut buf) {
+        tracing::error!(%error, len, "host CSPRNG refused to fill a random-device read");
         carrick_fatal!(
             "dispatch::random_device",
             "host CSPRNG refused to fill a random-device read"
         );
     }
+    buf
 }
 
 pub(crate) fn read_u64(memory: &impl CurrentMmMemory, address: u64) -> Result<u64, LinuxErrno> {
