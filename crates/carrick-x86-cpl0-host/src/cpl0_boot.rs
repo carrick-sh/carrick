@@ -6635,8 +6635,15 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     let binding = custody.binding(slot);
                     let rip = lease.io.get_reg(X86Reg::Rip).unwrap_or(0);
                     let rax = lease.io.get_reg(X86Reg::Rax).unwrap_or(0);
+                    let rsi = lease.io.get_reg(X86Reg::Rsi).unwrap_or(0);
+                    let rdi = lease.io.get_reg(X86Reg::Rdi).unwrap_or(0);
+                    let cr3 = lease.io.get_reg(X86Reg::Cr3).unwrap_or(0);
+                    let returns = crate::ring_panic::ring_return_addresses(&custody._vm, |reg| {
+                        lease.io.get_reg(reg)
+                    })
+                    .unwrap_or_default();
                     Err(fail(format!(
-                        "unexpected physical production port {port:#x} at rip {rip:#x} rax {rax:#x}; outer fault active {}, address {:#x}, reason {}",
+                        "unexpected physical production port {port:#x} at rip {rip:#x} rax {rax:#x} rsi {rsi:#x} rdi {rdi:#x} cr3 {cr3:#x}; outer fault active {}, address {:#x}, reason {}; ring return addresses:{returns}",
                         binding.fault_active.load(Ordering::Acquire),
                         binding.fault_address.load(Ordering::Acquire),
                         binding.fault_reason.load(Ordering::Acquire),

@@ -411,13 +411,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             self.committed_tables
                 .insert(successor_key, successor_tables);
         }
+        let retained_child = self.children.contains_key(&lent.lender_key);
         self.counters.lifecycle_loan_exec_commits =
             self.counters.lifecycle_loan_exec_commits.saturating_add(1);
         Ok(super::ExecCommit::Borrowed(super::BorrowedExecCommit {
             lender: lender_mm,
             successor: successor_mm,
             successor_tag,
-            retained_child: false,
+            retained_child,
         }))
     }
 }

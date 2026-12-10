@@ -631,12 +631,35 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
     assert_eq!(stock.settle_borrowed_exec(commit, retired), stale);
     assert!(!stock.is_quarantined(parent_mm()));
 
-    // A borrowing child's exec commit: its predecessor is its lender's.
-    let (mut stock, lender, borrower) = lender_stock();
-    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    // A borrowing child's exec commit on a boot root holds no stock child:
+    // refused, unchanged.
+    let mut stock = self::stock(UntaggedRoots, 8, 2);
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     let commit = stock
         .replace_borrowed_for_exec_with_tag(
             grant.id,
+            child(),
+            self::borrower(),
+            admitted(0x8000_0005_0000_0631),
+            page(0xd0_0000),
+            (),
+            (),
+        )
+        .map_err(|(error, ())| error)
+        .unwrap();
+    assert_eq!(stock.settle_borrowed_exec(commit, retired), stale);
+    assert!(!stock.is_quarantined(parent_mm()));
+
+    // A borrowing child's exec commit while a sibling borrower still holds a
+    // loan on the child lender's MM: refused, unchanged.
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant_a = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let grant_b = stock
+        .lend_lifecycle(lender, other_child(), |_| true)
+        .unwrap();
+    let commit = stock
+        .replace_borrowed_for_exec_with_tag(
+            grant_a.id,
             child(),
             borrower,
             admitted(0x8000_0005_0000_0531),
@@ -651,9 +674,76 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
     assert_eq!(
         stock.child_owner(mm(LENDER_MM)),
         owner,
-        "the lender's MM stays"
+        "another borrower still holds the lender's MM"
     );
     assert!(!stock.is_quarantined(mm(LENDER_MM)));
+    assert_eq!(stock.lent_lifecycles(), 1);
+    stock
+        .return_lent_lifecycle(grant_b.id, borrower, other_child(), |_| true)
+        .unwrap();
+}
+
+/// #3861: a last borrower leaving an orphaned stock child MM by its own exec
+/// commit inherits that MM's retirement via `PREDECESSOR_RETIRED`. Both lender
+/// exit (lender lifecycle still on the child row) and lender exec (lender
+/// lifecycle moved to its successor) reclaim back to baseline.
+#[test]
+fn a_last_borrowers_exec_settlement_retires_an_orphaned_child_mm() {
+    use carrick_el1_abi::ExecCommitEffects;
+    use carrick_el1_abi::ExecPredecessorCustody::Retain;
+    let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
+    for lender_execed in [false, true] {
+        let (mut stock, lender, borrower) = lender_stock();
+        let baseline_lifecycles = stock.lifecycle_stock().len();
+        let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+        if lender_execed {
+            let _ = stock
+                .replace_child_for_exec_with_tag(
+                    lender,
+                    admitted(0x8000_0005_0000_0541),
+                    page(0xb0_0000),
+                    (),
+                    (),
+                    Retain,
+                )
+                .map_err(|(error, ())| error)
+                .unwrap();
+        }
+        let commit = stock
+            .replace_borrowed_for_exec_with_tag(
+                grant.id,
+                child(),
+                borrower,
+                admitted(0x8000_0005_0000_0551),
+                page(0xc0_0000),
+                (),
+                (),
+            )
+            .map_err(|(error, ())| error)
+            .unwrap();
+        assert!(stock.child_owner(mm(LENDER_MM)).is_some());
+        assert!(!stock.is_quarantined(mm(LENDER_MM)));
+        stock.settle_borrowed_exec(commit, retired).unwrap();
+        assert!(stock.is_quarantined(mm(LENDER_MM)));
+        let cleared = RefCell::new(Vec::new());
+        assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
+        assert!(stock.child_owner(mm(LENDER_MM)).is_none());
+        // Lender exited: lender's own lifecycle also returned to stock (+1 over
+        // baseline, since baseline already held the lender child); borrower's
+        // lent lifecycle moved to borrower's successor (-1), so net baseline.
+        // Lender exec'd: lender's lifecycle moved to lender's successor and
+        // borrower's moved to borrower's successor (-1 from baseline).
+        let expected_lifecycles = if lender_execed {
+            baseline_lifecycles - 1
+        } else {
+            baseline_lifecycles
+        };
+        assert_eq!(
+            stock.lifecycle_stock().len(),
+            expected_lifecycles,
+            "lender_execed={lender_execed}"
+        );
+    }
 }
 
 /// The same for a run root lender: its boot-built predecessor remains outside

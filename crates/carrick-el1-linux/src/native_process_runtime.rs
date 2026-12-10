@@ -8591,7 +8591,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // on the child's MM). The clone already succeeded: it is never
         // restarted.
         if matches!(continuation, PendingChildContinuation::Vfork(_)) {
-            if self.fatal_signal_interrupts_current() {
+            if self.fatal_signal_interrupts_current() || self.terminal_user_return_owed() {
                 return Ok(ContinuationPark::Interrupted);
             }
         } else if !matches!(continuation, PendingChildContinuation::Fork)
