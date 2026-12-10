@@ -869,16 +869,26 @@ fn deliver_read<M: CurrentMmMemory>(
     Ok(outcome)
 }
 
-fn synthetic_device_read(kind: &carrick_vfs::SyntheticDeviceKind, length: usize) -> Vec<u8> {
-    match kind {
-        carrick_vfs::SyntheticDeviceKind::Null => Vec::new(),
-        carrick_vfs::SyntheticDeviceKind::Zero | carrick_vfs::SyntheticDeviceKind::Full => {
-            vec![0u8; length]
-        }
-        carrick_vfs::SyntheticDeviceKind::Random | carrick_vfs::SyntheticDeviceKind::Urandom => {
-            random_device_bytes(length)
-        }
-    }
+fn read_synthetic_device(
+    context: Option<&crate::kernel::KernelContext>,
+    memory: &mut impl CurrentMmMemory,
+    kind: &carrick_vfs::SyntheticDeviceKind,
+    address: u64,
+    length: usize,
+) -> Result<DispatchOutcome, DispatchError> {
+    use carrick_vfs::SyntheticDeviceKind;
+    let (copied, refusal) =
+        read_from_repeatable_at(context, memory, address, length, &mut 0, |_, bytes| {
+            match kind {
+                SyntheticDeviceKind::Null => return Ok(0),
+                SyntheticDeviceKind::Zero | SyntheticDeviceKind::Full => bytes.fill(0),
+                SyntheticDeviceKind::Random | SyntheticDeviceKind::Urandom => {
+                    crate::dispatch::io_buffers::fill_random_device_bytes(bytes);
+                }
+            }
+            Ok(bytes.len())
+        })?;
+    Ok(refusal.unwrap_or_else(|| DispatchOutcome::returned_len_or_errno(copied)))
 }
 
 /// `write(2)` on a synthetic device: `/dev/full` is full, the rest swallow.
@@ -1497,6 +1507,7 @@ impl<'a> FsView<'a> {
         nonblocking: bool,
         task: Option<TaskRead<'_>>,
     ) -> Result<DispatchOutcome, DispatchError> {
+        let length = length.min(crate::dispatch::MAX_RW_COUNT);
         let Some(mut open) = crate::kernel::FileDescription::write_for_io(description) else {
             return Ok(DispatchOutcome::errno(LINUX_EBADF));
         };
@@ -1514,50 +1525,24 @@ impl<'a> FsView<'a> {
         {
             return Ok(DispatchOutcome::errno(LINUX_EBADF));
         }
-        // These sources can be reread at an exact offset. Prepare and
-        // commit each bounded owner destination before advancing the
-        // shared description: the generic path below stages the whole
-        // read and cannot preserve a partial owner copyout.
-        let destination = [LinuxIovec {
-            iov_base: address,
-            iov_len: length as u64,
-        }];
-        if let OpenDescription::File {
-            contents, offset, ..
-        } = &mut *open
-        {
-            if memory.user_memory_venue() == carrick_guest_mem::UserMemoryVenue::Owner {
-                let Some(kernel) = task.as_ref().map(|task| task.kernel) else {
-                    return Err(super::carrier_buffer_is_not_owner_memory());
-                };
-                let (copied, refusal) = read_from_repeatable_owner_at(
-                    kernel,
-                    memory,
-                    address,
-                    length,
-                    offset,
-                    |at, bytes| contents.read_at(at as u64, bytes),
-                )?;
-                return Ok(match refusal {
-                    Some(outcome) => outcome,
-                    None => DispatchOutcome::returned_len_or_errno(copied),
-                });
-            }
-            let copied = read_from_file_contents_at(memory, contents, *offset, &destination)?;
-            *offset += copied;
-            return Ok(DispatchOutcome::returned_len_or_errno(copied));
-        }
-        if let OpenDescription::InMemoryFile {
-            contents, offset, ..
-        } = &mut *open
-        {
-            let data = contents.read();
-            if memory.user_memory_venue() == carrick_guest_mem::UserMemoryVenue::Owner {
-                let Some(kernel) = task.as_ref().map(|task| task.kernel) else {
-                    return Err(super::carrier_buffer_is_not_owner_memory());
-                };
-                let (copied, refusal) = read_from_repeatable_owner_at(
-                    kernel,
+        let context = task.as_ref().map(|task| task.kernel);
+        let streamed = match &mut *open {
+            OpenDescription::File {
+                contents, offset, ..
+            } => Some(read_from_repeatable_at(
+                context,
+                memory,
+                address,
+                length,
+                offset,
+                |at, bytes| contents.read_at(at as u64, bytes),
+            )?),
+            OpenDescription::InMemoryFile {
+                contents, offset, ..
+            } => {
+                let data = contents.read();
+                Some(read_from_repeatable_at(
+                    context,
                     memory,
                     address,
                     length,
@@ -1567,15 +1552,12 @@ impl<'a> FsView<'a> {
                         bytes[..source.len()].copy_from_slice(&source);
                         Ok(source.len())
                     },
-                )?;
-                return Ok(match refusal {
-                    Some(outcome) => outcome,
-                    None => DispatchOutcome::returned_len_or_errno(copied),
-                });
+                )?)
             }
-            let copied = read_from_sparse_buffer_at(memory, &data, *offset, &destination)?;
-            *offset += copied;
-            return Ok(DispatchOutcome::returned_len_or_errno(copied));
+            _ => None,
+        };
+        if let Some((copied, refusal)) = streamed {
+            return Ok(refusal.unwrap_or_else(|| DispatchOutcome::returned_len_or_errno(copied)));
         }
         // The native venue's carrier buffer reads only the regular files,
         // directories and synthetic devices that venue opens; every other
@@ -1583,8 +1565,7 @@ impl<'a> FsView<'a> {
         let Some(task) = task else {
             return match &mut *open {
                 OpenDescription::SyntheticDevice { kind, .. } => {
-                    let bytes = synthetic_device_read(kind, length);
-                    deliver_read(memory, address, bytes.len(), &bytes)
+                    read_synthetic_device(None, memory, kind, address, length)
                 }
                 // A mount-served blob the venue opened (`/etc/resolv.conf`,
                 // `/etc/services`, #2418). A `ProcAddressSpace` description
@@ -1668,12 +1649,22 @@ impl<'a> FsView<'a> {
                     }
                 } else if crate::vfs::proc::is_proc_self_pagemap_path(path, self_pid) {
                     let present = (1u64 << 63).to_le_bytes();
-                    let mut bytes = vec![0u8; length];
-                    for (i, byte) in bytes.iter_mut().enumerate() {
-                        *byte = present[(*offset + i) % present.len()];
-                    }
-                    *offset += bytes.len();
-                    (bytes.len(), bytes)
+                    let (copied, refusal) = read_from_repeatable_at(
+                        Some(task.kernel),
+                        memory,
+                        address,
+                        length.min(usize::MAX - *offset),
+                        offset,
+                        |at, bytes| {
+                            for (i, byte) in bytes.iter_mut().enumerate() {
+                                *byte = present[(at + i) % present.len()];
+                            }
+                            Ok(bytes.len())
+                        },
+                    )?;
+                    return Ok(
+                        refusal.unwrap_or_else(|| DispatchOutcome::returned_len_or_errno(copied))
+                    );
                 } else {
                     let remaining: &[u8] = contents.get(*offset..).unwrap_or(&[]);
                     let read_len = remaining.len().min(length);
@@ -1683,8 +1674,7 @@ impl<'a> FsView<'a> {
                 }
             }
             OpenDescription::SyntheticDevice { kind, .. } => {
-                let bytes = synthetic_device_read(kind, length);
-                (bytes.len(), bytes)
+                return read_synthetic_device(Some(task.kernel), memory, kind, address, length);
             }
             OpenDescription::ProcExecutable {
                 executable, offset, ..
@@ -2007,6 +1997,7 @@ impl<'a> FsView<'a> {
         slot_authority: &dyn Fn() -> Option<WaitFdAuthority>,
         host_wait: Option<&dyn HostWaitRunner>,
     ) -> Result<DispatchOutcome, DispatchError> {
+        let length = length.min(crate::dispatch::MAX_RW_COUNT);
         let Some(open) = crate::kernel::FileDescription::read_for_io(description) else {
             return Ok(DispatchOutcome::errno(LINUX_EBADF));
         };
@@ -2023,7 +2014,6 @@ impl<'a> FsView<'a> {
         // disturb the shared kernel offset).
         if let Some(host_io) = HostFileIo::from_read(&open) {
             let host_fd_raw = host_io.raw();
-            let length = length.min(crate::dispatch::MAX_RW_COUNT);
             let target = HostPipeReadTarget::new(
                 host_fd_raw,
                 None,
@@ -2045,60 +2035,40 @@ impl<'a> FsView<'a> {
             drop(open);
             return Ok(outcome);
         }
-        if memory.user_memory_venue() == carrick_guest_mem::UserMemoryVenue::Owner {
-            let Some(kernel) = caller.task() else {
-                return Err(super::carrier_buffer_is_not_owner_memory());
-            };
-            let result = match &*open {
-                OpenDescription::File { contents, .. } => Some(read_from_repeatable_owner_at(
-                    kernel,
+        let streamed = match &*open {
+            OpenDescription::File { contents, .. } => Some(read_from_repeatable_at(
+                caller.task(),
+                memory,
+                buffer,
+                length,
+                &mut { offset },
+                |at, bytes| contents.read_at(at as u64, bytes),
+            )?),
+            OpenDescription::InMemoryFile { contents, .. } => {
+                let data = contents.read();
+                Some(read_from_repeatable_at(
+                    caller.task(),
                     memory,
                     buffer,
                     length,
                     &mut { offset },
-                    |at, bytes| contents.read_at(at as u64, bytes),
-                )?),
-                OpenDescription::InMemoryFile { contents, .. } => {
-                    let data = contents.read();
-                    Some(read_from_repeatable_owner_at(
-                        kernel,
-                        memory,
-                        buffer,
-                        length,
-                        &mut { offset },
-                        |at, bytes| {
-                            let source = data.read_range(at, bytes.len());
-                            bytes[..source.len()].copy_from_slice(&source);
-                            Ok(source.len())
-                        },
-                    )?)
-                }
-                _ => None,
-            };
-            if let Some((copied, refusal)) = result {
-                return Ok(match refusal {
-                    Some(outcome) => outcome,
-                    None => DispatchOutcome::returned_len_or_errno(copied),
-                });
+                    |at, bytes| {
+                        let source = data.read_range(at, bytes.len());
+                        bytes[..source.len()].copy_from_slice(&source);
+                        Ok(source.len())
+                    },
+                )?)
             }
+            _ => None,
+        };
+        if let Some((copied, refusal)) = streamed {
+            return Ok(refusal.unwrap_or_else(|| DispatchOutcome::returned_len_or_errno(copied)));
         }
         let bytes = match &*open {
             OpenDescription::Closed { .. } => {
                 return Ok(DispatchOutcome::errno(LINUX_EBADF));
             }
-            OpenDescription::File { contents, .. } => {
-                let mut buf = vec![0u8; length];
-                match contents.read_at(offset as u64, &mut buf) {
-                    Ok(n) => {
-                        buf.truncate(n);
-                        buf
-                    }
-                    Err(errno) => {
-                        drop(open);
-                        return Ok(DispatchOutcome::errno(errno));
-                    }
-                }
-            }
+            OpenDescription::File { .. } | OpenDescription::InMemoryFile { .. } => unreachable!(),
             OpenDescription::SyntheticFile { contents, .. } => contents
                 .get(offset..)
                 .unwrap_or_default()
@@ -2109,10 +2079,9 @@ impl<'a> FsView<'a> {
             OpenDescription::ProcExecutable { executable, .. } => {
                 retained_executable_bytes(executable, offset, length)?
             }
-            OpenDescription::InMemoryFile { contents, .. } => {
-                contents.read().read_range(offset, length)
+            OpenDescription::SyntheticDevice { kind, .. } => {
+                return read_synthetic_device(caller.task(), memory, kind, buffer, length);
             }
-            OpenDescription::SyntheticDevice { kind, .. } => synthetic_device_read(kind, length),
             OpenDescription::HostFile { .. } => {
                 return Ok(DispatchOutcome::errno(LINUX_EINVAL));
             }

@@ -507,83 +507,115 @@ impl<'a> FsView<'a> {
     /// is the fd's stored creation mode (already `& ~umask` from open time), and
     /// the size is whatever the guest has written so far.
     fn materialize_anon_fd_to(&self, fd: i32, target: &str) -> Option<Result<(), LinuxErrno>> {
+        enum Source<'a> {
+            Host(i32),
+            Memory(&'a FileContents),
+        }
+
         let open_file = self.open_file(fd)?;
         let desc = crate::kernel::FileDescription::read_for_io(&open_file.description)?;
-        let (bytes, mode) = match &*desc {
-            // Real anonymous host inode (`--fs host` O_TMPFILE / memfd). The
-            // metadata path is the synthetic "/__carrick_o_tmpfile" sentinel set
-            // at open time — a name that exists in no namespace. Read its live
-            // size + mode via fstat and its bytes via pread (the kernel owns the
-            // offset; pread leaves it untouched).
+        let (source, mode) = match &*desc {
             OpenDescription::HostFile {
                 host_fd, metadata, ..
             } if is_anon_overlay_path(&metadata.path.to_string_lossy()) => {
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                if unsafe { libc::fstat(host_fd.raw(), &mut st) } != 0 {
-                    return Some(Err(LINUX_EBADF));
-                }
-                let size = st.st_size.max(0) as usize;
-                let mut buf = vec![0u8; size];
-                let mut read = 0usize;
-                while read < size {
-                    let n = unsafe {
-                        libc::pread(
-                            host_fd.raw(),
-                            buf[read..].as_mut_ptr() as *mut libc::c_void,
-                            size - read,
-                            read as libc::off_t,
-                        )
-                    };
-                    if n <= 0 {
-                        break;
-                    }
-                    read = read.saturating_add(n as usize);
-                }
-                buf.truncate(read);
-                // The GUEST creation mode is the one stamped on the description at
-                // O_TMPFILE open time (`create_mode`), NOT the host inode's
-                // fstat'd mode. macOS silently strips set-user-ID / set-group-ID
-                // from a file an unprivileged process fchmods, so the host fstat
-                // would report e.g. 01755 for a 07755 create — dropping the
-                // setuid/setgid bits the guest asked for (open14/openat03 test03
-                // links an O_TMPFILE created with 07777 and asserts the materialized
-                // file keeps all 12 permission bits). Source the mode from the
-                // stored metadata so set_mode below records the full guest mode in
-                // the CARRICK_MODE_XATTR; only the SIZE/bytes come from the live fd.
-                (buf, metadata.mode & 0o7777)
+                (Source::Host(host_fd.raw()), metadata.mode & 0o7777)
             }
-            // In-memory O_TMPFILE / memfd fallback (`--fs memory`): the bytes and
-            // creation mode live on the description itself.
             OpenDescription::File {
                 path,
                 contents,
                 metadata,
                 ..
             } if is_anon_overlay_path(path.as_str()) => {
-                let len = match contents.len() {
-                    Ok(l) => match usize::try_from(l) {
-                        Ok(u) => u,
-                        Err(_) => return Some(Err(linux_errno::EOVERFLOW)),
-                    },
-                    Err(errno) => return Some(Err(errno)),
-                };
-                let mut vec = vec![0u8; len];
-                if let Err(errno) = contents.read_at(0, &mut vec) {
-                    return Some(Err(errno));
-                }
-                (vec, metadata.mode & 0o7777)
+                (Source::Memory(contents), metadata.mode & 0o7777)
             }
             _ => return None,
         };
-        drop(desc);
-        // Create the target from the captured bytes, then apply the creation
-        // mode (set_file_contents creates with the host umask; set_mode forces
-        // the O_TMPFILE create mode the test stats).
-        if self.fs.rootfs_vfs.set_file_contents(target, bytes).is_err() {
-            return Some(Err(LINUX_EROFS));
-        }
-        let _ = self.fs.rootfs_vfs.set_mode(target, mode);
-        Some(Ok(()))
+
+        // Stage under a separate name. Publishing the target after all
+        // writes succeed keeps a failing copy from leaving a partial link.
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (parent, _) = target.rsplit_once('/')?;
+        let temp = format!("{parent}/.carrick-link-{id:x}");
+        let vfs = &self.fs.rootfs_vfs;
+        let backend = &vfs.overlay;
+        let map_error = |error| match error {
+            carrick_vfs::fs_backend::BackendError::Host(errno)
+            | carrick_vfs::fs_backend::BackendError::Namespace(errno) => errno,
+            _ => LINUX_EROFS,
+        };
+        Some(
+            vfs.with_paths_topology_admission(&[&temp, target], |_permit| {
+                if vfs.lookup_nofollow(target).is_ok() || vfs.lookup_nofollow(&temp).is_ok() {
+                    return Err(LINUX_EEXIST);
+                }
+                let size = match source {
+                    Source::Host(fd) => {
+                        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                        unsafe { libc::fstat(fd, &mut stat) }.host_syscall_errno()?;
+                        u64::try_from(stat.st_size).map_err(|_| linux_errno::EOVERFLOW)?
+                    }
+                    Source::Memory(contents) => contents.len()?,
+                };
+                let size = usize::try_from(size).map_err(|_| linux_errno::EOVERFLOW)?;
+                backend.create_file(&temp).map_err(map_error)?;
+                vfs.dentry_cache.entry_created(&temp, None);
+                let result = (|| {
+                    const CHUNK_BYTES: usize = 64 * 1024;
+                    let mut scratch = vec![0; size.min(CHUNK_BYTES)];
+                    let mut offset = 0;
+                    while offset < size {
+                        let count = scratch.len().min(size - offset);
+                        let bytes = &mut scratch[..count];
+                        let read = match source {
+                            Source::Host(fd) => unsafe {
+                                libc::pread(
+                                    fd,
+                                    bytes.as_mut_ptr().cast(),
+                                    bytes.len(),
+                                    offset as libc::off_t,
+                                )
+                            }
+                            .host_syscall_errno()?
+                                as usize,
+                            Source::Memory(contents) => contents.read_at(offset as u64, bytes)?,
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        if bytes[..read].iter().any(|byte| *byte != 0) {
+                            backend
+                                .write_file_range(&temp, offset, &bytes[..read], offset + read)
+                                .map_err(map_error)?;
+                        }
+                        offset += read;
+                    }
+                    // Extend across a trailing hole without creating data blocks.
+                    backend
+                        .write_file_range(&temp, 0, &[], size)
+                        .map_err(map_error)?;
+                    // Use the guest creation mode, including bits the host can
+                    // strip from the anonymous inode's mode.
+                    backend.set_mode(&temp, mode).map_err(map_error)?;
+                    match backend
+                        .rename_overlay_entry(&temp, target)
+                        .map_err(map_error)?
+                    {
+                        carrick_vfs::fs_backend::OverlayRenameOutcome::Renamed => {
+                            vfs.dentry_cache.entry_moved(&temp, target, None);
+                            Ok(())
+                        }
+                        _ => Err(linux_errno::EIO),
+                    }
+                })();
+                if result.is_err() {
+                    backend.remove_entry_checked(&temp).map_err(map_error)?;
+                    vfs.dentry_cache.entry_removed(&temp, None);
+                }
+                result
+            })
+            .and_then(std::convert::identity),
+        )
     }
 
     pub(in crate::dispatch) fn rename_paths(

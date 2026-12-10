@@ -1,0 +1,23 @@
+schema_version = 1
+id = "kernel.io.bounded-guest-staging"
+title = "Guest lengths and extents do not set transient host buffer sizes"
+guest_surfaces = ["syscall:read", "syscall:pread64", "syscall:io_uring_enter", "syscall:linkat", "syscall:execve"]
+semantic_authority = ["man 2 read", "man 2 readv", "man 2 recvmsg", "man 2 linkat", "ELF gABI PT_LOAD"]
+fixture = "unit:bounded-guest-staging"
+scale_points = [1]
+rationale = "Track logical transfer and mapping lengths independently of host staging. Read and pread stream repeatable sources, io_uring bounds its per-SQE workspace, and O_TMPFILE materialization streams into a staged overlay entry. The ELF loader keeps the full mapping interval and prepares an initialized payload without copying the trailing zero-filled extent. VM-free tests can assert retained payload sizes directly."
+structural_budgets = []
+
+[bindings]
+vm_free = [
+  "carrick-mem::memory::loader_tests::{arm_elf_load_retains_only_initialized_bytes,x86_elf_load_retains_only_initialized_bytes}",
+  "carrick-kernel::dispatch::io_buffers::owner_repeatable_read_tests",
+  "carrick-kernel::dispatch::tests::overlay_dispatch_tests::{zero_device_read_and_pread_commit_a_writable_prefix,self_pagemap_read_advances_by_the_writable_prefix}",
+  "carrick-kernel::dispatch::ioring::tests::ring_readv_reports_invalid_vector_count",
+  "carrick-kernel::integration::syscall_fs_open::open_o_tmpfile_materializes_via_proc_self_fd_linkat",
+  "carrick-kernel::dispatch::tests::overlay_dispatch_tests::linkat_tmpfile_keeps_trailing_holes_and_bytes",
+]
+
+[bindings.unresolved]
+embed_structural = "No signed RSS evidence for these paths."
+docker = "No paired native arm64 Docker observation for these paths."
