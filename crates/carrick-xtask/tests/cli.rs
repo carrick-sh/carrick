@@ -962,3 +962,105 @@ fn crates_readme_matches_workspace_member_count() {
         "crates/README.md states {stated}-crate workspace, but Cargo workspace has {actual} workspace members"
     );
 }
+
+#[test]
+fn language_suites_render_table_cli_exits_nonzero_on_hung_row_after_writing_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hung_jsonl = dir.path().join("hung.jsonl");
+    std::fs::write(
+        &hung_jsonl,
+        concat!(
+            r#"{"name":"cpython-test_ok","verdict":"match","carrick":{"result":"success","totals":{"passed":5,"failed":0,"skipped":0}},"docker":{"result":"success","totals":{"passed":5,"failed":0,"skipped":0}},"carrick_run_id":"sb-1"}"#,
+            "\n",
+            r#"{"name":"cpython-test_hang","verdict":"hung","carrick":{"result":"truncated","totals":{"passed":0,"failed":0,"skipped":0}},"docker":{"result":"success","totals":{"passed":3,"failed":0,"skipped":0}},"carrick_run_id":"sb-2"}"#,
+            "\n"
+        ),
+    )
+    .expect("write hung fixture");
+
+    let hung_out = dir.path().join("hung-out");
+    let hung = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .args([
+            "language-suites",
+            "render-table",
+            "--backend",
+            "soft-x86",
+            "--suite",
+            "cpython",
+            "--jsonl",
+            hung_jsonl.to_str().expect("utf8"),
+            "--head",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--carrick-sha256",
+            "deadbeef",
+            "--image-pin",
+            "localhost:5050/cpython-test@sha256:0000",
+            "--total-manifest-rows",
+            "2",
+            "--out-dir",
+            hung_out.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run render-table on hung fixture");
+    assert!(
+        !hung.status.success(),
+        "hung row must cause non-zero exit (got {:?})",
+        hung.status
+    );
+    let hung_md = std::fs::read_to_string(hung_out.join("row-table.md"))
+        .expect("row-table.md must be written before exiting non-zero");
+    assert!(
+        hung_md.contains("hung: 1, incomplete: 0, divergent: 0"),
+        "missing summary line: {hung_md}"
+    );
+    assert!(hung_out.join("row-table.tsv").is_file());
+    assert!(hung_out.join("summary.json").is_file());
+
+    let clean_jsonl = dir.path().join("clean.jsonl");
+    std::fs::write(
+        &clean_jsonl,
+        concat!(
+            r#"{"name":"cpython-test_ok","verdict":"match","carrick":{"result":"success","totals":{"passed":5,"failed":0,"skipped":0}},"docker":{"result":"success","totals":{"passed":5,"failed":0,"skipped":0}},"carrick_run_id":"sb-1"}"#,
+            "\n",
+            r#"{"name":"cpython-test_diff","verdict":"diff","carrick":{"result":"failure","totals":{"passed":2,"failed":1,"skipped":0}},"docker":{"result":"success","totals":{"passed":3,"failed":0,"skipped":0}},"carrick_run_id":"sb-2"}"#,
+            "\n"
+        ),
+    )
+    .expect("write clean fixture");
+
+    let clean_out = dir.path().join("clean-out");
+    let clean = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .args([
+            "language-suites",
+            "render-table",
+            "--backend",
+            "soft-x86",
+            "--suite",
+            "cpython",
+            "--jsonl",
+            clean_jsonl.to_str().expect("utf8"),
+            "--head",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--carrick-sha256",
+            "deadbeef",
+            "--image-pin",
+            "localhost:5050/cpython-test@sha256:0000",
+            "--total-manifest-rows",
+            "2",
+            "--out-dir",
+            clean_out.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run render-table on clean fixture");
+    assert!(
+        clean.status.success(),
+        "fixture without hung rows must exit 0 (stderr: {})",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let clean_md =
+        std::fs::read_to_string(clean_out.join("row-table.md")).expect("clean row-table.md");
+    assert!(
+        clean_md.contains("hung: 0, incomplete: 0, divergent: 1"),
+        "missing summary line: {clean_md}"
+    );
+}
