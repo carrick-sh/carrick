@@ -1883,27 +1883,57 @@ fn mounted_static_x86_shared_file_window_slot_budget_is_enforced() {
 }
 
 /// #3153: a first fault on the production shared-file window path is ordered
-/// with a sibling thread's munmap and disjoint remap. The fault may complete
-/// or take SIGSEGV after the unmap; descriptor publication must not quarantine
-/// the carrier. This ports #3838's production race without depending on its
-/// unmerged shared-anonymous mapping surface.
+/// with a sibling thread's munmap of the page. The fault may complete or take
+/// SIGSEGV after the unmap; descriptor publication must not quarantine the
+/// carrier. This ports #3838's production race without depending on its
+/// unmerged shared-anonymous mapping surface. (No remap: a disjoint remap
+/// exercises the separate file-source retention race of #3838.)
 #[test]
 fn mounted_static_x86_shared_window_fault_survives_sibling_unmap_remap() {
+    shared_window_race("x86-shared-window-fault-unmap-race-3000", &[]);
+}
+
+/// #3153: the same first fault raced by a sibling's `mprotect(PROT_READ)` of
+/// the page. The ring applied the fault's Map and released the editor; the
+/// sibling's `ProtectWindow` rewrote the leaf's WRITE bit in place before the
+/// host published the Map. That publication used to demand the Map's exact
+/// access bits and quarantined the carrier ("guest MMU publication live
+/// descriptor mismatch", exit 125).
+#[test]
+fn mounted_static_x86_shared_window_fault_survives_sibling_mprotect() {
+    shared_window_race(
+        "x86-shared-window-fault-mprotect-race-3000",
+        &["-DSIBLING_MPROTECT"],
+    );
+}
+
+/// #3153: the sibling `mprotect` race on the native-service path: the first
+/// touch is a `pread(2)` copy-out into the window page, whose Map the
+/// native service installs and the host publishes after the editor release.
+#[test]
+fn mounted_static_x86_shared_window_copy_out_survives_sibling_mprotect() {
+    shared_window_race(
+        "x86-shared-window-copy-out-mprotect-race-3000",
+        &["-DSIBLING_MPROTECT", "-DNATIVE_TOUCH"],
+    );
+}
+
+/// Run `x86_shared_file_window_fault_unmap_race.c` with `defines`, natively
+/// as the oracle and then on the carrier: both print `R` and exit 7.
+fn shared_window_race(name: &str, defines: &[&str]) {
     if skip_without_kvm() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let elf = dir.path().join("window-fault-unmap-race");
-    compile_assembly_with_flags(
-        "x86_shared_file_window_fault_unmap_race.c",
-        &elf,
-        &[
-            "-fno-stack-protector",
-            "-fno-asynchronous-unwind-tables",
-            "-O1",
-            "-DROUNDS=3000",
-        ],
-    );
+    let elf = dir.path().join(name);
+    let mut flags = vec![
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-O1",
+        "-DROUNDS=3000",
+    ];
+    flags.extend_from_slice(defines);
+    compile_assembly_with_flags("x86_shared_file_window_fault_unmap_race.c", &elf, &flags);
     let work = tempfile::tempdir().unwrap();
     let native = clean_command(&elf)
         .current_dir(work.path())
@@ -1914,7 +1944,7 @@ fn mounted_static_x86_shared_window_fault_survives_sibling_unmap_remap() {
     assert_eq!(native.stdout, b"R\n", "native oracle");
     let (guest, _) = run_mounted_binary_within(
         &elf,
-        "x86-shared-window-fault-unmap-race-3000",
+        name,
         false,
         &empty_image_archive(),
         None,
@@ -1924,7 +1954,9 @@ fn mounted_static_x86_shared_window_fault_survives_sibling_unmap_remap() {
     assert_eq!(
         (guest.status.code(), guest.stdout.as_slice()),
         (Some(7), b"R\n".as_slice()),
-        "stderr: {}",
+        "95 is an unexpected pread result, 96 a lost touch, 98 a failed \
+         mprotect, 99 a failed map or munmap, 125 a carrier failure. \
+         stderr: {}",
         String::from_utf8_lossy(&guest.stderr)
     );
 }

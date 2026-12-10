@@ -1952,6 +1952,144 @@ pub fn released_window_map_accepts_only_an_absent_superseding_edit(make: fn() ->
     assert!(memory.aliases.get(&nz(1)).is_none_or(BTreeMap::is_empty));
 }
 
+/// #3153: a sibling's `mprotect` of a shared-file window page rewrites the
+/// leaf's access bits in place (`ProtectWindow`) after the ring applied a
+/// fault's Map and released the editor, before the host published that Map.
+/// With the editor released, the publication accepts the protected leaf of
+/// its own frame and records its alias. With the editor held nobody else
+/// could have edited the leaf, so the same leaf is a mismatch. A protect
+/// cannot raise WRITE above the Map's MAY_WRITE ceiling, so that leaf is
+/// refused under either custody.
+pub fn released_window_map_accepts_a_sibling_protect_of_its_frame(make: fn() -> MemoryTestIo) {
+    let rw = Permissions {
+        writable: true,
+        executable: false,
+        user: true,
+    };
+    let ro = Permissions {
+        writable: false,
+        executable: false,
+        user: true,
+    };
+    let settle = |map: Permissions, protect: Option<Permissions>, custody: SettlementCustody| {
+        let mut memory = CarrierMemory::new(make()).unwrap();
+        memory.install(&[backing(0x1000, 0x4000, 90)]).unwrap();
+        let context = AddressContext {
+            root: root(0x1000),
+            mm: MmGeneration::new(nz(1)),
+            generation: ContextGeneration::new(nz(1)),
+        };
+        memory.install_root(nz(1), context).unwrap();
+        let (file, window) = window_backing(0x3_0000_0000, 94);
+        let identity = window.identity;
+        let handle = memory.install(&[window]).unwrap()[0];
+        let edge = memory.share(handle).unwrap();
+        memory.attach_shared(nz(1), &edge).unwrap();
+        let first = DescriptorTxn {
+            id: DescriptorTxnId {
+                mm_key: nz(1),
+                generation: nz(1),
+            },
+            root: context.root,
+            tables: &[root(0x2000), root(0x3000), root(0x4000)],
+            op: DescriptorOp::Map {
+                span: PageSpan::new(0x4000, PAGE),
+                output: FrameGpa::new(0x3_0000_0000),
+                permissions: map,
+                size: LeafSize::Page,
+                resident: true,
+                backing: identity,
+            },
+        };
+        let receipt = execute_descriptor_txn(
+            &memory.words(),
+            &first,
+            context.root,
+            &mut InlineJournal::new(),
+        );
+        assert!(matches!(receipt.outcome, DescriptorOutcome::Applied { .. }));
+        let publication = GuestMmuPublication::from_x86_receipt(&first, &receipt).unwrap();
+        if let Some(permissions) = protect {
+            let protect = DescriptorTxn {
+                id: DescriptorTxnId {
+                    mm_key: nz(1),
+                    generation: nz(2),
+                },
+                root: context.root,
+                tables: &[],
+                op: DescriptorOp::ProtectWindow {
+                    span: PageSpan::new(0x4000, PAGE),
+                    permissions,
+                },
+            };
+            let receipt = execute_descriptor_txn(
+                &memory.words(),
+                &protect,
+                context.root,
+                &mut InlineJournal::new(),
+            );
+            assert!(
+                matches!(receipt.outcome, DescriptorOutcome::Applied { .. }),
+                "the sibling's mprotect rewrites the window leaf: {:?}",
+                receipt.outcome
+            );
+        }
+        let mut inventory = Inventory {
+            live: true,
+            fail_publish: false,
+            fail_commit: false,
+            fail_rollback: false,
+        };
+        let result = memory.publish(&first, publication, custody, &mut inventory);
+        drop(file);
+        (result, memory)
+    };
+
+    // The production race: RW Map, then a sibling's PROT_READ.
+    let (protected, memory) = settle(rw, Some(ro), SettlementCustody::EditorReleased);
+    assert!(
+        protected.is_ok(),
+        "a sibling's mprotect follows the Map in edit order: {protected:?}"
+    );
+    assert!(!memory.is_quarantined());
+    assert!(
+        memory
+            .aliases
+            .get(&nz(1))
+            .is_some_and(|aliases| aliases.contains_key(&0x4000)),
+        "the protected leaf still names the Map's frame: its alias is recorded"
+    );
+
+    // Unprotected, under either custody: the exact Map is accepted.
+    for custody in [
+        SettlementCustody::EditorHeld,
+        SettlementCustody::EditorReleased,
+    ] {
+        let (exact, memory) = settle(rw, None, custody);
+        assert!(exact.is_ok(), "{custody:?}: {exact:?}");
+        assert!(!memory.is_quarantined());
+    }
+
+    // With the editor held, nobody could have protected the leaf.
+    let (held, memory) = settle(rw, Some(ro), SettlementCustody::EditorHeld);
+    let reason = format!("{:?}", held.expect_err("a held editor admits no sibling edit"));
+    assert!(reason.contains("live descriptor mismatch"), "{reason}");
+    assert!(memory.is_quarantined());
+    assert!(memory.aliases.get(&nz(1)).is_none_or(BTreeMap::is_empty));
+
+    // A read-only Map has no MAY_WRITE: a leaf that became writable was not
+    // reached by a legal protect of this Map, under either custody.
+    for custody in [
+        SettlementCustody::EditorHeld,
+        SettlementCustody::EditorReleased,
+    ] {
+        let (above, memory) = settle(ro, Some(rw), custody);
+        let reason = format!("{:?}", above.expect_err("WRITE above the Map's ceiling"));
+        assert!(reason.contains("live descriptor mismatch"), "{custody:?}: {reason}");
+        assert!(memory.is_quarantined());
+    }
+}
+
 /// #1338: a shared file window slot is kept for the run (one slot per file
 /// chunk, reused by every later fault), so retiring the last MM admitted to
 /// it leaves the slot installed rather than revoking it under the window's
