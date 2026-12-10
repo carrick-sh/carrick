@@ -1453,34 +1453,101 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ring_readv_reports_invalid_vector_count() {
+    fn submit_sqes(
+        dispatcher: &SyscallDispatcher,
+        context: &crate::kernel::KernelContext,
+        memory: &mut LinearMemory,
+        entries: &[LinuxIoUringSqe],
+    ) -> Vec<(u64, i32)> {
+        let count = entries.len() as u64;
+        memory
+            .write_bytes(0x1000, LinuxIoUringParams::default().as_bytes())
+            .unwrap();
+        let fd = returned_fd(dispatch_call(
+            dispatcher,
+            context,
+            memory,
+            425,
+            [count, 0x1000, 0, 0, 0, 0],
+        ));
+        let description = super::super::resources::with_captured_resources(context, || {
+            dispatcher.io_uring_description(fd).unwrap()
+        });
+        let ring = description.concrete_backing::<IoUringBacking>().unwrap();
+        for (index, entry) in entries.iter().enumerate() {
+            ring.write_value(ring.regions[1].backing_offset + index as u64 * 64, entry)
+                .unwrap();
+            ring.store_u32(
+                u64::from(ring.layout.sq_off.array) + index as u64 * 4,
+                index as u32,
+                Ordering::Release,
+            )
+            .unwrap();
+        }
+        ring.store_u32(
+            u64::from(ring.layout.sq_off.tail),
+            count as u32,
+            Ordering::Release,
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_call(
+                dispatcher,
+                context,
+                memory,
+                426,
+                [fd as u64, count, 0, 0, 0, 0]
+            ),
+            DispatchOutcome::Returned {
+                value: count as i64
+            },
+        );
+        (0..count)
+            .map(|index| {
+                let completion: LinuxIoUringCqe = ring
+                    .read_value(u64::from(ring.layout.cq_off.cqes) + index * 16)
+                    .unwrap();
+                (completion.user_data, completion.res)
+            })
+            .collect()
+    }
+
+    fn ring_host_file(
+        contents: &[u8],
+    ) -> (
+        tempfile::TempDir,
+        SyscallDispatcher,
+        crate::kernel::KernelContext,
+    ) {
         let scratch = tempfile::tempdir().unwrap();
-        std::fs::write(scratch.path().join("input"), b"ring file").unwrap();
+        std::fs::write(scratch.path().join("input"), contents).unwrap();
         let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
         let mut dispatcher = SyscallDispatcher::new();
         dispatcher.set_fs_backend(Box::new(backend));
         let context = dispatcher.capture_one_task_context().unwrap();
-        let mut memory = LinearMemory::new(0x1000, vec![0; 0x2000]);
+        (scratch, dispatcher, context)
+    }
+
+    fn open_ring_host_file(
+        dispatcher: &SyscallDispatcher,
+        context: &crate::kernel::KernelContext,
+        memory: &mut LinearMemory,
+    ) -> i32 {
         memory.write_bytes(0x1200, b"/input\0").unwrap();
-        let input = returned_fd(dispatch_call(
-            &dispatcher,
-            &context,
-            &mut memory,
+        returned_fd(dispatch_call(
+            dispatcher,
+            context,
+            memory,
             56,
             [LINUX_AT_FDCWD, 0x1200, 0, 0, 0, 0],
-        ));
-        let ring_fd = returned_fd(dispatch_call(
-            &dispatcher,
-            &context,
-            &mut memory,
-            425,
-            [2, 0x1000, 0, 0, 0, 0],
-        ));
-        let description = super::super::resources::with_captured_resources(&context, || {
-            dispatcher.io_uring_description(ring_fd).unwrap()
-        });
-        let ring = description.concrete_backing::<IoUringBacking>().unwrap();
+        ))
+    }
+
+    #[test]
+    fn ring_readv_reports_invalid_vector_count() {
+        let (_scratch, dispatcher, context) = ring_host_file(b"ring file");
+        let mut memory = LinearMemory::new(0x1000, vec![0; 0x2000]);
+        let input = open_ring_host_file(&dispatcher, &context, &mut memory);
         let mut entry = sqe(LINUX_IORING_OP_READV, 0x6ab7);
         entry.fd = input;
         entry.addr = 0x1400;
@@ -1491,35 +1558,140 @@ mod tests {
         memory
             .write_bytes(0x1400, LinuxIovec::new(0x1800, 9).as_bytes())
             .unwrap();
-        ring.write_value(ring.regions[1].backing_offset, &entry)
+        assert_eq!(
+            submit_sqes(&dispatcher, &context, &mut memory, &[entry, valid]),
+            [(0x6ab7, -22), (0xc625, 9)]
+        );
+        assert_eq!(memory.read_bytes(0x1800, 9).unwrap(), b"ring file");
+    }
+
+    #[test]
+    fn ring_file_reads_return_short_counts_at_the_staging_limit() {
+        const LIMIT: u32 = 1024 * 1024;
+        const COUNT: u32 = LIMIT + 17;
+        let (_scratch, dispatcher, context) = ring_host_file(&vec![0xab; COUNT as usize]);
+        let mut memory = LinearMemory::new(0x1000, vec![0x71; 4 * LIMIT as usize]);
+        let input = open_ring_host_file(&dispatcher, &context, &mut memory);
+        let mut read = sqe(LINUX_IORING_OP_READ, 0x36ab);
+        read.fd = input;
+        read.addr = 0x2000;
+        read.len = COUNT;
+        let mut readv = sqe(LINUX_IORING_OP_READV, 0x428e);
+        readv.fd = input;
+        readv.addr = 0x1400;
+        readv.len = 1;
+        let vector_output = 0x20_0000;
+        memory
+            .write_bytes(
+                readv.addr,
+                LinuxIovec::new(vector_output, u64::from(COUNT)).as_bytes(),
+            )
             .unwrap();
-        ring.write_value(ring.regions[1].backing_offset + 64, &valid)
-            .unwrap();
-        ring.store_u32(
-            u64::from(ring.layout.sq_off.array) + 4,
-            1,
-            Ordering::Release,
-        )
-        .unwrap();
-        ring.store_u32(u64::from(ring.layout.sq_off.tail), 2, Ordering::Release)
+        assert_eq!(
+            submit_sqes(&dispatcher, &context, &mut memory, &[read, readv]),
+            [(0x36ab, LIMIT as i32), (0x428e, LIMIT as i32)],
+        );
+        for output in [read.addr, vector_output] {
+            assert_eq!(
+                memory.read_bytes(output + u64::from(LIMIT) - 1, 2).unwrap(),
+                [0xab, 0x71]
+            );
+        }
+    }
+
+    #[test]
+    fn ring_receive_staging_refusal_preserves_the_next_datagram() {
+        const COUNT: u32 = 1024 * 1024 + 17;
+        let dispatcher = SyscallDispatcher::new();
+        let context = dispatcher.capture_one_task_context().unwrap();
+        let mut memory = LinearMemory::new(0x1000, vec![0; 0x2000]);
+        // AF_INET, SOCK_DGRAM. Let the host choose a loopback port.
+        let fd = returned_fd(dispatch_call(
+            &dispatcher,
+            &context,
+            &mut memory,
+            198,
+            [2, 2, 0, 0, 0, 0],
+        ));
+        memory
+            .write_bytes(0x1200, &[2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
             .unwrap();
         assert_eq!(
             dispatch_call(
                 &dispatcher,
                 &context,
                 &mut memory,
-                426,
-                [ring_fd as u64, 2, 0, 0, 0, 0]
+                200,
+                [fd as u64, 0x1200, 16, 0, 0, 0]
             ),
-            DispatchOutcome::Returned { value: 2 },
+            DispatchOutcome::Returned { value: 0 },
         );
-        let bad: LinuxIoUringCqe = ring.read_value(u64::from(ring.layout.cq_off.cqes)).unwrap();
-        let good: LinuxIoUringCqe = ring
-            .read_value(u64::from(ring.layout.cq_off.cqes) + 16)
+        memory.write_bytes(0x1300, &16u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            dispatch_call(
+                &dispatcher,
+                &context,
+                &mut memory,
+                204,
+                [fd as u64, 0x1200, 0x1300, 0, 0, 0]
+            ),
+            DispatchOutcome::Returned { value: 0 },
+        );
+        let port = u16::from_be_bytes(memory.read_bytes(0x1202, 2).unwrap().try_into().unwrap());
+        std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .send_to(b"queued", (std::net::Ipv4Addr::LOCALHOST, port))
             .unwrap();
-        assert_eq!((bad.user_data, bad.res), (0x6ab7, -22));
-        assert_eq!((good.user_data, good.res), (0xc625, 9));
-        assert_eq!(memory.read_bytes(0x1800, 9).unwrap(), b"ring file");
+
+        let socket = super::super::resources::with_captured_resources(&context, || {
+            dispatcher
+                .host_socket_fd(fd)
+                .expect("host-backed UDP socket")
+        });
+        let mut ready = libc::pollfd {
+            fd: socket.get(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Wait for the fixture's packet before exercising the ring so a
+        // delayed loopback delivery cannot masquerade as a consumed record.
+        assert_eq!(unsafe { libc::poll(&mut ready, 1, 1000) }, 1);
+        assert_ne!(ready.revents & libc::POLLIN, 0);
+
+        let mut recv = sqe(LINUX_IORING_OP_RECV, 0xc108);
+        recv.fd = fd;
+        recv.addr = 0x1800;
+        recv.len = COUNT;
+        let mut recvmsg = sqe(LINUX_IORING_OP_RECVMSG, 0x09d6);
+        recvmsg.fd = fd;
+        recvmsg.addr = 0x1400;
+        recvmsg.len = 1;
+        let msg = LinuxMsghdr {
+            name: 0,
+            namelen: 0,
+            _pad0: 0,
+            iov: 0x1500,
+            iovlen: 1,
+            control: 0,
+            controllen: 0,
+            flags: 0,
+            _pad1: 0,
+        };
+        memory.write_bytes(recvmsg.addr, msg.as_bytes()).unwrap();
+        memory
+            .write_bytes(
+                0x1500,
+                LinuxIovec::new(recv.addr, u64::from(COUNT)).as_bytes(),
+            )
+            .unwrap();
+        let mut valid = recv;
+        valid.user_data = 0x6631;
+        valid.len = 6;
+        assert_eq!(
+            submit_sqes(&dispatcher, &context, &mut memory, &[recv, recvmsg, valid]),
+            [(0xc108, -12), (0x09d6, -12), (0x6631, 6)],
+        );
+        assert_eq!(memory.read_bytes(recv.addr, 6).unwrap(), b"queued");
     }
 
     fn run_close_sqe(
