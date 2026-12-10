@@ -1,18 +1,18 @@
 //! The guest-timer seam between the backend-neutral dispatcher and the
-//! execution backend that fires `setitimer`/`alarm`/`timer_settime` expiries.
+//! execution backend that fires `setitimer`/`alarm` expiries and supplies
+//! delivery for `timer_settime` expiries.
 //!
 //! The neutral slot/spec/remaining bookkeeping is `carrick-timer-core`'s and
 //! is shared verbatim by every lane; what differs per lane is how an armed
-//! slot becomes a delivered signal (the HVF kqueue `EVFILT_TIMER` pump, or a
-//! wall-clock fallback thread that publishes and kicks). The dispatcher
-//! reaches BOTH halves only through [`GuestTimerBridge`] — the registry
-//! operations as well as the firing mechanism — so an external backend that
-//! keeps its own timer state implements the whole trait without
-//! `carrick-timer-core`.
+//! interval-timer slot becomes a delivered signal (the HVF kqueue
+//! `EVFILT_TIMER` pump, or a wall-clock fallback thread that publishes and
+//! kicks). POSIX timer identity, arm state, and timing instead live in the
+//! carrier kernel's `PosixTimerTable`; the bridge exposes only the bound
+//! [`TimerDelivery`] used when that table's owner fires.
 //!
-//! Every method keeps the argument and return types of the free function it
-//! replaced (`carrick_timer_core::{itimer, posix}` and the lane's
-//! `spawn_fallback_timer` / `posix arm` / `timer_delivery` glue).
+//! The interval-timer methods keep the argument and return types of the free
+//! functions they replaced (`carrick_timer_core::itimer` and the lane's
+//! `spawn_fallback_timer` glue).
 //!
 //! This crate holds ONE implementation over the neutral registry,
 //! [`TimerCoreBridge`], generic over the lane's [`TimerFiring`] — the only
