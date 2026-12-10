@@ -144,6 +144,16 @@ struct NativeExclusion<'a> {
 impl ExclusionSettlement for NativeExclusion<'_> {
     type Error = TrapError;
     type Returns = Option<PauseSettlement>;
+    fn settle_applied_grants(
+        &mut self,
+        _: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), TrapError> {
+        // Nothing to order here: this venue settles a backing reply from its
+        // authenticated receipt alone (`PhysicalGrants::settle_backing_reply`
+        // reads no current leaf, `carrick-hal` `physical_grants.rs`), and it
+        // keeps no per-span alias record that an owed return releases.
+        Ok(())
+    }
     fn settle_cow_completions(
         &mut self,
         excluded: &carrick_sched_core::ExcludedEditor<'_>,

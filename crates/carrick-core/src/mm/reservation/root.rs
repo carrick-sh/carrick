@@ -4646,6 +4646,12 @@ mod tests {
         impl ExclusionSettlement for Venue<'_> {
             type Error = ();
             type Returns = usize;
+            fn settle_applied_grants(
+                &mut self,
+                _: &carrick_sched_core::ExcludedEditor<'_>,
+            ) -> Result<(), ()> {
+                Ok(()) // Neither contender has a pending grant.
+            }
             fn settle_cow_completions(
                 &mut self,
                 _: &carrick_sched_core::ExcludedEditor<'_>,

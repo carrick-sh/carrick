@@ -2341,7 +2341,13 @@ pub fn prepare_settlement_with_its_editor_held_refuses_changed_permissions(
     let (settled, quarantined) =
         settle_prepare_after_a_sibling_protect(make, SettlementCustody::EditorHeld, LeafEdit::Keep);
     let error = settled.unwrap_err();
-    assert_eq!(error.0, "guest MMU publication live descriptor mismatch");
+    assert!(
+        error
+            .0
+            .starts_with("guest MMU publication live descriptor mismatch: va="),
+        "{}",
+        error.0
+    );
     assert!(quarantined);
 }
 
@@ -2354,7 +2360,13 @@ pub fn prepare_settlement_refuses_a_leaf_outside_its_ceiling(make: fn() -> Memor
         LeafEdit::WriteOutsideCeiling,
     );
     let error = settled.unwrap_err();
-    assert_eq!(error.0, "guest MMU publication live descriptor mismatch");
+    assert!(
+        error
+            .0
+            .starts_with("guest MMU publication live descriptor mismatch: va="),
+        "{}",
+        error.0
+    );
     assert!(quarantined);
 }
 

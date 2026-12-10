@@ -789,12 +789,23 @@ fn a_full_table_waits_on_a_live_holder_outside_the_native_venue() {
 #[derive(Default)]
 struct Ordered {
     steps: Vec<&'static str>,
+    grants_fail: bool,
     cow_fails: bool,
 }
 
 impl ExclusionSettlement for Ordered {
     type Error = &'static str;
     type Returns = u64;
+    fn settle_applied_grants(
+        &mut self,
+        _: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), &'static str> {
+        self.steps.push("grants");
+        if self.grants_fail {
+            return Err("grants");
+        }
+        Ok(())
+    }
     fn settle_cow_completions(
         &mut self,
         _: &carrick_sched_core::ExcludedEditor<'_>,
@@ -831,13 +842,37 @@ fn an_exclusion_settles_cow_completions_before_owed_returns() {
     let excluded = spaces.unpublished(MM).unwrap();
     let mut venue = Ordered::default();
     assert_eq!(settle_cow_then_returns(&mut venue, &excluded), Ok(MM));
-    assert_eq!(venue.steps, ["cow", "quarantine", "returns"]);
+    assert_eq!(venue.steps, ["grants", "cow", "quarantine", "returns"]);
     let mut failed = Ordered {
         cow_fails: true,
         ..Ordered::default()
     };
     assert_eq!(settle_cow_then_returns(&mut failed, &excluded), Err("cow"));
-    assert_eq!(failed.steps, ["cow"]);
+    assert_eq!(failed.steps, ["grants", "cow"]);
+}
+
+/// #3153: the one sequence settles the excluded MM's applied grants before
+/// anything else, so an owed return never clears a leaf whose grant the
+/// venue has not settled; a failed grant step settles no COW completion and
+/// no return.
+#[test]
+fn an_exclusion_settles_applied_grants_before_owed_returns() {
+    let spaces = Box::new(carrick_sched_core::AddressSpaces::new());
+    let excluded = spaces.unpublished(MM).unwrap();
+    let mut venue = Ordered::default();
+    assert_eq!(settle_cow_then_returns(&mut venue, &excluded), Ok(MM));
+    let step = |name| venue.steps.iter().position(|step| *step == name);
+    assert_eq!(step("grants"), Some(0));
+    assert!(step("grants") < step("returns"));
+    let mut failed = Ordered {
+        grants_fail: true,
+        ..Ordered::default()
+    };
+    assert_eq!(
+        settle_cow_then_returns(&mut failed, &excluded),
+        Err("grants")
+    );
+    assert_eq!(failed.steps, ["grants"]);
 }
 
 /// #1482 P0-3: a COW proof minted under another MM's exclusion settles

@@ -1816,6 +1816,12 @@ fn fork_loan_outliving_finish_wakes_and_serves_the_original_mapping() {
     impl ExclusionSettlement for Settlement<'_> {
         type Error = ();
         type Returns = SettlementDoorbellReply;
+        fn settle_applied_grants(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), ()> {
+            Ok(()) // This schedule has no pending grant.
+        }
         fn settle_cow_completions(
             &mut self,
             _: &carrick_sched_core::ExcludedEditor<'_>,
