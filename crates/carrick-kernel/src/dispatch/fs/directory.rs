@@ -683,9 +683,7 @@ impl<'a> FsView<'a> {
                         _ => Ok(()),
                     };
                     drop(offset_lock);
-                    if let Err(errno) = restore_result {
-                        return Err(errno);
-                    }
+                    restore_result?;
                     copy_result?;
                     // Extend across a trailing hole without creating data blocks.
                     backend
