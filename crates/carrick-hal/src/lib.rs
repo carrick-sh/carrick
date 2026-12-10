@@ -116,6 +116,8 @@ pub use vcpu_sched::{SlotId, SlotLease, VcpuScheduler, Yield};
 pub mod posix_signal_kick;
 pub use posix_signal_kick::PosixSignalKick;
 pub mod posix_timer;
+/// The one interruptible per-carrier timer thread every armed guest timer is enrolled on.
+pub mod timer_owner;
 pub mod timer_delivery;
 pub use timer_delivery::{
     FallbackTimerDelivery, PosixTimerSpec, TimerArm, TimerDelivery, TimerSpecNs,

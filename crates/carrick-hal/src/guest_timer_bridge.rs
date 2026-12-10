@@ -38,10 +38,9 @@
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::posix_timer::PosixArm;
 use carrick_timer_core::TimerSpecNs;
 
-use crate::{PosixTimerSpec, ThreadId, TimerDelivery, VcpuRegistry};
+use crate::{ThreadId, TimerDelivery, VcpuRegistry};
 
 /// The backend's timer registry and firing mechanism as the dispatcher
 /// consumes them. `which` is the interval-timer slot (`ITIMER_REAL` /
@@ -62,41 +61,6 @@ pub trait GuestTimerBridge: Send + Sync {
     /// [`TimerDelivery`] does not own delivery (no pump kqueue yet, or no
     /// backend registered).
     fn itimer_spawn_fallback_timer(&self, which: usize, generation: u64, spec: TimerSpecNs);
-
-    /// `timer_create`: allocate a POSIX timer (no arm yet) with an optional
-    /// thread target and the `sigev_value` payload. Returns the new id.
-    fn posix_create_with_target_and_value(
-        &self,
-        clock_id: i32,
-        signum: i32,
-        target_tid: Option<i32>,
-        si_value: i64,
-    ) -> i32;
-
-    /// (Re-)arm POSIX timer `id` and start its firing mechanism. Returns the
-    /// PREVIOUS spec (`timer_settime`'s `old_value`), or `None` for an
-    /// unknown id. A `spec.value == 0` disarms.
-    fn posix_arm(&self, id: i32, spec: TimerSpecNs) -> Option<PosixTimerSpec>;
-
-    /// `timer_gettime`: the remaining value/interval, or `None` for an
-    /// unknown id.
-    fn posix_remaining(&self, id: i32) -> Option<TimerSpecNs>;
-
-    /// `timer_getoverrun`: missed expiries since the last query, or `None` for
-    /// an unknown id.
-    fn posix_getoverrun(&self, id: i32) -> Option<u32>;
-
-    /// Seed the overrun counter for a past `TIMER_ABSTIME` deadline.
-    fn posix_seed_overrun(&self, id: i32, count: u32);
-
-    /// Whether `id` names a live POSIX timer.
-    fn posix_exists(&self, id: i32) -> bool;
-
-    /// The clock `id` was created on (`0` for an unknown id).
-    fn posix_clock_id(&self, id: i32) -> i32;
-
-    /// `timer_delete`: tear the timer down; `false` for an unknown id.
-    fn posix_delete(&self, id: i32) -> bool;
 
     /// Publish a PROCESS-directed `signum` and wake the guest so an unblocked
     /// thread delivers it — the path an asynchronous host-side producer (a
@@ -211,11 +175,6 @@ pub trait TimerFiring: 'static {
     /// delivery.
     fn spawn_itimer_fallback(which: usize, generation: u64, spec: TimerSpecNs);
 
-    /// Start the firing thread for POSIX timer `id`, which
-    /// `carrick_timer_core::posix::arm` just armed as `armed` with a non-zero
-    /// `spec.value`.
-    fn spawn_posix_firing(id: i32, armed: &PosixArm, spec: TimerSpecNs);
-
     /// Publish a PROCESS-directed `signum` from a host-side producer and wake
     /// the guest so an unblocked thread delivers it.
     fn deliver(signum: i32);
@@ -277,61 +236,6 @@ impl<F: TimerFiring> GuestTimerBridge for TimerCoreBridge<F> {
 
     fn itimer_spawn_fallback_timer(&self, which: usize, generation: u64, spec: TimerSpecNs) {
         F::spawn_itimer_fallback(which, generation, spec);
-    }
-
-    fn posix_create_with_target_and_value(
-        &self,
-        clock_id: i32,
-        signum: i32,
-        target_tid: Option<i32>,
-        si_value: i64,
-    ) -> i32 {
-        let clock_kind = if is_thread_cpu_clock(clock_id) {
-            carrick_timer_core::ClockKind::ThreadCpu
-        } else if is_process_cpu_clock(clock_id) {
-            carrick_timer_core::ClockKind::ProcessCpu
-        } else {
-            carrick_timer_core::ClockKind::Wall
-        };
-        crate::posix_timer::create_with_clock_kind(
-            clock_id, clock_kind, signum, target_tid, si_value,
-        )
-    }
-
-    /// (Re-)arm timer `id`. Returns the PREVIOUS spec (for `timer_settime`'s
-    /// old_value). A `spec.value == 0` disarms (the generation bump retires
-    /// any firing thread); a non-zero value hands the arm to the lane's
-    /// firing.
-    fn posix_arm(&self, id: i32, spec: TimerSpecNs) -> Option<PosixTimerSpec> {
-        let armed = crate::posix_timer::arm(id, spec)?;
-        if spec.value > 0 {
-            F::spawn_posix_firing(id, &armed, spec);
-        }
-        Some(armed.old)
-    }
-
-    fn posix_remaining(&self, id: i32) -> Option<TimerSpecNs> {
-        crate::posix_timer::remaining(id)
-    }
-
-    fn posix_getoverrun(&self, id: i32) -> Option<u32> {
-        crate::posix_timer::getoverrun(id)
-    }
-
-    fn posix_seed_overrun(&self, id: i32, count: u32) {
-        crate::posix_timer::seed_overrun(id, count);
-    }
-
-    fn posix_exists(&self, id: i32) -> bool {
-        crate::posix_timer::exists(id)
-    }
-
-    fn posix_clock_id(&self, id: i32) -> i32 {
-        crate::posix_timer::clock_id(id)
-    }
-
-    fn posix_delete(&self, id: i32) -> bool {
-        crate::posix_timer::delete(id)
     }
 
     fn deliver(&self, signum: i32) {
@@ -401,29 +305,6 @@ impl TimerFiring for KickerTimerFiring {
             });
     }
 
-    /// Spawn the firing thread (the shared timer-core loop) that delivers
-    /// `armed.signum` after `spec.value` then every `spec.interval`, until the
-    /// timer is re-armed or deleted (generation bump). The kick+futex lanes
-    /// deliver every POSIX timer process-directed: `armed.target_tid` is not
-    /// consulted here (the pre-existing behaviour of these lanes, kept
-    /// verbatim; HVF's own firing honours it).
-    fn spawn_posix_firing(id: i32, armed: &PosixArm, spec: TimerSpecNs) {
-        let signum = armed.signum;
-        let generation = armed.generation;
-        let slot = armed.slot.clone();
-        let on_fire = move || {
-            deliver(signum);
-        };
-        let cpu_clock = crate::timer_delivery::posix_cpu_clock(slot.clock_kind);
-        let _ = std::thread::Builder::new()
-            .name(format!("carrick-ptimer-{id}"))
-            .spawn(move || {
-                crate::posix_timer::run_fallback_with_cpu(
-                    slot, generation, spec, cpu_clock, on_fire,
-                );
-            });
-    }
-
     fn deliver(signum: i32) {
         deliver(signum);
     }
@@ -463,8 +344,6 @@ pub struct NullTimerFiring;
 impl TimerFiring for NullTimerFiring {
     fn spawn_itimer_fallback(_which: usize, _generation: u64, _spec: TimerSpecNs) {}
 
-    fn spawn_posix_firing(_id: i32, _armed: &PosixArm, _spec: TimerSpecNs) {}
-
     fn deliver(_signum: i32) {}
 
     fn delivery() -> Option<Arc<dyn TimerDelivery>> {
@@ -498,16 +377,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn null_bridge_has_no_backend_delivery_and_reads_the_neutral_registry() {
+    fn null_bridge_has_no_backend_delivery() {
         let _serial = TIMER_REGISTRY_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bridge = NullGuestTimerBridge::default();
         assert!(bridge.delivery().is_none());
-        assert!(!bridge.posix_exists(i32::MAX));
-        assert_eq!(bridge.posix_remaining(i32::MAX), None);
-        assert_eq!(bridge.posix_getoverrun(i32::MAX), None);
-        assert!(!bridge.posix_delete(i32::MAX));
         assert_eq!(bridge.itimer_signum_for(0), carrick_abi::LINUX_SIGALRM);
     }
 
@@ -518,17 +393,21 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         carrick_signal_linux::clear_proc_pending();
         let bridge = NullGuestTimerBridge::default();
-        let id = bridge.posix_create_with_target_and_value(0, carrick_abi::LINUX_SIGALRM, None, 0);
-        assert!(bridge.posix_exists(id));
+        let table = crate::posix_timer::PosixTimerTable::new();
+        let id = table.create_for_clock(0, carrick_abi::LINUX_SIGALRM, None, 0);
+        assert!(table.exists(id));
         let spec = TimerSpecNs {
             value: 1,
             interval: 0,
         };
         // The arm is recorded in the neutral registry (the old value is the
         // disarmed spec) and stays queryable ...
-        let old = bridge.posix_arm(id, spec).expect("known id");
+        let old = table
+            .arm_with_delivery(id, spec, bridge.delivery().as_deref())
+            .expect("known id");
         assert_eq!(old.spec, TimerSpecNs::DISARM);
-        assert!(bridge.posix_remaining(id).is_some());
+        assert!(table.remaining(id).is_some());
+        assert!(!table.owner().has_live_thread());
         // ... while nothing fires: a 1 ns deadline has long passed and the
         // neutral pending store has still not seen SIGALRM (a lane that fires
         // publishes there; `timer_delivery::tests` proves the kick+futex
@@ -539,8 +418,8 @@ mod tests {
             carrick_signal_linux::take_process_pending(),
             carrick_signal_linux::NO_PENDING_SIGNAL
         );
-        assert!(bridge.posix_delete(id));
-        assert!(!bridge.posix_exists(id));
+        assert!(table.delete(id));
+        assert!(!table.exists(id));
     }
 
     /// Guest CPU the kick lanes' engines would have committed through
@@ -613,9 +492,11 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         carrick_signal_linux::clear_proc_pending();
         let kicker: Arc<dyn VcpuRegistry> = Arc::new(crate::GenericVcpuRegistry::new());
-        let id = crate::posix_timer::create_with_clock_kind(
+        let delivery =
+            crate::FallbackTimerDelivery::new(kicker, ThreadId::synthetic_for_tests(0x17e7));
+        let table = crate::posix_timer::PosixTimerTable::new();
+        let id = table.create_for_clock(
             carrick_abi::LINUX_CLOCK_PROCESS_CPUTIME_ID as i32,
-            carrick_timer_core::ClockKind::ProcessCpu,
             carrick_abi::LINUX_SIGPROF,
             None,
             0,
@@ -624,7 +505,9 @@ mod tests {
             value: 2_000_000,
             interval: 0,
         };
-        crate::timer_delivery::arm_fallback_posix_timer(id, spec, &kicker).expect("known id");
+        table
+            .arm_with_delivery(id, spec, Some(&delivery))
+            .expect("known id");
         assert!(!signal_pends_within(
             carrick_abi::LINUX_SIGPROF,
             std::time::Duration::from_millis(20)
@@ -637,9 +520,10 @@ mod tests {
             ),
             "a CLOCK_PROCESS_CPUTIME_ID timer never fired on a kick lane after guest CPU crossed its due time"
         );
-        assert!(!crate::posix_timer::is_armed(id));
-        assert_eq!(crate::posix_timer::remaining(id), Some(TimerSpecNs::DISARM));
-        assert!(crate::posix_timer::delete(id));
+        assert!(!table.is_armed(id));
+        assert_eq!(table.remaining(id), Some(TimerSpecNs::DISARM));
+        assert!(table.delete(id));
+        assert!(!table.owner().has_live_thread());
         carrick_signal_linux::clear_proc_pending();
     }
 
@@ -659,7 +543,6 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         carrick_timer_core::itimer::clear();
-        crate::posix_timer::clear();
         carrick_signal_linux::clear_proc_pending();
         let bridge = KickerGuestTimers::default();
 
@@ -707,7 +590,8 @@ mod tests {
             assert_eq!(carrick_signal_linux::take_process_pending(), signum);
         }
 
-        let id = bridge.posix_create_with_target_and_value(
+        let table = Arc::new(crate::posix_timer::PosixTimerTable::new());
+        let id = table.create_for_clock(
             carrick_abi::LINUX_CLOCK_PROCESS_CPUTIME_ID as i32,
             carrick_abi::LINUX_SIGPROF,
             None,
@@ -717,39 +601,48 @@ mod tests {
             value: 1_000,
             interval: 0,
         };
-        let armed = crate::posix_timer::arm(id, spec).expect("known id");
-        let generation = armed.generation;
-        let slot_for_wake = Arc::clone(&armed.slot);
-        let observed = Arc::new(Mutex::new(None));
-        let observed_in_wake = Arc::clone(&observed);
+        let armed_arm = Arc::new(Mutex::new(None));
+        let arm_for_wake = Arc::clone(&armed_arm);
+        let table_for_wake = Arc::clone(&table);
+        let (observed_tx, observed) = std::sync::mpsc::channel();
         let registry: Arc<dyn VcpuRegistry> = Arc::new(crate::GenericVcpuRegistry::new());
         register_kicker(
             registry,
             ThreadId::synthetic_for_tests(0x17e7),
             Box::new(move || {
-                *observed_in_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                let (slot, generation): (Arc<crate::posix_timer::PosixTimerSlot>, u64) = arm_for_wake
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .expect("armed before the first expiry");
+                let _ = observed_tx.send((
                     carrick_signal_linux::has_process_pending(),
-                    crate::posix_timer::is_armed(id),
-                    crate::posix_timer::remaining(id),
-                    crate::posix_timer::generation_matches(&slot_for_wake, generation),
+                    table_for_wake.is_armed(id),
+                    table_for_wake.remaining(id),
+                    crate::posix_timer::generation_matches(&slot, generation),
                 ));
             }),
         );
         let step = std::sync::atomic::AtomicU64::new(0);
-        let cpu_now: Arc<dyn Fn() -> Option<u64> + Send + Sync> = Arc::new(move || {
+        let cpu_now: crate::posix_timer::PosixCpuClock = Arc::new(move || {
             let n = step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Some(if n == 0 { 0 } else { spec.value })
         });
-        crate::posix_timer::run_fallback_with_cpu(
-            armed.slot,
-            generation,
-            spec,
-            Some(cpu_now),
-            || deliver(armed.signum),
-        );
+        // The production arm, on the carrier's timer owner, with the kick
+        // lanes' process-directed `deliver` as the firing.
+        table
+            .arm(id, spec, |armed| {
+                *armed_arm.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((Arc::clone(&armed.slot), armed.generation));
+                let signum = armed.signum;
+                Some(crate::posix_timer::PosixFiring {
+                    cpu_now: Some(cpu_now),
+                    on_fire: Box::new(move || deliver(signum)),
+                })
+            })
+            .expect("known id");
         let (sig_pending, armed_at_publish, rem_at_publish, gen_matches_at_publish) = observed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .recv_timeout(std::time::Duration::from_secs(10))
             .expect("one-shot CPU POSIX timer fires through deliver");
         assert!(sig_pending, "POSIX timer signal must be pending at wake");
         assert!(
@@ -765,7 +658,7 @@ mod tests {
             carrick_signal_linux::take_process_pending(),
             carrick_abi::LINUX_SIGPROF
         );
-        assert!(bridge.posix_delete(id));
+        assert!(table.delete(id));
         carrick_signal_linux::clear_proc_pending();
     }
 }

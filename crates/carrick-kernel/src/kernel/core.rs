@@ -615,6 +615,13 @@ pub struct Kernel {
     /// the kernel's, not the host process's, so two carriers in one process
     /// can expose different counts (#3635).
     guest_cpus: AtomicUsize,
+    /// THIS carrier's POSIX timer table and the one interruptible timer
+    /// thread that fires every armed guest timer of the carrier (POSIX
+    /// timers and the per-process interval timers). Kernel state, not a
+    /// host-process static: two carriers in one process allocate their own
+    /// ids and cannot see, re-arm or delete each other's timers, and dropping
+    /// the kernel joins the thread (#3833).
+    posix_timers: carrick_hal::posix_timer::PosixTimerTable,
     /// The VM-wide kernel keyring store (`keyrings(7)`).
     ///
     /// It belongs to the kernel, not to a `SyscallDispatcher` or a host-process
@@ -1431,6 +1438,20 @@ impl Kernel {
         }
     }
 
+    /// This carrier's POSIX timer table (`timer_create` and friends) and,
+    /// through [`carrick_hal::posix_timer::PosixTimerTable::owner`], its one
+    /// timer thread. Every ISA and backend serves guest timers from here.
+    pub fn posix_timers(&self) -> &carrick_hal::posix_timer::PosixTimerTable {
+        &self.posix_timers
+    }
+
+    /// Carrier shutdown: delete every guest timer, refuse later arms and join
+    /// the carrier's timer thread. Dropping the kernel does the same; this is
+    /// for a carrier that stops while kernel references are still alive.
+    pub fn shutdown_timers(&self) {
+        self.posix_timers.shutdown();
+    }
+
     /// [`Self::guest_cpu_count`] as its typed domain.
     pub fn guest_cpus(&self) -> carrick_hal::GuestCpuCount {
         carrick_hal::GuestCpuCount::clamped(self.guest_cpu_count())
@@ -1745,6 +1766,7 @@ impl Kernel {
             pending_file_closes: Mutex::new(None),
             reservation_gate: ReservationGate::default(),
             guest_cpus: AtomicUsize::new(0),
+            posix_timers: carrick_hal::posix_timer::PosixTimerTable::new(),
             #[cfg(all(debug_assertions, feature = "schedule-hooks"))]
             schedule_hooks: super::schedule::Hooks::default(),
             keyrings: crate::keyring::KeyringService::new(),
