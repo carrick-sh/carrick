@@ -1853,6 +1853,27 @@ fn mounted_static_x86_child_created_shared_windows_retire_with_the_address_space
     );
 }
 
+/// #3176: a first fault retains its admitted window slot across supply and
+/// descriptor settlement while a sibling thread unmaps the reservation and
+/// maps a fresh shared object. The fault may complete or take SIGSEGV after
+/// the unmap; the carrier must never revoke the slot under the in-flight
+/// operation. The production race runs 3,000 schedules with varying skew.
+#[test]
+fn mounted_static_x86_shared_window_fault_survives_sibling_unmap_remap() {
+    let Some(cycles) = window_cycles(
+        "x86_shared_window_fault_unmap_race.c",
+        &["-DROUNDS=3000".into()],
+        b"R\n",
+        "x86-shared-window-fault-unmap-race-3000",
+    ) else {
+        return;
+    };
+    assert!(
+        cycles.live_windows <= 1,
+        "the race leaves at most its final released source: {cycles:?}"
+    );
+}
+
 /// #3176 follow-up: `mremap(MREMAP_MAYMOVE)` growth of a shared anonymous
 /// mapping keeps its shared bytes, and a touch past the object is SIGBUS.
 /// A known gap: growth of a shared window is a counted ENOSYS.

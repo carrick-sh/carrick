@@ -1,0 +1,145 @@
+// #3176: two live threads in one MM race a first fault on a shared-anonymous
+// window against munmap plus a disjoint shared-anonymous mmap. The fault may
+// read the old mapping or take SIGSEGV after munmap, but the carrier must not
+// revoke the admitted slot while fault supply or descriptor settlement owns
+// it. Linux prints `R` and exits 7. Carrick used to exit 125 with "missing
+// admitted window slot" or a publication mismatch.
+//
+// No libc.
+#ifndef ROUNDS
+#define ROUNDS 3000
+#endif
+#define PAGE 4096L
+#define PROT_RW 3L
+#define MAP_SHARED_ANON_FIXED_NOREPLACE 0x100021L
+#define CLONE_THREAD_FLAGS 0x50f00L
+#define OLD_ADDR 0x20000000L
+#define NEW_ADDR 0x21000000L
+
+static long sc(long n, long a, long b, long c, long d, long e, long f) {
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+static void quit(long code) {
+    sc(231, code, 0, 0, 0, 0, 0);
+    for (;;) {
+    }
+}
+
+long thread_spawn(long flags, void *stack);
+__asm__(".globl thread_spawn\n"
+        "thread_spawn:\n"
+        " mov $56,%eax\n"
+        " xor %edx,%edx\n"
+        " xor %r10d,%r10d\n"
+        " xor %r8d,%r8d\n"
+        " syscall\n"
+        " test %rax,%rax\n"
+        " jnz 1f\n"
+        " pop %rdi\n"
+        " pop %rax\n"
+        " call *%rax\n"
+        " mov $60,%eax\n"
+        " xor %edi,%edi\n"
+        " syscall\n"
+        "1: ret\n");
+void restorer(void);
+__asm__(".globl restorer\nrestorer:\n mov $15,%eax\n syscall\n hlt\n");
+unsigned char probe_byte(volatile unsigned char *address);
+extern char probe_after;
+__asm__(".globl probe_byte\n"
+        "probe_byte:\n"
+        " movb (%rdi),%al\n"
+        ".globl probe_after\n"
+        "probe_after:\n"
+        " ret\n");
+
+static volatile long posted = -1;
+static volatile long touching = -1;
+static volatile long finished = -1;
+static volatile long stop;
+static volatile long touches;
+static volatile long segvs;
+
+static void on_segv(int sig, void *info, void *context) {
+    (void)info;
+    if (sig != 11)
+        quit(94);
+    // Linux x86_64 ucontext_t: uc_mcontext.gregs[REG_RIP]. The handler
+    // resumes after the single faulting load, so every round can continue.
+    *(unsigned long *)((char *)context + 168) = (unsigned long)&probe_after;
+    segvs++;
+}
+
+static void toucher(void *unused) {
+    (void)unused;
+    for (long round = 0; round < ROUNDS; round++) {
+        while (posted < round)
+            sc(24, 0, 0, 0, 0, 0, 0);
+        touching = round;
+        (void)probe_byte((volatile unsigned char *)OLD_ADDR);
+        touches++;
+        finished = round;
+    }
+    stop = 1;
+    for (;;)
+        sc(24, 0, 0, 0, 0, 0, 0);
+}
+
+static void *shared_map(long address) {
+    long map = sc(9, address, PAGE, PROT_RW, MAP_SHARED_ANON_FIXED_NOREPLACE, -1, 0);
+    if (map != address)
+        quit(99);
+    return (void *)map;
+}
+
+void start_c(void) {
+    unsigned long action[4] = {(unsigned long)on_segv,
+                               0x04000004UL /* SA_RESTORER | SA_SIGINFO */,
+                               (unsigned long)restorer, 0};
+    if (sc(13, 11, (long)action, 0, 8, 0, 0) != 0)
+        quit(99);
+    long stack = sc(9, 0, 65536, 3, 0x22, -1, 0);
+    if (stack < 0 && stack > -4096)
+        quit(99);
+    long *top = (long *)(stack + 65536) - 2;
+    top[0] = 0;
+    top[1] = (long)toucher;
+    if (thread_spawn(CLONE_THREAD_FLAGS, top) < 0)
+        quit(99);
+
+    for (long round = 0; round < ROUNDS; round++) {
+        shared_map(OLD_ADDR);
+        posted = round;
+        while (touching < round)
+            sc(24, 0, 0, 0, 0, 0, 0);
+        for (long spin = 0; spin < (round & 31); spin++)
+            __asm__ volatile("pause" ::: "memory");
+        if (sc(11, OLD_ADDR, PAGE, 0, 0, 0, 0) != 0)
+            quit(99);
+        volatile unsigned char *fresh = shared_map(NEW_ADDR);
+        fresh[0] = (unsigned char)(round | 1);
+        if (fresh[0] != (unsigned char)(round | 1))
+            quit(97);
+        if (sc(11, NEW_ADDR, PAGE, 0, 0, 0, 0) != 0)
+            quit(99);
+        while (finished < round)
+            sc(24, 0, 0, 0, 0, 0, 0);
+    }
+    while (!stop)
+        sc(24, 0, 0, 0, 0, 0, 0);
+    if (touches + segvs < ROUNDS)
+        quit(96);
+    sc(1, 1, (long)"R\n", 2, 0, 0, 0);
+    quit(7);
+}
+
+__asm__(".globl _start\n_start:\n and $-16,%rsp\n call start_c\n hlt\n");
