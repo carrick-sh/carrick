@@ -896,7 +896,12 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             && let Some(census) = member.object_wait_census()
             && census.is_anonymous_edit()
         {
-            let terminal = {
+            // Cancelled discards the record on behalf of its host owner.
+            // A native-owned member must stay selectable to retire its own
+            // lifecycle entry at the next checkpoint. The close already
+            // published the terminal request, so use the existing signal
+            // handback to interrupt its wait (#3862, #3778).
+            let host_retires = !member.is_native_owned() && {
                 let graph = self.graph.lock();
                 graph.owner.tasks().values().any(|row| {
                     let resources = row.native().resources();
@@ -916,7 +921,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
                 let owed = self.zone.claim_for_host(
                     record,
                     None,
-                    if terminal {
+                    if host_retires {
                         Handback::Cancelled
                     } else {
                         Handback::Signal
