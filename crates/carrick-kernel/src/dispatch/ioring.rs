@@ -1556,13 +1556,30 @@ mod tests {
         let (_scratch, dispatcher, context) = ring_host_file(b"ring file");
         let mut memory = LinearMemory::new(0x1000, vec![0; 0x3000]);
         let input = open_ring_host_file(&dispatcher, &context, &mut memory);
-        let socket = returned_fd(dispatch_call(
-            &dispatcher,
-            &context,
-            &mut memory,
-            198,
-            [2, 2, 0, 0, 0, 0],
-        ));
+        assert_eq!(
+            dispatch_call(
+                &dispatcher,
+                &context,
+                &mut memory,
+                199,
+                [1, 1, 0, 0x1300, 0, 0],
+            ),
+            DispatchOutcome::Returned { value: 0 }
+        );
+        let pair = memory.read_bytes(0x1300, 8).unwrap();
+        let socket = i32::from_le_bytes(pair[0..4].try_into().unwrap());
+        let peer = i32::from_le_bytes(pair[4..8].try_into().unwrap());
+        memory.write_bytes(0x1320, b"x").unwrap();
+        assert_eq!(
+            dispatch_call(
+                &dispatcher,
+                &context,
+                &mut memory,
+                64,
+                [peer as u64, 0x1320, 1, 0, 0, 0],
+            ),
+            DispatchOutcome::Returned { value: 1 }
+        );
         let vectors = [
             LinuxIovec::new(0x2000, i64::MAX as u64),
             LinuxIovec::new(0x2000, 1),
@@ -1629,7 +1646,7 @@ mod tests {
 
     #[test]
     fn ring_receive_staging_refusal_preserves_the_next_datagram() {
-        const COUNT: u32 = 1024 * 1024 + 17;
+        const COUNT: u32 = 2 * 1024 * 1024 + 17;
         let dispatcher = SyscallDispatcher::new();
         let context = dispatcher.capture_one_task_context().unwrap();
         let mut memory = LinearMemory::new(0x1000, vec![0; 0x2000]);
@@ -1717,9 +1734,14 @@ mod tests {
         let mut valid = recv;
         valid.user_data = 0x6631;
         valid.len = 6;
-        assert_eq!(
-            submit_sqes(&dispatcher, &context, &mut memory, &[recv, recvmsg, valid]),
-            [(0xc108, 6), (0x09d6, 6), (0x6631, 6)],
+        let (completions, allocations) = crate::dispatch::allocation_meter::measure_stats(|| {
+            submit_sqes(&dispatcher, &context, &mut memory, &[recv, recvmsg, valid])
+        });
+        assert_eq!(completions, [(0xc108, 6), (0x09d6, 6), (0x6631, 6)],);
+        assert!(
+            allocations.bytes <= 3 * carrick_mem::HostStagingLen::MAX as u64,
+            "socket staging allocated {} bytes",
+            allocations.bytes
         );
         assert_eq!(memory.read_bytes(recv.addr, 6).unwrap(), b"queued");
     }

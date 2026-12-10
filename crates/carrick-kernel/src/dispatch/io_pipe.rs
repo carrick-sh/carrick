@@ -1366,7 +1366,7 @@ mod host_pipe_read_pin_tests {
 
         let mut unowned = LinearMemory::new(MEM_BASE, vec![0; requested + 4096]);
         assert_eq!(
-            read_host_pipe(&context, &mut unowned, MEM_BASE, requested, target()).unwrap(),
+            read_host_pipe_unowned(&mut unowned, MEM_BASE, requested, target()).unwrap(),
             DispatchOutcome::Returned {
                 value: carrick_mem::HostStagingLen::MAX as i64,
             }
