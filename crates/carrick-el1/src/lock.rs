@@ -68,7 +68,7 @@ impl<T> SpinLock<T> {
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         while self.locked.swap(true, Ordering::Acquire) {
             while self.locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
+                masked_wait_relax();
             }
         }
         SpinLockGuard { lock: self }

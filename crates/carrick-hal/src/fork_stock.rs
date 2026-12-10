@@ -1049,7 +1049,10 @@ enum ExecPredecessorPhysical<C> {
 /// predecessor is the lender's MM, which the lender still owns and runs on.
 /// That commit moves only the child's lent lifecycle record and control
 /// window to the successor, leaves every row of the lender's MM untouched
-/// and owes no predecessor settlement ([`ExecCommit::Borrowed`]).
+/// and owes no predecessor settlement ([`ExecCommit::Borrowed`]). A lender
+/// that execs while a borrower is live also produces that retained-predecessor
+/// commit: its lifecycle moves to the successor while the old MM stays
+/// quarantined and intact for the borrower.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecPredecessorForm {
     Child,
@@ -1059,8 +1062,8 @@ pub enum ExecPredecessorForm {
 }
 
 /// What an exec commit leaves the venue: a predecessor it must settle once
-/// no slot has it installed, or (for a borrowing vfork child) nothing to
-/// settle, because the predecessor is still the lender's live MM.
+/// no slot has it installed, or nothing to settle because a vfork loan keeps
+/// the predecessor live (the borrower execs away, or its lender does).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecCommit<T> {
     Replaced(ExecPredecessorReceipt<T>),
@@ -1093,8 +1096,8 @@ impl<T: Copy> ExecCommit<T> {
     }
 }
 
-/// A borrowing vfork child's exec commit (#3799): the lent lifecycle moved
-/// to the successor, and the lender's MM was left as it was.
+/// An exec commit whose predecessor stays live for a vfork loan (#3799): the
+/// process lifecycle moved to the successor, and the lent MM was left intact.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BorrowedExecCommit<T> {
     lender: ReservationMm,
@@ -2915,14 +2918,62 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 .exec_predecessors
                 .values()
                 .any(|pending| pending.predecessor == predecessor_mm)
-            // A borrowing vfork child still runs on the predecessor (#3799).
-            || self.lends(predecessor_key)
         {
             return refuse(
                 &mut self.tags,
                 ForkStockServiceError::StaleExecution,
                 successor_physical,
             );
+        }
+        // Linux permits a sibling of a suspended vfork lender to exec. The
+        // successful exec destroys the other lender threads and installs a
+        // fresh MM, while the child keeps running on the old one until its
+        // own exit or exec. Move the lender's process custody to the
+        // successor, but leave the predecessor's mappings, tag and physical
+        // owner intact and quarantined. Reclaim already defers a quarantined
+        // lender until its last lifecycle loan ends.
+        if self.lends(predecessor_key) {
+            let (lifecycle, control) = if root_predecessor {
+                (None, None)
+            } else {
+                let predecessor = self
+                    .children
+                    .get_mut(&predecessor_key)
+                    .expect("the exact child predecessor was checked above");
+                (predecessor.lifecycle.take(), predecessor.control.take())
+            };
+            let successor_child = CommittedChild {
+                owner: successor,
+                root: successor_root,
+                lifecycle,
+                control,
+                tag: ChildTag::bind(successor_tag, successor_mm),
+                physical: successor_physical,
+            };
+            let replaced = self.children.insert(successor_key, successor_child);
+            debug_assert!(replaced.is_none());
+            if !successor_tables.is_empty() {
+                self.committed_tables
+                    .insert(successor_key, successor_tables);
+            }
+            if !root_predecessor {
+                let pending = self.take_pending_descriptor_tables(predecessor_key);
+                if !pending.is_empty() {
+                    self.committed_tables
+                        .entry(predecessor_key)
+                        .or_default()
+                        .extend(pending);
+                }
+                self.quarantine
+                    .insert(predecessor_key, QuarantinedChild::default());
+                self.counters.quarantined_children =
+                    self.counters.quarantined_children.saturating_add(1);
+            }
+            return Ok(ExecCommit::Borrowed(BorrowedExecCommit {
+                lender: predecessor_mm,
+                successor: successor_mm,
+                successor_tag,
+            }));
         }
         let sequence = self.next_exec_predecessor;
         let Some(next) = sequence.get().checked_add(1).and_then(NonZeroU64::new) else {

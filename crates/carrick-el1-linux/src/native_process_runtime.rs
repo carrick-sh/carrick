@@ -10701,9 +10701,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     self.interrupt_member_record(record)?;
                 }
             }
-            if !incoming_exec {
-                self.publish_member_wait_channels()?;
-            }
+            // Both exit and exec destroy every other thread in the group.
+            // In particular, a vfork lender can be parked on the process
+            // channel while its sibling execs. Its host-exit request is not
+            // enough by itself: publish that channel so it retires and the
+            // exec owner can finish the sibling drain while the vfork child
+            // keeps running on the old MM.
+            self.publish_member_wait_channels()?;
             // Native exception owners must have their cancellation checkpoint
             // queued before the host can admit its one-shot terminal wake batch.
             page.publish_exit_wait(self.binding.mm, WaitChannel::address(&channel));
