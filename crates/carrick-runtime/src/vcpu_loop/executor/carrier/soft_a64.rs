@@ -293,6 +293,9 @@ impl CarrierSeat for SoftA64Seat {
 
     fn reset_for_shutdown(&mut self, task: SoftA64Task) -> Result<(), TrapError> {
         self.holding(task, "a shutdown reset")?;
+        if let Some(zone) = self.carrier_mut()?.zone.as_mut() {
+            zone.vacate_task_slot();
+        }
         self.loaded = None;
         Ok(())
     }
@@ -576,8 +579,11 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
             )));
         }
         self.load.validate_state(state)?;
-        seat.engine_mut()?
-            .overlay_task_state_on_live_executor(&state.cpu)?;
+        let SoftSeatCarrier { engine, zone, root } = seat.carrier_mut()?;
+        engine.overlay_task_state_on_live_executor(&state.cpu)?;
+        if let (Some(zone), Some(root)) = (zone.as_mut(), root.as_ref()) {
+            zone.occupy_task_slot(root).map_err(TrapError::Hypervisor)?;
+        }
         seat.loaded = Some(self.task());
         Ok(())
     }
@@ -594,9 +600,11 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
                 self.task()
             )));
         }
-        let cpu = seat
-            .engine_mut()?
-            .snapshot_task_state_from_live_executor()?;
+        let SoftSeatCarrier { engine, zone, .. } = seat.carrier_mut()?;
+        let cpu = engine.snapshot_task_state_from_live_executor()?;
+        if let Some(zone) = zone.as_mut() {
+            zone.vacate_task_slot();
+        }
         seat.loaded = None;
         Ok((cpu, ()))
     }
@@ -1177,11 +1185,11 @@ impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64Tas
 pub fn run_soft_a64_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
 ) -> Result<(SoftProcessRun<HostBlockRunner>, u64), String> {
-    let (run, entries, _) = run_soft_a64_root_with_terminal(config)?;
+    let (run, entries, _) = execute_root(config)?;
     Ok((run, entries))
 }
 
-fn run_soft_a64_root_with_terminal(
+fn execute_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
 ) -> Result<(SoftProcessRun<HostBlockRunner>, u64, GuestTerminal), String> {
     use carrick_softcpu_aarch64_host::{
@@ -1195,6 +1203,10 @@ fn run_soft_a64_root_with_terminal(
         TaskActivationProof,
     };
 
+    // Declared before the aperture custody. On unwind a claimed seat drops
+    // after custody, so its engine keeps the EL1 mapping alive throughout
+    // retirement.
+    let seats = Arc::new(SoftA64SeatFactory::unsupplied());
     let executor =
         HostBlockRunner::new().map_err(|e| format!("HostBlockRunner::new failed: {e:?}"))?;
     let boot = boot_soft_root(config, executor, SoftRootTaskState::PublishedByPool)?;
@@ -1206,9 +1218,8 @@ fn run_soft_a64_root_with_terminal(
     let SoftRootParts {
         engine,
         dispatcher,
-        root,
-        zone: _,
         custody,
+        root,
     } = boot.into_parts();
     let engine = retained.insert(engine);
     // The frame inventory outlives the exiting task: hold the kernel so the
@@ -1243,7 +1254,6 @@ fn run_soft_a64_root_with_terminal(
         capabilities,
         Arc::<Mutex<SoftRunTally>>::default(),
     );
-    let seats = Arc::new(SoftA64SeatFactory::unsupplied());
     let budget = config.max_syscalls.max(1);
     let pool = assemble_carrier_root_pool::<SoftA64Seat, SoftA64TaskBinding>(
         &root,
@@ -1276,9 +1286,9 @@ fn run_soft_a64_root_with_terminal(
         .take()
         .ok_or_else(|| "the soft A64 engine left before its seat".to_owned())?;
     if let Err(refused) = seats.supply(SoftSeatCarrier {
-        engine,
         zone,
         root: Some(Arc::clone(root.thread())),
+        engine,
     }) {
         // Held past the custody, like every other early return.
         retained.replace(refused.engine);
@@ -1331,13 +1341,23 @@ fn run_soft_a64_root_with_terminal(
     let executor_entries = factory.total_exits() as u64;
     drop((scheduler, binding, directory, factory, completed));
     drop(host_signals);
+    let returned = match seats.take_back() {
+        Some(returned) => returned,
+        None => {
+            let pool_error = completion.as_ref().err().map_or(
+                "pool completed without returning its carrier",
+                String::as_str,
+            );
+            return Err(format!(
+                "{pool_error}; the soft A64 seat never returned its carrier"
+            ));
+        }
+    };
     let SoftSeatCarrier {
-        engine,
         zone,
         root: root_thread,
-    } = seats
-        .take_back()
-        .ok_or_else(|| "the soft A64 seat never returned its carrier".to_owned())?;
+        engine,
+    } = returned;
     let engine = retained.insert(engine);
     drop(root_thread);
     // The run's summary samples the root's memory (its VMA snapshot reads
@@ -1395,7 +1415,7 @@ fn run_soft_a64_root_with_terminal(
     // aperture: its file table withdraws its IPC binding from the region.
     drop(dispatcher);
     drop(kernel);
-    drop(custody);
+    custody.retire();
     let engine = retained
         .take()
         .ok_or_else(|| "the soft A64 engine left before its summary".to_owned())?;

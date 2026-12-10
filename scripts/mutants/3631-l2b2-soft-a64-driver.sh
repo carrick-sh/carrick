@@ -48,12 +48,14 @@ replace() {
 T_EXIT=soft_run_exit_group_status_settles_through_the_executor_pool
 T_SLEEP=soft_run_clock_nanosleep_parks_and_resumes_in_the_executor_pool
 T_PIPE=soft_run_pipe_wait_completes_in_one_task_in_the_executor_pool
+T_TOUCH=soft_run_anonymous_first_touch_costs_a_bounded_count_per_fault
 R_POOL="the soft root did not run in the shared executor pool"
 R_SLEEP="the soft root's sleep did not park and resume to its exit"
 R_PIPE="the soft root's pipe wait did not complete"
+R_TOUCH="carrick debug soft-run /touch"
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
-for t in "$T_EXIT" "$T_SLEEP" "$T_PIPE"; do
+for t in "$T_EXIT" "$T_SLEEP" "$T_PIPE" "$T_TOUCH"; do
     log="$logs/baseline-$t.log"
     if ! witness "$t" > "$log" 2>&1; then
         echo "BASELINE-FAILED $t (log: $log)"; tail -60 "$log"; exit 1
@@ -96,9 +98,7 @@ for t in "$T_SLEEP:$R_SLEEP" "$T_PIPE:$R_PIPE"; do
         'return self.service_idle_exit(lane, stopped.next);' \
         'return Err(TrapError::Hypervisor("M3: idle exit refused".into()));'
 done
-for t in "$T_EXIT:$R_POOL" "$T_SLEEP:$R_SLEEP" "$T_PIPE:$R_PIPE"; do
-    mutant M4 "${t%%:*}" "${t#*:}" "$seat" \
-        'let exit = self.service_fault(lane, binding, fault)?;' \
-        'let exit: ExecutorExit = return Err(fault);'
-done
+mutant M4 "$T_TOUCH" "$R_TOUCH" "$seat" \
+    'let exit = self.service_fault(lane, binding, fault)?;' \
+    'let exit: ExecutorExit = return Err(fault);'
 exit "$failed"

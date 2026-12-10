@@ -539,15 +539,18 @@ fn soft_a64_seat_refuses_the_memory_model_with_no_task_loaded() {
     assert!(unloaded.to_string().contains("holds None"), "{unloaded}");
 }
 
-/// `clock_nanosleep(CLOCK_MONOTONIC, 0, &SLEEP, NULL)`, then
-/// `exit_group(its return + 42)`: the sleep's return reaches the exit
+/// `clock_nanosleep(CLOCK_MONOTONIC, 0, &SLEEP, NULL)` twice, then
+/// `exit_group(its return + 42)`: the second sleep's return reaches the exit
 /// status, so a sleep completed with anything but 0 is a different status.
-const SLEEP_THEN_EXIT: [u32; 11] = [
+const SLEEP_THEN_EXIT: [u32; 14] = [
     0xd280_0020, // movz x0, #1 (CLOCK_MONOTONIC)
     0xd280_0001, // movz x1, #0 (relative)
     0xd2a0_0802, // movz x2, #0x40, lsl #16
     0xf281_0002, // movk x2, #0x800 (CODE_VA + DATA_OFFSET)
     0xd280_0003, // movz x3, #0 (no remainder)
+    0xd280_0e68, // movz x8, #115 (clock_nanosleep)
+    0xd400_0001, // svc #0
+    0xd280_0020, // movz x0, #1 (CLOCK_MONOTONIC), second park
     0xd280_0e68, // movz x8, #115 (clock_nanosleep)
     0xd400_0001, // svc #0
     0x9100_a800, // add x0, x0, #42
@@ -664,11 +667,11 @@ fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelConte
     (completion, shutdown, context)
 }
 
-/// #3631 L3: a soft A64 root that sleeps parks on its owned continuation
+/// #3631 L3: a soft A64 root that sleeps twice parks on its owned continuation
 /// through the shared executor (`block_bound_forward`), the worker releases
 /// its seat, the timer wakes it, and the resume completes the stopped
 /// `clock_nanosleep` with 0 through `resume_retained_forward`. Its exit
-/// status, 42, carries the sleep's return. On main the soft exit service
+/// status, 42, carries the second sleep's return. On main the soft exit service
 /// refuses every stop; a carrier error or a refused park is a different
 /// verdict.
 #[test]
@@ -725,8 +728,7 @@ fn soft_a64_native_root_reports_its_death_signal() {
         .map(|path| std::fs::read(path).expect("read the production EL1 image"));
     config.el1_elf_override = el1.as_deref();
     config.max_syscalls = 128;
-    let (run, _, terminal) =
-        super::run_soft_a64_root_with_terminal(&config).expect("run self-killing soft A64 root");
+    let (run, _, terminal) = super::execute_root(&config).expect("run self-killing soft A64 root");
     assert_eq!(
         terminal,
         GuestTerminal::Signaled(GuestDeathSignal::from_linux(LINUX_SIGKILL).expect("SIGKILL")),

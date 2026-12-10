@@ -578,6 +578,48 @@ impl SoftZone {
         self.participation.as_mut()
     }
 
+    /// The shared carrier unloaded the stopped task from this seat. Keep its
+    /// MM admission, but release slot 0 before the idle peer enters.
+    pub fn vacate_task_slot(&mut self) {
+        if let Some(participation) = self.participation.as_mut() {
+            participation.vacate_slot();
+        }
+    }
+
+    /// The shared carrier is loading the task after the idle peer vacated its
+    /// slot. Re-occupy and republish the stopped root before guest entry.
+    pub fn occupy_task_slot(
+        &mut self,
+        root: &carrick_kernel::kernel::Thread,
+    ) -> Result<(), String> {
+        let slot = execution_slot_for_current_thread(Some(SOFT_ZONE_SLOT.index()))
+            .map_err(|error| format!("soft root reload slot: {error}"))?;
+        let participation = self
+            .participation
+            .as_mut()
+            .ok_or("the soft zone lost its MM executor participation")?;
+        participation
+            .occupy_slot(slot)
+            .map_err(|error| format!("reoccupy the soft root's slot: {error}"))?;
+        publish_stopped_zone_slot(
+            StoppedSlotLoad {
+                slot: SOFT_ZONE_SLOT,
+                driver: SOFT_ZONE_DRIVER,
+                mm: self.mm,
+                serial: root.key().serial,
+                bound_cpu: None,
+                affinity: root.control_slot().affinity_source(),
+            },
+            &mut SoftStoppedSlot,
+        )
+        .map_err(|refusal| match refusal {
+            StoppedSlotRefusal::Backend(error) => error,
+            StoppedSlotRefusal::Held(held) => {
+                format!("soft zone slot 0 still held threads at task reload: {held}")
+            }
+        })
+    }
+
     pub fn close(&mut self) -> Result<(), String> {
         if self.closed {
             return Ok(());
@@ -1073,9 +1115,11 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    pub engine: SoftAarch64Engine<X>,
+    // Rust drops fields in declaration order. Retire the zone and its task
+    // reference while the engine still maps the EL1 region they use.
     pub zone: Option<SoftZone>,
     pub root: Option<Arc<carrick_kernel::kernel::Thread>>,
+    pub engine: SoftAarch64Engine<X>,
 }
 
 impl<X> SoftSeatCarrier<X>
@@ -1086,9 +1130,9 @@ where
     /// A bare engine with no zone.
     pub fn bare(engine: SoftAarch64Engine<X>) -> Self {
         Self {
-            engine,
             zone: None,
             root: None,
+            engine,
         }
     }
 }
@@ -1131,7 +1175,6 @@ where
     pub engine: SoftAarch64Engine<X>,
     pub dispatcher: SyscallDispatcher,
     pub root: carrick_kernel::kernel::KernelContext,
-    pub zone: Option<SoftZone>,
     pub custody: SoftRootCustody,
 }
 
@@ -1142,6 +1185,13 @@ impl SoftRootCustody {
     pub fn has_aperture(&self) -> bool {
         self.scope.el1_host_ptr != 0
     }
+
+    /// Retire the carrier aperture after the zone, root and dispatcher have
+    /// left. Naming the terminal edge keeps normal and early-return teardown
+    /// on the same owner instead of relying on an incidental local order.
+    pub fn retire(self) {
+        drop(self);
+    }
 }
 
 impl<X> SoftRootBoot<X>
@@ -1149,27 +1199,6 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    /// Start the root's in-guest zone on its one slot (a bare image without
-    /// an EL1 aperture has none).
-    pub fn start_zone(&mut self) -> Result<(), String> {
-        if self.scope.el1_host_ptr == 0 || self.scope.zone.is_some() {
-            return Ok(());
-        }
-        let zone = SoftZone::start(&mut self.engine, &self.dispatcher, &self.root)?;
-        self.scope.zone = Some(zone);
-        Ok(())
-    }
-
-    /// The booted root's engine.
-    pub fn engine_mut(&mut self) -> &mut SoftAarch64Engine<X> {
-        &mut self.engine
-    }
-
-    /// The booted root's context.
-    pub fn root(&self) -> &carrick_kernel::kernel::KernelContext {
-        &self.root
-    }
-
     /// The booted root's namespaces.
     pub fn root_namespaces(&self) -> SoftRootNamespaces {
         SoftRootNamespaces {
@@ -1180,13 +1209,15 @@ where
     }
 
     /// Hand the root to its driver.
-    pub fn into_parts(mut self) -> SoftRootParts<X> {
-        let zone = self.scope.zone.take();
+    pub fn into_parts(self) -> SoftRootParts<X> {
+        debug_assert!(
+            self.scope.zone.is_none(),
+            "pool boot unexpectedly started its zone"
+        );
         SoftRootParts {
             engine: self.engine,
             dispatcher: self.dispatcher,
             root: self.root,
-            zone,
             custody: SoftRootCustody {
                 _wake_slot: self.wake_slot,
                 scope: self.scope,
