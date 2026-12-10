@@ -3888,6 +3888,12 @@ fn settlement_exclusion_reclaims_all_64_slots_held_by_exited_fork_children() {
     impl ExclusionSettlement for Venue<'_> {
         type Error = ForkStockServiceError;
         type Returns = usize;
+        fn settle_applied_grants(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn settle_cow_completions(
             &mut self,
             _: &carrick_sched_core::ExcludedEditor<'_>,

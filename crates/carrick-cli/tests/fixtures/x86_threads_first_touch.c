@@ -7,9 +7,14 @@
 // translations only from present entries, so Linux drains no translation on
 // another CPU for it; the KVM row counts the cross-CPU drains Carrick ran.
 //
+// -DREUSE_ROUNDS=R: each thread first maps, touches and unmaps PAGES fresh
+// pages R times, as a heap that grows and shrinks does; each fresh page's
+// first and last words must read zero before the round writes them.
+//
 // Exits 7 after printing `ok`; 93 when a map fails (its errno is printed),
-// 94 when a thread does not start, 98 when the threads take over ten seconds,
-// 99 when a page does not read back. Every futex wait is bounded (100 ms).
+// 94 when a thread does not start, 97 when a fresh page of a reuse round
+// did not read zero, 98 when the threads take over ten seconds, 99 when a
+// page does not read back. Every futex wait is bounded (100 ms).
 //
 // No libc: each thread is a raw `clone` call on a mapped stack.
 #ifndef PAGES
@@ -78,6 +83,29 @@ static void futex_wake(int *word) {
 
 static void worker(long index) {
     while (!LOAD(go)) futex_wait(&go, 0);
+#ifdef REUSE_ROUNDS
+    // Map, touch and unmap PAGES fresh pages REUSE_ROUNDS times first, as a
+    // heap that grows and shrinks does. Every page of every round is fresh
+    // anonymous memory, so its first and last words must read zero (97
+    // otherwise) before this round stores its own distinct high-bit words.
+    for (long round = 0; round < REUSE_ROUNDS; round++) {
+        long *span = (long *)sc(9, 0, PAGES * PAGE, PROT_RW, MAP_FLAGS, -1, 0);
+        if ((unsigned long)span > -4096UL) {
+            long none = 0;
+            __atomic_compare_exchange_n(&map_errno, &none, -(long)span, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            break;
+        }
+        for (long page = 0; page < PAGES; page++) {
+            long *first = &span[page * (PAGE / 8)];
+            long *last = first + PAGE / 8 - 1;
+            if (*(volatile long *)first != 0 || *(volatile long *)last != 0) sc(231, 97, 0, 0, 0, 0, 0);
+            long word = (long)(0x8000000000000000UL | (unsigned long)index << 48 | round << 16 | page);
+            *first = word;
+            *last = ~word;
+        }
+        sc(11, (long)span, PAGES * PAGE, 0, 0, 0, 0);
+    }
+#endif
     long *map = (long *)sc(9, 0, PAGES * PAGE + ALIGN_SLACK, PROT_RW, MAP_FLAGS, -1, 0);
     if ((unsigned long)map <= -4096UL && ALIGN_SLACK)
         map = (long *)(((unsigned long)map + ALIGN_SLACK - 1) & ~(unsigned long)(ALIGN_SLACK - 1));
