@@ -93,6 +93,14 @@ impl VforkBorrower {
     pub const fn wire(self) -> u64 {
         self.0.get()
     }
+
+    /// The borrowing task's id: the low half of the word, and the only
+    /// half an entry binding's task key ever carries. The serial (the high
+    /// half) draws from the same small integers, so it is never compared
+    /// with a task id.
+    pub const fn task_id(self) -> u32 {
+        self.0.get() as u32
+    }
 }
 
 // Status 0 is a pending (unanswered) record.
@@ -148,6 +156,13 @@ impl VforkLifecycleExchange {
     pub fn borrower(&self) -> Option<VforkBorrower> {
         self.kind()?;
         VforkBorrower::from_wire(self.words[Self::BORROWER])
+    }
+
+    /// Whether this record, pending or answered, names exactly `borrower`.
+    /// An answer keeps its request's borrower word, so the guest binds the
+    /// answer it reads to the borrower it asked for.
+    pub fn names(&self, borrower: VforkBorrower) -> bool {
+        self.words[Self::BORROWER] == borrower.wire()
     }
 
     /// The loan a [`VforkLifecycleKind::Return`] request names.
