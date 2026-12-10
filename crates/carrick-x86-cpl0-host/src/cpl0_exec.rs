@@ -1651,6 +1651,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &mut self,
         lease: &StoppedCpuLease<'_, I>,
         lane: ExecSettleLane,
+        loaded_task: Option<TaskIdentity>,
     ) -> Result<NativeExecCrossing, TrapError> {
         let operation = lease.io.get_reg(X86Reg::Rdi)?;
         let address = lease.io.get_reg(X86Reg::Rax)?;
@@ -1664,7 +1665,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 NativeExecCrossing::Answered
             }
             carrick_el1_abi::GRANT_OP_EXEC_SETTLE => {
-                self.settle_native_exec(lease, address, lane)?
+                self.settle_native_exec(lease, address, lane, loaded_task)?
             }
             _ => return Err(fail("native exec crossing operation")),
         };
@@ -2029,6 +2030,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         lease: &StoppedCpuLease<'_, I>,
         address: u64,
         lane: ExecSettleLane,
+        loaded_task: Option<TaskIdentity>,
     ) -> Result<NativeExecCrossing, TrapError> {
         let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_reg(X86Reg::Cr3)? & !0xfff))
             .ok_or_else(|| fail("exec settlement root alignment"))?;
@@ -2105,6 +2107,14 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         };
         let predecessor_context =
             NonZeroU64::new(predecessor.raw()).and_then(|mm| self._vm.root(mm));
+        if borrowed && root.is_some() {
+            let context = predecessor_context
+                .ok_or_else(|| fail("retained root lender has no predecessor context"))?;
+            let task = loaded_task
+                .ok_or_else(|| fail("retained root lender has no loaded task authority"))?;
+            self.child_bindings
+                .bind_retained_lender(GuestArchBinding::x86(task, context))?;
+        }
         if known && root.is_none() {
             // The successor takes the predecessor's issued entry key now,
             // before the predecessor's release below can retire its binding

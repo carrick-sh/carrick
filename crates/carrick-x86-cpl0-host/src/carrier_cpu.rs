@@ -306,6 +306,26 @@ type ChildBindingMap = std::collections::BTreeMap<RootGpa, ChildBindingRecord>;
 pub struct CarrierChildBindings(std::sync::Arc<std::sync::Mutex<ChildBindingMap>>);
 
 impl CarrierChildBindings {
+    /// Keep a lender's old root resolvable after its root task execs away.
+    /// The vfork borrower still crosses from that root, but it does not own
+    /// the lender's issued entry key. Fork-stock absence retires this row
+    /// after the last borrower leaves.
+    pub(crate) fn bind_retained_lender(&self, binding: GuestArchBinding) -> Result<(), TrapError> {
+        let mut children = self
+            .0
+            .lock()
+            .map_err(|_| boundary_error("child binding authority poisoned"))?;
+        let root = binding.context().root;
+        let record = (binding, None);
+        if children.get(&root).is_some_and(|old| *old != record) {
+            return Err(boundary_error(
+                "retained lender root already has another binding",
+            ));
+        }
+        children.insert(root, record);
+        Ok(())
+    }
+
     pub(crate) fn entry_task(
         &self,
         root: RootGpa,
