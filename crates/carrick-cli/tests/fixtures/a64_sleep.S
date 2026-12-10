@@ -1,7 +1,7 @@
 // Static AArch64 Linux sleep for the soft A64 CLI venue (#3631 L2b-2).
 // clock_nanosleep(CLOCK_MONOTONIC, 0, {0 s, 20 ms}, NULL) twice, then
 // exit_group(42 + the sleep's return): expected exit 42 after at least
-// 20 ms. A sleep that never parks is a carrier error; a refused one is
+// 40 ms (two 20 ms sleeps). A sleep that never parks is a carrier error; a refused one is
 // 42 plus its negative errno.
 .global _start
 .text
