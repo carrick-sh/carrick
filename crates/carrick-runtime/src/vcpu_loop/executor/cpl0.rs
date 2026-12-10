@@ -523,10 +523,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                         .map_err(|error| {
                             TrapError::Hypervisor(format!("host object write copy: {error}"))
                         })?;
-                    return Ok(Cpl0ForwardDecision::StdioWrite {
-                        fd: carrick_kernel::dispatch::Fd(stdio_fd),
-                        bytes,
-                    });
+                    return Ok(Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(
+                        dispatcher.forward_stdio_bytes(stdio_fd, &bytes),
+                    )));
                 }
                 if let Some(host_fd) = object.host_fd() {
                     let fd_arg = u64::try_from(host_fd.raw()).map_err(|_| {
@@ -716,9 +715,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     })?;
                 Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(0))
             }
-            Cpl0ForwardDecision::StdioWrite { fd, bytes } => Cpl0ForwardDecision::Immediate(
-                ForwardDisposition::Return(dispatcher.forward_stdio_bytes(fd.0, &bytes)),
-            ),
             // A memory-model or host-alias outcome edits the stopped CPU:
             // the seat applies it, or refuses it typed (x86 has neither yet).
             Cpl0ForwardDecision::Seat(forward) => {
@@ -738,8 +734,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
         };
         drop(dispatcher);
         match decision {
-            Cpl0ForwardDecision::HostFile { .. } | Cpl0ForwardDecision::StdioWrite { .. } => {
-                return Err(TrapError::Hypervisor("unsettled host crossing".into()));
+            Cpl0ForwardDecision::HostFile { .. } => {
+                return Err(TrapError::Hypervisor("unsettled host file record".into()));
             }
             Cpl0ForwardDecision::Seat(_) => {
                 return Err(TrapError::Hypervisor("unsettled seat forward".into()));
