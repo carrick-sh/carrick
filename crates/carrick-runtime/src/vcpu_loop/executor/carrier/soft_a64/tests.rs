@@ -700,8 +700,11 @@ fn soft_a64_native_root_reports_its_death_signal() {
 
     let elf = program_elf(
         &[
-            0xd280_0000, // movz x0, #0 (no clear_child_tid pointer)
-            0xd280_0c08, // movz x8, #96 (set_tid_address, admit the root)
+            0xd280_0140, // movz x0, #10 (SIGUSR1)
+            0xd280_0001, // movz x1, #0 (no replacement disposition)
+            0xd280_0002, // movz x2, #0 (no old disposition copyout)
+            0xd280_0103, // movz x3, #8 (kernel sigset size)
+            0xd280_10c8, // movz x8, #134 (rt_sigaction, enter the signal owner)
             0xd400_0001, // svc #0
             0xd280_1588, // movz x8, #172 (getpid)
             0xd400_0001, // svc #0
@@ -716,6 +719,9 @@ fn soft_a64_native_root_reports_its_death_signal() {
         &[],
     );
     let mut config = SoftSingleProcessConfig::new(&elf, "/self-sigkill");
+    let el1 = std::env::var_os("CARRICK_A64_ELF")
+        .map(|path| std::fs::read(path).expect("read the production EL1 image"));
+    config.el1_elf_override = el1.as_deref();
     config.max_syscalls = 128;
     let (run, _, terminal) =
         super::run_soft_a64_root_with_terminal(&config).expect("run self-killing soft A64 root");
