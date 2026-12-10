@@ -45,10 +45,47 @@ pub const NATIVE_EXEC_PORT: u16 = 0xda;
 /// return (#3030).
 pub const NATIVE_SPACE_RETIRED_PORT: u16 = 0xdb;
 
+/// What an exec's adoption does with the predecessor MM its caller owns
+/// (#3799). The ring's vfork loan table decides it, once, under the graph
+/// lock; the carrier's fork stock applies it and never derives it from its
+/// own loan records, which trail the table's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecPredecessorCustody {
+    /// No vfork borrower holds the predecessor: the commit replaces it and
+    /// its settlement releases it.
+    Replace,
+    /// A vfork borrower may still run on the predecessor: the commit leaves
+    /// it live and serviceable. Its last holder retires it through the
+    /// ordinary child retirement.
+    Retain,
+}
+
+impl ExecPredecessorCustody {
+    const REPLACE: u64 = 0;
+    const RETAIN: u64 = 1;
+
+    const fn raw(self) -> u64 {
+        match self {
+            Self::Replace => Self::REPLACE,
+            Self::Retain => Self::RETAIN,
+        }
+    }
+
+    const fn from_raw(raw: u64) -> Option<Self> {
+        match raw {
+            Self::REPLACE => Some(Self::Replace),
+            Self::RETAIN => Some(Self::Retain),
+            _ => None,
+        }
+    }
+}
+
 /// One synchronous, consuming native-exec adoption request. The carrier
 /// authenticates the manifest against the retained service identity and the
 /// stopped execution before changing physical ownership. A receipt is only
-/// selection; neither word is authority on its own.
+/// selection; neither word is authority on its own. Word 4 carries the
+/// ring's [`ExecPredecessorCustody`] decision; an unknown value is no
+/// request.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct NativeExecAdoption {
@@ -64,11 +101,17 @@ pub struct NativeExecAdoptionRequest<'a> {
     record: &'a mut NativeExecAdoption,
     receipt: carrick_core_abi::service::ExecAdoptionReceipt,
     manifest: KernelVa,
+    predecessor: ExecPredecessorCustody,
 }
 
 impl NativeExecAdoptionRequest<'_> {
     pub fn receipt(&self) -> carrick_core_abi::service::ExecAdoptionReceipt {
         self.receipt
+    }
+
+    /// The ring's decision for the caller's predecessor MM.
+    pub fn predecessor(&self) -> ExecPredecessorCustody {
+        self.predecessor
     }
 
     pub fn manifest(&self) -> KernelVa {
@@ -94,6 +137,7 @@ impl NativeExecAdoption {
     pub fn new(
         receipt: carrick_core_abi::service::ExecAdoptionReceipt,
         manifest: KernelVa,
+        predecessor: ExecPredecessorCustody,
     ) -> Option<Self> {
         (manifest.raw() != 0
             && manifest.raw().is_multiple_of(core::mem::align_of::<
@@ -105,7 +149,7 @@ impl NativeExecAdoption {
                 receipt.raw().get(),
                 manifest.raw(),
                 Self::PENDING,
-                0,
+                predecessor.raw(),
                 0,
                 0,
                 0,
@@ -117,6 +161,7 @@ impl NativeExecAdoption {
         if self.words[0] != Self::MAGIC || self.words[3] != Self::PENDING {
             return None;
         }
+        ExecPredecessorCustody::from_raw(self.words[4])?;
         let receipt = carrick_core_abi::service::ExecAdoptionReceipt::checked(NonZeroU64::new(
             self.words[1],
         )?)?;
@@ -125,10 +170,12 @@ impl NativeExecAdoption {
 
     pub fn claim(&mut self) -> Option<NativeExecAdoptionRequest<'_>> {
         let (receipt, manifest) = self.request()?;
+        let predecessor = ExecPredecessorCustody::from_raw(self.words[4])?;
         Some(NativeExecAdoptionRequest {
             record: self,
             receipt,
             manifest,
+            predecessor,
         })
     }
 
@@ -246,6 +293,13 @@ impl ExecCommitEffects {
     pub const LEADER_PROMOTED: Self = Self(1 << 4);
     /// Every exec obligation.
     pub const COMPLETE: Self = Self(0x1f);
+    /// Not an obligation: the caller was the last holder of the predecessor
+    /// MM its adoption retained for vfork borrowers (#3799), and its commit
+    /// closed and retired that space as an owned one. The carrier's
+    /// settlement returns the retained predecessor's fork stock. Decided by
+    /// the ring's loan table; a settlement of any other commit that carries
+    /// it is refused.
+    pub const PREDECESSOR_RETIRED: Self = Self(1 << 5);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -273,7 +327,7 @@ impl ExecCommitEffects {
 
     /// The word a settlement carried; `None` for a bit no obligation names.
     pub const fn from_bits(bits: u64) -> Option<Self> {
-        if bits & !Self::COMPLETE.0 == 0 {
+        if bits & !(Self::COMPLETE.0 | Self::PREDECESSOR_RETIRED.0) == 0 {
             Some(Self(bits))
         } else {
             None
@@ -2130,14 +2184,67 @@ mod tests {
             carrick_core_abi::service::ExecAdoptionReceipt::checked(NonZeroU64::new(17).unwrap())
                 .unwrap();
         let manifest = KernelVa::new(0x8000);
-        let mut request = NativeExecAdoption::new(receipt, manifest).unwrap();
+        let mut request =
+            NativeExecAdoption::new(receipt, manifest, ExecPredecessorCustody::Replace).unwrap();
         let claimed = request.claim().unwrap();
         assert_eq!(claimed.receipt(), receipt);
         assert_eq!(claimed.manifest(), manifest);
+        assert_eq!(claimed.predecessor(), ExecPredecessorCustody::Replace);
         claimed.accept();
         assert_eq!(request.take(receipt, manifest), Some(Ok(())));
         assert_eq!(request.take(receipt, manifest), None);
         assert_eq!(request.request(), None);
+    }
+
+    /// #3799: the ring's predecessor decision rides word 4 of the adoption
+    /// record, at a pinned offset and encoding. A word naming neither
+    /// decision is no request: the record stays pending and unclaimed.
+    #[test]
+    fn exec_adoption_carries_the_rings_predecessor_decision() {
+        let receipt =
+            carrick_core_abi::service::ExecAdoptionReceipt::checked(NonZeroU64::new(17).unwrap())
+                .unwrap();
+        let manifest = KernelVa::new(0x8000);
+        assert_eq!(core::mem::size_of::<NativeExecAdoption>(), 64);
+        assert_eq!(core::mem::align_of::<NativeExecAdoption>(), 64);
+        for (custody, raw) in [
+            (ExecPredecessorCustody::Replace, 0u64),
+            (ExecPredecessorCustody::Retain, 1u64),
+        ] {
+            let mut request = NativeExecAdoption::new(receipt, manifest, custody).unwrap();
+            assert_eq!(request.words[4], raw);
+            assert_eq!(request.words[5..], [0, 0, 0]);
+            assert_eq!(request.claim().unwrap().predecessor(), custody);
+        }
+        let mut forged =
+            NativeExecAdoption::new(receipt, manifest, ExecPredecessorCustody::Retain).unwrap();
+        forged.words[4] = 0x8000_0000_0000_0001;
+        let before = forged.words;
+        assert_eq!(forged.request(), None);
+        assert!(forged.claim().is_none());
+        assert_eq!(forged.words, before);
+    }
+
+    /// #3799: `PREDECESSOR_RETIRED` is bit 5 of the settlement's effects
+    /// word, outside the obligations `COMPLETE` names (still `0x1f`): a
+    /// settlement carries it or not without changing completeness, and no
+    /// higher bit is a settlement word.
+    #[test]
+    fn predecessor_retired_rides_the_effects_word_outside_the_obligations() {
+        assert_eq!(ExecCommitEffects::COMPLETE.bits(), 0x1f);
+        assert_eq!(ExecCommitEffects::PREDECESSOR_RETIRED.bits(), 0x20);
+        let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
+        assert_eq!(ExecCommitEffects::from_bits(0x3f), Some(retired));
+        assert!(retired.is_complete());
+        assert!(!ExecCommitEffects::COMPLETE.contains(ExecCommitEffects::PREDECESSOR_RETIRED));
+        assert!(!ExecCommitEffects::PREDECESSOR_RETIRED.is_complete());
+        assert_eq!(ExecCommitEffects::from_bits(0x40), None);
+        assert_eq!(ExecCommitEffects::from_bits(0x8000_0000_0000_0020), None);
+        let predecessor = ReservationMm::new(0x8000_0041_0000_4100).unwrap();
+        let successor = ReservationMm::new(0x8000_0051_0000_5100).unwrap();
+        let record = NativeExecSettlement::new(predecessor, successor, retired);
+        assert_eq!(record.words[4], 0x3f);
+        assert_eq!(record.request(), Some((predecessor, successor, retired)));
     }
 
     #[test]

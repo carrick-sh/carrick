@@ -33,6 +33,11 @@ fn borrower() -> GrantExecution {
     execution(42, 1, parent.context.mm.raw().get(), 0x1000)
 }
 
+/// The run root's MM.
+fn parent_mm() -> carrick_el1_abi::ReservationMm {
+    mm(parent().context.mm.raw().get())
+}
+
 /// A process on another MM.
 fn foreign() -> GrantExecution {
     execution(43, 2, 999, 0x9000)
@@ -427,54 +432,262 @@ fn a_lenders_reclaim_waits_for_its_borrowers_return() {
 }
 
 /// A sibling thread of the lender execs while the vfork child still runs
-/// on the lender's MM: the successor takes the lender's process custody,
-/// while the old MM stays intact and quarantined until the borrower leaves.
+/// on the lender's MM (#3860 review round 3, P0-1). The ring's loan table
+/// decided `Retain`: the successor takes the lender's process custody, and
+/// the old MM stays a live, serviceable stock child. It is never
+/// quarantined while its borrower runs on it, so the borrower's faults are
+/// served. Its last holder, the borrower, retires it through the ordinary
+/// child retirement, and the drain returns every row: the stock's child
+/// count and lifecycle stock come back to their baseline.
+///
+/// The stock applies the ring's decision and never makes it: a replacing
+/// form for an MM it still lends is refused, with the stock unchanged.
 #[test]
 fn a_lent_child_lender_execs_without_reclaiming_its_old_mm() {
+    use carrick_el1_abi::ExecPredecessorCustody::{Replace, Retain};
     let (mut stock, lender, borrower) = lender_stock();
+    let baseline_lifecycles = stock.lifecycle_stock().len();
     let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
     let owner = stock.child_owner(mm(LENDER_MM));
-    let exec = |stock: &mut ForkStock<UntaggedRoots>| {
+    let successor = 0x8000_0005_0000_0501;
+    let exec = |stock: &mut ForkStock<UntaggedRoots>, custody| {
         stock
             .replace_child_for_exec_with_tag(
                 lender,
-                admitted(0x5_0000_0501),
+                admitted(successor),
                 page(0xb0_0000),
                 (),
                 (),
+                custody,
             )
-            .map(|commit| assert!(matches!(commit, ExecCommit::Borrowed(_))))
             .map_err(|(error, ())| error)
     };
-    exec(&mut stock).unwrap();
+    // The refusal: the ring said no loan holds it, the stock still lends.
+    assert_eq!(
+        exec(&mut stock, Replace),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert_eq!(stock.child_owner(mm(LENDER_MM)), owner);
+    assert!(stock.child_owner(mm(successor)).is_none());
+    assert!(!stock.is_quarantined(mm(LENDER_MM)));
+    assert!(stock.is_lent_lender(mm(LENDER_MM)));
+
+    assert!(matches!(
+        exec(&mut stock, Retain),
+        Ok(ExecCommit::Borrowed(_))
+    ));
     assert_eq!(stock.child_owner(mm(LENDER_MM)), owner, "the lender stays");
-    assert!(stock.child_owner(mm(0x5_0000_0501)).is_some());
-    assert!(stock.is_quarantined(mm(LENDER_MM)));
+    assert!(stock.child_owner(mm(successor)).is_some());
+    assert!(
+        !stock.is_quarantined(mm(LENDER_MM)),
+        "a borrower still faults on the retained MM"
+    );
+    let cleared = RefCell::new(Vec::new());
+    assert_eq!(reclaim(&mut stock, |_| true, &cleared), 0);
+    assert!(stock.child_owner(mm(LENDER_MM)).is_some());
+
+    // The borrower leaves last: its record goes back, and its retirement
+    // of the MM it ran on is the ordinary child retirement.
     stock
         .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
         .unwrap();
+    retire(&mut stock, borrower).unwrap();
+    assert!(stock.is_quarantined(mm(LENDER_MM)));
+    assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
+    assert!(!stock.is_quarantined(mm(LENDER_MM)));
+    assert!(
+        stock.child_owner(mm(LENDER_MM)).is_none(),
+        "the old MM's stock came back"
+    );
+    assert!(stock.child_owner(mm(successor)).is_some());
+    assert_eq!(
+        stock.lifecycle_stock().len(),
+        baseline_lifecycles,
+        "the lent record is stock again; the lender's own moved to its successor"
+    );
+}
+
+/// #3860 review round 3, P0-2: the borrower returned its record before the
+/// lender's adoption arrived, so the stock's own loan records no longer
+/// lend the MM. The ring decided `Retain` when a loan still held it, and
+/// that form stays right: the stock retains without consulting its records.
+/// The ring's loan table then finds the exec's caller is the last holder,
+/// and its settlement carries `PREDECESSOR_RETIRED`: the stock quarantines
+/// the retained child and the next drain returns it.
+///
+/// A settlement without the effect changes nothing: the MM is its
+/// borrowers'.
+#[test]
+fn a_retained_predecessor_whose_borrower_already_left_returns_at_its_exec_settlement() {
+    use carrick_el1_abi::ExecCommitEffects;
+    use carrick_el1_abi::ExecPredecessorCustody::Retain;
+    let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    stock
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .unwrap();
+    assert!(!stock.is_lent_lender(mm(LENDER_MM)));
+    let successor = 0x8000_0005_0000_0511;
+    let ExecCommit::Borrowed(commit) = stock
+        .replace_child_for_exec_with_tag(
+            lender,
+            admitted(successor),
+            page(0xb0_0000),
+            (),
+            (),
+            Retain,
+        )
+        .map_err(|(error, ())| error)
+        .unwrap()
+    else {
+        panic!("a retained form owes no predecessor receipt");
+    };
+    assert_eq!(commit.lender(), mm(LENDER_MM));
+    assert_eq!(commit.successor(), mm(successor));
+    assert!(stock.child_owner(mm(LENDER_MM)).is_some());
+    assert!(!stock.is_quarantined(mm(LENDER_MM)));
+    let cleared = RefCell::new(Vec::new());
+    // Left to its holders: nothing is quarantined, nothing reclaimed.
+    stock
+        .settle_borrowed_exec(commit, ExecCommitEffects::COMPLETE)
+        .unwrap();
+    assert!(!stock.is_quarantined(mm(LENDER_MM)));
+    assert_eq!(reclaim(&mut stock, |_| true, &cleared), 0);
+    assert!(stock.child_owner(mm(LENDER_MM)).is_some());
+    // The last holder's settlement returns it.
+    stock.settle_borrowed_exec(commit, retired).unwrap();
+    assert!(stock.is_quarantined(mm(LENDER_MM)));
+    assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
+    assert!(stock.child_owner(mm(LENDER_MM)).is_none());
+    assert!(stock.child_owner(mm(successor)).is_some());
+    // A repeated settlement finds no child: refused.
+    let refusals = stock.counters().retire_refusals;
+    assert_eq!(
+        stock.settle_borrowed_exec(commit, retired),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert_eq!(stock.counters().retire_refusals, refusals + 1);
+}
+
+/// The stock verifies the ring's `PREDECESSOR_RETIRED` and never decides
+/// it. Each refusal leaves the stock unchanged: an MM its records still
+/// lend (a borrower runs on it), a retained boot root (never fork stock),
+/// and a borrowing child's own exec commit (its predecessor is its
+/// lender's live MM).
+#[test]
+fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchanged() {
+    use carrick_el1_abi::ExecCommitEffects;
+    use carrick_el1_abi::ExecPredecessorCustody::Retain;
+    let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
+    let stale = Err(ForkStockServiceError::StaleExecution);
+
+    // Still lent: the borrower holds its record and runs on the MM.
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let ExecCommit::Borrowed(commit) = stock
+        .replace_child_for_exec_with_tag(
+            lender,
+            admitted(0x8000_0005_0000_0521),
+            page(0xb0_0000),
+            (),
+            (),
+            Retain,
+        )
+        .map_err(|(error, ())| error)
+        .unwrap()
+    else {
+        panic!("a retained form owes no predecessor receipt");
+    };
+    let owner = stock.child_owner(mm(LENDER_MM));
+    assert_eq!(stock.settle_borrowed_exec(commit, retired), stale);
+    assert_eq!(stock.child_owner(mm(LENDER_MM)), owner);
+    assert!(!stock.is_quarantined(mm(LENDER_MM)));
+    assert_eq!(stock.lent_lifecycles(), 1);
+    stock
+        .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
+        .unwrap();
+
+    // A retained boot root holds no stock child.
+    let mut stock = self::stock(UntaggedRoots, 8, 2);
+    let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
+    let ExecCommit::Borrowed(commit) = stock
+        .replace_root_for_exec_with_tag(
+            parent(),
+            admitted(0x8000_0005_0000_0621),
+            page(0xc0_0000),
+            (),
+            (),
+            Retain,
+        )
+        .map_err(|(error, ())| error)
+        .unwrap()
+    else {
+        panic!("a retained form owes no predecessor receipt");
+    };
+    stock
+        .return_lent_lifecycle(grant.id, self::borrower(), child(), |_| true)
+        .unwrap();
+    assert_eq!(stock.settle_borrowed_exec(commit, retired), stale);
+    assert!(!stock.is_quarantined(parent_mm()));
+
+    // A borrowing child's exec commit: its predecessor is its lender's.
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let commit = stock
+        .replace_borrowed_for_exec_with_tag(
+            grant.id,
+            child(),
+            borrower,
+            admitted(0x8000_0005_0000_0531),
+            page(0xb0_0000),
+            (),
+            (),
+        )
+        .map_err(|(error, ())| error)
+        .unwrap();
+    let owner = stock.child_owner(mm(LENDER_MM));
+    assert_eq!(stock.settle_borrowed_exec(commit, retired), stale);
+    assert_eq!(
+        stock.child_owner(mm(LENDER_MM)),
+        owner,
+        "the lender's MM stays"
+    );
+    assert!(!stock.is_quarantined(mm(LENDER_MM)));
 }
 
 /// The same for a run root lender: its boot-built predecessor remains outside
-/// child stock while the fresh successor is admitted.
+/// child stock while the fresh successor is admitted. A replacing form for
+/// the lent root is refused, the stock unchanged.
 #[test]
 fn a_lent_root_lender_execs_without_reclaiming_its_old_mm() {
+    use carrick_el1_abi::ExecPredecessorCustody::{Replace, Retain};
     let mut stock = stock(UntaggedRoots, 8, 2);
     let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
-    let exec = |stock: &mut ForkStock<UntaggedRoots>| {
+    let successor = 0x8000_0005_0000_0601;
+    let exec = |stock: &mut ForkStock<UntaggedRoots>, custody| {
         stock
             .replace_root_for_exec_with_tag(
                 parent(),
-                admitted(0x5_0000_0601),
+                admitted(successor),
                 page(0xc0_0000),
                 (),
                 (),
+                custody,
             )
-            .map(|commit| assert!(matches!(commit, ExecCommit::Borrowed(_))))
             .map_err(|(error, ())| error)
     };
-    exec(&mut stock).unwrap();
-    assert!(stock.child_owner(mm(0x5_0000_0601)).is_some());
+    assert_eq!(
+        exec(&mut stock, Replace),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert!(stock.child_owner(mm(successor)).is_none());
+    assert_eq!(stock.lent_lifecycles(), 1);
+    assert!(matches!(
+        exec(&mut stock, Retain),
+        Ok(ExecCommit::Borrowed(_))
+    ));
+    assert!(stock.child_owner(mm(successor)).is_some());
     stock
         .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
         .unwrap();

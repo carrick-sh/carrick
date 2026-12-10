@@ -284,7 +284,14 @@ fn root_exec_enters_shared_stock_and_reclaims_without_child_capacity() {
         El1MmHandle::from_admitted_owner(CARRIER, successor_mm, NonZeroU64::new(9).unwrap())
     };
     let commit = stock
-        .replace_root_for_exec_with_tag(predecessor, successor, page(0x90_0000), (), ())
+        .replace_root_for_exec_with_tag(
+            predecessor,
+            successor,
+            page(0x90_0000),
+            (),
+            (),
+            carrick_el1_abi::ExecPredecessorCustody::Replace,
+        )
         .unwrap();
     let ExecCommit::Replaced(receipt) = commit else {
         unreachable!("a root without a lifecycle lender must be replaced");
