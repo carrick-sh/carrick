@@ -1263,6 +1263,14 @@ impl HvpatchRuntimeDirectory {
         result.map_err(RuntimeError::CarrierFailed)
     }
 
+    /// Whether carrier teardown has not begun on this directory (its
+    /// process join and vCPU pool teardown). Carrier-lifecycle witnesses
+    /// read it from a timer expiry.
+    #[cfg(test)]
+    pub(crate) fn accepts_work_for_tests(&self) -> bool {
+        matches!(*self.shutdown.lock(), RuntimeDirectoryShutdown::Open)
+    }
+
     pub(crate) fn notify_child_exit(
         &self,
         parent: carrick_kernel::kernel::TaskKey,

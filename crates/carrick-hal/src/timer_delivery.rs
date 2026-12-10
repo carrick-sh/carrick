@@ -82,6 +82,9 @@ pub fn fallback_posix_firing(
             carrick_signal_linux::publish_process_timer_signal(signum, Some(info));
         }
         kicker.kick_all();
+        // The host process is the guest process on this lane: it is live
+        // while this carrier's timer owner runs.
+        true
     };
     PosixFiring {
         cpu_now: posix_cpu_clock(armed.slot.clock_kind),

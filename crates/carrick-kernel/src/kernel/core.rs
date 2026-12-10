@@ -615,13 +615,18 @@ pub struct Kernel {
     /// the kernel's, not the host process's, so two carriers in one process
     /// can expose different counts (#3635).
     guest_cpus: AtomicUsize,
-    /// THIS carrier's POSIX timer table and the one interruptible timer
-    /// thread that fires every armed guest timer of the carrier (POSIX
-    /// timers and the per-process interval timers). Kernel state, not a
-    /// host-process static: two carriers in one process allocate their own
-    /// ids and cannot see, re-arm or delete each other's timers, and dropping
+    /// THIS carrier's one interruptible timer thread, which fires every
+    /// armed guest timer of the carrier (each process's POSIX timers and
+    /// interval timers). Kernel state, not a host-process static: dropping
     /// the kernel joins the thread (#3833).
-    posix_timers: carrick_hal::posix_timer::PosixTimerTable,
+    timer_owner: Arc<carrick_hal::timer_owner::TimerOwner>,
+    /// Each live Linux process's POSIX timer table, keyed by its exact
+    /// [`TaskKey`] incarnation. Linux timers belong to the process
+    /// (`timer_create(2)`): a fork child has none, and exec and exit delete
+    /// them ([`Kernel::retire_posix_timers`]). Two carriers, or two processes
+    /// of one carrier, allocate their own ids and cannot see, re-arm or
+    /// delete each other's timers.
+    posix_timers: Mutex<BTreeMap<TaskKey, Arc<carrick_hal::posix_timer::PosixTimerTable>>>,
     /// The VM-wide kernel keyring store (`keyrings(7)`).
     ///
     /// It belongs to the kernel, not to a `SyscallDispatcher` or a host-process
@@ -1438,25 +1443,94 @@ impl Kernel {
         }
     }
 
-    /// This carrier's POSIX timer table (`timer_create` and friends) and,
-    /// through [`carrick_hal::posix_timer::PosixTimerTable::owner`], its one
-    /// timer thread. Every ISA and backend serves guest timers from here.
-    pub(crate) fn posix_timers(&self) -> &carrick_hal::posix_timer::PosixTimerTable {
-        &self.posix_timers
+    /// This carrier's one timer thread. Every ISA and backend serves guest
+    /// timers through it.
+    pub(crate) fn timer_owner(&self) -> &carrick_hal::timer_owner::TimerOwner {
+        &self.timer_owner
+    }
+
+    /// Process `task`'s POSIX timer table (`timer_settime` and friends),
+    /// `None` when that process never created a timer or its timers were
+    /// deleted by exec or exit.
+    pub(crate) fn posix_timers(
+        &self,
+        task: TaskKey,
+    ) -> Option<Arc<carrick_hal::posix_timer::PosixTimerTable>> {
+        self.posix_timers.lock().get(&task).cloned()
+    }
+
+    /// Process `task`'s POSIX timer table for `timer_create`, created on
+    /// the carrier's timer owner on first use. `None` once `task` is no
+    /// longer a live incarnation, so an exited process cannot regrow a
+    /// table its exit already retired.
+    pub(crate) fn posix_timers_for_create(
+        &self,
+        task: TaskKey,
+    ) -> Option<Arc<carrick_hal::posix_timer::PosixTimerTable>> {
+        let mut tables = self.posix_timers.lock();
+        if let Some(table) = tables.get(&task) {
+            return Some(Arc::clone(table));
+        }
+        if !self.task_key_is_live(task) {
+            return None;
+        }
+        let table = Arc::new(carrick_hal::posix_timer::PosixTimerTable::on_owner(
+            &self.timer_owner,
+        ));
+        tables.insert(task, Arc::clone(&table));
+        Some(table)
+    }
+
+    /// Delete every POSIX timer of process `task` (Linux: `execve` and
+    /// process exit). Returns only after no driver of those timers can
+    /// deliver; when they were the carrier's last armed timers, its timer
+    /// thread has been joined. Must not be called with registry locks held:
+    /// it waits out an in-flight delivery, which posts a signal.
+    pub(crate) fn retire_posix_timers(&self, task: TaskKey) {
+        let retired = self.posix_timers.lock().remove(&task);
+        if let Some(table) = retired {
+            table.clear();
+        }
+    }
+
+    /// Test seam for a sibling crate's carrier-lifecycle witnesses: create
+    /// and arm one POSIX timer of live process `task` on this carrier's
+    /// production table and timer owner, delivering through `on_fire`
+    /// instead of a lane's signal publication. `None` for a retired process.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn arm_posix_timer_for_tests(
+        &self,
+        task: TaskKey,
+        spec: carrick_hal::TimerSpecNs,
+        on_fire: Box<dyn Fn() -> bool + Send>,
+    ) -> Option<i32> {
+        let timers = self.posix_timers_for_create(task)?;
+        let id = timers.create(1, carrick_abi::LINUX_SIGALRM);
+        timers.arm(id, spec, move |_| {
+            Some(carrick_hal::posix_timer::PosixFiring {
+                cpu_now: None,
+                on_fire,
+            })
+        })?;
+        Some(id)
     }
 
     /// A read-only snapshot of this carrier's guest-timer owner: how many
     /// timers are armed, whether its one timer thread is live, and whether
     /// carrier shutdown has closed it.
     pub fn guest_timer_census(&self) -> carrick_hal::timer_owner::TimerOwnerCensus {
-        self.posix_timers.owner().census()
+        self.timer_owner.census()
     }
 
     /// Carrier shutdown: delete every guest timer, refuse later arms and join
     /// the carrier's timer thread. Dropping the kernel does the same; this is
     /// for a carrier that stops while kernel references are still alive.
     pub fn shutdown_timers(&self) {
-        self.posix_timers.shutdown();
+        let tables = std::mem::take(&mut *self.posix_timers.lock());
+        for table in tables.into_values() {
+            table.clear();
+        }
+        self.timer_owner.shutdown();
     }
 
     /// [`Self::guest_cpu_count`] as its typed domain.
@@ -1773,7 +1847,8 @@ impl Kernel {
             pending_file_closes: Mutex::new(None),
             reservation_gate: ReservationGate::default(),
             guest_cpus: AtomicUsize::new(0),
-            posix_timers: carrick_hal::posix_timer::PosixTimerTable::new(),
+            timer_owner: Arc::new(carrick_hal::timer_owner::TimerOwner::new()),
+            posix_timers: Mutex::new(BTreeMap::new()),
             #[cfg(all(debug_assertions, feature = "schedule-hooks"))]
             schedule_hooks: super::schedule::Hooks::default(),
             keyrings: crate::keyring::KeyringService::new(),

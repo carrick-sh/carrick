@@ -1909,11 +1909,12 @@ fn shutdown_carrier_with_terminal(
         wait_observer,
         || {
             if let Some(runtime) = carrier.kernel_runtime() {
-                let drained = runtime.directory().shutdown_carrier_runtime();
                 // The carrier's guest timers die with it: delete them, refuse
-                // later arms and join the carrier's one timer thread (#3833).
+                // later arms and join the carrier's one timer thread (#3833)
+                // BEFORE the vCPU pool is torn down, so no expiry posts a
+                // signal or kicks a vCPU of a pool that is going away.
                 runtime.kernel().shutdown_timers();
-                drained
+                runtime.directory().shutdown_carrier_runtime()
             } else {
                 Ok(())
             }
@@ -3702,6 +3703,50 @@ pub(crate) mod tests {
             !kernel.guest_timer_census().shut_down,
             "a live carrier's timer owner accepts arms"
         );
+        // A guest timer that is firing continuously when the carrier stops:
+        // every expiry records whether carrier teardown (the process join and
+        // the vCPU pool teardown) had already begun.
+        let runtime = carrier.kernel_runtime().expect("kernel runtime");
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fired_into_teardown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (first_tx, first_rx) = std::sync::mpsc::channel::<()>();
+        let first_tx = std::sync::Mutex::new(Some(first_tx));
+        let on_fire = {
+            let directory = Arc::clone(runtime.directory());
+            let fired = Arc::clone(&fired);
+            let fired_into_teardown = Arc::clone(&fired_into_teardown);
+            move || {
+                if !directory.accepts_work_for_tests() {
+                    fired_into_teardown.fetch_add(1, Ordering::SeqCst);
+                }
+                fired.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = first_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(());
+                }
+                true
+            }
+        };
+        kernel
+            .arm_posix_timer_for_tests(
+                root.context().task().key(),
+                carrick_hal::TimerSpecNs {
+                    value: 1,
+                    interval: 1_000,
+                },
+                Box::new(on_fire),
+            )
+            .expect("armed on the live root process");
+        first_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the armed timer fires before shutdown");
+        assert_eq!(
+            kernel.guest_timer_census(),
+            carrick_hal::timer_owner::TimerOwnerCensus {
+                armed: 1,
+                thread_live: true,
+                shut_down: false,
+            }
+        );
 
         // The production drain, not an injected one. The abandoned lease's
         // failure stays visible in the result; the carrier still closes.
@@ -3720,6 +3765,18 @@ pub(crate) mod tests {
                 shut_down: true,
             },
             "carrier shutdown must close the carrier's timer owner"
+        );
+        let after = fired.load(Ordering::SeqCst);
+        assert_eq!(
+            fired_into_teardown.load(Ordering::SeqCst),
+            0,
+            "a guest timer fired after carrier teardown began ({after} expiries in all)"
+        );
+        std::thread::yield_now();
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            after,
+            "no expiry after shutdown returned"
         );
     }
 
