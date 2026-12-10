@@ -1830,7 +1830,7 @@ fn mounted_static_x86_shared_anonymous_objects_go_with_their_last_mapping() {
 /// #3176: address-space retirement releases a child-created shared window
 /// through the production lifecycle owner. 3,000 sequential children exceed
 /// the carrier's 2,048-slot budget if one slot leaks per child. Every child
-/// creates, faults and writes its own object; alternating children explicitly
+/// creates its own object; alternating children explicitly
 /// unmap it before exit. No later request from that child can flush placement
 /// bookkeeping. The root's two mappings remain live and every child window is
 /// reclaimed.
