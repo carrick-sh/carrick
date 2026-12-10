@@ -200,6 +200,20 @@ impl SleepRequest {
 }
 
 impl SyscallDispatcher {
+    /// Bind the carrier kernel's shared per-process
+    /// [`crate::kernel::carrier_process::ProcessTimerDelivery`] to this
+    /// dispatcher for `context`'s process, so interval and POSIX timers armed
+    /// through it fire from the carrier's `TimerOwner` onto `context.task()`
+    /// (#3833).
+    pub fn bind_process_timer_delivery(&self, context: &crate::kernel::KernelContext) {
+        *self.timer_delivery.write() = Some(std::sync::Arc::new(
+            crate::kernel::carrier_process::ProcessTimerDelivery::new(
+                context.kernel(),
+                context.task().key(),
+            ),
+        ));
+    }
+
     /// This process's limit for `resource`, from the TASK — the one authority
     /// `getrlimit`, `/proc/<pid>/limits` and every enforcement site share, so
     /// they cannot answer differently. A peer's `prlimit` is visible here

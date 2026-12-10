@@ -1554,6 +1554,10 @@ where
     let root_ctx = dispatcher
         .capture_one_task_context()
         .map_err(|e| format!("capture root KernelContext: {e}"))?;
+    // Bind the carrier kernel's shared per-process timer delivery to the soft
+    // root's dispatcher, so POSIX and interval timers armed through it fire
+    // from the carrier's one `TimerOwner` onto `root_ctx.task()` (#3833).
+    dispatcher.bind_process_timer_delivery(&root_ctx);
     // Publish the soft carrier's CPU count on ITS kernel before the guest
     // runs, so the root's affinity, /proc/cpuinfo, /sys/devices/system/cpu and
     // EL1's ZoneTables::carrier_cpu_count() all agree on one topology truth
@@ -2888,8 +2892,9 @@ mod tests {
 
     /// #3631 L2b-2 + #3833: the soft dispatcher's bridges are the same ones
     /// every product carrier hands its dispatchers (`KickerGuestTimers`), and
-    /// its POSIX timers live on its carrier kernel's `PosixTimerTable` /
-    /// `TimerOwner` through the production `SyscallDispatcher`.
+    /// its POSIX timers live on its carrier kernel's per-process
+    /// `PosixTimerTable` / `TimerOwner` through the production
+    /// `SyscallDispatcher`.
     #[test]
     fn soft_bridges_create_and_arm_a_posix_timer() {
         use carrick_kernel::compat::SyscallArgs;
@@ -2902,6 +2907,7 @@ mod tests {
         let ctx = dispatcher
             .capture_one_task_context()
             .expect("capture root KernelContext");
+        dispatcher.bind_process_timer_delivery(&ctx);
         let mut memory = LinearMemory::new(0x4000, vec![0; 0x100]);
         let reporter = CompatReporter::default();
         let mut far = [0u8; 32];
@@ -2980,6 +2986,457 @@ mod tests {
                 )
                 .expect("dispatch timer_delete"),
             DispatchOutcome::Returned { value: 0 }
+        );
+        assert_eq!(
+            ctx.kernel().guest_timer_census(),
+            carrick_hal::timer_owner::TimerOwnerCensus {
+                armed: 0,
+                thread_live: false,
+                shut_down: false,
+            },
+            "deleting the last soft timer joins the carrier's timer thread"
+        );
+    }
+
+    /// Minimal valid static AArch64 ELF (one executable page with a single NOP)
+    /// for booting a production soft A64 carrier via [`boot_soft_root`].
+    fn minimal_soft_aarch64_elf() -> Vec<u8> {
+        const ENTRY_VA: u64 = 0x0040_0000;
+        const A64_NOP: u32 = 0xd503_201f;
+        let mut elf = vec![0u8; 0x2000];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf[24..32].copy_from_slice(&ENTRY_VA.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let ph = 64usize;
+        elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes()); // p_offset
+        elf[ph + 16..ph + 24].copy_from_slice(&ENTRY_VA.to_le_bytes()); // p_vaddr
+        elf[ph + 24..ph + 32].copy_from_slice(&ENTRY_VA.to_le_bytes()); // p_paddr
+        elf[ph + 32..ph + 40].copy_from_slice(&0x1000u64.to_le_bytes()); // p_filesz
+        elf[ph + 40..ph + 48].copy_from_slice(&0x1000u64.to_le_bytes()); // p_memsz
+        elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+        elf[0x1000..0x1004].copy_from_slice(&A64_NOP.to_le_bytes());
+        elf
+    }
+
+    struct BootOnlySoftExecutor;
+
+    impl carrick_softcpu_aarch64::dispatch::ExecuteBlock for BootOnlySoftExecutor {
+        type Error = String;
+        type Code = ();
+
+        fn prepare(
+            &mut self,
+            _block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn execute(
+            &mut self,
+            _block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+            _code: &(),
+            _cpu: &mut carrick_softcpu_aarch64::state::CpuState,
+        ) -> Result<usize, Self::Error> {
+            Err("BootOnlySoftExecutor does not execute guest blocks".to_owned())
+        }
+    }
+
+    impl SpawnExecutor for BootOnlySoftExecutor {
+        type Spawner = ();
+
+        fn spawner(&self) -> Self::Spawner {}
+
+        fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+            Ok(Self)
+        }
+    }
+
+    /// #3833: the production soft A64 carrier (`boot_soft_root` ->
+    /// `SoftSeatCarrier`) binds the shared per-process `ProcessTimerDelivery`
+    /// onto its carrier `Kernel`'s `PosixTimerTable` / `TimerOwner`:
+    ///
+    /// - a POSIX timer armed through the booted dispatcher actually FIRES from
+    ///   the carrier's `TimerOwner` thread, wakes the root task, and delivers
+    ///   `SIGALRM` with the exact `SI_TIMER` `si_timerid` and high-bit 64-bit
+    ///   `si_value` through `rt_sigtimedwait`;
+    /// - a second live soft carrier/process using `soft_bridges()` gets its own
+    ///   per-process timer table starting at id 1, is refused (`EINVAL`) on the
+    ///   root's timers, and delivers its own expiry only to itself;
+    /// - retiring `SoftSeatCarrier` shuts down the carrier's `TimerOwner` and
+    ///   joins its thread even when an external `Arc<Kernel>` clone outlives
+    ///   the carrier.
+    #[test]
+    fn soft_a64_carrier_posix_timer_fires_on_per_process_table() {
+        use carrick_kernel::compat::SyscallArgs;
+        use carrick_kernel::dispatch::LinearMemory;
+        use carrick_kernel::kernel::objects::TaskWakeEnrollment;
+
+        let _guard = SOFT_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elf = minimal_soft_aarch64_elf();
+        let config = SoftSingleProcessConfig::new(&elf, "/soft-timer-witness");
+        let mut carrier = boot_soft_root(
+            &config,
+            BootOnlySoftExecutor,
+            SoftRootTaskState::PublishedByPool,
+        )
+        .expect("boot soft root")
+        .into_carrier();
+
+        let kernel_probe = {
+            let SoftRootView {
+                context,
+                dispatcher,
+                kernel,
+                ..
+            } = carrier.root_view().expect("booted soft root view");
+            let mut dispatcher = dispatcher.lock().expect("lock soft dispatcher");
+            let mut memory = LinearMemory::new(0x4000, vec![0; 0x300]);
+            let reporter = CompatReporter::default();
+
+            // Write a sigevent (SIGEV_SIGNAL = 0, SIGALRM, asymmetric high-bit si_value)
+            // so truncation or sign-extension of the 64-bit payload fails loudly.
+            let expected_si_value: i64 = i64::MIN + 0x5a5a_0001;
+            let mut sigev = [0u8; 16];
+            sigev[0..8].copy_from_slice(&expected_si_value.to_le_bytes());
+            sigev[8..12].copy_from_slice(&carrick_abi::LINUX_SIGALRM.to_le_bytes());
+            sigev[12..16].copy_from_slice(&0_i32.to_le_bytes());
+            memory.write_bytes(0x4000, &sigev).expect("write sigevent");
+
+            // Create timer 1 on the soft root process.
+            assert_eq!(
+                dispatcher
+                    .dispatch(
+                        context,
+                        SyscallRequest::new(
+                            carrick_abi::syscall::nr::TIMER_CREATE.raw(),
+                            SyscallArgs::from([
+                                carrick_abi::LINUX_CLOCK_MONOTONIC,
+                                0x4000,
+                                0x4020,
+                                0,
+                                0,
+                                0,
+                            ]),
+                        ),
+                        &mut memory,
+                        &reporter,
+                    )
+                    .expect("dispatch timer_create"),
+                DispatchOutcome::Returned { value: 0 }
+            );
+            let root_id = u64::from(u32::from_le_bytes(
+                memory
+                    .read_bytes(0x4020, 4)
+                    .expect("read root timer id")
+                    .try_into()
+                    .expect("4-byte id"),
+            ));
+            assert_eq!(root_id, 1, "soft root allocates from its own first id");
+
+            // Subscribe to the task's wake before arming so wakeup is event-driven.
+            let wake_gen = context.task().wake_generation();
+            let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+            let wake_tx = std::sync::Mutex::new(Some(wake_tx));
+            let wake_enrollment = context.task().subscribe_wake(
+                wake_gen,
+                Arc::new(move |_| {
+                    if let Some(tx) = wake_tx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        let _ = tx.send(());
+                    }
+                }),
+            );
+
+            // Arm a 1 ms one-shot timer.
+            let mut short_spec = [0u8; 32];
+            short_spec[24..32].copy_from_slice(&1_000_000_i64.to_le_bytes());
+            memory
+                .write_bytes(0x4040, &short_spec)
+                .expect("write short itimerspec");
+            assert_eq!(
+                dispatcher
+                    .dispatch(
+                        context,
+                        SyscallRequest::new(
+                            carrick_abi::syscall::nr::TIMER_SETTIME.raw(),
+                            SyscallArgs::from([root_id, 0, 0x4040, 0, 0, 0]),
+                        ),
+                        &mut memory,
+                        &reporter,
+                    )
+                    .expect("dispatch timer_settime"),
+                DispatchOutcome::Returned { value: 0 }
+            );
+
+            // Wait for the carrier's TimerOwner thread to fire and wake the root task.
+            match wake_enrollment {
+                TaskWakeEnrollment::Ready(_) => {}
+                TaskWakeEnrollment::Subscribed(_sub) => {
+                    wake_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("soft carrier POSIX timer must fire and wake the root task");
+                }
+            }
+
+            // Consume the delivered signal + SI_TIMER payload via production rt_sigtimedwait.
+            let alrm_mask = 1u64 << (carrick_abi::LINUX_SIGALRM - 1);
+            memory
+                .write_bytes(0x4080, &alrm_mask.to_le_bytes())
+                .expect("write sigset");
+            memory
+                .write_bytes(0x4090, &[0u8; 16])
+                .expect("write zero timespec");
+            memory
+                .write_bytes(0x4100, &[0xa5u8; 128])
+                .expect("poison siginfo_t");
+            assert_eq!(
+                dispatcher
+                    .dispatch(
+                        context,
+                        SyscallRequest::new(
+                            carrick_abi::syscall::nr::RT_SIGTIMEDWAIT.raw(),
+                            SyscallArgs::from([0x4080, 0x4100, 0x4090, 8, 0, 0]),
+                        ),
+                        &mut memory,
+                        &reporter,
+                    )
+                    .expect("dispatch rt_sigtimedwait"),
+                DispatchOutcome::Returned {
+                    value: i64::from(carrick_abi::LINUX_SIGALRM),
+                }
+            );
+            let siginfo = memory.read_bytes(0x4100, 32).expect("read siginfo_t");
+            let si_signo = i32::from_le_bytes(siginfo[0..4].try_into().expect("si_signo"));
+            let si_code = i32::from_le_bytes(siginfo[8..12].try_into().expect("si_code"));
+            let si_timerid = i32::from_le_bytes(siginfo[16..20].try_into().expect("si_timerid"));
+            let si_value = i64::from_le_bytes(siginfo[24..32].try_into().expect("si_value"));
+            assert_eq!(si_signo, carrick_abi::LINUX_SIGALRM);
+            assert_eq!(si_code, carrick_abi::LINUX_SI_TIMER);
+            assert_eq!(si_timerid, 1);
+            assert_eq!(si_value, expected_si_value);
+
+            // Second live soft carrier/process in the same host process uses
+            // its own per-process PosixTimerTable + TimerOwner and cannot see
+            // or receive the first carrier's timers.
+            assert_eq!(
+                dispatcher
+                    .dispatch(
+                        context,
+                        SyscallRequest::new(
+                            carrick_abi::syscall::nr::TIMER_CREATE.raw(),
+                            SyscallArgs::from([
+                                carrick_abi::LINUX_CLOCK_MONOTONIC,
+                                0,
+                                0x4020,
+                                0,
+                                0,
+                                0,
+                            ]),
+                        ),
+                        &mut memory,
+                        &reporter,
+                    )
+                    .expect("dispatch root second timer_create"),
+                DispatchOutcome::Returned { value: 0 }
+            );
+            let root_second = u64::from(u32::from_le_bytes(
+                memory
+                    .read_bytes(0x4020, 4)
+                    .expect("read root second timer id")
+                    .try_into()
+                    .expect("4-byte id"),
+            ));
+            assert_eq!(root_second, 2);
+
+            let mut peer = SyscallDispatcher::with_bridges(soft_bridges());
+            let peer_ctx = peer
+                .capture_one_task_context()
+                .expect("capture peer KernelContext");
+            peer.bind_process_timer_delivery(&peer_ctx);
+            assert_eq!(
+                peer.dispatch(
+                    &peer_ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::TIMER_CREATE.raw(),
+                        SyscallArgs::from(
+                            [carrick_abi::LINUX_CLOCK_MONOTONIC, 0, 0x4020, 0, 0, 0,]
+                        ),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("dispatch peer timer_create"),
+                DispatchOutcome::Returned { value: 0 }
+            );
+            let peer_first = u64::from(u32::from_le_bytes(
+                memory
+                    .read_bytes(0x4020, 4)
+                    .expect("read peer timer id")
+                    .try_into()
+                    .expect("4-byte id"),
+            ));
+            assert_eq!(peer_first, 1, "peer allocates from its own first id");
+            assert_eq!(
+                peer.dispatch(
+                    &peer_ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::TIMER_GETTIME.raw(),
+                        SyscallArgs::from([root_second, 0x4040, 0, 0, 0, 0]),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("dispatch peer timer_gettime on root timer"),
+                DispatchOutcome::Errno {
+                    errno: carrick_abi::LINUX_EINVAL,
+                },
+                "peer must not read root's POSIX timer"
+            );
+            // Fire peer's timer and verify it lands only on peer, never on root.
+            let peer_wake_gen = peer_ctx.task().wake_generation();
+            let (peer_tx, peer_rx) = std::sync::mpsc::channel::<()>();
+            let peer_tx = std::sync::Mutex::new(Some(peer_tx));
+            let peer_wake = peer_ctx.task().subscribe_wake(
+                peer_wake_gen,
+                Arc::new(move |_| {
+                    if let Some(tx) = peer_tx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        let _ = tx.send(());
+                    }
+                }),
+            );
+            assert_eq!(
+                peer.dispatch(
+                    &peer_ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::TIMER_SETTIME.raw(),
+                        SyscallArgs::from([peer_first, 0, 0x4040, 0, 0, 0]),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("arm peer short timer"),
+                DispatchOutcome::Returned { value: 0 }
+            );
+            match peer_wake {
+                TaskWakeEnrollment::Ready(_) => {}
+                TaskWakeEnrollment::Subscribed(_sub) => {
+                    peer_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("peer soft timer must fire and wake peer");
+                }
+            }
+            assert_eq!(
+                peer.dispatch(
+                    &peer_ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::RT_SIGTIMEDWAIT.raw(),
+                        SyscallArgs::from([0x4080, 0x4100, 0x4090, 8, 0, 0]),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("consume peer signal"),
+                DispatchOutcome::Returned {
+                    value: i64::from(carrick_abi::LINUX_SIGALRM),
+                }
+            );
+            assert_eq!(
+                dispatcher
+                    .dispatch(
+                        context,
+                        SyscallRequest::new(
+                            carrick_abi::syscall::nr::RT_SIGTIMEDWAIT.raw(),
+                            SyscallArgs::from([0x4080, 0x4100, 0x4090, 8, 0, 0]),
+                        ),
+                        &mut memory,
+                        &reporter,
+                    )
+                    .expect("root must have no leaked signal from peer"),
+                DispatchOutcome::Errno {
+                    errno: carrick_abi::LINUX_EAGAIN,
+                }
+            );
+            assert_eq!(
+                peer.dispatch(
+                    &peer_ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::TIMER_DELETE.raw(),
+                        SyscallArgs::from([peer_first, 0, 0, 0, 0, 0]),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("delete peer timer"),
+                DispatchOutcome::Returned { value: 0 }
+            );
+
+            // Arm a far periodic timer on the root process and hold an Arc<Kernel>
+            // across SoftSeatCarrier::retire to prove teardown closes TimerOwner.
+            let mut periodic = [0u8; 32];
+            periodic[8..16].copy_from_slice(&1_000_000_i64.to_le_bytes()); // it_interval = 1 ms
+            periodic[16..24].copy_from_slice(&3600_i64.to_le_bytes()); // it_value = 1 hour
+            memory
+                .write_bytes(0x4040, &periodic)
+                .expect("write periodic itimerspec");
+            assert_eq!(
+                dispatcher
+                    .dispatch(
+                        context,
+                        SyscallRequest::new(
+                            carrick_abi::syscall::nr::TIMER_SETTIME.raw(),
+                            SyscallArgs::from([root_second, 0, 0x4040, 0, 0, 0]),
+                        ),
+                        &mut memory,
+                        &reporter,
+                    )
+                    .expect("arm periodic timer before carrier retire"),
+                DispatchOutcome::Returned { value: 0 }
+            );
+            assert_eq!(
+                kernel.guest_timer_census(),
+                carrick_hal::timer_owner::TimerOwnerCensus {
+                    armed: 1,
+                    thread_live: true,
+                    shut_down: false,
+                }
+            );
+            Arc::clone(kernel)
+        };
+
+        let engine = carrier.retire().expect("retire soft carrier");
+        let after_retire = kernel_probe.guest_timer_census();
+        // Drop the extra Kernel clone before the engine unmaps the EL1 region
+        // (even if the assertion below fails).
+        drop(kernel_probe);
+        drop(engine);
+        assert_eq!(
+            after_retire,
+            carrick_hal::timer_owner::TimerOwnerCensus {
+                armed: 0,
+                thread_live: false,
+                shut_down: true,
+            },
+            "SoftSeatCarrier::retire must close the carrier kernel's TimerOwner"
         );
     }
 
