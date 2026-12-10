@@ -245,9 +245,7 @@ fn native_direct_branch(raw: &Instruction, kind: CflowKind) -> Option<NativeBran
         CflowKind::DirectJump { target } if is_canonical_va(target) => {
             Some(NativeBranch::Jump { target })
         }
-        CflowKind::DirectCall { target, return_va }
-            if raw.code() == Code::Call_rel32_64 && is_canonical_va(target) =>
-        {
+        CflowKind::DirectCall { target, return_va } if is_canonical_va(target) => {
             Some(NativeBranch::Call { target, return_va })
         }
         CflowKind::ConditionalBranch {
