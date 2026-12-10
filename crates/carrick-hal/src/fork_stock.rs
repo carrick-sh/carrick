@@ -1126,9 +1126,11 @@ pub struct BorrowedExecCommit<T> {
     lender: ReservationMm,
     successor: ReservationMm,
     successor_tag: T,
-    /// The predecessor is a stock child its own exec retained
-    /// ([`ExecPredecessorForm::RetainedChild`]), not a lender's MM a
-    /// borrowing child left: only this form's settlement may retire it.
+    /// The predecessor is a stock child (never the boot-built root MM), either
+    /// retained by its own lender exec ([`ExecPredecessorForm::RetainedChild`])
+    /// or borrowed from a stock child ([`ExecPredecessorForm::Borrowed`]):
+    /// only a stock child's settlement may retire it with
+    /// [`carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED`].
     retained_child: bool,
 }
 
@@ -3092,13 +3094,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// Without [`carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED`]
     /// the predecessor stays with its holders and nothing changes. With it,
     /// the ring's loan table decided that the exec's caller was the last
-    /// holder of the stock child its adoption retained, and the caller has
+    /// holder of the stock child (a lender whose borrowers already left, or a
+    /// borrower inheriting an orphaned lender's MM, #3861), and the caller has
     /// left it: the child is quarantined exactly as
     /// [`Self::retire_child`] quarantines an exited child's, and the next
     /// drain returns its stock. The stock verifies and never decides: the
-    /// effect is refused, with nothing changed, for a commit that retained
-    /// no stock child (a borrowing child's exec, a retained boot root), for
-    /// an MM its own records still lend, and for one already quarantined.
+    /// effect is refused, with nothing changed, for a commit whose predecessor
+    /// is not a stock child (a retained or borrowed boot root), for an MM its
+    /// own records still lend, and for one already quarantined.
     pub fn settle_borrowed_exec(
         &mut self,
         commit: BorrowedExecCommit<T::Tag>,

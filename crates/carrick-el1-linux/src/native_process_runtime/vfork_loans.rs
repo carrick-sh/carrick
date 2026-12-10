@@ -36,12 +36,13 @@
 //!
 //! - `lend_on`: `Owned -> Lent`, `Lent(n) -> Lent(n+1)`, and for a nested
 //!   vfork `Orphaned(n) -> Orphaned(n+1)`.
-//! - `depart_on` by a borrower (its exit): `Lent(n) -> Lent(n-1)` or
-//!   `Lent(1) -> Owned` (`Return`); `Orphaned(n) -> Orphaned(n-1)`
-//!   (`Return`); `Orphaned(1) -> retired` (`Inherit`: it retires the MM).
-//! - `end` with `ExecCommit` (a borrower's exec commit): the same holder
-//!   counts as its exit; it retires nothing (#3861 tracks the orphaned MM a
-//!   last borrower leaves this way).
+//! - `depart_on` by a borrower (its exit or its exec commit, #3861):
+//!   `Lent(n) -> Lent(n-1)` or `Lent(1) -> Owned` (`Return`);
+//!   `Orphaned(n) -> Orphaned(n-1)` (`Return`); `Orphaned(1) -> retired`
+//!   (`Inherit`: it retires the MM, via `retire_mm` at exit or
+//!   `PREDECESSOR_RETIRED` at exec settlement).
+//! - `end` (at exit notification or `release_vfork_parent`): removes the
+//!   loan row and wakes the lender.
 //! - `depart_on` by the owner (its exit) and `leave_for_exec` (its exec
 //!   commit) are the same transition: `Owned -> retired` (`Retire`: the
 //!   leaver retires it) or `Lent(n) -> Orphaned(n)` (`Orphan`: it only
@@ -378,13 +379,16 @@ impl VforkLoans {
     pub(super) fn end(&mut self, borrower: TaskKey, end: LoanEnd) -> Option<LoanEndVerdict> {
         let loan = self.by_borrower.remove(&borrower)?;
         let tenancy = self.tenancy_of(loan.mm_owner);
-        // An orphaned MM whose last holder left by its exec commit has no
-        // holder left to inherit it: the mark goes with the loan.
-        let took_orphan_mark = if end == LoanEnd::ExecCommit && tenancy == MmTenancy::Owned {
-            self.orphaned.remove(&loan.mm_owner)
-        } else {
-            None
-        };
+        // An orphaned MM whose last holder left by its exec commit without
+        // prior `depart_on` (unit callers) drops the mark with the loan; in
+        // production `depart_on` already decided inheritance under the graph
+        // lock.
+        let took_orphan_mark =
+            if !loan.departed && end == LoanEnd::ExecCommit && tenancy == MmTenancy::Owned {
+                self.orphaned.remove(&loan.mm_owner)
+            } else {
+                None
+            };
         Some(LoanEndVerdict {
             borrower,
             loan,

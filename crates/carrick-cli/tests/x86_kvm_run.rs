@@ -3743,10 +3743,12 @@ fn mounted_static_x86_vfork_child_exit_races_its_lenders_exec() {
     vfork_lender_execs_matches_native(&["-DRACE"], "vfork-lender-execs-race", 1500);
 }
 
-/// The same race with the child leaving by its own exec commit.
+/// The same race with the child leaving by its own exec commit (#3861: 200
+/// rounds exceeds the ~56-round stock cliff where an unreclaimed orphaned MM
+/// left by the last borrower's exec exhausts exec tables with ENOMEM).
 #[test]
 fn mounted_static_x86_vfork_child_exec_races_its_lenders_exec() {
-    vfork_lender_execs_matches_native(&["-DRACE_EXEC"], "vfork-lender-execs-race-exec", 60);
+    vfork_lender_execs_matches_native(&["-DRACE_EXEC"], "vfork-lender-execs-race-exec", 200);
 }
 
 /// #3759: `exit_group` beside four threads mid host-file `pread` into fresh

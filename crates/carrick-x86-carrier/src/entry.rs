@@ -679,25 +679,27 @@ impl carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords for InitialWords
                     && carrick_sched_core::SlotId::from_index(cpu)
                         .is_some_and(|slot| zone.installed_space(slot) == context.mm.raw().get())
             });
-            if peer_live {
-                if carrick_el1::isa::x86::interrupt::rendezvous_root(context.root.address().raw())
+            // Always drain this CPU's own TLB for the edited span before any
+            // peer rendezvous: `rendezvous_context` skips a local reload when
+            // no peer is currently marked active in the shootdown table, even
+            // when `peer_live` saw a peer in `zone.installed_space` (#3799).
+            let range = UserRange::checked(UserVa::new(_va), GuestLen::new(_len))
+                .unwrap_or_else(|| carrick_el1::isa::x86::fatal_entry_binding());
+            let mut backend = carrick_el1::isa::x86::X86Backend;
+            let ticket = backend
+                .request_invalidation(context, range)
+                .unwrap_or_else(|_| carrick_el1::isa::x86::fatal_entry_binding());
+            let receipt = backend
+                .ack_drain(ticket)
+                .unwrap_or_else(|_| carrick_el1::isa::x86::fatal_entry_binding());
+            if receipt.context() != context {
+                carrick_el1::isa::x86::fatal_entry_binding();
+            }
+            if peer_live
+                && carrick_el1::isa::x86::interrupt::rendezvous_root(context.root.address().raw())
                     .is_err()
-                {
-                    carrick_el1::isa::x86::fatal_entry_binding();
-                }
-            } else {
-                let range = UserRange::checked(UserVa::new(_va), GuestLen::new(_len))
-                    .unwrap_or_else(|| carrick_el1::isa::x86::fatal_entry_binding());
-                let mut backend = carrick_el1::isa::x86::X86Backend;
-                let ticket = backend
-                    .request_invalidation(context, range)
-                    .unwrap_or_else(|_| carrick_el1::isa::x86::fatal_entry_binding());
-                let receipt = backend
-                    .ack_drain(ticket)
-                    .unwrap_or_else(|_| carrick_el1::isa::x86::fatal_entry_binding());
-                if receipt.context() != context {
-                    carrick_el1::isa::x86::fatal_entry_binding();
-                }
+            {
+                carrick_el1::isa::x86::fatal_entry_binding();
             }
             return;
         }

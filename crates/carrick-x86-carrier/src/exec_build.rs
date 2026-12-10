@@ -29,7 +29,9 @@ impl CopyWindow<'_> {
         destination: Option<FrameGpa>,
         effect: impl FnOnce(u64, u64) -> R,
     ) -> Result<R, WindowRefused> {
-        match with_copy_window_frames(self.words, self.root, source, destination, effect) {
+        match carrick_el1::cow::with_x86_copy_window_lock(|| {
+            with_copy_window_frames(self.words, self.root, source, destination, effect)
+        }) {
             Ok(result) => Ok(result),
             Err(DescriptorOutcome::Refused(_)) => Err(WindowRefused),
             // A leaf the window could not restore names a frame no owner

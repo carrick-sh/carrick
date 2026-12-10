@@ -1652,3 +1652,124 @@ fn resumed_raw_exit_runs_no_pending_signal_handler_aarch64() {
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
     );
 }
+
+/// #3799: if a sibling closes the thread group (e.g. `begin_closing(Exec)` or
+/// `Exit`) after a vfork parent samples `channel.generation` or before it
+/// reaches `park_continuation`, `park_continuation` MUST interrupt the
+/// `PendingChildContinuation::Vfork` park before enqueueing on the wait queue
+/// (otherwise `begin_closing`'s channel wake already ran and the thread would
+/// deadlock forever, stalling the sibling's exec/exit drain).
+#[cfg(test)]
+fn a_closing_group_interrupts_vfork_park_before_enqueue<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+    super::HostArmSignalMachine:
+        crate::signal_delivery::SignalMachine<C, Backend = super::HostArmBackend>,
+{
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let (sibling_task, _sibling_control, sibling_slot, _sibling_record) =
+        spawn_born_sibling(fixture, make_words);
+    assert_eq!(fixture.page.live(), 2);
+
+    // Register a live vfork loan owned by the process so `vfork_wait_for`
+    // attempts to park in `park_continuation`.
+    let child_pid = 4242u32;
+    let child_key = carrick_core::TaskKey {
+        id: carrick_personality_linux::identity::task_id_from_linux_pid(child_pid as i32).unwrap(),
+        serial: carrick_core::TaskSerial::from_raw_u64(1).unwrap(),
+    };
+    let lender_mm = carrick_el1_abi::ReservationMm::new(fixture.address.mm.raw().get()).unwrap();
+    {
+        let mut graph = fixture.runtime.graph.lock();
+        let lender_key = graph.root_key;
+        graph
+            .vfork_loans
+            .lend_on(lender_key, lender_mm, child_key)
+            .unwrap();
+    }
+
+    // Leader initiates thread-group close before the ring-born worker thread
+    // calls `vfork_wait_for`, so `begin_closing`'s channel wake has already
+    // fired.
+    let saved_leader = make_words(fixture.address);
+    let mut leader_service = fixture.service();
+    let mut leader_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &saved_leader,
+            &mut leader_service,
+        )
+        .unwrap();
+    let _ = leader_entry
+        .begin_closing(super::PendingCloseOperation::Exit {
+            status: LinuxWaitStatus::exited(0),
+            entry: super::OwnerEntry::Syscall,
+        })
+        .unwrap();
+    drop(leader_entry);
+
+    // The vforking worker thread enters `vfork_wait_for` after `begin_closing`
+    // has already bumped the channel generation: it must see
+    // `terminal_user_return_owed()` in `park_continuation` and return
+    // `Returned` instead of parking in `Transferred`, then retire immediately
+    // at `resume_terminal_user_return()`.
+    let saved_worker = make_words(fixture.address);
+    let mut worker_service = fixture.service();
+    let mut worker_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling_slot,
+            },
+            sibling_task,
+            fixture.address,
+            &saved_worker,
+            &mut worker_service,
+        )
+        .unwrap();
+    assert!(worker_entry.terminal_user_return_owed());
+    let outcome = worker_entry.vfork_wait_for(child_key, child_pid).unwrap();
+    assert!(
+        matches!(outcome, LifecycleOutcome::Returned { .. }),
+        "a closing thread group must interrupt vfork park instead of parking forever"
+    );
+    assert!(
+        worker_entry.resume_terminal_user_return().is_some(),
+        "interrupted vfork worker must retire before returning to user mode"
+    );
+    assert_eq!(
+        fixture.page.live(),
+        0,
+        "both the closing leader and the interrupted vfork worker have retired"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_closing_group_interrupts_vfork_park_before_enqueue_x86() {
+    a_closing_group_interrupts_vfork_park_before_enqueue::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
+
+#[cfg(test)]
+#[test]
+fn a_closing_group_interrupts_vfork_park_before_enqueue_aarch64() {
+    a_closing_group_interrupts_vfork_park_before_enqueue::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_syscall_words);
+}

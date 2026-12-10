@@ -2710,15 +2710,28 @@ fn service_native_exec_settle(
         // ring's verdict for a retained predecessor (#3799) is applied by
         // the shared stock: its last holder's settlement returns it.
         drop(borrowed);
-        if let Some(commit) = spent
-            && custody
-                .fork_stock
-                .lock()
-                .owner
-                .settle_borrowed_exec(commit, effects)
-                .is_err()
-        {
-            return denied;
+        if let Some(commit) = spent {
+            let mut stock = custody.fork_stock.lock();
+            if stock.owner.settle_borrowed_exec(commit, effects).is_err() {
+                return denied;
+            }
+            // The settlement just quarantined a retained predecessor. The
+            // ring's retired-space drain ran before this crossing, so drain
+            // here on the successor's active MM just as x86 does (#3799).
+            if effects.contains(carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED)
+                && let Some(active) =
+                    carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
+            {
+                let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+                let _ = reclaim_fork_stock(
+                    custody,
+                    &mut stock,
+                    &mut ledger,
+                    region,
+                    zone,
+                    active.into(),
+                );
+            }
         }
         return [METADATA_GRANT_SUCCESS, 0, 0, 0];
     };

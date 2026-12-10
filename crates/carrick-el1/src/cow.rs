@@ -13,6 +13,19 @@
 //! I2 cache authority after the copy and before an executable repoint. Other
 //! fault callers retain their existing decline path.
 
+/// Leaf lock serializing access to a live MM's x86 `COW_COPY_WINDOW_BASE` pair
+/// across concurrent COW copy-out and `build_exec_successor` on a vfork-shared
+/// MM (#3799). Never acquire any other lock while held;
+/// [`crate::lock::SpinLock::lock`] calls `masked_wait_relax()` so waiters
+/// acknowledge TLB shootdowns issued by the holder's `invalidate_range`.
+static X86_COPY_WINDOW_LOCK: crate::lock::SpinLock<()> = crate::lock::SpinLock::new(());
+
+/// Run `body` with exclusive ownership of the x86 copy-window PTE pair.
+pub fn with_x86_copy_window_lock<R>(body: impl FnOnce() -> R) -> R {
+    let _guard = X86_COPY_WINDOW_LOCK.lock();
+    body()
+}
+
 pub use carrick_core::mm::cow::{CowError, GuestCowOutcome};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -321,13 +334,15 @@ impl carrick_core::mm::cow::OwnerCowMmu for X86CowMmu {
         if copy_base != carrick_mmu_core::x86::copy_window::COW_COPY_WINDOW_BASE {
             return Err(CowRepointOutcome::Refused);
         }
-        carrick_mmu_core::x86::copy_window::with_cow_copy_aliases(
-            words,
-            root,
-            FrameGpa::new(source_ipa),
-            FrameGpa::new(destination_ipa),
-            effect,
-        )
+        with_x86_copy_window_lock(|| {
+            carrick_mmu_core::x86::copy_window::with_cow_copy_aliases(
+                words,
+                root,
+                FrameGpa::new(source_ipa),
+                FrameGpa::new(destination_ipa),
+                effect,
+            )
+        })
         .map_err(|outcome| match outcome {
             DescriptorOutcome::Indeterminate(_) => CowRepointOutcome::Indeterminate,
             _ => CowRepointOutcome::Refused,
@@ -1664,5 +1679,95 @@ mod x86_cow_tests {
             Err(CowRepointOutcome::Refused)
         );
         assert_eq!(copies, 0);
+    }
+
+    #[test]
+    fn x86_copy_window_lock_serializes_concurrent_window_users() {
+        use carrick_guest_arch::{FrameGpa, RootGpa};
+        use carrick_mmu_core::x86::copy_window::{COW_COPY_WINDOW_BASE, with_copy_window_frames};
+        use carrick_mmu_core::x86::descriptor_txn::NX;
+        use std::sync::{Barrier, Mutex};
+
+        struct SyncWords {
+            image: Mutex<BTreeMap<u64, u64>>,
+        }
+        impl LiveDescriptorWords for SyncWords {
+            fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+                Ok(self.image.lock().unwrap().get(&pa).copied().unwrap_or(0))
+            }
+            fn compare_exchange(
+                &self,
+                pa: u64,
+                old: u64,
+                new: u64,
+            ) -> Result<bool, DescriptorRefusal> {
+                let mut image = self.image.lock().unwrap();
+                if image.get(&pa).copied().unwrap_or(0) != old {
+                    return Ok(false);
+                }
+                image.insert(pa, new);
+                Ok(true)
+            }
+            fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+                self.image.lock().unwrap().insert(pa, value);
+                Ok(())
+            }
+            fn publish_barrier(&self) {}
+            fn invalidate_range(&self, _va: u64, _len: u64) {}
+        }
+
+        let flags = PRESENT | WRITE | NX | (1 << 5);
+        let words = SyncWords {
+            image: Mutex::new(BTreeMap::from([
+                (ROOT + 508 * 8, (ROOT + 4096) | flags),
+                (ROOT + 4096, (ROOT + 8192) | flags),
+                (ROOT + 8192, (ROOT + 12288) | flags),
+            ])),
+        };
+        let root = RootGpa::page_aligned(FrameGpa::new(ROOT)).unwrap();
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let cow_thread = scope.spawn(|| {
+                start.wait();
+                for _ in 0..200 {
+                    let result = X86CowMmu::with_copy_aliases(
+                        &words,
+                        ROOT,
+                        COW_COPY_WINDOW_BASE,
+                        SOURCE,
+                        DESTINATION,
+                        &mut |_, _| std::thread::yield_now(),
+                    );
+                    assert_eq!(
+                        result,
+                        Ok(()),
+                        "COW alias must never contend on the copy window"
+                    );
+                }
+            });
+            let exec_thread = scope.spawn(|| {
+                start.wait();
+                for _ in 0..200 {
+                    let result = super::with_x86_copy_window_lock(|| {
+                        with_copy_window_frames(
+                            &words,
+                            root,
+                            Some(FrameGpa::new(SOURCE + 4096)),
+                            None,
+                            |_, _| std::thread::yield_now(),
+                        )
+                    });
+                    assert_eq!(
+                        result,
+                        Ok(()),
+                        "exec build copy window must never contend with concurrent COW/exec"
+                    );
+                }
+            });
+            cow_thread.join().unwrap();
+            exec_thread.join().unwrap();
+        });
+        assert_eq!(words.load(ROOT + 12288).unwrap(), 0);
+        assert_eq!(words.load(ROOT + 12288 + 8).unwrap(), 0);
     }
 }
