@@ -13,6 +13,7 @@
 #define CLONE_THREAD_FLAGS 0x50f00L
 #define OLD_ADDR 0x20000000L
 #define NEW_ADDR 0x21000000L
+#define ANCHOR_ADDR 0x22000000L
 #define AT_FDCWD (-100L)
 #define O_RDWR 2L
 #define O_CREAT 0100L
@@ -108,6 +109,11 @@ void start_c(void) {
                  0600, 0, 0);
     if (fd < 0 || sc(77, fd, PAGE, 0, 0, 0, 0) != 0)
         quit(99);
+    // Keep the file source live independently of the raced reservation. This
+    // isolates descriptor publication ordering from #3838's separate source-
+    // retention fix while still driving the same Map/unmap interleaving.
+    volatile unsigned char *anchor = shared_map(fd, ANCHOR_ADDR);
+    anchor[0] = 1;
     unsigned long action[4] = {(unsigned long)on_segv,
                                0x04000004UL /* SA_RESTORER | SA_SIGINFO */,
                                (unsigned long)restorer, 0};
