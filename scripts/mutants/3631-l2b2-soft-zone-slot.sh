@@ -29,8 +29,10 @@ witness() {
 
 T=soft_run_exit_group_status_settles_through_the_executor_pool
 REASON="carrick debug soft-run /hello; stderr:"
-FROM='            .map(SoftZone::slot)'
-TO='            .map(SoftZone::slot)
+FROM='        self.carrier.as_ref().and_then(SoftSeatCarrier::zone_slot)'
+TO='        self.carrier
+            .as_ref()
+            .and_then(SoftSeatCarrier::zone_slot)
             .filter(|_| false)'
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"

@@ -61,7 +61,7 @@ grep -F -q "test result: ok. 1 passed" "$log" || {
 echo "PASS baseline $T"
 
 mutant U \
-    '        if let Some(zone) = zone.as_mut() {
+    '        if let Some(zone) = zone {
             zone.vacate_task_slot();
         }
         seat.loaded = None;
@@ -69,7 +69,7 @@ mutant U \
     '        seat.loaded = None;
         Ok((cpu, ()))'
 mutant L \
-    '        if let (Some(zone), Some(root)) = (zone.as_mut(), root.as_ref()) {
+    '        if let (Some(zone), Some(root)) = (zone, root) {
             zone.occupy_task_slot(root).map_err(TrapError::Hypervisor)?;
         }
         seat.loaded = Some(self.task());' \

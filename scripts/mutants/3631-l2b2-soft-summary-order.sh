@@ -31,12 +31,11 @@ witness() {
 
 T=soft_run_hello_exits_with_the_guest_status_and_stdout
 REASON="refused a program break observation: Refused(Stale)"
-FROM='    let summary = completion.and_then(|terminal| {'
-TO='    let zone = zone.map(|mut zone| {
+FROM='    let summary = driven.and_then(|driven| {'
+TO='    if let Some(zone) = carrier.seat().and_then(|seat| seat.zone) {
         let _ = zone.close();
-        zone
-    });
-    let summary = completion.and_then(|terminal| {'
+    }
+    let summary = driven.and_then(|driven| {'
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
 log="$logs/baseline-$T.log"

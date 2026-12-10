@@ -1108,19 +1108,153 @@ where
     engine: SoftAarch64Engine<X>,
 }
 
-/// The soft carrier a shared-executor seat drives (#3631 L2b-2): its
-/// engine, and, for a booted root, the root's in-guest zone and thread (a
-/// bare engine has neither).
+/// One step of a soft root carrier's retirement, in the one order
+/// [`SoftSeatCarrier`] takes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftRetirementStep {
+    /// The root's zone closed: its space retired and its slot left.
+    Zone,
+    /// The seat's reference to the root thread left.
+    RootThread,
+    /// The root's kernel context left.
+    RootContext,
+    /// The carrier's dispatcher handle left, and it was the last one: the
+    /// dispatcher's file table withdrew its IPC binding here.
+    Dispatcher,
+    /// The carrier's dispatcher handle left while someone else still held
+    /// the dispatcher: its IPC binding outlives the aperture. The carrier's
+    /// driver broke its contract; a retirement reports it.
+    DispatcherStillShared,
+    /// The carrier's kernel handle left.
+    Kernel,
+    /// The EL1 aperture, the lifecycle mappings and the carrier lease
+    /// retired.
+    Aperture,
+    /// The engine, which maps the EL1 region, was dropped by the carrier
+    /// (a retired carrier hands its engine to the caller instead).
+    Engine,
+}
+
+/// The retirement steps of this host process's booted carriers, as each
+/// one happened. One booted carrier lives at a time (the carrier lease), so
+/// the record since the last take is one carrier's. A bare engine has no
+/// order to witness and records nothing.
+#[cfg(any(test, feature = "test-support"))]
+static RETIREMENT_TRACE: std::sync::Mutex<Vec<SoftRetirementStep>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Take the steps recorded since the last take.
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_soft_retirement_trace() -> Vec<SoftRetirementStep> {
+    std::mem::take(
+        &mut *RETIREMENT_TRACE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// Drop `part`, if the carrier still holds it, as retirement step `step`
+/// of a `booted` carrier.
+fn retire_part<T>(booted: bool, step: SoftRetirementStep, part: Option<T>) {
+    if let Some(part) = part {
+        drop(part);
+        #[cfg(any(test, feature = "test-support"))]
+        if booted {
+            RETIREMENT_TRACE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(step);
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = (booted, step);
+    }
+}
+
+/// The one owner of a soft carrier (#3631 L2b-2): its engine and, for a
+/// booted root, the root's zone, thread, kernel context, dispatcher and the
+/// carrier custody (the EL1 aperture, the lifecycle mappings, the carrier
+/// lease). A shared-executor seat drives it and hands it back whole.
+///
+/// The teardown order is this type's, not its holder's. Its one release
+/// path is the private `release`: `Drop` and [`Self::retire`] both take it.
+/// Whoever lets go of a carrier, on whichever thread, by a return, a `?` or
+/// an unwind, the zone and the kernel graph leave first, the aperture
+/// retires next and the engine, which maps the EL1 region the others
+/// write, leaves last. [`Self::retire`] is the only way to take the engine
+/// out, and it runs the same release first.
+///
+/// The parts cannot be taken apart outside this crate:
+///
+/// ```compile_fail,E0451
+/// use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftSeatCarrier};
+/// fn engine_first(carrier: SoftSeatCarrier<HostBlockRunner>) {
+///     let SoftSeatCarrier { engine, .. } = carrier;
+///     drop(engine);
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftSeatCarrier};
+/// fn zone_after_custody(carrier: &mut SoftSeatCarrier<HostBlockRunner>) {
+///     let _ = carrier.zone.take();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftSeatCarrier};
+/// fn custody_first(carrier: &mut SoftSeatCarrier<HostBlockRunner>) {
+///     drop(carrier.custody.take());
+/// }
+/// ```
+///
+/// The seat's view lends the zone; it cannot move it out:
+///
+/// ```compile_fail,E0507
+/// use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftSeatCarrier, SoftZone};
+/// fn steal(carrier: &mut SoftSeatCarrier<HostBlockRunner>) -> Option<SoftZone> {
+///     carrier.seat()?.zone.map(|zone| *zone)
+/// }
+/// ```
 pub struct SoftSeatCarrier<X>
 where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    // Rust drops fields in declaration order. Retire the zone and its task
-    // reference while the engine still maps the EL1 region they use.
-    pub zone: Option<SoftZone>,
-    pub root: Option<Arc<carrick_kernel::kernel::Thread>>,
-    pub engine: SoftAarch64Engine<X>,
+    // Declared in retirement order. `release` is what enforces it.
+    zone: Option<SoftZone>,
+    root: Option<Arc<carrick_kernel::kernel::Thread>>,
+    context: Option<carrick_kernel::kernel::KernelContext>,
+    dispatcher: Option<Arc<std::sync::Mutex<SyscallDispatcher>>>,
+    kernel: Option<Arc<carrick_kernel::kernel::Kernel>>,
+    custody: Option<SoftRootCustody>,
+    /// `Some` until the carrier retires.
+    engine: Option<SoftAarch64Engine<X>>,
+    /// A booted root's carrier (it had a custody), not a bare engine.
+    booted: bool,
+}
+
+/// What a seat borrows from its carrier to run, load and serve the root.
+pub struct SoftSeatView<'a, X>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    pub engine: &'a mut SoftAarch64Engine<X>,
+    pub zone: Option<&'a mut SoftZone>,
+    pub root: Option<&'a Arc<carrick_kernel::kernel::Thread>>,
+}
+
+/// What a booted root's driver borrows from its carrier to assemble the
+/// root's pool and to sample its summary.
+pub struct SoftRootView<'a, X>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    pub engine: &'a mut SoftAarch64Engine<X>,
+    pub context: &'a carrick_kernel::kernel::KernelContext,
+    pub dispatcher: &'a Arc<std::sync::Mutex<SyscallDispatcher>>,
+    pub kernel: &'a Arc<carrick_kernel::kernel::Kernel>,
 }
 
 impl<X> SoftSeatCarrier<X>
@@ -1128,13 +1262,144 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    /// A bare engine with no zone.
+    /// A bare engine with no root, zone or custody.
     pub fn bare(engine: SoftAarch64Engine<X>) -> Self {
         Self {
             zone: None,
             root: None,
-            engine,
+            context: None,
+            dispatcher: None,
+            kernel: None,
+            custody: None,
+            engine: Some(engine),
+            booted: false,
         }
+    }
+
+    /// The carrier's engine (`None` only while it retires).
+    pub fn engine(&self) -> Option<&SoftAarch64Engine<X>> {
+        self.engine.as_ref()
+    }
+
+    /// Whether the root runs in a zone.
+    #[must_use]
+    pub fn has_zone(&self) -> bool {
+        self.zone.is_some()
+    }
+
+    /// The EL1 zone slot the root's zone leases, if it runs in one.
+    pub fn zone_slot(&self) -> Option<SlotId> {
+        self.zone.as_ref().map(SoftZone::slot)
+    }
+
+    /// The seat's borrow (`None` only while the carrier retires).
+    pub fn seat(&mut self) -> Option<SoftSeatView<'_, X>> {
+        Some(SoftSeatView {
+            engine: self.engine.as_mut()?,
+            zone: self.zone.as_mut(),
+            root: self.root.as_ref(),
+        })
+    }
+
+    /// The booted root's borrow (`None`: a bare engine).
+    pub fn root_view(&mut self) -> Option<SoftRootView<'_, X>> {
+        Some(SoftRootView {
+            engine: self.engine.as_mut()?,
+            context: self.context.as_ref()?,
+            dispatcher: self.dispatcher.as_ref()?,
+            kernel: self.kernel.as_ref()?,
+        })
+    }
+
+    /// Start the booted root's zone, when the carrier published an EL1
+    /// aperture (then the root runs in a zone). A bare engine, a carrier
+    /// without an aperture and a started zone are left as they are.
+    pub fn start_zone(&mut self) -> Result<(), String> {
+        let (Some(engine), Some(custody), Some(context), Some(dispatcher)) = (
+            self.engine.as_mut(),
+            self.custody.as_ref(),
+            self.context.as_ref(),
+            self.dispatcher.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        if self.zone.is_some() || custody.scope.el1_host_ptr == 0 {
+            return Ok(());
+        }
+        let dispatcher = dispatcher
+            .lock()
+            .map_err(|_| "soft A64 dispatcher poisoned".to_owned())?;
+        self.zone = Some(SoftZone::start(engine, &dispatcher, context)?);
+        Ok(())
+    }
+
+    /// Retire everything but the engine, in order: the zone closes (the
+    /// root's space retires and its executor leaves slot 0) while the
+    /// aperture is published; the root thread, its context, the dispatcher
+    /// and the kernel leave (the file table withdraws its IPC binding from
+    /// the mapped region); then the aperture, the lifecycle mappings and
+    /// the carrier lease retire. The engine still maps the EL1 region
+    /// throughout.
+    fn release(&mut self) -> Result<(), String> {
+        let closed = self.zone.as_mut().map_or(Ok(()), SoftZone::close);
+        retire_part(self.booted, SoftRetirementStep::Zone, self.zone.take());
+        retire_part(
+            self.booted,
+            SoftRetirementStep::RootThread,
+            self.root.take(),
+        );
+        retire_part(
+            self.booted,
+            SoftRetirementStep::RootContext,
+            self.context.take(),
+        );
+        // Someone else still holding the dispatcher would withdraw its IPC
+        // binding after the aperture left. Report it; the order of this
+        // carrier's own handles holds regardless.
+        let shared = self
+            .dispatcher
+            .as_ref()
+            .is_some_and(|dispatcher| Arc::strong_count(dispatcher) != 1);
+        let dispatcher_step = if shared {
+            SoftRetirementStep::DispatcherStillShared
+        } else {
+            SoftRetirementStep::Dispatcher
+        };
+        retire_part(self.booted, dispatcher_step, self.dispatcher.take());
+        retire_part(self.booted, SoftRetirementStep::Kernel, self.kernel.take());
+        retire_part(
+            self.booted,
+            SoftRetirementStep::Aperture,
+            self.custody.take(),
+        );
+        closed?;
+        if shared {
+            return Err("the soft A64 dispatcher outlived its carrier".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Retire the carrier and hand back its engine: the one way an engine
+    /// leaves its carrier, after the same release every drop takes. A
+    /// refused zone close or a dispatcher still held elsewhere is reported
+    /// after the whole order ran; the engine is then dropped last, here.
+    pub fn retire(mut self) -> Result<SoftAarch64Engine<X>, String> {
+        self.release()?;
+        self.engine
+            .take()
+            .ok_or_else(|| "the soft A64 carrier had already retired".to_owned())
+    }
+}
+
+impl<X> Drop for SoftSeatCarrier<X>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    fn drop(&mut self) {
+        // An unwinding or failed run: the refusal has no one to report to.
+        let _ = self.release();
+        retire_part(self.booted, SoftRetirementStep::Engine, self.engine.take());
     }
 }
 
@@ -1158,41 +1423,12 @@ pub enum SoftRootTaskState {
     PublishedByPool,
 }
 
-/// The booted carrier's custody once its root's engine, dispatcher and zone
-/// went to whoever drives the root: the aperture, the root's lifecycle
-/// mappings and the carrier lease. Drop it after the zone closed and the
-/// dispatcher left, as the single-process loop does.
-pub struct SoftRootCustody {
+/// The booted carrier's custody: the aperture, the root's lifecycle
+/// mappings and the carrier lease. Only [`SoftSeatCarrier`] holds one, and
+/// retires it after the zone closed and the kernel graph left.
+struct SoftRootCustody {
     _wake_slot: Arc<SingleCarrierHandbackWait>,
     scope: El1ApertureScope,
-}
-
-/// The parts of a [`SoftRootBoot`] a pool driver takes.
-pub struct SoftRootParts<X>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-{
-    pub engine: SoftAarch64Engine<X>,
-    pub dispatcher: SyscallDispatcher,
-    pub root: carrick_kernel::kernel::KernelContext,
-    pub custody: SoftRootCustody,
-}
-
-impl SoftRootCustody {
-    /// Whether the carrier published an EL1 aperture (then the root runs
-    /// in a zone).
-    #[must_use]
-    pub fn has_aperture(&self) -> bool {
-        self.scope.el1_host_ptr != 0
-    }
-
-    /// Retire the carrier aperture after the zone, root and dispatcher have
-    /// left. Naming the terminal edge keeps normal and early-return teardown
-    /// on the same owner instead of relying on an incidental local order.
-    pub fn retire(self) {
-        drop(self);
-    }
 }
 
 impl<X> SoftRootBoot<X>
@@ -1209,20 +1445,31 @@ where
         }
     }
 
-    /// Hand the root to its driver.
-    pub fn into_parts(self) -> SoftRootParts<X> {
+    /// Hand the root to its pool driver as the one owner of its teardown.
+    pub fn into_carrier(self) -> SoftSeatCarrier<X> {
         debug_assert!(
             self.scope.zone.is_none(),
             "pool boot unexpectedly started its zone"
         );
-        SoftRootParts {
-            engine: self.engine,
-            dispatcher: self.dispatcher,
-            root: self.root,
-            custody: SoftRootCustody {
-                _wake_slot: self.wake_slot,
-                scope: self.scope,
-            },
+        let Self {
+            dispatcher,
+            root,
+            wake_slot,
+            scope,
+            engine,
+        } = self;
+        SoftSeatCarrier {
+            zone: None,
+            root: Some(Arc::clone(root.thread())),
+            kernel: Some(Arc::clone(root.kernel())),
+            context: Some(root),
+            dispatcher: Some(Arc::new(std::sync::Mutex::new(dispatcher))),
+            custody: Some(SoftRootCustody {
+                _wake_slot: wake_slot,
+                scope,
+            }),
+            engine: Some(engine),
+            booted: true,
         }
     }
 }
