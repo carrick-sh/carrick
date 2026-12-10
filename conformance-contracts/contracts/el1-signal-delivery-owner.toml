@@ -95,6 +95,7 @@ structural_budgets = []
 [bindings]
 vm_free = [
   "carrick-personality-linux::sigaction_contract::{a_handler_the_owner_cannot_deliver_stays_unrouted,dispositions_and_queries_need_no_frame_delivery,a_deliverable_handler_is_installed}",
+  "carrick-kernel::run_result::tests::{native_terminal_exit_keeps_codes_and_names_signals,native_terminal_exit_rejects_non_linux_death_signals}",
   "carrick-el1-linux::aarch64_process_tests::native_signal_work_return_tests::*",
   "carrick-el1-linux::aarch64_process_tests::native_signal_resume_tests::*",
   "carrick-vmm-kvm::cpl0_entry::{production_signal_frame_owner_wait_parks_and_delivers_once,production_signal_frame_busy_once_retains_and_delivers_once,production_signal_frame_real_fault_delivers_sigsegv_si_kernel}",
