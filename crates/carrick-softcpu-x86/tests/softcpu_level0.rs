@@ -6461,7 +6461,8 @@ fn translated_code_is_never_mapped_writable() {
 #[test]
 fn eviction_returns_code_arena_memory() {
     use carrick_host_jit::REGION_BYTES;
-    let blocks = 40_000usize;
+    // Half as many blocks again as the cache keeps.
+    let blocks = carrick_softcpu_x86::X86_RESIDENCY.blocks.get() * 3 / 2;
     let (mut cpu, mut mem, va) = setup_working_set(blocks);
     let mut peak_live = 0;
     for _ in 0..blocks {
@@ -6503,7 +6504,7 @@ fn eviction_returns_code_arena_memory() {
 }
 
 /// Emptied regions go back to the host through the soft CPU's own
-/// invalidation (#3710). A full 16,384-block cache spans more than one
+/// invalidation (#3710). 16,384 resident blocks span more than one
 /// region; `SoftCpu::set_cpuid_view` drops every cached block, so every
 /// region but the one kept empty is unmapped (one `munmap` each), nothing
 /// stays live, and the CPU then translates into the kept region without
@@ -6511,9 +6512,10 @@ fn eviction_returns_code_arena_memory() {
 #[test]
 fn dropping_every_block_unmaps_all_but_one_code_region() {
     use carrick_host_jit::REGION_BYTES;
-    let blocks = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
+    let blocks = 16 * 1024;
+    assert!(blocks <= carrick_softcpu_x86::X86_RESIDENCY.blocks.get());
     // 32 `inc rax` per block: each block's code takes several slot quanta,
-    // so a full cache holds more than one region of code.
+    // so these blocks hold more than one region of code.
     let body = [0x48u8, 0xff, 0xc0].repeat(32);
     let (mut cpu, mut mem, _) = setup_working_set_of(blocks, &body);
     for _ in 0..blocks {
@@ -6565,13 +6567,14 @@ fn dropping_every_block_unmaps_all_but_one_code_region() {
 
 /// A successor link into an evicted block (#3709 on the arena, #3710). Hot
 /// block A ends in `jz B`; its other arm C stays hot too. B runs once, so A
-/// holds a link to it, then a cold scan of 65,536 one-shot blocks evicts B
-/// while A and C stay resident: B's cache slot and its arena slot now hold
+/// holds a link to it, then a cold scan of one-shot blocks, four times what
+/// the cache keeps, evicts B while A and C stay resident: B's cache slot and its arena slot now hold
 /// other blocks' code. When A next branches to B, the stale link must miss
 /// and B be translated again; following it would run the slot's new code.
 #[test]
 fn a_link_into_an_evicted_block_never_runs_the_slot_s_new_code() {
-    let (chunk, chunks) = (64usize, 1024usize);
+    let resident = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
+    let (chunk, chunks) = (64usize, resident / 16);
     let (code_va, stack_va) = (0x0040_0000u64, 0x0080_0000u64);
     // A: test rcx, rcx; jz B.  C: jmp rax.  B: mov edx, 0x5eed_1234; jmp rax.
     let mut code: Vec<u8> = vec![0x48, 0x85, 0xc9, 0x74, 0x02, 0xff, 0xe0];
@@ -6629,7 +6632,7 @@ fn a_link_into_an_evicted_block_never_runs_the_slot_s_new_code() {
         (3 + chunk * chunks) as u64,
         "A and C stayed hot"
     );
-    assert!(cpu.code_residency().evictions > 40_000);
+    assert!(cpu.code_residency().evictions > 2 * resident as u64);
     // A -> B again, through A's link to a block that is gone.
     cpu.context_mut().gpr[reg::RCX] = 0;
     cpu.context_mut().gpr[reg::RAX] = chunk_va(7);

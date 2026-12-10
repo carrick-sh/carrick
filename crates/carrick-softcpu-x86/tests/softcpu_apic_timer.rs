@@ -3481,18 +3481,19 @@ fn translated_chains_publish_their_blocks_every_fold() {
     assert!(machine.cpu().chained_block_count() > 3 * CHAIN_QUANTUM - 32);
 }
 
-/// A block that dies takes the links to it with it. Ring `A` (9,000
-/// five-byte blocks, `inc rdx; jmp next`) runs twice, so its second pass is
-/// chained inside translated code; then ring `B` (9,000 blocks of
-/// `inc rbx; jmp next`) is translated. Together they exceed the residency
-/// budget, so translating `B` evicts blocks of `A` whose predecessors stay
+/// A block that dies takes the links to it with it. Ring `A` (nine
+/// sixteenths of the residency budget in five-byte blocks,
+/// `inc rdx; jmp next`) runs twice, so its second pass is chained inside
+/// translated code; then ring `B` (as many blocks of `inc rbx; jmp next`) is
+/// translated. Together they exceed the residency budget, so translating `B`
+/// evicts blocks of `A` whose predecessors stay
 /// resident and linked to them, and the evicted code is given back and
 /// reused. Three rounds: every block still runs exactly when the guest's
 /// control flow reaches it.
 #[test]
 fn an_evicted_block_is_unlinked_from_its_predecessors() {
     const RING_VA: u64 = 0xffff_8000_0010_0000;
-    const BLOCKS: u64 = 9_000;
+    const BLOCKS: u64 = carrick_softcpu_x86::X86_RESIDENCY.blocks.get() as u64 * 9 / 16;
     const ROUNDS: u64 = 3;
     let mut code = Vec::new();
     for _ in 0..BLOCKS {
