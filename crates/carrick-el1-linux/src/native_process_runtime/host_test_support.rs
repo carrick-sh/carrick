@@ -4824,6 +4824,161 @@ mod anonymous_wait_cancellation_tests {
         >(arm_words, EditParkToken::ContendedFault);
     }
 
+    /// #3862 / #3778: `exit_group` beside a ring-born member still parked on
+    /// an address-space edit (a reader's `mmap`/`munmap` meeting a sibling's
+    /// edit). The close's `cancel_service` claimed that native-owned record
+    /// with `Handback::Cancelled`, which means "the host retired this
+    /// thread": the ring skipped it and the executor's sweep freed it, so its
+    /// lifecycle entry stayed live and the closing owner parked forever on
+    /// its exit channel (KVM x86 and soft x86 hung 3/10 under load). A
+    /// native-owned member has no host thread to retire it: the close must
+    /// interrupt it to its own checkpoint, which retires its entry so the
+    /// owner can settle.
+    #[test]
+    fn exit_group_retires_a_parked_edit_member_through_its_own_checkpoint() {
+        parked_edit_member_retires_on_close::<
+            ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(words, EditParkToken::AnonymousEdit);
+    }
+
+    /// The same close on the ARM lane's context and MMU: the neutral owner
+    /// interrupts a native-owned member whichever ISA parked it.
+    #[test]
+    fn arm_exit_group_retires_a_parked_edit_member_through_its_own_checkpoint() {
+        parked_edit_member_retires_on_close::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words, EditParkToken::AnonymousEdit);
+    }
+
+    fn parked_edit_member_retires_on_close<
+        C: ProcessContext + 'static,
+        B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+    >(
+        make_words: fn(AddressContext<RootGpa>) -> C,
+        token: EditParkToken,
+    ) {
+        use carrick_core::lifecycle::Lifecycle as _;
+        let fixture = native_exec_fixture_for::<C, B>(make_words);
+        let sibling = add_signal_sibling(&fixture, None, false);
+        let key = park_edit_sibling_on(
+            &fixture,
+            &sibling,
+            carrick_sched_core::spaces::notification::SpaceWaitCause::Editor,
+            token,
+        );
+        let live_before = fixture.page.live();
+        {
+            let source = BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            };
+            let mut service = fixture.service();
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    fixture.task,
+                    fixture.address,
+                    &make_words(fixture.address),
+                    &mut service,
+                )
+                .unwrap();
+            assert!(matches!(
+                entry.exit_group(23),
+                LifecycleOutcome::Transferred { .. }
+            ));
+            assert!(entry.take_run_failure().is_none());
+        }
+        assert_eq!(
+            fixture
+                .zone
+                .object_queue_census(key.index())
+                .unwrap()
+                .waiters,
+            0,
+            "the close unlinks the parked member from the edit queue"
+        );
+        let member = fixture.zone.record(sibling.record.id);
+        // Before: claimed `Cancelled`, the record was discarded here with the
+        // member's lifecycle entry still live.
+        assert!(
+            fixture.zone.live(sibling.record).is_some() && !member.is_cancelled(),
+            "a native-owned member must reach its own checkpoint, not be discarded \
+             as host-retired: live={:?} claim={:?} handback={:?} cancelled={} page live={} (before {live_before})",
+            fixture.zone.live(sibling.record).is_some(),
+            member.claim(),
+            member.handback(),
+            member.is_cancelled(),
+            fixture.page.live(),
+        );
+        assert_eq!(
+            fixture.page.live(),
+            1,
+            "the closing owner reserved itself; the parked member still holds its unit"
+        );
+        if matches!(member.claim(), carrick_sched_core::Claim::Held { .. }) {
+            // The member's CPU publishes its driver at its next boundary,
+            // which pays the held placement (`drive_and_publish`).
+            fixture.zone.drive_and_publish(
+                sibling.slot,
+                2,
+                fixture.address.mm.raw().get(),
+                None,
+                carrick_sched_core::AffinitySource::UNBOUND,
+                &carrick_sched_core::OwedPasses::new(),
+            );
+        }
+        let claim = member.claim();
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in(sibling.slot, &carrick_sched_core::OwedPasses::new()),
+            Some(sibling.record.id),
+            "the interrupted member is selectable: claim={claim:?} handback={:?}",
+            member.handback(),
+        );
+        // SAFETY: the production scheduler selected this exact sibling record.
+        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+            .unwrap()
+            .words;
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: sibling.slot,
+        };
+        let mut service = fixture.service();
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                sibling.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
+        assert!(
+            resumed.is_ok(),
+            "the closing member retires at its checkpoint: {:?}",
+            resumed.err()
+        );
+        assert!(entry.take_run_failure().is_none());
+        drop(entry);
+        assert!(
+            fixture.zone.live(sibling.record).is_none(),
+            "the retired member's record is released"
+        );
+        assert_eq!(
+            (fixture.page.live(), fixture.page.claimed_count()),
+            (0, 0),
+            "the member retired its own lifecycle entry, so the closing owner can settle"
+        );
+    }
+
     fn woken_anonymous_edit_member_retires_on_close<
         C: ProcessContext + 'static,
         B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
