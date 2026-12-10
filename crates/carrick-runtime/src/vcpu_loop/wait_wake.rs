@@ -1268,7 +1268,10 @@ impl HvpatchRuntimeDirectory {
     /// read it from a timer expiry.
     #[cfg(test)]
     pub(crate) fn accepts_work_for_tests(&self) -> bool {
-        matches!(*self.shutdown.lock(), RuntimeDirectoryShutdown::Open)
+        let shutdown = self.shutdown.lock();
+        let open = matches!(*shutdown, RuntimeDirectoryShutdown::Open);
+        drop(shutdown);
+        open
     }
 
     pub(crate) fn notify_child_exit(
