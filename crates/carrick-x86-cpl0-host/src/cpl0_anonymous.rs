@@ -300,6 +300,14 @@ impl PendingPrepare {
     }
 }
 
+/// A CPU lane's grant that an exclusion settled ahead of its member's own
+/// settlement crossing (#3153): the execution and window that crossing
+/// names.
+pub(super) struct SettledLaneGrant {
+    execution: GrantExecution,
+    window: PortalGrantWindow,
+}
+
 /// A native reply whose applied grant an exclusion settled ahead of its
 /// owner's own settlement crossing (#3153): what that crossing must still
 /// name to collect the verdict.
@@ -3138,6 +3146,10 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             }
             return self.service_return_settlement(lease, execution);
         }
+        // The grant an earlier exclusion settled for this CPU (#3153): only
+        // this CPU's very next crossing, its member's own settlement of that
+        // grant, may collect it.
+        let settled_early = self.anonymous_settled[index].take();
         if let Some(pending) = self.anonymous_pending[index].take() {
             use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome;
             let reply = self
@@ -3212,6 +3224,14 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             {
                 (true, generation, window)
             } else {
+                // An exclusion of this MM already settled this CPU's applied
+                // grant in edit order: the member's settlement crossing of
+                // that grant collects the verdict and takes no exclusion.
+                if settled_early.is_some_and(|settled| {
+                    settled.execution.matches(execution) && settled.window.range.contains(far)
+                }) {
+                    return Ok(());
+                }
                 // No selection is published: the member asks for its MM's
                 // copy-on-write completions to be settled.
                 return self.settle_cow_grants(
@@ -3324,12 +3344,15 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // The exclusion's own sequence settled this grant if its receipt is
         // applied (`settle_applied_backing_for_excluded`, #3153). A refused
         // or withdrawn reply names no leaf and settles here.
-        if self.native_backing_settled.remove(&address).is_none() {
-            let pending = self
-                .native_backing_pending
-                .remove(&address)
-                .ok_or_else(|| fail("native fault retained reply absent"))?;
-            self.settle_backing_grant(pending, reply, Some(pause.proof()))?;
+        match self.native_backing_pending.remove(&address) {
+            Some(pending) => {
+                self.settle_backing_grant(pending, reply, Some(pause.proof()))?;
+            }
+            None => {
+                self.native_backing_settled
+                    .remove(&address)
+                    .ok_or_else(|| fail("native fault retained reply absent"))?;
+            }
         }
         drop(pause);
         wake.finish()?;
@@ -3382,9 +3405,14 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             let Some(pending) = self.anonymous_pending[index].take() else {
                 continue;
             };
+            let settled = SettledLaneGrant {
+                execution: pending.execution,
+                window: pending.window,
+            };
             if !self.settle_backing_grant(pending, reply, Some(excluded))? {
                 return Err(fail("owner grant refused"));
             }
+            self.anonymous_settled[index] = Some(settled);
         }
         // A native service's grant: its reply is the request's own slot.
         let addresses: Vec<KernelVa> = self

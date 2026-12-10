@@ -467,6 +467,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         Ok(
             match self.prepare_native_backing_grant(execution, window, false, file, reply)? {
                 Ok(anonymous_owner::BackingPreparation::Prepared(pending)) => {
+                    // A verdict its owner never collected (its rerun found
+                    // the reply already empty) is not this grant's (#3153).
+                    self.native_backing_settled.remove(&address);
                     self.native_backing_pending.insert(address, *pending);
                     (true, None)
                 }
