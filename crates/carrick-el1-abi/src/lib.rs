@@ -2793,16 +2793,21 @@ pub fn lock_fd_map(fd_map: &[FdMapSlot]) -> Option<FdMapMutationGuard<'_>> {
 /// the ring passes the wait step that keeps acknowledging.
 pub fn lock_fd_map_relaxing(
     fd_map: &[FdMapSlot],
-    mut relax: impl FnMut(),
+    relax: impl FnMut(),
 ) -> Option<FdMapMutationGuard<'_>> {
     Some(acquire_fd_map(
         &fd_map.first()?.mutation_lock,
-        |operation| {
-            if matches!(operation, FdMapLockOp::Wait) {
-                relax();
-            }
-        },
+        relax_on_wait(relax),
     ))
+}
+
+/// The lock observer that runs `relax` at each wait step and nothing else.
+fn relax_on_wait(mut relax: impl FnMut()) -> impl FnMut(FdMapLockOp) {
+    move |operation| {
+        if matches!(operation, FdMapLockOp::Wait) {
+            relax();
+        }
+    }
 }
 
 impl FdMapSlot {
@@ -5763,32 +5768,42 @@ mod tests {
         assert_eq!(word.load(super::Ordering::Relaxed), 0);
     }
 
-    /// #3860: a waiter on the descriptor lock runs its relax step once for
-    /// every read that found the lock held, and never once the lock is
-    /// free. The holder here releases only from the waiter's third relax,
-    /// as an exec waiting for the waiter's acknowledgement does: a waiter
-    /// that spins without relaxing never gets the lock.
+    /// #3860: a waiter on the descriptor lock runs its relax step after
+    /// every read that found the lock held, before it reads again, and
+    /// never once the lock is free. The holder here releases only from the
+    /// waiter's third relax, as an exec waiting for the waiter's shootdown
+    /// acknowledgement does. A waiter that read the lock held twice with no
+    /// relax between would wait on that holder for ever: the observer
+    /// refuses the second read instead.
     #[test]
-    fn fd_map_waiter_relaxes_on_every_held_read_until_the_holder_releases() {
+    fn fd_map_waiter_relaxes_after_every_held_read_until_the_holder_releases() {
+        use core::cell::Cell;
         let map = [super::FdMapSlot::new(), super::FdMapSlot::new()];
         let held = super::lock_fd_map(&map).unwrap();
         let word = &map[0].mutation_lock;
         core::mem::forget(held);
-        let mut relaxed = 0_u32;
-        let spins = core::cell::Cell::new(0_u32);
-        let guard = super::lock_fd_map_relaxing(&map, || {
+        let (reads, relaxed) = (Cell::new(0_u32), Cell::new(0_u32));
+        let mut waiter = super::relax_on_wait(|| {
             assert_eq!(word.load(super::Ordering::Relaxed), 1);
-            relaxed += 1;
+            relaxed.set(relaxed.get() + 1);
             // The holder releases once this waiter has done its owed work
             // three times.
-            if relaxed == 3 {
+            if relaxed.get() == 3 {
                 word.store(0, super::Ordering::Release);
             }
-            spins.set(spins.get() + 1);
-            assert!(spins.get() < 1000, "the waiter spins without relaxing");
-        })
-        .unwrap();
-        assert_eq!(relaxed, 3);
+        });
+        let guard = super::acquire_fd_map(word, |operation| {
+            if matches!(operation, super::FdMapLockOp::Read) {
+                reads.set(reads.get() + 1);
+                assert_eq!(
+                    reads.get(),
+                    relaxed.get() + 1,
+                    "a read of the held lock was not followed by the relax step"
+                );
+            }
+            waiter(operation);
+        });
+        assert_eq!((reads.get(), relaxed.get()), (4, 3));
         assert!(map[0].mutation_active());
         drop(guard);
         assert!(!map[0].mutation_active());
