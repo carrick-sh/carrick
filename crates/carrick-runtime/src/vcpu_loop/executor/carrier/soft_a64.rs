@@ -42,9 +42,9 @@ use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftA64Kick, SoftAarch64Engi
 use super::aarch64::Aarch64LoadIdentity;
 use super::forward::{
     ForwardBinding, ForwardDecision, ForwardDisposition, ForwardRequest, ForwardSeat,
-    GuestExitStatus, GuestTerminal, HostAliasForward, HostContextCrossing, RetainedForwardSlot,
-    SeatForwardHost, SeatServed, SharedForwardHost, block_bound_forward, resume_retained_forward,
-    serve_seat_forward, settle_dispatched,
+    GuestDeathSignal, GuestExitStatus, GuestTerminal, HostAliasForward, HostContextCrossing,
+    RetainedForwardSlot, SeatForwardHost, SeatServed, SharedForwardHost, block_bound_forward,
+    resume_retained_forward, serve_seat_forward, settle_dispatched,
 };
 use super::{
     CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane,
@@ -762,15 +762,17 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             // The in-ring root owner retired the process: its terminal
             // status is the run's result.
             Err(TrapError::NativeRootExit { status }) => {
-                let (code, _) = carrick_kernel::run_result::native_terminal_exit(status)
+                let (code, signal) = carrick_kernel::run_result::native_terminal_exit(status)
                     .ok_or_else(|| {
                         TrapError::Hypervisor(format!(
                             "soft A64 root exit status {status:?} exceeds the result domain"
                         ))
                     })?;
-                lane.publish_exit(GuestTerminal::Exited(GuestExitStatus::from_linux_code(
-                    code,
-                )))?;
+                let terminal = match signal {
+                    Some(signal) => GuestTerminal::Signaled(GuestDeathSignal::from_linux(signal)?),
+                    None => GuestTerminal::Exited(GuestExitStatus::from_linux_code(code)),
+                };
+                lane.publish_exit(terminal)?;
                 return Ok(LoadedStop::Settled(ExecutorExit::Exited));
             }
             Err(error) => return Err(Self::unserved(&format!("the stop {error}"))),
