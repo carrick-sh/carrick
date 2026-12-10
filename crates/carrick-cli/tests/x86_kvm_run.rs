@@ -3619,6 +3619,20 @@ fn mounted_static_x86_host_file_reads_into_fresh_maps_beside_a_vfork() {
     threads_vfork_exec_matches_native(&["-DREADERS"], "threads-vfork-exec-readers");
 }
 
+/// #3860: four siblings `dup` and `close` a descriptor in a loop beside a
+/// thread whose vfork child execs sixteen times. The child runs on its
+/// lender's address space, so its exec builds the successor there, with the
+/// descriptor stage held, and every edit of that space waits for the CPUs
+/// running it to acknowledge a TLB shootdown. A sibling waiting for the
+/// descriptor lock has interrupts masked: unless its wait acknowledges, the
+/// two CPUs wait on each other until the exec's five-second bound ends the
+/// run (rc 125, "unexpected idle peer physical doorbell 0xcc", the ring's
+/// `fatal_unacknowledged_shootdown`). Linux answers `ok=16` and 7.
+#[test]
+fn mounted_static_x86_descriptor_edits_beside_a_vfork_exec() {
+    threads_vfork_exec_matches_native(&["-DCLOSERS"], "threads-vfork-exec-closers");
+}
+
 /// #3759: `exit_group` beside four threads mid host-file `pread` into fresh
 /// maps (`-DREADERS -DEXIT_MID_READ`: the root sleeps 1.5 s, then calls
 /// `exit_group(42)` with no vfork). A reader whose copy faulted while a
