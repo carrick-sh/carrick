@@ -467,9 +467,6 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         Ok(
             match self.prepare_native_backing_grant(execution, window, false, file, reply)? {
                 Ok(anonymous_owner::BackingPreparation::Prepared(pending)) => {
-                    // A verdict whose owner never collected is not authority
-                    // for a later grant that reuses this reply address.
-                    self.native_backing_settled.remove(&address);
                     self.native_backing_pending.insert(address, *pending);
                     (true, None)
                 }
