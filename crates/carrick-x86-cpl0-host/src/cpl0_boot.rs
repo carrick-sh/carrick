@@ -6031,7 +6031,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     Ok((None, child_binding))
                 }
                 carrick_el1_abi::NATIVE_EXEC_PORT => {
-                    match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::Peer)? {
+                    match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::Peer, None)? {
                         // The settlement rebound the successor itself.
                         exec_service::NativeExecCrossing::Settled => {}
                         // The exec owner hands a root settlement on this
@@ -6559,7 +6559,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     Ok((None, child_binding))
                 }
                 Some(ProductionPort::NativeExec) => {
-                    match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::RootCustody)? {
+                    match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::RootCustody, Some(task))? {
                         // The settlement rebound the successor itself.
                         exec_service::NativeExecCrossing::Settled => {}
                         exec_service::NativeExecCrossing::RootSettled(settled) => {
