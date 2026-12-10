@@ -1032,3 +1032,186 @@ fn s3_production_ready_retained_timerfd_copyout() {
     );
     assert_eq!(memory.read_bytes(0x4000, 8).unwrap(), 1u64.to_ne_bytes());
 }
+
+/// One POSIX-timer syscall through `dispatcher`'s production entry, as its
+/// own guest task.
+#[allow(clippy::unwrap_used)]
+fn timer_syscall(
+    dispatcher: &mut SyscallDispatcher,
+    memory: &mut LinearMemory,
+    number: u64,
+    args: [u64; 6],
+) -> DispatchOutcome {
+    let reporter = CompatReporter::default();
+    dispatcher
+        .dispatch(
+            &dispatcher.capture_one_task_context().unwrap(),
+            SyscallRequest::new(number, SyscallArgs::from(args)),
+            memory,
+            &reporter,
+        )
+        .unwrap()
+}
+
+/// Two carrier kernels LIVE AT ONCE in one host process each own their POSIX
+/// timers (#3833), through the production `timer_create` / `timer_settime` /
+/// `timer_gettime` / `timer_delete` dispatch:
+///
+/// - each carrier allocates from its own first id;
+/// - carrier B is refused (`EINVAL`) on an id only carrier A allocated, and
+///   the refusal leaves A's timer in place;
+/// - carrier B deleting ITS id 1 leaves carrier A's armed id 1 armed.
+///
+/// On a host-process table the second carrier's first id continues the first
+/// carrier's sequence and B reads, re-arms and deletes A's timer.
+#[test]
+fn posix_timers_belong_to_the_carrier_that_created_them() {
+    const TIMER_CREATE: u64 = 107;
+    const TIMER_GETTIME: u64 = 108;
+    const TIMER_SETTIME: u64 = 110;
+    const TIMER_DELETE: u64 = 111;
+    const LINUX_CLOCK_MONOTONIC: u64 = 1;
+    const EINVAL: DispatchOutcome = DispatchOutcome::Errno {
+        errno: LinuxErrno::new(22),
+    };
+    const OK: DispatchOutcome = DispatchOutcome::Returned { value: 0 };
+    const ID_OUT: u64 = 0x4000;
+    const NEW_SPEC: u64 = 0x4040;
+    const CUR_SPEC: u64 = 0x4080;
+
+    let mut carrier_a = SyscallDispatcher::new();
+    let mut carrier_b = SyscallDispatcher::new();
+    let mut memory = LinearMemory::new(0x4000, vec![0; 0x100]);
+    // it_interval = 0, it_value = one hour: armed, never due in this test.
+    let mut far = [0u8; 32];
+    far[16..24].copy_from_slice(&3600_i64.to_le_bytes());
+    memory.write_bytes(NEW_SPEC, &far).unwrap();
+
+    let create = |dispatcher: &mut SyscallDispatcher, memory: &mut LinearMemory| -> u64 {
+        // Poison the out word so a stale read cannot pass for a fresh id.
+        memory
+            .write_bytes(ID_OUT, &0x5a5a_5a5a_u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            timer_syscall(
+                dispatcher,
+                memory,
+                TIMER_CREATE,
+                [LINUX_CLOCK_MONOTONIC, 0, ID_OUT, 0, 0, 0],
+            ),
+            OK
+        );
+        u64::from(u32::from_le_bytes(
+            memory.read_bytes(ID_OUT, 4).unwrap().try_into().unwrap(),
+        ))
+    };
+    let a_first = create(&mut carrier_a, &mut memory);
+    let a_second = create(&mut carrier_a, &mut memory);
+    let b_first = create(&mut carrier_b, &mut memory);
+    assert_eq!(
+        (a_first, a_second, b_first),
+        (1, 2, 1),
+        "each carrier allocates POSIX timer ids from its own first id"
+    );
+
+    let armed_value = |dispatcher: &mut SyscallDispatcher, memory: &mut LinearMemory, id: u64| {
+        memory.write_bytes(CUR_SPEC, &[0xff; 32]).unwrap();
+        let outcome = timer_syscall(
+            dispatcher,
+            memory,
+            TIMER_GETTIME,
+            [id, CUR_SPEC, 0, 0, 0, 0],
+        );
+        let spec = memory.read_bytes(CUR_SPEC, 32).unwrap();
+        let seconds = i64::from_le_bytes(spec[16..24].try_into().unwrap());
+        let nanos = i64::from_le_bytes(spec[24..32].try_into().unwrap());
+        (outcome, seconds != 0 || nanos != 0)
+    };
+
+    // Carrier A arms both of its timers.
+    for id in [a_first, a_second] {
+        assert_eq!(
+            timer_syscall(
+                &mut carrier_a,
+                &mut memory,
+                TIMER_SETTIME,
+                [id, 0, NEW_SPEC, 0, 0, 0],
+            ),
+            OK
+        );
+    }
+
+    // Carrier B never allocated id 2: every entry refuses it ...
+    assert_eq!(
+        timer_syscall(
+            &mut carrier_b,
+            &mut memory,
+            TIMER_GETTIME,
+            [a_second, CUR_SPEC, 0, 0, 0, 0],
+        ),
+        EINVAL
+    );
+    assert_eq!(
+        timer_syscall(
+            &mut carrier_b,
+            &mut memory,
+            TIMER_SETTIME,
+            [a_second, 0, NEW_SPEC, 0, 0, 0],
+        ),
+        EINVAL
+    );
+    assert_eq!(
+        timer_syscall(
+            &mut carrier_b,
+            &mut memory,
+            TIMER_DELETE,
+            [a_second, 0, 0, 0, 0, 0],
+        ),
+        EINVAL
+    );
+    // ... and carrier A's timer is unchanged by the refusals.
+    assert_eq!(
+        armed_value(&mut carrier_a, &mut memory, a_second),
+        (OK, true)
+    );
+
+    // The shared NUMBER 1 names two timers: B's is disarmed, A's is armed,
+    // and B deleting its own leaves A's armed.
+    assert_eq!(
+        armed_value(&mut carrier_b, &mut memory, b_first),
+        (OK, false)
+    );
+    assert_eq!(
+        timer_syscall(
+            &mut carrier_b,
+            &mut memory,
+            TIMER_DELETE,
+            [b_first, 0, 0, 0, 0, 0],
+        ),
+        OK
+    );
+    assert_eq!(
+        timer_syscall(
+            &mut carrier_b,
+            &mut memory,
+            TIMER_GETTIME,
+            [b_first, CUR_SPEC, 0, 0, 0, 0],
+        ),
+        EINVAL
+    );
+    assert_eq!(
+        armed_value(&mut carrier_a, &mut memory, a_first),
+        (OK, true)
+    );
+    for id in [a_first, a_second] {
+        assert_eq!(
+            timer_syscall(
+                &mut carrier_a,
+                &mut memory,
+                TIMER_DELETE,
+                [id, 0, 0, 0, 0, 0],
+            ),
+            OK
+        );
+    }
+}
