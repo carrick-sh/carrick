@@ -604,15 +604,15 @@
     {
       "family": "personality_ref",
       "crate_name": "carrick-kernel",
-      "ceiling": 2791,
-      "reason": "#1790: step 2 moves Linux splice(2) and tee(2) argument validation out of carrick-kernel into carrick-personality-linux::splice so the ring and host venues share one validator instead of duplicating Linux rules. The rise is transfer.rs calling those shared validator items; it retires when host-side splice/tee dispatch leaves carrick-kernel under #1790 / #3734.",
+      "ceiling": 2792,
+      "reason": "#1790: step 2 moves Linux splice(2) and tee(2) argument validation out of carrick-kernel into carrick-personality-linux::splice so the ring and host venues share one validator instead of duplicating Linux rules. The rise is transfer.rs calling those shared validator items; it retires when host-side splice/tee dispatch leaves carrick-kernel under #1790 / #3734. #3833 adds one test-only reference: the per-process POSIX timer exit witness names LinuxWaitStatus to drive the production exit_task commit; it retires with the lifecycle types' move under #3734.",
       "issue": 1790
     },
     {
       "family": "personality_ref",
       "crate_name": "carrick-hal",
-      "ceiling": 145,
-      "reason": "#3833 consolidates POSIX timer arm, expiry and retirement under the per-carrier neutral owner while retaining carrick-hal's existing Linux signal-delivery boundary. The source census sees five more references across compiled lane variants, but this adds no dependency or backend copy and deletes the HVF timer implementation; the remaining personality delivery boundary retires under #3734.",
+      "ceiling": 146,
+      "reason": "#3833 consolidates POSIX timer arm, expiry and retirement under the per-carrier neutral owner while retaining carrick-hal's existing Linux signal-delivery boundary. The source census sees six more references across compiled lane variants (one in the per-process delivery-liveness witness), but this adds no dependency or backend copy and deletes the HVF timer implementation; the remaining personality delivery boundary retires under #3734.",
       "issue": 3734
     },
     {
