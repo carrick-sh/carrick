@@ -237,3 +237,11 @@ fn compile_affinity_count_fixture(dir: &std::path::Path) -> &'static str {
     );
     NAME
 }
+
+#[path = "support/service_panic.rs"]
+mod service_panic;
+
+#[test]
+fn kvm_service_panic_ends_run() {
+    service_panic::service_panic_ends_run(hvpatch_run_spec());
+}
