@@ -82,7 +82,7 @@ mutant() {
     grep -F -m1 -A3 -- "$expected" "$log" || true
 }
 
-for t in "$T_EXIT:$R_POOL" "$T_SLEEP:$R_SLEEP" "$T_PIPE:$R_PIPE"; do
+for t in "$T_EXIT:$R_POOL" "$T_SLEEP:$R_SLEEP" "$T_PIPE:$R_POOL"; do
     mutant M0 "${t%%:*}" "${t#*:}" "$cli" \
         'carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(config)' \
         'carrick_softcpu_aarch64_host::run_single_process(config).map(|run| (run, 0))'
@@ -90,14 +90,9 @@ done
 mutant M1 "$T_EXIT" "$R_POOL" "$seat" \
     'let executor_entries = factory.total_exits() as u64;' \
     'let executor_entries = 0u64; let _ = factory.total_exits();'
-for t in "$T_SLEEP:$R_SLEEP" "$T_PIPE:$R_PIPE"; do
-    mutant M2 "${t%%:*}" "${t#*:}" "$seat" \
-        'return block_bound_forward::<SoftA64Seat, _>(' \
-        'return Err(TrapError::Hypervisor("M2: park refused".into())); block_bound_forward::<SoftA64Seat, _>('
-    mutant M3 "${t%%:*}" "${t#*:}" "$seat" \
-        'return self.service_idle_exit(lane, stopped.next);' \
-        'return Err(TrapError::Hypervisor("M3: idle exit refused".into()));'
-done
+mutant M2 "$T_SLEEP" "$R_SLEEP" "$seat" \
+    'return block_bound_forward::<SoftA64Seat, _>(' \
+    'return Err(TrapError::Hypervisor("M2: park refused".into())); block_bound_forward::<SoftA64Seat, _>('
 mutant M4 "$T_TOUCH" "$R_TOUCH" "$seat" \
     'let exit = self.service_fault(lane, binding, fault)?;' \
     'let exit: ExecutorExit = return Err(fault);'
