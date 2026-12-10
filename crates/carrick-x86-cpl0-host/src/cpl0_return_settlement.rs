@@ -187,6 +187,12 @@ struct Cpl0Exclusion<'v, 'a, M: CarrierMemoryIo> {
 impl<M: CarrierMemoryIo> ExclusionSettlement for Cpl0Exclusion<'_, '_, M> {
     type Error = TrapError;
     type Returns = PauseSettlement;
+    fn settle_applied_grants(
+        &mut self,
+        excluded: &carrick_el1_abi::ExcludedEditor<'_>,
+    ) -> Result<(), TrapError> {
+        self.custody.settle_applied_backing_for_excluded(excluded)
+    }
     fn settle_cow_completions(
         &mut self,
         excluded: &carrick_el1_abi::ExcludedEditor<'_>,
