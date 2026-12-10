@@ -19940,7 +19940,11 @@ mod tests {
                     // Both borrowers hold `parent`'s MM; the borrowing child
                     // owns no MM of its own.
                     assert_eq!(
-                        graph.vfork_loans.tenancy(parent),
+                        graph.vfork_loans.tenancy_on(
+                            parent,
+                            carrick_el1_abi::ReservationMm::new(parent_address.mm.raw().get())
+                                .unwrap()
+                        ),
                         vfork_loans::MmTenancy::Lent { holders: two },
                         "a nested vfork holds its lender's MM owner's MM"
                     );
@@ -20000,7 +20004,11 @@ mod tests {
                     assert!(!graph.vfork_loans.lent_by(child, parent));
                     assert!(graph.vfork_loans.lent_by(nested_child, child));
                     assert_eq!(
-                        graph.vfork_loans.tenancy(parent),
+                        graph.vfork_loans.tenancy_on(
+                            parent,
+                            carrick_el1_abi::ReservationMm::new(parent_address.mm.raw().get())
+                                .unwrap()
+                        ),
                         vfork_loans::MmTenancy::Lent {
                             holders: NonZeroU32::MIN
                         },
@@ -20021,7 +20029,10 @@ mod tests {
                 drop(entry);
                 let graph = runtime.graph.lock();
                 assert_eq!(
-                    graph.vfork_loans.tenancy(parent),
+                    graph.vfork_loans.tenancy_on(
+                        parent,
+                        carrick_el1_abi::ReservationMm::new(parent_address.mm.raw().get()).unwrap()
+                    ),
                     vfork_loans::MmTenancy::Owned
                 );
                 assert!(graph.vfork_loans.is_empty());
@@ -20103,7 +20114,13 @@ mod tests {
                     );
                     {
                         let graph = runtime.graph.lock();
-                        assert!(graph.vfork_loans.is_orphaned(parent));
+                        assert!(
+                            graph.vfork_loans.is_orphaned_on(
+                                parent,
+                                carrick_el1_abi::ReservationMm::new(parent_address.mm.raw().get())
+                                    .unwrap()
+                            )
+                        );
                         assert!(graph.vfork_loans.lent_by(child, parent));
                         assert!(graph.owner.task(child).is_ok());
                     }
@@ -20131,7 +20148,10 @@ mod tests {
                     );
                     let graph = runtime.graph.lock();
                     assert!(graph.vfork_loans.is_empty());
-                    assert!(!graph.vfork_loans.is_orphaned(parent));
+                    assert!(!graph.vfork_loans.is_orphaned_on(
+                        parent,
+                        carrick_el1_abi::ReservationMm::new(parent_address.mm.raw().get()).unwrap()
+                    ));
                     continue;
                 }
                 assert!(
@@ -20152,7 +20172,10 @@ mod tests {
                 let graph = runtime.graph.lock();
                 assert!(graph.vfork_loans.lent_by(child, parent));
                 assert_eq!(
-                    graph.vfork_loans.tenancy(parent),
+                    graph.vfork_loans.tenancy_on(
+                        parent,
+                        carrick_el1_abi::ReservationMm::new(parent_address.mm.raw().get()).unwrap()
+                    ),
                     vfork_loans::MmTenancy::Owned,
                     "a departed borrower still counted as a holder of its lender's MM"
                 );
