@@ -1820,11 +1820,14 @@ mod overlay_dispatch_tests {
     fn zero_device_read_and_pread_commit_a_writable_prefix() {
         let mut h = Harness::new();
         let path = h.put_str("/dev/zero");
-        let fd = returned(h.call(56, [LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
+        let fd = returned(h.call(56, [carrick_abi::LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
         let output = MEM_BASE + MEM_LEN as u64 - 4096;
-        for nr in [63, 67] {
+        for syscall_nr in [63, 67] {
             h.memory.write_bytes(output, &[0x79; 32]).unwrap();
-            assert_eq!(returned(h.call(nr, [fd, output, 8192, 0, 0, 0])), 4096);
+            assert_eq!(
+                returned(h.call(syscall_nr, [fd, output, 8192, 0, 0, 0])),
+                4096
+            );
             assert_eq!(h.memory.read_bytes(output, 32).unwrap(), [0; 32]);
         }
     }
@@ -1833,7 +1836,7 @@ mod overlay_dispatch_tests {
     fn self_pagemap_read_advances_by_the_writable_prefix() {
         let mut h = Harness::new();
         let path = h.put_str("/proc/self/pagemap");
-        let fd = returned(h.call(56, [LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
+        let fd = returned(h.call(56, [carrick_abi::LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
         let output = MEM_BASE + MEM_LEN as u64 - 4096;
         assert_eq!(returned(h.call(63, [fd, output, 8192, 0, 0, 0])), 4096);
         assert_eq!(
@@ -1854,12 +1857,18 @@ mod overlay_dispatch_tests {
         let mut h = Harness::new();
         h.dispatcher.set_fs_backend(Box::new(backend));
         let path = h.put_str("/input");
-        let fd = returned(h.call(56, [LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
+        let fd = returned(h.call(56, [carrick_abi::LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
         let output = MEM_BASE + MEM_LEN as u64;
         h.memory.bytes.resize(MEM_LEN + STAGED + TAIL, 0x81);
-        for nr in [67, 63] {
+        for syscall_nr in [67, 63] {
             h.memory.write_bytes(output + STAGED as u64, &[0x81; TAIL]).unwrap();
-            assert_eq!(returned(h.call(nr, [fd, output, (STAGED + TAIL) as u64, 0, 0, 0])), STAGED as i64);
+            assert_eq!(
+                returned(h.call(
+                    syscall_nr,
+                    [fd, output, (STAGED + TAIL) as u64, 0, 0, 0]
+                )),
+                STAGED as i64
+            );
             assert_eq!(h.memory.read_bytes(output + STAGED as u64 - 1, 2).unwrap(), [0x27, 0x81]);
         }
         assert_eq!(returned(h.call(63, [fd, output, TAIL as u64, 0, 0, 0])), TAIL as i64);
@@ -1882,9 +1891,9 @@ mod overlay_dispatch_tests {
         let fd = returned(h.call(
             56,
             [
-                LINUX_AT_FDCWD,
+                carrick_abi::LINUX_AT_FDCWD,
                 dir,
-                carrick_abi::LINUX_O_TMPFILE | LINUX_O_RDWR,
+                carrick_abi::LINUX_O_TMPFILE | carrick_abi::LINUX_O_RDWR,
                 0o640,
                 0,
                 0,
@@ -1904,7 +1913,14 @@ mod overlay_dispatch_tests {
         let (outcome, allocations) = crate::dispatch::allocation_meter::measure_stats(|| {
             h.call(
                 37,
-                [fd, empty, LINUX_AT_FDCWD, target, LINUX_AT_EMPTY_PATH, 0],
+                [
+                    fd,
+                    empty,
+                    carrick_abi::LINUX_AT_FDCWD,
+                    target,
+                    carrick_abi::LINUX_AT_EMPTY_PATH,
+                    0,
+                ],
             )
         });
         assert_eq!(

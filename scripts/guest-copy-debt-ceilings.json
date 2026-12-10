@@ -30,7 +30,7 @@
   "error-collapse:crates/carrick-kernel/src/dispatch/futex.rs": 1,
   "error-collapse:crates/carrick-kernel/src/dispatch/io_buffers.rs": 6,
   "error-collapse:crates/carrick-kernel/src/dispatch/io_pipe.rs": 2,
-  "error-collapse:crates/carrick-kernel/src/dispatch/ioring.rs": 10,
+  "error-collapse:crates/carrick-kernel/src/dispatch/ioring.rs": 7,
   "error-collapse:crates/carrick-kernel/src/dispatch/mem.rs": 1,
   "error-collapse:crates/carrick-kernel/src/dispatch/mem/backing.rs": 1,
   "error-collapse:crates/carrick-kernel/src/dispatch/mem/madvise.rs": 2,
