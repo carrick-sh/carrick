@@ -162,6 +162,20 @@ pub(crate) fn emit_block_chained(
                 patch_rel32(&mut code, taken, taken_entry);
                 (target, *va, EXIT_REASON_CONTINUE, true)
             }
+            Some(NativeBranch::Call { target, return_va }) => {
+                // CALL is PUSH of the return address, then JMP: the push
+                // uses the block's own soft-TLB probe, and the jump is a
+                // plain exit that can be linked to the callee.
+                emit_inline_call_push(
+                    &mut code,
+                    return_va,
+                    *va,
+                    block.start,
+                    &mut info_factory,
+                    &mut cold_paths,
+                )?;
+                (target, *va, EXIT_REASON_CONTINUE, true)
+            }
             None => (*va, *va, EXIT_REASON_CFLOW, false),
         },
         BlockExit::Sensitive { va, resume, .. } => (*resume, *va, EXIT_REASON_SENSITIVE, false),
@@ -211,18 +225,30 @@ enum NativeBranch {
         target: u64,
         fallthrough: u64,
     },
+    /// `CALL rel32`: the return address is pushed in line, then it is a jump.
+    Call {
+        target: u64,
+        return_va: u64,
+    },
 }
 
-/// A direct `JMP` or `Jcc` whose destinations are canonical needs nothing
-/// from the resolver: its exit stores the destination RIP and reports plain
-/// control flow, exactly the state [`crate::cflow::resolve_cflow`] leaves.
-/// Everything else stays with the resolver: a non-canonical destination
-/// (`#GP`), `JRCXZ`/`LOOP*` (they read or write RCX), calls and returns
-/// (stack access) and indirect branches.
+/// A direct `JMP`, `Jcc` or `CALL rel32` whose destinations are canonical
+/// needs nothing from the resolver: its exit stores the destination RIP and
+/// reports plain control flow, exactly the state
+/// [`crate::cflow::resolve_cflow`] leaves (a call pushes its return address
+/// first, see [`emit_inline_call_push`]). Everything else stays with the
+/// resolver: a non-canonical destination (`#GP`, raised before a call
+/// pushes), `JRCXZ`/`LOOP*` (they read or write RCX), returns (the
+/// destination comes from the stack) and indirect branches and calls.
 fn native_direct_branch(raw: &Instruction, kind: CflowKind) -> Option<NativeBranch> {
     match kind {
         CflowKind::DirectJump { target } if is_canonical_va(target) => {
             Some(NativeBranch::Jump { target })
+        }
+        CflowKind::DirectCall { target, return_va }
+            if raw.code() == Code::Call_rel32_64 && is_canonical_va(target) =>
+        {
+            Some(NativeBranch::Call { target, return_va })
         }
         CflowKind::ConditionalBranch {
             target,
@@ -329,6 +355,47 @@ fn emit_inline_stack_op(
         Code::Lea_r64_m,
         Register::RSP,
         MemoryOperand::with_base_displ(Register::RSP, displacement),
+    ))?;
+    emit_lea(code, &adjust, va, info_factory)
+}
+
+/// The push half of `CALL rel32`: store `return_va` at `[RSP - 8]` through
+/// the block's soft-TLB probe, then move RSP. The store comes first, so a
+/// fault leaves RSP and RIP at the call (SDM Vol. 2A CALL). No guest
+/// register is free to carry the 64-bit immediate, so guest RAX is parked
+/// around the store itself; `MOV` and `LEA` leave the flags alone.
+fn emit_inline_call_push(
+    code: &mut Vec<u8>,
+    return_va: u64,
+    va: u64,
+    block_start: u64,
+    info_factory: &mut InstructionInfoFactory,
+    cold_paths: &mut Vec<ColdSlowPath>,
+) -> Result<(), EmitError> {
+    let synth = |result: Result<Instruction, iced_x86::IcedError>| {
+        result.map_err(|e| EmitError::EncodeFailed {
+            va,
+            detail: e.to_string(),
+        })
+    };
+    let store = synth(Instruction::with2(
+        Code::Mov_rm64_r64,
+        MemoryOperand::with_base_displ(Register::RSP, -8),
+        Register::RAX,
+    ))?;
+    emit_mem_insn_storing(
+        code,
+        &store,
+        va,
+        block_start,
+        info_factory,
+        cold_paths,
+        Some(return_va),
+    )?;
+    let adjust = synth(Instruction::with2(
+        Code::Lea_r64_m,
+        Register::RSP,
+        MemoryOperand::with_base_displ(Register::RSP, -8),
     ))?;
     emit_lea(code, &adjust, va, info_factory)
 }
@@ -461,6 +528,22 @@ fn emit_mem_insn(
     info_factory: &mut InstructionInfoFactory,
     cold_paths: &mut Vec<ColdSlowPath>,
 ) -> Result<(), EmitError> {
+    emit_mem_insn_storing(code, insn, va, block_start, info_factory, cold_paths, None)
+}
+
+/// [`emit_mem_insn`]. With `rax_immediate`, `insn` is a store from RAX and
+/// the value stored is that immediate: guest RAX is parked in the context
+/// around the store, on the fast path and in the copy the slow path runs
+/// against its bounce buffer.
+fn emit_mem_insn_storing(
+    code: &mut Vec<u8>,
+    insn: &Instruction,
+    va: u64,
+    block_start: u64,
+    info_factory: &mut InstructionInfoFactory,
+    cold_paths: &mut Vec<ColdSlowPath>,
+    rax_immediate: Option<u64>,
+) -> Result<(), EmitError> {
     if !(0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory) {
         emit_exit_stub(code, va, va, EXIT_REASON_EXCEPTION);
         return Ok(());
@@ -546,7 +629,14 @@ fn emit_mem_insn(
     emit_restore_flags_and_rax_rcx(code);
 
     let mut exec_bytes = Vec::with_capacity(32);
+    if let Some(immediate) = rax_immediate {
+        emit_mov_r15_disp32_from_gpr(&mut exec_bytes, CTX_VIRT_SPILL0_OFF as i32, 0);
+        emit_movabs(&mut exec_bytes, 0x48, 0xB8, immediate);
+    }
     emit_rewritten_mem_op(&mut exec_bytes, insn, va, info_factory)?;
+    if rax_immediate.is_some() {
+        emit_mov_gpr_from_r15_disp32(&mut exec_bytes, 0, CTX_VIRT_SPILL0_OFF as i32);
+    }
     code.extend_from_slice(&exec_bytes);
     let after_insn_off = code.len();
 

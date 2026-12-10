@@ -6802,8 +6802,8 @@ fn chained_direct_branch_loop_never_reaches_the_resolver() {
 
 #[test]
 fn branches_that_need_the_resolver_still_reach_it() {
-    // jrcxz reads RCX, loop writes it, call and ret touch the stack, and an
-    // indirect jump reads a register: one resolution each.
+    // jrcxz reads RCX, loop writes it, and an indirect call or jump reads a
+    // register: one resolution each.
     // ZF is set throughout: loope takes its branch on it, loopne does not.
     for (snippet, rcx, want_off, want_rcx) in [
         (&[0xe3, 0x35][..], 0u64, 2 + 0x35u64, 0u64),
@@ -6837,20 +6837,22 @@ fn branches_that_need_the_resolver_still_reach_it() {
         assert_eq!(cpu.context().gpr[reg::RCX], want_rcx);
         assert_eq!(cpu.cflow_resolution_count(), 1);
     }
-    // call +0x35; then ret at the target is not mapped, so only the call runs.
-    let (mut cpu, mut mem, va) = setup_snippet(&[0xe8, 0x35, 0, 0, 0]);
+    // call rax: the destination is read from a register, the push is the
+    // resolver's.
+    let (mut cpu, mut mem, va) = setup_snippet(&[0xff, 0xd0]);
     let rsp = cpu.context().gpr[reg::RSP];
+    cpu.context_mut().gpr[reg::RAX] = va + 0x35;
     step_ok(
         &mut cpu,
         &mut mem,
         SoftCpuExit::Continue {
-            next_rip: va + 5 + 0x35,
+            next_rip: va + 0x35,
         },
     );
     assert_eq!(cpu.context().gpr[reg::RSP], rsp - 8);
     assert_eq!(
         mem.read_direct(rsp - 8, 8).unwrap(),
-        (va + 5).to_le_bytes().to_vec()
+        (va + 2).to_le_bytes().to_vec()
     );
     assert_eq!(cpu.cflow_resolution_count(), 1);
     // jmp rax
@@ -6890,6 +6892,113 @@ fn direct_branch_to_a_non_canonical_target_faults_through_the_resolver() {
         assert_eq!(cpu.context().rip, va);
         assert_eq!(cpu.cflow_resolution_count(), 1);
     }
+}
+
+/// A code page and a two-page stack high in the user half, so a return
+/// address has bits above bit 32 and does not sign-extend from 32 bits.
+const HIGH_CODE_VA: u64 = 0x0000_7abc_9eed_b000;
+const HIGH_STACK_VA: u64 = 0x0000_7abc_a000_0000;
+
+fn setup_high_snippet(code: &[u8]) -> (SoftCpu, TestSoftMmuMemory) {
+    let mut mem = TestSoftMmuMemory::new();
+    mem.map_range(HIGH_CODE_VA, 4096, PagePerms::USER_RX);
+    mem.write_direct(HIGH_CODE_VA, code);
+    mem.map_range(HIGH_STACK_VA, 8192, PagePerms::USER_RW);
+    let mut cpu = SoftCpu::new(mem.extents()).expect("SoftCpu");
+    cpu.context_mut().rip = HIGH_CODE_VA;
+    (cpu, mem)
+}
+
+/// `CALL rel32` runs whole inside translated code (#3863): the return
+/// address is stored through the block's soft-TLB probe, RSP moves after the
+/// store, no guest register or flag changes, and neither the resolver nor
+/// the complex-step helper is entered.
+#[test]
+fn direct_call_pushes_its_return_address_inside_translated_code() {
+    const FLAGS: u64 = 2 | 0x8d5;
+    const RAX: u64 = 0x8123_4567_89ab_cdef;
+    const FILL: u8 = 0x5a;
+    // An aligned stack (the warm TLB path after the first miss), and one
+    // whose return-address slot straddles the two stack pages (the bounce
+    // buffer path), twice each: the second call runs the cached block.
+    for rsp in [HIGH_STACK_VA + 4096 + 0x800, HIGH_STACK_VA + 4096 + 3] {
+        // call +0x12345 (a displacement that needs three bytes)
+        let (mut cpu, mut mem) = setup_high_snippet(&[0xe8, 0x45, 0x23, 0x01, 0x00]);
+        let (ret, target) = (HIGH_CODE_VA + 5, HIGH_CODE_VA + 5 + 0x0001_2345);
+        assert_ne!(ret, ret as u32 as i32 as i64 as u64, "needs all 64 bits");
+        for round in 0..2u64 {
+            let rsp = rsp - 16 * round;
+            mem.write_direct(rsp - 16, &[FILL; 24]);
+            cpu.context_mut().rip = HIGH_CODE_VA;
+            cpu.context_mut().gpr[reg::RSP] = rsp;
+            cpu.context_mut().gpr[reg::RAX] = RAX;
+            cpu.context_mut().rflags = FLAGS;
+            step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip: target });
+            assert_eq!(cpu.context().rip, target);
+            assert_eq!(cpu.context().gpr[reg::RSP], rsp - 8, "rsp={rsp:#x}");
+            assert_eq!(cpu.context().gpr[reg::RAX], RAX, "RAX carried the push");
+            assert_eq!(cpu.context().rflags & 0x8d5, FLAGS & 0x8d5);
+            let mut want = vec![FILL; 24];
+            want[8..16].copy_from_slice(&ret.to_le_bytes());
+            assert_eq!(
+                mem.read_direct(rsp - 16, 24).unwrap(),
+                want,
+                "exactly the eight bytes below RSP hold the return address (rsp={rsp:#x})"
+            );
+        }
+        assert_eq!(cpu.translation_count(), 1);
+        assert_eq!(
+            cpu.cflow_resolution_count(),
+            0,
+            "the call left translated code for the resolver"
+        );
+        assert_eq!(cpu.complex_step_count(), 0);
+    }
+}
+
+/// A call whose return-address slot straddles into an unmapped page faults
+/// whole: `#PF` names the call, and RSP, RIP and the mapped half of the slot
+/// are untouched.
+#[test]
+fn direct_call_with_a_half_mapped_return_slot_faults_before_anything_moves() {
+    let (mut cpu, mut mem) = setup_high_snippet(&[0xe8, 0x45, 0x23, 0x01, 0x00]);
+    // The slot's low three bytes are on the unmapped page below the stack.
+    let rsp = HIGH_STACK_VA + 5;
+    mem.write_direct(HIGH_STACK_VA, &[0x5a; 16]);
+    cpu.context_mut().gpr[reg::RSP] = rsp;
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        pf(HIGH_CODE_VA, PF_ERR_WRITE | PF_ERR_USER, rsp - 8),
+    );
+    assert_eq!(
+        (cpu.context().rip, cpu.context().gpr[reg::RSP]),
+        (HIGH_CODE_VA, rsp)
+    );
+    assert_eq!(mem.read_direct(HIGH_STACK_VA, 16).unwrap(), vec![0x5a; 16]);
+}
+
+/// A direct call to a non-canonical address is `#GP(0)` at the call, raised
+/// before the push: the resolver's order, kept by leaving such a call to it.
+#[test]
+fn direct_call_to_a_non_canonical_target_faults_before_it_pushes() {
+    let page = 0x0000_7fff_ffff_f000u64;
+    let va = page + 0xff0;
+    let mut mem = TestSoftMmuMemory::new();
+    mem.map_range(page, 4096, PagePerms::USER_RX);
+    // call +0x7f: past the last canonical user address.
+    mem.write_direct(va, &[0xe8, 0x7f, 0, 0, 0]);
+    mem.map_range(HIGH_STACK_VA, 8192, PagePerms::USER_RW);
+    let rsp = HIGH_STACK_VA + 4096;
+    mem.write_direct(rsp - 16, &[0x5a; 16]);
+    let mut cpu = SoftCpu::new(mem.extents()).expect("SoftCpu");
+    cpu.context_mut().rip = va;
+    cpu.context_mut().gpr[reg::RSP] = rsp;
+    assert_eq!(va + 5 + 0x7f, 0x0000_8000_0000_0074);
+    step_ok(&mut cpu, &mut mem, gp(va));
+    assert_eq!((cpu.context().rip, cpu.context().gpr[reg::RSP]), (va, rsp));
+    assert_eq!(mem.read_direct(rsp - 16, 16).unwrap(), vec![0x5a; 16]);
+    assert_eq!(cpu.cflow_resolution_count(), 1);
 }
 
 const STACK_OP_VALUES: [(usize, u64); 5] = [
