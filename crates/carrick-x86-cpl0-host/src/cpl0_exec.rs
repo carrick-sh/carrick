@@ -2149,6 +2149,16 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         }
         if known {
             self.settle_exec_predecessors()?;
+            // The settlement just quarantined a retained predecessor. The
+            // ring's retired-space drain ran before this crossing, so the
+            // space-retired doorbell that reclaims a quarantined child may
+            // already have passed for it: drain here, on the maintenance
+            // root, as that doorbell would (#3799).
+            if effects.contains(carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED) {
+                let venue = carrick_hal::fork_stock::ReclaimExecution::maintenance_root(live, live)
+                    .ok_or_else(|| fail("exec settlement off the maintenance root"))?;
+                self.drain_fork_quarantine_in(venue)?;
+            }
             record.accept();
         } else {
             record.refuse();
