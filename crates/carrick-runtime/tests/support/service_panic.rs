@@ -7,7 +7,7 @@ use std::time::Duration;
 use camino::Utf8PathBuf;
 use carrick_kernel::dispatch::{PipedOutput, StdioSink};
 use carrick_kernel::kernel::container::LaunchContext;
-use carrick_runtime::{CarrierRuntime, Runtime, RuntimeExtensions, prepare_on};
+use carrick_runtime::{CarrierRuntime, Runtime, RuntimeError, RuntimeExtensions, prepare_on};
 use carrick_spec::{Mount, PidMode, RunSpec, StdioMode};
 use wait_timeout::ChildExt;
 
@@ -105,6 +105,16 @@ int main(void) {
     let result = outcome.expect("carrier panic is a signaled guest exit");
     assert_eq!(result.terminating_signal, Some(6));
     assert_eq!(result.exit_code, 134);
+    let launch = LaunchContext::from_process_env().expect("foreground launch context");
+    assert!(
+        matches!(
+            carrier.reserve(launch),
+            Err(RuntimeError::CarrierClosing
+                | RuntimeError::CarrierClosed
+                | RuntimeError::CarrierFailed(_))
+        ),
+        "panic terminal must close carrier admission"
+    );
     carrier.shutdown_wait().expect("join the panicking carrier");
     drop(carrier);
 
