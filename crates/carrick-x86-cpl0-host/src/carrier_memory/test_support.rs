@@ -2370,6 +2370,233 @@ pub fn prepare_settlement_refuses_a_leaf_outside_its_ceiling(make: fn() -> Memor
     assert!(quarantined);
 }
 
+/// How far a sibling's `munmap` of the grant's second page got before the
+/// grant's settlement ([`settle_prepare_after_a_sibling_unmap`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SiblingUnmap {
+    /// The ring retired the leaf; its return is still owed.
+    Retired,
+    /// The owed return was settled too, ahead of the grant: the leaf is
+    /// cleared. Out of edit order.
+    ReturnSettled,
+}
+
+/// The retired terminals of `span`, as the owed-return settlement observes
+/// them under its exclusion.
+fn owed_terminals(
+    memory: &CarrierMemory<MemoryTestIo>,
+    root: RootGpa,
+    span: PageSpan,
+) -> Vec<carrick_el1::memory::RetiredTerminal> {
+    let words = memory.words();
+    let mut terminals = Vec::new();
+    carrick_el1::memory::owed_retired_terminals::<carrick_el1::memory::X86AnonymousDecode>(
+        &|pa| words.load(pa).ok(),
+        root.address().raw(),
+        span.va,
+        span.len,
+        &mut |terminal| terminals.push(terminal),
+    )
+    .unwrap();
+    terminals
+}
+
+/// #3153: the ring applies a first touch's Prepare (RW, two pages, the
+/// first resident) and releases the MM's editor before the host settles it,
+/// so a sibling thread's `munmap` of the second page can land between the
+/// two: the ring retires the leaf (`unmap`), and an exclusion may settle its
+/// owed return. Applies every edit through the production descriptor
+/// executor and `CarrierMemory::clear_settled_return`, then settles the
+/// Prepare through `CarrierMemory::publish` with `custody`. Returns the
+/// settlement, whether the carrier is quarantined, and the memory.
+fn settle_prepare_after_a_sibling_unmap(
+    make: fn() -> MemoryTestIo,
+    custody: SettlementCustody,
+    unmap: SiblingUnmap,
+) -> (
+    Result<GuestMmuPublication, MemoryError>,
+    bool,
+    CarrierMemory<MemoryTestIo>,
+    AddressContext<RootGpa>,
+) {
+    let mut memory = CarrierMemory::new(make()).unwrap();
+    memory.install(&[backing(0x1000, 0x4000, 1)]).unwrap();
+    let context = AddressContext {
+        root: root(0x1000),
+        mm: MmGeneration::new(nz(1)),
+        generation: ContextGeneration::new(nz(1)),
+    };
+    memory.install_root(nz(1), context).unwrap();
+    let data = backing(0x800000, 2 * PAGE as usize, 2);
+    let tables = [root(0x2000), root(0x3000), root(0x4000)];
+    let prepare = DescriptorTxn {
+        id: DescriptorTxnId {
+            mm_key: nz(1),
+            generation: nz(1),
+        },
+        root: context.root,
+        tables: &tables,
+        op: DescriptorOp::Prepare {
+            span: PageSpan::new(0x4000, 2 * PAGE),
+            output: FrameGpa::new(0x800000),
+            permissions: Permissions {
+                writable: true,
+                executable: false,
+                user: true,
+            },
+            resident: PageSpan::new(0x4000, PAGE),
+            backing: data.identity,
+        },
+    };
+    let mut inventory = Inventory {
+        live: true,
+        fail_publish: false,
+        fail_commit: false,
+        fail_rollback: false,
+    };
+    memory.prepare(&[data], &mut inventory).unwrap();
+    let receipt = execute_descriptor_txn(
+        &memory.words(),
+        &prepare,
+        context.root,
+        &mut InlineJournal::new(),
+    );
+    let publication = GuestMmuPublication::from_x86_receipt(&prepare, &receipt).unwrap();
+    // The sibling's munmap of the second page, applied in the ring after
+    // the editor's release and before this settlement.
+    let unmapped = PageSpan::new(0x5000, PAGE);
+    let retire = DescriptorTxn {
+        id: DescriptorTxnId {
+            mm_key: nz(1),
+            generation: nz(2),
+        },
+        root: context.root,
+        tables: &[],
+        op: DescriptorOp::Retire(unmapped),
+    };
+    let retired = execute_descriptor_txn(
+        &memory.words(),
+        &retire,
+        context.root,
+        &mut InlineJournal::new(),
+    );
+    assert!(
+        matches!(retired.outcome, DescriptorOutcome::Applied { .. }),
+        "the sibling's munmap retires the leaf: {:?}",
+        retired.outcome
+    );
+    let (entry, _) = read_terminal_descriptor(
+        &memory.words(),
+        context.root,
+        carrick_guest_arch::UserVa::new(0x5000),
+    )
+    .unwrap();
+    // Not present, retired, and still naming the grant's own frame.
+    assert_eq!(
+        entry & (PRESENT | PREPARED | RETIRED | ADDRESS),
+        RETIRED | 0x801000,
+        "{entry:#x}"
+    );
+    if unmap == SiblingUnmap::ReturnSettled {
+        let terminals = owed_terminals(&memory, context.root, unmapped);
+        assert_eq!(terminals.len(), 1);
+        memory
+            .clear_settled_return(nz(1), context.root, unmapped, &terminals)
+            .unwrap();
+    }
+    let settled = memory.publish(&prepare, publication, custody, &mut inventory);
+    let quarantined = memory.is_quarantined();
+    (settled, quarantined, memory, context)
+}
+
+/// #3153: with the editor released, the settlement accepts a page a
+/// sibling's `munmap` already retired: the leaf still names the grant's own
+/// frame, kept for its owed return. It used to quarantine the carrier
+/// ("guest MMU publication live descriptor mismatch"). The return then
+/// settles after the grant and releases exactly that page's alias edge.
+pub fn prepare_settlement_accepts_a_page_a_sibling_unmapped_before_it(make: fn() -> MemoryTestIo) {
+    let (settled, quarantined, mut memory, context) = settle_prepare_after_a_sibling_unmap(
+        make,
+        SettlementCustody::EditorReleased,
+        SiblingUnmap::Retired,
+    );
+    assert!(
+        settled.is_ok(),
+        "a Prepare settles over a sibling's later munmap: {settled:?}"
+    );
+    assert!(!quarantined);
+    let spans = |memory: &CarrierMemory<MemoryTestIo>| -> Vec<(u64, u64)> {
+        memory.aliases[&nz(1)]
+            .values()
+            .map(|alias| (alias.span.va, alias.span.len))
+            .collect()
+    };
+    assert_eq!(spans(&memory), [(0x4000, 2 * PAGE)]);
+    // The owed return settles next, in edit order.
+    let unmapped = PageSpan::new(0x5000, PAGE);
+    let terminals = owed_terminals(&memory, context.root, unmapped);
+    assert_eq!(terminals.len(), 1);
+    memory
+        .clear_settled_return(nz(1), context.root, unmapped, &terminals)
+        .unwrap();
+    assert!(!memory.is_quarantined());
+    assert_eq!(
+        spans(&memory),
+        [(0x4000, PAGE)],
+        "the return released the unmapped page's alias edge and kept the live one"
+    );
+}
+
+/// A settlement whose editor was held through it has no sibling to explain
+/// a retired leaf: it is still a broken guest.
+pub fn prepare_settlement_with_its_editor_held_refuses_a_retired_leaf(make: fn() -> MemoryTestIo) {
+    let (settled, quarantined, _, _) = settle_prepare_after_a_sibling_unmap(
+        make,
+        SettlementCustody::EditorHeld,
+        SiblingUnmap::Retired,
+    );
+    let error = settled.unwrap_err();
+    assert!(
+        error
+            .0
+            .starts_with("guest MMU publication live descriptor mismatch: va=0x5000 "),
+        "{}",
+        error.0
+    );
+    assert!(quarantined);
+}
+
+/// #3153: a leaf whose owed return already settled is cleared, and no
+/// custody explains a cleared leaf to a grant's settlement: the grant's
+/// alias edge would name a page no descriptor holds. The settlement refuses
+/// it; the exclusion sequence keeps this order from happening
+/// (`ExclusionSettlement::settle_applied_grants`).
+pub fn prepare_settlement_refuses_a_page_whose_return_settled_before_it(
+    make: fn() -> MemoryTestIo,
+) {
+    let (settled, quarantined, memory, _) = settle_prepare_after_a_sibling_unmap(
+        make,
+        SettlementCustody::EditorReleased,
+        SiblingUnmap::ReturnSettled,
+    );
+    let error = settled.unwrap_err();
+    assert!(
+        error
+            .0
+            .starts_with("guest MMU publication live descriptor mismatch: va=0x5000 entry=0x0 "),
+        "{}",
+        error.0
+    );
+    assert!(quarantined);
+    assert!(
+        memory
+            .aliases
+            .get(&nz(1))
+            .is_none_or(|aliases| aliases.is_empty()),
+        "a refused settlement records no alias edge"
+    );
+}
+
 /// What the private-anonymous witness reads after an owner grant settled.
 pub struct SettledOwnerGrant {
     pub memory: CarrierMemory<MemoryTestIo>,
@@ -2392,7 +2619,37 @@ pub fn owner_grant_settled_after_a_fork(
     make: fn() -> MemoryTestIo,
     fork_arms: bool,
 ) -> SettledOwnerGrant {
+    owner_grant_settled_after(
+        make,
+        if fork_arms {
+            SiblingEdit::ForkArms
+        } else {
+            SiblingEdit::None
+        },
+    )
+}
+
+/// What a sibling thread did to an owner grant's leaves between the ring's
+/// editor release and the host's settlement ([`owner_grant_settled_after`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SiblingEdit {
+    None,
+    /// A fork (a vfork is served as one) armed both leaves (#3151).
+    ForkArms,
+    /// A `munmap` retired the second page; its return is still owed (#3153).
+    Unmaps,
+}
+
+/// [`owner_grant_settled_after_a_fork`] for any [`SiblingEdit`]: the grant
+/// and the sibling's edit go through the production projection and
+/// descriptor executor, and the grant settles through
+/// `CarrierMemory::publish` ([`SettlementCustody::EditorReleased`]).
+pub fn owner_grant_settled_after(
+    make: fn() -> MemoryTestIo,
+    edit: SiblingEdit,
+) -> SettledOwnerGrant {
     use carrick_mmu_core::aarch64::descriptor_txn as wire;
+    let fork_arms = edit == SiblingEdit::ForkArms;
     let mut memory = CarrierMemory::new(make()).unwrap();
     memory.install(&[backing(0x1000, 0x4000, 1)]).unwrap();
     let context = AddressContext {
@@ -2475,6 +2732,28 @@ pub fn owner_grant_settled_after_a_fork(
             assert_eq!(entry & (COW | WRITE), COW, "{va:#x}: {entry:#x}");
         }
     }
+    if edit == SiblingEdit::Unmaps {
+        let retire = DescriptorTxn {
+            id: DescriptorTxnId {
+                mm_key: nz(1),
+                generation: nz(2),
+            },
+            root: context.root,
+            tables: &[],
+            op: DescriptorOp::Retire(PageSpan::new(0x5000, PAGE)),
+        };
+        let retired = execute_descriptor_txn(
+            &memory.words(),
+            &retire,
+            context.root,
+            &mut InlineJournal::new(),
+        );
+        assert!(
+            matches!(retired.outcome, DescriptorOutcome::Applied { .. }),
+            "the sibling's munmap retires the second page: {:?}",
+            retired.outcome
+        );
+    }
     carrick_mmu_core::x86::owner_mmu::X86Mmu::project_grant(register, &grant, |native| {
         memory.publish(
             native,
@@ -2484,8 +2763,8 @@ pub fn owner_grant_settled_after_a_fork(
         )
     })
     .unwrap()
-    // #3151: an owner grant settles over leaves a fork armed after the
-    // editor's release.
+    // #3151, #3153: an owner grant settles over leaves a fork armed, or a
+    // sibling's munmap retired, after the editor's release.
     .unwrap();
     SettledOwnerGrant {
         memory,

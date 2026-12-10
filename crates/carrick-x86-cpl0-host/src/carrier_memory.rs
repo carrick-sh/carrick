@@ -2100,8 +2100,8 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             self.quarantined = true;
             return Err(error(format!(
                 "guest MMU publication live descriptor mismatch: va={va:#x} entry={entry:#x} \
-                 custody={custody:?} op={:?}",
-                txn.op
+                 custody={custody:?} generation={} op={:?}",
+                txn.id.generation, txn.op
             )));
         }
         let target = match self.authenticate(txn.id.mm_key, txn.op) {
@@ -2230,7 +2230,17 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                     // runs without excluding the other CPU: its in-guest
                     // first touch may already have published one (same
                     // output, checked above) and written it.
-                    let state = if resident.contains(va) {
+                    // With the editor released, a sibling's `munmap` may
+                    // already have retired the page (#3153): the leaf keeps
+                    // this grant's frame (checked above) for its owed
+                    // return, which settles after this grant
+                    // (`ExclusionSettlement::settle_applied_grants`).
+                    let retired = custody == SettlementCustody::EditorReleased
+                        && private_leaf_state(entry)
+                            == carrick_guest_arch::El1PrivateLeafState::Retired;
+                    let state = if retired {
+                        true
+                    } else if resident.contains(va) {
                         present && !prepared
                     } else {
                         present != prepared

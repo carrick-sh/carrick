@@ -78,7 +78,7 @@ impl PrivateAnonymousWitness {
         use carrick_guest_arch::{FrameGpa, UserVa};
         use carrick_mmu_core::x86::descriptor_txn::{
             ADDRESS, COW, DescriptorOp, PAGE, PREPARED, PRESENT, PRIVATE, RETIRED, WRITE,
-            read_terminal_descriptor,
+            private_leaf_state, read_terminal_descriptor,
         };
         let fail = |message: &str| carrick_hal::TrapError::Hypervisor(message.to_owned());
         let mm = grant.context.mm.raw();
@@ -159,10 +159,20 @@ impl PrivateAnonymousWitness {
                         SettlementCustody::EditorReleased => entry & COW != 0 && entry & WRITE == 0,
                         SettlementCustody::EditorHeld => false,
                     };
+                    // Likewise a sibling's `munmap` may have retired it
+                    // (#3153): the leaf keeps this frame and identity until
+                    // its owed return settles, after this grant.
+                    let retired = match grant.custody {
+                        SettlementCustody::EditorReleased => {
+                            private_leaf_state(entry)
+                                == carrick_guest_arch::El1PrivateLeafState::Retired
+                        }
+                        SettlementCustody::EditorHeld => false,
+                    };
                     if size != PAGE
                         || entry & PRIVATE == 0
-                        || entry & (PRESENT | PREPARED) == 0
-                        || entry & RETIRED != 0
+                        || (entry & (PRESENT | PREPARED) == 0) != retired
+                        || (entry & RETIRED != 0) != retired
                         || (entry & COW != 0 && !armed)
                         || entry & ADDRESS != pa
                         || grant
