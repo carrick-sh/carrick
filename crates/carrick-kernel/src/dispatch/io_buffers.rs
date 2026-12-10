@@ -241,9 +241,9 @@ pub(in crate::dispatch) fn read_from_repeatable_at(
             Err(errno) => return Err(DispatchError::Errno(errno)),
         };
         let Some(context) = owner else {
-            if let Err(error) = memory.write_bytes(at, &scratch[..read_len]) {
+            if copy_read_bytes(memory, at, &scratch[..read_len]) != read_len {
                 if copied == 0 {
-                    return Err(error.into());
+                    return Err(DispatchError::Errno(LINUX_EFAULT));
                 }
                 break;
             }
