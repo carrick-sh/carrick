@@ -4861,7 +4861,7 @@ mod anonymous_wait_cancellation_tests {
     ) {
         use carrick_core::lifecycle::Lifecycle as _;
         let fixture = native_exec_fixture_for::<C, B>(make_words);
-        let sibling = add_signal_sibling(&fixture, None, false);
+        let sibling = add_ring_born_exec_sibling(&fixture);
         let key = park_edit_sibling_on(
             &fixture,
             &sibling,
@@ -4931,11 +4931,15 @@ mod anonymous_wait_cancellation_tests {
                 &carrick_sched_core::OwedPasses::new(),
             );
         }
+        let selected_slot = [fixture.slot, sibling.slot]
+            .into_iter()
+            .find(|slot| fixture.zone.slot(*slot).queued() != 0)
+            .expect("the interrupted member is queued on an eligible CPU");
         let claim = member.claim();
         assert_eq!(
             fixture
                 .zone
-                .switch_in(sibling.slot, &carrick_sched_core::OwedPasses::new()),
+                .switch_in(selected_slot, &carrick_sched_core::OwedPasses::new()),
             Some(sibling.record.id),
             "the interrupted member is selectable: claim={claim:?} handback={:?}",
             member.handback(),
@@ -4946,7 +4950,7 @@ mod anonymous_wait_cancellation_tests {
             .words;
         let source = BornInZoneSource {
             zone: fixture.zone,
-            slot: sibling.slot,
+            slot: selected_slot,
         };
         let mut service = fixture.service();
         let mut entry = fixture

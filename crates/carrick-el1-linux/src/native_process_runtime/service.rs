@@ -896,19 +896,19 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             && let Some(census) = member.object_wait_census()
             && census.is_anonymous_edit()
         {
-            // Cancelled discards the record on behalf of its host owner.
-            // A native-owned member must stay selectable to retire its own
-            // lifecycle entry at the next checkpoint. The close already
-            // published the terminal request, so use the existing signal
-            // handback to interrupt its wait (#3862, #3778).
-            let host_retires = !member.is_native_owned() && {
+            // Cancelled discards the record on behalf of its host execution
+            // lane. Scheduler placement is not that authority: a host-loaded
+            // record can be marked native-owned while it parks. A ring-born
+            // member has no host lane to retire it, so keep it selectable for
+            // its own lifecycle checkpoint (#3862, #3778).
+            let host_retires = {
                 let graph = self.graph.lock();
                 graph.owner.tasks().values().any(|row| {
                     let resources = row.native().resources();
                     resources
                         .members
                         .iter()
-                        .any(|member| member.record == record)
+                        .any(|member| member.record == record && member.host_loaded)
                         && resources
                             .page
                             .process_exit_custody()

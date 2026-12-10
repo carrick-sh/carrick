@@ -15358,6 +15358,82 @@ fn arm_terminal_entries_release_parked_anonymous_edit() {
                 assert!(entry.take_run_failure().is_none());
             }
         }
+        if fixture.zone.live(parked_record).is_some() {
+            let passes = carrick_sched_core::OwedPasses::new();
+            if let Some(carrick_sched_core::NativePlacement::Placed(placement)) =
+                fixture.zone.place_native_handback(parked_record, &passes)
+                && placement.resched
+            {
+                let mut effects = WakeEffects::default();
+                effects.request_reschedule(placement.slot);
+                NativeProcessService::wake_effects(&mut service, effects);
+            }
+            NativeProcessService::send_owed_passes(&mut service, passes);
+            if matches!(
+                fixture.zone.record(parked_record.id).claim(),
+                carrick_sched_core::Claim::Held { .. }
+            ) {
+                fixture.zone.drive_and_publish(
+                    sibling_slot,
+                    2,
+                    fixture.address.mm.raw().get(),
+                    None,
+                    carrick_sched_core::AffinitySource::UNBOUND,
+                    &carrick_sched_core::OwedPasses::new(),
+                );
+            }
+            let selected_slot = match fixture.zone.record(parked_record.id).claim() {
+                carrick_sched_core::Claim::Queued { slot, .. } => slot,
+                claim => panic!("the interrupted native member is not queued: {claim:?}"),
+            };
+            let mut selected = fixture
+                .zone
+                .switch_in(selected_slot, &carrick_sched_core::OwedPasses::new());
+            if selected == Some(idle_record) {
+                assert_eq!(
+                    fixture.zone.release_current(
+                        selected_slot,
+                        idle_record,
+                        &carrick_sched_core::ShortLockSpin,
+                        &carrick_sched_core::OwedPasses::new(),
+                    ),
+                    carrick_sched_core::CurrentRelease::Released
+                );
+                fixture.zone.free_record(idle_record);
+                selected = fixture
+                    .zone
+                    .switch_in(selected_slot, &carrick_sched_core::OwedPasses::new());
+            }
+            assert_eq!(selected, Some(parked_record.id), "terminal={terminal:?}");
+            // SAFETY: the production scheduler selected this exact sibling.
+            let saved = unsafe { runtime.record_binding(parked_record) }
+                .unwrap()
+                .words;
+            let mut sibling_service = Aarch64NativeProcessService::with_crossing(
+                sibling_task,
+                selected_slot,
+                fixture.zone,
+                fixture.region.table(),
+                NonZeroU64::MIN,
+                TestStockCrossing::new(&[]),
+            )
+            .with_words(words);
+            let mut sibling = runtime
+                .enter_registered(
+                    owner_registry,
+                    BornInZoneSource {
+                        zone: fixture.zone,
+                        slot: selected_slot,
+                    },
+                    sibling_task,
+                    fixture.address,
+                    &saved,
+                    &mut sibling_service,
+                )
+                .unwrap();
+            assert!(sibling.resume_checkpoint(|_| Ok(None)).is_ok());
+            assert!(sibling.take_run_failure().is_none());
+        }
         assert_eq!(
             fixture
                 .zone
