@@ -3713,13 +3713,16 @@ fn a_code_write_inside_a_chained_loop_ends_the_chain_before_the_written_block() 
 
 /// A helper-mediated write has the same code-generation and chain-cut
 /// authority as an inline store. `A` and `B` form a hot chained loop. On
-/// iteration 100, `REP MOVSB` replaces `B`'s asymmetric immediate. `B` must
-/// be retranslated before that iteration reaches it; otherwise the live link
+/// iteration 100, `REP MOVSQ` crosses three independently activated code
+/// pages and replaces `B`'s asymmetric immediate on the third. Publishing
+/// each completed page is necessary because the helper's pending-frame array
+/// deliberately holds only the two pages of one inline store. `B` must be
+/// retranslated before that iteration reaches it; otherwise the live link
 /// enters the stale translation for the rest of the launch.
 #[test]
-fn a_rep_movsb_code_write_inside_a_chained_loop_runs_the_new_block() {
+fn a_rep_movsq_code_write_inside_a_chained_loop_runs_the_new_block() {
     const LOOP_VA: u64 = 0xffff_8000_0005_0000;
-    const PATCHED_VA: u64 = LOOP_VA + 0x1000;
+    const DESTINATION_VA: u64 = LOOP_VA + 0x1000;
     const SOURCE_VA: u64 = 0xffff_8000_0007_0000;
     const OLD: u64 = 0x1122_3344;
     const NEW: u64 = 0xa1b2_c3d4;
@@ -3730,11 +3733,11 @@ fn a_rep_movsb_code_write_inside_a_chained_loop_runs_the_new_block() {
         // A:
         0x49, 0xff, 0xc1,                         // inc r9
         0x49, 0x83, 0xf9, 0x64,                   // cmp r9, PATCH_AT
-        0x75, 0x07,                               // jne skip
-        0xb9, 0x04, 0x00, 0x00, 0x00,             // mov ecx, 4
-        0xf3, 0xa4,                               // rep movsb
+        0x75, 0x08,                               // jne skip
+        0xb9, 0x01, 0x04, 0x00, 0x00,             // mov ecx, 1025
+        0xf3, 0x48, 0xa5,                         // rep movsq
         // skip:
-        0xe9, 0xeb, 0x0f, 0x00, 0x00,             // jmp B (next page)
+        0xe9, 0xea, 0x2f, 0x00, 0x00,             // jmp B (third destination page)
     ];
     #[rustfmt::skip]
     let patched = [
@@ -3742,31 +3745,63 @@ fn a_rep_movsb_code_write_inside_a_chained_loop_runs_the_new_block() {
         0xbb, 0x44, 0x33, 0x22, 0x11,             // mov ebx, OLD
         0x48, 0x01, 0xda,                         // add rdx, rbx
         0x49, 0x81, 0xf9, 0xc8, 0x00, 0x00, 0x00, // cmp r9, ITERATIONS
-        0x0f, 0x85, 0xeb, 0xef, 0xff, 0xff,       // jne A (previous page)
+        0x0f, 0x85, 0xeb, 0xcf, 0xff, 0xff,       // jne A (three pages back)
         0xe6, 0x80,                               // out 0x80, al
     ];
     let (mut machine, _, _) = setup_apic_machine(0, &SPIN);
     let frame = machine.mem_mut().map_page(LOOP_VA, Perms::KERNEL_RX);
     machine.mem_mut().write_gpa(frame.raw(), &stable);
-    let frame = machine.mem_mut().map_page(
-        PATCHED_VA,
-        Perms {
-            writable: true,
-            executable: true,
-            user: false,
-        },
-    );
-    machine.mem_mut().write_gpa(frame.raw(), &patched);
-    let source = machine.mem_mut().map_page(SOURCE_VA, Perms::KERNEL_RW);
+    let code_rw = Perms {
+        writable: true,
+        executable: true,
+        user: false,
+    };
+    let mut destination_frames = Vec::new();
+    let mut source_frames = Vec::new();
+    for page in 0..3 {
+        destination_frames.push(
+            machine
+                .mem_mut()
+                .map_page(DESTINATION_VA + page * 4096, code_rw),
+        );
+        source_frames.push(
+            machine
+                .mem_mut()
+                .map_page(SOURCE_VA + page * 4096, Perms::KERNEL_RW),
+        );
+    }
     machine
         .mem_mut()
-        .write_gpa(source.raw(), &(NEW as u32).to_le_bytes());
+        .write_gpa(destination_frames[2].raw(), &patched);
+    let mut replacement = vec![0u8; 3 * 4096];
+    replacement[2 * 4096..2 * 4096 + patched.len()].copy_from_slice(&patched);
+    replacement[2 * 4096 + 1..2 * 4096 + 5].copy_from_slice(&(NEW as u32).to_le_bytes());
+    for (page, frame) in source_frames.iter().enumerate() {
+        machine
+            .mem_mut()
+            .write_gpa(frame.raw(), &replacement[page * 4096..(page + 1) * 4096]);
+    }
+    // Activate all three destination frames through the production JIT. The
+    // first two blocks are never reached by the loop, but their generations
+    // must still consume the helper's first two pending-frame slots.
+    for (page, frame) in destination_frames.iter().take(2).enumerate() {
+        machine.mem_mut().write_gpa(frame.raw(), &[0xe6, 0x80]);
+        machine.context_mut().rip = DESTINATION_VA + page as u64 * 4096;
+        assert!(matches!(
+            machine
+                .running()
+                .run_chain(1, &|| false, |_, _| {})
+                .unwrap()
+                .exit,
+            Some(SoftMachineExit::IoOut { port: 0x80, .. })
+        ));
+    }
     let ctx = machine.context_mut();
     ctx.rip = LOOP_VA;
     ctx.gpr[reg::RCX] = 0;
     ctx.gpr[reg::RDX] = 0;
     ctx.gpr[reg::RSI] = SOURCE_VA;
-    ctx.gpr[reg::RDI] = PATCHED_VA + 1;
+    ctx.gpr[reg::RDI] = DESTINATION_VA;
     ctx.gpr[reg::R9] = 0;
     let mut blocks = 0;
     loop {
