@@ -142,8 +142,8 @@ fn soft_run_exit_group_status_settles_through_the_executor_pool() {
 }
 
 /// #3631 L2b-2: a `clock_nanosleep` parks the soft root on its owned
-/// continuation through the shared executor and resumes it when the sleep
-/// ends: exit 42 (the sleep returned 0) after at least 20 ms. On main the
+/// continuation through the shared executor and resumes it twice, with an
+/// idle-peer entry between each load: exit 42 after at least 40 ms. On main the
 /// single-process loop has no wait, so the run is a carrier error (125,
 /// `unsupported single-process DispatchOutcome WaitOnSleep`).
 #[test]
@@ -157,8 +157,8 @@ fn soft_run_clock_nanosleep_parks_and_resumes_in_the_executor_pool() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        elapsed >= Duration::from_millis(20),
-        "the soft root exited after {elapsed:?}, before its 20 ms sleep: the sleep never parked"
+        elapsed >= Duration::from_millis(40),
+        "the soft root exited after {elapsed:?}, before its two 20 ms sleeps: both parks did not complete"
     );
     assert!(
         executor_entries(&record) > 0,
