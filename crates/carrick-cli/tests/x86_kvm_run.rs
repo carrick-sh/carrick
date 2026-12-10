@@ -3642,7 +3642,7 @@ fn mounted_static_x86_descriptor_edits_beside_a_vfork_exec() {
 #[test]
 fn mounted_static_x86_parallel_vfork_exec_graph_waiters_acknowledge_shootdowns() {
     threads_vfork_exec_matches_native_on_cpus(
-        &["-DPARALLEL_EXEC", "-DWORKERS=2"],
+        &["-DPARALLEL_EXEC", "-DWORKERS=2", "-DROUNDS=48"],
         "parallel-vfork-exec-graph-waiters",
         &[3],
     );
