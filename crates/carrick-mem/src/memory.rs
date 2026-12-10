@@ -1408,6 +1408,8 @@ pub enum AddressSpaceError {
     RegionOverflow { start: u64, size: u64 },
     #[error("memory region size {0} does not fit this host")]
     RegionTooLarge(u64),
+    #[error("ELF initialized payload of {0} bytes exceeds the staging capacity")]
+    LoadPayloadTooLarge(u64),
     #[error("initial stack at 0x{stack_top:x} with size {stack_size} overflows")]
     InitialStackOverflow { stack_top: u64, stack_size: u64 },
     #[error("initial stack string contains a nul byte: {0}")]
@@ -3275,14 +3277,14 @@ fn region_from_load_segments(
         initialized_end - start
     };
     let len = usize::try_from(payload_size)
-        .map_err(|_| AddressSpaceError::RegionTooLarge(payload_size))?;
+        .map_err(|_| AddressSpaceError::LoadPayloadTooLarge(payload_size))?;
     *budget = budget
         .checked_sub(len)
-        .ok_or(AddressSpaceError::RegionTooLarge(payload_size))?;
+        .ok_or(AddressSpaceError::LoadPayloadTooLarge(payload_size))?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(len)
-        .map_err(|_| AddressSpaceError::RegionTooLarge(payload_size))?;
+        .map_err(|_| AddressSpaceError::LoadPayloadTooLarge(payload_size))?;
     bytes.resize(len, 0);
 
     for segment in segments {
