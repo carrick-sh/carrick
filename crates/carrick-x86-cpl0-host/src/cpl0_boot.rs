@@ -2501,9 +2501,12 @@ mod forward_execution_tests {
         ),
     ) -> (u64, u64) {
         use carrick_mmu_core::x86::descriptor_txn::PRIVATE;
-        let (private_pages, peer_active, leaf, _) =
-            settle_fresh_private_grant_on_cpu0_after(before, |flight| between(flight.lanes))
-                .expect("second host crossing settles the fresh anonymous grant");
+        let (private_pages, peer_active, leaf, _) = settle_fresh_private_grant_on_cpu0_after(
+            before,
+            |_| {},
+            |flight| between(flight.lanes),
+        )
+        .expect("second host crossing settles the fresh anonymous grant");
         assert_ne!(leaf & PRIVATE, 0, "the settled leaf is PRIVATE");
         (private_pages, peer_active)
     }
@@ -2525,6 +2528,7 @@ mod forward_execution_tests {
         before: impl FnOnce(
             &[crate::guest_run_lane::GuestRunLane; carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
         ),
+        submitted: impl FnOnce(&mut GrantInFlight<'_>),
         between: impl FnOnce(&mut GrantInFlight<'_>),
     ) -> Result<(u64, u64, u64, u64), TrapError> {
         use carrick_mmu_core::aarch64::descriptor_txn::{DescriptorOp, DescriptorOutcome};
@@ -2654,6 +2658,13 @@ mod forward_execution_tests {
             .service_anonymous_grant(&lease, None)
             .expect("host crossing prepares the fresh anonymous grant");
         assert!(fixture.custody.0.anonymous_pending[0].is_some());
+        // The host submitted the grant; the ring has not applied it yet.
+        submitted(&mut GrantInFlight {
+            custody: &mut fixture.custody,
+            lanes: &lanes,
+            root,
+            fault_va,
+        });
         let claimed = grant_slot
             .descriptor()
             .claim_for_mm(mm)
@@ -2831,6 +2842,7 @@ mod forward_execution_tests {
     fn an_exclusion_settles_an_applied_grant_before_its_page_s_owed_return() {
         let settled = settle_fresh_private_grant_on_cpu0_after(
             |_| {},
+            |_| {},
             |flight| {
                 let retired = sibling_retires_the_granted_page(flight);
                 cpu1_member_takes_the_exclusion(flight).expect("CPU 1's exclusion settles the MM");
@@ -2865,6 +2877,39 @@ mod forward_execution_tests {
         );
     }
 
+    /// #3153, the refusal: an exclusion settles only a grant whose receipt
+    /// its ring already applied. A grant the host submitted and the ring has
+    /// not applied yet has stored no leaf; the exclusion leaves it pending,
+    /// witnesses no page for it, and it settles at its own crossing.
+    #[test]
+    fn an_exclusion_leaves_a_submitted_grant_its_ring_has_not_applied_pending() {
+        let (private_pages, _, _, settlement_exclusions) =
+            settle_fresh_private_grant_on_cpu0_after(
+                |_| {},
+                |flight| {
+                    cpu1_member_takes_the_exclusion(flight)
+                        .expect("CPU 1's exclusion settles the MM");
+                    assert!(
+                        flight.custody.0.anonymous_pending[0].is_some(),
+                        "an unapplied grant stays pending"
+                    );
+                    assert_eq!(
+                        flight.custody.0.private_anonymous_witness.private_pages(),
+                        0,
+                        "no page is witnessed for a grant that stored no leaf"
+                    );
+                    assert!(!flight.custody.0._vm.is_quarantined());
+                },
+                |_| {},
+            )
+            .expect("the grant settles at its own crossing");
+        assert_eq!(private_pages, 1);
+        assert_eq!(
+            settlement_exclusions, 0,
+            "an applied grant's own crossing settles with no exclusion"
+        );
+    }
+
     /// #3153: the same sibling `munmap` with its return still owed when CPU
     /// 0's own crossing settles the grant, with no exclusion in between (the
     /// most frequent failure: "live descriptor mismatch" or "private witness
@@ -2874,6 +2919,7 @@ mod forward_execution_tests {
     fn a_grant_settles_over_its_page_a_sibling_already_unmapped() {
         use carrick_mmu_core::x86::descriptor_txn::{PRESENT, PRIVATE, RETIRED};
         let (private_pages, _, leaf, _) = settle_fresh_private_grant_on_cpu0_after(
+            |_| {},
             |_| {},
             |flight| {
                 sibling_retires_the_granted_page(flight);
