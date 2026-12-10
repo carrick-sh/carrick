@@ -534,10 +534,13 @@ impl<'a> FsView<'a> {
 
         // Stage under a separate name. Publishing the target after all
         // writes succeed keeps a failing copy from leaving a partial link.
-        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut nonce = [0; 16];
+        if getrandom::fill(&mut nonce).is_err() {
+            return Some(Err(linux_errno::EIO));
+        }
+        let id = u128::from_ne_bytes(nonce);
         let (parent, _) = target.rsplit_once('/')?;
-        let temp = format!("{parent}/.carrick-link-{id:x}");
+        let temp = format!("{parent}/.carrick-link-{id:032x}");
         let vfs = &self.fs.rootfs_vfs;
         let backend = &vfs.overlay;
         let map_error = |error| match error {
