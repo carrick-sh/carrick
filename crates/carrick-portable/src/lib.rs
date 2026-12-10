@@ -1831,8 +1831,8 @@ mod reopen_private_read_tests {
 
     #[test]
     fn reopened_unlinked_file_has_its_own_offset() {
-        let dir = std::env::temp_dir();
-        let mut file = tempfile_in(&dir);
+        // An unlinked file, like a host O_TMPFILE or mkstemp + unlink.
+        let mut file = tempfile::tempfile().expect("tempfile");
         file.write_all(b"0123456789").unwrap();
         let shared = file.as_raw_fd();
         // SAFETY: lseek on an fd this test owns.
@@ -1852,22 +1852,6 @@ mod reopen_private_read_tests {
         );
         assert_eq!(&byte, b"7");
         assert_eq!(unsafe { libc::lseek(shared, 0, libc::SEEK_CUR) }, 3);
-    }
-
-    fn tempfile_in(dir: &std::path::Path) -> std::fs::File {
-        let path = dir.join(format!(
-            "carrick-portable-reopen-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .unwrap();
-        std::fs::remove_file(&path).unwrap();
-        file
     }
 }
 
