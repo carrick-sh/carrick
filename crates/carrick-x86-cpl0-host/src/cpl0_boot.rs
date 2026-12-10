@@ -6110,9 +6110,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                         return Err(fail(detail));
                     }
                     let detail = format!(
-                        "unexpected idle peer physical doorbell {port:#x}: rax={:#x} rip={:#x} rsp={:#x} cr3={:#x}",
+                        "unexpected idle peer physical doorbell {port:#x} on cpu {:?}: rax={:#x} rip={:#x} rsp={:#x} cr3={:#x} rsi={:#x} rdi={:#x}",
+                        lease.cpu,
                         lease.io.get_reg(X86Reg::Rax)?, lease.io.get_reg(X86Reg::Rip)?,
                         lease.io.get_reg(X86Reg::Rsp)?, lease.io.get_reg(X86Reg::Cr3)?,
+                        lease.io.get_reg(X86Reg::Rsi)?, lease.io.get_reg(X86Reg::Rdi)?,
                     );
                     Err(fail(detail))
                 }
