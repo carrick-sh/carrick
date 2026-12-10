@@ -1332,14 +1332,13 @@ fn execute_root(
         );
         Ok((summary, driven.terminal, driven.executor_entries))
     });
-    let reclaimed = (|| {
-        root_driver_stage!(Reclaimed);
-        Ok::<(), String>(())
-    })();
+    #[cfg(feature = "carrier-pool-test-control")]
+    let stopped = root_driver_fault::at(root_driver_fault::Stage::Reclaimed);
     // The one release: no `?` stands between the take-back and it, and an
     // unwind drops the carrier through the same order.
     let retired = carrier.retire();
-    reclaimed?;
+    #[cfg(feature = "carrier-pool-test-control")]
+    stopped?;
     let (summary, terminal, executor_entries) = summary?;
     let engine = retired?;
     Ok((
