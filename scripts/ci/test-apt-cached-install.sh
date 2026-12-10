@@ -38,7 +38,8 @@ case ${0##*/} in
         case $1 in
             update) ;;
             install)
-                if [[ $mode == missing || ( $mode == recover && ! -f $state/ubuntu.sources ) ]]; then
+                if [[ $mode == missing || $mode == unavailable ||
+                      ( $mode == recover* && ! -f $state/ubuntu.sources ) ]]; then
                     echo 'E: Unable to locate package llvm' >&2
                     exit 100
                 fi
@@ -58,8 +59,11 @@ case ${0##*/} in
             [[ $2 == -- ]] || exit 99
             package=${3%%:*}
             echo "candidate $package" >> "$state/calls"
-            if [[ $package == llvm && ( $mode == missing || ( $mode == recover && ! -f $state/ubuntu.sources ) ) ]]; then
+            if [[ $package == llvm && ( $mode == missing || $mode == unavailable ) ]]; then
                 printf 'llvm:\n  Installed: (none)\n  Candidate: (none)\n'
+            elif [[ $package == llvm && $mode == recover* && ! -f $state/ubuntu.sources ]]; then
+                # apt-cache policy emits nothing for an unknown package.
+                exit 0
             else
                 printf '%s:\n  Installed: (none)\n  Candidate: 1:19.0-1\n' "$package"
             fi
@@ -67,7 +71,11 @@ case ${0##*/} in
         ;;
     dpkg)
         if [[ $1 == --print-architecture ]]; then
-            echo amd64
+            if [[ $mode == recover-arm64 ]]; then
+                echo arm64
+            else
+                echo amd64
+            fi
             exit 0
         fi
         [[ $1 == -i && $# == 2 && $2 == "$state/cache/llvm.deb" ]] || exit 99
@@ -86,6 +94,7 @@ export PATH="$scratch/bin:$PATH"
 check() {
     local -x mode=$1 state=$scratch/$1
     local want_status=$2 expected=$3 status=0
+    [[ -z ${only:-} || $mode == "$only" ]] || return 0
     mkdir -p "$state/cache"
     if [[ $mode == offline ]]; then
         printf 'clang\nllvm\n' > "$state/cache/complete"
@@ -101,13 +110,17 @@ check() {
     diff -u --label "$mode expected calls" --label "$mode actual calls" \
         <(printf '%s\n' "$expected") "$state/calls"
     case $mode in
-        recover)
-            grep -Fxq 'URIs: https://archive.ubuntu.com/ubuntu' "$state/ubuntu.sources"
+        recover*)
+            local archive=https://archive.ubuntu.com/ubuntu
+            if [[ $mode == recover-arm64 ]]; then
+                archive=https://ports.ubuntu.com/ubuntu-ports
+            fi
+            grep -Fxq "URIs: $archive" "$state/ubuntu.sources"
             grep -Fxq 'Suites: noble noble-updates' "$state/ubuntu.sources"
             grep -Fxq 'Components: main restricted universe multiverse' "$state/ubuntu.sources"
             grep -Fxq 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$state/ubuntu.sources"
             ;;
-        missing)
+        missing|unavailable)
             grep -Fq 'no install candidate for llvm' "$state/output"
             [[ ! -e $state/cache/complete ]]
             ;;
@@ -115,7 +128,11 @@ check() {
     echo "ok $mode"
 }
 
-check recover 0 $'update\ncandidate clang\ncandidate llvm\narchive\nsource\nupdate\ncandidate clang\ncandidate llvm\ninstall\ndpkg'
+only=${1:-}
+recovery=$'update\ncandidate clang\ncandidate llvm\narchive\nsource\nupdate\ncandidate clang\ncandidate llvm'
+check recover 0 "$recovery"$'\ninstall\ndpkg'
+check recover-arm64 0 "$recovery"$'\ninstall\ndpkg'
+check unavailable 1 "$recovery"
 check missing 1 $'update\ncandidate clang\ncandidate llvm\narchive'
 check online 0 $'update\ncandidate clang\ncandidate llvm\ninstall\ndpkg'
 check offline 0 dpkg
