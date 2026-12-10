@@ -1091,7 +1091,8 @@ pub fn finalize_soft_root_image(image: AddressSpace) -> Result<AddressSpace, Str
 /// or the shared `CarrierExecutor` pool drives it. It holds the root's
 /// engine, its dispatcher and context, and the carrier's custody: the
 /// process-global EL1 aperture and IPC window, the root's lifecycle
-/// mappings, and (once [`Self::start_zone`] ran) its in-guest zone.
+/// mappings. The selected driver starts the in-guest zone after taking the
+/// boot apart.
 pub struct SoftRootBoot<X>
 where
     X: SpawnExecutor + Send + 'static,
