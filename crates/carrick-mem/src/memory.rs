@@ -1408,6 +1408,8 @@ pub enum AddressSpaceError {
     RegionOverflow { start: u64, size: u64 },
     #[error("memory region size {0} does not fit this host")]
     RegionTooLarge(u64),
+    #[error("ELF initialized payload of {0} bytes exceeds the staging capacity")]
+    LoadPayloadTooLarge(u64),
     #[error("initial stack at 0x{stack_top:x} with size {stack_size} overflows")]
     InitialStackOverflow { stack_top: u64, stack_size: u64 },
     #[error("initial stack string contains a nul byte: {0}")]
@@ -3048,6 +3050,11 @@ fn fill_random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
     file.read_exact(bytes)
 }
 
+// Permit alignment gaps in a dense initialized window while charging the
+// aggregate of all windows to one image. BSS is mapped from the interval
+// metadata, so it never consumes this staging allowance.
+const LOAD_MERGE_WINDOW: usize = 16 * 1024 * 1024;
+
 fn regions_from_load_plan(
     file: &[u8],
     plan: &LoadPlan,
@@ -3061,7 +3068,6 @@ fn regions_from_load_plan(
     // sit within a small window of each other. Permissions widen to the
     // union of the segments' perms (we then escalate to RWX in
     // `hvf_perms` anyway), and gaps are zero-padded in the host buffer.
-    const MERGE_WINDOW: u64 = 16 * 1024 * 1024;
     const HVF_MAPPING_PAGE_SIZE: u64 = 16 * 1024;
 
     if plan.segments.is_empty() {
@@ -3088,9 +3094,15 @@ fn regions_from_load_plan(
             })?;
         max_end = max_end.max(segment_end);
     }
-    if max_end.saturating_sub(min_start) <= MERGE_WINDOW {
+    let mut budget = file.len().saturating_add(LOAD_MERGE_WINDOW);
+    if max_end.saturating_sub(min_start) <= LOAD_MERGE_WINDOW as u64 {
         let segments = plan.segments.iter().collect::<Vec<_>>();
-        return Ok(vec![region_from_load_segments(file, &segments)?]);
+        return Ok(vec![region_from_load_segments(
+            file,
+            &segments,
+            GUEST_VMA_PAGE_SIZE,
+            &mut budget,
+        )?]);
     }
 
     let mut regions = Vec::with_capacity(plan.segments.len());
@@ -3122,7 +3134,12 @@ fn regions_from_load_plan(
             group.push(segment);
             group_mapped_end = group_mapped_end.max(mapped_end);
         } else {
-            regions.push(region_from_load_segments(file, &group)?);
+            regions.push(region_from_load_segments(
+                file,
+                &group,
+                GUEST_VMA_PAGE_SIZE,
+                &mut budget,
+            )?);
             group.clear();
             group.push(segment);
             group_mapped_end = mapped_end;
@@ -3130,7 +3147,12 @@ fn regions_from_load_plan(
     }
 
     if !group.is_empty() {
-        regions.push(region_from_load_segments(file, &group)?);
+        regions.push(region_from_load_segments(
+            file,
+            &group,
+            GUEST_VMA_PAGE_SIZE,
+            &mut budget,
+        )?);
     }
 
     Ok(regions)
@@ -3190,78 +3212,11 @@ pub fn regions_from_load_plan_page_aligned(
     if page_size == 0 {
         return Err(AddressSpaceError::RegionTooLarge(0));
     }
-    let mut regions = Vec::with_capacity(plan.segments.len());
-    for segment in &plan.segments {
-        regions.push(region_from_load_segment_page_aligned(
-            file, segment, page_size,
-        )?);
-    }
-    Ok(regions)
-}
-
-fn region_from_load_segment_page_aligned(
-    file: &[u8],
-    segment: &LoadSegment,
-    page_size: u64,
-) -> Result<MemoryRegion, AddressSpaceError> {
-    if segment.file_size > segment.memory_size {
-        return Err(AddressSpaceError::FileLargerThanMemory {
-            virtual_address: segment.virtual_address,
-            file_size: segment.file_size,
-            memory_size: segment.memory_size,
-        });
-    }
-
-    let segment_end = segment
-        .virtual_address
-        .checked_add(segment.memory_size)
-        .ok_or(AddressSpaceError::RegionOverflow {
-            start: segment.virtual_address,
-            size: segment.memory_size,
-        })?;
-    let start = align_down_u64(segment.virtual_address, page_size);
-    let end = align_up_u64(segment_end, page_size).ok_or(AddressSpaceError::RegionOverflow {
-        start: segment.virtual_address,
-        size: segment.memory_size,
-    })?;
-    let total_size_u64 = end
-        .checked_sub(start)
-        .ok_or(AddressSpaceError::RegionOverflow { start, size: 0 })?;
-    let total_size = usize::try_from(total_size_u64)
-        .map_err(|_| AddressSpaceError::RegionTooLarge(total_size_u64))?;
-    let mut bytes = vec![0_u8; total_size];
-
-    let file_offset =
-        usize::try_from(segment.file_offset).map_err(|_| AddressSpaceError::SegmentBeyondFile {
-            virtual_address: segment.virtual_address,
-        })?;
-    let file_size =
-        usize::try_from(segment.file_size).map_err(|_| AddressSpaceError::SegmentBeyondFile {
-            virtual_address: segment.virtual_address,
-        })?;
-    let file_end =
-        file_offset
-            .checked_add(file_size)
-            .ok_or(AddressSpaceError::SegmentBeyondFile {
-                virtual_address: segment.virtual_address,
-            })?;
-    if file_end > file.len() {
-        return Err(AddressSpaceError::SegmentBeyondFile {
-            virtual_address: segment.virtual_address,
-        });
-    }
-    let offset_in_region = usize::try_from(segment.virtual_address.wrapping_sub(start))
-        .map_err(|_| AddressSpaceError::RegionTooLarge(total_size_u64))?;
-    bytes[offset_in_region..offset_in_region + file_size]
-        .copy_from_slice(&file[file_offset..file_end]);
-
-    Ok(MemoryRegion {
-        start,
-        end,
-        perms: segment.perms,
-        shared: false,
-        bytes: bytes.into(),
-    })
+    let mut budget = file.len().saturating_add(LOAD_MERGE_WINDOW);
+    plan.segments
+        .iter()
+        .map(|segment| region_from_load_segments(file, &[segment], page_size, &mut budget))
+        .collect()
 }
 
 /// The guest page size every Linux-visible VMA boundary is expressed in. The
@@ -3273,6 +3228,8 @@ const GUEST_VMA_PAGE_SIZE: u64 = 0x1000;
 fn region_from_load_segments(
     file: &[u8],
     segments: &[&LoadSegment],
+    page_size: u64,
+    budget: &mut usize,
 ) -> Result<MemoryRegion, AddressSpaceError> {
     #[allow(clippy::expect_used)]
     let raw_start = segments
@@ -3281,41 +3238,8 @@ fn region_from_load_segments(
         .min()
         .expect("non-empty load segment group");
     let mut raw_end = raw_start;
-    for segment in segments {
-        let segment_end = segment
-            .virtual_address
-            .checked_add(segment.memory_size)
-            .ok_or(AddressSpaceError::RegionOverflow {
-                start: segment.virtual_address,
-                size: segment.memory_size,
-            })?;
-        raw_end = raw_end.max(segment_end);
-    }
-    // Linux maps a PT_LOAD over WHOLE PAGES —
-    // `[align_down(p_vaddr), align_up(p_vaddr + p_memsz)]` — and this region
-    // becomes a guest VMA verbatim (`proc_maps_from_address_space` ->
-    // `ProcMapsEntry` -> `semantic_vmas_from_boot_regions` -> `SemanticVma`).
-    // Recording the raw ELF extent instead published a VMA ending mid-page,
-    // which `validate_fork_projection` rejects, so a guest whose last PT_LOAD
-    // group is not a page multiple could not fork at all. The grouping loop
-    // above already reasons in page-aligned bounds; only the region it builds
-    // did not. Aligning start DOWN keeps the copy offsets below correct (they
-    // are relative to `start`) and aligning end UP zero-fills the page tail,
-    // which is what Linux leaves there.
-    let start = align_down_u64(raw_start, GUEST_VMA_PAGE_SIZE);
-    let end =
-        align_up_u64(raw_end, GUEST_VMA_PAGE_SIZE).ok_or(AddressSpaceError::RegionOverflow {
-            start: raw_start,
-            size: raw_end.saturating_sub(raw_start),
-        })?;
-    let total_size_u64 = end
-        .checked_sub(start)
-        .ok_or(AddressSpaceError::RegionOverflow { start, size: 0 })?;
-    let total_size = usize::try_from(total_size_u64)
-        .map_err(|_| AddressSpaceError::RegionTooLarge(total_size_u64))?;
-    let mut bytes = vec![0_u8; total_size];
+    let mut initialized_end = raw_start;
     let mut perms = SegmentPerms::default();
-
     for segment in segments {
         if segment.file_size > segment.memory_size {
             return Err(AddressSpaceError::FileLargerThanMemory {
@@ -3324,35 +3248,64 @@ fn region_from_load_segments(
                 memory_size: segment.memory_size,
             });
         }
-
+        let segment_end = segment
+            .virtual_address
+            .checked_add(segment.memory_size)
+            .ok_or(AddressSpaceError::RegionOverflow {
+                start: segment.virtual_address,
+                size: segment.memory_size,
+            })?;
+        raw_end = raw_end.max(segment_end);
+        if segment.file_size != 0 {
+            initialized_end = initialized_end.max(segment.virtual_address + segment.file_size);
+        }
         perms.read |= segment.perms.read;
         perms.write |= segment.perms.write;
         perms.execute |= segment.perms.execute;
-        let file_offset = usize::try_from(segment.file_offset).map_err(|_| {
-            AddressSpaceError::SegmentBeyondFile {
-                virtual_address: segment.virtual_address,
-            }
-        })?;
-        let file_size = usize::try_from(segment.file_size).map_err(|_| {
-            AddressSpaceError::SegmentBeyondFile {
-                virtual_address: segment.virtual_address,
-            }
-        })?;
-        let file_end =
-            file_offset
-                .checked_add(file_size)
-                .ok_or(AddressSpaceError::SegmentBeyondFile {
-                    virtual_address: segment.virtual_address,
-                })?;
-        if file_end > file.len() {
-            return Err(AddressSpaceError::SegmentBeyondFile {
-                virtual_address: segment.virtual_address,
-            });
+    }
+
+    // Map whole pages, while leaving the zero-filled tail to the backing
+    // mapping. Mapping extent and initialized host bytes are independent.
+    let start = align_down_u64(raw_start, page_size);
+    let end = align_up_u64(raw_end, page_size).ok_or(AddressSpaceError::RegionOverflow {
+        start: raw_start,
+        size: raw_end - raw_start,
+    })?;
+    let payload_size = if initialized_end == raw_start {
+        0
+    } else {
+        initialized_end - start
+    };
+    let len = usize::try_from(payload_size)
+        .map_err(|_| AddressSpaceError::LoadPayloadTooLarge(payload_size))?;
+    *budget = budget
+        .checked_sub(len)
+        .ok_or(AddressSpaceError::LoadPayloadTooLarge(payload_size))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| AddressSpaceError::LoadPayloadTooLarge(payload_size))?;
+    bytes.resize(len, 0);
+
+    for segment in segments {
+        let bad_file_range = || AddressSpaceError::SegmentBeyondFile {
+            virtual_address: segment.virtual_address,
+        };
+        let file_offset = usize::try_from(segment.file_offset).map_err(|_| bad_file_range())?;
+        let file_size = usize::try_from(segment.file_size).map_err(|_| bad_file_range())?;
+        let payload = file
+            .get(
+                file_offset
+                    ..file_offset
+                        .checked_add(file_size)
+                        .ok_or_else(bad_file_range)?,
+            )
+            .ok_or_else(bad_file_range)?;
+        if !payload.is_empty() {
+            // The first pass bounds this offset and payload by initialized_end.
+            let offset = (segment.virtual_address - start) as usize;
+            bytes[offset..offset + file_size].copy_from_slice(payload);
         }
-        let offset_in_region = usize::try_from(segment.virtual_address.wrapping_sub(start))
-            .map_err(|_| AddressSpaceError::RegionTooLarge(total_size_u64))?;
-        bytes[offset_in_region..offset_in_region + file_size]
-            .copy_from_slice(&file[file_offset..file_end]);
     }
 
     Ok(MemoryRegion {
@@ -7718,6 +7671,39 @@ mod loader_tests {
     }
 
     #[test]
+    fn arm_elf_load_retains_only_initialized_bytes() {
+        let start = 0x400000;
+        let mut elf = synthetic_elf(ET_EXEC_TYPE, 183, start, start, None);
+        elf[104..112].copy_from_slice(&0x2_0000_u64.to_le_bytes());
+        let image = AddressSpace::load_elf_bytes(&elf).expect("AArch64 ELF loads");
+        let text = image
+            .regions()
+            .iter()
+            .find(|region| region.start == start)
+            .unwrap();
+        assert_eq!(text.len(), 0x2_0000);
+        assert_eq!(text.bytes().len(), 4);
+        assert_eq!(text.bytes(), &[0xc3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn x86_elf_load_retains_only_initialized_bytes() {
+        let start = 0x400000;
+        let mut elf = synthetic_elf(ET_EXEC_TYPE, EM_X86_64, start, start, None);
+        elf[104..112].copy_from_slice(&0x2_0000_u64.to_le_bytes());
+        let image = AddressSpace::load_elf_bytes_with_reader_for(&elf, &|_| None, EM_X86_64)
+            .expect("x86 ELF loads");
+        let text = image
+            .regions()
+            .iter()
+            .find(|region| region.start == start)
+            .unwrap();
+        assert_eq!(text.len(), 0x2_0000);
+        assert_eq!(text.bytes().len(), 4);
+        assert_eq!(text.bytes(), &[0xc3, 0, 0, 0]);
+    }
+
+    #[test]
     fn load_elf_bytes_with_reader_for_applies_machine_to_interpreter() {
         let main = synthetic_elf(
             ET_EXEC_TYPE,
@@ -7842,12 +7828,11 @@ mod loader_tests {
             region.end,
             0x2e88
         );
-        // Linux rounds the extent UP: the segment's bytes stay at their
-        // in-region offset and the page tail is zero.
+        // Linux rounds the extent UP. The page tail is represented by the
+        // mapping extent and supplied by the zero-filled backing.
         assert_eq!(region.start, 0x88_0003_0000);
         assert_eq!(region.end, 0x88_0003_3000);
-        assert_eq!(&region.bytes()[0..4], &[1, 2, 3, 4]);
-        assert_eq!(region.bytes()[0x2e88], 0, "page tail is zero-filled");
+        assert_eq!(region.bytes(), &[1, 2, 3, 4]);
     }
 
     #[test]

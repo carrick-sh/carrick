@@ -19,6 +19,7 @@
 #![allow(dead_code)] // complete_sqe/opcode_serviced are the unit-tested reference; the
 // wired enter path inlines the op match for borrow simplicity.
 
+use super::io_buffers::read_iovecs_with_len;
 use super::*;
 use crate::linux_abi::{
     LINUX_IORING_ENTER_FLAGS_MASK, LINUX_IORING_FEAT_SINGLE_MMAP, LINUX_IORING_OFF_CQ_RING,
@@ -39,6 +40,16 @@ use zerocopy::{FromBytes, IntoBytes};
 
 const U32: u32 = 4;
 const SUPPORTED_SETUP_FLAGS: u32 = 0;
+
+// Fail before taking data from the socket rather than truncating a message
+// into the per-operation workspace.
+fn message_staging_len(len: GuestLen) -> Result<usize, LinuxErrno> {
+    let len = len.0.min(MAX_RW_COUNT);
+    if len > IO_STAGING_BYTES {
+        return Err(LINUX_ENOMEM);
+    }
+    Ok(len)
+}
 
 /// The byte layout carrick uses for a ring's mmapped regions. The SQ ring and
 /// CQ ring share one mapping (IORING_FEAT_SINGLE_MMAP); the SQE array is a
@@ -707,13 +718,13 @@ fn is_async_op(op: u8) -> bool {
 /// Read the iovec array referenced by a Linux `msghdr` at `addr` (RECVMSG/
 /// SENDMSG point their SQE at one). msg_name/msg_control are ignored — carrick
 /// services connected-socket message I/O, the common io_uring case.
-fn read_msghdr_iovecs(memory: &impl CurrentMmMemory, addr: u64) -> Option<Vec<LinuxIovec>> {
-    let bytes = memory
-        .read_bytes(addr, core::mem::size_of::<LinuxMsghdr>())
-        .ok()?;
-    let (mh, _) = LinuxMsghdr::read_from_prefix(&bytes).ok()?;
-    let (iov, iovlen) = (mh.iov, mh.iovlen); // copy packed fields to locals
-    read_iovecs(memory, iov, iovlen as usize)
+fn read_msghdr_iovecs(
+    memory: &impl CurrentMmMemory,
+    addr: u64,
+) -> Result<(Vec<LinuxIovec>, GuestLen), LinuxErrno> {
+    let mh: LinuxMsghdr = read_kernel_struct(memory, addr)?;
+    let count = usize::try_from(mh.iovlen).map_err(|_| LINUX_EINVAL)?;
+    read_iovecs_with_len(memory, mh.iov, count)
 }
 
 /// True for the opcodes carrick phase 1 actually executes (the rest complete
@@ -764,31 +775,27 @@ fn write_ring_u32(memory: &mut impl CurrentMmMemory, addr: u64, v: u32) {
     let _ = memory.write_bytes(addr, &v.to_ne_bytes());
 }
 
-/// Read `count` `iovec`s (16 bytes each) from the guest array at `addr`. `count`
-/// is capped at IOV_MAX (1024) so a bogus SQE can't drive an unbounded alloc.
-fn read_iovecs(memory: &impl CurrentMmMemory, addr: u64, count: usize) -> Option<Vec<LinuxIovec>> {
-    if count > 1024 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let bytes = memory.read_bytes(addr + (i as u64) * 16, 16).ok()?;
-        let (iov, _) = LinuxIovec::read_from_prefix(&bytes).ok()?;
-        out.push(iov);
-    }
-    Some(out)
-}
-
 /// Read each iovec's `[iov_base, iov_len)` from guest memory and concatenate
 /// into one host buffer (the gather half of WRITEV/SENDMSG). `Err(())` on a
 /// guest-memory fault; the caller maps it to its own error encoding.
-fn gather_iovecs(memory: &impl CurrentMmMemory, iovs: &[LinuxIovec]) -> Result<Vec<u8>, ()> {
-    let mut buf = Vec::new();
+fn gather_iovecs(
+    memory: &impl CurrentMmMemory,
+    iovs: &[LinuxIovec],
+    len: usize,
+) -> Result<Vec<u8>, LinuxErrno> {
+    let mut buf = vec![0; len];
+    let mut done = 0;
     for v in iovs {
-        let chunk = memory
-            .read_bytes(v.iov_base, v.iov_len as usize)
-            .map_err(|_| ())?;
-        buf.extend_from_slice(&chunk);
+        let count = (v.iov_len as usize).min(len - done);
+        if count != 0 {
+            memory
+                .read_into(v.iov_base, &mut buf[done..done + count])
+                .map_err(|_| LINUX_EFAULT)?;
+            done += count;
+        }
+        if done == len {
+            break;
+        }
     }
     Ok(buf)
 }
@@ -1018,7 +1025,7 @@ impl SyscallDispatcher {
                 let Some(hfd) = self.regular_host_file_fd(sqe.fd) else {
                     return cqe_err(LINUX_EINVAL);
                 };
-                let len = sqe.len as usize;
+                let len = bounded_staging_len(GuestLen(sqe.len as usize));
                 let mut buf = vec![0u8; len];
                 let n = unsafe {
                     libc::pread(
@@ -1047,7 +1054,8 @@ impl SyscallDispatcher {
                         cqe_err(LINUX_EINVAL)
                     };
                 };
-                let Ok(buf) = memory.read_bytes(sqe.addr, sqe.len as usize) else {
+                let len = bounded_staging_len(GuestLen(sqe.len as usize));
+                let Ok(buf) = memory.read_bytes(sqe.addr, len) else {
                     return cqe_err(LINUX_EFAULT);
                 };
                 // SAFETY: `hfd` stays open for this submission.
@@ -1071,10 +1079,11 @@ impl SyscallDispatcher {
                 let Some(hfd) = self.regular_host_file_fd(sqe.fd) else {
                     return cqe_err(LINUX_EINVAL);
                 };
-                let Some(iovs) = read_iovecs(memory, sqe.addr, sqe.len as usize) else {
-                    return cqe_err(LINUX_EFAULT);
+                let (iovs, len) = match read_iovecs_with_len(memory, sqe.addr, sqe.len as usize) {
+                    Ok(imported) => imported,
+                    Err(errno) => return cqe_err(errno),
                 };
-                let total: usize = iovs.iter().map(|v| v.iov_len as usize).sum();
+                let total = bounded_staging_len(len);
                 let mut buf = vec![0u8; total];
                 let n = unsafe {
                     libc::pread(
@@ -1104,12 +1113,14 @@ impl SyscallDispatcher {
                         cqe_err(LINUX_EINVAL)
                     };
                 };
-                let Some(iovs) = read_iovecs(memory, sqe.addr, sqe.len as usize) else {
-                    return cqe_err(LINUX_EFAULT);
+                let (iovs, len) = match read_iovecs_with_len(memory, sqe.addr, sqe.len as usize) {
+                    Ok(imported) => imported,
+                    Err(errno) => return cqe_err(errno),
                 };
                 // Gather the iovecs into one buffer, then a single pwrite.
-                let Ok(buf) = gather_iovecs(memory, &iovs) else {
-                    return cqe_err(LINUX_EFAULT);
+                let buf = match gather_iovecs(memory, &iovs, bounded_staging_len(len)) {
+                    Ok(buf) => buf,
+                    Err(errno) => return cqe_err(errno),
                 };
                 // SAFETY: `hfd` stays open for this submission.
                 let n = carrick_vfs::host_size::write_admitted(
@@ -1218,7 +1229,10 @@ impl SyscallDispatcher {
                 let Some(hfd) = self.host_socket_fd(sqe.fd) else {
                     return AsyncOutcome::Ready(cqe_err(LINUX_EINVAL));
                 };
-                let len = sqe.len as usize;
+                let len = match message_staging_len(GuestLen(sqe.len as usize)) {
+                    Ok(len) => len,
+                    Err(errno) => return AsyncOutcome::Ready(cqe_err(errno)),
+                };
                 let mut buf = vec![0u8; len];
                 let n = unsafe {
                     libc::recv(
@@ -1244,7 +1258,11 @@ impl SyscallDispatcher {
                 let Some(hfd) = self.host_socket_fd(sqe.fd) else {
                     return AsyncOutcome::Ready(cqe_err(LINUX_EINVAL));
                 };
-                let Ok(buf) = memory.read_bytes(sqe.addr, sqe.len as usize) else {
+                let len = match message_staging_len(GuestLen(sqe.len as usize)) {
+                    Ok(len) => len,
+                    Err(errno) => return AsyncOutcome::Ready(cqe_err(errno)),
+                };
+                let Ok(buf) = memory.read_bytes(sqe.addr, len) else {
                     return AsyncOutcome::Ready(cqe_err(LINUX_EFAULT));
                 };
                 let n = unsafe {
@@ -1265,10 +1283,14 @@ impl SyscallDispatcher {
                 let Some(hfd) = self.host_socket_fd(sqe.fd) else {
                     return AsyncOutcome::Ready(cqe_err(LINUX_EINVAL));
                 };
-                let Some(iovs) = read_msghdr_iovecs(memory, sqe.addr) else {
-                    return AsyncOutcome::Ready(cqe_err(LINUX_EFAULT));
+                let (iovs, len) = match read_msghdr_iovecs(memory, sqe.addr) {
+                    Ok(imported) => imported,
+                    Err(errno) => return AsyncOutcome::Ready(cqe_err(errno)),
                 };
-                let total: usize = iovs.iter().map(|v| v.iov_len as usize).sum();
+                let total = match message_staging_len(len) {
+                    Ok(len) => len,
+                    Err(errno) => return AsyncOutcome::Ready(cqe_err(errno)),
+                };
                 let mut buf = vec![0u8; total];
                 let n = unsafe {
                     libc::recv(
@@ -1294,11 +1316,15 @@ impl SyscallDispatcher {
                 let Some(hfd) = self.host_socket_fd(sqe.fd) else {
                     return AsyncOutcome::Ready(cqe_err(LINUX_EINVAL));
                 };
-                let Some(iovs) = read_msghdr_iovecs(memory, sqe.addr) else {
-                    return AsyncOutcome::Ready(cqe_err(LINUX_EFAULT));
+                let (iovs, len) = match read_msghdr_iovecs(memory, sqe.addr) {
+                    Ok(imported) => imported,
+                    Err(errno) => return AsyncOutcome::Ready(cqe_err(errno)),
                 };
-                let Ok(buf) = gather_iovecs(memory, &iovs) else {
-                    return AsyncOutcome::Ready(cqe_err(LINUX_EFAULT));
+                let buf = match message_staging_len(len)
+                    .and_then(|len| gather_iovecs(memory, &iovs, len))
+                {
+                    Ok(buf) => buf,
+                    Err(errno) => return AsyncOutcome::Ready(cqe_err(errno)),
                 };
                 let n = unsafe {
                     libc::send(
@@ -1425,6 +1451,247 @@ mod tests {
             splice_fd_in: 0,
             pad2: [0; 2],
         }
+    }
+
+    fn submit_sqes(
+        dispatcher: &SyscallDispatcher,
+        context: &crate::kernel::KernelContext,
+        memory: &mut LinearMemory,
+        entries: &[LinuxIoUringSqe],
+    ) -> Vec<(u64, i32)> {
+        let count = entries.len() as u64;
+        memory
+            .write_bytes(0x1000, LinuxIoUringParams::default().as_bytes())
+            .unwrap();
+        let fd = returned_fd(dispatch_call(
+            dispatcher,
+            context,
+            memory,
+            425,
+            [count, 0x1000, 0, 0, 0, 0],
+        ));
+        let description = super::super::resources::with_captured_resources(context, || {
+            dispatcher.io_uring_description(fd).unwrap()
+        });
+        let ring = description.concrete_backing::<IoUringBacking>().unwrap();
+        for (index, entry) in entries.iter().enumerate() {
+            ring.write_value(ring.regions[1].backing_offset + index as u64 * 64, entry)
+                .unwrap();
+            ring.store_u32(
+                u64::from(ring.layout.sq_off.array) + index as u64 * 4,
+                index as u32,
+                Ordering::Release,
+            )
+            .unwrap();
+        }
+        ring.store_u32(
+            u64::from(ring.layout.sq_off.tail),
+            count as u32,
+            Ordering::Release,
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_call(
+                dispatcher,
+                context,
+                memory,
+                426,
+                [fd as u64, count, 0, 0, 0, 0]
+            ),
+            DispatchOutcome::Returned {
+                value: count as i64
+            },
+        );
+        (0..count)
+            .map(|index| {
+                let completion: LinuxIoUringCqe = ring
+                    .read_value(u64::from(ring.layout.cq_off.cqes) + index * 16)
+                    .unwrap();
+                (completion.user_data, completion.res)
+            })
+            .collect()
+    }
+
+    fn ring_host_file(
+        contents: &[u8],
+    ) -> (
+        tempfile::TempDir,
+        SyscallDispatcher,
+        crate::kernel::KernelContext,
+    ) {
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(scratch.path().join("input"), contents).unwrap();
+        let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
+        let mut dispatcher = SyscallDispatcher::new();
+        dispatcher.set_fs_backend(Box::new(backend));
+        let context = dispatcher.capture_one_task_context().unwrap();
+        (scratch, dispatcher, context)
+    }
+
+    fn open_ring_host_file(
+        dispatcher: &SyscallDispatcher,
+        context: &crate::kernel::KernelContext,
+        memory: &mut LinearMemory,
+    ) -> i32 {
+        memory.write_bytes(0x1200, b"/input\0").unwrap();
+        returned_fd(dispatch_call(
+            dispatcher,
+            context,
+            memory,
+            56,
+            [LINUX_AT_FDCWD, 0x1200, 0, 0, 0, 0],
+        ))
+    }
+
+    #[test]
+    fn ring_readv_reports_invalid_vector_count() {
+        let (_scratch, dispatcher, context) = ring_host_file(b"ring file");
+        let mut memory = LinearMemory::new(0x1000, vec![0; 0x2000]);
+        let input = open_ring_host_file(&dispatcher, &context, &mut memory);
+        let mut entry = sqe(LINUX_IORING_OP_READV, 0x6ab7);
+        entry.fd = input;
+        entry.addr = 0x1400;
+        entry.len = 1025;
+        let mut valid = entry;
+        valid.user_data = 0xc625;
+        valid.len = 1;
+        memory
+            .write_bytes(0x1400, LinuxIovec::new(0x1800, 9).as_bytes())
+            .unwrap();
+        assert_eq!(
+            submit_sqes(&dispatcher, &context, &mut memory, &[entry, valid]),
+            [(0x6ab7, -22), (0xc625, 9)]
+        );
+        assert_eq!(memory.read_bytes(0x1800, 9).unwrap(), b"ring file");
+    }
+
+    #[test]
+    fn ring_file_reads_return_short_counts_at_the_staging_limit() {
+        const LIMIT: u32 = 1024 * 1024;
+        const COUNT: u32 = LIMIT + 17;
+        let (_scratch, dispatcher, context) = ring_host_file(&vec![0xab; COUNT as usize]);
+        let mut memory = LinearMemory::new(0x1000, vec![0x71; 4 * LIMIT as usize]);
+        let input = open_ring_host_file(&dispatcher, &context, &mut memory);
+        let mut read = sqe(LINUX_IORING_OP_READ, 0x36ab);
+        read.fd = input;
+        read.addr = 0x2000;
+        read.len = COUNT;
+        let mut readv = sqe(LINUX_IORING_OP_READV, 0x428e);
+        readv.fd = input;
+        readv.addr = 0x1400;
+        readv.len = 1;
+        let vector_output = 0x20_0000;
+        memory
+            .write_bytes(
+                readv.addr,
+                LinuxIovec::new(vector_output, u64::from(COUNT)).as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            submit_sqes(&dispatcher, &context, &mut memory, &[read, readv]),
+            [(0x36ab, LIMIT as i32), (0x428e, LIMIT as i32)],
+        );
+        for output in [read.addr, vector_output] {
+            assert_eq!(
+                memory.read_bytes(output + u64::from(LIMIT) - 1, 2).unwrap(),
+                [0xab, 0x71]
+            );
+        }
+    }
+
+    #[test]
+    fn ring_receive_staging_refusal_preserves_the_next_datagram() {
+        const COUNT: u32 = 1024 * 1024 + 17;
+        let dispatcher = SyscallDispatcher::new();
+        let context = dispatcher.capture_one_task_context().unwrap();
+        let mut memory = LinearMemory::new(0x1000, vec![0; 0x2000]);
+        // AF_INET, SOCK_DGRAM. Let the host choose a loopback port.
+        let fd = returned_fd(dispatch_call(
+            &dispatcher,
+            &context,
+            &mut memory,
+            198,
+            [2, 2, 0, 0, 0, 0],
+        ));
+        memory
+            .write_bytes(0x1200, &[2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(
+            dispatch_call(
+                &dispatcher,
+                &context,
+                &mut memory,
+                200,
+                [fd as u64, 0x1200, 16, 0, 0, 0]
+            ),
+            DispatchOutcome::Returned { value: 0 },
+        );
+        memory.write_bytes(0x1300, &16u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            dispatch_call(
+                &dispatcher,
+                &context,
+                &mut memory,
+                204,
+                [fd as u64, 0x1200, 0x1300, 0, 0, 0]
+            ),
+            DispatchOutcome::Returned { value: 0 },
+        );
+        let port = u16::from_be_bytes(memory.read_bytes(0x1202, 2).unwrap().try_into().unwrap());
+        std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .send_to(b"queued", (std::net::Ipv4Addr::LOCALHOST, port))
+            .unwrap();
+
+        let socket = super::super::resources::with_captured_resources(&context, || {
+            dispatcher
+                .host_socket_fd(fd)
+                .expect("host-backed UDP socket")
+        });
+        let mut ready = libc::pollfd {
+            fd: socket.get(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Wait for the fixture's packet before exercising the ring so a
+        // delayed loopback delivery cannot masquerade as a consumed record.
+        assert_eq!(unsafe { libc::poll(&mut ready, 1, 1000) }, 1);
+        assert_ne!(ready.revents & libc::POLLIN, 0);
+
+        let mut recv = sqe(LINUX_IORING_OP_RECV, 0xc108);
+        recv.fd = fd;
+        recv.addr = 0x1800;
+        recv.len = COUNT;
+        let mut recvmsg = sqe(LINUX_IORING_OP_RECVMSG, 0x09d6);
+        recvmsg.fd = fd;
+        recvmsg.addr = 0x1400;
+        recvmsg.len = 1;
+        let msg = LinuxMsghdr {
+            name: 0,
+            namelen: 0,
+            _pad0: 0,
+            iov: 0x1500,
+            iovlen: 1,
+            control: 0,
+            controllen: 0,
+            flags: 0,
+            _pad1: 0,
+        };
+        memory.write_bytes(recvmsg.addr, msg.as_bytes()).unwrap();
+        memory
+            .write_bytes(
+                0x1500,
+                LinuxIovec::new(recv.addr, u64::from(COUNT)).as_bytes(),
+            )
+            .unwrap();
+        let mut valid = recv;
+        valid.user_data = 0x6631;
+        valid.len = 6;
+        assert_eq!(
+            submit_sqes(&dispatcher, &context, &mut memory, &[recv, recvmsg, valid]),
+            [(0xc108, -12), (0x09d6, -12), (0x6631, 6)],
+        );
+        assert_eq!(memory.read_bytes(recv.addr, 6).unwrap(), b"queued");
     }
 
     fn run_close_sqe(
