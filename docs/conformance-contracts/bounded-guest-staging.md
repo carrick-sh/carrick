@@ -9,7 +9,9 @@ buffer can discard its tail, so the ring reports an allocation refusal before
 performing a message operation that exceeds its workspace.
 
 An anonymous file is copied in chunks and the destination is published after
-the copy. The ELF loader retains initialized bytes and describes the trailing
+the copy. Its production `linkat` entry is exercised with a 2 MiB sparse file
+while the test allocator requires at most 1 MiB of host allocations during the
+operation. The ELF loader retains initialized bytes and describes the trailing
 zero-fill with the mapping interval. Both ELF input formats exercise the real
 image loader with a fixed, modest BSS and check the initialized byte count
 separately from the mapping size.
