@@ -675,6 +675,7 @@ fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelConte
 fn soft_a64_root_sleep_parks_and_resumes_through_the_shared_executor() {
     use super::super::forward::{GuestExitStatus, GuestTerminal};
 
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
     let started = std::time::Instant::now();
     let (completion, shutdown, _context) =
         run_root_pool(&program_elf(&SLEEP_THEN_EXIT, &sleep_timespec()));
@@ -698,6 +699,7 @@ fn soft_a64_native_root_reports_its_death_signal() {
     use carrick_abi::LINUX_SIGKILL;
     use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
 
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
     let elf = program_elf(
         &[
             0xd280_0140, // movz x0, #10 (SIGUSR1)
