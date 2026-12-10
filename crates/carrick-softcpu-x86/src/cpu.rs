@@ -66,9 +66,11 @@ type BlockKey = (u64, (usize, usize, bool));
 /// byte bound is unchanged, so it now binds on real code rather than on page
 /// rounding; the block bound is what a working set of small blocks reaches.
 pub const X86_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
-    ResidentBlocks::new(core::num::NonZeroUsize::new(16 * 1024).unwrap()),
-    CodeBytes::new(64 << 20),
+    ResidentBlocks::new(core::num::NonZeroUsize::new(X86_RESIDENT_BLOCKS).unwrap()),
+    CodeBytes::new(256 << 20),
 );
+
+const X86_RESIDENT_BLOCKS: usize = 64 * 1024;
 
 struct CachedBlock {
     plan: PlannedBlock,
@@ -110,7 +112,7 @@ impl Drop for BlockChain {
 }
 
 /// Link words per soft x86 CPU: two chained exits for every resident block.
-const CHAIN_SLOTS: u32 = 2 * 16 * 1024;
+const CHAIN_SLOTS: u32 = 2 * X86_RESIDENT_BLOCKS as u32;
 
 /// Everything a link's validity depends on (#3863): the domain's code epoch,
 /// this CPU's TLB flush count, its TLB tag bits (CPL, SMAP, AC) and the
