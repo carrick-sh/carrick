@@ -416,7 +416,8 @@ should graduate to an owned probe row.
 ### Goal scoreboard
 
 The project's goal metric is whether Python, Node and Go run real programs on
-carrick. `carrick-xtask scoreboard` measures it against one signed binary:
+carrick. The ecosystem milestone is the languages' own test suites against the
+Docker oracle; the scoreboard is the fast smoke check (moved from `AGENTS.md`). `carrick-xtask scoreboard` measures it against one signed binary:
 
 ```
 cargo run -p carrick-xtask -- scoreboard --carrick target/release/carrick \

@@ -199,3 +199,20 @@ Moved from `AGENTS.md` (#2118).
   conformance) must hold under host load (owner, 2026-11-01, #231). Never wait
   for a quiet box or re-run before one: a verdict that changes with load is a
   kernel defect, filed `flaky`.
+
+## Rules for agents
+
+Moved from `AGENTS.md` (2026-12-10), which keeps the short form.
+
+- Signed `just accept` builds under shared `carrick` and holds exclusive
+  `gate` only while guests run, re-verifying the binary and fixtures after
+  admission (#2013). Guest-booting host profiles (`kvm`, `el1-native`) keep
+  `gate`. `scripts/test-signed.sh` holds shared `carrick`.
+- Deliberate load needs `CARRICK_ALLOW_LOAD=1` and cleans up after itself.
+  Every `dtrace -Z` session is bounded.
+- Lock order: remote checkout lock, then host lease, then work. Never upgrade
+  a shared lease (release `carrick` fully, then request `gate`), and never
+  unlink a live lock file.
+- Proxmox worker VMs take their in-VM lease, never the physical host (#639).
+- Admitted checkouts key on device and inode: remove and re-add, never copy.
+  See also [`ci/mac-hvf-runner.md`](ci/mac-hvf-runner.md).

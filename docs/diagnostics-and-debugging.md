@@ -21,6 +21,23 @@ strips the `com.apple.security.hypervisor` entitlement, so every run dies with
 `HV_DENIED` (`0xfae94007`) before any guest syscall fires — see the
 [README](../README.md) build notes.
 
+## Quick map
+
+Moved from `AGENTS.md` (2026-12-10); the rule there is "real debuggers, and a
+diagnosis is a hypothesis until you read real values".
+
+- **Tracer:** `carrick trace`. Extend it and keep `scripts/dtrace/` scripts.
+  Zero events means the probe didn't fire. Logging perturbs races; USDT
+  doesn't.
+- **Hang or deadlock:** `carrick debug zonedump`, a real core, `bt all`.
+- **ENOSYS:** run with `CARRICK_EL1_CENSUS=<dir>`, then
+  `carrick debug el1-census --refusals`.
+- **Heisenbug:** the event ring via `carrick-lldb` on the **carrier**
+  ([section 2](#2-the-event-ring--lldb-zero-perturbation)).
+- **After `carrick_fatal!`:** read `CARRICK_LAST_FATAL`.
+- **Diagnose before fixing:** a stuck row first gets a read-only pass that
+  names its cause in real values; fix briefs cite them.
+
 ---
 
 ## Known flake: `carrick-native-darwin`'s `direct::tests` under `just ci`

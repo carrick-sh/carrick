@@ -20,11 +20,11 @@ Platform code is selected by Cargo features. The default feature is
 **Personality-neutral split: in progress.** The shared kernel is meant to be
 personality-neutral, with Linux as one personality
 (`carrick-personality-linux`), but the split is not finished
-(carrick-sh/carrick#237). Today `carrick-el1` (until #673 inverts its
-fault and memory modules), `carrick-el1-linux` and `carrick-el1-abi` still
-depend directly on `carrick-personality-linux`
-(`cargo tree -e normal -p carrick-el1-abi --prefix none | grep carrick-`
-lists it). Do not read the crate map as a completed neutral/Linux layering.
+(carrick-sh/carrick#237). Today the neutral crates `carrick-el1`,
+`carrick-hal`, `carrick-kernel` and `carrick-runtime` still depend directly
+on `carrick-personality-linux` (and `carrick-core` as a dev-dependency);
+`carrick-el1-abi` and `carrick-mem` no longer do. Crate sides are listed in
+`scripts/migrate/neutral-debt-policy.json`. Do not read the crate map as a completed neutral/Linux layering.
 `just xtask neutral-debt` keeps every crate's personality edges, personality
 references and backend-specific arms from growing meanwhile
 ([`docs/neutral-debt.md`](../docs/neutral-debt.md)).

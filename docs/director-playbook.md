@@ -96,7 +96,8 @@ and the director audits them (owner, 2026-11-14; see below).
   2026-10-30, #231 items 4 and 5). Workers run
   `just test-touched <main-sha>` (changed crates and reverse dependencies,
   using `just test` features and serial partitions),
-  `just check-contract-change <main-sha> HEAD`,
+  `just check-contract-change <main-sha> HEAD` (for files added or moved
+  under `crates/`),
   `just xtask authority-debt --source-only` and the pre-push clippy hook,
   plus the checks their change calls for:
   - `just cross-check-macos` for `cfg(target_os = "macos")` or HVF-adjacent code;
@@ -163,6 +164,21 @@ names its blocker.)
 
 - **Cancel PR runs that won't land before enqueueing** (`cancel-wasted-runs.sh`);
   hosted macOS capacity is scarce.
+- **Signed HVF cadence** (moved from `AGENTS.md`, owner 2026-11-22): run
+  signed HVF once per landing train on its union head; per PR only for an
+  ARM-only claim.
+- **A change that makes a job required records its recent durations**
+  against its timeout, and fixes headroom under 25% first (moved from
+  `AGENTS.md`).
+- **Admin merges** (rule in `AGENTS.md`): main's next kernel-runtime run is
+  the after-evidence. Standing cases (owner, 2026-11-04 and 2026-11-08):
+  docs- and workflow-only PRs; calculated bets to keep landings flowing;
+  owner-directed x86, KVM, HAL or CPL0 landings.
+- **Merge-queue verdicts** (detail in [`ci/signed-gate.md`](ci/signed-gate.md)):
+  the Signed queue gate runs on the merge group (#1750). A NEW failure the
+  group introduces ejects it; other NEW failures are advisory. An incomplete
+  base is advisory; a candidate-side gap blocks (#2035, #2045).
+  Signed-fixture input changes take the owner-exception route.
 
 ## Seams
 
