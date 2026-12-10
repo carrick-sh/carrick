@@ -463,6 +463,13 @@ pub(crate) enum ForwardDecision<H> {
         address: carrick_guest_arch::KernelVa,
         record: Vec<u8>,
     },
+    /// Owned bytes captured by the CPL0 host-object doorbell. The output
+    /// writer runs after the stopped CPU's physical custody is released.
+    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+    StdioWrite {
+        fd: carrick_kernel::dispatch::Fd,
+        bytes: Vec<u8>,
+    },
     /// The call settled now; the stopped CPU resumes with this disposition.
     Immediate(ForwardDisposition),
     /// Only the stopped CPU's seat can apply the outcome
