@@ -164,6 +164,9 @@ impl TimerDelivery for HvfTimerDelivery {
             } else {
                 crate::host_signal::publish_process_timer_signal(signum, Some(info));
             }
+            // One guest process per host process on this lane: the target
+            // lives as long as the carrier's timer owner.
+            true
         };
         Some(PosixFiring {
             cpu_now: carrick_hal::timer_delivery::posix_cpu_clock(armed.slot.clock_kind),

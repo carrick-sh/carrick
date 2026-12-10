@@ -109,8 +109,10 @@ pub struct PosixFiring {
     pub cpu_now: Option<PosixCpuClock>,
     /// Deliver one expiry. Runs on the carrier's timer thread under the
     /// slot gate: it must stay bounded and must not re-enter the table for
-    /// this timer.
-    pub on_fire: Box<dyn Fn() + Send>,
+    /// this timer. Returns `false` when the timer's target process is gone:
+    /// the driver then retires instead of rescheduling a periodic timer
+    /// nobody can receive.
+    pub on_fire: Box<dyn Fn() -> bool + Send>,
 }
 
 /// Result of a successful POSIX-timer arm: the previous spec (`timer_settime`'s
@@ -130,12 +132,15 @@ pub struct PosixArm {
     pub slot: std::sync::Arc<PosixTimerSlot>,
 }
 
-/// One carrier's POSIX timer table and the timer thread that fires it. See
-/// the module docs.
+/// One Linux process's POSIX timer table, fired by its carrier's timer
+/// owner. Linux timers belong to the process (`timer_create(2)`): a fork
+/// child starts with an empty table, and exec or exit deletes every timer,
+/// so the carrier keeps one table per process, each in its own
+/// [`TimerScope`] of the carrier's one [`TimerOwner`]. See the module docs.
 pub struct PosixTimerTable {
     slots: Mutex<HashMap<i32, std::sync::Arc<PosixTimerSlot>>>,
     next_id: AtomicI32,
-    owner: TimerOwner,
+    owner: std::sync::Arc<TimerOwner>,
     scope: TimerScope,
 }
 
@@ -155,8 +160,15 @@ impl std::fmt::Debug for PosixTimerTable {
 }
 
 impl PosixTimerTable {
+    /// A table with its own private timer owner.
     pub fn new() -> Self {
-        let owner = TimerOwner::new();
+        Self::on_owner(&std::sync::Arc::new(TimerOwner::new()))
+    }
+
+    /// A table whose timers are driven by `owner` (the carrier's one timer
+    /// thread), in a key scope no other table of that owner shares.
+    pub fn on_owner(owner: &std::sync::Arc<TimerOwner>) -> Self {
+        let owner = std::sync::Arc::clone(owner);
         let scope = owner.allocate_scope();
         Self {
             slots: Mutex::new(HashMap::new()),
@@ -166,8 +178,8 @@ impl PosixTimerTable {
         }
     }
 
-    /// The carrier's timer owner, shared with every other timer family of
-    /// this carrier (the HVPatch per-process interval timers).
+    /// The timer owner that drives this table, shared with every other
+    /// table and timer family of the carrier.
     pub fn owner(&self) -> &TimerOwner {
         &self.owner
     }
@@ -379,7 +391,9 @@ impl PosixTimerTable {
         self.slot(id).map(|s| s.clock_kind)
     }
 
-    /// Delete every timer of this carrier.
+    /// Delete every timer of this table (Linux: exec and exit delete a
+    /// process's timers). Returns only after no driver of a deleted timer
+    /// can deliver.
     pub fn clear(&self) {
         let drained: Vec<_> = self.slots().drain().collect();
         for (id, slot) in drained {
@@ -387,8 +401,9 @@ impl PosixTimerTable {
         }
     }
 
-    /// Carrier shutdown: delete every timer, stop accepting arms on the
-    /// carrier's timer owner (every family), and join its thread.
+    /// Owner shutdown: delete every timer, stop accepting arms on this
+    /// table's timer owner (every table and family sharing it), and join
+    /// its thread.
     pub fn shutdown(&self) {
         self.clear();
         self.owner.shutdown();
@@ -414,7 +429,7 @@ fn fire_if_current(
     generation: u64,
     spec: TimerSpecNs,
     overrun: bool,
-    on_fire: &dyn Fn(),
+    on_fire: &dyn Fn() -> bool,
 ) -> FireOutcome {
     let _gate = slot.gate.hold();
     if !generation_matches(slot, generation) {
@@ -435,8 +450,9 @@ fn fire_if_current(
         slot.armed_at_ns.store(0, Ordering::SeqCst);
         slot.generation.fetch_add(1, Ordering::SeqCst);
     }
-    on_fire();
-    if spec.interval == 0 {
+    // A target that is gone retires the driver: a periodic timer of an
+    // exited process must not keep the owner thread waking.
+    if !on_fire() || spec.interval == 0 {
         FireOutcome::Retired
     } else {
         FireOutcome::Fired
@@ -490,7 +506,7 @@ fn cpu_driver(
     generation: u64,
     spec: TimerSpecNs,
     cpu_now: PosixCpuClock,
-    on_fire: Box<dyn Fn() + Send>,
+    on_fire: Box<dyn Fn() -> bool + Send>,
 ) -> TimerDriver {
     let mut due: Option<u64> = None;
     let mut fired = false;
@@ -535,12 +551,73 @@ mod tests {
         None
     }
 
+    /// The driver of a live periodic arm retires on the expiry whose
+    /// delivery reports its target gone, instead of rescheduling forever,
+    /// and keeps rescheduling while delivery lands. Wall and CPU clocks.
+    #[test]
+    fn a_periodic_driver_retires_when_its_target_is_gone() {
+        let periodic = TimerSpecNs {
+            value: 1,
+            interval: 1_000_000,
+        };
+        for (clock_id, kind, target_live) in [
+            (1, ClockKind::Wall, true),
+            (1, ClockKind::Wall, false),
+            (2, ClockKind::ProcessCpu, true),
+            (2, ClockKind::ProcessCpu, false),
+        ] {
+            let table = PosixTimerTable::new();
+            let id = table.create_with_clock_kind(clock_id, kind, 14, None, 0);
+            let fires = std::sync::Arc::new(AtomicU32::new(0));
+            let mut driver = None;
+            table
+                .arm(id, periodic, |armed| {
+                    let counted = std::sync::Arc::clone(&fires);
+                    // Each sample advances the CPU clock by one interval.
+                    let clock = std::sync::Arc::new(AtomicU64::new(1 << 40));
+                    let cpu_now: Option<PosixCpuClock> = kind.is_cpu().then(|| {
+                        std::sync::Arc::new(move || {
+                            Some(clock.fetch_add(periodic.interval, Ordering::SeqCst))
+                        }) as PosixCpuClock
+                    });
+                    driver = posix_driver(
+                        armed,
+                        periodic,
+                        PosixFiring {
+                            cpu_now,
+                            on_fire: Box::new(move || {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                                target_live
+                            }),
+                        },
+                    );
+                    None
+                })
+                .expect("known id");
+            let (_, mut driver) = driver.expect("a driver for a clock with a sampler");
+            let mut step = driver();
+            if kind.is_cpu() {
+                // The first CPU step anchors the due point; the clock has
+                // advanced past it by the next step.
+                assert!(matches!(step, TimerStep::At(_)));
+                step = driver();
+            }
+            assert_eq!(fires.load(Ordering::SeqCst), 1, "{kind:?}: one expiry");
+            assert_eq!(
+                matches!(step, TimerStep::Retired),
+                !target_live,
+                "{kind:?}: a periodic driver retires exactly when its target is gone"
+            );
+        }
+    }
+
     fn counting_firing(fires: &std::sync::Arc<AtomicU32>) -> PosixFiring {
         let counted = std::sync::Arc::clone(fires);
         PosixFiring {
             cpu_now: None,
             on_fire: Box::new(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
+                true
             }),
         }
     }
@@ -668,6 +745,7 @@ mod tests {
                     cpu_now: None,
                     on_fire: Box::new(move || {
                         let _ = fired_tx.send(slot.overruns.load(Ordering::SeqCst));
+                        true
                     }),
                 })
             }
@@ -812,6 +890,7 @@ mod tests {
                     cpu_now: Some(cpu_now),
                     on_fire: Box::new(move || {
                         counted.fetch_add(1, Ordering::SeqCst);
+                        true
                     }),
                 })
             })
@@ -871,6 +950,7 @@ mod tests {
         let outcome = fire_if_current(&slot, generation, spec, false, &|| {
             assert_eq!(slot.armed_at_ns.load(Ordering::Acquire), 0);
             assert_ne!(slot.generation.load(Ordering::Acquire), generation);
+            true
         });
         assert_eq!(outcome, FireOutcome::Retired);
         assert_eq!(table.remaining(id).expect("timer exists").value, 0);

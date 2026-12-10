@@ -1008,6 +1008,11 @@ impl Kernel {
             },
         );
         drop(state);
+        // Process exit deletes its POSIX timers (timer_create(2)). The task
+        // left the live set above, so no later timer_create can regrow its
+        // table; outside the registry lock, because retirement waits out an
+        // in-flight delivery, which posts a signal.
+        self.retire_posix_timers(prepared.task);
         let kernel = Arc::clone(self);
         Ok(RetiredTaskExit {
             publish: Some(move || {

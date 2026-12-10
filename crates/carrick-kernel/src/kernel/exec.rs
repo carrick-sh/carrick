@@ -712,6 +712,10 @@ impl Kernel {
         prepared.guard.commit_reservation();
         drop(state);
         drop(old_threads);
+        // execve(2): the old image's POSIX timers are disarmed and deleted
+        // (its interval timers survive). Committed exec only, outside the
+        // registry lock, and before the successor image can run.
+        self.retire_posix_timers(task_key);
         let generation_before = prepared
             .old_caller
             .execution_state()

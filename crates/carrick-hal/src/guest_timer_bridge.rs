@@ -638,7 +638,10 @@ mod tests {
                 let signum = armed.signum;
                 Some(crate::posix_timer::PosixFiring {
                     cpu_now: Some(cpu_now),
-                    on_fire: Box::new(move || deliver(signum)),
+                    on_fire: Box::new(move || {
+                        deliver(signum);
+                        true
+                    }),
                 })
             })
             .expect("known id");

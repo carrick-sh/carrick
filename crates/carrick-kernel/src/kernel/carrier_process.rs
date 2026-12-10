@@ -575,7 +575,7 @@ impl ProcessTimerDelivery {
                 task,
             },
             itimers: std::sync::Arc::new(ProcessItimers::new()),
-            scope: kernel.posix_timers().owner().allocate_scope(),
+            scope: kernel.timer_owner().allocate_scope(),
         }
     }
 
@@ -591,7 +591,7 @@ impl Drop for ProcessTimerDelivery {
         let _transition = self.itimers.transition();
         self.itimers.clear();
         if let Some(kernel) = self.target.kernel.upgrade() {
-            kernel.posix_timers().owner().cancel_scope(self.scope);
+            kernel.timer_owner().cancel_scope(self.scope);
         }
     }
 }
@@ -629,7 +629,7 @@ impl carrick_hal::TimerDelivery for ProcessTimerDelivery {
             self.itimers.disarm(which);
             return true;
         };
-        let owner = kernel.posix_timers().owner();
+        let owner = kernel.timer_owner();
         let cpu_now_ns = if carrick_timer_core::itimer::is_cpu_timer(which) {
             let Some(now_ns) = sample_cpu() else {
                 self.itimers.disarm(which);
@@ -668,7 +668,7 @@ impl carrick_hal::TimerDelivery for ProcessTimerDelivery {
         let _transition = self.itimers.transition();
         self.itimers.disarm(which);
         if let Some(kernel) = self.target.kernel.upgrade() {
-            kernel.posix_timers().owner().cancel(self.itimer_key(which));
+            kernel.timer_owner().cancel(self.itimer_key(which));
         }
     }
 
@@ -713,10 +713,13 @@ impl carrick_hal::TimerDelivery for ProcessTimerDelivery {
             };
         let on_fire = move || {
             let siginfo = crate::linux_abi::LinuxSiginfo::timer(signum, id, 0, si_value);
+            // `false` once this process is gone: the driver retires rather
+            // than keep a periodic timer of an exited process waking the
+            // carrier's timer thread.
             if let Some(tid) = target_tid {
-                target.deliver_to_thread(tid, signum, Some(siginfo));
+                target.deliver_to_thread(tid, signum, Some(siginfo))
             } else {
-                target.deliver(signum, Some(siginfo));
+                target.deliver(signum, Some(siginfo))
             }
         };
         Some(carrick_hal::posix_timer::PosixFiring {
@@ -1344,7 +1347,7 @@ mod carrier_timer_owner_tests {
 
     /// `(armed drivers, live timer thread)` of one carrier.
     fn owner_state(kernel: &Kernel) -> (usize, bool) {
-        let owner = kernel.posix_timers().owner();
+        let owner = kernel.timer_owner();
         (owner.armed(), owner.has_live_thread())
     }
 
@@ -1367,7 +1370,9 @@ mod carrier_timer_owner_tests {
         );
 
         // timer_settime on carrier A joins the SAME owner: two drivers.
-        let timers_a = kernel_a.posix_timers();
+        let timers_a = kernel_a
+            .posix_timers_for_create(context_a.task().key())
+            .expect("live process");
         let id = timers_a.create_for_clock(1, carrick_abi::LINUX_SIGALRM, None, 0);
         assert!(
             timers_a
@@ -1399,7 +1404,9 @@ mod carrier_timer_owner_tests {
 
         // Carrier shutdown: both families armed on B, then no driver, no
         // thread, and later arms are refused without starting one.
-        let timers_b = kernel_b.posix_timers();
+        let timers_b = kernel_b
+            .posix_timers_for_create(context_b.task().key())
+            .expect("live process");
         let id_b = timers_b.create_for_clock(1, carrick_abi::LINUX_SIGALRM, None, 0);
         assert!(process_b.arm_itimer(ITIMER_REAL, FAR, false, carrick_abi::LINUX_SIGALRM));
         assert!(
@@ -1417,5 +1424,168 @@ mod carrier_timer_owner_tests {
             (0, false),
             "a shut-down carrier must not start a timer thread"
         );
+    }
+
+    fn fork(kernel: &Arc<Kernel>, parent: &KernelContext, tid: i32) -> KernelContext {
+        kernel
+            .fork_task(
+                parent,
+                crate::kernel::clone_plan::ClonePlan::from_flags(
+                    carrick_abi::LinuxCloneFlags::empty(),
+                )
+                .expect("fork plan"),
+                crate::thread::ThreadId::synthetic_for_tests(tid),
+                format!("timer-child-{tid}"),
+                None,
+            )
+            .expect("fork child")
+    }
+
+    /// Create and arm one POSIX timer of `context`'s process through the
+    /// kernel's per-process table and the process's production delivery.
+    fn arm_posix(
+        kernel: &Kernel,
+        context: &KernelContext,
+        delivery: &ProcessTimerDelivery,
+        spec: carrick_hal::TimerSpecNs,
+    ) -> i32 {
+        let timers = kernel
+            .posix_timers_for_create(context.task().key())
+            .expect("live process");
+        let id = timers.create_for_clock(1, carrick_abi::LINUX_SIGALRM, None, 0);
+        assert!(timers.arm_with_delivery(id, spec, Some(delivery)).is_some());
+        id
+    }
+
+    /// timer_create(2): "the child of a fork(2) does not inherit its
+    /// parent's timers". Two live processes of ONE carrier: the child sees
+    /// none of the parent's ids, allocates its own from the first id, and
+    /// deleting its id 1 leaves the parent's armed id 1 armed.
+    #[test]
+    fn a_fork_child_owns_none_of_its_parents_posix_timers() {
+        let (kernel, parent) = carrier(4201);
+        let parent_delivery = process(&kernel, &parent);
+        let first = arm_posix(&kernel, &parent, &parent_delivery, FAR);
+        let second = arm_posix(&kernel, &parent, &parent_delivery, FAR);
+        assert_eq!((first, second), (1, 2));
+
+        let child = fork(&kernel, &parent, 4202);
+        assert!(
+            kernel.posix_timers(child.task().key()).is_none(),
+            "a fork child starts with no POSIX timer table"
+        );
+        let child_delivery = process(&kernel, &child);
+        let child_first = arm_posix(&kernel, &child, &child_delivery, FAR);
+        assert_eq!(child_first, 1, "the child allocates from its own first id");
+        let child_timers = kernel
+            .posix_timers(child.task().key())
+            .expect("child table");
+        assert!(
+            !child_timers.exists(second),
+            "the child must not see its parent's timer {second}"
+        );
+        assert!(child_timers.delete(child_first));
+        let parent_timers = kernel
+            .posix_timers(parent.task().key())
+            .expect("parent table");
+        assert!(
+            parent_timers.is_armed(first),
+            "the child's delete left the parent's id 1"
+        );
+        assert!(parent_timers.is_armed(second));
+        assert_eq!(owner_state(&kernel), (2, true));
+        kernel.shutdown_timers();
+    }
+
+    /// execve(2) deletes the process's POSIX timers and keeps its interval
+    /// timers, and touches no other process's timers. Two live processes.
+    #[test]
+    fn exec_deletes_only_the_execing_process_posix_timers() {
+        let (kernel, parent) = carrier(4301);
+        let parent_delivery = process(&kernel, &parent);
+        let child = fork(&kernel, &parent, 4302);
+        let child_delivery = process(&kernel, &child);
+        let parent_timer = arm_posix(&kernel, &parent, &parent_delivery, FAR);
+        let child_timer = arm_posix(&kernel, &child, &child_delivery, FAR);
+        assert!(child_delivery.arm_itimer(ITIMER_REAL, FAR, false, carrick_abi::LINUX_SIGALRM));
+        assert_eq!(owner_state(&kernel), (3, true));
+
+        // The child execs (the parent's context went stale at the fork).
+        let prepared = kernel.prepare_exec(&child, None).expect("prepare exec");
+        let _successor = kernel.commit_exec(prepared, None).expect("commit exec");
+
+        assert!(
+            kernel.posix_timers(child.task().key()).is_none(),
+            "exec deleted the execing process's POSIX timers"
+        );
+        assert_eq!(
+            owner_state(&kernel),
+            (2, true),
+            "only the exec'd image's POSIX driver left the owner: its ITIMER_REAL \
+             and the other process's POSIX timer stay armed"
+        );
+        let parent_timers = kernel
+            .posix_timers(parent.task().key())
+            .expect("parent table");
+        assert!(parent_timers.is_armed(parent_timer));
+        let _ = child_timer;
+        kernel.shutdown_timers();
+    }
+
+    /// A process that exits with an armed periodic POSIX timer leaves no
+    /// driver behind: nothing fires or keeps the carrier's timer thread
+    /// waking after the exit commits, and the surviving process's timer is
+    /// untouched. Two live processes.
+    #[test]
+    fn exit_with_an_armed_periodic_posix_timer_retires_it() {
+        let (kernel, parent) = carrier(4401);
+        let parent_delivery = process(&kernel, &parent);
+        let parent_timer = arm_posix(&kernel, &parent, &parent_delivery, FAR);
+        let child = fork(&kernel, &parent, 4402);
+        let child_delivery = process(&kernel, &child);
+        let child_key = child.task().key();
+        // Periodic, due far in the future: only exit can retire it (the
+        // delivery-liveness edge never runs).
+        let _ = arm_posix(
+            &kernel,
+            &child,
+            &child_delivery,
+            carrick_hal::TimerSpecNs {
+                value: 3_600_000_000_000,
+                interval: 1_000_000,
+            },
+        );
+        assert_eq!(owner_state(&kernel), (2, true));
+
+        drop(child);
+        kernel
+            .exit_task(
+                child_key.id,
+                crate::kernel::LinuxWaitStatus::from_wait_encoding(0),
+                None,
+            )
+            .expect("child exit");
+
+        assert!(kernel.posix_timers(child_key).is_none());
+        assert!(
+            kernel.posix_timers_for_create(child_key).is_none(),
+            "an exited process cannot regrow a timer table"
+        );
+        assert_eq!(
+            owner_state(&kernel),
+            (1, true),
+            "the exited child's periodic driver is off the carrier's timer owner"
+        );
+        let parent_timers = kernel
+            .posix_timers(parent.task().key())
+            .expect("parent table");
+        assert!(parent_timers.is_armed(parent_timer));
+        assert!(parent_timers.delete(parent_timer));
+        assert_eq!(
+            owner_state(&kernel),
+            (0, false),
+            "the last delete joins the thread"
+        );
+        drop(child_delivery);
     }
 }

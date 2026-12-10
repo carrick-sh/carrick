@@ -726,9 +726,16 @@ impl SyscallDispatcher {
                 Ok(out) => out,
                 Err(refusal) => return Ok(refusal.into_outcome()),
             };
-            // The carrier's own table: ids are per carrier kernel, never
-            // shared with another carrier in this host process (#3833).
-            let timer_id = cx.kernel.kernel().posix_timers().create_for_clock(
+            // The calling PROCESS's own table: ids are per process, never
+            // shared with another process of this carrier, a fork child, or
+            // another carrier in this host process (#3833).
+            let Some(timers) = cx.kernel.kernel().posix_timers_for_create(cx.kernel.task().key())
+            else {
+                // The caller's process already retired (a racing exit_group):
+                // it can own no timer and nothing observes this result.
+                return Ok(DispatchOutcome::errno(LINUX_EAGAIN));
+            };
+            let timer_id = timers.create_for_clock(
                 clock_id as i32,
                 signum,
                 target_tid,
@@ -741,7 +748,7 @@ impl SyscallDispatcher {
             // stack canary (LTP timer_delete01: "stack smashing detected").
             let id_bytes = (timer_id).to_le_bytes();
             if out.commit([&id_bytes]).is_err() {
-                let _ = cx.kernel.kernel().posix_timers().delete(timer_id);
+                let _ = timers.delete(timer_id);
                 return Ok(DispatchOutcome::errno(LINUX_EFAULT));
             }
             Ok(DispatchOutcome::Returned { value: 0 })
@@ -754,7 +761,10 @@ impl SyscallDispatcher {
         fn timer_settime(this, cx, timer_id: u64, flags: u64, new_ptr: GuestPtr, old_ptr: GuestPtr) {
             let memory = &mut *cx.memory;
             let id = timer_id as i64 as i32;
-            if !cx.kernel.kernel().posix_timers().exists(id) {
+            let Some(timers) = cx.kernel.kernel().posix_timers(cx.kernel.task().key()) else {
+                return Ok(DispatchOutcome::errno(LINUX_EINVAL));
+            };
+            if !timers.exists(id) {
                 return Ok(DispatchOutcome::errno(LINUX_EINVAL));
             }
             // Only TIMER_ABSTIME is a valid flag; reject any other bit. (audit M4)
@@ -796,7 +806,7 @@ impl SyscallDispatcher {
                         let now =
                             linux_clock_duration(
                                 &clock,
-                                cx.kernel.kernel().posix_timers().clock_id(id) as u64,
+                                timers.clock_id(id) as u64,
                             )
                                 .unwrap_or(Duration::ZERO);
                         if interval_ns > 0 && deadline < now {
@@ -834,7 +844,7 @@ impl SyscallDispatcher {
             // (signum/si_value were captured at timer_create and live on the
             // slot). No bound backend (a backing-loop-less unit test) → the
             // arm is recorded and nothing fires.
-            let old = cx.kernel.kernel().posix_timers().arm_with_delivery(
+            let old = timers.arm_with_delivery(
                 id,
                 spec_ns,
                 this.timer_delivery().as_deref(),
@@ -843,7 +853,7 @@ impl SyscallDispatcher {
             // arm above reset the counter to 0); `fetch_max` keeps it above any
             // increment the firing thread has already recorded.
             if seed_overrun > 0 {
-                cx.kernel.kernel().posix_timers().seed_overrun(id, seed_overrun);
+                timers.seed_overrun(id, seed_overrun);
             }
             if old_ptr.0 != 0 {
                 let prev = old.unwrap_or(carrick_hal::PosixTimerSpec {
@@ -863,7 +873,12 @@ impl SyscallDispatcher {
         fn timer_gettime(this, cx, timer_id: u64, cur_ptr: GuestPtr) {
             let memory = &mut *cx.memory;
             let id = timer_id as i64 as i32;
-            let Some(remaining) = cx.kernel.kernel().posix_timers().remaining(id) else {
+            let Some(remaining) = cx
+                .kernel
+                .kernel()
+                .posix_timers(cx.kernel.task().key())
+                .and_then(|timers| timers.remaining(id))
+            else {
                 return Ok(DispatchOutcome::errno(LINUX_EINVAL));
             };
             if cur_ptr.0 == 0 {
@@ -888,7 +903,12 @@ impl SyscallDispatcher {
         /// `timer_delete(id)`: tear down a timer.
         fn timer_delete(this, cx, timer_id: u64) {
             let id = timer_id as i64 as i32;
-            if cx.kernel.kernel().posix_timers().delete(id) {
+            let deleted = cx
+                .kernel
+                .kernel()
+                .posix_timers(cx.kernel.task().key())
+                .is_some_and(|timers| timers.delete(id));
+            if deleted {
                 Ok(DispatchOutcome::Returned { value: 0 })
             } else {
                 Ok(DispatchOutcome::errno(LINUX_EINVAL))
@@ -898,7 +918,12 @@ impl SyscallDispatcher {
         /// `timer_getoverrun(id)`: number of missed expiries since last query.
         fn timer_getoverrun(this, cx, timer_id: u64) {
             let id = timer_id as i64 as i32;
-            match cx.kernel.kernel().posix_timers().getoverrun(id) {
+            match cx
+                .kernel
+                .kernel()
+                .posix_timers(cx.kernel.task().key())
+                .and_then(|timers| timers.getoverrun(id))
+            {
                 Some(n) => Ok(DispatchOutcome::returned_u32(n)),
                 None => Ok(DispatchOutcome::errno(LINUX_EINVAL)),
             }
