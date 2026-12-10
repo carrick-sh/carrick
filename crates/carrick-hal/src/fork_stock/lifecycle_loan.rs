@@ -254,9 +254,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         // no loan, whatever its context says.
         bound_mm(execution)?;
         let task = execution.binding.task.raw();
+        // The binding's task key is the task id alone. A borrower's serial
+        // draws from the same small integers, so matching it too would
+        // confuse one loan's serial with a sibling loan's task id.
         let mut found = self.lent_lifecycles.iter().filter(|(_, lent)| {
-            let wire = lent.borrower.wire();
-            lent.lender == execution.context && (wire >> 32 == task || wire & 0xffff_ffff == task)
+            lent.lender == execution.context && u64::from(lent.borrower.task_id()) == task
         });
         let (id, lent) = found.next()?;
         found.next().is_none().then_some((*id, lent.borrower))
