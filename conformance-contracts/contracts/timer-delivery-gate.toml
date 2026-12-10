@@ -37,6 +37,7 @@ vm_free = [
   "carrick-hal::posix_timer::tests::a_periodic_driver_retires_when_its_target_is_gone",
   "carrick-kernel::integration::syscall_time::posix_timers_belong_to_the_carrier_that_created_them",
   "carrick-runtime::carrier::tests::carrier_shutdown_closes_its_kernel_timer_owner",
+  "carrick-softcpu-aarch64-host::runner::tests::soft_a64_carrier_posix_timer_fires_on_per_process_table",
   "carrick-timer-core::itimer::tests::{reset_after_fork_releases_a_gate_copied_mid_delivery,kqueue_fire_drops_superseded_generation,kqueue_fire_two_phase_wall_timer_switches_to_periodic_once,kqueue_fire_cpu_timer_waits_then_fires_and_rechecks,one_shot_fire_retires_armed_slot,one_shot_state_is_retired_before_delivery_for_each_itimer,periodic_fire_keeps_armed_slot,cpu_due_decision_fires_when_due,cpu_due_decision_waits_when_not_due}",
 ]
 
