@@ -13,16 +13,16 @@
 //! I2 cache authority after the copy and before an executable repoint. Other
 //! fault callers retain their existing decline path.
 
-/// Leaf lock serializing access to a live MM's x86 `COW_COPY_WINDOW_BASE` pair
-/// across concurrent COW copy-out and `build_exec_successor` on a vfork-shared
-/// MM (#3799). Never acquire any other lock while held;
+/// Leaf lock serializing access to a live MM's private `COW_COPY_WINDOW_BASE`
+/// pair across concurrent COW copy-out and `build_exec_successor` on a
+/// vfork-shared MM (#3799). Never acquire any other lock while held;
 /// [`crate::lock::SpinLock::lock`] calls `masked_wait_relax()` so waiters
 /// acknowledge TLB shootdowns issued by the holder's `invalidate_range`.
-static X86_COPY_WINDOW_LOCK: crate::lock::SpinLock<()> = crate::lock::SpinLock::new(());
+static COPY_WINDOW_LOCK: crate::lock::SpinLock<()> = crate::lock::SpinLock::new(());
 
-/// Run `body` with exclusive ownership of the x86 copy-window PTE pair.
-pub fn with_x86_copy_window_lock<R>(body: impl FnOnce() -> R) -> R {
-    let _guard = X86_COPY_WINDOW_LOCK.lock();
+/// Run `body` with exclusive ownership of the private copy-window PTE pair.
+pub fn with_copy_window_lock<R>(body: impl FnOnce() -> R) -> R {
+    let _guard = COPY_WINDOW_LOCK.lock();
     body()
 }
 
@@ -334,7 +334,7 @@ impl carrick_core::mm::cow::OwnerCowMmu for X86CowMmu {
         if copy_base != carrick_mmu_core::x86::copy_window::COW_COPY_WINDOW_BASE {
             return Err(CowRepointOutcome::Refused);
         }
-        with_x86_copy_window_lock(|| {
+        with_copy_window_lock(|| {
             carrick_mmu_core::x86::copy_window::with_cow_copy_aliases(
                 words,
                 root,
@@ -1682,7 +1682,7 @@ mod x86_cow_tests {
     }
 
     #[test]
-    fn x86_copy_window_lock_serializes_concurrent_window_users() {
+    fn copy_window_lock_serializes_concurrent_window_users() {
         use carrick_guest_arch::{FrameGpa, RootGpa};
         use carrick_mmu_core::x86::copy_window::{COW_COPY_WINDOW_BASE, with_copy_window_frames};
         use carrick_mmu_core::x86::descriptor_txn::NX;
@@ -1748,7 +1748,7 @@ mod x86_cow_tests {
             let exec_thread = scope.spawn(|| {
                 start.wait();
                 for _ in 0..200 {
-                    let result = super::with_x86_copy_window_lock(|| {
+                    let result = super::with_copy_window_lock(|| {
                         with_copy_window_frames(
                             &words,
                             root,
