@@ -4876,7 +4876,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ),
                 vfork_loans::MmTenancy::Lent { .. }
             );
-            let custody = if !resources_borrowed && lent {
+            let custody = if false && !resources_borrowed && lent {
                 carrick_el1_abi::ExecPredecessorCustody::Retain
             } else {
                 carrick_el1_abi::ExecPredecessorCustody::Replace
