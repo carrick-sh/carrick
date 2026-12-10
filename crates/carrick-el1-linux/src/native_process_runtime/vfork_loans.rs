@@ -22,13 +22,35 @@
 use core::num::NonZeroU32;
 
 use super::{SmallMap, TaskKey};
+use carrick_el1_abi::ReservationMm;
+
+/// The incarnation of an MM owner. A process keeps its [`TaskKey`] across
+/// exec, so the MM is part of the identity: an exec successor may lend its
+/// new MM while an earlier vfork child still holds the predecessor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MmOwner {
+    task: TaskKey,
+    mm: ReservationMm,
+}
+
+impl Ord for MmOwner {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (self.task, self.mm.raw()).cmp(&(other.task, other.mm.raw()))
+    }
+}
+
+impl PartialOrd for MmOwner {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// One live loan: the lender process the borrower's clone suspended, and
 /// the process whose MM the borrower runs on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct VforkLoan {
     lender: TaskKey,
-    mm_owner: TaskKey,
+    mm_owner: MmOwner,
     /// The borrower's exit has given up its hold on the MM
     /// ([`VforkLoans::depart`]). The loan stays until its end is published,
     /// which is what wakes the lender, but it no longer counts as a holder.
@@ -46,8 +68,16 @@ impl VforkLoan {
     /// the field; the borrow crossings (#3799 step 4) read it.
     #[cfg(test)]
     pub(super) fn mm_owner(self) -> TaskKey {
-        self.mm_owner
+        self.mm_owner.task
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Orphaned {
+    /// The owner exited; the last borrower inherits ordinary retirement.
+    Exit,
+    /// The owner execed; fork stock already quarantined the predecessor.
+    Exec,
 }
 
 /// Why a loan ended: the two points clone(2) names.
@@ -87,7 +117,7 @@ pub(super) struct LoanEndVerdict {
     end: LoanEnd,
     tenancy: MmTenancy,
     /// This end removed the MM owner's orphan mark: a restore puts it back.
-    took_orphan_mark: bool,
+    took_orphan_mark: Option<Orphaned>,
 }
 
 impl LoanEndVerdict {
@@ -131,7 +161,7 @@ pub(super) enum ExitMm {
 pub(super) struct VforkLoans {
     by_borrower: SmallMap<TaskKey, VforkLoan>,
     /// MM owners that exited while loans held their MM.
-    orphaned: SmallMap<TaskKey, ()>,
+    orphaned: SmallMap<MmOwner, Orphaned>,
 }
 
 impl VforkLoans {
@@ -154,13 +184,14 @@ impl VforkLoans {
     /// members cancelled and, for a borrower, its lifecycle record
     /// returned. It may still be running on the MM when a later holder
     /// retires it; all it does there is leave.
-    pub(super) fn depart(&mut self, task: TaskKey, root: bool) -> ExitMm {
+    pub(super) fn depart_on(&mut self, task: TaskKey, mm: ReservationMm, root: bool) -> ExitMm {
         let Some(loan) = self.by_borrower.get_mut(&task) else {
-            return match self.tenancy(task) {
+            let owner = MmOwner { task, mm };
+            return match self.tenancy_of(owner) {
                 MmTenancy::Owned => ExitMm::Retire,
                 MmTenancy::Lent { .. } => {
                     if !root {
-                        self.orphaned.insert(task, ());
+                        self.orphaned.insert(owner, Orphaned::Exit);
                     }
                     ExitMm::Orphan
                 }
@@ -168,28 +199,59 @@ impl VforkLoans {
         };
         loan.departed = true;
         let mm_owner = loan.mm_owner;
-        if self.tenancy(mm_owner) == MmTenancy::Owned && self.orphaned.remove(&mm_owner).is_some() {
-            ExitMm::Inherit
+        if self.tenancy_of(mm_owner) == MmTenancy::Owned {
+            match self.orphaned.remove(&mm_owner) {
+                Some(Orphaned::Exit) => ExitMm::Inherit,
+                Some(Orphaned::Exec) | None => ExitMm::Return,
+            }
         } else {
             ExitMm::Return
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn depart(&mut self, task: TaskKey, root: bool) -> ExitMm {
+        self.depart_on(task, test_mm(task), root)
+    }
+
+    /// A lender's successful exec leaves its predecessor to live borrowers,
+    /// but fork stock has already quarantined that predecessor. The last
+    /// borrower therefore returns it rather than issuing a second retire.
+    pub(super) fn orphan_for_exec(&mut self, task: TaskKey, mm: ReservationMm) -> bool {
+        let owner = MmOwner { task, mm };
+        if !matches!(self.tenancy_of(owner), MmTenancy::Lent { .. }) {
+            return false;
+        }
+        self.orphaned.insert(owner, Orphaned::Exec);
+        true
+    }
+
     /// Whether `mm_owner` exited while loans held its MM.
     #[cfg(test)]
     pub(super) fn is_orphaned(&self, mm_owner: TaskKey) -> bool {
-        self.orphaned.contains_key(&mm_owner)
+        self.orphaned.contains_key(&MmOwner {
+            task: mm_owner,
+            mm: test_mm(mm_owner),
+        })
     }
 
     /// Open `borrower`'s loan from `lender`. The MM it borrows is the one
     /// `lender` runs on: its own, or, when `lender` is itself a borrower (a
     /// nested vfork), the MM owner of `lender`'s loan.
-    pub(super) fn lend(&mut self, lender: TaskKey, borrower: TaskKey) -> Result<(), LoanRefusal> {
-        let mm_owner = self
-            .by_borrower
-            .get(&lender)
-            .map_or(lender, |loan| loan.mm_owner);
-        if lender == borrower || mm_owner == borrower {
+    pub(super) fn lend_on(
+        &mut self,
+        lender: TaskKey,
+        lender_mm: ReservationMm,
+        borrower: TaskKey,
+    ) -> Result<(), LoanRefusal> {
+        let mm_owner = self.by_borrower.get(&lender).map_or(
+            MmOwner {
+                task: lender,
+                mm: lender_mm,
+            },
+            |loan| loan.mm_owner,
+        );
+        if lender == borrower || mm_owner.task == borrower {
             return Err(LoanRefusal::SelfLoan);
         }
         if self.by_borrower.contains_key(&borrower) {
@@ -206,6 +268,11 @@ impl VforkLoans {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn lend(&mut self, lender: TaskKey, borrower: TaskKey) -> Result<(), LoanRefusal> {
+        self.lend_on(lender, test_mm(lender), borrower)
+    }
+
     /// The live loan `borrower` holds, if any.
     pub(super) fn loan_of(&self, borrower: TaskKey) -> Option<VforkLoan> {
         self.by_borrower.get(&borrower).copied()
@@ -219,7 +286,7 @@ impl VforkLoans {
 
     /// `mm_owner`'s MM tenancy: every live loan still holding its MM,
     /// whichever process lent it. A departed borrower holds nothing.
-    pub(super) fn tenancy(&self, mm_owner: TaskKey) -> MmTenancy {
+    fn tenancy_of(&self, mm_owner: MmOwner) -> MmTenancy {
         let holders = self
             .by_borrower
             .0
@@ -230,16 +297,27 @@ impl VforkLoans {
             .map_or(MmTenancy::Owned, |holders| MmTenancy::Lent { holders })
     }
 
+    pub(super) fn tenancy_on(&self, mm_owner: TaskKey, mm: ReservationMm) -> MmTenancy {
+        self.tenancy_of(MmOwner { task: mm_owner, mm })
+    }
+
+    #[cfg(test)]
+    pub(super) fn tenancy(&self, mm_owner: TaskKey) -> MmTenancy {
+        self.tenancy_on(mm_owner, test_mm(mm_owner))
+    }
+
     /// End `borrower`'s loan. `None` when it holds none: a borrower's
     /// second release (an exit after its exec commit) is not a loan end.
     pub(super) fn end(&mut self, borrower: TaskKey, end: LoanEnd) -> Option<LoanEndVerdict> {
         let loan = self.by_borrower.remove(&borrower)?;
-        let tenancy = self.tenancy(loan.mm_owner);
+        let tenancy = self.tenancy_of(loan.mm_owner);
         // An orphaned MM whose last holder left by its exec commit has no
         // holder left to inherit it: the mark goes with the loan.
-        let took_orphan_mark = end == LoanEnd::ExecCommit
-            && tenancy == MmTenancy::Owned
-            && self.orphaned.remove(&loan.mm_owner).is_some();
+        let took_orphan_mark = if end == LoanEnd::ExecCommit && tenancy == MmTenancy::Owned {
+            self.orphaned.remove(&loan.mm_owner)
+        } else {
+            None
+        };
         Some(LoanEndVerdict {
             borrower,
             loan,
@@ -258,8 +336,8 @@ impl VforkLoans {
             return Err(LoanRefusal::BorrowerHoldsLoan);
         }
         self.by_borrower.insert(verdict.borrower, verdict.loan);
-        if verdict.took_orphan_mark {
-            self.orphaned.insert(verdict.loan.mm_owner, ());
+        if let Some(orphaned) = verdict.took_orphan_mark {
+            self.orphaned.insert(verdict.loan.mm_owner, orphaned);
         }
         Ok(())
     }
@@ -297,6 +375,11 @@ impl VforkLoans {
         let first = loans.next().map(|(borrower, loan)| (*borrower, *loan));
         if loans.next().is_some() { None } else { first }
     }
+}
+
+#[cfg(test)]
+fn test_mm(task: TaskKey) -> ReservationMm {
+    ReservationMm::new(task.id.raw() as u64).expect("test task ids are nonzero MM ids")
 }
 
 #[cfg(test)]
@@ -389,7 +472,10 @@ mod tests {
         assert_eq!(loans.lend(borrower, lender), Err(LoanRefusal::SelfLoan));
         let only = VforkLoan {
             lender,
-            mm_owner: lender,
+            mm_owner: MmOwner {
+                task: lender,
+                mm: test_mm(lender),
+            },
             departed: false,
         };
         assert_eq!(loans.only(), Some((borrower, only)));
@@ -503,5 +589,32 @@ mod tests {
         loans.restore(verdict).unwrap();
         assert!(loans.is_orphaned(owner));
         assert_eq!(loans.depart(borrower, false), ExitMm::Inherit);
+    }
+
+    /// #3860 review P0-2: a lender keeps its TaskKey across exec. Its live
+    /// child holds the predecessor MM, while the successor may open another
+    /// vfork loan under the same process key. The two MM incarnations never
+    /// share holder counts, and the old one's last borrower returns into the
+    /// exec quarantine instead of issuing a second retirement.
+    #[test]
+    fn a_lender_exec_separates_predecessor_and_successor_mm_loans() {
+        let (owner, old_child, new_child) = (key(41), key(42), key(43));
+        let old_mm = ReservationMm::new(0x4100).unwrap();
+        let new_mm = ReservationMm::new(0x5100).unwrap();
+        let mut loans = VforkLoans::new();
+        loans.lend_on(owner, old_mm, old_child).unwrap();
+        assert!(loans.orphan_for_exec(owner, old_mm));
+        loans.lend_on(owner, new_mm, new_child).unwrap();
+        assert_eq!(loans.tenancy_on(owner, old_mm), lent(1));
+        assert_eq!(loans.tenancy_on(owner, new_mm), lent(1));
+
+        assert_eq!(loans.depart_on(old_child, old_mm, false), ExitMm::Return);
+        assert_eq!(loans.tenancy_on(owner, old_mm), MmTenancy::Owned);
+        assert_eq!(loans.tenancy_on(owner, new_mm), lent(1));
+        assert_eq!(
+            loans.depart_on(new_child, new_mm, false),
+            ExitMm::Return,
+            "the successor owner remains live"
+        );
     }
 }

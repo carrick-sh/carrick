@@ -4839,7 +4839,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if !sole_member {
             return Ok(self.cancel_refused_exec(receipt, pending.claim));
         }
-        let (borrowed, prepared_fds) = {
+        let (borrowed, lender_exec, prepared_fds) = {
             let graph = self.runtime.graph.lock();
             let resources = match graph.owner.task(self.key) {
                 Ok(row) => row.native().resources(),
@@ -4863,11 +4863,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // leave a predecessor that must stay open after this exec. The
             // former keeps it for its lender; the latter orphans its old MM
             // for the borrower that still runs there.
-            let borrowed = resources.vfork_lifecycle.is_some()
-                || matches!(
-                    graph.vfork_loans.tenancy(self.key),
-                    vfork_loans::MmTenancy::Lent { .. }
-                );
+            let resources_borrowed = resources.vfork_lifecycle.is_some();
+            let lender_exec = matches!(
+                graph.vfork_loans.tenancy_on(
+                    self.key,
+                    carrick_el1_abi::ReservationMm::new(self.caller_address.mm.raw().get())
+                        .ok_or(NativeProcessError::Stale)?,
+                ),
+                vfork_loans::MmTenancy::Lent { .. }
+            );
+            let borrowed = resources_borrowed || lender_exec;
             let result = resources.prepare_close_on_exec(
                 self.key,
                 self.service.exec_fd_map(),
@@ -4878,7 +4883,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(self.cancel_refused_exec(receipt, pending.claim));
             }
             match result {
-                Ok(prepared) => (borrowed, prepared),
+                Ok(prepared) => (borrowed, lender_exec, prepared),
                 Err(_) => {
                     return Err(NativeProcessError::ServiceQuarantined(
                         NativeServiceQuarantine::ExecAdoption,
@@ -4933,6 +4938,20 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(self.cancel_refused_exec(receipt, pending.claim));
             }
         };
+        if lender_exec {
+            let predecessor =
+                carrick_el1_abi::ReservationMm::new(self.caller_address.mm.raw().get())
+                    .ok_or(NativeProcessError::Stale)?;
+            if !self
+                .runtime
+                .graph
+                .lock()
+                .vfork_loans
+                .orphan_for_exec(self.key, predecessor)
+            {
+                vfork_loan_mismatch();
+            }
+        }
         let Some(successor_slot) = pending.exec_successor.take() else {
             drop(prepared_fds);
             let _ = self.release_service_claim(pending.claim);
