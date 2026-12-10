@@ -6222,19 +6222,19 @@ void _start(void) {
 
     long sat_fd = sc(257, AT_FDCWD, (long)"/sat", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644, 0, 0);
     if (sat_fd < 0 || sc(77, sat_fd, (long)(72ULL << 30), 0, 0, 0, 0) != 0) sc(231, 94, 0, 0, 0, 0, 0);
+    // Every saturating mapping stays live: an unmapped chunk's window slot
+    // is reclaimed once its last source goes (#3176).
     unsigned long off = 0;
     for (int i = 0; i < 64; i++) {
         long m = sc(9, 0, (long)BATCH_BYTES, PROT_RW, MAP_SHARED, sat_fd, (long)off);
         if (m == ENOSYS) break;
         if (is_err(m)) sc(231, 95, 0, 0, 0, 0, 0);
-        sc(11, m, (long)BATCH_BYTES, 0, 0, 0, 0);
         off += BATCH_BYTES;
     }
     for (int i = 0; i < 128; i++) {
         long m = sc(9, 0, (long)CHUNK, PROT_RW, MAP_SHARED, sat_fd, (long)off);
         if (m == ENOSYS) break;
         if (is_err(m)) sc(231, 96, 0, 0, 0, 0, 0);
-        sc(11, m, (long)CHUNK, 0, 0, 0, 0);
         off += CHUNK;
     }
 
