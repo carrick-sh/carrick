@@ -80,3 +80,4 @@ docker = [
 
 [bindings.unresolved]
 live = "The worker requires a signed HVF host or an accessible KVM device and a Docker oracle for live child mkdirat and cd/exec evidence. Unit evidence alone does not qualify those witnesses."
+# #3862 changes only terminal lifecycle retirement; syscall-refusal diagnostics and bindings are unchanged.

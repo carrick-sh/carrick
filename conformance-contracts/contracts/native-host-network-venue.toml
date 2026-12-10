@@ -161,3 +161,4 @@ embed = [
 embed_structural = "The director owns the signed HVF binding; the HVF transport change is cross-checked only."
 observation = "No versioned WorkObservation counts venue crossings or reactor enrolments yet."
 docker = "The identity fixture's SO_PEERCRED {0,-1,-1} and unprivileged raw-socket EPERM were checked against debian:13 under Docker (amd64 host, uid 1000); unprivileged bind(80) succeeds there (ip_unprivileged_port_start=0), so no privileged-port witness exists. No full Docker differential of the fixture was run."
+# #3862 changes only terminal lifecycle retirement; host-network venue semantics and bindings are unchanged.

@@ -158,3 +158,4 @@ semantics = "ARM VM-free witnesses drive asynchronous completion and native resu
 structural = "Bounded staging and retained page cursor have VM-free witnesses, including stale-MM claim refusal. Signed work counts and runtime ratios remain UNRUN (director)."
 embed_structural = "UNRUN (director): signed fork-child getrandom, node -e and openssl rand on the implementation head."
 docker = "UNRUN: native Linux differential for flags, EFAULT and accessible-prefix short reads."
+# #3862 changes only terminal lifecycle retirement; native entropy semantics and existing bindings are unchanged.

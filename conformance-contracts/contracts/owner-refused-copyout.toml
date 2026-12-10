@@ -168,3 +168,4 @@ remaining_sites = "Remaining direct user-memory writes in dispatch/ are enumerat
 clone_tid = "VM-free two-live-thread Gate witness secures both CLONE_PARENT_SETTID/CHILD_SETTID outputs before publication. Signed el1_ipc_pairs_blocking and el1_ipc_mixed_venue_roundtrips remain director-owned (#898); this Linux worker cannot establish their verdicts."
 docker = "Docker is unavailable on ctb-w2. Owner refusal is a Carrick internal schedule; native Linux semantic comparisons and signed integration remain director-owned. The S3 VM-free fixtures do not establish those higher-layer results."
 interrupted_sleep = "One remainder write in dispatch/format_time.rs retains legacy EFAULT on refusal pending the retained output completion seam in #986. Its witness prevents redispatch of the consumed sleep; it does not prove output suspension."
+# #3862 changes only terminal lifecycle retirement; refused-copyout semantics and existing bindings are unchanged.

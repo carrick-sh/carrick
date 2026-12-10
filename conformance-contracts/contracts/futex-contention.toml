@@ -144,3 +144,4 @@ rationale = "Wake visits only the queue head and the affected waiter set."
 maximum = 2.0
 statistic = "p50"
 minimum_samples = 20
+# #3862 changes only terminal lifecycle retirement; futex contention semantics and existing bindings are unchanged.

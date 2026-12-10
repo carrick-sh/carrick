@@ -89,3 +89,4 @@ kvm = "Executing x86 bindings: carrick-vmm-kvm::cpl0_initial_mm::serial_host_nat
 embed_structural = "UNRUN: retained clock-output work meters have no signed binding yet. Sleep does no per-tick work: one timer node per parked sleeper."
 embed = "UNRUN (director): carrick-conformance-next ring_clock_child case_ring_clock_child_raw_syscalls and the clocksettimevdso probe on base and head; forkexecstorm_witness case_forkexecstorm_ready_child_at_expired_deadline under the signed recipe, original pipeline syscall census and paired signed populations."
 docker = "UNRUN: native Linux x86_64 null-pointer checks are supplementary evidence, not the declared ARM64 Docker oracle."
+# #3862 changes only terminal lifecycle retirement; native time routing semantics and existing bindings are unchanged.

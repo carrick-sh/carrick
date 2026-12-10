@@ -165,3 +165,4 @@ docker = "No Docker in preparation; native arm64 differential remains required a
 maximum = 2.0
 statistic = "p50"
 minimum_samples = 20
+# #3862 changes only terminal lifecycle retirement; signal-delivery ownership semantics and bindings are unchanged.
