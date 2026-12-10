@@ -670,23 +670,35 @@ pub trait GuestMemory {
     }
 
     /// Read a typed `FromBytes` struct from guest memory at `address`.
+    #[forbid(unsafe_code)]
     fn read_struct<T: zerocopy::FromBytes>(&self, address: u64) -> Result<T, MemoryError>
     where
         Self: Sized,
     {
-        let mut value = core::mem::MaybeUninit::<T>::uninit();
-        let slice = unsafe {
-            core::slice::from_raw_parts_mut(
-                value.as_mut_ptr() as *mut u8,
-                core::mem::size_of::<T>(),
-            )
-        };
-        self.read_into(address, slice)?;
-        Ok(unsafe { value.assume_init() })
+        const STACK_BUF: usize = 256;
+        let len = core::mem::size_of::<T>();
+        if len <= STACK_BUF {
+            let mut buf = [0u8; STACK_BUF];
+            self.read_into(address, &mut buf[..len])?;
+            zerocopy::FromBytes::read_from_bytes(&buf[..len]).map_err(|_| {
+                MemoryError::OutOfBounds {
+                    address,
+                    length: len,
+                }
+            })
+        } else {
+            let mut buf = vec![0u8; len];
+            self.read_into(address, &mut buf)?;
+            zerocopy::FromBytes::read_from_bytes(&buf).map_err(|_| MemoryError::OutOfBounds {
+                address,
+                length: len,
+            })
+        }
     }
 
     /// Read a typed `FromBytes` struct from guest memory at `va`.
     #[inline]
+    #[forbid(unsafe_code)]
     fn read_struct_va<T: zerocopy::FromBytes>(&self, va: GuestVa) -> Result<T, MemoryError>
     where
         Self: Sized,
@@ -1516,5 +1528,179 @@ mod zero_tests {
         let mut mem = MockMem::new(len, 0xCD);
         mem.zero_backing(0, len).expect("multi-chunk scrub");
         assert!(mem.buf.iter().all(|&b| b == 0), "whole region scrubbed");
+    }
+
+    #[repr(C)]
+    #[derive(
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        zerocopy::FromBytes,
+        zerocopy::IntoBytes,
+        zerocopy::Immutable,
+    )]
+    struct PaddingFreeRecord {
+        magic: u64,
+        flags: u32,
+        tag: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, zerocopy::FromBytes)]
+    struct PaddedRecord {
+        kind: u8,
+        value: u64,
+    }
+
+    #[repr(C)]
+    #[derive(
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        zerocopy::FromBytes,
+        zerocopy::IntoBytes,
+        zerocopy::Immutable,
+    )]
+    struct LargeRecord {
+        head: u64,
+        body: [u64; 36],
+        tail: u64,
+    }
+
+    /// GuestMemory venue that overrides `read_into_raw` directly (matching the
+    /// HVF/native fast path) and asserts `dst` is already zero-initialized.
+    struct DirectReadIntoMem {
+        buf: Vec<u8>,
+        prot: MemoryProtections,
+    }
+
+    impl GuestMemory for DirectReadIntoMem {
+        fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+            Some(LegacyProtectionRead::borrowed(&self.prot))
+        }
+        fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
+            let a = address as usize;
+            self.buf
+                .get(a..a + length)
+                .map(<[u8]>::to_vec)
+                .ok_or(MemoryError::OutOfBounds { address, length })
+        }
+        fn read_into_raw(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
+            assert!(
+                dst.iter().all(|&b| b == 0),
+                "read_into_raw must receive an initialized zeroed slice"
+            );
+            let a = address as usize;
+            let src = self
+                .buf
+                .get(a..a + dst.len())
+                .ok_or(MemoryError::OutOfBounds {
+                    address,
+                    length: dst.len(),
+                })?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+        fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+            let a = address as usize;
+            match self.buf.get_mut(a..a + bytes.len()) {
+                Some(slot) => {
+                    slot.copy_from_slice(bytes);
+                    Ok(())
+                }
+                None => Err(MemoryError::OutOfBounds {
+                    address,
+                    length: bytes.len(),
+                }),
+            }
+        }
+    }
+
+    #[test]
+    fn read_struct_and_va_decode_padding_free_and_padded_records_across_venues() {
+        let expected = PaddingFreeRecord {
+            magic: 0xDEAD_BEEF_CAFE_BABEu64,
+            flags: 0x8000_00A5u32,
+            tag: 0xF00D_1234u32,
+        };
+        let large = LargeRecord {
+            head: 0x9123_4567_89AB_CDEFu64,
+            body: [0xA5A5_5A5A_1122_3344u64; 36],
+            tail: 0x8000_0000_0000_0001u64,
+        };
+
+        // Venue 1: default read_into_raw (read_bytes_raw + copy)
+        let mut default_mem = MockMem::new(0x400, 0x55);
+        default_mem
+            .write_struct(0x20, &expected)
+            .expect("write small record");
+        default_mem
+            .write_struct(0x80, &large)
+            .expect("write large record");
+        let mut padded_bytes = [0xCCu8; core::mem::size_of::<PaddedRecord>()];
+        padded_bytes[0] = 0x81;
+        padded_bytes[8..16].copy_from_slice(&0xFEDC_BA98_7654_3210u64.to_ne_bytes());
+        default_mem
+            .write_bytes(0x40, &padded_bytes)
+            .expect("write padded record");
+
+        assert_eq!(
+            default_mem
+                .read_struct::<PaddingFreeRecord>(0x20)
+                .expect("read_struct small"),
+            expected
+        );
+        assert_eq!(
+            default_mem
+                .read_struct_va::<PaddingFreeRecord>(GuestVa::new(0x20))
+                .expect("read_struct_va small"),
+            expected
+        );
+        let padded: PaddedRecord = default_mem.read_struct(0x40).expect("read padded struct");
+        assert_eq!(padded.kind, 0x81);
+        assert_eq!(padded.value, 0xFEDC_BA98_7654_3210u64);
+        assert_eq!(
+            default_mem
+                .read_struct::<LargeRecord>(0x80)
+                .expect("read_struct large"),
+            large
+        );
+        // Negative witness: PROT_NONE range refuses with OutOfBounds.
+        default_mem.prot.set_no_access(0x20, 0x10, true);
+        assert!(matches!(
+            default_mem.read_struct_va::<PaddingFreeRecord>(GuestVa::new(0x20)),
+            Err(MemoryError::OutOfBounds {
+                address: 0x20,
+                length: 16
+            })
+        ));
+
+        // Venue 2: direct read_into_raw override (HVF/native fast path)
+        let mut direct_mem = DirectReadIntoMem {
+            buf: vec![0x55; 0x400],
+            prot: MemoryProtections::default(),
+        };
+        direct_mem
+            .write_struct_va(GuestVa::new(0x20), &expected)
+            .expect("write small record on direct venue");
+        direct_mem
+            .write_struct_va(GuestVa::new(0x80), &large)
+            .expect("write large record on direct venue");
+        assert_eq!(
+            direct_mem
+                .read_struct::<PaddingFreeRecord>(0x20)
+                .expect("direct read_struct small"),
+            expected
+        );
+        assert_eq!(
+            direct_mem
+                .read_struct_va::<LargeRecord>(GuestVa::new(0x80))
+                .expect("direct read_struct_va large"),
+            large
+        );
     }
 }
