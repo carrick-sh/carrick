@@ -478,10 +478,8 @@ impl LentVforkLifecycle {
             lifecycle: carrick_el1_abi::ForkLifecycleLoan::ARM_DEFAULT,
         }
     }
-    /// The carrier's loan id: the word an exec adoption names the loan by.
-    pub(crate) fn id(&self) -> NonZeroU64 {
-        self.id
-    }
+    /// The borrower the loan was made for, for the host fixture's venue.
+    #[cfg(all(not(target_os = "none"), any(test, feature = "host-test")))]
     pub(crate) fn borrower(&self) -> carrick_el1_abi::VforkBorrower {
         self.borrower
     }
