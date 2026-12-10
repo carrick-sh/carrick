@@ -311,6 +311,13 @@ pub trait ThreadCpu {
     fn after_wait_enqueue(&mut self) {}
     /// One iteration of an idle poll.
     fn spin(&mut self);
+    /// One step of a wait this CPU spins through with interrupts masked
+    /// ([`crate::lock::masked_wait_relax`]). A CPU that owes its peers an
+    /// acknowledgement only it can give serves it here; one that owes none
+    /// only spins.
+    fn masked_wait_relax(&mut self) {
+        core::hint::spin_loop();
+    }
     /// This vCPU's `ICC_SGI1R_EL1` routing bits, from `MPIDR_EL1`.
     fn own_sgi_target(&self) -> u64;
 }
