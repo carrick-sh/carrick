@@ -1285,20 +1285,10 @@ fn run_soft_a64_root_with_terminal(
         return Err("the soft A64 seat factory already held a carrier".to_owned());
     }
     let completion = (|| {
-        let executors = ExecutorPool::start(
-            ExecutorPoolConfig {
-                bound_workers: 1,
-                spare_executors: 0,
-                vcpu_ceiling: 1,
-                reserve: 0,
-            },
-            Arc::clone(&scheduler),
-            Arc::clone(&factory),
-            Arc::clone(&directory),
-            ExecutorBoundaryAudit,
-        )
-        .map_err(|error| format!("start the soft A64 executor pool: {error}"))?;
-        let activated = root
+        // Boot has installed the root's address space on the seat. Publish
+        // its runnable ownership before a worker can enter the maintenance
+        // root as an idle peer and vacate that installation.
+        root
             .thread()
             .take_opened_start_gate(generation)
             .ok_or_else(|| "the soft root has no opened start gate".to_owned())
@@ -1316,13 +1306,24 @@ fn run_soft_a64_root_with_terminal(
                 dormant
                     .activate(&scheduler, Arc::clone(root.thread()), proof)
                     .map_err(|error| format!("activate the soft root: {error:?}"))
-            });
-        let completion = activated.and_then(|()| {
-            completed
-                .recv()
-                .map_err(|error| format!("the soft A64 root never settled: {error}"))
-                .and_then(|settled| settled)
-        });
+            })?;
+        let executors = ExecutorPool::start(
+            ExecutorPoolConfig {
+                bound_workers: 1,
+                spare_executors: 0,
+                vcpu_ceiling: 1,
+                reserve: 0,
+            },
+            Arc::clone(&scheduler),
+            Arc::clone(&factory),
+            Arc::clone(&directory),
+            ExecutorBoundaryAudit,
+        )
+        .map_err(|error| format!("start the soft A64 executor pool: {error}"))?;
+        let completion = completed
+            .recv()
+            .map_err(|error| format!("the soft A64 root never settled: {error}"))
+            .and_then(|settled| settled);
         let shutdown = executors
             .shutdown()
             .map_err(|error| format!("soft A64 executor pool shutdown: {error}"));
