@@ -4839,7 +4839,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if !sole_member {
             return Ok(self.cancel_refused_exec(receipt, pending.claim));
         }
-        let (borrowed, lender_exec, prepared_fds) = {
+        let (resources_borrowed, custody, prepared_fds) = {
             let graph = self.runtime.graph.lock();
             let resources = match graph.owner.task(self.key) {
                 Ok(row) => row.native().resources(),
@@ -4859,12 +4859,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // against another child's exec in this same block, and both
             // CPUs spin (the #3860 large-image regression). Only this task
             // changes its own loan, and it is here.
-            // A borrowing child and an MM owner with a live borrower both
-            // leave a predecessor that must stay open after this exec. The
-            // former keeps it for its lender; the latter orphans its old MM
-            // for the borrower that still runs there.
+            // A borrowing child leaves its lender's MM to its lender. An MM
+            // owner whose MM a borrower may still hold asks the carrier to
+            // retain it: that form is right whatever the borrowers do before
+            // the commit, so this read decides nothing about the loan. The
+            // decision is `leave_for_exec`, once, after the adoption. `Owned`
+            // is stable here: only this process's threads or a holder of
+            // this MM open a loan on it, and this exec's caller is its sole
+            // member.
             let resources_borrowed = resources.vfork_lifecycle.is_some();
-            let lender_exec = matches!(
+            let lent = matches!(
                 graph.vfork_loans.tenancy_on(
                     self.key,
                     carrick_el1_abi::ReservationMm::new(self.caller_address.mm.raw().get())
@@ -4872,7 +4876,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 ),
                 vfork_loans::MmTenancy::Lent { .. }
             );
-            let borrowed = resources_borrowed || lender_exec;
+            let custody = if !resources_borrowed && lent {
+                carrick_el1_abi::ExecPredecessorCustody::Retain
+            } else {
+                carrick_el1_abi::ExecPredecessorCustody::Replace
+            };
             let result = resources.prepare_close_on_exec(
                 self.key,
                 self.service.exec_fd_map(),
@@ -4883,7 +4891,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 return Ok(self.cancel_refused_exec(receipt, pending.claim));
             }
             match result {
-                Ok(prepared) => (borrowed, lender_exec, prepared),
+                Ok(prepared) => (resources_borrowed, custody, prepared),
                 Err(_) => {
                     return Err(NativeProcessError::ServiceQuarantined(
                         NativeServiceQuarantine::ExecAdoption,
@@ -4927,31 +4935,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             None,
         );
         self.require_service_park_ended(NativeServiceQuarantine::ExecAdoptServiceParked)?;
-        let successor = match self
-            .service
-            .adopt_exec_successor(request.identity, receipt, manifest)
-        {
-            Ok(successor) => successor,
-            Err(error) => {
-                drop(prepared_fds);
-                let _ = error;
-                return Ok(self.cancel_refused_exec(receipt, pending.claim));
-            }
-        };
-        if lender_exec {
-            let predecessor =
-                carrick_el1_abi::ReservationMm::new(self.caller_address.mm.raw().get())
-                    .ok_or(NativeProcessError::Stale)?;
-            if !self
-                .runtime
-                .graph
-                .lock()
-                .vfork_loans
-                .orphan_for_exec(self.key, predecessor)
+        let successor =
+            match self
+                .service
+                .adopt_exec_successor(request.identity, receipt, manifest, custody)
             {
-                vfork_loan_mismatch();
-            }
-        }
+                Ok(successor) => successor,
+                Err(error) => {
+                    drop(prepared_fds);
+                    let _ = error;
+                    return Ok(self.cancel_refused_exec(receipt, pending.claim));
+                }
+            };
         let Some(successor_slot) = pending.exec_successor.take() else {
             drop(prepared_fds);
             let _ = self.release_service_claim(pending.claim);
@@ -4963,16 +4958,60 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             let _ = self.release_service_claim(pending.claim);
             return Ok(self.exec_past_no_return());
         }
-        // #3799 step 7: a borrower's predecessor is its lender's MM, typed
-        // so no venue can close or retire it.
-        let predecessor = if borrowed {
-            NativeExecPredecessor::Borrowed(self.caller_address)
-        } else {
-            NativeExecPredecessor::Owned(self.caller_address)
-        };
         let successor_address = successor.address;
         let (table_custody, releases) = carrick_fd_core::exec::commit(prepared_fds);
         drop(releases);
+        // #3799: the adoption was the point of no return, and the owner of a
+        // retained predecessor gives up its hold here, in one step under
+        // the graph lock. The descriptor stage's fd-map guard went with
+        // `releases` above: the lock order is graph, then fd map, and a
+        // graph lock taken under that guard deadlocks against another exec
+        // staging its descriptors (a vfork child's exec beside its
+        // lender's, `..._child_exec_races_its_lenders_exec`). Borrowers still hold it: it is orphaned and this
+        // exec only leaves it. Every borrower left since the form was
+        // chosen: this caller is its last holder, and its settlement
+        // retires it. The run root's MM is never fork stock: nobody
+        // retires it.
+        let retained = match custody {
+            carrick_el1_abi::ExecPredecessorCustody::Replace => None,
+            carrick_el1_abi::ExecPredecessorCustody::Retain => {
+                let root = self.is_root_process();
+                let predecessor =
+                    carrick_el1_abi::ReservationMm::new(self.caller_address.mm.raw().get())
+                        .ok_or(NativeProcessError::Stale)?;
+                let verdict = self.runtime.graph.lock().vfork_loans.leave_for_exec(
+                    self.key,
+                    predecessor,
+                    root,
+                );
+                match verdict {
+                    Some(vfork_loans::ExecLeave::Retire) if !root => {
+                        Some(vfork_loans::ExecLeave::Retire)
+                    }
+                    Some(_) => Some(vfork_loans::ExecLeave::Orphan),
+                    // An MM owner holds no loan of its own.
+                    None => vfork_loan_mismatch(),
+                }
+            }
+        };
+        // #3799 step 7: a borrower's predecessor is its lender's MM, and an
+        // orphaned predecessor is its borrowers': both typed so no venue can
+        // close or retire them. A retained predecessor this caller holds
+        // last leaves as an owned one, and its settlement tells the carrier
+        // to return its stock (`PREDECESSOR_RETIRED`).
+        let predecessor = match (resources_borrowed, retained) {
+            (true, _) | (false, Some(vfork_loans::ExecLeave::Orphan)) => {
+                NativeExecPredecessor::Borrowed(self.caller_address)
+            }
+            (false, Some(vfork_loans::ExecLeave::Retire) | None) => {
+                NativeExecPredecessor::Owned(self.caller_address)
+            }
+        };
+        let retired = if retained == Some(vfork_loans::ExecLeave::Retire) {
+            carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED
+        } else {
+            carrick_el1_abi::ExecCommitEffects::empty()
+        };
         // Adoption consumed the exec receipt: failure is terminal from here.
         // No delegated-map guard survives this point and no table/object lock
         // crosses graph publication. Native fork owns a private table and the
@@ -5012,8 +5051,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .commit_exec_successor(successor, service_rebind, comm, validated)
             .map_err(NativeProcessError::from)
             .and_then(|effects| {
-                self.service
-                    .finish_exec_successor(predecessor, successor_address, effects)
+                self.service.finish_exec_successor(
+                    predecessor,
+                    successor_address,
+                    effects.with(retired),
+                )
             });
         if settled.is_err() {
             let _ = self.release_service_claim(pending.claim);

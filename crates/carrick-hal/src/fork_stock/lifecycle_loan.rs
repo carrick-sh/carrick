@@ -417,6 +417,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             lender: lender_mm,
             successor: successor_mm,
             successor_tag,
+            retained_child: false,
         }))
     }
 }
@@ -437,6 +438,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 ///     lender: mm,
 ///     successor: mm,
 ///     successor_tag: (),
+///     retained_child: true,
 /// };
 /// ```
 #[derive(Debug)]

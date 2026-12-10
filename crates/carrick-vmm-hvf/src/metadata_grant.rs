@@ -2462,6 +2462,9 @@ fn service_native_exec_adopt(
     };
     let receipt = request.receipt();
     let manifest_address = request.manifest();
+    // #3799: the ring's loan table decided whether a vfork borrower may
+    // still hold an owned predecessor. The stock applies it.
+    let predecessor_custody = request.predecessor();
     let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
         request.refuse();
         return Ok(refused);
@@ -2573,6 +2576,7 @@ fn service_native_exec_adopt(
                 successor.root,
                 asid,
                 physical,
+                predecessor_custody,
             )
         } else {
             stock.owner.replace_root_for_exec_with_tag(
@@ -2581,6 +2585,7 @@ fn service_native_exec_adopt(
                 successor.root,
                 asid,
                 physical,
+                predecessor_custody,
             )
         };
         match replaced {
@@ -2700,7 +2705,21 @@ fn service_native_exec_settle(
         {
             return denied;
         }
-        let _spent = borrowed.settle(&(), predecessor, successor);
+        let spent = borrowed.settle(&(), predecessor, successor);
+        // The stock is taken with the settlement ledger released. The
+        // ring's verdict for a retained predecessor (#3799) is applied by
+        // the shared stock: its last holder's settlement returns it.
+        drop(borrowed);
+        if let Some(commit) = spent
+            && custody
+                .fork_stock
+                .lock()
+                .owner
+                .settle_borrowed_exec(commit, effects)
+                .is_err()
+        {
+            return denied;
+        }
         return [METADATA_GRANT_SUCCESS, 0, 0, 0];
     };
     if custody

@@ -1049,16 +1049,39 @@ enum ExecPredecessorPhysical<C> {
 /// predecessor is the lender's MM, which the lender still owns and runs on.
 /// That commit moves only the child's lent lifecycle record and control
 /// window to the successor, leaves every row of the lender's MM untouched
-/// and owes no predecessor settlement ([`ExecCommit::Borrowed`]). A lender
-/// that execs while a borrower is live also produces that retained-predecessor
-/// commit: its lifecycle moves to the successor while the old MM stays
-/// quarantined and intact for the borrower.
+/// and owes no predecessor settlement ([`ExecCommit::Borrowed`]).
+///
+/// A lender whose MM a vfork borrower may still hold execs in a retained
+/// form ([`Self::RetainedChild`], [`Self::RetainedRoot`]): its lifecycle
+/// moves to the successor while the old MM stays live and serviceable, never
+/// quarantined, until its last holder retires it through
+/// [`ForkStock::retire_child`]. The ring's loan table decides that form
+/// ([`carrick_el1_abi::ExecPredecessorCustody`]); the stock applies it and
+/// refuses a replacing form for an MM its own records still lend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecPredecessorForm {
     Child,
     Root,
+    /// A stock child the ring retained for its vfork borrowers.
+    RetainedChild,
+    /// The boot-built root MM the ring retained for its vfork borrowers.
+    RetainedRoot,
     /// The borrowing child's loan, and the borrower it was lent to.
     Borrowed(LifecycleLoanId, carrick_el1_abi::VforkBorrower),
+}
+
+impl ExecPredecessorForm {
+    /// The owned form `stock_child` selects, under the ring's `custody`
+    /// decision for the predecessor.
+    pub fn owned(stock_child: bool, custody: carrick_el1_abi::ExecPredecessorCustody) -> Self {
+        use carrick_el1_abi::ExecPredecessorCustody::{Replace, Retain};
+        match (stock_child, custody) {
+            (true, Replace) => Self::Child,
+            (true, Retain) => Self::RetainedChild,
+            (false, Replace) => Self::Root,
+            (false, Retain) => Self::RetainedRoot,
+        }
+    }
 }
 
 /// What an exec commit leaves the venue: a predecessor it must settle once
@@ -1103,6 +1126,10 @@ pub struct BorrowedExecCommit<T> {
     lender: ReservationMm,
     successor: ReservationMm,
     successor_tag: T,
+    /// The predecessor is a stock child its own exec retained
+    /// ([`ExecPredecessorForm::RetainedChild`]), not a lender's MM a
+    /// borrowing child left: only this form's settlement may retire it.
+    retained_child: bool,
 }
 
 impl<T: Copy> BorrowedExecCommit<T> {
@@ -2713,14 +2740,16 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             successor_root,
             successor_tag,
             successor_physical,
+            carrick_el1_abi::ExecPredecessorCustody::Replace,
         )
         .map(Self::replaced)
     }
 
     /// Move one exact live fork child to a prepared exec successor using the
     /// address-space tag already authenticated by the successor preparation.
-    /// If that child is a live vfork lender, the returned commit retains its
-    /// predecessor for the borrower instead of issuing a settlement receipt.
+    /// Under [`carrick_el1_abi::ExecPredecessorCustody::Retain`] the returned
+    /// commit retains the predecessor for its vfork borrowers instead of
+    /// issuing a settlement receipt.
     /// This method consumes the unpublished tag on every path: refusal returns
     /// the physical custody but releases the tag through this stock's one tag
     /// owner, while success binds it to the successor MM.
@@ -2731,6 +2760,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         successor_root: RootGpa,
         successor_tag: T::Tag,
         successor_physical: C,
+        custody: carrick_el1_abi::ExecPredecessorCustody,
     ) -> Result<ExecCommit<T::Tag>, (ForkStockServiceError, C)> {
         self.replace_for_exec_with_tag(
             execution,
@@ -2738,7 +2768,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             successor_root,
             successor_tag,
             successor_physical,
-            ExecPredecessorForm::Child,
+            ExecPredecessorForm::owned(true, custody),
             Vec::new(),
         )
     }
@@ -2808,8 +2838,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 
     /// Move the authenticated carrier root to an exec successor. The root has
     /// no fork lifecycle/control row, but after replacement its physical MM is
-    /// represented in the same child stock used by faults and retirement. A
-    /// root that is a live vfork lender retains its boot MM for the borrower.
+    /// represented in the same child stock used by faults and retirement.
+    /// Under [`carrick_el1_abi::ExecPredecessorCustody::Retain`] the boot MM
+    /// stays for its vfork borrowers.
     pub fn replace_root_for_exec_with_tag(
         &mut self,
         execution: GrantExecution,
@@ -2817,6 +2848,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         successor_root: RootGpa,
         successor_tag: T::Tag,
         successor_physical: C,
+        custody: carrick_el1_abi::ExecPredecessorCustody,
     ) -> Result<ExecCommit<T::Tag>, (ForkStockServiceError, C)> {
         self.replace_for_exec_with_tag(
             execution,
@@ -2824,7 +2856,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             successor_root,
             successor_tag,
             successor_physical,
-            ExecPredecessorForm::Root,
+            ExecPredecessorForm::owned(false, custody),
             Vec::new(),
         )
     }
@@ -2848,7 +2880,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         form: ExecPredecessorForm,
         successor_tables: Vec<RootGpa>,
     ) -> Result<ExecCommit<T::Tag>, (ForkStockServiceError, C)> {
-        let root_predecessor = form == ExecPredecessorForm::Root;
+        let root_predecessor = matches!(
+            form,
+            ExecPredecessorForm::Root | ExecPredecessorForm::RetainedRoot
+        );
+        let retain = matches!(
+            form,
+            ExecPredecessorForm::RetainedChild | ExecPredecessorForm::RetainedRoot
+        );
         let refuse = |tags: &mut T, error, physical| {
             let released = tags.release_unpublished(successor_tag);
             Err((released.err().unwrap_or(error), physical))
@@ -2930,11 +2969,23 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         // Linux permits a sibling of a suspended vfork lender to exec. The
         // successful exec destroys the other lender threads and installs a
         // fresh MM, while the child keeps running on the old one until its
-        // own exit or exec. Move the lender's process custody to the
-        // successor, but leave the predecessor's mappings, tag and physical
-        // owner intact and quarantined. Reclaim already defers a quarantined
-        // lender until its last lifecycle loan ends.
-        if self.lends(predecessor_key) {
+        // own exit or exec. The ring's loan table decided that a borrower
+        // may still hold the predecessor (#3799): move the lender's process
+        // custody to the successor and leave the predecessor's mappings,
+        // tag, tables and physical owner intact and live. It is never
+        // quarantined here: a borrower's faults are served from it, and its
+        // last holder retires it through `retire_child`. The stock's own
+        // loan records trail the ring's, so they do not gate this form.
+        if !retain && self.lends(predecessor_key) {
+            // The ring's table says no loan holds this MM while the stock
+            // still lends it: a broken invariant, never contention.
+            return refuse(
+                &mut self.tags,
+                ForkStockServiceError::StaleExecution,
+                successor_physical,
+            );
+        }
+        if retain {
             let (lifecycle, control) = if root_predecessor {
                 (None, None)
             } else {
@@ -2961,23 +3012,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 self.committed_tables
                     .insert(successor_key, successor_tables);
             }
-            if !root_predecessor {
-                let pending = self.take_pending_descriptor_tables(predecessor_key);
-                if !pending.is_empty() {
-                    self.committed_tables
-                        .entry(predecessor_key)
-                        .or_default()
-                        .extend(pending);
-                }
-                self.quarantine
-                    .insert(predecessor_key, QuarantinedChild::default());
-                self.counters.quarantined_children =
-                    self.counters.quarantined_children.saturating_add(1);
-            }
             return Ok(ExecCommit::Borrowed(BorrowedExecCommit {
                 lender: predecessor_mm,
                 successor: successor_mm,
                 successor_tag,
+                retained_child: !root_predecessor,
             }));
         }
         let sequence = self.next_exec_predecessor;
@@ -3046,6 +3085,48 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             successor: successor_mm,
             successor_tag,
         }))
+    }
+
+    /// Apply the ring's settlement of a spent borrowed exec commit (#3799).
+    ///
+    /// Without [`carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED`]
+    /// the predecessor stays with its holders and nothing changes. With it,
+    /// the ring's loan table decided that the exec's caller was the last
+    /// holder of the stock child its adoption retained, and the caller has
+    /// left it: the child is quarantined exactly as
+    /// [`Self::retire_child`] quarantines an exited child's, and the next
+    /// drain returns its stock. The stock verifies and never decides: the
+    /// effect is refused, with nothing changed, for a commit that retained
+    /// no stock child (a borrowing child's exec, a retained boot root), for
+    /// an MM its own records still lend, and for one already quarantined.
+    pub fn settle_borrowed_exec(
+        &mut self,
+        commit: BorrowedExecCommit<T::Tag>,
+        effects: carrick_el1_abi::ExecCommitEffects,
+    ) -> Result<(), ForkStockServiceError> {
+        if !effects.contains(carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED) {
+            return Ok(());
+        }
+        let key = MmKey::of(commit.lender).filter(|key| {
+            commit.retained_child
+                && self.children.contains_key(key)
+                && !self.quarantine.contains_key(key)
+                && !self.lends(*key)
+        });
+        let Some(key) = key else {
+            self.counters.retire_refusals = self.counters.retire_refusals.saturating_add(1);
+            return Err(ForkStockServiceError::StaleExecution);
+        };
+        let pending_pages = self.take_pending_descriptor_tables(key);
+        if !pending_pages.is_empty() {
+            self.committed_tables
+                .entry(key)
+                .or_default()
+                .extend(pending_pages);
+        }
+        self.quarantine.insert(key, QuarantinedChild::default());
+        self.counters.quarantined_children = self.counters.quarantined_children.saturating_add(1);
+        Ok(())
     }
 
     /// Consume an exact exec predecessor receipt after translation switch.

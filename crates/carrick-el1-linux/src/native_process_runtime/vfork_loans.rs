@@ -18,6 +18,44 @@
 //! custody (`carrick-hal`'s `ForkStock`) verifies this decision; it never
 //! makes it. The table's fields are private to this module, so a loan is
 //! opened, ended or restored only through the operations below.
+//!
+//! # The state of one MM, by its holders
+//!
+//! An MM is held by its owner (the process that runs it as its own) and by
+//! every live, undeparted loan on it. It is retired once, by its last holder
+//! to leave, and never while a holder still runs on it for more than leaving.
+//!
+//! | State | Holders | A borrower fault sees |
+//! |---|---|---|
+//! | `Owned` | the owner | (no borrower) |
+//! | `Lent` | the owner and `n >= 1` loans | the live MM, served |
+//! | `Orphaned` | `n >= 1` loans; the owner left by exit or by exec | the live MM, served |
+//! | retired | none | (no borrower: the last holder retired it as it left) |
+//!
+//! Every transition is one operation here, under the graph lock:
+//!
+//! - `lend_on`: `Owned -> Lent`, `Lent(n) -> Lent(n+1)`, and for a nested
+//!   vfork `Orphaned(n) -> Orphaned(n+1)`.
+//! - `depart_on` by a borrower (its exit): `Lent(n) -> Lent(n-1)` or
+//!   `Lent(1) -> Owned` (`Return`); `Orphaned(n) -> Orphaned(n-1)`
+//!   (`Return`); `Orphaned(1) -> retired` (`Inherit`: it retires the MM).
+//! - `end` with `ExecCommit` (a borrower's exec commit): the same holder
+//!   counts as its exit; it retires nothing (#3861 tracks the orphaned MM a
+//!   last borrower leaves this way).
+//! - `depart_on` by the owner (its exit) and `leave_for_exec` (its exec
+//!   commit) are the same transition: `Owned -> retired` (`Retire`: the
+//!   leaver retires it) or `Lent(n) -> Orphaned(n)` (`Orphan`: it only
+//!   leaves). The run root's MM is never fork stock: it is never marked and
+//!   nobody retires it.
+//!
+//! An exec picks its carrier form before its adoption and learns its verdict
+//! after it, and neither reads the other's answer. Before: `tenancy_on` says
+//! whether a borrower may still hold the predecessor; if so the adoption
+//! retains it (`ExecPredecessorCustody::Retain`), which is right whatever the
+//! borrowers do next. `Owned` cannot become `Lent` under a sole-member exec,
+//! so `Replace` is stable. After: `leave_for_exec` is the one decision. A
+//! borrower that left in between only made the caller the last holder, and
+//! the caller then retires the retained MM itself.
 
 use core::num::NonZeroU32;
 
@@ -52,7 +90,7 @@ pub(super) struct VforkLoan {
     lender: TaskKey,
     mm_owner: MmOwner,
     /// The borrower's exit has given up its hold on the MM
-    /// ([`VforkLoans::depart`]). The loan stays until its end is published,
+    /// ([`VforkLoans::depart_on`]). The loan stays until its end is published,
     /// which is what wakes the lender, but it no longer counts as a holder.
     departed: bool,
 }
@@ -72,12 +110,22 @@ impl VforkLoan {
     }
 }
 
+/// The owner left its MM, by exit or by exec, while loans held it: the last
+/// borrower to leave inherits its ordinary retirement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Orphaned {
-    /// The owner exited; the last borrower inherits ordinary retirement.
-    Exit,
-    /// The owner execed; fork stock already quarantined the predecessor.
-    Exec,
+struct Orphaned;
+
+/// What an exec's caller does with the predecessor MM its adoption retained
+/// (#3799), decided by the table alone in one step with giving up its hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExecLeave {
+    /// Live loans still hold the predecessor: it is orphaned (never the
+    /// root's), the caller only leaves it and its last borrower inherits
+    /// the teardown.
+    Orphan,
+    /// No loan holds the predecessor any more: the caller is its last
+    /// holder and retires it.
+    Retire,
 }
 
 /// Why a loan ended: the two points clone(2) names.
@@ -186,26 +234,35 @@ impl VforkLoans {
     /// retires it; all it does there is leave.
     pub(super) fn depart_on(&mut self, task: TaskKey, mm: ReservationMm, root: bool) -> ExitMm {
         let Some(loan) = self.by_borrower.get_mut(&task) else {
-            let owner = MmOwner { task, mm };
-            return match self.tenancy_of(owner) {
-                MmTenancy::Owned => ExitMm::Retire,
-                MmTenancy::Lent { .. } => {
-                    if !root {
-                        self.orphaned.insert(owner, Orphaned::Exit);
-                    }
-                    ExitMm::Orphan
-                }
+            return match self.owner_leaves(MmOwner { task, mm }, root) {
+                ExecLeave::Retire => ExitMm::Retire,
+                ExecLeave::Orphan => ExitMm::Orphan,
             };
         };
         loan.departed = true;
         let mm_owner = loan.mm_owner;
-        if self.tenancy_of(mm_owner) == MmTenancy::Owned {
-            match self.orphaned.remove(&mm_owner) {
-                Some(Orphaned::Exit) => ExitMm::Inherit,
-                Some(Orphaned::Exec) | None => ExitMm::Return,
-            }
+        if self.tenancy_of(mm_owner) == MmTenancy::Owned
+            && self.orphaned.remove(&mm_owner).is_some()
+        {
+            ExitMm::Inherit
         } else {
             ExitMm::Return
+        }
+    }
+
+    /// The owner gives up its hold on `owner`'s MM, by exit or by exec: the
+    /// one transition both share. Loans that still hold it leave it
+    /// orphaned (never the root's, which is no fork stock); otherwise the
+    /// leaver is the last holder.
+    fn owner_leaves(&mut self, owner: MmOwner, root: bool) -> ExecLeave {
+        match self.tenancy_of(owner) {
+            MmTenancy::Owned => ExecLeave::Retire,
+            MmTenancy::Lent { .. } => {
+                if !root {
+                    self.orphaned.insert(owner, Orphaned);
+                }
+                ExecLeave::Orphan
+            }
         }
     }
 
@@ -214,16 +271,24 @@ impl VforkLoans {
         self.depart_on(task, test_mm(task), root)
     }
 
-    /// A lender's successful exec leaves its predecessor to live borrowers,
-    /// but fork stock has already quarantined that predecessor. The last
-    /// borrower therefore returns it rather than issuing a second retire.
-    pub(super) fn orphan_for_exec(&mut self, task: TaskKey, mm: ReservationMm) -> bool {
-        let owner = MmOwner { task, mm };
-        if !matches!(self.tenancy_of(owner), MmTenancy::Lent { .. }) {
-            return false;
+    /// `task`'s committed exec gives up its hold on the predecessor `mm`
+    /// its adoption retained, and learns in the same step what that leaves
+    /// it to do. The adoption retained the MM because a borrower held it
+    /// when the exec chose its form; this is the decision, taken once, after
+    /// the adoption and under the graph lock. A borrower that left since
+    /// (its exit, or its own exec commit) is no holder: the caller then
+    /// retires the MM itself. A caller that is not the MM's owner (it holds
+    /// a loan of its own) is refused, with the table unchanged.
+    pub(super) fn leave_for_exec(
+        &mut self,
+        task: TaskKey,
+        mm: ReservationMm,
+        root: bool,
+    ) -> Option<ExecLeave> {
+        if self.by_borrower.contains_key(&task) {
+            return None;
         }
-        self.orphaned.insert(owner, Orphaned::Exec);
-        true
+        Some(self.owner_leaves(MmOwner { task, mm }, root))
     }
 
     /// Whether `mm_owner` exited while loans held its MM.
@@ -596,21 +661,28 @@ mod tests {
     /// #3860 review P0-2: a lender keeps its TaskKey across exec. Its live
     /// child holds the predecessor MM, while the successor may open another
     /// vfork loan under the same process key. The two MM incarnations never
-    /// share holder counts, and the old one's last borrower returns into the
-    /// exec quarantine instead of issuing a second retirement.
+    /// share holder counts, and the old one's last borrower inherits its
+    /// retirement while the successor's borrower only returns.
     #[test]
     fn a_lender_exec_separates_predecessor_and_successor_mm_loans() {
         let (owner, old_child, new_child) = (key(41), key(42), key(43));
-        let old_mm = ReservationMm::new(0x4100).unwrap();
-        let new_mm = ReservationMm::new(0x5100).unwrap();
+        // Asymmetric high-bit MM ids: a truncated id names neither.
+        let old_mm = ReservationMm::new(0x8000_0041_0000_4100).unwrap();
+        let new_mm = ReservationMm::new(0x8000_0051_0000_5100).unwrap();
         let mut loans = VforkLoans::new();
         loans.lend_on(owner, old_mm, old_child).unwrap();
-        assert!(loans.orphan_for_exec(owner, old_mm));
+        assert_eq!(
+            loans.leave_for_exec(owner, old_mm, false),
+            Some(ExecLeave::Orphan)
+        );
+        assert!(loans.is_orphaned_on(owner, old_mm));
+        assert!(!loans.is_orphaned_on(owner, new_mm));
         loans.lend_on(owner, new_mm, new_child).unwrap();
         assert_eq!(loans.tenancy_on(owner, old_mm), lent(1));
         assert_eq!(loans.tenancy_on(owner, new_mm), lent(1));
 
-        assert_eq!(loans.depart_on(old_child, old_mm, false), ExitMm::Return);
+        assert_eq!(loans.depart_on(old_child, old_mm, false), ExitMm::Inherit);
+        assert!(!loans.is_orphaned_on(owner, old_mm));
         assert_eq!(loans.tenancy_on(owner, old_mm), MmTenancy::Owned);
         assert_eq!(loans.tenancy_on(owner, new_mm), lent(1));
         assert_eq!(
@@ -618,5 +690,68 @@ mod tests {
             ExitMm::Return,
             "the successor owner remains live"
         );
+    }
+
+    /// #3860 review round 3, P0-2: an exec's verdict is one decision. With
+    /// two borrowers, the predecessor is orphaned while either holds it and
+    /// exactly the last one inherits; with every borrower gone before the
+    /// verdict, the exec's caller is the last holder and no mark is left.
+    /// The root's MM is never marked.
+    #[test]
+    fn an_exec_leaves_its_mm_to_exactly_its_last_holder() {
+        let (owner, a, b) = (key(41), key(42), key(43));
+        let mm = ReservationMm::new(0x8000_0041_0000_4100).unwrap();
+        for leave_first in [0usize, 1, 2] {
+            let mut loans = VforkLoans::new();
+            loans.lend_on(owner, mm, a).unwrap();
+            loans.lend_on(owner, mm, b).unwrap();
+            let mut inherits = 0;
+            // `leave_first` borrowers exit before the exec's verdict.
+            for borrower in [a, b].into_iter().take(leave_first) {
+                assert_eq!(loans.depart_on(borrower, mm, false), ExitMm::Return);
+            }
+            let verdict = loans.leave_for_exec(owner, mm, false).unwrap();
+            assert_eq!(
+                verdict,
+                if leave_first == 2 {
+                    ExecLeave::Retire
+                } else {
+                    ExecLeave::Orphan
+                }
+            );
+            assert_eq!(loans.is_orphaned_on(owner, mm), leave_first != 2);
+            for borrower in [a, b].into_iter().skip(leave_first) {
+                if loans.depart_on(borrower, mm, false) == ExitMm::Inherit {
+                    inherits += 1;
+                }
+            }
+            let retires = inherits + usize::from(verdict == ExecLeave::Retire);
+            assert_eq!(retires, 1, "{leave_first} left first");
+            assert!(!loans.is_orphaned_on(owner, mm));
+        }
+        let mut loans = VforkLoans::new();
+        loans.lend_on(owner, mm, a).unwrap();
+        assert_eq!(
+            loans.leave_for_exec(owner, mm, true),
+            Some(ExecLeave::Orphan)
+        );
+        assert!(!loans.is_orphaned_on(owner, mm));
+        assert_eq!(loans.depart_on(a, mm, false), ExitMm::Return);
+    }
+
+    /// A borrower is not the owner of the MM it runs on: its exec asks for
+    /// no owner verdict. Refused, the table unchanged.
+    #[test]
+    fn a_borrower_is_refused_an_owners_exec_verdict_unchanged() {
+        let (owner, borrower) = (key(41), key(42));
+        let mm = ReservationMm::new(0x8000_0041_0000_4100).unwrap();
+        let mut loans = VforkLoans::new();
+        loans.lend_on(owner, mm, borrower).unwrap();
+        assert_eq!(loans.leave_for_exec(borrower, mm, false), None);
+        assert_eq!(loans.tenancy_on(owner, mm), lent(1));
+        assert!(!loans.is_orphaned_on(owner, mm));
+        assert!(!loans.is_orphaned_on(borrower, mm));
+        assert!(loans.lent_by(borrower, owner));
+        assert_eq!(loans.len(), 1);
     }
 }

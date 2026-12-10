@@ -2132,7 +2132,12 @@ fn native_exec_adoption_publishes_closed_manifest_before_consuming_receipt() {
     );
 
     let adopted = service
-        .adopt_exec_successor(identity, receipt, &manifest)
+        .adopt_exec_successor(
+            identity,
+            receipt,
+            &manifest,
+            carrick_el1_abi::ExecPredecessorCustody::Replace,
+        )
         .unwrap();
     slot.commit();
     assert_eq!(adopted.address.mm.raw().get(), successor_mm.raw());
@@ -2142,7 +2147,12 @@ fn native_exec_adoption_publishes_closed_manifest_before_consuming_receipt() {
         "successor stays closed until graph publication commits"
     );
     assert!(matches!(
-        service.adopt_exec_successor(identity, receipt, &manifest),
+        service.adopt_exec_successor(
+            identity,
+            receipt,
+            &manifest,
+            carrick_el1_abi::ExecPredecessorCustody::Replace
+        ),
         Err(NativeProcessError::Stale)
     ));
 }
@@ -2223,7 +2233,12 @@ fn arm_exec_adoption_identity_is_the_sealed_asid_over_the_root() {
                 .spaces
                 .bind_initial_root(index, successor_mm.raw(), bound, bound)
         );
-        let result = service.adopt_exec_successor(identity, receipt, &manifest);
+        let result = service.adopt_exec_successor(
+            identity,
+            receipt,
+            &manifest,
+            carrick_el1_abi::ExecPredecessorCustody::Replace,
+        );
         assert_eq!(result.is_ok(), adopted, "binding {bound:#x}");
         if adopted {
             slot.commit();
@@ -2382,7 +2397,12 @@ fn adopt_first_exec_after_fork_exit() -> AdoptedFirstExec {
     let admitted = slot.prepare_adoption().unwrap();
     assert_eq!(admitted.incarnation(), NonZeroU64::new(2).unwrap());
     let successor = service
-        .adopt_exec_successor(identity, receipt, &manifest)
+        .adopt_exec_successor(
+            identity,
+            receipt,
+            &manifest,
+            carrick_el1_abi::ExecPredecessorCustody::Replace,
+        )
         .expect("the first exec after a fork/exit must use slot 7 incarnation 2");
     slot.commit();
     let notifications = fixture

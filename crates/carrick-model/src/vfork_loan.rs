@@ -53,10 +53,12 @@
 //!   cancelled, and a lent MM becomes `Orphaned`: no `retire_mm`, no
 //!   quarantine, its stock row stays serviceable.
 //! - **`LenderExec`** (another thread of the lender execs while a loan is
-//!   live): exec kills the suspended lender and its sibling threads, moves
-//!   the process to a fresh successor MM, and quarantines the predecessor.
-//!   The child keeps running on the predecessor; reclaim defers until its
-//!   last loan ends and every slot vacates.
+//!   live): exec kills the suspended lender and its sibling threads and
+//!   moves the process to a fresh successor MM. The lender's group only
+//!   gives up its own hold on the predecessor, exactly as `GroupExit` does:
+//!   the MM becomes `Orphaned`, never quarantined, its stock row stays
+//!   serviceable for the child that keeps running on it, and its last
+//!   holder retires it.
 //! - **`Signal`** (a non-fatal signal to the first, suspended lender): held
 //!   pending; the lender wakes, re-probes and stays parked.
 //! - **`SuccessorExit`/`SuccessorExec`** (the first child's exec successor
@@ -70,8 +72,8 @@
 //! ended (`retired-at-last-release`), and torn down only after (and
 //! eventually after) its last slot vacated (I1, I4,
 //! `no-teardown-under-borrower`); a borrower's fault on it is always
-//! serviceable (`serviceable-while-borrowed`); quarantine never tears a lent
-//! MM down (`no-teardown-under-borrower`). Each child's lifecycle
+//! serviceable (`serviceable-while-borrowed`); a lent MM never reaches the
+//! stock's quarantine (`lent-never-quarantined`). Each child's lifecycle
 //! record (`ForkStock::lend_lifecycle`) moves to its successor at the exec
 //! commit and is returned cleared at an exit before exec, exactly once.
 //!
@@ -408,6 +410,7 @@ pub(super) enum Violation {
     RetiredUnderStagedExec,
     RetiredTwice,
     RetirementLost,
+    LentQuarantined,
     RevisionOverflow,
     RecordReturnedUnderChild,
     RecordReturnedTwice,
@@ -759,7 +762,8 @@ impl Protocol for VforkLoan {
                 if s.any_installed() {
                     Class::NotNow(SPACE.at(observed))
                 } else if s.any_loan_open() && !mutant::is(Mutant::ReclaimIgnoresLoan) {
-                    Class::NotNow(LOAN.at(ledger.epoch(LOAN)))
+                    // Fatal in production: a lent MM reached quarantine.
+                    return Err(Violation::LentQuarantined);
                 } else {
                     s.torn_down = true;
                     Class::Done
@@ -802,9 +806,10 @@ impl Protocol for VforkLoan {
                 if mutant::is(Mutant::ExecReplacesLender) {
                     s.torn_down = true;
                 } else {
+                    // The owner only leaves: the MM is orphaned for its
+                    // holders, exactly as a group exit leaves it.
                     s.owner = Owner::Departed;
                     s.lender_exec_committed = true;
-                    s.quarantined = true;
                     for lender in &mut s.lenders {
                         *lender = match *lender {
                             Lender::Suspended => Lender::Cancelling,
@@ -844,7 +849,7 @@ impl Protocol for VforkLoan {
         if s.retired > 1 {
             return Err(Violation::RetiredTwice);
         }
-        if s.owner == Owner::Departed && !s.any_loan_open() && s.retired == 0 && !s.quarantined {
+        if s.owner == Owner::Departed && !s.any_loan_open() && s.retired == 0 {
             return Err(Violation::RetirementLost);
         }
         for b in &s.borrowers {
@@ -871,6 +876,7 @@ impl Protocol for VforkLoan {
             Violation::RetiredUnderStagedExec => "exec-owner",
             Violation::RetiredTwice => "retired-once",
             Violation::RetirementLost => "retired-at-last-release",
+            Violation::LentQuarantined => "lent-never-quarantined",
             Violation::RevisionOverflow => "revision-overflow",
             Violation::RecordReturnedUnderChild => "record-held-while-child-lives",
             Violation::RecordReturnedTwice => "record-returned-once",
@@ -920,7 +926,7 @@ impl Protocol for VforkLoan {
             coverage.note("torn down after the last holder vacated");
         }
         if s.lender_exec_committed && s.any_loan_open() {
-            coverage.note("lender exec quarantined the predecessor under the loan");
+            coverage.note("lender exec orphaned the predecessor under the loan");
         }
         if s.signal_pending && s.lenders[0] == Lender::Suspended && s.loan_open(Loan::First) {
             coverage.note("signal held pending across the suspension");
@@ -960,10 +966,12 @@ const DEPTH: usize = 40;
 /// quiescent. The nested vfork apart from the sibling one (#3837 review
 /// P0-1: `LendNested`, `KillNestedLender`, the group exit sparing a nested
 /// lender) took it to 151180 states, 521069 transitions, 1560 quiescent.
-/// A lender exec that quarantines its predecessor until the last borrower
-/// leaves (#3860 review P0-2) takes it to 167453 states, 609282 transitions,
-/// 1270 quiescent.
-const STATES: usize = 167_453;
+/// A lender exec that quarantined its predecessor until the last borrower
+/// left (#3860 review P0-2) took it to 167453 states, 609282 transitions,
+/// 1270 quiescent. A lender exec that only orphans its predecessor, as a
+/// group exit does (#3860 review round 3), takes it to 132183 states,
+/// 453263 transitions, 1270 quiescent.
+const STATES: usize = 132_183;
 
 #[test]
 fn the_vfork_loan_protocol_is_live_and_covers_every_release() {
@@ -986,7 +994,7 @@ fn the_vfork_loan_protocol_is_live_and_covers_every_release() {
         "orphaned MM still serviceable",
         "drain parked on an installed slot",
         "torn down after the last holder vacated",
-        "lender exec quarantined the predecessor under the loan",
+        "lender exec orphaned the predecessor under the loan",
         "signal held pending across the suspension",
         "signal taken at the release",
         "successor gone while the MM stays lent",
