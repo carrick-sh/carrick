@@ -176,6 +176,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_terminal_exit_rejects_non_linux_death_signals() {
+        use carrick_sched_core::process::TerminationStatus;
+
+        for signal in [0, 65, 128, 0x109, i32::MAX as u32, u32::MAX] {
+            assert_eq!(
+                native_terminal_exit(TerminationStatus::signaled(signal, false)),
+                None,
+                "signal {signal} must not produce a run result"
+            );
+        }
+    }
+
     fn result(exit_code: i32, terminating_signal: Option<i32>) -> RunResult {
         RunResult {
             exit_code,
