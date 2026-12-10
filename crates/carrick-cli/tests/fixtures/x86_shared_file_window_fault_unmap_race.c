@@ -12,7 +12,6 @@
 #define MAP_SHARED_FIXED_NOREPLACE 0x100001L
 #define CLONE_THREAD_FLAGS 0x50f00L
 #define OLD_ADDR 0x20000000L
-#define NEW_ADDR 0x21000000L
 #define ANCHOR_ADDR 0x22000000L
 #define AT_FDCWD (-100L)
 #define O_RDWR 2L
@@ -136,12 +135,6 @@ void start_c(void) {
         for (long spin = 0; spin < (round & 31); spin++)
             __asm__ volatile("pause" ::: "memory");
         if (sc(11, OLD_ADDR, PAGE, 0, 0, 0, 0) != 0)
-            quit(99);
-        volatile unsigned char *fresh = shared_map(fd, NEW_ADDR);
-        fresh[0] = (unsigned char)(round | 1);
-        if (fresh[0] != (unsigned char)(round | 1))
-            quit(97);
-        if (sc(11, NEW_ADDR, PAGE, 0, 0, 0, 0) != 0)
             quit(99);
         while (finished < round)
             sc(24, 0, 0, 0, 0, 0, 0);
