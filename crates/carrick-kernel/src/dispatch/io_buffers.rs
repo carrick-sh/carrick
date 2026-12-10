@@ -13,6 +13,13 @@ use crate::dispatch::read_kernel_struct;
 use crate::linux_abi::LinuxErrno;
 use carrick_vfs::{SparseBuffer, SyntheticDeviceKind};
 
+// Host file operations can return a short count when this workspace fills.
+pub(in crate::dispatch) const IO_STAGING_BYTES: usize = 1024 * 1024;
+
+pub(in crate::dispatch) fn bounded_staging_len(len: super::GuestLen) -> usize {
+    len.0.min(super::MAX_RW_COUNT).min(IO_STAGING_BYTES)
+}
+
 /// `len` fresh bytes from the host CSPRNG, for a guest read of `/dev/random` or
 /// `/dev/urandom`.
 ///
