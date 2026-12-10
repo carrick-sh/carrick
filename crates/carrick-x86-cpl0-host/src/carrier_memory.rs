@@ -2190,8 +2190,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         while va < end {
             match read_terminal_descriptor(&words, txn.root, carrick_guest_arch::UserVa::new(va)) {
                 Ok((0, size)) => va = va.saturating_add(size).min(end),
-                // No table: this page is absent; the next may not be.
-                Err(DescriptorRefusal::MissingTable) => va = va.saturating_add(PAGE).min(end),
+                Err(DescriptorRefusal::MissingTable) => return true,
                 _ => return false,
             }
         }
