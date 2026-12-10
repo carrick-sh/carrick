@@ -12,6 +12,7 @@ structural_budgets = []
 vm_free = [
   "carrick-mem::memory::loader_tests::{arm_elf_load_retains_only_initialized_bytes,x86_elf_load_retains_only_initialized_bytes,arm_elf_load_refuses_an_unbounded_initial_mapping_extent,x86_elf_load_refuses_an_unbounded_initial_mapping_extent}",
   "carrick-kernel::dispatch::io_buffers::owner_repeatable_read_tests",
+  "carrick-kernel::dispatch::io_pipe::tests::host_pipe_read_clamps_owner_and_unowned_staging",
   "carrick-kernel::dispatch::overlay_dispatch_tests::host_file_read_and_pread_return_a_bounded_short_count",
   "carrick-kernel::dispatch::overlay_dispatch_tests::{zero_device_read_and_pread_commit_a_writable_prefix,zero_and_urandom_readv_stream_huge_iovecs_through_bounded_staging,self_pagemap_read_advances_by_the_writable_prefix}",
   "carrick-kernel::dispatch::ioring::tests::{ring_readv_reports_invalid_vector_count,ring_readv_and_recvmsg_reject_iovec_sum_overflow}",
