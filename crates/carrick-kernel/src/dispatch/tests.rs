@@ -1844,6 +1844,29 @@ mod overlay_dispatch_tests {
     }
 
     #[test]
+    fn host_file_read_and_pread_return_a_bounded_short_count() {
+        const STAGED: usize = 1024 * 1024;
+        const TAIL: usize = 17;
+        let scratch = tempfile::tempdir().unwrap();
+        let data = vec![0x27; STAGED + TAIL];
+        std::fs::write(scratch.path().join("input"), data).unwrap();
+        let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
+        let mut h = Harness::new();
+        h.dispatcher.set_fs_backend(Box::new(backend));
+        let path = h.put_str("/input");
+        let fd = returned(h.call(56, [LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
+        let output = MEM_BASE + MEM_LEN as u64;
+        h.memory.bytes.resize(MEM_LEN + STAGED + TAIL, 0x81);
+        for nr in [67, 63] {
+            h.memory.write_bytes(output + STAGED as u64, &[0x81; TAIL]).unwrap();
+            assert_eq!(returned(h.call(nr, [fd, output, (STAGED + TAIL) as u64, 0, 0, 0])), STAGED as i64);
+            assert_eq!(h.memory.read_bytes(output + STAGED as u64 - 1, 2).unwrap(), [0x27, 0x81]);
+        }
+        assert_eq!(returned(h.call(63, [fd, output, TAIL as u64, 0, 0, 0])), TAIL as i64);
+        assert_eq!(h.memory.read_bytes(output, TAIL).unwrap(), [0x27; TAIL]);
+    }
+
+    #[test]
     fn linkat_tmpfile_keeps_trailing_holes_and_bytes() {
         use std::os::unix::fs::MetadataExt;
 

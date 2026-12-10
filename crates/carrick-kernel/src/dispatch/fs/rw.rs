@@ -805,6 +805,7 @@ fn read_host_file_sequential<M: CurrentMmMemory>(
     let Some(host_io) = HostFileIo::from_write(open) else {
         return Ok(DispatchOutcome::errno(LINUX_EBADF));
     };
+    let length = bounded_staging_len(GuestLen(length));
     let host_fd_raw = host_io.raw();
     host_io.record_sequential_io();
     let target = HostPipeReadTarget::new(host_fd_raw, None, nonblocking, authority)
@@ -853,9 +854,6 @@ pub(in crate::dispatch) enum CarrierWritten {
     NeedsTask,
 }
 
-/// `read(2)`/`pread64(2)` of `length` bytes from a synthetic device:
-/// `/dev/null` is at end of file, `/dev/zero` and `/dev/full` read zeros,
-/// the random devices read random bytes.
 /// Copy a `read_description` result to the reader and report its length:
 /// the one user-memory write both the task and carrier halves share.
 fn deliver_read<M: CurrentMmMemory>(
@@ -869,6 +867,9 @@ fn deliver_read<M: CurrentMmMemory>(
     Ok(outcome)
 }
 
+/// `read(2)`/`pread64(2)` of `length` bytes from a synthetic device:
+/// `/dev/null` is at end of file, `/dev/zero` and `/dev/full` read zeros,
+/// the random devices read random bytes.
 fn read_synthetic_device(
     context: Option<&crate::kernel::KernelContext>,
     memory: &mut impl CurrentMmMemory,
@@ -2013,6 +2014,7 @@ impl<'a> FsView<'a> {
         // Real host file: positional read via libc::pread (doesn't
         // disturb the shared kernel offset).
         if let Some(host_io) = HostFileIo::from_read(&open) {
+            let length = bounded_staging_len(GuestLen(length));
             let host_fd_raw = host_io.raw();
             let target = HostPipeReadTarget::new(
                 host_fd_raw,
