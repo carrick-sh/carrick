@@ -4852,6 +4852,170 @@ mod anonymous_wait_cancellation_tests {
         >(arm_words, EditParkToken::AnonymousEdit);
     }
 
+    /// #3862 review round: an x86 CPL0 root has no lifecycle entry and is
+    /// initially host-loaded, but `EntrylessRetirement::Ring` assigns its
+    /// retirement to the ring. A sibling close must therefore preserve the
+    /// root's parked record until its production checkpoint retires it.
+    #[test]
+    fn x86_ring_exit_group_retires_a_parked_root_through_its_own_checkpoint() {
+        parked_ring_root_retires_on_sibling_close::<
+            ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(words);
+    }
+
+    /// The paired ARM shape proves that retirement authority comes from the
+    /// neutral service kind, not from an x86 backend special case.
+    #[test]
+    fn arm_ring_exit_group_retires_a_parked_root_through_its_own_checkpoint() {
+        parked_ring_root_retires_on_sibling_close::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words);
+    }
+
+    fn parked_ring_root_retires_on_sibling_close<
+        C: ProcessContext + 'static,
+        B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+    >(
+        make_words: fn(AddressContext<RootGpa>) -> C,
+    ) {
+        struct EntrylessModeGuard(EntrylessRetirement);
+        impl Drop for EntrylessModeGuard {
+            fn drop(&mut self) {
+                ENTRYLESS_RETIREMENT.with(|mode| mode.set(self.0));
+            }
+        }
+
+        let previous = ENTRYLESS_RETIREMENT.with(|mode| mode.replace(EntrylessRetirement::Ring));
+        let _mode_guard = EntrylessModeGuard(previous);
+        let fixture = native_exec_fixture_for::<C, B>(make_words);
+        let sibling = add_ring_born_exec_sibling(&fixture);
+        let root = ExecSibling {
+            task: fixture.task,
+            control: fixture.control,
+            slot: fixture.slot,
+            record: fixture.record,
+            service_ticket: None,
+        };
+        let key = park_edit_sibling_on(
+            &fixture,
+            &root,
+            carrick_sched_core::spaces::notification::SpaceWaitCause::Editor,
+            EditParkToken::AnonymousEdit,
+        );
+        let live_before = fixture.page.live();
+        {
+            let source = BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling.slot,
+            };
+            let mut service = fixture.service();
+            assert_eq!(service.entryless_retirement(), EntrylessRetirement::Ring);
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    sibling.task,
+                    fixture.address,
+                    &make_words(fixture.address),
+                    &mut service,
+                )
+                .unwrap();
+            assert!(matches!(
+                entry.exit_group(23),
+                LifecycleOutcome::Transferred { .. }
+            ));
+            assert!(entry.take_run_failure().is_none());
+        }
+        assert_eq!(
+            fixture
+                .zone
+                .object_queue_census(key.index())
+                .unwrap()
+                .waiters,
+            0,
+            "the sibling close unlinks the parked root from the edit queue"
+        );
+        let member = fixture.zone.record(fixture.record.id);
+        assert!(
+            fixture.zone.live(fixture.record).is_some() && !member.is_cancelled(),
+            "an entryless ring root must reach its own checkpoint, not be discarded \
+             as host-retired: live={:?} claim={:?} handback={:?} cancelled={} page live={} (before {live_before})",
+            fixture.zone.live(fixture.record).is_some(),
+            member.claim(),
+            member.handback(),
+            member.is_cancelled(),
+            fixture.page.live(),
+        );
+        assert_eq!(
+            fixture.page.live(),
+            1,
+            "the closing sibling reserved itself; the parked root still holds its unit"
+        );
+        if matches!(member.claim(), carrick_sched_core::Claim::Held { .. }) {
+            fixture.zone.drive_and_publish(
+                fixture.slot,
+                2,
+                fixture.address.mm.raw().get(),
+                None,
+                carrick_sched_core::AffinitySource::UNBOUND,
+                &carrick_sched_core::OwedPasses::new(),
+            );
+        }
+        let selected_slot = [fixture.slot, sibling.slot]
+            .into_iter()
+            .find(|slot| fixture.zone.slot(*slot).queued() != 0)
+            .expect("the interrupted root is queued on an eligible CPU");
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in(selected_slot, &carrick_sched_core::OwedPasses::new()),
+            Some(fixture.record.id),
+            "the interrupted root is selectable: claim={:?} handback={:?}",
+            member.claim(),
+            member.handback(),
+        );
+        // SAFETY: the production scheduler selected this exact root record.
+        let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+            .unwrap()
+            .words;
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: selected_slot,
+        };
+        let mut service = fixture.service();
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
+        assert!(
+            resumed.is_ok(),
+            "the closing root retires at its checkpoint: {:?}",
+            resumed.err()
+        );
+        assert!(entry.take_run_failure().is_none());
+        drop(entry);
+        assert!(
+            fixture.zone.live(fixture.record).is_none(),
+            "the retired root's record is released"
+        );
+        assert_eq!(
+            (fixture.page.live(), fixture.page.claimed_count()),
+            (0, 0),
+            "the root retired its own lifecycle entry, so the closing sibling can settle"
+        );
+    }
+
     fn parked_edit_member_retires_on_close<
         C: ProcessContext + 'static,
         B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
