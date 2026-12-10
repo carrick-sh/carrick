@@ -1087,9 +1087,9 @@ impl ExecutorPoolShutdownError {
 /// scope: an early return or an unwind between [`ExecutorPool::start`] and
 /// the driver's own stop would otherwise detach the workers (a dropped
 /// `JoinHandle`) while they still hold their seats.
-#[cfg_attr(
-    not(all(feature = "platform-linux", target_arch = "aarch64")),
-    allow(dead_code, reason = "the soft A64 root driver is its first adopter")
+#[allow(
+    dead_code,
+    reason = "the soft A64 root driver is its first adopter; a host that does not build it has none"
 )]
 pub(crate) struct ExecutorPoolScope<F, R>(Option<ExecutorPool<F, R>>)
 where
@@ -1105,9 +1105,9 @@ where
         <<F as PersistentExecutorFactory>::Executor as PersistentExecutor>::TaskBinding,
     >,
 {
-    #[cfg_attr(
-        not(all(feature = "platform-linux", target_arch = "aarch64")),
-        allow(dead_code, reason = "the soft A64 root driver is its first adopter")
+    #[allow(
+        dead_code,
+        reason = "the soft A64 root driver is its first adopter; a host that does not build it has none"
     )]
     pub const fn new(pool: ExecutorPool<F, R>) -> Self {
         Self(Some(pool))

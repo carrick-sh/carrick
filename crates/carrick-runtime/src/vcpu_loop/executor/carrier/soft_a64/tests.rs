@@ -728,7 +728,8 @@ fn soft_a64_native_root_reports_its_death_signal() {
         .map(|path| std::fs::read(path).expect("read the production EL1 image"));
     config.el1_elf_override = el1.as_deref();
     config.max_syscalls = 128;
-    let (run, _, terminal) = super::execute_root(&config).expect("run self-killing soft A64 root");
+    let (run, _, terminal) = super::execute_root(&config, super::RootDriverStop::default())
+        .expect("run self-killing soft A64 root");
     assert_eq!(
         terminal,
         GuestTerminal::Signaled(GuestDeathSignal::from_linux(LINUX_SIGKILL).expect("SIGKILL")),
@@ -788,12 +789,10 @@ fn run_root_stopped_at(
             .map(|path| std::fs::read(path).expect("read the production EL1 image"));
         config.el1_elf_override = el1.as_deref();
         config.max_syscalls = 128;
-        if let Some((stage, exit)) = fault {
-            super::root_driver_fault::arm(stage, exit);
-        }
+        let stop = super::RootDriverStop { armed: fault };
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // The run (and the engine it hands back) is dropped in here.
-            super::execute_root(&config).map(|(run, _, _)| run.exit_code)
+            super::execute_root(&config, stop).map(|(run, _, _)| run.exit_code)
         }));
         let _ = done.send(match run {
             Ok(Ok(code)) => RootRun::Exited(code),
