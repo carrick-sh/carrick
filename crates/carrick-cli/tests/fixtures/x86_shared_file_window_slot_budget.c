@@ -1,11 +1,16 @@
 // Exhausting the carrier shared-window slot budget across successive mappings
 // (#1338 A1, #2975 P0 3).
 //
-// Maps and touches successive 2 MiB file chunks, keeping every mapping live:
-// an unmapped chunk's slot is reclaimed once its last source goes (#3176), so
-// only live mappings exhaust the budget. Before WindowSlotBudget moved slot admission and
-// installation to mmap time, mmap always succeeded and touching the first chunk
-// past the carrier slot limit crashed the run with a TrapError.
+// Maps successive 2 MiB file chunks, keeping every mapping live: an unmapped
+// chunk's slot is reclaimed once its last source goes (#3176), so only live
+// mappings exhaust the budget. The slot is admitted at mmap, so only chunk 0,
+// the first batch and the chunks mapped one at a time after the batches run
+// out are touched: every other live chunk at its own 2 MiB of VA would cost
+// the parent a leaf table the fork row has to copy, and ~2048 of them exceed
+// the fork scratch (a separate fork capacity gap, #3890). Before
+// WindowSlotBudget moved slot admission and installation to mmap time, mmap
+// always succeeded and touching the first chunk past the carrier slot limit
+// crashed the run with a TrapError.
 //
 // After mmap refuses with counted ENOSYS, verifies:
 // - an already-installed chunk (chunk 0) still maps and keeps its byte;
@@ -122,9 +127,14 @@ void _start(void) {
             coarse_err = p;
             break;
         }
-        volatile unsigned char *bytes = (volatile unsigned char *)p;
-        for (unsigned long i = 0; i < BATCH_CHUNKS; i++) {
-            bytes[i * CHUNK] = (unsigned char)(0x10 + (i & 0x3f));
+        // Only the first batch is touched: the slot is admitted at mmap, and
+        // a touched chunk at its own 2 MiB of VA costs the parent a leaf
+        // table the fork row below would have to copy.
+        if (off == CHUNK) {
+            volatile unsigned char *bytes = (volatile unsigned char *)p;
+            for (unsigned long i = 0; i < BATCH_CHUNKS; i++) {
+                bytes[i * CHUNK] = (unsigned char)(0x10 + (i & 0x3f));
+            }
         }
         off += BATCH_BYTES;
         total_chunks += BATCH_CHUNKS;
