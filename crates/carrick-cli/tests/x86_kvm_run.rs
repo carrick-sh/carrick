@@ -3633,8 +3633,8 @@ fn mounted_static_x86_descriptor_edits_beside_a_vfork_exec() {
     threads_vfork_exec_matches_native(&["-DCLOSERS"], "threads-vfork-exec-closers");
 }
 
-/// #3860 review P0-1: two threads repeatedly vfork+exec beside two siblings
-/// taking the production graph lock, on three CPUs. With `SpinLock::lock`
+/// #3860 review P0-1: a root and a forked peer repeatedly vfork+exec beside
+/// two root siblings taking the production graph lock, on four CPUs. With `SpinLock::lock`
 /// reduced to a plain spin, one exec owner holds the fd-map lock while a
 /// second holds the graph lock waiting for it and a third spins on the graph
 /// lock without acknowledging the first owner's TLB shootdown. KVM then dies
@@ -3642,9 +3642,9 @@ fn mounted_static_x86_descriptor_edits_beside_a_vfork_exec() {
 #[test]
 fn mounted_static_x86_parallel_vfork_exec_graph_waiters_acknowledge_shootdowns() {
     threads_vfork_exec_matches_native_on_cpus(
-        &["-DPARALLEL_EXEC", "-DWORKERS=2", "-DROUNDS=48"],
+        &["-DPARALLEL_EXEC", "-DWORKERS=2", "-DROUNDS=60"],
         "parallel-vfork-exec-graph-waiters",
-        &[3],
+        &[4],
     );
 }
 

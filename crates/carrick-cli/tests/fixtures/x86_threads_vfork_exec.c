@@ -262,6 +262,8 @@ static void spawn_rounds(void *unused) {
     __sync_fetch_and_add(&spawner_done, 1);
 #if defined(READERS) || defined(CLOSERS)
     return;
+#elif defined(PARALLEL_EXEC)
+    return;
 #endif
     long pause[2] = {1, 0};
     for (;;) sc(35, (long)pause, 0, 0, 0, 0, 0);
@@ -343,9 +345,18 @@ void start_c(long *sp) {
     sc(231, 89, 0, 0, 0, 0, 0);
 #elif defined(PARALLEL_EXEC)
     for (int i = 0; i < WORKERS; i++) spawn(take_graph_lock);
-    spawn(spawn_rounds);
-    spawn(spawn_rounds);
-    wait_for(&spawner_done, 2);
+    long peer = sc(56, 17, 0, 0, 0, 0, 0); // fork-like clone(SIGCHLD)
+    if (peer < 0) sc(231, 94, 0, 0, 0, 0, 0);
+    if (peer == 0) {
+        spawn_rounds(0);
+        sc(231, failed_round < 0 ? 0 : 95, 0, 0, 0, 0, 0);
+    }
+    spawn_rounds(0);
+    int peer_status = -1;
+    if (sc(61, peer, (long)&peer_status, 0, 0, 0, 0) != peer || peer_status != 0) {
+        failed_round = 0;
+        failed_status = peer_status;
+    }
 #else
 #ifdef READERS
     image_fd = sc(257, -100, (long)argv[0], 0, 0, 0, 0); // openat(AT_FDCWD, image, O_RDONLY)
