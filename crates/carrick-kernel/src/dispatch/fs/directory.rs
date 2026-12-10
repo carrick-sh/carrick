@@ -507,9 +507,9 @@ impl<'a> FsView<'a> {
     /// is the fd's stored creation mode (already `& ~umask` from open time), and
     /// the size is whatever the guest has written so far.
     fn materialize_anon_fd_to(&self, fd: i32, target: &str) -> Option<Result<(), LinuxErrno>> {
-        enum Source<'a> {
-            Host(i32),
-            Memory(&'a FileContents),
+        enum Source {
+            Host(HostFdRef),
+            Memory(FileContents),
         }
 
         let open_file = self.open_file(fd)?;
@@ -518,7 +518,7 @@ impl<'a> FsView<'a> {
             OpenDescription::HostFile {
                 host_fd, metadata, ..
             } if is_anon_overlay_path(&metadata.path.to_string_lossy()) => {
-                (Source::Host(host_fd.raw()), metadata.mode & 0o7777)
+                (Source::Host(host_fd.clone()), metadata.mode & 0o7777)
             }
             OpenDescription::File {
                 path,
@@ -526,10 +526,11 @@ impl<'a> FsView<'a> {
                 metadata,
                 ..
             } if is_anon_overlay_path(path.as_str()) => {
-                (Source::Memory(contents), metadata.mode & 0o7777)
+                (Source::Memory(contents.clone()), metadata.mode & 0o7777)
             }
             _ => return None,
         };
+        drop(desc);
 
         // Stage under a separate name. Publishing the target after all
         // writes succeed keeps a failing copy from leaving a partial link.
@@ -549,10 +550,10 @@ impl<'a> FsView<'a> {
                 if vfs.lookup_nofollow(target).is_ok() || vfs.lookup_nofollow(&temp).is_ok() {
                     return Err(LINUX_EEXIST);
                 }
-                let size = match source {
+                let size = match &source {
                     Source::Host(fd) => {
                         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-                        unsafe { libc::fstat(fd, &mut stat) }.host_syscall_errno()?;
+                        unsafe { libc::fstat(fd.raw(), &mut stat) }.host_syscall_errno()?;
                         u64::try_from(stat.st_size).map_err(|_| linux_errno::EOVERFLOW)?
                     }
                     Source::Memory(contents) => contents.len()?,
@@ -567,10 +568,10 @@ impl<'a> FsView<'a> {
                     while offset < size {
                         let count = scratch.len().min(size - offset);
                         let bytes = &mut scratch[..count];
-                        let read = match source {
+                        let read = match &source {
                             Source::Host(fd) => unsafe {
                                 libc::pread(
-                                    fd,
+                                    fd.raw(),
                                     bytes.as_mut_ptr().cast(),
                                     bytes.len(),
                                     offset as libc::off_t,
