@@ -2096,14 +2096,6 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             self.quarantined = true;
             return Err(error("guest MMU publication transaction identity mismatch"));
         }
-        if let Err((va, entry)) = self.guest_postcondition(txn, custody) {
-            self.quarantined = true;
-            return Err(error(format!(
-                "guest MMU publication live descriptor mismatch: va={va:#x} entry={entry:#x} \
-                 custody={custody:?} generation={} op={:?}",
-                txn.id.generation, txn.op
-            )));
-        }
         let target = match self.authenticate(txn.id.mm_key, txn.op) {
             Ok(index) => index,
             Err(reason) => {
@@ -2111,6 +2103,36 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                 return Err(reason);
             }
         };
+        if let Err((va, entry)) = self.guest_postcondition(txn, custody) {
+            // A shared-window Map may have been applied and then removed by
+            // a sibling after the ring released the editor. Revalidate under
+            // the caller's exact-MM exclusion: an entirely absent span means
+            // that later edit superseded the publication, so there is no live
+            // alias to record. Any nonzero descriptor remains a mismatch.
+            let superseded = custody == SettlementCustody::EditorReleased
+                && matches!(txn.op, DescriptorOp::Map { .. })
+                && target.is_some_and(|index| {
+                    self.slots
+                        .get(&index)
+                        .is_some_and(|slot| slot.backing.extent.is_host_file_window())
+                })
+                && self.map_span_is_absent(txn);
+            if superseded {
+                inventory.commit(&publication).map_err(|reason| {
+                    self.quarantined = true;
+                    error(format!(
+                        "inventory commit after superseded guest edit: {reason}"
+                    ))
+                })?;
+                return Ok(publication);
+            }
+            self.quarantined = true;
+            return Err(error(format!(
+                "guest MMU publication live descriptor mismatch: va={va:#x} entry={entry:#x} \
+                 custody={custody:?} generation={} op={:?}",
+                txn.id.generation, txn.op
+            )));
+        }
         if let Err(reason) = inventory.commit(&publication) {
             self.quarantined = true;
             return Err(error(format!(
@@ -2151,6 +2173,25 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             );
         }
         Ok(publication)
+    }
+
+    /// Under an exact-MM exclusion, prove that a later edit removed every
+    /// terminal in a released-custody Map rather than replacing any of them.
+    fn map_span_is_absent(&self, txn: &DescriptorTxn<'_>) -> bool {
+        let span = txn.op.span();
+        let Some(end) = span.end() else {
+            return false;
+        };
+        let words = self.words();
+        let mut va = span.va;
+        while va < end {
+            match read_terminal_descriptor(&words, txn.root, carrick_guest_arch::UserVa::new(va)) {
+                Ok((0, size)) => va = va.saturating_add(size).min(end),
+                Err(DescriptorRefusal::MissingTable) => return true,
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Read the terminal graph after the guest edit. Only bounded terminal
