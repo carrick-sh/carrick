@@ -2714,10 +2714,13 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             successor_tag,
             successor_physical,
         )
+        .map(Self::replaced)
     }
 
     /// Move one exact live fork child to a prepared exec successor using the
     /// address-space tag already authenticated by the successor preparation.
+    /// If that child is a live vfork lender, the returned commit retains its
+    /// predecessor for the borrower instead of issuing a settlement receipt.
     /// This method consumes the unpublished tag on every path: refusal returns
     /// the physical custody but releases the tag through this stock's one tag
     /// owner, while success binds it to the successor MM.
@@ -2728,7 +2731,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         successor_root: RootGpa,
         successor_tag: T::Tag,
         successor_physical: C,
-    ) -> Result<ExecPredecessorReceipt<T::Tag>, (ForkStockServiceError, C)> {
+    ) -> Result<ExecCommit<T::Tag>, (ForkStockServiceError, C)> {
         self.replace_for_exec_with_tag(
             execution,
             successor,
@@ -2738,7 +2741,6 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             ExecPredecessorForm::Child,
             Vec::new(),
         )
-        .map(Self::replaced)
     }
 
     /// Move one exact live fork child, or the authenticated carrier root
@@ -2806,7 +2808,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 
     /// Move the authenticated carrier root to an exec successor. The root has
     /// no fork lifecycle/control row, but after replacement its physical MM is
-    /// represented in the same child stock used by faults and retirement.
+    /// represented in the same child stock used by faults and retirement. A
+    /// root that is a live vfork lender retains its boot MM for the borrower.
     pub fn replace_root_for_exec_with_tag(
         &mut self,
         execution: GrantExecution,
@@ -2814,7 +2817,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         successor_root: RootGpa,
         successor_tag: T::Tag,
         successor_physical: C,
-    ) -> Result<ExecPredecessorReceipt<T::Tag>, (ForkStockServiceError, C)> {
+    ) -> Result<ExecCommit<T::Tag>, (ForkStockServiceError, C)> {
         self.replace_for_exec_with_tag(
             execution,
             successor,
@@ -2824,7 +2827,6 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             ExecPredecessorForm::Root,
             Vec::new(),
         )
-        .map(Self::replaced)
     }
 
     /// The receipt of a child or root form, which always replaces.
