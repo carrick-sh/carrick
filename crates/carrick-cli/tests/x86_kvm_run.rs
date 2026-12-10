@@ -3657,6 +3657,98 @@ fn mounted_static_x86_vfork_lender_sibling_exec_orphans_the_old_mm() {
     threads_vfork_exec_matches_native(&["-DLENDER_EXEC"], "vfork-lender-sibling-exec");
 }
 
+/// The forked-lender exec rows (`x86_vfork_lender_execs.c`) against the
+/// native oracle, on four exposed CPUs.
+fn vfork_lender_execs_matches_native(flags: &[&str], run_id: &str, rounds: u32) {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join(run_id);
+    let rounds_flag = format!("-DROUNDS={rounds}");
+    let mut all = vec![
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-O1",
+        rounds_flag.as_str(),
+    ];
+    all.extend_from_slice(flags);
+    compile_assembly_with_flags("x86_vfork_lender_execs.c", &elf, &all);
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("run native vfork-lender-execs oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(
+        native.stdout,
+        format!("ok={rounds:04x}\n").as_bytes(),
+        "native oracle"
+    );
+    // A run on its deadline is a hang: the capture names where it parked.
+    let (guest, capture) = run_mounted_binary_within_on_cpus(
+        &elf,
+        run_id,
+        false,
+        &empty_image_archive(),
+        None,
+        Duration::from_secs(if using_soft_vcpu() { 600 } else { 120 }),
+        &[],
+        Some(4),
+    );
+    assert_eq!(
+        capture, None,
+        "x86_vfork_lender_execs hung past its deadline"
+    );
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "82 a fork failed (round, errno), 83 a lender's status was not exit 0 \
+         (round, status), 87 the successor could not reap the vfork child, 88 \
+         the child's fault report was not `C`. Stdout: {} Stderr: {}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr),
+    );
+}
+
+/// #3860 review round 3, P0-1 (1): a forked lender's main thread execs while
+/// its worker is suspended in vfork. Two live tasks run on the old MM's
+/// lineage: the successor image and the vfork child, which then maps four
+/// fresh pages, faults sixteen untouched ones and reads every word back.
+/// Linux keeps the old MM for the child. A stock that quarantines the lent
+/// predecessor refuses those faults: rc 125, `owner grant physical table
+/// credit refused: StaleExecution`.
+#[test]
+fn mounted_static_x86_vfork_child_faults_its_forked_lenders_mm_after_the_lenders_exec() {
+    vfork_lender_execs_matches_native(&[], "vfork-lender-execs-fault", 3);
+}
+
+/// #3860 review round 3, P0-1 (2): 500 rounds of the same shape. Every
+/// round's old MM must return to the fork stock when its last holder, the
+/// vfork child, exits: the stock is finite, and a leaked MM per round ends
+/// the run at round 282 with the lender's `SIGSEGV` (exit 83).
+#[test]
+fn mounted_static_x86_forked_lender_execs_return_their_old_mm_for_500_rounds() {
+    vfork_lender_execs_matches_native(&[], "vfork-lender-execs-reuse", 500);
+}
+
+/// #3860 review round 3, P0-2: the vfork child exits between 0 and 3 ms
+/// after its start, in 50 us steps, while its lender's exec is in flight,
+/// so the loan ends before, during and after the exec's commit. The loan
+/// table decides the old MM's last holder once, after the adoption: the
+/// exec's caller or the child retires it, never both and never neither. A
+/// second check after the adoption is fatal 206 (`vfork_loan_mismatch`, rc
+/// 125) whenever the child left in between.
+#[test]
+fn mounted_static_x86_vfork_child_exit_races_its_lenders_exec() {
+    vfork_lender_execs_matches_native(&["-DRACE"], "vfork-lender-execs-race", 1500);
+}
+
+/// The same race with the child leaving by its own exec commit.
+#[test]
+fn mounted_static_x86_vfork_child_exec_races_its_lenders_exec() {
+    vfork_lender_execs_matches_native(&["-DRACE_EXEC"], "vfork-lender-execs-race-exec", 60);
+}
+
 /// #3759: `exit_group` beside four threads mid host-file `pread` into fresh
 /// maps (`-DREADERS -DEXIT_MID_READ`: the root sleeps 1.5 s, then calls
 /// `exit_group(42)` with no vfork). A reader whose copy faulted while a
@@ -6403,6 +6495,31 @@ fn run_mounted_binary_within(
     deadline: Duration,
     volumes: &[String],
 ) -> (std::process::Output, Option<std::path::PathBuf>) {
+    run_mounted_binary_within_on_cpus(
+        elf,
+        run_id,
+        json,
+        image_archive,
+        census_dir,
+        deadline,
+        volumes,
+        None,
+    )
+}
+
+/// [`run_mounted_binary_within`] on `cpus` exposed CPUs (the venue's
+/// default when `None`), with the same deadline capture.
+#[allow(clippy::too_many_arguments)]
+fn run_mounted_binary_within_on_cpus(
+    elf: &std::path::Path,
+    run_id: &str,
+    json: bool,
+    image_archive: &[u8],
+    census_dir: Option<&std::path::Path>,
+    deadline: Duration,
+    volumes: &[String],
+    cpus: Option<u32>,
+) -> (std::process::Output, Option<std::path::PathBuf>) {
     let dir = tempfile::tempdir().unwrap();
     let (mut command, scoped_run_id) = mounted_run_command(
         elf,
@@ -6413,6 +6530,9 @@ fn run_mounted_binary_within(
         volumes,
         dir.path(),
     );
+    if let Some(cpus) = cpus {
+        command.env("CARRICK_EXPOSED_CPUS", cpus.to_string());
+    }
     let cli = assert_cmd::cargo::cargo_bin("carrick");
     let mut child = command
         .spawn()

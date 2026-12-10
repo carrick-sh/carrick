@@ -1068,6 +1068,7 @@ pub trait NativeProcessService<'a, C: ProcessContext> {
         _identity: carrick_core_abi::service::ServiceIdentity,
         _receipt: carrick_core_abi::service::ExecAdoptionReceipt,
         _manifest: &carrick_core_abi::service::ExecSuccessorManifest,
+        _predecessor: carrick_el1_abi::ExecPredecessorCustody,
     ) -> Result<NativeExecSuccessor<Self::Mm, C>, NativeProcessError> {
         Err(NativeProcessError::Unsupported)
     }
@@ -11257,7 +11258,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// counts as a holder and this CPU still runs on the lender's MM (the
     /// carrier authenticates that context). Then the process gives up its
     /// hold and reads the table's verdict in one step under the graph lock
-    /// ([`vfork_loans::VforkLoans::depart`]): of any holders leaving at
+    /// ([`vfork_loans::VforkLoans::depart_on`]): of any holders leaving at
     /// once exactly one is last, and it retires the MM through the ordinary
     /// path. Every other holder only leaves the space.
     ///

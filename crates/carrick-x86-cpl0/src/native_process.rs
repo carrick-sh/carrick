@@ -1010,13 +1010,14 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         identity: carrick_core_abi::service::ServiceIdentity,
         receipt: carrick_core_abi::service::ExecAdoptionReceipt,
         manifest: &carrick_core_abi::service::ExecSuccessorManifest,
+        predecessor: carrick_el1_abi::ExecPredecessorCustody,
     ) -> Result<NativeExecSuccessor<Mm, ParkedContextWords>, NativeProcessError> {
         let mut build = ServiceExecBuild {
             predecessor: ReservationMm::new(self.task.mm.key.load(Ordering::Acquire))
                 .ok_or(NativeProcessError::Stale)?,
         };
         self.exec_successor()?
-            .adopt(identity, receipt, manifest, Some(&mut build))
+            .adopt(identity, receipt, manifest, predecessor, Some(&mut build))
     }
     fn cancel_exec_successor(
         &self,

@@ -184,6 +184,7 @@ where
         identity: ServiceIdentity,
         receipt: ExecAdoptionReceipt,
         manifest: &ExecSuccessorManifest,
+        predecessor: carrick_el1_abi::ExecPredecessorCustody,
         build: Option<&mut dyn X86SuccessorBuild>,
     ) -> Result<NativeExecSuccessor<Mm, ParkedContextWords>, NativeProcessError> {
         let adopted = adopt_closed_exec_successor(
@@ -191,6 +192,7 @@ where
             identity,
             receipt,
             manifest,
+            predecessor,
             &mut X86PrepareCross { build },
             |record| self.machine.cross_adopt(record),
         )?;
@@ -291,6 +293,8 @@ mod tests {
         El1MmHandle, EntryThreadGeneration, ReservationRange, SnapshotGeneration,
     };
     use carrick_el1_abi::NativeExecAdoption;
+    const REPLACE: carrick_el1_abi::ExecPredecessorCustody =
+        carrick_el1_abi::ExecPredecessorCustody::Replace;
     use carrick_el1_linux::mm_portal::test_support::{NoPin, Region};
     use carrick_guest_arch::{Asid, FrameGpa, UserVa};
     use carrick_sched_core::object_wait::OwnedObjectWakeEffects;
@@ -581,7 +585,9 @@ mod tests {
         let manifest = sealed(slot.root_generation());
         slot.prepare_adoption().unwrap();
 
-        let adopted = exec.adopt(identity(), receipt(), &manifest, None).unwrap();
+        let adopted = exec
+            .adopt(identity(), receipt(), &manifest, REPLACE, None)
+            .unwrap();
         slot.commit();
         assert_eq!(exec.machine.adopt_crossings.get(), 1);
         // Entry state is the sealed rip/rsp under the successor's cr3.
@@ -651,7 +657,9 @@ mod tests {
                     .unwrap();
             }
             let manifest = sealed(slot.root_generation());
-            let adopted = exec.adopt(identity(), receipt(), &manifest, None).unwrap();
+            let adopted = exec
+                .adopt(identity(), receipt(), &manifest, REPLACE, None)
+                .unwrap();
             let mapping = portal
                 .root_any(mm, 0)
                 .unwrap()
@@ -697,7 +705,7 @@ mod tests {
             slot.prepare_adoption().unwrap();
 
             assert!(matches!(
-                exec.adopt(identity(), receipt(), &manifest, None),
+                exec.adopt(identity(), receipt(), &manifest, REPLACE, None),
                 Err(NativeProcessError::Stale)
             ));
             // Refused before the consuming crossing: the receipt is unspent,
@@ -726,7 +734,7 @@ mod tests {
         let generation = slot.root_generation();
         let manifest = manifest(generation, Asid::x86_untagged(), generation, 1 << 47);
         assert!(matches!(
-            exec.adopt(identity(), receipt(), &manifest, None),
+            exec.adopt(identity(), receipt(), &manifest, REPLACE, None),
             Err(NativeProcessError::Stale)
         ));
         assert_eq!(exec.machine.adopt_crossings.get(), 0);
@@ -776,7 +784,7 @@ mod tests {
         let mut build = RecordedBuild::new(&exec.machine.adopt_crossings, Ok(ROOT));
 
         let adopted = exec
-            .adopt(identity(), receipt(), &manifest, Some(&mut build))
+            .adopt(identity(), receipt(), &manifest, REPLACE, Some(&mut build))
             .unwrap();
         slot.commit();
         assert_eq!(build.builds, 1);
@@ -798,7 +806,7 @@ mod tests {
         let mut busy =
             RecordedBuild::new(&exec.machine.adopt_crossings, Err(NativeProcessError::Busy));
         assert!(matches!(
-            exec.adopt(identity(), receipt(), &manifest, Some(&mut busy)),
+            exec.adopt(identity(), receipt(), &manifest, REPLACE, Some(&mut busy)),
             Err(NativeProcessError::Busy)
         ));
         assert_eq!(busy.builds, 1);
@@ -807,7 +815,7 @@ mod tests {
         fixture.predecessor_intact();
 
         let mut ready = RecordedBuild::new(&exec.machine.adopt_crossings, Ok(ROOT));
-        exec.adopt(identity(), receipt(), &manifest, Some(&mut ready))
+        exec.adopt(identity(), receipt(), &manifest, REPLACE, Some(&mut ready))
             .unwrap();
         slot.commit();
         assert_eq!(exec.machine.adopt_crossings.get(), 1);
@@ -825,7 +833,7 @@ mod tests {
         let mut build = RecordedBuild::new(&exec.machine.adopt_crossings, Ok(ROOT + 0x1000));
 
         assert!(matches!(
-            exec.adopt(identity(), receipt(), &manifest, Some(&mut build)),
+            exec.adopt(identity(), receipt(), &manifest, REPLACE, Some(&mut build)),
             Err(NativeProcessError::Stale)
         ));
         assert_eq!(build.builds, 1);
@@ -844,7 +852,7 @@ mod tests {
             .unwrap();
         let manifest = sealed(slot.root_generation());
         assert!(matches!(
-            exec.adopt(identity(), receipt(), &manifest, None),
+            exec.adopt(identity(), receipt(), &manifest, REPLACE, None),
             Err(NativeProcessError::Stale)
         ));
         assert_eq!(exec.machine.adopt_crossings.get(), 1);

@@ -2200,12 +2200,14 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
         identity: carrick_core_abi::service::ServiceIdentity,
         receipt: carrick_core_abi::service::ExecAdoptionReceipt,
         manifest: &carrick_core_abi::service::ExecSuccessorManifest,
+        predecessor: carrick_el1_abi::ExecPredecessorCustody,
     ) -> Result<NativeExecSuccessor<Self::Mm, Aarch64ParkedContext>, NativeProcessError> {
         let adopted = crate::exec_successor::adopt_closed_exec_successor(
             self.zone,
             identity,
             receipt,
             manifest,
+            predecessor,
             &mut Aarch64PrepareCross,
             |record| {
                 self.crossing

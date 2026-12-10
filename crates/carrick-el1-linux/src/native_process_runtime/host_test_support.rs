@@ -164,12 +164,18 @@ pub struct VforkVenueLog {
     pub returns: Vec<carrick_el1_abi::VforkBorrower>,
     pub retires: Vec<u64>,
     pub exec_predecessors: Vec<NativeExecPredecessor>,
+    /// The ring's custody decision each exec adoption carried.
+    pub exec_custodies: Vec<carrick_el1_abi::ExecPredecessorCustody>,
 }
 std::thread_local! {
     static VFORK_VENUE: std::cell::RefCell<VforkVenueLog> =
         std::cell::RefCell::new(VforkVenueLog::default());
     static VFORK_LOAN_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0x8000_0000_0000_0100) };
     static VFORK_REFUSE_RETURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs once inside the next exec adoption crossing, where another CPU's
+    /// borrower may leave: the graph lock is not held across it.
+    static EXEC_ADOPT_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 pub fn take_vfork_venue() -> VforkVenueLog {
     VFORK_VENUE.with(|log| core::mem::take(&mut *log.borrow_mut()))
@@ -540,7 +546,9 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         identity: carrick_core_abi::service::ServiceIdentity,
         receipt: carrick_core_abi::service::ExecAdoptionReceipt,
         manifest: &carrick_core_abi::service::ExecSuccessorManifest,
+        predecessor: carrick_el1_abi::ExecPredecessorCustody,
     ) -> Result<NativeExecSuccessor<Self::Mm, C>, NativeProcessError> {
+        VFORK_VENUE.with(|log| log.borrow_mut().exec_custodies.push(predecessor));
         let sealed = manifest
             .open(identity, receipt)
             .ok_or(NativeProcessError::Stale)?;
@@ -561,6 +569,9 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             .bind_initial_root(index, sealed.successor_mm.raw(), ttbr, ttbr)
         {
             return Err(NativeProcessError::Stale);
+        }
+        if let Some(probe) = EXEC_ADOPT_PROBE.with(|probe| probe.borrow_mut().take()) {
+            probe();
         }
         let words = <C as zerocopy::FromZeros>::new_zeroed().fork_child(address);
         Ok(NativeExecSuccessor {
@@ -6789,6 +6800,261 @@ fn vfork_release_at_exec_commit_for<
         fixture.runtime.graph.lock().vfork_loans.is_empty(),
         "the exec commit releases the vfork parent"
     );
+}
+
+/// What the borrower of a lender's MM does around the lender's exec.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LenderExecCase {
+    /// No loan holds the MM.
+    Unlent,
+    /// The borrower still holds the MM when the exec commits.
+    Held,
+    /// The borrower's exit gives up its hold inside the adoption crossing:
+    /// after the exec chose its carrier form, before its verdict.
+    LeavesDuringAdoption,
+}
+
+/// #3799, #3860 review round 3: an MM owner's exec leaves its predecessor
+/// by one decision of the loan table, after the adoption, through the
+/// production `begin_exec_service` and `resume_checkpoint` entries.
+///
+/// The adoption carries `Retain` exactly when a loan held the MM before it.
+/// A borrower still holding it at the commit inherits it: the exec only
+/// leaves the MM (`Borrowed`), marks it orphaned, and retires nothing. A
+/// borrower that left inside the adoption crossing made the caller the last
+/// holder: the caller leaves it as an owned predecessor and its settlement
+/// carries `PREDECESSOR_RETIRED`, with no orphan mark left for nobody. The run
+/// root's MM is never fork stock: no mark and no retirement in any case.
+#[cfg(test)]
+fn lender_exec_leaves_its_mm_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+    case: LenderExecCase,
+    root: bool,
+) {
+    use carrick_el1_abi::ExecPredecessorCustody::{Replace, Retain};
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let owner = fixture.runtime.graph.lock().root_key;
+    // Asymmetric high serials: a truncated key names neither task.
+    let borrower = TaskKey {
+        serial: TaskSerial::from_registry_allocation(
+            NonZeroU64::new(0x8000_0000_0000_0051).unwrap(),
+        ),
+        ..owner
+    };
+    let elsewhere = TaskKey {
+        serial: TaskSerial::from_registry_allocation(
+            NonZeroU64::new(0x8000_0000_0000_0061).unwrap(),
+        ),
+        ..owner
+    };
+    let old_mm = carrick_el1_abi::ReservationMm::new(fixture.address.mm.raw().get()).unwrap();
+    if case != LenderExecCase::Unlent {
+        fixture
+            .runtime
+            .graph
+            .lock()
+            .vfork_loans
+            .lend_on(owner, old_mm, borrower)
+            .expect("a fresh borrower");
+    }
+    let mut service = fixture.service();
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &(fixture.make_words)(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.begin_exec_service(
+                test_exec_payload(b"/bin/static"),
+                None,
+                NativeServiceCall::new(
+                    carrick_guest_arch::NativeOrdinal::new(221),
+                    &carrick_el1_abi::Counters::new()
+                )
+            ),
+            Ok(NativeResume::Left(None))
+        ));
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    let successor_mm =
+        publish_test_exec_reply(&fixture, fixture.control, fixture.slot, 73, 0x9c_0000);
+    let selected = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected, fixture.record.id);
+    // SAFETY: the prepared-service wake selected this exact record.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    let left = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    if case == LenderExecCase::LeavesDuringAdoption {
+        let (runtime, left) = (fixture.runtime.clone(), left.clone());
+        EXEC_ADOPT_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move || {
+                // The borrower's exit, on another CPU: the graph lock is
+                // free across the crossing, and the owner still holds.
+                assert_eq!(
+                    runtime
+                        .graph
+                        .lock()
+                        .vfork_loans
+                        .depart_on(borrower, old_mm, false),
+                    vfork_loans::ExitMm::Return
+                );
+                left.store(true, Ordering::Release);
+            }));
+        });
+    }
+    let _ = take_vfork_venue();
+    let _ = take_exec_settle_effects();
+    if !root {
+        // A forked process: its MM is fork stock.
+        fixture.runtime.graph.lock().root_key = elsewhere;
+    }
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    let resumed = entry.resume_checkpoint(|_| Ok(None));
+    let failure = entry.take_run_failure();
+    drop(entry);
+    fixture.runtime.graph.lock().root_key = owner;
+    assert!(matches!(resumed, Ok(NativeResume::NoPending)), "{case:?}");
+    assert!(failure.is_none(), "{case:?}");
+    assert_eq!(
+        fixture.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw(),
+        "the exec committed its successor"
+    );
+    assert_eq!(
+        left.load(Ordering::Acquire),
+        case == LenderExecCase::LeavesDuringAdoption,
+        "the adoption crossing ran the borrower's exit"
+    );
+    let venue = take_vfork_venue();
+    let effects = take_exec_settle_effects();
+    const COMPLETE: carrick_el1_abi::ExecCommitEffects =
+        carrick_el1_abi::ExecCommitEffects::COMPLETE;
+    if (case, root) != (LenderExecCase::LeavesDuringAdoption, false) {
+        assert_eq!(effects, [COMPLETE], "{case:?}: nothing retires a held MM");
+    }
+    let owned = [NativeExecPredecessor::Owned(fixture.address)];
+    let borrowed = [NativeExecPredecessor::Borrowed(fixture.address)];
+    let graph = fixture.runtime.graph.lock();
+    let orphaned = graph.vfork_loans.is_orphaned_on(owner, old_mm);
+    match (case, root) {
+        (LenderExecCase::Unlent, _) => {
+            assert_eq!(venue.exec_custodies, [Replace]);
+            assert_eq!(venue.exec_predecessors, owned);
+            assert!(!orphaned);
+        }
+        (LenderExecCase::Held, _) => {
+            assert_eq!(venue.exec_custodies, [Retain]);
+            assert_eq!(venue.exec_predecessors, borrowed);
+            assert_eq!(orphaned, !root, "only fork stock is left to inherit");
+        }
+        (LenderExecCase::LeavesDuringAdoption, false) => {
+            assert_eq!(venue.exec_custodies, [Retain]);
+            assert_eq!(venue.exec_predecessors, owned);
+            assert_eq!(
+                effects,
+                [COMPLETE.with(carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED)],
+                "the last holder's settlement returns the retained MM's stock"
+            );
+            assert!(!orphaned, "no mark is left with nobody to inherit it");
+        }
+        (LenderExecCase::LeavesDuringAdoption, true) => {
+            assert_eq!(venue.exec_custodies, [Retain]);
+            assert_eq!(venue.exec_predecessors, borrowed);
+            assert!(!orphaned);
+        }
+    }
+    assert_eq!(venue.retires, [0u64; 0], "the exit path retired nothing");
+    drop(graph);
+    if case == LenderExecCase::Held {
+        // The borrower, now the last holder, leaves: it inherits fork
+        // stock and only returns from the root's MM.
+        assert_eq!(
+            fixture
+                .runtime
+                .graph
+                .lock()
+                .vfork_loans
+                .depart_on(borrower, old_mm, false),
+            if root {
+                vfork_loans::ExitMm::Return
+            } else {
+                vfork_loans::ExitMm::Inherit
+            }
+        );
+    }
+    if case != LenderExecCase::Unlent {
+        // The departed loan's end is still to be published.
+        let mut graph = fixture.runtime.graph.lock();
+        assert!(
+            graph
+                .vfork_loans
+                .end(borrower, vfork_loans::LoanEnd::Return)
+                .is_some()
+        );
+        assert!(!graph.vfork_loans.is_orphaned_on(owner, old_mm));
+        assert!(graph.vfork_loans.is_empty());
+    }
+}
+
+#[cfg(test)]
+const LENDER_EXEC_CASES: [(LenderExecCase, bool); 6] = [
+    (LenderExecCase::Unlent, false),
+    (LenderExecCase::Held, false),
+    (LenderExecCase::LeavesDuringAdoption, false),
+    (LenderExecCase::Unlent, true),
+    (LenderExecCase::Held, true),
+    (LenderExecCase::LeavesDuringAdoption, true),
+];
+
+#[cfg(test)]
+#[test]
+fn a_lender_exec_leaves_its_mm_to_its_last_holder_x86() {
+    for (case, root) in LENDER_EXEC_CASES {
+        lender_exec_leaves_its_mm_for::<ParkedContextWords, carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+            words, case, root,
+        );
+    }
+}
+
+/// The ARM half of [`a_lender_exec_leaves_its_mm_to_its_last_holder_x86`].
+#[cfg(test)]
+#[test]
+fn a_lender_exec_leaves_its_mm_to_its_last_holder_arm() {
+    for (case, root) in LENDER_EXEC_CASES {
+        lender_exec_leaves_its_mm_for::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words, case, root);
+    }
 }
 
 #[cfg(test)]

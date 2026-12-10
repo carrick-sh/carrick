@@ -243,6 +243,7 @@ pub fn adopt_closed_exec_successor<C: ProcessContext>(
     identity: ServiceIdentity,
     receipt: ExecAdoptionReceipt,
     manifest: &ExecSuccessorManifest,
+    predecessor: carrick_el1_abi::ExecPredecessorCustody,
     prepare: &mut impl PrepareCross,
     cross: impl FnOnce(u64) -> Result<(), NativeProcessError>,
 ) -> Result<AdoptedSuccessor, NativeProcessError> {
@@ -255,8 +256,9 @@ pub fn adopt_closed_exec_successor<C: ProcessContext>(
         .ok_or(NativeProcessError::Stale)?;
     let expected = prepare.prepare_cross(&successor)?;
     let manifest_address = KernelVa::new(core::ptr::from_ref(manifest).addr() as u64);
-    let mut adoption = carrick_el1_abi::NativeExecAdoption::new(receipt, manifest_address)
-        .ok_or(NativeProcessError::Invalid)?;
+    let mut adoption =
+        carrick_el1_abi::NativeExecAdoption::new(receipt, manifest_address, predecessor)
+            .ok_or(NativeProcessError::Invalid)?;
     let crossed = cross(&raw mut adoption as *mut _ as u64);
     let accepted = adoption.take(receipt, manifest_address);
     if crossed.is_err() || accepted != Some(Ok(())) {

@@ -833,3 +833,15 @@ test = "carrick_hal::posix_timer::tests::create_with_target_carries_target_tid"
 reason = "#3833 (PR #3887): merged with the clock-domain witness when the free `create_*` functions became `PosixTimerTable` methods."
 replaced_by = "carrick_hal::posix_timer::tests::create_carries_target_tid_and_clock_domain"
 pr = 3887
+
+[[retired]]
+test = "carrick_hal::fork_stock::lifecycle_loan::tests::an_exec_cannot_replace_a_lent_child_mm"
+reason = "#3799 (PR #3860): Linux lets a sibling of a vfork lender exec, so the refusal this test pinned is gone. The renamed test witnesses the retained form (the old MM stays live and unquarantined for its borrower, then returns to the stock) and keeps the refusal as its negative half: a replacing form for an MM the stock still lends is refused unchanged."
+replaced_by = "carrick_hal::fork_stock::lifecycle_loan::tests::a_lent_child_lender_execs_without_reclaiming_its_old_mm"
+pr = 3860
+
+[[retired]]
+test = "carrick_hal::fork_stock::lifecycle_loan::tests::an_exec_cannot_replace_a_lent_root_mm"
+reason = "#3799 (PR #3860): the run-root half of the same change. The renamed test witnesses the retained root form and keeps the refusal of a replacing form for a lent root, the stock unchanged."
+replaced_by = "carrick_hal::fork_stock::lifecycle_loan::tests::a_lent_root_lender_execs_without_reclaiming_its_old_mm"
+pr = 3860

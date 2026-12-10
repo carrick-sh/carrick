@@ -1240,10 +1240,12 @@ impl ExecPredecessorCustody {
     /// Spend a borrowed exec's settlement once. True only for the exact
     /// adoption, lender and successor a borrowed commit recorded; anything
     /// else leaves the rows unchanged.
-    pub(in crate::cpl0_boot) fn settle_borrowed(&mut self, settled: SettledExec) -> bool {
+    pub(in crate::cpl0_boot) fn settle_borrowed(
+        &mut self,
+        settled: SettledExec,
+    ) -> Option<carrick_hal::fork_stock::BorrowedExecCommit<()>> {
         self.borrowed
             .settle(&settled.receipt, settled.predecessor, settled.successor)
-            .is_some()
     }
 
     pub(in crate::cpl0_boot) fn adopt(
@@ -1689,7 +1691,12 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let request = record
             .claim()
             .ok_or_else(|| fail("native exec adoption record"))?;
-        if self.adopt_prepared(execution, request.receipt(), request.manifest())? {
+        if self.adopt_prepared(
+            execution,
+            request.receipt(),
+            request.manifest(),
+            request.predecessor(),
+        )? {
             request.accept();
         } else {
             request.refuse();
@@ -1717,6 +1724,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         execution: GrantExecution,
         receipt: ExecAdoptionReceipt,
         manifest_address: carrick_guest_arch::KernelVa,
+        custody: carrick_el1_abi::ExecPredecessorCustody,
     ) -> Result<bool, TrapError> {
         use carrick_el1::isa::x86_exec_build::read_exec_build_results;
         let Some((claim, preparation)) = self.exec_owner.sealed(receipt) else {
@@ -1843,12 +1851,15 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             (Some((id, borrower)), _) => {
                 carrick_hal::fork_stock::ExecPredecessorForm::Borrowed(id, borrower)
             }
+            // An owned predecessor leaves as the ring's loan table decided
+            // (#3799): replaced, or retained for its vfork borrowers. The
+            // stock applies that decision and never derives it.
             (None, ServiceOrigin::Initial)
                 if self.fork_stock.child_owner(predecessor).is_none() =>
             {
-                carrick_hal::fork_stock::ExecPredecessorForm::Root
+                carrick_hal::fork_stock::ExecPredecessorForm::owned(false, custody)
             }
-            _ => carrick_hal::fork_stock::ExecPredecessorForm::Child,
+            _ => carrick_hal::fork_stock::ExecPredecessorForm::owned(true, custody),
         };
         let committed = self
             .fork_stock
@@ -2070,7 +2081,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             Ok(ExecSettlement::Child(settlement)) => {
                 // A borrowed commit owes no predecessor release: its
                 // settlement only retires the adoption row.
-                borrowed = self.exec_predecessors.settle_borrowed(settlement);
+                borrowed = self.settle_borrowed_exec(settlement, effects)?;
                 if !borrowed && !self.exec_predecessors.permit_release(settlement) {
                     return Err(fail("exec settlement without its predecessor custody"));
                 }
@@ -2078,7 +2089,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             }
             Ok(ExecSettlement::Root(settlement)) => {
                 let settled = settlement.settled();
-                borrowed = self.exec_predecessors.settle_borrowed(settled);
+                borrowed = self.settle_borrowed_exec(settled, effects)?;
                 if !borrowed && !self.exec_predecessors.permit_release(settled) {
                     return Err(fail("exec settlement without its predecessor custody"));
                 }
@@ -2159,6 +2170,25 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             return Ok(NativeExecCrossing::RootSettled(Box::new(root)));
         }
         Ok(NativeExecCrossing::Settled)
+    }
+
+    /// Spend a borrowed exec's settlement row, if `settled` names one, and
+    /// apply the ring's verdict for its predecessor through the fork stock
+    /// (#3799): a retained stock child whose last holder was the exec's
+    /// caller is quarantined for the next drain. False: no borrowed commit
+    /// was adopted under this settlement.
+    fn settle_borrowed_exec(
+        &mut self,
+        settled: SettledExec,
+        effects: carrick_el1_abi::ExecCommitEffects,
+    ) -> Result<bool, TrapError> {
+        let Some(commit) = self.exec_predecessors.settle_borrowed(settled) else {
+            return Ok(false);
+        };
+        self.fork_stock
+            .settle_borrowed_exec(commit, effects)
+            .map_err(|error| fail(format!("borrowed exec settlement: {error:?}")))?;
+        Ok(true)
     }
 
     /// Release every post-settlement exec predecessor no slot still runs: its
