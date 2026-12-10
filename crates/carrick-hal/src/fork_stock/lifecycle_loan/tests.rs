@@ -436,15 +436,14 @@ fn a_lent_child_lender_execs_without_reclaiming_its_old_mm() {
     let owner = stock.child_owner(mm(LENDER_MM));
     let exec = |stock: &mut ForkStock<UntaggedRoots>| {
         stock
-            .replace_for_exec_with_tables(
-                ExecPredecessorForm::Child,
+            .replace_child_for_exec_with_tag(
                 lender,
                 admitted(0x5_0000_0501),
                 page(0xb0_0000),
                 (),
-                Vec::new(),
+                (),
             )
-            .map(|_| ())
+            .map(|commit| assert!(matches!(commit, ExecCommit::Borrowed(_))))
             .map_err(|(error, ())| error)
     };
     exec(&mut stock).unwrap();
@@ -464,15 +463,14 @@ fn a_lent_root_lender_execs_without_reclaiming_its_old_mm() {
     let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     let exec = |stock: &mut ForkStock<UntaggedRoots>| {
         stock
-            .replace_for_exec_with_tables(
-                ExecPredecessorForm::Root,
+            .replace_root_for_exec_with_tag(
                 parent(),
                 admitted(0x5_0000_0601),
                 page(0xc0_0000),
                 (),
-                Vec::new(),
+                (),
             )
-            .map(|_| ())
+            .map(|commit| assert!(matches!(commit, ExecCommit::Borrowed(_))))
             .map_err(|(error, ())| error)
     };
     exec(&mut stock).unwrap();
