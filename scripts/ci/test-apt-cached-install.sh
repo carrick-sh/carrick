@@ -13,6 +13,10 @@ cat > "$scratch/bash-env" <<'BASH_ENV'
 source() {
     [[ $1 == /etc/os-release ]] || return 1
     builtin source "$scratch/ubuntu-release"
+    case $mode in
+        non-ubuntu) ID=debian ;;
+        invalid-codename) VERSION_CODENAME='bad suite' ;;
+    esac
 }
 BASH_ENV
 cat > "$scratch/bin/mock" <<'MOCK'
@@ -39,6 +43,7 @@ case ${0##*/} in
             update) ;;
             install)
                 if [[ $mode == missing || $mode == unavailable ||
+                      $mode == non-ubuntu || $mode == invalid-codename ||
                       ( $mode == recover* && ! -f $state/ubuntu.sources ) ]]; then
                     echo 'E: Unable to locate package llvm' >&2
                     exit 100
@@ -59,7 +64,9 @@ case ${0##*/} in
             [[ $2 == -- ]] || exit 99
             package=${3%%:*}
             echo "candidate $package" >> "$state/calls"
-            if [[ $package == llvm && ( $mode == missing || $mode == unavailable ) ]]; then
+            if [[ $package == llvm &&
+                  ( $mode == missing || $mode == unavailable ||
+                    $mode == non-ubuntu || $mode == invalid-codename ) ]]; then
                 printf 'llvm:\n  Installed: (none)\n  Candidate: (none)\n'
             elif [[ $package == llvm && $mode == recover* && ! -f $state/ubuntu.sources ]]; then
                 # apt-cache policy emits nothing for an unknown package.
@@ -120,7 +127,7 @@ check() {
             grep -Fxq 'Components: main restricted universe multiverse' "$state/ubuntu.sources"
             grep -Fxq 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$state/ubuntu.sources"
             ;;
-        missing|unavailable)
+        missing|unavailable|non-ubuntu|invalid-codename)
             grep -Fq 'no install candidate for llvm' "$state/output"
             [[ ! -e $state/cache/complete ]]
             ;;
@@ -134,5 +141,7 @@ check recover 0 "$recovery"$'\ninstall\ndpkg'
 check recover-arm64 0 "$recovery"$'\ninstall\ndpkg'
 check unavailable 1 "$recovery"
 check missing 1 $'update\ncandidate clang\ncandidate llvm\narchive'
+check non-ubuntu 1 $'update\ncandidate clang\ncandidate llvm'
+check invalid-codename 1 $'update\ncandidate clang\ncandidate llvm'
 check online 0 $'update\ncandidate clang\ncandidate llvm\ninstall\ndpkg'
 check offline 0 dpkg
