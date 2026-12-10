@@ -118,3 +118,4 @@ metric = "kernel_redispatches"
 value = 0
 layers = ["vm-free"]
 rationale = "The original owned parent wait resumes once, retirement is accepted once, duplicate/stale requests are refused, and one host wake consumes the original park. No semantic retry or polling is admitted."
+# #3862 changes only terminal lifecycle retirement; native-child terminal semantics and bindings are unchanged.

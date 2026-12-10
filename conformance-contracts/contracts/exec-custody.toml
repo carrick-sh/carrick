@@ -102,3 +102,4 @@ embed = [
 [bindings.unresolved]
 embed_structural = "Ring file/mapping services, nonleader replacement, CLOEXEC authority binding, and exact old-MM completion rejection remain #785 work. No signed ring exec witness is claimed."
 docker = "No new Linux semantics in this guard extraction. The complete exec transaction still requires native arm64 errno and replacement differential witnesses."
+# #3862 changes only terminal lifecycle retirement; exec custody semantics and existing bindings are unchanged.

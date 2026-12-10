@@ -189,3 +189,4 @@ metric = "host_backend_calls"
 value = 1
 layers = ["vm-free"]
 rationale = "Setup and wait request no crossing or stock; the last-thread exit crosses the root terminal boundary exactly once."
+# #3862 changes only terminal lifecycle retirement; ARM admission semantics and existing bindings are unchanged.
