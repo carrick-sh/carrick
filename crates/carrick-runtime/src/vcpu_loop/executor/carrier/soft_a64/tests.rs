@@ -575,7 +575,9 @@ fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelConte
             state: state.clone(),
             max_loaded_exits: 4096,
             max_idle_exits: 4096,
+            #[cfg(feature = "carrier-pool-test-control")]
             loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
             injected_death: None,
         },
         |state, _generation| SoftA64TaskBinding::new(&context, state),
