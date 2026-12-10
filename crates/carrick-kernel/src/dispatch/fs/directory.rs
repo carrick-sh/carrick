@@ -508,7 +508,10 @@ impl<'a> FsView<'a> {
     /// the size is whatever the guest has written so far.
     fn materialize_anon_fd_to(&self, fd: i32, target: &str) -> Option<Result<(), LinuxErrno>> {
         enum Source {
-            Host(HostFdRef),
+            Host {
+                fd: HostFdRef,
+                description: Arc<crate::kernel::FileDescription>,
+            },
             Memory(FileContents),
         }
 
@@ -517,9 +520,13 @@ impl<'a> FsView<'a> {
         let (source, mode) = match &*desc {
             OpenDescription::HostFile {
                 host_fd, metadata, ..
-            } if is_anon_overlay_path(&metadata.path.to_string_lossy()) => {
-                (Source::Host(host_fd.clone()), metadata.mode & 0o7777)
-            }
+            } if is_anon_overlay_path(&metadata.path.to_string_lossy()) => (
+                Source::Host {
+                    fd: host_fd.clone(),
+                    description: Arc::clone(&open_file.description),
+                },
+                metadata.mode & 0o7777,
+            ),
             OpenDescription::File {
                 path,
                 contents,
@@ -554,7 +561,7 @@ impl<'a> FsView<'a> {
                     return Err(LINUX_EEXIST);
                 }
                 let size = match &source {
-                    Source::Host(fd) => {
+                    Source::Host { fd, .. } => {
                         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
                         unsafe { libc::fstat(fd.raw(), &mut stat) }.host_syscall_errno()?;
                         u64::try_from(stat.st_size).map_err(|_| carrick_abi::LINUX_EOVERFLOW)?
@@ -568,80 +575,115 @@ impl<'a> FsView<'a> {
                     const CHUNK_BYTES: usize = 64 * 1024;
                     let mut scratch = vec![0; size.min(CHUNK_BYTES)];
                     let mut offset = 0;
-                    while offset < size {
-                        // Host anonymous files retain sparse extents. Seek to
-                        // populated data instead of walking a huge ftruncate'd
-                        // hole one 64 KiB read at a time.
-                        let extent_end = match &source {
-                            Source::Host(fd) => {
-                                let data = loop {
-                                    let next = carrick_portable::lseek_sparse(
-                                        fd.raw(),
-                                        offset as libc::off_t,
-                                        carrick_portable::SparseSeek::Data,
-                                    );
-                                    match next.host_syscall_errno() {
-                                        Ok(next) => break Some(next as usize),
-                                        Err(errno) if errno == LINUX_EINTR => continue,
-                                        Err(errno) if errno == carrick_abi::LINUX_ENXIO => {
-                                            break None;
+                    let offset_lock = match &source {
+                        Source::Host { description, .. } => Some(
+                            crate::kernel::FileDescription::write_for_io(description)
+                                .ok_or(LINUX_EBADF)?,
+                        ),
+                        Source::Memory(_) => None,
+                    };
+                    let seek = |fd: &HostFdRef, offset, whence| loop {
+                        let next = unsafe { libc::lseek(fd.raw(), offset, whence) };
+                        match next.host_syscall_errno() {
+                            Ok(next) => break Ok(next),
+                            Err(errno) if errno == LINUX_EINTR => continue,
+                            Err(errno) => break Err(errno),
+                        }
+                    };
+                    let saved_offset = match &source {
+                        Source::Host { fd, .. } => Some(seek(fd, 0, libc::SEEK_CUR)?),
+                        Source::Memory(_) => None,
+                    };
+                    let copy_result = (|| {
+                        while offset < size {
+                            // Host anonymous files retain sparse extents. Seek to
+                            // populated data instead of walking a huge ftruncate'd
+                            // hole one 64 KiB read at a time.
+                            let extent_end = match &source {
+                                Source::Host { fd, .. } => {
+                                    let data = loop {
+                                        let next = carrick_portable::lseek_sparse(
+                                            fd.raw(),
+                                            offset as libc::off_t,
+                                            carrick_portable::SparseSeek::Data,
+                                        );
+                                        match next.host_syscall_errno() {
+                                            Ok(next) => break Some(next as usize),
+                                            Err(errno) if errno == LINUX_EINTR => continue,
+                                            Err(errno) if errno == carrick_abi::LINUX_ENXIO => {
+                                                break None;
+                                            }
+                                            Err(errno) => return Err(errno),
                                         }
-                                        Err(errno) => return Err(errno),
+                                    };
+                                    let Some(data) = data else { break };
+                                    offset = data;
+                                    loop {
+                                        let next = carrick_portable::lseek_sparse(
+                                            fd.raw(),
+                                            offset as libc::off_t,
+                                            carrick_portable::SparseSeek::Hole,
+                                        );
+                                        match next.host_syscall_errno() {
+                                            Ok(next) => break (next as usize).min(size),
+                                            Err(errno) if errno == LINUX_EINTR => continue,
+                                            Err(errno) => return Err(errno),
+                                        }
                                     }
-                                };
-                                let Some(data) = data else { break };
-                                offset = data;
-                                loop {
-                                    let next = carrick_portable::lseek_sparse(
-                                        fd.raw(),
-                                        offset as libc::off_t,
-                                        carrick_portable::SparseSeek::Hole,
-                                    );
-                                    match next.host_syscall_errno() {
-                                        Ok(next) => break (next as usize).min(size),
+                                }
+                                // In-memory anonymous files are already capped by
+                                // MAX_IN_MEMORY_FILE_SIZE and do not retain sparse
+                                // extent metadata.
+                                Source::Memory(_) => size,
+                            };
+                            if offset >= extent_end {
+                                break;
+                            }
+                            let count = scratch.len().min(extent_end - offset);
+                            let bytes = &mut scratch[..count];
+                            let read = match &source {
+                                Source::Host { fd, .. } => loop {
+                                    let read = unsafe {
+                                        libc::pread(
+                                            fd.raw(),
+                                            bytes.as_mut_ptr().cast(),
+                                            bytes.len(),
+                                            offset as libc::off_t,
+                                        )
+                                    };
+                                    match read.host_syscall_errno() {
+                                        Ok(read) => break read as usize,
                                         Err(errno) if errno == LINUX_EINTR => continue,
                                         Err(errno) => return Err(errno),
                                     }
+                                },
+                                Source::Memory(contents) => {
+                                    contents.read_at(offset as u64, bytes)?
                                 }
+                            };
+                            if read == 0 {
+                                break;
                             }
-                            // In-memory anonymous files are already capped by
-                            // MAX_IN_MEMORY_FILE_SIZE and do not retain sparse
-                            // extent metadata.
-                            Source::Memory(_) => size,
-                        };
-                        if offset >= extent_end {
-                            break;
+                            if bytes[..read].iter().any(|byte| *byte != 0) {
+                                backend
+                                    .write_file_range(&temp, offset, &bytes[..read], offset + read)
+                                    .map_err(map_error)?;
+                            }
+                            offset += read;
                         }
-                        let count = scratch.len().min(extent_end - offset);
-                        let bytes = &mut scratch[..count];
-                        let read = match &source {
-                            Source::Host(fd) => loop {
-                                let read = unsafe {
-                                    libc::pread(
-                                        fd.raw(),
-                                        bytes.as_mut_ptr().cast(),
-                                        bytes.len(),
-                                        offset as libc::off_t,
-                                    )
-                                };
-                                match read.host_syscall_errno() {
-                                    Ok(read) => break read as usize,
-                                    Err(errno) if errno == LINUX_EINTR => continue,
-                                    Err(errno) => return Err(errno),
-                                }
-                            },
-                            Source::Memory(contents) => contents.read_at(offset as u64, bytes)?,
-                        };
-                        if read == 0 {
-                            break;
+                        Ok(())
+                    })();
+                    let restore_result = match (&source, saved_offset) {
+                        (Source::Host { fd, .. }, Some(saved)) => {
+                            seek(fd, saved, libc::SEEK_SET).map(|_| ())
                         }
-                        if bytes[..read].iter().any(|byte| *byte != 0) {
-                            backend
-                                .write_file_range(&temp, offset, &bytes[..read], offset + read)
-                                .map_err(map_error)?;
-                        }
-                        offset += read;
+                        _ => Ok(()),
+                    };
+                    drop(offset_lock);
+                    if let Err(errno) = restore_result {
+                        return Err(errno);
                     }
+                    copy_result?;
                     // Extend across a trailing hole without creating data blocks.
                     backend
                         .write_file_range(&temp, 0, &[], size)
