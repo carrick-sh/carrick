@@ -700,6 +700,9 @@ fn soft_a64_native_root_reports_its_death_signal() {
 
     let elf = program_elf(
         &[
+            0xd280_0000, // movz x0, #0 (no clear_child_tid pointer)
+            0xd280_0c08, // movz x8, #96 (set_tid_address, admit the root)
+            0xd400_0001, // svc #0
             0xd280_1588, // movz x8, #172 (getpid)
             0xd400_0001, // svc #0
             0xd280_0121, // movz x1, #9 (SIGKILL)
