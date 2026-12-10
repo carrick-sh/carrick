@@ -1870,6 +1870,10 @@ mod overlay_dispatch_tests {
     fn linkat_tmpfile_keeps_trailing_holes_and_bytes() {
         use std::os::unix::fs::MetadataExt;
 
+        const LOGICAL_SIZE: usize = 2 * 1024 * 1024;
+        const PAYLOAD_OFFSET: usize = 1024 * 1024 + 3;
+        const HOST_STAGING_BUDGET: u64 = 1024 * 1024;
+
         let scratch = tempfile::tempdir().unwrap();
         let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
         let mut h = Harness::new();
@@ -1887,29 +1891,43 @@ mod overlay_dispatch_tests {
             ],
         )) as u64;
         let payload = h.put_bytes(b"not zero");
-        assert_eq!(returned(h.call(68, [fd, payload, 8, 131_075, 0, 0])), 8);
-        assert_eq!(returned(h.call(46, [fd, 262_144, 0, 0, 0, 0])), 0);
+        assert_eq!(
+            returned(h.call(68, [fd, payload, 8, PAYLOAD_OFFSET as u64, 0, 0])),
+            8
+        );
+        assert_eq!(
+            returned(h.call(46, [fd, LOGICAL_SIZE as u64, 0, 0, 0, 0])),
+            0
+        );
         let empty = h.put_str("");
         let target = h.put_str("/linked");
-        assert_eq!(
-            returned(h.call(
+        let (outcome, allocations) = crate::dispatch::allocation_meter::measure_stats(|| {
+            h.call(
                 37,
-                [fd, empty, LINUX_AT_FDCWD, target, LINUX_AT_EMPTY_PATH, 0,]
-            )),
+                [fd, empty, LINUX_AT_FDCWD, target, LINUX_AT_EMPTY_PATH, 0],
+            )
+        });
+        assert_eq!(
+            returned(outcome),
             0
+        );
+        assert!(
+            allocations.bytes <= HOST_STAGING_BUDGET,
+            "linkat staging allocated {} bytes for a {LOGICAL_SIZE}-byte sparse file",
+            allocations.bytes
         );
 
         let path = scratch.path().join("linked");
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(bytes.len(), 262_144);
-        assert_eq!(&bytes[131_075..131_083], b"not zero");
+        assert_eq!(bytes.len(), LOGICAL_SIZE);
+        assert_eq!(&bytes[PAYLOAD_OFFSET..PAYLOAD_OFFSET + 8], b"not zero");
         assert!(
-            bytes[..131_075]
+            bytes[..PAYLOAD_OFFSET]
                 .iter()
-                .chain(&bytes[131_083..])
+                .chain(&bytes[PAYLOAD_OFFSET + 8..])
                 .all(|byte| *byte == 0)
         );
-        assert!(path.metadata().unwrap().blocks() * 512 < 262_144);
+        assert!(path.metadata().unwrap().blocks() * 512 < LOGICAL_SIZE as u64);
     }
 
     #[test]

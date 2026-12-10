@@ -5,7 +5,7 @@ guest_surfaces = ["syscall:read", "syscall:pread64", "syscall:io_uring_enter", "
 semantic_authority = ["man 2 read", "man 2 readv", "man 2 recvmsg", "man 2 linkat", "ELF gABI PT_LOAD"]
 fixture = "unit:bounded-guest-staging"
 scale_points = [1]
-rationale = "Track logical transfer and mapping lengths independently of host staging. Read and pread stream repeatable sources, io_uring bounds its per-SQE workspace, and O_TMPFILE materialization streams into a staged overlay entry. The ELF loader keeps the full mapping interval and prepares an initialized payload without copying the trailing zero-filled extent. VM-free tests can assert retained payload sizes directly."
+rationale = "Track logical transfer and mapping lengths independently of host staging. Read and pread stream repeatable sources, io_uring bounds its per-SQE workspace, and O_TMPFILE materialization streams into a staged overlay entry under a directly metered host-allocation ceiling. The ELF loader keeps the full mapping interval and prepares an initialized payload without copying the trailing zero-filled extent. VM-free tests can assert retained payload sizes directly."
 structural_budgets = []
 
 [bindings]
