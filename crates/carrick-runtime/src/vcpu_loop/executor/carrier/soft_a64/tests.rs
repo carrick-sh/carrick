@@ -689,3 +689,38 @@ fn soft_a64_root_sleep_parks_and_resumes_through_the_shared_executor() {
         "the root exited before its 3 ms sleep elapsed: the sleep never parked"
     );
 }
+
+/// The guest sends itself SIGKILL using the native signal owner. A normal
+/// exit with the same shell status (137) must be distinguishable.
+#[test]
+fn soft_a64_native_root_reports_its_death_signal() {
+    use super::super::forward::{GuestDeathSignal, GuestTerminal};
+    use carrick_abi::LINUX_SIGKILL;
+    use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
+
+    let elf = program_elf(
+        &[
+            0xd280_1588, // movz x8, #172 (getpid)
+            0xd400_0001, // svc #0
+            0xd280_0121, // movz x1, #9 (SIGKILL)
+            0xd280_1028, // movz x8, #129 (kill)
+            0xd400_0001, // svc #0
+            0xd280_1120, // movz x0, #137 (fall-through exit)
+            0xd280_0bc8, // movz x8, #94 (exit_group)
+            0xd400_0001, // svc #0
+            0x1400_0000, // b .
+        ],
+        &[],
+    );
+    let mut config = SoftSingleProcessConfig::new(&elf, "/self-sigkill");
+    config.max_syscalls = 128;
+    let (run, _, terminal) =
+        super::run_soft_a64_root_with_terminal(&config).expect("run self-killing soft A64 root");
+    assert_eq!(
+        terminal,
+        GuestTerminal::Signaled(GuestDeathSignal::from_linux(LINUX_SIGKILL).expect("SIGKILL")),
+        "the in-ring signal death must reach the pool completion"
+    );
+    assert_eq!(run.exit_code, 137);
+    assert_eq!(run.reply_census.kernel_dispatched, 0, "kill stays in EL1");
+}

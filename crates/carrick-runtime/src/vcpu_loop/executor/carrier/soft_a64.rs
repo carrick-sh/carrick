@@ -1177,6 +1177,13 @@ impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64Tas
 pub fn run_soft_a64_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
 ) -> Result<(SoftProcessRun<HostBlockRunner>, u64), String> {
+    let (run, entries, _) = run_soft_a64_root_with_terminal(config)?;
+    Ok((run, entries))
+}
+
+fn run_soft_a64_root_with_terminal(
+    config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+) -> Result<(SoftProcessRun<HostBlockRunner>, u64, GuestTerminal), String> {
     use carrick_softcpu_aarch64_host::{
         SoftHostSignalScope, SoftRootParts, SoftRootTaskState, boot_soft_root,
         finish_single_process_summary,
@@ -1361,7 +1368,7 @@ pub fn run_soft_a64_root(
             GuestTerminal::Signaled(signal) => signal.shell_status(),
         };
         let census = report.reply_census;
-        Ok(finish_single_process_summary(
+        let summary = finish_single_process_summary(
             engine,
             &mut dispatcher,
             &kernel,
@@ -1371,13 +1378,14 @@ pub fn run_soft_a64_root(
             census.total(),
             census,
             report.terminating_fault,
-        ))
+        );
+        Ok((summary, terminal))
     });
     // The root's executor leaves its slot, and its space retires, before
     // the kernel graph does.
     let closed = zone.map_or(Ok(()), |mut zone| zone.close());
     drop(root);
-    let summary = summary?;
+    let (summary, terminal) = summary?;
     closed?;
     let dispatcher = Arc::try_unwrap(dispatcher)
         .map_err(|_| "the soft A64 dispatcher outlived its pool".to_owned())?
@@ -1406,6 +1414,7 @@ pub fn run_soft_a64_root(
             engine,
         },
         executor_entries,
+        terminal,
     ))
 }
 
