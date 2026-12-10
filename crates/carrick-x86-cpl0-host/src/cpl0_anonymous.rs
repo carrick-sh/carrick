@@ -300,14 +300,6 @@ impl PendingPrepare {
     }
 }
 
-/// A CPU lane's grant that an exclusion settled ahead of its member's own
-/// settlement crossing (#3153): the execution and window that crossing
-/// names.
-pub(super) struct SettledLaneGrant {
-    execution: GrantExecution,
-    window: PortalGrantWindow,
-}
-
 /// One copy-on-write replacement grant the carrier published in an MM's pool
 /// and has not settled. The grant is the MM's: any member holding the MM's
 /// editor may claim it, for any of the MM's copy-on-write pages, from either
@@ -3112,10 +3104,6 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             }
             return self.service_return_settlement(lease, execution);
         }
-        // The grant an earlier exclusion settled for this CPU (#3153): only
-        // this CPU's very next crossing, its member's own settlement of that
-        // grant, may collect it.
-        let settled_early = self.anonymous_settled[index].take();
         if let Some(pending) = self.anonymous_pending[index].take() {
             use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome;
             let reply = self
@@ -3190,16 +3178,11 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             {
                 (true, generation, window)
             } else {
-                // An exclusion of this MM already settled this CPU's applied
-                // grant in edit order: the member's settlement crossing of
-                // that grant collects the verdict and takes no exclusion.
-                if settled_early.is_some_and(|settled| {
-                    settled.execution.matches(execution) && settled.window.range.contains(far)
-                }) {
-                    return Ok(());
-                }
                 // No selection is published: the member asks for its MM's
-                // copy-on-write completions to be settled.
+                // copy-on-write completions to be settled. A member whose
+                // applied grant an earlier exclusion already settled in edit
+                // order (#3153) also arrives here, with nothing left of its
+                // own to settle.
                 return self.settle_cow_grants(
                     carrick_el1_abi::ReservationMm::new(mm.get())
                         .ok_or_else(|| fail("owner COW settlement MM"))?,
@@ -3359,14 +3342,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             let Some(pending) = self.anonymous_pending[index].take() else {
                 continue;
             };
-            let settled = SettledLaneGrant {
-                execution: pending.execution,
-                window: pending.window,
-            };
             if !self.settle_backing_grant(pending, reply, Some(excluded))? {
                 return Err(fail("owner grant refused"));
             }
-            self.anonymous_settled[index] = Some(settled);
         }
         Ok(())
     }

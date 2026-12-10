@@ -2501,7 +2501,7 @@ mod forward_execution_tests {
         ),
     ) -> (u64, u64) {
         use carrick_mmu_core::x86::descriptor_txn::PRIVATE;
-        let (private_pages, peer_active, leaf, _) = settle_fresh_private_grant_on_cpu0_after(
+        let (private_pages, peer_active, leaf) = settle_fresh_private_grant_on_cpu0_after(
             before,
             |_| {},
             |flight| between(flight.lanes),
@@ -2521,16 +2521,16 @@ mod forward_execution_tests {
     }
 
     /// [`settle_fresh_private_grant_on_cpu0`] with the custody open to
-    /// `between`: the private pages witnessed, the peer-active grants, and
-    /// the fault page's leaf after CPU 0's settlement crossing and the MM
-    /// exclusions that crossing released, or that crossing's error.
+    /// `submitted` and `between`: the private pages witnessed, the
+    /// peer-active grants, and the fault page's leaf after CPU 0's
+    /// settlement crossing, or that crossing's error.
     fn settle_fresh_private_grant_on_cpu0_after(
         before: impl FnOnce(
             &[crate::guest_run_lane::GuestRunLane; carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
         ),
         submitted: impl FnOnce(&mut GrantInFlight<'_>),
         between: impl FnOnce(&mut GrantInFlight<'_>),
-    ) -> Result<(u64, u64, u64, u64), TrapError> {
+    ) -> Result<(u64, u64, u64), TrapError> {
         use carrick_mmu_core::aarch64::descriptor_txn::{DescriptorOp, DescriptorOutcome};
         use carrick_mmu_core::owner_mmu::OwnerGrantMmu;
         use carrick_mmu_core::x86::descriptor_txn::{PRESENT, USER, WRITE};
@@ -2692,18 +2692,7 @@ mod forward_execution_tests {
             !lanes[0].is_running() && !lanes[1].is_running(),
             "no lane is inside its guest run at settlement"
         );
-        // Every release of the MM's exclusion publishes its editor source.
-        let exclusions = || {
-            zone.space_entry(NonZeroU64::new(mm).unwrap())
-                .unwrap()
-                .live_notifications()
-                .unwrap()
-                .observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor)
-                .revision()
-        };
-        let before_settlement = exclusions();
         fixture.custody.0.service_anonymous_grant(&lease, None)?;
-        let settlement_exclusions = exclusions() - before_settlement;
         assert!(!fixture.custody.0._vm.is_quarantined());
         assert!(fixture.custody.0.anonymous_pending[0].is_none());
         let leaf = carrick_mmu_core::x86::descriptor_txn::read_terminal_descriptor(
@@ -2717,7 +2706,6 @@ mod forward_execution_tests {
             witness.private_pages(),
             witness.peer_active_private_grants(),
             leaf,
-            settlement_exclusions,
         ))
     }
 
@@ -2867,14 +2855,10 @@ mod forward_execution_tests {
                     .expect("the return clears the leaf and releases the grant's alias");
             },
         );
-        let (private_pages, _, leaf, settlement_exclusions) =
+        let (private_pages, _, leaf) =
             settled.expect("CPU 0's own crossing finds its grant already settled");
-        assert_eq!(private_pages, 1);
+        assert_eq!(private_pages, 1, "the grant is witnessed once, not twice");
         assert_eq!(leaf, 0, "the owed return cleared the leaf");
-        assert_eq!(
-            settlement_exclusions, 0,
-            "collecting the settled verdict takes no exclusion of the MM"
-        );
     }
 
     /// #3153, the refusal: an exclusion settles only a grant whose receipt
@@ -2883,31 +2867,25 @@ mod forward_execution_tests {
     /// witnesses no page for it, and it settles at its own crossing.
     #[test]
     fn an_exclusion_leaves_a_submitted_grant_its_ring_has_not_applied_pending() {
-        let (private_pages, _, _, settlement_exclusions) =
-            settle_fresh_private_grant_on_cpu0_after(
-                |_| {},
-                |flight| {
-                    cpu1_member_takes_the_exclusion(flight)
-                        .expect("CPU 1's exclusion settles the MM");
-                    assert!(
-                        flight.custody.0.anonymous_pending[0].is_some(),
-                        "an unapplied grant stays pending"
-                    );
-                    assert_eq!(
-                        flight.custody.0.private_anonymous_witness.private_pages(),
-                        0,
-                        "no page is witnessed for a grant that stored no leaf"
-                    );
-                    assert!(!flight.custody.0._vm.is_quarantined());
-                },
-                |_| {},
-            )
-            .expect("the grant settles at its own crossing");
+        let (private_pages, _, _) = settle_fresh_private_grant_on_cpu0_after(
+            |_| {},
+            |flight| {
+                cpu1_member_takes_the_exclusion(flight).expect("CPU 1's exclusion settles the MM");
+                assert!(
+                    flight.custody.0.anonymous_pending[0].is_some(),
+                    "an unapplied grant stays pending"
+                );
+                assert_eq!(
+                    flight.custody.0.private_anonymous_witness.private_pages(),
+                    0,
+                    "no page is witnessed for a grant that stored no leaf"
+                );
+                assert!(!flight.custody.0._vm.is_quarantined());
+            },
+            |_| {},
+        )
+        .expect("the grant settles at its own crossing");
         assert_eq!(private_pages, 1);
-        assert_eq!(
-            settlement_exclusions, 0,
-            "an applied grant's own crossing settles with no exclusion"
-        );
     }
 
     /// #3153: the same sibling `munmap` with its return still owed when CPU
@@ -2918,7 +2896,7 @@ mod forward_execution_tests {
     #[test]
     fn a_grant_settles_over_its_page_a_sibling_already_unmapped() {
         use carrick_mmu_core::x86::descriptor_txn::{PRESENT, PRIVATE, RETIRED};
-        let (private_pages, _, leaf, _) = settle_fresh_private_grant_on_cpu0_after(
+        let (private_pages, _, leaf) = settle_fresh_private_grant_on_cpu0_after(
             |_| {},
             |_| {},
             |flight| {
@@ -8271,9 +8249,6 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     /// Per CPU: the owner-selected window this CPU's member is serving. The
     /// ring settles or withdraws it before the member can park.
     anonymous_pending: [Option<anonymous_owner::PendingPrepare>; CPL0_MAX_CPUS],
-    /// Per CPU: the grant an exclusion settled ahead of this CPU's own
-    /// settlement crossing (#3153), until that crossing collects it.
-    anonymous_settled: [Option<anonymous_owner::SettledLaneGrant>; CPL0_MAX_CPUS],
     /// The carrier's memory-ownership core (#3061): its MMs, their editor
     /// record, and the copy-on-write grants each MM owns (#2749).
     mm_core: anonymous_owner::X86MmCore,
@@ -9788,7 +9763,6 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             exec_predecessors: exec_service::ExecPredecessorCustody::default(),
             root_exec_load: None,
             anonymous_pending: [const { None }; CPL0_MAX_CPUS],
-            anonymous_settled: [const { None }; CPL0_MAX_CPUS],
             mm_core,
             native_backing_pending: std::collections::BTreeMap::new(),
             cancelled_backing_pending: Vec::new(),
