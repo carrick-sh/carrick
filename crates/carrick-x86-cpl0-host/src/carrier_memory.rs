@@ -2106,7 +2106,9 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         if let Err((va, entry)) = self.guest_postcondition(txn, custody) {
             // A shared-window Map may have been applied and then removed by
             // a sibling after the ring released the editor. Revalidate under
-            // the caller's exact-MM exclusion: an entirely absent span means
+            // the host custody this publication holds (no owed return of the
+            // span settles, so no VA reuse is published, until it returns):
+            // an entirely absent span means
             // that later edit superseded the publication, so there is no live
             // alias to record. Any nonzero descriptor remains a mismatch.
             let superseded = custody == SettlementCustody::EditorReleased
@@ -2175,8 +2177,9 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         Ok(publication)
     }
 
-    /// Under an exact-MM exclusion, prove that a later edit removed every
-    /// terminal in a released-custody Map rather than replacing any of them.
+    /// Under the host custody that orders owed-return settlement after this
+    /// publication, prove that a later edit removed every terminal in a
+    /// released-custody Map rather than replacing any of them.
     fn map_span_is_absent(&self, txn: &DescriptorTxn<'_>) -> bool {
         let span = txn.op.span();
         let Some(end) = span.end() else {
@@ -2187,7 +2190,8 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         while va < end {
             match read_terminal_descriptor(&words, txn.root, carrick_guest_arch::UserVa::new(va)) {
                 Ok((0, size)) => va = va.saturating_add(size).min(end),
-                Err(DescriptorRefusal::MissingTable) => return true,
+                // No table: this page is absent; the next may not be.
+                Err(DescriptorRefusal::MissingTable) => va = va.saturating_add(PAGE).min(end),
                 _ => return false,
             }
         }
@@ -2253,11 +2257,32 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                     permissions,
                     ..
                 } => {
-                    (entry & PRESENT != 0) == resident
+                    // The Map owns the leaf's frame (checked above), its
+                    // residency, its host-mapped (not private) custody and
+                    // its MAY_WRITE ceiling: no later edit of the MM's
+                    // editor changes those in place.
+                    let owned = (entry & PRESENT != 0) == resident
                         && (entry & PREPARED != 0) != resident
                         && entry & (PRIVATE | MAY_EXEC) == 0
-                        && (entry & MAY_WRITE != 0) == permissions.writable
-                        && Self::matches_permissions(entry, permissions)
+                        && (entry & MAY_WRITE != 0) == permissions.writable;
+                    owned
+                        && match custody {
+                            // Nobody else could edit the leaf: it carries
+                            // exactly the Map's access bits.
+                            SettlementCustody::EditorHeld => {
+                                Self::matches_permissions(entry, permissions)
+                            }
+                            // The ring released the editor before this
+                            // settlement, so a sibling's legal `mprotect`
+                            // (`ProtectWindow`, #3153) may already have
+                            // rewritten WRITE, USER and NX in place. Those
+                            // are the mapping's latest protection, not this
+                            // Map's; a hardware write still needs the Map's
+                            // MAY_WRITE ceiling.
+                            SettlementCustody::EditorReleased => {
+                                entry & WRITE == 0 || entry & MAY_WRITE != 0
+                            }
+                        }
                 }
                 DescriptorOp::Prepare {
                     resident,
