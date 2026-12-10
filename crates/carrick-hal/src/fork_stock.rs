@@ -2936,10 +2936,13 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             let (lifecycle, control) = if root_predecessor {
                 (None, None)
             } else {
-                let predecessor = self
-                    .children
-                    .get_mut(&predecessor_key)
-                    .expect("the exact child predecessor was checked above");
+                let Some(predecessor) = self.children.get_mut(&predecessor_key) else {
+                    return refuse(
+                        &mut self.tags,
+                        ForkStockServiceError::StaleExecution,
+                        successor_physical,
+                    );
+                };
                 (predecessor.lifecycle.take(), predecessor.control.take())
             };
             let successor_child = CommittedChild {
