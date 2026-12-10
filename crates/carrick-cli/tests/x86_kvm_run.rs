@@ -2099,7 +2099,9 @@ fn mounted_static_x86_shared_file_window_shrink_through_a_bind_mount_is_fenced()
 /// without a budget. Exhausting the budget across successive chunks (every
 /// mapping kept live: since #3176 an unmapped chunk's slot comes back, which
 /// `mounted_static_x86_shared_file_window_slots_go_with_their_last_mapping`
-/// witnesses) makes `mmap` refuse cleanly with a counted `ENOSYS`
+/// witnesses; only the first chunks are touched, since a touched chunk per
+/// 2 MiB of VA costs a leaf table the fork row would copy, #3890) makes
+/// `mmap` refuse cleanly with a counted `ENOSYS`
 /// (`-38`), while an already-installed chunk still maps, a refused fresh file is
 /// not pinned in the shrink registry, the windowed file stays fenced, and the
 /// carrier's non-window slot headroom still serves anonymous faults and `fork`.
