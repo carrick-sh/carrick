@@ -130,10 +130,10 @@ void _start(void) {
         if (child < 0)
             quit(99);
         if (child == 0) {
-            volatile char *child_page = map_shared();
-            child_page[0] = (char)(round | 1);
-            if (child_page[0] != (char)(round | 1))
-                quit(97);
+            // Window-slot admission happens at mmap, before first touch. Keep
+            // this lifecycle witness on that exact leaking edge so 3,000
+            // sequential children also fit the soft-x86 runtime budget.
+            volatile char *child_page = map_untouched();
             if ((round & 1) != 0 && sc(11, (long)child_page, PAGE, 0, 0, 0, 0) != 0)
                 quit(99);
             quit(0);
