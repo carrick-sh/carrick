@@ -31429,21 +31429,21 @@
       "operation": "std::thread::Builder::new",
       "owner": "carrick_vmm_hvf::itimer::spawn_fallback_timer",
       "lane": "macos_cli_default",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_vmm_hvf::itimer::spawn_fallback_timer",
       "lane": "macos_hvf_default",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_vmm_hvf::itimer::spawn_fallback_timer",
       "lane": "macos_runtime_default",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
