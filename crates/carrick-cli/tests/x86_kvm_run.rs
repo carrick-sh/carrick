@@ -1627,7 +1627,7 @@ fn mounted_static_x86_shared_anonymous_mapping_matches_native() {
     );
 }
 
-/// What `x86_shared_anonymous_cycles.c` leaves in the carrier.
+/// What a window cycles fixture leaves in the carrier.
 #[derive(Debug)]
 struct SharedAnonymousCycles {
     memslots: Memslots,
@@ -1638,36 +1638,40 @@ struct SharedAnonymousCycles {
     reclaimed_windows: u64,
 }
 
-/// Run `x86_shared_anonymous_cycles.c` with `rounds` sequential 4 KiB
-/// shared anonymous map and unmap cycles and `forks` cycles whose child
-/// holds the object's last mapping, against the native oracle.
-fn shared_anonymous_cycles(rounds: u64, forks: u64, run_id: &str) -> Option<SharedAnonymousCycles> {
+/// Run the window cycles `fixture` with its `defines`, against the native
+/// oracle (run in a scratch directory, since a fixture may create files),
+/// expecting `banner` on stdout and exit 7 from both, and return the
+/// carrier's memslot and window slot counts.
+fn window_cycles(
+    fixture: &str,
+    defines: &[String],
+    banner: &[u8],
+    run_id: &str,
+) -> Option<SharedAnonymousCycles> {
     if skip_without_kvm() {
         return None;
     }
     let dir = tempfile::tempdir().unwrap();
-    let elf = dir.path().join("shared-anonymous-cycles");
-    let rounds_flag = format!("-DROUNDS={rounds}");
-    let forks_flag = format!("-DFORKS={forks}");
-    compile_assembly_with_flags(
-        "x86_shared_anonymous_cycles.c",
-        &elf,
-        &[
-            "-fno-stack-protector",
-            "-fno-asynchronous-unwind-tables",
-            "-O1",
-            rounds_flag.as_str(),
-            forks_flag.as_str(),
-        ],
-    );
+    let elf = dir.path().join("window-cycles");
+    let mut flags = vec![
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-O1",
+    ];
+    flags.extend(defines.iter().map(String::as_str));
+    compile_assembly_with_flags(fixture, &elf, &flags);
+    let scratch = tempfile::tempdir().unwrap();
     let native = clean_command(&elf)
+        .current_dir(scratch.path())
         .timeout(Duration::from_secs(60))
         .output()
-        .expect("native shared anonymous cycles oracle");
+        .expect("native window cycles oracle");
     assert_eq!(
         (native.status.code(), native.stdout.as_slice()),
-        (Some(7), &b"A\n"[..])
+        (Some(7), banner),
+        "native {fixture} {defines:?}"
     );
+    drop(scratch);
     let (observed, _) = run_mounted_binary_within(
         &elf,
         run_id,
@@ -1680,16 +1684,16 @@ fn shared_anonymous_cycles(rounds: u64, forks: u64, run_id: &str) -> Option<Shar
     assert_eq!(
         observed.status.code(),
         Some(7),
-        "{rounds} rounds, {forks} forks: 98 = a fresh map read nonzero; 97 = an \
-         inherited page lost its store; 99 = a failed syscall (ENOSYS once the \
-         window slots ran out); stderr: {}",
+        "{fixture} {defines:?}: 98 = a fresh map read nonzero; 97 = a store \
+         was lost; 99 = a failed syscall (ENOSYS once the window slots ran \
+         out); 96 = a file mmap answered ENOSYS; stderr: {}",
         String::from_utf8_lossy(&observed.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(
         observed
             .stdout
-            .strip_prefix(b"A\n")
-            .expect("shared anonymous cycles stdout"),
+            .strip_prefix(banner)
+            .expect("window cycles stdout"),
     )
     .unwrap();
     let witness = &report["report"]["execution_witness"];
@@ -1706,6 +1710,62 @@ fn shared_anonymous_cycles(rounds: u64, forks: u64, run_id: &str) -> Option<Shar
         live_windows: count("live_window_slots"),
         reclaimed_windows: count("reclaimed_window_slots"),
     })
+}
+
+/// Run `x86_shared_anonymous_cycles.c` with `rounds` sequential 4 KiB
+/// shared anonymous map and unmap cycles and `forks` cycles whose child
+/// holds the object's last mapping, against the native oracle.
+fn shared_anonymous_cycles(rounds: u64, forks: u64, run_id: &str) -> Option<SharedAnonymousCycles> {
+    window_cycles(
+        "x86_shared_anonymous_cycles.c",
+        &[format!("-DROUNDS={rounds}"), format!("-DFORKS={forks}")],
+        b"A\n",
+        run_id,
+    )
+}
+
+/// Run `x86_shared_file_window_cycles.c` with `rounds` sequential map,
+/// touch and unmap cycles of a 4 KiB `MAP_SHARED` file page, each at a fresh
+/// 2 MiB window chunk.
+fn shared_file_window_cycles(rounds: u64, run_id: &str) -> Option<SharedAnonymousCycles> {
+    window_cycles(
+        "x86_shared_file_window_cycles.c",
+        &[format!("-DROUNDS={rounds}")],
+        b"F\n",
+        run_id,
+    )
+}
+
+/// #3176: a shared file window slot goes back to the carrier with the last
+/// mapping of its chunk. 10,000 sequential `mmap`+touch+`munmap` cycles of a
+/// `MAP_SHARED` file page, each at a fresh 2 MiB chunk, hold no more
+/// memslots or window slots than 2 cycles do, and the carrier reclaims every
+/// chunk but at most the last one. Every store reaches the file. On main no
+/// unmapped chunk's slot came back: past the window budget (2048 chunks on
+/// KVM) the next `mmap` answered a counted ENOSYS (exit 96).
+#[test]
+fn mounted_static_x86_shared_file_window_slots_go_with_their_last_mapping() {
+    let Some(few) = shared_file_window_cycles(2, "x86-shared-file-window-cycles-2") else {
+        return;
+    };
+    let many = shared_file_window_cycles(10_000, "x86-shared-file-window-cycles-10000")
+        .expect("a carrier ran the short cycles");
+    eprintln!("#3176 shared file window cycles: 2 {few:?}, 10000 {many:?}");
+    assert!(
+        many.memslots.peak <= few.memslots.peak
+            && many.memslots.live <= few.memslots.live
+            && many.live_windows <= few.live_windows
+            && few.live_windows <= 1,
+        "10000 cycles held {many:?} against {few:?} for two: a file window \
+         slot outlived the last mapping of its chunk"
+    );
+    for (cycles, rounds) in [(&few, 2), (&many, 10_000)] {
+        assert_eq!(
+            cycles.live_windows + cycles.reclaimed_windows,
+            rounds,
+            "{rounds} rounds: every chunk is either still held or reclaimed: {cycles:?}"
+        );
+    }
 }
 
 /// #3176: a shared anonymous object, its window slot, host mapping and
@@ -2036,8 +2096,10 @@ fn mounted_static_x86_shared_file_window_shrink_through_a_bind_mount_is_fenced()
 
 /// #1338 A1 / #2975 P0 3: a shared file window slot is admitted and installed
 /// at `mmap` time under `WindowSlotBudget`, rather than lazily on first touch
-/// without a budget. Exhausting the budget across successive chunks (only one
-/// mapping live at a time) makes `mmap` refuse cleanly with a counted `ENOSYS`
+/// without a budget. Exhausting the budget across successive chunks (every
+/// mapping kept live: since #3176 an unmapped chunk's slot comes back, which
+/// `mounted_static_x86_shared_file_window_slots_go_with_their_last_mapping`
+/// witnesses) makes `mmap` refuse cleanly with a counted `ENOSYS`
 /// (`-38`), while an already-installed chunk still maps, a refused fresh file is
 /// not pinned in the shrink registry, the windowed file stays fenced, and the
 /// carrier's non-window slot headroom still serves anonymous faults and `fork`.
