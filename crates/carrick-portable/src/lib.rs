@@ -1806,7 +1806,14 @@ pub fn reopen_private_read(fd: std::os::fd::RawFd) -> Option<std::os::fd::OwnedF
         let path = std::ffi::CString::new(format!("/proc/self/fd/{fd}")).ok()?;
         loop {
             // SAFETY: a NUL-terminated path; open takes no other pointers.
-            let raw = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            // `O_NONBLOCK` is a no-op on regular files and keeps a stray FIFO
+            // descriptor from blocking open.
+            let raw = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
             if raw >= 0 {
                 // SAFETY: `open` returned a fresh descriptor this function owns.
                 return Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) });

@@ -609,6 +609,9 @@ impl<'a> FsView<'a> {
                                     else {
                                         break;
                                     };
+                                    if data >= size {
+                                        break;
+                                    }
                                     offset = data;
                                     seek(offset, carrick_portable::SparseSeek::Hole)?
                                         .unwrap_or(size)
