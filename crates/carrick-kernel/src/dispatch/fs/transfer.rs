@@ -1511,7 +1511,9 @@ impl<'a> FsView<'a> {
                         | carrick_vfs::SyntheticDeviceKind::Full => vec![0u8; count],
                         carrick_vfs::SyntheticDeviceKind::Random
                         | carrick_vfs::SyntheticDeviceKind::Urandom => {
-                            random_device_bytes(count)
+                            let mut bytes = vec![0; count];
+                            random_device_bytes(&mut bytes);
+                            bytes
                         }
                     };
 

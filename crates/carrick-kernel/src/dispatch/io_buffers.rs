@@ -34,13 +34,7 @@ pub(in crate::dispatch) fn bounded_staging_len(len: super::GuestLen) -> usize {
 /// A host CSPRNG that refuses to produce bytes is not a condition a guest read
 /// can be told about honestly (there is no Linux errno for it, and returning
 /// zeroes would hand the guest predictable "randomness"), so it is fatal.
-pub(crate) fn random_device_bytes(len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
-    fill_random_device_bytes(&mut buf);
-    buf
-}
-
-pub(super) fn fill_random_device_bytes(buf: &mut [u8]) {
+pub(crate) fn random_device_bytes(buf: &mut [u8]) {
     if let Err(error) = getrandom::fill(buf) {
         tracing::error!(%error, len = buf.len(), "host CSPRNG refused to fill a random-device read");
         carrick_fatal!(
@@ -315,7 +309,8 @@ pub(crate) fn read_from_synthetic_device_iovecs(
                 if iov_len == 0 {
                     continue;
                 }
-                let buf = random_device_bytes(iov_len);
+                let mut buf = vec![0; iov_len];
+                random_device_bytes(&mut buf);
                 if memory.write_bytes(iovec.iov_base, &buf).is_err() {
                     return Ok(total);
                 }
