@@ -2,9 +2,10 @@
 
 extern crate alloc;
 
+use super::lock_fd_map;
 use super::{GUEST_FD_CLOEXEC, ReleasedDescription, release_reference};
 use alloc::vec::Vec;
-use carrick_el1_abi::{DelegatedOpenFile, FD_MAP_CAPACITY, FdMapSlot, lock_fd_map};
+use carrick_el1_abi::{DelegatedOpenFile, FD_MAP_CAPACITY, FdMapSlot};
 use core::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

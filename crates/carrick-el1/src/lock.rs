@@ -4,6 +4,26 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+/// One step of a wait a guest CPU spins through with interrupts masked.
+///
+/// A CPU waiting like this still owes its peers the acknowledgements only
+/// it can give. On x86 a CPU that edits a shared address space waits for
+/// every CPU running that space to acknowledge the TLB shootdown; a peer
+/// spinning on a lock the editor holds, interrupts masked, would never
+/// take the IPI, and both CPUs would wait on each other until the editor's
+/// five-second acknowledgement bound ends the run (#3860, the class in
+/// #3226). So the waiter acknowledges from its own loop, as a shootdown
+/// sender's wait loop already does. A CPU with no address space installed
+/// owes none, and the refusal is not an error here. AArch64 invalidates by
+/// broadcast TLBI, which needs no acknowledgement: there the step is only
+/// the spin hint.
+#[inline]
+pub fn masked_wait_relax() {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    let _ = crate::isa::x86::interrupt::service_shootdowns();
+    core::hint::spin_loop();
+}
+
 pub struct SpinLock<T> {
     locked: AtomicBool,
     data: UnsafeCell<T>,
