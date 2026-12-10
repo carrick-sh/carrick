@@ -1566,16 +1566,30 @@ mod carrier_timer_owner_tests {
             )
             .expect("child exit");
 
-        assert!(kernel.posix_timers(child_key).is_none());
-        assert!(
-            kernel.posix_timers_for_create(child_key).is_none(),
-            "an exited process cannot regrow a timer table"
-        );
         assert_eq!(
             owner_state(&kernel),
             (1, true),
             "the exited child's periodic driver is off the carrier's timer owner"
         );
+        assert!(kernel.posix_timers(child_key).is_none());
+        assert!(
+            kernel.posix_timers_for_create(child_key).is_none(),
+            "an exited process cannot regrow a timer table"
+        );
+        // The delivery-liveness edge: an expiry of the exited child's
+        // production firing reports its target gone (so a driver that
+        // outlived the exit retires), while the live parent's lands.
+        let probe = carrick_hal::posix_timer::PosixTimerTable::new();
+        let probe_id = probe.create(1, carrick_abi::LINUX_SIGALRM);
+        let mut landed = Vec::new();
+        for delivery in [&child_delivery, &parent_delivery] {
+            probe.arm(probe_id, FAR, |armed| {
+                let firing = delivery.posix_firing(probe_id, armed).expect("a firing");
+                landed.push((firing.on_fire)());
+                None
+            });
+        }
+        assert_eq!(landed, [false, true], "(exited child, live parent)");
         let parent_timers = kernel
             .posix_timers(parent.task().key())
             .expect("parent table");
