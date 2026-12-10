@@ -334,10 +334,6 @@
   ],
   "authority_debt_admissions": [
     {
-      "owner": "carrick_kernel::dispatch::fs::directory::lock_tmpfile_offset",
-      "issue": 3879
-    },
-    {
       "owner": "carrick_softcpu_aarch64_host::facade::soft_stamped_slot",
       "issue": 3592
     },
