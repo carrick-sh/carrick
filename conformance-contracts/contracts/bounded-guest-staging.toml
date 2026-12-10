@@ -10,11 +10,11 @@ structural_budgets = []
 
 [bindings]
 vm_free = [
-  "carrick-mem::memory::loader_tests::{arm_elf_load_retains_only_initialized_bytes,x86_elf_load_retains_only_initialized_bytes}",
+  "carrick-mem::memory::loader_tests::{arm_elf_load_retains_only_initialized_bytes,x86_elf_load_retains_only_initialized_bytes,arm_elf_load_refuses_an_unbounded_initial_mapping_extent,x86_elf_load_refuses_an_unbounded_initial_mapping_extent}",
   "carrick-kernel::dispatch::io_buffers::owner_repeatable_read_tests",
   "carrick-kernel::dispatch::overlay_dispatch_tests::host_file_read_and_pread_return_a_bounded_short_count",
-  "carrick-kernel::dispatch::overlay_dispatch_tests::{zero_device_read_and_pread_commit_a_writable_prefix,self_pagemap_read_advances_by_the_writable_prefix}",
-  "carrick-kernel::dispatch::ioring::tests::ring_readv_reports_invalid_vector_count",
+  "carrick-kernel::dispatch::overlay_dispatch_tests::{zero_device_read_and_pread_commit_a_writable_prefix,zero_and_urandom_readv_stream_huge_iovecs_through_bounded_staging,self_pagemap_read_advances_by_the_writable_prefix}",
+  "carrick-kernel::dispatch::ioring::tests::{ring_readv_reports_invalid_vector_count,ring_readv_and_recvmsg_reject_iovec_sum_overflow}",
   "carrick-kernel::exec_helpers::tests::exec_image_format_and_missing_file_have_distinct_errno",
   "carrick-kernel::dispatch::ioring::tests::{ring_file_reads_return_short_counts_at_the_staging_limit,ring_receive_staging_refusal_preserves_the_next_datagram}",
   "carrick-kernel::integration::syscall_fs_open::open_o_tmpfile_materializes_via_proc_self_fd_linkat",

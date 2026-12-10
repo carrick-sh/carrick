@@ -1824,11 +1824,34 @@ mod overlay_dispatch_tests {
         let output = MEM_BASE + MEM_LEN as u64 - 4096;
         for syscall_nr in [63, 67] {
             h.memory.write_bytes(output, &[0x79; 32]).unwrap();
-            assert_eq!(
-                returned(h.call(syscall_nr, [fd, output, 8192, 0, 0, 0])),
-                4096
-            );
+            let (outcome, allocations) = crate::dispatch::allocation_meter::measure_stats(|| {
+                h.call(syscall_nr, [fd, output, u64::MAX, 0, 0, 0])
+            });
+            assert_eq!(returned(outcome), 4096);
+            assert!(allocations.bytes <= carrick_mem::HostStagingLen::MAX as u64);
             assert_eq!(h.memory.read_bytes(output, 32).unwrap(), [0; 32]);
+        }
+    }
+
+    #[test]
+    fn zero_and_urandom_readv_stream_huge_iovecs_through_bounded_staging() {
+        use zerocopy::IntoBytes as _;
+
+        let mut h = Harness::new();
+        let output = MEM_BASE + MEM_LEN as u64 - 4096;
+        for device in ["/dev/zero", "/dev/urandom"] {
+            let path = h.put_str(device);
+            let fd = returned(h.call(56, [carrick_abi::LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
+            let iov = h.put_bytes(LinuxIovec::new(output, i64::MAX as u64).as_bytes());
+            let (outcome, allocations) = crate::dispatch::allocation_meter::measure_stats(|| {
+                h.call(65, [fd, iov, 1, 0, 0, 0])
+            });
+            assert_eq!(returned(outcome), 4096, "{device}");
+            assert!(
+                allocations.bytes <= carrick_mem::HostStagingLen::MAX as u64,
+                "{device} allocated {} bytes",
+                allocations.bytes
+            );
         }
     }
 
@@ -1838,7 +1861,11 @@ mod overlay_dispatch_tests {
         let path = h.put_str("/proc/self/pagemap");
         let fd = returned(h.call(56, [carrick_abi::LINUX_AT_FDCWD, path, 0, 0, 0, 0])) as u64;
         let output = MEM_BASE + MEM_LEN as u64 - 4096;
-        assert_eq!(returned(h.call(63, [fd, output, 8192, 0, 0, 0])), 4096);
+        let (outcome, allocations) = crate::dispatch::allocation_meter::measure_stats(|| {
+            h.call(63, [fd, output, u64::MAX, 0, 0, 0])
+        });
+        assert_eq!(returned(outcome), 4096);
+        assert!(allocations.bytes <= carrick_mem::HostStagingLen::MAX as u64);
         assert_eq!(
             h.memory.read_bytes(output + 4088, 8).unwrap(),
             (1u64 << 63).to_le_bytes()
@@ -1877,9 +1904,10 @@ mod overlay_dispatch_tests {
 
     #[test]
     fn linkat_tmpfile_keeps_trailing_holes_and_bytes() {
+        use std::os::unix::fs::FileExt;
         use std::os::unix::fs::MetadataExt;
 
-        const LOGICAL_SIZE: usize = 2 * 1024 * 1024;
+        const LOGICAL_SIZE: u64 = 1 << 40;
         const PAYLOAD_OFFSET: usize = 1024 * 1024 + 3;
         const HOST_STAGING_BUDGET: u64 = 1024 * 1024;
 
@@ -1905,7 +1933,7 @@ mod overlay_dispatch_tests {
             8
         );
         assert_eq!(
-            returned(h.call(46, [fd, LOGICAL_SIZE as u64, 0, 0, 0, 0])),
+            returned(h.call(46, [fd, LOGICAL_SIZE, 0, 0, 0, 0])),
             0
         );
         let empty = h.put_str("");
@@ -1934,16 +1962,16 @@ mod overlay_dispatch_tests {
         );
 
         let path = scratch.path().join("linked");
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(bytes.len(), LOGICAL_SIZE);
-        assert_eq!(&bytes[PAYLOAD_OFFSET..PAYLOAD_OFFSET + 8], b"not zero");
-        assert!(
-            bytes[..PAYLOAD_OFFSET]
-                .iter()
-                .chain(&bytes[PAYLOAD_OFFSET + 8..])
-                .all(|byte| *byte == 0)
-        );
-        assert!(path.metadata().unwrap().blocks() * 512 < LOGICAL_SIZE as u64);
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), LOGICAL_SIZE);
+        let mut bytes = [0x55; 10];
+        file.read_exact_at(&mut bytes, PAYLOAD_OFFSET as u64 - 1)
+            .unwrap();
+        assert_eq!(&bytes, b"\0not zero\0");
+        let mut end = [0x55; 1];
+        file.read_exact_at(&mut end, LOGICAL_SIZE - 1).unwrap();
+        assert_eq!(end, [0]);
+        assert!(path.metadata().unwrap().blocks() * 512 < LOGICAL_SIZE);
     }
 
     #[test]

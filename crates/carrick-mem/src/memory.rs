@@ -3054,6 +3054,11 @@ fn fill_random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
 // aggregate of all windows to one image. BSS is mapped from the interval
 // metadata, so it never consumes this staging allowance.
 const LOAD_MERGE_WINDOW: usize = 16 * 1024 * 1024;
+// Every current carrier expands the initial image into page-granular mapping
+// work. Refuse an adversarial PT_LOAD extent before it can feed those loops.
+// This is an image-construction ceiling, separate from lazily-created guest
+// mappings after exec.
+const MAX_INITIAL_LOAD_EXTENT: u64 = 1024 * 1024 * 1024;
 
 fn regions_from_load_plan(
     file: &[u8],
@@ -3271,6 +3276,10 @@ fn region_from_load_segments(
         start: raw_start,
         size: raw_end - raw_start,
     })?;
+    let mapped_size = end - start;
+    if mapped_size > MAX_INITIAL_LOAD_EXTENT {
+        return Err(AddressSpaceError::LoadPayloadTooLarge(mapped_size));
+    }
     let payload_size = if initialized_end == raw_start {
         0
     } else {
@@ -7701,6 +7710,30 @@ mod loader_tests {
         assert_eq!(text.len(), 0x2_0000);
         assert_eq!(text.bytes().len(), 4);
         assert_eq!(text.bytes(), &[0xc3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn arm_elf_load_refuses_an_unbounded_initial_mapping_extent() {
+        let start = 0x400000;
+        let mut elf = synthetic_elf(ET_EXEC_TYPE, 183, start, start, None);
+        elf[104..112].copy_from_slice(&(MAX_INITIAL_LOAD_EXTENT + 0x1000).to_le_bytes());
+        assert!(matches!(
+            AddressSpace::load_elf_bytes(&elf),
+            Err(AddressSpaceError::LoadPayloadTooLarge(size))
+                if size == MAX_INITIAL_LOAD_EXTENT + 0x1000
+        ));
+    }
+
+    #[test]
+    fn x86_elf_load_refuses_an_unbounded_initial_mapping_extent() {
+        let start = 0x400000;
+        let mut elf = synthetic_elf(ET_EXEC_TYPE, EM_X86_64, start, start, None);
+        elf[104..112].copy_from_slice(&(MAX_INITIAL_LOAD_EXTENT + 0x1000).to_le_bytes());
+        assert!(matches!(
+            AddressSpace::load_elf_bytes_with_reader_for(&elf, &|_| None, EM_X86_64),
+            Err(AddressSpaceError::LoadPayloadTooLarge(size))
+                if size == MAX_INITIAL_LOAD_EXTENT + 0x1000
+        ));
     }
 
     #[test]

@@ -68,6 +68,31 @@
 // Moved files use `crate::linux_abi::…`; alias the leaf crate so they're unchanged.
 pub use carrick_abi as linux_abi;
 
+/// A host allocation derived from a guest-controlled transfer length.
+///
+/// The logical request remains separate: callers stream, or report a Linux
+/// short count, after this bounded workspace fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostStagingLen(usize);
+
+impl HostStagingLen {
+    pub const MAX: usize = 1024 * 1024;
+
+    #[must_use]
+    pub const fn from_guest(requested: usize) -> Self {
+        Self(if requested < Self::MAX {
+            requested
+        } else {
+            Self::MAX
+        })
+    }
+
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
 pub mod arch_sysregs;
 pub mod elf;
 pub mod memory;
