@@ -1882,6 +1882,53 @@ fn mounted_static_x86_shared_file_window_slot_budget_is_enforced() {
     );
 }
 
+/// #3153: a first fault on the production shared-file window path is ordered
+/// with a sibling thread's munmap and disjoint remap. The fault may complete
+/// or take SIGSEGV after the unmap; descriptor publication must not quarantine
+/// the carrier. This ports #3838's production race without depending on its
+/// unmerged shared-anonymous mapping surface.
+#[test]
+fn mounted_static_x86_shared_window_fault_survives_sibling_unmap_remap() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("window-fault-unmap-race");
+    compile_assembly_with_flags(
+        "x86_shared_file_window_fault_unmap_race.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+            "-DROUNDS=3000",
+        ],
+    );
+    let work = tempfile::tempdir().unwrap();
+    let native = clean_command(&elf)
+        .current_dir(work.path())
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("run native shared-window race oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"R\n", "native oracle");
+    let (guest, _) = run_mounted_binary_within(
+        &elf,
+        "x86-shared-window-fault-unmap-race-3000",
+        false,
+        &empty_image_archive(),
+        None,
+        Duration::from_secs(60),
+        &[],
+    );
+    assert_eq!(
+        (guest.status.code(), guest.stdout.as_slice()),
+        (Some(7), b"R\n".as_slice()),
+        "stderr: {}",
+        String::from_utf8_lossy(&guest.stderr)
+    );
+}
+
 /// #3046: a fork child execs after its live parent grew the shared
 /// reservation node pool past its bootstrap nodes. CPL0 published a node
 /// bank in its bootstrap arena; the host's successor import locked the
