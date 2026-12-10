@@ -1936,6 +1936,20 @@ mod overlay_dispatch_tests {
             returned(h.call(46, [fd, LOGICAL_SIZE, 0, 0, 0, 0])),
             0
         );
+        assert_eq!(
+            returned(h.call(
+                62,
+                [
+                    fd,
+                    (PAYLOAD_OFFSET - 1) as u64,
+                    carrick_abi::LINUX_SEEK_SET,
+                    0,
+                    0,
+                    0,
+                ],
+            )),
+            (PAYLOAD_OFFSET - 1) as i64,
+        );
         let empty = h.put_str("");
         let target = h.put_str("/linked");
         let (outcome, allocations) = crate::dispatch::allocation_meter::measure_stats(|| {
@@ -1972,6 +1986,112 @@ mod overlay_dispatch_tests {
         file.read_exact_at(&mut end, LOGICAL_SIZE - 1).unwrap();
         assert_eq!(end, [0]);
         assert!(path.metadata().unwrap().blocks() * 512 < LOGICAL_SIZE);
+
+        let output = h.reserve(10);
+        assert_eq!(returned(h.call(63, [fd, output, 10, 0, 0, 0])), 10);
+        assert_eq!(h.memory.read_bytes(output, 10).unwrap(), b"\0not zero\0");
+    }
+
+    #[test]
+    fn linkat_tmpfile_serializes_with_a_sibling_sequential_read() {
+        const FILE_BYTES: usize = 32 * 1024 * 1024;
+        const CHUNK_BYTES: usize = 1024 * 1024;
+        const READ_BYTES: usize = 4096;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
+        let mut h = Harness::new();
+        h.dispatcher.set_fs_backend(Box::new(backend));
+        let dir = h.put_str(".");
+        let fd = returned(h.call(
+            56,
+            [
+                carrick_abi::LINUX_AT_FDCWD,
+                dir,
+                carrick_abi::LINUX_O_TMPFILE | carrick_abi::LINUX_O_RDWR,
+                0o640,
+                0,
+                0,
+            ],
+        )) as u64;
+        h.memory.bytes.resize(MEM_LEN + CHUNK_BYTES, 0);
+        let payload = h.put_bytes(&vec![0x6d; CHUNK_BYTES]);
+        for offset in (0..FILE_BYTES).step_by(CHUNK_BYTES) {
+            assert_eq!(
+                returned(h.call(
+                    68,
+                    [fd, payload, CHUNK_BYTES as u64, offset as u64, 0, 0],
+                )),
+                CHUNK_BYTES as i64,
+            );
+        }
+        assert_eq!(
+            returned(h.call(62, [fd, 0, carrick_abi::LINUX_SEEK_SET, 0, 0, 0])),
+            0,
+        );
+        let empty = h.put_str("");
+        let target = h.put_str("/linked-concurrent");
+        let output = h.reserve(READ_BYTES);
+        let mut link_memory = h.memory.clone();
+        let mut read_memory = h.memory.clone();
+        let context = h.dispatcher.capture_one_task_context().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let dispatcher = &h.dispatcher;
+
+        std::thread::scope(|scope| {
+            let link = scope.spawn(|| {
+                let tid = crate::thread::ThreadId::from_guest_supplied_tid(1);
+                let registry = crate::thread::ThreadRegistry::new(tid);
+                let futex = crate::thread::FutexTable::new();
+                barrier.wait();
+                dispatcher
+                    .dispatch_threaded(
+                        &context,
+                        SyscallRequest::new(
+                            37,
+                            SyscallArgs::from([
+                                fd,
+                                empty,
+                                carrick_abi::LINUX_AT_FDCWD,
+                                target,
+                                carrick_abi::LINUX_AT_EMPTY_PATH,
+                                0,
+                            ]),
+                        ),
+                        &mut link_memory,
+                        &CompatReporter::default(),
+                        crate::dispatch::ThreadCtx::new(tid, &registry, &futex),
+                    )
+                    .unwrap()
+            });
+            let tid = crate::thread::ThreadId::from_guest_supplied_tid(2);
+            let registry = crate::thread::ThreadRegistry::new(tid);
+            let futex = crate::thread::FutexTable::new();
+            barrier.wait();
+            let mut total = 0;
+            while total < FILE_BYTES {
+                let outcome = dispatcher
+                    .dispatch_threaded(
+                        &context,
+                        SyscallRequest::new(
+                            63,
+                            SyscallArgs::from([fd, output, READ_BYTES as u64, 0, 0, 0]),
+                        ),
+                        &mut read_memory,
+                        &CompatReporter::default(),
+                        crate::dispatch::ThreadCtx::new(tid, &registry, &futex),
+                    )
+                    .unwrap();
+                let read = returned(outcome) as usize;
+                if read == 0 {
+                    break;
+                }
+                assert_eq!(read_memory.read_bytes(output, read).unwrap(), vec![0x6d; read]);
+                total += read;
+            }
+            assert_eq!(link.join().unwrap(), DispatchOutcome::Returned { value: 0 });
+            assert_eq!(total, FILE_BYTES, "linkat moved the sibling reader's shared cursor");
+        });
     }
 
     #[test]
