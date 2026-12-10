@@ -689,8 +689,8 @@ fn soft_a64_root_sleep_parks_and_resumes_through_the_shared_executor() {
     );
     assert_eq!(shutdown, Ok(()), "clean pool shutdown");
     assert!(
-        started.elapsed() >= std::time::Duration::from_millis(3),
-        "the root exited before its 3 ms sleep elapsed: the sleep never parked"
+        started.elapsed() >= std::time::Duration::from_millis(6),
+        "the root exited before its two 3 ms sleeps elapsed: a sleep never parked"
     );
 }
 

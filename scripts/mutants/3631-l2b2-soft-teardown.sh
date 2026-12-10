@@ -70,7 +70,7 @@ replace() {
     FROM=$from TO=$to perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$file"
 }
 failed=0
-# mutant NAME TEST REASON-REGEX FILE FROM TO
+# mutant NAME TEST REASON FILE FROM TO
 mutant() {
     local name=$1 test=$2 reason=$3 file=$4 from=$5 to=$6 log="$logs/$1.log" rc=0
     replace "$file" "$from" "$to"
@@ -87,11 +87,11 @@ mutant() {
     if [[ "$rc" == 0 ]]; then
         echo "SURVIVED $name ($test passed; log: $log)"; failed=1; return
     fi
-    if ! grep -E -q -- "$reason" "$log"; then
-        echo "WRONG-REASON $name ($test exited $rc without /$reason/)"; tail -40 "$log"; failed=1; return
+    if ! grep -F -q -- "$reason" "$log"; then
+        echo "WRONG-REASON $name ($test exited $rc without '$reason')"; tail -40 "$log"; failed=1; return
     fi
-    echo "KILLED $name: $test exited $rc with /$reason/"
-    grep -E -m1 -A4 -- "$reason" "$log" || true
+    echo "KILLED $name: $test exited $rc with '$reason'"
+    grep -F -m1 -A3 -- "$reason" "$log" || true
 }
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
@@ -118,10 +118,10 @@ if [[ "$check_only" != 1 ]]; then
     stop_load
 fi
 
-# A use-after-free has no promised shape: the order assertion, or the fault
-# it guards against.
-ORDER_DONE='a completed run closes the zone, releases the kernel graph, then retires the aperture|signal: 11|signal: 7|never came back'
-mutant E "$T_RETURN" 'retirement after an early return at Booted|signal: 11|signal: 7|never came back' "$host" \
+# Each order mutant is red at the witness's own order assertion: the steps
+# are recorded as the parts leave, before a use-after-free could fault.
+ORDER_DONE='a completed run closes the zone, releases the kernel graph, then retires the aperture'
+mutant E "$T_RETURN" 'retirement after an early return at Booted' "$host" \
     '        let _ = self.release();
         retire_part(self.booted, SoftRetirementStep::Engine, self.engine.take());' \
     '        retire_part(self.booted, SoftRetirementStep::Engine, self.engine.take());
@@ -144,7 +144,7 @@ mutant D "$T_DONE" "$ORDER_DONE" "$host" \
         );
         retire_part(self.booted, dispatcher_step, self.dispatcher.take());
         retire_part(self.booted, SoftRetirementStep::Kernel, self.kernel.take());'
-mutant G "$T_UNWIND" 'retirement after an unwind at PoolRunning|never came back' "$pool" \
+mutant G "$T_UNWIND" 'retirement after an unwind at PoolRunning' "$pool" \
     '        // An unwinding or failed driver: the report has no one to go to.
         let _ = self.stop();' \
     '        std::mem::forget(self.0.take());'
