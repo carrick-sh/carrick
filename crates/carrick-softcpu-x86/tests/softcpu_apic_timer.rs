@@ -3882,9 +3882,9 @@ fn a_faulting_enter_that_partly_wrote_a_chained_code_page_runs_the_new_block() {
         // skip:
         0xe9, // jmp B
     ]);
-    let skip = stable.len() as u64 + 4;
-    stable.extend_from_slice(&((PATCHED_VA - (LOOP_VA + skip)) as u32).to_le_bytes());
-    assert_eq!(skip, 44);
+    let after_jmp = stable.len() as u64 + 4;
+    stable.extend_from_slice(&((PATCHED_VA - (LOOP_VA + after_jmp)) as u32).to_le_bytes());
+    assert_eq!(after_jmp, 9 + 0x1e + 5);
     #[rustfmt::skip]
     let gp_handler = [
         0x48, 0x83, 0xc4, 0x08,       // add rsp, 8 (error code)
@@ -3936,6 +3936,106 @@ fn a_faulting_enter_that_partly_wrote_a_chained_code_page_runs_the_new_block() {
         machine.context().gpr[reg::RDX],
         (PATCH_AT - 1) * OLD + (ITERATIONS - PATCH_AT + 1) * NEW,
         "the faulting helper's store did not retire B's stale translation"
+    );
+    assert!(
+        machine.cpu().chained_block_count() + 32 >= blocks,
+        "{} chained of {blocks}",
+        machine.cpu().chained_block_count()
+    );
+}
+
+/// A helper store that returns normally must cut the chain at once: the
+/// execute guard's exit publication comes too late for a block that keeps
+/// running through its links. `A` and `B` form a hot chained loop. Every
+/// iteration `A` runs `PUSH imm32` (a complex-helper store) with `RSP` taken
+/// from a table: a scratch stack slot, except on iteration 100, where it
+/// points past `B` so the sign-extended value replaces `B`'s
+/// `MOV RBX, imm64`. `A` is already linked to `B`, so it enters `B` inside
+/// translated code, which must run the new immediate.
+#[test]
+fn a_helper_push_into_a_chained_code_page_cuts_the_chain_before_the_written_block() {
+    const LOOP_VA: u64 = 0xffff_8000_0005_0000;
+    const PATCHED_VA: u64 = LOOP_VA + 0x1000;
+    const TABLE_VA: u64 = LOOP_VA + 0x3000;
+    const OLD: u64 = 0x1122_3344;
+    const NEW: u64 = 0x51b2_c3d4;
+    const PATCH_AT: u64 = 100;
+    const ITERATIONS: u64 = 200;
+    let mut patched = vec![0x48, 0xbb]; // B: mov rbx, OLD
+    patched.extend_from_slice(&OLD.to_le_bytes());
+    #[rustfmt::skip]
+    patched.extend_from_slice(&[
+        0x48, 0x01, 0xda,                         // add rdx, rbx
+        0x49, 0x81, 0xf9, 0xc8, 0x00, 0x00, 0x00, // cmp r9, ITERATIONS
+        0x0f, 0x85, 0xe6, 0xef, 0xff, 0xff,       // jne A (one page back)
+        0xe6, 0x80,                               // out 0x80, al
+    ]);
+    #[rustfmt::skip]
+    let mut stable = vec![
+        // A:
+        0x49, 0xff, 0xc1,       // inc r9
+        0x49, 0x89, 0xe2,       // mov r10, rsp
+        0x4b, 0x8b, 0x24, 0xcc, // mov rsp, [r12 + r9*8]
+        0x68,                   // push NEW (sign-extended over the imm64)
+    ];
+    stable.extend_from_slice(&(NEW as u32).to_le_bytes());
+    stable.extend_from_slice(&[
+        0x4c, 0x89, 0xd4, // mov rsp, r10
+        0xe9, // jmp B
+    ]);
+    let after_jmp = stable.len() as u64 + 4;
+    stable.extend_from_slice(&((PATCHED_VA - (LOOP_VA + after_jmp)) as u32).to_le_bytes());
+    assert_eq!(after_jmp, 23);
+    let (mut machine, _, _) = setup_apic_machine(0, &SPIN);
+    let frame = machine.mem_mut().map_page(LOOP_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame.raw(), &stable);
+    let code_rw = Perms {
+        writable: true,
+        executable: true,
+        user: false,
+    };
+    let patched_frame = machine.mem_mut().map_page(PATCHED_VA, code_rw);
+    machine.mem_mut().write_gpa(patched_frame.raw(), &patched);
+    let table = machine.mem_mut().map_page(TABLE_VA, Perms::KERNEL_RW);
+    let entries: Vec<u8> = (0..=ITERATIONS)
+        .flat_map(|i| {
+            if i == PATCH_AT {
+                PATCHED_VA + 10
+            } else {
+                STACK_VA + 0x400
+            }
+            .to_le_bytes()
+        })
+        .collect();
+    machine.mem_mut().write_gpa(table.raw(), &entries);
+    let ctx = machine.context_mut();
+    ctx.rip = LOOP_VA;
+    ctx.gpr[reg::RDX] = 0;
+    ctx.gpr[reg::R9] = 0;
+    ctx.gpr[reg::R12] = TABLE_VA;
+    let mut blocks = 0;
+    loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks < 10_000, "the loop never left"),
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    assert_eq!(
+        machine.mem_mut().read_bytes(patched_frame.raw() + 2, 8),
+        NEW.to_le_bytes(),
+        "PUSH did not reach B"
+    );
+    assert_eq!(machine.context().gpr[reg::R9], ITERATIONS);
+    assert_eq!(
+        machine.context().gpr[reg::RDX],
+        (PATCH_AT - 1) * OLD + (ITERATIONS - PATCH_AT + 1) * NEW,
+        "the helper's store did not cut the chain before B's stale translation"
     );
     assert!(
         machine.cpu().chained_block_count() + 32 >= blocks,

@@ -1272,11 +1272,17 @@ impl SoftCpuContext {
         planned: &crate::block::PlannedBlock,
         prepared: &PreparedBlock,
     ) -> Result<u64, EmitError> {
+        // Every exit from translated code converges here. A helper that
+        // stored and then faulted (ENTER's push before its frame copy, any
+        // multi-store instruction) leaves its authenticated code frames
+        // pending; publish them before the memory binding goes away so no
+        // exit path can keep a stale block or chain link. Publishing a frame
+        // whose store never landed only costs a retranslation.
         struct Guard<'a>(&'a mut SoftCpuContext);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 self.0.release_split_lock_if_held();
-                self.0.pending_code_write_frames = [None, None];
+                self.0.flush_pending_code_writes();
                 self.0.active_mem_ptr = None;
                 self.0.active_translate_fn = None;
                 self.0.active_mem_op_fn = None;
@@ -1774,6 +1780,8 @@ extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64)
             u64::from(ctx.exit_reason != EXIT_REASON_RESTART)
         }
         Err(exc) => {
+            // Stores that committed before the fault stay pending; the
+            // execute guard publishes them as the block exits.
             // REP comparison faults restore the pre-instruction flags (SDM
             // REPE/REPNE). Completed index/count progress remains restartable.
             if insn.is_string_instruction()
