@@ -8262,8 +8262,7 @@ pub(crate) struct WindowSlotEntry {
 impl WindowSlotEntry {
     /// Whether no retained source of any MM still names this chunk.
     pub(crate) fn released(&self) -> bool {
-        self.pending_holders.is_empty()
-            && self.sources.iter().all(|source| source.strong_count() == 0)
+        self.sources.iter().all(|source| source.strong_count() == 0)
     }
 
     /// Record one more source mapping this chunk, dropping dead ones.
