@@ -1343,6 +1343,59 @@ mod host_pipe_read_pin_tests {
     }
 
     #[test]
+    fn host_pipe_read_clamps_owner_and_unowned_staging() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        use std::os::fd::AsRawFd as _;
+
+        let requested = carrick_mem::HostStagingLen::MAX * 2 + 17;
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(&vec![0x6d; requested]).unwrap();
+        input.seek(SeekFrom::Start(0)).unwrap();
+        let input_fd = input.as_raw_fd();
+        let context = crate::dispatch::SyscallDispatcher::new()
+            .capture_one_task_context()
+            .unwrap();
+        let target = || {
+            HostPipeReadTarget::new(
+                input_fd,
+                None,
+                true,
+                crate::dispatch::wait_authority::WaitFdAuthority::Empty,
+            )
+        };
+
+        let mut unowned = LinearMemory::new(MEM_BASE, vec![0; requested + 4096]);
+        assert_eq!(
+            read_host_pipe(&context, &mut unowned, MEM_BASE, requested, target()).unwrap(),
+            DispatchOutcome::Returned {
+                value: carrick_mem::HostStagingLen::MAX as i64,
+            }
+        );
+
+        input.seek(SeekFrom::Start(0)).unwrap();
+        let mut owner = OwnerMemory {
+            bytes: Arc::new(Mutex::new(vec![0; requested + 4096])),
+            prepared_lengths: Arc::new(Mutex::new(Vec::new())),
+            fail_prepare: false,
+            wait_prepare: None,
+        };
+        let (outcome, allocations) = crate::dispatch::allocation_meter::measure_stats(|| {
+            read_host_pipe(&context, &mut owner, MEM_BASE, requested, target()).unwrap()
+        });
+        assert_eq!(
+            outcome,
+            DispatchOutcome::Returned {
+                value: carrick_mem::HostStagingLen::MAX as i64,
+            }
+        );
+        assert!(
+            allocations.bytes <= (carrick_mem::HostStagingLen::MAX + 64 * 1024) as u64,
+            "owner host-pipe staging allocated {} bytes",
+            allocations.bytes
+        );
+    }
+
+    #[test]
     fn owner_prepare_fault_does_not_consume_pipe_bytes() {
         let mut fds = [-1; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
