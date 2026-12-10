@@ -536,7 +536,7 @@ impl<'a> FsView<'a> {
         // writes succeed keeps a failing copy from leaving a partial link.
         let mut nonce = [0; 16];
         if getrandom::fill(&mut nonce).is_err() {
-            return Some(Err(linux_errno::EIO));
+            return Some(Err(carrick_abi::LINUX_EIO));
         }
         let id = u128::from_ne_bytes(nonce);
         let (parent, _) = target.rsplit_once('/')?;
@@ -557,11 +557,11 @@ impl<'a> FsView<'a> {
                     Source::Host(fd) => {
                         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
                         unsafe { libc::fstat(fd.raw(), &mut stat) }.host_syscall_errno()?;
-                        u64::try_from(stat.st_size).map_err(|_| linux_errno::EOVERFLOW)?
+                        u64::try_from(stat.st_size).map_err(|_| carrick_abi::LINUX_EOVERFLOW)?
                     }
                     Source::Memory(contents) => contents.len()?,
                 };
-                let size = usize::try_from(size).map_err(|_| linux_errno::EOVERFLOW)?;
+                let size = usize::try_from(size).map_err(|_| carrick_abi::LINUX_EOVERFLOW)?;
                 backend.create_file(&temp).map_err(map_error)?;
                 vfs.dentry_cache.entry_created(&temp, None);
                 let result = (|| {
@@ -609,7 +609,7 @@ impl<'a> FsView<'a> {
                             vfs.dentry_cache.entry_moved(&temp, target, None);
                             Ok(())
                         }
-                        _ => Err(linux_errno::EIO),
+                        _ => Err(carrick_abi::LINUX_EIO),
                     }
                 })();
                 if result.is_err() {
