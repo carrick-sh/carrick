@@ -17,6 +17,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use carrick_guest_arch::FrameGpa;
+use carrick_hal::MemPerms;
 use carrick_mem::arch_sysregs::{MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP};
 use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, Report, Stop, run};
 use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor};
@@ -34,11 +35,11 @@ const TABLES: u64 = 0x10_0000;
 const CODE: u64 = 0x4000;
 const VBAR: u64 = 0x8000;
 // VA page 1 and page 2 of the straddle, and where each lives physically.
-// Page 2's frame is far from page 1's, at a lower address.
+// Leave one backing page between the two data frames.
 const PAGE1_VA: u64 = 0x1_0000;
 const PAGE2_VA: u64 = PAGE1_VA + PAGE;
 const PAGE1_PA: u64 = 0x6_0000;
-const PAGE2_PA: u64 = 0x2_0000;
+const PAGE2_PA: u64 = PAGE1_PA + 2 * PAGE;
 
 // Values the guest stores, and the page fill it loads: distinct high-bit
 // words, so a truncated, swapped or sign-extended element shows.
@@ -169,10 +170,28 @@ fn fixture(row: Row, at: u64, page2: Page2) -> Fixture {
         TABLES + 3 * PAGE,
         CODE,
         VBAR,
-        PAGE1_PA,
-        PAGE2_PA,
     ] {
         memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+    }
+    if page2 == Page2::Mapped {
+        // One stage-2 window fixes the host offsets. The intervening frame
+        // has no stage-1 mapping.
+        memory
+            .stage2_mut()
+            .map_owned_anonymous(
+                PAGE1_PA,
+                PAGE2_PA - PAGE1_PA + PAGE,
+                MemPerms {
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                false,
+            )
+            .expect("spaced data frames");
+    } else {
+        memory.map_zero(FrameGpa::new(PAGE1_PA)).expect("page 1");
+        memory.map_zero(FrameGpa::new(PAGE2_PA)).expect("page 2");
     }
     let table = |next: u64| next | 0b11;
     // AF, inner shareable, AttrIndx 0, EL1 read/write, a page descriptor.
