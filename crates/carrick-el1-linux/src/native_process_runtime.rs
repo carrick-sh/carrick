@@ -20142,9 +20142,25 @@ mod tests {
             let before = channel.generation.generation();
             activate(&runtime, source, &task, child);
             let (child_address, _, _) = resources(child);
+            // #3860 review P0-3 (3): by the time the exit notifies anyone,
+            // the borrower has given up its hold on the MM, though its loan
+            // is still in the table for its end to wake the lender. A
+            // lender exiting in this window owns its MM outright.
+            let departed_probes = core::sync::atomic::AtomicUsize::new(0);
+            let departed_probe = || {
+                let graph = runtime.graph.lock();
+                assert!(graph.vfork_loans.lent_by(child, parent));
+                assert_eq!(
+                    graph.vfork_loans.tenancy(parent),
+                    vfork_loans::MmTenancy::Owned,
+                    "a departed borrower still counted as a holder of its lender's MM"
+                );
+                departed_probes.fetch_add(1, Ordering::AcqRel);
+            };
             let mut entry = runtime
                 .enter(source, &task, words(child_address), &mut service)
                 .unwrap();
+            entry.exit_notification_probe = Some(&departed_probe);
             if exec_first {
                 // Exec admission releases the parent while the child runs on.
                 entry.release_vfork_parent().unwrap();
@@ -20166,6 +20182,7 @@ mod tests {
             assert_eq!(entry.take_run_failure(), None);
             assert!(entry.take_handoff_receipt().is_some());
             drop(entry);
+            assert_eq!(departed_probes.load(Ordering::Acquire), 1);
             assert!(runtime.graph.lock().vfork_loans.is_empty());
             // #3799 step 6: the borrower's exit returned its record and
             // retired nothing: the MM it ran on is its lender's.
