@@ -2,8 +2,9 @@
 //! armed on the signal-pump kqueue (so a busy in-guest vCPU is kicked on
 //! expiry); `arm_itimer` returns `true` when it owns delivery and `false` (no
 //! pump kq yet — e.g. a fresh fork child) so the caller spawns the shared
-//! wall-clock fallback thread. POSIX per-process timers get their own firing
-//! thread from [`HvfTimerFiring::spawn_posix_firing`]. The neutral slot
+//! wall-clock fallback thread. POSIX per-process timers live in the carrier's
+//! `PosixTimerTable` and fire on its one timer thread; this lane supplies only
+//! the delivery ([`TimerDelivery::posix_firing`]). The neutral slot
 //! mutation is the timer-core's; this struct only owns the kqueue glue.
 //!
 //! The registered-backend handle the dispatch arm reads
@@ -14,8 +15,8 @@
 use std::sync::Arc;
 
 use carrick_hal::guest_timer_bridge::{TimerCoreBridge, TimerFiring};
-use carrick_hal::posix_timer::PosixArm;
-use carrick_hal::{GuestTimerBridge, PosixTimerSpec, TimerArm, TimerDelivery, TimerSpecNs};
+use carrick_hal::posix_timer::{PosixArm, PosixFiring};
+use carrick_hal::{TimerArm, TimerDelivery, TimerSpecNs};
 use carrick_timer_core::{CpuNs, WallNs};
 
 pub struct HvfTimerDelivery;
@@ -31,52 +32,6 @@ pub struct HvfTimerFiring;
 impl TimerFiring for HvfTimerFiring {
     fn spawn_itimer_fallback(which: usize, generation: u64, spec: TimerSpecNs) {
         crate::itimer::spawn_fallback_timer(which, generation, spec);
-    }
-
-    /// Spawn the firing thread for POSIX timer `id`: the shared timer-core
-    /// loop, publishing after `spec.value` then every `spec.interval` until
-    /// the timer is re-armed or deleted (generation bump).
-    ///
-    /// HVF honours `target_tid`: with `SIGEV_THREAD_ID` the expiry is
-    /// THREAD-directed through `publish_pending_for`, and only an unspecified
-    /// target falls back to the process-directed publication. The kqueue
-    /// signal pump then kicks the targeted or in-guest vCPU. The thread name
-    /// is the lane's existing fixed `carrick-posix-timer` (not per-`id`), so
-    /// every existing trace/debugger filter keeps matching. The timer id and
-    /// sigevent value remain in the ingress event's SI_TIMER payload.
-    fn spawn_posix_firing(id: i32, armed: &PosixArm, spec: TimerSpecNs) {
-        let signum = armed.signum;
-        let generation = armed.generation;
-        let slot = armed.slot.clone();
-        let timer_slot = slot.clone();
-        let target_tid = armed.target_tid;
-        let value = armed.si_value;
-        let on_fire = move || {
-            let info = carrick_signal_linux::PendingTimerInfo {
-                id,
-                overrun: timer_slot
-                    .overruns
-                    .load(std::sync::atomic::Ordering::SeqCst) as i32,
-                value,
-            };
-            if let Some(tid) = target_tid {
-                crate::host_signal::publish_thread_timer_signal(tid, signum, info);
-            } else {
-                crate::host_signal::publish_process_timer_signal(signum, Some(info));
-            }
-        };
-        let _ = std::thread::Builder::new()
-            .name("carrick-posix-timer".to_owned())
-            .spawn(move || {
-                let cpu_sampler = carrick_hal::timer_delivery::posix_cpu_clock(slot.clock_kind);
-                carrick_hal::posix_timer::run_fallback_with_cpu(
-                    slot,
-                    generation,
-                    spec,
-                    cpu_sampler,
-                    on_fire,
-                );
-            });
     }
 
     /// Publish a process-directed signal from a host-side producer: the
@@ -182,16 +137,38 @@ impl TimerDelivery for HvfTimerDelivery {
         }
     }
 
-    fn arm_posix(&self, id: i32, spec: TimerSpecNs) -> Option<PosixTimerSpec> {
-        // Through the bridge, not a second arm path: the arm mutates the
-        // neutral slot, spawns `HvfTimerFiring`'s firing thread and returns
-        // the previous spec, exactly as the dispatch arm would.
-        HvfGuestTimers::new().posix_arm(id, spec)
-    }
-
-    fn disarm_posix(&self, id: i32) {
-        // A zero-value arm disarms (generation bump retires the firing thread).
-        let _ = HvfGuestTimers::new().posix_arm(id, TimerSpecNs::DISARM);
+    /// HVF's POSIX-timer delivery. The arm, the timing and the retirement
+    /// are the carrier's `PosixTimerTable` (one timer thread per carrier);
+    /// this is only HOW an expiry reaches the guest on this lane.
+    ///
+    /// HVF honours `target_tid`: with `SIGEV_THREAD_ID` the expiry is
+    /// THREAD-directed, and only an unspecified target falls back to the
+    /// process-directed publication. The kqueue signal pump then kicks the
+    /// targeted or in-guest vCPU. The timer id and sigevent value ride in
+    /// the ingress event's SI_TIMER payload.
+    fn posix_firing(&self, id: i32, armed: &PosixArm) -> Option<PosixFiring> {
+        let signum = armed.signum;
+        let timer_slot = armed.slot.clone();
+        let target_tid = armed.target_tid;
+        let value = armed.si_value;
+        let on_fire = move || {
+            let info = carrick_signal_linux::PendingTimerInfo {
+                id,
+                overrun: timer_slot
+                    .overruns
+                    .load(std::sync::atomic::Ordering::SeqCst) as i32,
+                value,
+            };
+            if let Some(tid) = target_tid {
+                crate::host_signal::publish_thread_timer_signal(tid, signum, info);
+            } else {
+                crate::host_signal::publish_process_timer_signal(signum, Some(info));
+            }
+        };
+        Some(PosixFiring {
+            cpu_now: carrick_hal::timer_delivery::posix_cpu_clock(armed.slot.clock_kind),
+            on_fire: Box::new(on_fire),
+        })
     }
 
     fn current_arm(&self, which: usize) -> Option<TimerArm> {

@@ -1341,6 +1341,11 @@ where
     /// the carrier lease retire. The engine still maps the EL1 region
     /// throughout.
     fn release(&mut self) -> Result<(), String> {
+        // Stop the carrier's guest timers and join its one timer thread
+        // (#3833) before the zone closes and the kernel graph retires.
+        if let Some(kernel) = self.kernel.as_ref() {
+            kernel.shutdown_timers();
+        }
         let closed = self.zone.as_mut().map_or(Ok(()), SoftZone::close);
         retire_part(self.booted, SoftRetirementStep::Zone, self.zone.take());
         retire_part(
@@ -2881,40 +2886,100 @@ mod tests {
         }
     }
 
-    /// #3631 L2b-2: the soft dispatcher's timer bridge is the one every
-    /// product carrier hands its dispatchers, so a POSIX timer the kernel
-    /// creates gets an id and arms, as on KVM and soft x86. On main the soft
-    /// carrier handed `RefusingSoftTimerBridge`, whose `timer_create`
-    /// answered -1 and whose arm answered `None`.
+    /// #3631 L2b-2 + #3833: the soft dispatcher's bridges are the same ones
+    /// every product carrier hands its dispatchers (`KickerGuestTimers`), and
+    /// its POSIX timers live on its carrier kernel's `PosixTimerTable` /
+    /// `TimerOwner` through the production `SyscallDispatcher`.
     #[test]
     fn soft_bridges_create_and_arm_a_posix_timer() {
+        use carrick_kernel::compat::SyscallArgs;
+        use carrick_kernel::dispatch::LinearMemory;
+
         let _guard = SOFT_SIGNAL_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let timers = soft_bridges().timers;
-        let id = timers.posix_create_with_target_and_value(
-            i32::try_from(carrick_abi::LINUX_CLOCK_MONOTONIC).expect("clock id"),
-            carrick_abi::LINUX_SIGALRM,
-            None,
-            0x5a5a_0000_0001,
+        let mut dispatcher = SyscallDispatcher::with_bridges(soft_bridges());
+        let ctx = dispatcher
+            .capture_one_task_context()
+            .expect("capture root KernelContext");
+        let mut memory = LinearMemory::new(0x4000, vec![0; 0x100]);
+        let reporter = CompatReporter::default();
+        let mut far = [0u8; 32];
+        far[16..24].copy_from_slice(&3600_i64.to_le_bytes());
+        memory.write_bytes(0x4040, &far).expect("write itimerspec");
+
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::TIMER_CREATE.raw(),
+                        SyscallArgs::from(
+                            [carrick_abi::LINUX_CLOCK_MONOTONIC, 0, 0x4000, 0, 0, 0,]
+                        ),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("dispatch timer_create"),
+            DispatchOutcome::Returned { value: 0 }
         );
-        assert!(id >= 0, "the soft timer bridge refused timer_create: {id}");
-        let armed = timers.posix_arm(
-            id,
-            carrick_hal::TimerSpecNs {
-                value: 3_600_000_000_000,
-                interval: 0,
-            },
+        let id = u64::from(u32::from_le_bytes(
+            memory
+                .read_bytes(0x4000, 4)
+                .expect("read timer id")
+                .try_into()
+                .expect("4-byte timer id"),
+        ));
+        assert_eq!(id, 1, "the soft carrier allocates its own first timer id");
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::TIMER_SETTIME.raw(),
+                        SyscallArgs::from([id, 0, 0x4040, 0, 0, 0]),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("dispatch timer_settime"),
+            DispatchOutcome::Returned { value: 0 }
         );
-        let remaining = timers.posix_remaining(id);
-        assert!(timers.posix_delete(id), "delete the soft timer {id}");
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::TIMER_GETTIME.raw(),
+                        SyscallArgs::from([id, 0x4080, 0, 0, 0, 0]),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("dispatch timer_gettime"),
+            DispatchOutcome::Returned { value: 0 }
+        );
+        let cur = memory.read_bytes(0x4080, 32).expect("read cur itimerspec");
+        let rem_sec = i64::from_le_bytes(cur[16..24].try_into().expect("tv_sec"));
+        let rem_nsec = i64::from_le_bytes(cur[24..32].try_into().expect("tv_nsec"));
         assert!(
-            armed.is_some(),
-            "the soft timer bridge refused to arm timer {id}"
+            rem_sec > 0 || rem_nsec > 0,
+            "the armed soft timer {id} has no remaining time: ({rem_sec}, {rem_nsec})"
         );
-        assert!(
-            remaining.is_some_and(|spec| spec.value > 0),
-            "the armed soft timer {id} has no remaining time: {remaining:?}"
+        assert_eq!(
+            dispatcher
+                .dispatch(
+                    &ctx,
+                    SyscallRequest::new(
+                        carrick_abi::syscall::nr::TIMER_DELETE.raw(),
+                        SyscallArgs::from([id, 0, 0, 0, 0, 0]),
+                    ),
+                    &mut memory,
+                    &reporter,
+                )
+                .expect("dispatch timer_delete"),
+            DispatchOutcome::Returned { value: 0 }
         );
     }
 

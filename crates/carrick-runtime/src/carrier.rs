@@ -1909,7 +1909,11 @@ fn shutdown_carrier_with_terminal(
         wait_observer,
         || {
             if let Some(runtime) = carrier.kernel_runtime() {
-                runtime.directory().shutdown_carrier_runtime()
+                let drained = runtime.directory().shutdown_carrier_runtime();
+                // The carrier's guest timers die with it: delete them, refuse
+                // later arms and join the carrier's one timer thread (#3833).
+                runtime.kernel().shutdown_timers();
+                drained
             } else {
                 Ok(())
             }
@@ -3663,6 +3667,60 @@ pub(crate) mod tests {
         let next = CarrierRuntime::new_for_tests().expect("next lifecycle window");
         assert_ne!(next.generation(), carrier.generation());
         shutdown_carrier_with(&next, || Ok(())).expect("close second carrier");
+    }
+
+    /// Carrier shutdown closes the carrier kernel's guest-timer owner
+    /// (#3833): it deletes every guest timer, joins the carrier's one timer
+    /// thread and refuses later arms. What "closed" does to armed timers and
+    /// the thread is witnessed on the owner itself in carrick-kernel
+    /// (`an_arm_lands_on_its_own_carrier_and_every_retiring_site_reaps_the_timer_thread`).
+    #[test]
+    fn carrier_shutdown_closes_its_kernel_timer_owner() {
+        if isolated_fixture_process(&[]) {
+            return;
+        }
+        let carrier = CarrierRuntime::new_for_tests().expect("carrier");
+        let lease = carrier.reserve(launch("timer-owner")).expect("reserve");
+        let container = Arc::new(Container::new(lease.launch().clone()));
+        let bootstrap = carrick_kernel::kernel::RootBootstrap::for_reference_model(
+            5_801,
+            carrick_hal::ThreadId::synthetic_for_tests(5_801),
+            "timer-owner-init".to_owned(),
+        )
+        .expect("bootstrap")
+        .with_container(container);
+        let root = carrier
+            .boot_kernel_root(bootstrap, |_, _, _| Ok(()))
+            .expect("root");
+        activate_first_root(&carrier, &root);
+        lease.mark_running().expect("running");
+        carrier.record_vm_lifecycle_for_test(0, 7);
+        carrier.record_vm_lifecycle_for_test(1, 7);
+        drop(lease);
+        let kernel = Arc::clone(root.kernel());
+        assert!(
+            !kernel.guest_timer_census().shut_down,
+            "a live carrier's timer owner accepts arms"
+        );
+
+        // The production drain, not an injected one. The abandoned lease's
+        // failure stays visible in the result; the carrier still closes.
+        let closed = shutdown_carrier_with(&carrier, || {
+            carrier.record_vm_lifecycle_for_test(2, -1);
+            carrier.record_vm_lifecycle_for_test(3, -1);
+            Ok(())
+        });
+        assert!(closed.is_err(), "the lost lease must remain visible");
+        assert_eq!(snapshot(&carrier).state, CarrierAdmissionState::Closed);
+        assert_eq!(
+            kernel.guest_timer_census(),
+            carrick_hal::timer_owner::TimerOwnerCensus {
+                armed: 0,
+                thread_live: false,
+                shut_down: true,
+            },
+            "carrier shutdown must close the carrier's timer owner"
+        );
     }
 
     #[test]

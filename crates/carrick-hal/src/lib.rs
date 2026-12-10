@@ -117,6 +117,7 @@ pub mod posix_signal_kick;
 pub use posix_signal_kick::PosixSignalKick;
 pub mod posix_timer;
 pub mod timer_delivery;
+pub mod timer_owner;
 pub use timer_delivery::{
     FallbackTimerDelivery, PosixTimerSpec, TimerArm, TimerDelivery, TimerSpecNs,
 };

@@ -805,11 +805,6 @@ pub fn reinit_after_fork() {
     // re-spawns its own pump (which calls set_pump_kqueue). Until then, no
     // EVFILT_USER target — publish_process_signal still wakes via the pipe.
     PUMP_KQUEUE.store(-1, Ordering::SeqCst);
-    // POSIX timers registered by the parent have their fallback threads dead
-    // in the child (fork copies only the calling thread). Clear the registry
-    // so the child doesn't accidentally reuse the parent's timer IDs without
-    // a backing thread.
-    crate::posix_timer::clear();
     // Interval timers (setitimer/alarm) are NOT inherited across fork on Linux
     // (POSIX: a fork child starts with all timers cleared). The neutral
     // itimer-core slot state is copied by libc::fork; without this clear the
