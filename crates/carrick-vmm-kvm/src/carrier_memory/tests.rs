@@ -123,6 +123,21 @@ fn prepare_settlement_refuses_a_leaf_outside_its_ceiling() {
     test_support::prepare_settlement_refuses_a_leaf_outside_its_ceiling(real_memory_io);
 }
 #[test]
+fn prepare_settlement_accepts_a_page_a_sibling_unmapped_before_it() {
+    carrick_test_support::require_kvm!();
+    test_support::prepare_settlement_accepts_a_page_a_sibling_unmapped_before_it(real_memory_io);
+}
+#[test]
+fn prepare_settlement_with_its_editor_held_refuses_a_retired_leaf() {
+    carrick_test_support::require_kvm!();
+    test_support::prepare_settlement_with_its_editor_held_refuses_a_retired_leaf(real_memory_io);
+}
+#[test]
+fn prepare_settlement_refuses_a_page_whose_return_settled_before_it() {
+    carrick_test_support::require_kvm!();
+    test_support::prepare_settlement_refuses_a_page_whose_return_settled_before_it(real_memory_io);
+}
+#[test]
 fn inherited_inventory_edge_survives_protect_advancing_mapping_generation() {
     carrick_test_support::require_kvm!();
     test_support::inherited_inventory_edge_survives_protect_advancing_mapping_generation(

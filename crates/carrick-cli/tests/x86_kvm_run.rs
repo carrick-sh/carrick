@@ -6625,6 +6625,76 @@ fn run_mounted_binary_within_on_cpus(
     (output, Some(capture_path))
 }
 
+/// #3153: four threads of one MM each map, touch and unmap 16 fresh pages
+/// round after round (`x86_threads_first_touch.c`, `-DREUSE_ROUNDS`), on
+/// four CPUs. One thread's first touch is granted a window that also covers
+/// a sibling's adjacent fresh map, and that sibling can touch and `munmap`
+/// its pages before the host settles the grant: the leaf is then retired,
+/// or already cleared by another CPU's settlement of the owed return. The
+/// carrier used to quarantine itself on either ("guest MMU publication live
+/// descriptor mismatch", "private witness terminal/backing mismatch", exit
+/// 125): 4 of 40 debug runs under load on main. Every round also checks
+/// that its fresh pages read zero (exit 97) and its words read back (99),
+/// so a grant settled over the wrong page cannot pass. The same fixture
+/// runs natively first as the oracle.
+#[test]
+fn mounted_static_x86_threads_map_touch_unmap_rounds_settle_beside_sibling_unmaps() {
+    if skip_without_kvm() {
+        return;
+    }
+    let soft = using_soft_vcpu();
+    // The soft CPU takes about 0.3 ms per first touch; four rounds stay
+    // inside the fixture's own ten-second bound.
+    let (rounds, runs) = if soft { (4, 1) } else { (64, 4) };
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("threads-map-touch-unmap");
+    let define = format!("-DREUSE_ROUNDS={rounds}");
+    compile_assembly_with_flags(
+        "x86_threads_first_touch.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+            "-DPAGES=16",
+            &define,
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native threads-map-touch-unmap oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"ok\n", "native oracle");
+    for run in 0..runs {
+        let run_dir = tempfile::tempdir().unwrap();
+        let (mut command, _) = mounted_run_command(
+            &elf,
+            &format!("threads-map-touch-unmap-{run}"),
+            false,
+            &empty_image_archive(),
+            None,
+            &[],
+            run_dir.path(),
+        );
+        command.env("CARRICK_EXPOSED_CPUS", "4");
+        let guest = Command::from_std(command)
+            .timeout(Duration::from_secs(60))
+            .output()
+            .expect("run the threads-map-touch-unmap guest");
+        assert_eq!(
+            guest.status.code(),
+            Some(7),
+            "run {run}: 93 is a failed map, 94 a thread that did not start, 97 a fresh \
+             page that did not read zero, 99 a page that did not read back, 125 a \
+             carrier failure. Stdout: {} Stderr: {}",
+            String::from_utf8_lossy(&guest.stdout),
+            String::from_utf8_lossy(&guest.stderr)
+        );
+        assert_eq!(guest.stdout, b"ok\n", "run {run}");
+    }
+}
+
 // Host stack capture may attach to and stop its carrier. Keep this witness
 // outside the parallel KVM test population while preserving the normal
 // parallelism of every other KVM test.
