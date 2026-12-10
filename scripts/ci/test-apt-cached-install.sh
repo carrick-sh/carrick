@@ -55,7 +55,8 @@ case ${0##*/} in
                 echo '     release v=24.04,o=Ubuntu,a=noble,n=noble,l=Ubuntu,c=main,b=amd64'
             fi
         else
-            package=${2%%:*}
+            [[ $2 == -- ]] || exit 99
+            package=${3%%:*}
             echo "candidate $package" >> "$state/calls"
             if [[ $package == llvm && ( $mode == missing || ( $mode == recover && ! -f $state/ubuntu.sources ) ) ]]; then
                 printf 'llvm:\n  Installed: (none)\n  Candidate: (none)\n'
@@ -65,6 +66,10 @@ case ${0##*/} in
         fi
         ;;
     dpkg)
+        if [[ $1 == --print-architecture ]]; then
+            echo amd64
+            exit 0
+        fi
         [[ $1 == -i && $# == 2 && $2 == "$state/cache/llvm.deb" ]] || exit 99
         echo dpkg >> "$state/calls"
         ;;
@@ -97,6 +102,7 @@ check() {
         <(printf '%s\n' "$expected") "$state/calls"
     case $mode in
         recover)
+            grep -Fxq 'URIs: https://archive.ubuntu.com/ubuntu' "$state/ubuntu.sources"
             grep -Fxq 'Suites: noble noble-updates' "$state/ubuntu.sources"
             grep -Fxq 'Components: main restricted universe multiverse' "$state/ubuntu.sources"
             grep -Fxq 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$state/ubuntu.sources"
