@@ -3228,6 +3228,62 @@ fn a_hot_loop_chains_inside_translated_code() {
     }
 }
 
+/// `call next; pop rdx; inc rcx; jmp start`: a direct call and the block it
+/// calls, in a loop that leaves the stack where it was and keeps the return
+/// address the call pushed.
+const CALL_LOOP: [u8; 11] = [
+    0xe8, 0x00, 0x00, 0x00, 0x00, // call +0
+    0x5a, // pop rdx
+    0x48, 0xff, 0xc1, // inc rcx
+    0xeb, 0xf5, // jmp start
+];
+
+/// A direct `CALL` is a chained edge (#3863): the call block's exit is
+/// linked to its callee, so a loop of calls stays inside translated code
+/// and never reaches the resolver. With in-JIT chaining off the call still
+/// runs in translated code, one dispatcher entry a block.
+#[test]
+fn a_direct_call_chains_to_its_callee_inside_translated_code() {
+    for jit in [true, false] {
+        let (mut machine, _, _) = setup_apic_machine(0, &CALL_LOOP);
+        machine.cpu_mut().set_jit_chaining(jit);
+        let rsp = machine.context().gpr[reg::RSP];
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
+        // Two blocks a round: the call, and the rest.
+        assert_eq!(machine.context().gpr[reg::RCX], CHAIN_QUANTUM / 2);
+        assert_eq!(machine.context().gpr[reg::RSP], rsp);
+        assert_eq!(
+            machine.context().gpr[reg::RDX],
+            CODE_VA + 5,
+            "all 64 bits of a kernel-half return address"
+        );
+        let cpu = machine.cpu();
+        assert_eq!(cpu.translation_count(), 2);
+        assert_eq!(cpu.cflow_resolution_count(), 0, "jit={jit}");
+        if jit {
+            assert!(
+                cpu.dispatch_count()
+                    <= 3 + CHAIN_QUANTUM / carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS,
+                "{} dispatcher entries for {CHAIN_QUANTUM} blocks",
+                cpu.dispatch_count()
+            );
+            assert_eq!(cpu.chain_link_count(), 2, "the call edge and the jump back");
+        } else {
+            assert_eq!(cpu.dispatch_count(), CHAIN_QUANTUM);
+            assert_eq!(cpu.chain_link_count(), 0);
+        }
+        assert_eq!(
+            cpu.dispatch_count() + cpu.chained_block_count(),
+            CHAIN_QUANTUM,
+            "every block is a dispatcher entry or a chained one"
+        );
+    }
+}
+
 /// How many blocks a warmed spinning machine runs inside translated code
 /// before its launch first looks for asynchronous work: the launch whose
 /// predicate reports a kick on its first evaluation.
