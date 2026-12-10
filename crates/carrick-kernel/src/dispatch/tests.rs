@@ -1907,7 +1907,15 @@ mod overlay_dispatch_tests {
         use std::os::unix::fs::FileExt;
         use std::os::unix::fs::MetadataExt;
 
+        // Linux reopens the unlinked inode via `/proc/self/fd` so `SEEK_DATA`/
+        // `SEEK_HOLE` skips a 1 TiB sparse hole in O(data extents). Non-Linux
+        // hosts cannot reopen an unlinked vnode without sharing the guest's
+        // offset and intentionally fall back to whole-range `pread`, so test a
+        // 4 MiB sparse file there (still 4x the staging budget).
+        #[cfg(target_os = "linux")]
         const LOGICAL_SIZE: u64 = 1 << 40;
+        #[cfg(not(target_os = "linux"))]
+        const LOGICAL_SIZE: u64 = 4 * 1024 * 1024;
         const PAYLOAD_OFFSET: usize = 1024 * 1024 + 3;
         const HOST_STAGING_BUDGET: u64 = 1024 * 1024;
 
