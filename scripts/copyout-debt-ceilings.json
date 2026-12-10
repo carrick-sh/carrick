@@ -23,7 +23,7 @@
     },
     {
       "path": "crates/carrick-kernel/src/dispatch/io_buffers.rs",
-      "ceiling": 6
+      "ceiling": 5
     },
     {
       "path": "crates/carrick-kernel/src/dispatch/io_pipe.rs",
