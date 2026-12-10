@@ -15,6 +15,7 @@ vm_free = [
   "carrick-kernel::dispatch::overlay_dispatch_tests::host_file_read_and_pread_return_a_bounded_short_count",
   "carrick-kernel::dispatch::overlay_dispatch_tests::{zero_device_read_and_pread_commit_a_writable_prefix,self_pagemap_read_advances_by_the_writable_prefix}",
   "carrick-kernel::dispatch::ioring::tests::ring_readv_reports_invalid_vector_count",
+  "carrick-kernel::dispatch::ioring::tests::{ring_file_reads_return_short_counts_at_the_staging_limit,ring_receive_staging_refusal_preserves_the_next_datagram}",
   "carrick-kernel::integration::syscall_fs_open::open_o_tmpfile_materializes_via_proc_self_fd_linkat",
   "carrick-kernel::dispatch::overlay_dispatch_tests::linkat_tmpfile_keeps_trailing_holes_and_bytes",
 ]
