@@ -196,7 +196,7 @@ embed = [
 # applied per retained lifecycle page; this does not complete guest waits.
 vm_free = [
   "carrick-kernel::kernel::tests::production_namespaced_roots_grow_local_identity_storage (nine simultaneous production roots cross local metadata growth; each namespace retains PID 1)",
-  "carrick-el1-linux::native_process_runtime::host_test_support::{arm_exit_group_retires_a_parked_edit_member_through_its_own_checkpoint,exit_group_retires_a_parked_edit_member_through_its_own_checkpoint} (#3862: production exit_group, scheduler selection and resume_checkpoint keep a parked native-owned member live until it retires its exact lifecycle entry; ARM and x86 contexts)",
+  "carrick-el1-linux::native_process_runtime::host_test_support::{arm_exit_group_retires_a_parked_edit_member_through_its_own_checkpoint,exit_group_retires_a_parked_edit_member_through_its_own_checkpoint,arm_ring_exit_group_retires_a_parked_root_through_its_own_checkpoint,x86_ring_exit_group_retires_a_parked_root_through_its_own_checkpoint} (#3862: production exit_group, scheduler selection and resume_checkpoint keep a parked native-owned member or entryless Ring root live until it retires its exact lifecycle entry; ARM and x86 contexts)",
   "carrick-el1-linux::aarch64_process_tests::{arm_kill_probe_resolves_a_live_nonleader_tid,arm_kill_nonleader_prefers_named_member_and_keeps_blocked_fallback} (#1974: real ARM syscall entry and native owner; live nonleader kill probe, one eligible reschedule recipient, blocked-target fallback and process-pending custody; red at errno 3 on main and at two recipient kicks with lookup alone)",
   "carrick-el1-linux::native_process_runtime::host_test_support::{production_unmapped_root_early_bind_admits_and_forks,production_unmapped_root_late_bind_admits_and_forks} (production bootstrap without PID remapping, native admission and fork; shared internal/visible PID and TID)",
   "carrick-kernel::kernel::tests::{production_root_domains_retire_after_bootstrap,production_root_domains_retire_after_cancel} (production root binding and four cancelled preparations; namespace retirement returns cursor population and claims to baseline)",
@@ -293,6 +293,7 @@ base = 1024
 per_unit = 2
 layers = ["embed-structural"]
 rationale = "Declared from el1_thread_lifecycle_spawn_slope (4 threads per round in each of two processes, so 8 threads per scale unit = one round). Today each thread costs about 9 forwarded calls (about 72 per round). With thread birth, exit, signal masks, sigaltstack and robust-list setup served in the zone, forwarded dispatches per round are a small constant, so at most 2 per round remain (the design's own budget is about 0 per round) on top of a fixed base for fixture start-up, the fork and the pipe pair. The test's exact assertion, forwarded thread exits per added thread below 0.05, is stricter than this integer form and stays in the embed test."
-# #3862: a native-owned member parked on an anonymous edit remains selectable
-# after exit_group and retires its own lifecycle entry at resume_checkpoint;
-# ARM and x86 production-entry witnesses are bound in vm_free below.
+# #3862: a native-owned member, including an entryless Ring root, parked on
+# an anonymous edit remains selectable after exit_group and retires its own
+# lifecycle entry at resume_checkpoint; ARM and x86 production-entry witnesses
+# are bound in vm_free above.
