@@ -23,7 +23,7 @@ use carrick_el1::lock::SpinLock;
 use carrick_el1_abi::{
     DELEGATED_FLAG_READABLE, DELEGATED_FLAG_WRITABLE, DELEGATED_STATE_DEAD, DELEGATED_STATE_GUEST,
     DelegatedFile, DelegatedOpenFile, FD_MAP_CAPACITY, FdMapSlot, HostBoundFd, HostObjectBinding,
-    HostReadinessEntry, fd_map_lookup, lock_fd_map,
+    HostReadinessEntry, fd_map_lookup,
 };
 pub use carrick_syscall_abi::{
     LINUX_POLLERR, LINUX_POLLHUP, LINUX_POLLIN, LINUX_POLLNVAL, LINUX_POLLOUT, LINUX_POLLPRI,
@@ -36,6 +36,15 @@ pub use carrick_syscall_abi::{
 
 pub use carrick_core_abi::OpenReferenceKey as ReleasedDescription;
 use carrick_core_abi::{OpenReferenceWork, OpenRelease};
+
+/// The descriptor transaction lock, as every ring owner takes it: a ring
+/// CPU waits for it with interrupts masked, so its wait keeps doing the
+/// work it owes its peers ([`carrick_el1::lock::masked_wait_relax`]). The
+/// holder can be an exec that waits for this CPU's shootdown
+/// acknowledgement while it builds its successor (#3860).
+pub(crate) fn lock_fd_map(fd_map: &[FdMapSlot]) -> Option<carrick_el1_abi::FdMapMutationGuard<'_>> {
+    carrick_el1_abi::lock_fd_map_relaxing(fd_map, carrick_el1::lock::masked_wait_relax)
+}
 use carrick_el1_abi::queue_open_release;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
