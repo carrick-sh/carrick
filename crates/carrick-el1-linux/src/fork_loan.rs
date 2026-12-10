@@ -284,6 +284,55 @@ mod tests {
         assert_eq!(left.get(&0x50000), Some(&11));
     }
 
+    /// #3860 review P0-4: a lend is bound to the borrower it asked for. A
+    /// record the carrier answered for another borrower (here one whose
+    /// task id is the asker's serial and whose serial is the asker's task
+    /// id) makes no loan: the shared lend refuses it as stale, before it
+    /// reads the record it names. The same answer read by the borrower it
+    /// names is a loan, so only the binding refuses it.
+    #[test]
+    fn a_lend_answered_for_another_borrower_makes_no_loan() {
+        use super::super::native_process_runtime::{LentVforkLifecycle, NativeProcessError};
+        use carrick_el1_abi::{VforkBorrower, VforkLifecycleExchange};
+        let asked = VforkBorrower::from_wire(0x7fff_fff2_7fff_fff1).unwrap();
+        let answered = VforkBorrower::from_wire(0x7fff_fff1_7fff_fff2).unwrap();
+        let answer = |exchange: &mut VforkLifecycleExchange| {
+            *exchange = VforkLifecycleExchange::lend(answered);
+            assert!(exchange.grant(
+                core::num::NonZeroU64::new(0x9000_0000_0000_0007).unwrap(),
+                carrick_el1_abi::ForkLifecycleLoan::ARM_DEFAULT,
+                0x41000,
+            ));
+        };
+        let mut record = VforkLifecycleExchange::lend(asked);
+        answer(&mut record);
+        assert!(
+            LentVforkLifecycle::from_answer(asked, &record).is_none(),
+            "an answer naming another borrower is no loan for the asker"
+        );
+        assert!(matches!(
+            LentVforkLifecycle::from_answer(answered, &record),
+            Some(Ok(_))
+        ));
+        let parent_page = carrick_el1_abi::ThreadLifecyclePage::new();
+        // SAFETY: the refused answer is never dereferenced; the assertion
+        // above stops this test before the call if the binding is gone.
+        let lent = unsafe {
+            lend_vfork_lifecycle(
+                asked,
+                0,
+                &parent_page,
+                LentControls::Fresh,
+                |exchange| {
+                    answer(exchange);
+                    Ok(())
+                },
+                |_| NativeProcessError::Exhausted,
+            )
+        };
+        assert!(matches!(lent, Err(NativeProcessError::Stale)));
+    }
+
     #[test]
     fn scrub_refuses_when_a_loaned_word_cannot_be_read() {
         let words = Words {
