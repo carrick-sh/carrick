@@ -34920,7 +34920,7 @@
     {
       "family": "k1_inspect_misc",
       "operation": "write_for_io",
-      "owner": "carrick_kernel::dispatch::fs::directory::FsView<'a>::materialize_anon_fd_to",
+      "owner": "carrick_kernel::dispatch::fs::directory::lock_tmpfile_offset",
       "lane": "shared",
       "ceiling": 1
     },
