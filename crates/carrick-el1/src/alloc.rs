@@ -627,7 +627,11 @@ pub fn init_bootstrap_allocator(bootstrap_base: u64, bootstrap_size: usize) {
         .admit_bootstrap_region(bootstrap_base, bootstrap_size)
         .is_err()
     {
-        panic!("Failed to initialize EL1 bootstrap metadata allocator");
+        crate::ring_fatal!(
+            carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+            "el1::alloc",
+            "Failed to initialize EL1 bootstrap metadata allocator"
+        );
     }
 }
 

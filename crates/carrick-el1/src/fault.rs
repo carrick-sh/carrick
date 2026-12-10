@@ -133,15 +133,21 @@ pub fn handle_cow_outcome(
 ) -> CowResolution {
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(crate::cow::CowError::Indeterminate) => {
-            panic!("EL1 COW translation state indeterminate: failed rollback or alias restore")
-        }
-        Err(crate::cow::CowError::Corrupt) => {
-            panic!("EL1 COW descriptor state corrupt")
-        }
-        Err(crate::cow::CowError::Internal) => {
-            panic!("EL1 COW internal invariant violation")
-        }
+        Err(crate::cow::CowError::Indeterminate) => crate::ring_fatal!(
+            carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+            "el1::fault",
+            "EL1 COW translation state indeterminate: failed rollback or alias restore"
+        ),
+        Err(crate::cow::CowError::Corrupt) => crate::ring_fatal!(
+            carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+            "el1::fault",
+            "EL1 COW descriptor state corrupt"
+        ),
+        Err(crate::cow::CowError::Internal) => crate::ring_fatal!(
+            carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+            "el1::fault",
+            "EL1 COW internal invariant violation"
+        ),
         Err(crate::cow::CowError::Refused) => return CowResolution::Refused(None),
     };
     *completion = match outcome {
@@ -589,7 +595,11 @@ where
     };
     let receipt = claimed.complete(outcome, invalidate_asid);
     if let DescriptorOutcome::Indeterminate(refusal) = receipt.outcome {
-        panic!("EL1 descriptor transaction rollback failed: {refusal:?}");
+        crate::ring_fatal!(
+            carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+            "el1::fault",
+            "EL1 descriptor transaction rollback failed: {refusal:?}"
+        );
     }
     Some(receipt)
 }
@@ -1353,15 +1363,11 @@ impl CowSupplyStep {
 #[inline(never)]
 #[track_caller]
 fn fault_supply_broken(reason: carrick_core_abi::service::refusal::BrokenReason) -> ! {
-    #[cfg(target_os = "none")]
-    {
-        let _ = reason;
-        crate::substrate::sched::hw::fatal_entry_binding(
-            carrick_el1_abi::EntryBindingFatalReason::FaultSupplyBroken,
-        )
-    }
-    #[cfg(not(target_os = "none"))]
-    panic!("fault supply invariant broken: {reason:?}")
+    crate::ring_fatal!(
+        carrick_el1_abi::EntryBindingFatalReason::FaultSupplyBroken,
+        "el1::fault",
+        "fault supply invariant broken: {reason:?}"
+    )
 }
 
 impl FaultVerdict {
@@ -1570,9 +1576,13 @@ impl<'s> FaultSupply<'s> {
                 // from one retained region; its carrier was checked above.
                 let authority =
                     unsafe { PortalWaitAuthority::from_retained_zone(venue.zone, handle) };
-                let wait = ticket
-                    .into_portal_wait(&authority)
-                    .unwrap_or_else(|kind| panic!("fault ticket authority invariant: {kind:?}"));
+                let wait = ticket.into_portal_wait(&authority).unwrap_or_else(|kind| {
+                    crate::ring_fatal!(
+                        carrick_el1_abi::EntryBindingFatalReason::FaultSupplyBroken,
+                        "el1::fault",
+                        "fault ticket authority invariant: {kind:?}"
+                    )
+                });
                 owner.outcome.set(OwnerFaultSupplyOutcome::Wait(wait));
                 None
             }
@@ -2171,17 +2181,18 @@ fn dispatch_classified_fault<
         return apply_owner_verdict(supply, FaultVerdict::NoMm);
     }
 
-    if prepared
-        .as_ref()
-        .is_some_and(|path| path.residency.lookup(mm_key, far).is_some())
+    if let Some(path) = prepared
+        .as_mut()
+        .filter(|path| path.residency.lookup(mm_key, far).is_some())
     {
+        let roots = path.roots;
         // First-touch stock over a root hole is backing, not a mapping: the
         // host answers a touch the root does not map (SIGSEGV), and asks
         // for no grant.
         match supply
             .contend(spaces, mm_key, || {
                 let admission = root_fault_admission(
-                    prepared.as_ref().and_then(|path| path.roots),
+                    roots,
                     spaces,
                     slot as u32,
                     mm_key,
@@ -2219,12 +2230,10 @@ fn dispatch_classified_fault<
         let Some(index) = spaces.find(mm_key) else {
             return apply_owner_verdict(supply, FaultVerdict::NoSpace);
         };
-        let roots = prepared.as_ref().and_then(|path| path.roots);
         let Some(_editor) = supply.editor(spaces, roots, index, mm_key, slot) else {
             return apply_owner_verdict(supply, FaultVerdict::EditorBusy);
         };
         let grant = _editor.grant();
-        let path = prepared.as_mut().expect("prepared grant path");
         // The lookup that chose this path ran before the editor. A sibling's
         // edit of another page of the same grant may since have retired the
         // row and republished its other pages in fresh slots (#2948). Rows
@@ -2251,9 +2260,11 @@ fn dispatch_classified_fault<
                     }
                     return Action::Served;
                 }
-                Err(GuestPreparedCommitError::RollbackFailed) => {
-                    panic!("EL1 prepared-page commit rollback failed")
-                }
+                Err(GuestPreparedCommitError::RollbackFailed) => crate::ring_fatal!(
+                    carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+                    "el1::fault",
+                    "EL1 prepared-page commit rollback failed"
+                ),
                 // Retirement can invalidate the descriptor before its residency
                 // row is reclaimed. The admitted owner mapping remains the
                 // authority: continue into fresh backing selection instead of

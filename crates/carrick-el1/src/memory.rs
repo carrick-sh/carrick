@@ -2498,9 +2498,9 @@ fn serve_delegated_anonymous_attempt<
         )
     };
     if operation == Discard && backing.summary == RangeBacking::Empty {
-        pending
-            .cancel(&mut model)
-            .expect("empty discard owns its reservation proposal");
+        if pending.cancel(&mut model).is_err() {
+            return forward(Leave::RootUnavailable);
+        }
         frame.set_result(carrick_guest_arch::NativeReturnWord(0));
         return DelegatedAnonymous::Served;
     }
@@ -2608,9 +2608,11 @@ fn serve_delegated_anonymous_attempt<
                 carrick_guest_arch::GuestLen::new(run_len),
             ) {
                 Ok(()) => Some(slot),
-                Err(GuestRetirementError::RollbackFailed) => {
-                    panic!("EL1 shared file window unlink rollback failed")
-                }
+                Err(GuestRetirementError::RollbackFailed) => crate::ring_fatal!(
+                    carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+                    "el1::memory",
+                    "EL1 shared file window unlink rollback failed"
+                ),
                 Err(_) => {
                     model.release_return(slot);
                     return refuse(pending, &mut model, Leave::EditRefused);
@@ -2641,9 +2643,11 @@ fn serve_delegated_anonymous_attempt<
                 edit,
             ) {
                 Ok(()) => None,
-                Err(GuestPermissionEditError::RollbackFailed) => {
-                    panic!("EL1 shared file window permission rollback failed")
-                }
+                Err(GuestPermissionEditError::RollbackFailed) => crate::ring_fatal!(
+                    carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+                    "el1::memory",
+                    "EL1 shared file window permission rollback failed"
+                ),
                 Err(_) => return refuse(pending, &mut model, Leave::EditRefused),
             }
         }
@@ -2684,9 +2688,11 @@ fn serve_delegated_anonymous_attempt<
                 edit,
             ) {
                 Ok(()) => None,
-                Err(GuestPermissionEditError::RollbackFailed) => {
-                    panic!("EL1 anonymous permission rollback failed")
-                }
+                Err(GuestPermissionEditError::RollbackFailed) => crate::ring_fatal!(
+                    carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+                    "el1::memory",
+                    "EL1 anonymous permission rollback failed"
+                ),
                 Err(_) => return refuse(pending, &mut model, Leave::EditRefused),
             }
         }
@@ -2714,9 +2720,11 @@ fn serve_delegated_anonymous_attempt<
                 carrick_guest_arch::GuestLen::new(run_len),
             ) {
                 Ok(()) => Some(slot),
-                Err(GuestRetirementError::RollbackFailed) => {
-                    panic!("EL1 anonymous retirement rollback failed")
-                }
+                Err(GuestRetirementError::RollbackFailed) => crate::ring_fatal!(
+                    carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+                    "el1::memory",
+                    "EL1 anonymous retirement rollback failed"
+                ),
                 // No leaf and no row changed. Undo this attempt's proposal
                 // and release both guards before the table grows.
                 Err(GuestRetirementError::ResidencyCapacity)
@@ -2769,9 +2777,11 @@ fn serve_delegated_anonymous_attempt<
     match completed {
         Ok(()) => DelegatedAnonymous::Served,
         // The descriptor edit is live but the root refused to commit it.
-        Err(refusal) if retired => {
-            panic!("EL1 anonymous retirement commit refused: {refusal:?}")
-        }
+        Err(refusal) if retired => crate::ring_fatal!(
+            carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+            "el1::memory",
+            "EL1 anonymous retirement commit refused: {refusal:?}"
+        ),
         Err(_) => refuse(pending, &mut model, Leave::RootUnavailable),
     }
 }
@@ -2852,9 +2862,12 @@ pub fn try_serve_munmap<E: AnonymousRetirementEditor>(
     let Some(generation) = AnonymousEditGeneration::resident() else {
         return MunmapDisposition::Forward;
     };
+    let Some(mm) = carrick_el1_abi::ReservationMm::new(mm_key) else {
+        return MunmapDisposition::Forward;
+    };
     editor.bind_resident_edit(generation);
     match editor.retire_and_invalidate(
-        carrick_el1_abi::ReservationMm::new(mm_key).expect("admitted MM is nonzero"),
+        mm,
         carrick_guest_arch::AddressSpaceRegister::from_register(grant.ttbr0),
         carrick_guest_arch::UserVa::new(address),
         carrick_guest_arch::GuestLen::new(len),
@@ -2869,9 +2882,11 @@ pub fn try_serve_munmap<E: AnonymousRetirementEditor>(
             // The host venue retires the range on its own ledger.
             | GuestRetirementError::ResidencyCapacity,
         ) => MunmapDisposition::Forward,
-        Err(GuestRetirementError::RollbackFailed) => {
-            panic!("EL1 anonymous retirement rollback failed")
-        }
+        Err(GuestRetirementError::RollbackFailed) => crate::ring_fatal!(
+            carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+            "el1::memory",
+            "EL1 anonymous retirement rollback failed"
+        ),
     }
 }
 
@@ -2959,9 +2974,11 @@ pub fn try_serve_mprotect<E: AnonymousPermissionEditor>(
             | GuestPermissionEditError::NotPrivateAnonymous
             | GuestPermissionEditError::Manager(_),
         ) => MprotectDisposition::Forward,
-        Err(GuestPermissionEditError::RollbackFailed) => {
-            panic!("EL1 anonymous permission rollback failed")
-        }
+        Err(GuestPermissionEditError::RollbackFailed) => crate::ring_fatal!(
+            carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+            "el1::memory",
+            "EL1 anonymous permission rollback failed"
+        ),
     }
 }
 

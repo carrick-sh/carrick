@@ -141,9 +141,11 @@ impl BackingMaintenance<'_> {
             .with_page(old_ipa, new_ipa, &mut zero_page)
         {
             Ok(()) => {}
-            Err(CowRepointOutcome::Indeterminate) => {
-                panic!("maintenance copy alias rollback failed")
-            }
+            Err(CowRepointOutcome::Indeterminate) => carrick_el1::ring_fatal!(
+                carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+                "el1_linux::mm_portal",
+                "maintenance copy alias rollback failed"
+            ),
             Err(_) => return refuse(),
         }
         match execute_descriptor_op(
@@ -175,9 +177,11 @@ impl BackingMaintenance<'_> {
                 Ok(BackingMaintenanceProgress::Complete { next })
             }
             DescriptorOutcome::Refused(_) | DescriptorOutcome::RolledBack(_) => refuse(),
-            DescriptorOutcome::Indeterminate(reason) => {
-                panic!("maintenance repoint rollback failed: {reason:?}")
-            }
+            DescriptorOutcome::Indeterminate(reason) => carrick_el1::ring_fatal!(
+                carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
+                "el1_linux::mm_portal",
+                "maintenance repoint rollback failed: {reason:?}"
+            ),
         }
     }
 

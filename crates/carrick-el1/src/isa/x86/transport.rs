@@ -85,6 +85,10 @@ pub fn witness(op: u64) -> u64 {
             });
         }
         // A real Rust panic in the ring, through the image's panic handler.
+        #[expect(
+            clippy::panic,
+            reason = "CPL0 fixture witness deliberately exercises the ring panic handler (#2853)"
+        )]
         2 => panic!("transport witness panic {op}"),
         // A carrier invariant refusal, through the carriers' `fatal_boot!`.
         3 => x86_fatal_boot!(),

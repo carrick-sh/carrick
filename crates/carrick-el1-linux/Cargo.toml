@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Linux personality client of the neutral carrick-el1 runtime, and the EL1 image binary."
 
+[lints]
+workspace = true
+
 [dependencies]
 carrick-el1 = { path = "../carrick-el1" }
 carrick-abi = { path = "../carrick-abi" }

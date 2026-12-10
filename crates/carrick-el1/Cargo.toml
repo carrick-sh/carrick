@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 carrick-core-abi = { path = "../carrick-core-abi" }
 carrick-syscall-abi = { path = "../carrick-syscall-abi" }
@@ -36,4 +39,5 @@ carrick-personality-linux = { path = "../carrick-personality-linux", features = 
 carrick-mem = { path = "../carrick-mem" }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
+carrick-fatal = { path = "../carrick-fatal" }
 libc.workspace = true

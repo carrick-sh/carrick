@@ -5546,6 +5546,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
     /// process's signal wake channel, as an ingress publication does.
     // Its only caller, the native exec fixture, does not build on macOS.
     #[cfg(all(test, not(target_os = "macos")))]
+    #[allow(clippy::unwrap_used)]
     pub(crate) fn publish_signal_after_next_empty_check(
         &self,
         process: TaskKey,

@@ -10,7 +10,7 @@
 //! input-completion witness below injects a guarded-copy refusal after admission. The
 //! no-venue witnesses pass unchanged with that dev feature removed (#690 review);
 //! the explicit input-copy failure injection requires the dev feature.
-#![allow(clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use carrick_el1_abi::{Action, Counters, CurrentTask, El1TaskId, InotifyNameCache, TrapFrame};
 use carrick_el1_linux::{dispatch, sched};

@@ -3018,18 +3018,19 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
 
     fn commit_child(
         &mut self,
-        prepared: Self::PreparedMm,
+        mut prepared: Self::PreparedMm,
         _child_task: core::num::NonZeroU64,
         _child_execution: core::num::NonZeroU64,
         child_entry_task: carrick_core_abi::EntryTaskKey,
     ) -> Result<Self::Born, (NativeProcessError, Self::PreparedMm)> {
-        let mut born = self.commit_mm(prepared)?;
-        born.admitted.commit = born
-            .admitted
-            .commit
-            .with_child_entry_task(child_entry_task)
-            .expect("fork owner issued a nonzero entry key");
-        Ok(born)
+        let Some(admitted) = prepared.admitted.as_mut() else {
+            return Err((NativeProcessError::Stale, prepared));
+        };
+        let Some(commit) = admitted.commit.with_child_entry_task(child_entry_task) else {
+            return Err((NativeProcessError::Invalid, prepared));
+        };
+        admitted.commit = commit;
+        self.commit_mm(prepared)
     }
 
     fn abort_mm(
@@ -3441,7 +3442,11 @@ pub fn cross_root_exit<X: ForkStockCrossing>(
 
 #[track_caller]
 fn fatal() -> ! {
-    panic!("native aarch64 process service failure")
+    carrick_el1::ring_fatal!(
+        carrick_el1_abi::EntryBindingFatalReason::EntryBinding,
+        "el1_linux::aarch64_process",
+        "native aarch64 process service failure"
+    )
 }
 
 /// Host tests' stand-in for the boot-mapped per-CPU portal: the lane slots a
