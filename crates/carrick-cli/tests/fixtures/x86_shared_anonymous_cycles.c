@@ -24,6 +24,9 @@
 #ifndef FORKS
 #define FORKS 32
 #endif
+#ifndef CHILDREN
+#define CHILDREN 0
+#endif
 #define PAGE 4096L
 #define PROT_RW 3L
 #define MAP_SHARED_ANONYMOUS 0x21L
@@ -118,6 +121,28 @@ void _start(void) {
             quit(status >> 8 & 0xff ? status >> 8 & 0xff : 96);
         if (report[0] != 'c')
             quit(97);
+    }
+    // Each child creates the object's only mapping. Its retirement must
+    // release that source without depending on a later map request by the
+    // child or parent. This crosses the production exit lifecycle edge.
+    for (long round = 0; round < CHILDREN; round++) {
+        long child = sc(57, 0, 0, 0, 0, 0, 0);
+        if (child < 0)
+            quit(99);
+        if (child == 0) {
+            volatile char *child_page = map_shared();
+            child_page[0] = (char)(round | 1);
+            if (child_page[0] != (char)(round | 1))
+                quit(97);
+            if ((round & 1) != 0 && sc(11, (long)child_page, PAGE, 0, 0, 0, 0) != 0)
+                quit(99);
+            quit(0);
+        }
+        int status = -1;
+        if (sc(61, child, (long)&status, 0, 0, 0, 0) != child)
+            quit(99);
+        if (status != 0)
+            quit(status >> 8 & 0xff ? status >> 8 & 0xff : 96);
     }
     // No map request follows the last child's exit: only its retirement
     // can release the last fork's object. `report` and `page` stay live.

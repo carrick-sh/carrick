@@ -1718,7 +1718,24 @@ fn window_cycles(
 fn shared_anonymous_cycles(rounds: u64, forks: u64, run_id: &str) -> Option<SharedAnonymousCycles> {
     window_cycles(
         "x86_shared_anonymous_cycles.c",
-        &[format!("-DROUNDS={rounds}"), format!("-DFORKS={forks}")],
+        &[
+            format!("-DROUNDS={rounds}"),
+            format!("-DFORKS={forks}"),
+            "-DCHILDREN=0".into(),
+        ],
+        b"A\n",
+        run_id,
+    )
+}
+
+fn shared_anonymous_child_cycles(children: u64, run_id: &str) -> Option<SharedAnonymousCycles> {
+    window_cycles(
+        "x86_shared_anonymous_cycles.c",
+        &[
+            "-DROUNDS=0".into(),
+            "-DFORKS=0".into(),
+            format!("-DCHILDREN={children}"),
+        ],
         b"A\n",
         run_id,
     )
@@ -1808,6 +1825,32 @@ fn mounted_static_x86_shared_anonymous_objects_go_with_their_last_mapping() {
             "{rounds} rounds, {forks} forks: {cycles:?}"
         );
     }
+}
+
+/// #3176: address-space retirement releases a child-created shared window
+/// through the production lifecycle owner. 3,000 sequential children exceed
+/// the carrier's 2,048-slot budget if one slot leaks per child. Every child
+/// creates, faults and writes its own object; alternating children explicitly
+/// unmap it before exit. No later request from that child can flush placement
+/// bookkeeping. The root's two mappings remain live and every child window is
+/// reclaimed.
+#[test]
+fn mounted_static_x86_child_created_shared_windows_retire_with_the_address_space() {
+    let Some(cycles) =
+        shared_anonymous_child_cycles(3_000, "x86-child-created-shared-anonymous-cycles-3000")
+    else {
+        return;
+    };
+    assert_eq!(
+        (cycles.live_windows, cycles.reclaimed_windows),
+        (2, 3_000),
+        "every child-created window retires with its address space: {cycles:?}"
+    );
+    assert!(
+        cycles.memslots.live <= cycles.memslots.peak
+            && cycles.memslots.peak <= cycles.memslots.live + 2,
+        "sequential children leave bounded memslot headroom: {cycles:?}"
+    );
 }
 
 /// #3176 follow-up: `mremap(MREMAP_MAYMOVE)` growth of a shared anonymous
