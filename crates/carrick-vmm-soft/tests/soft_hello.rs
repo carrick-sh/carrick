@@ -674,11 +674,11 @@ fn production_ring_fork_rounds_fit_their_block_budget() {
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fork_rounds.S"),
         &[],
     );
-    // The production progress floor (100 ns a block), so the budget is the
-    // only thing this run changes.
+    // Keep this witness's historical 100 ns progress floor so the budget is
+    // the only thing this run changes; production now uses one tick a block.
     let ticks_per_block =
         std::num::NonZeroU64::new(carrick_vmm_soft::carrier::SOFT_TSC_HZ / 10_000_000)
-            .expect("100 ns per block");
+            .expect("historical 100 ns per block");
     let run = run_with_options(
         &elf,
         None,

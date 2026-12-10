@@ -3129,7 +3129,8 @@ fn block_clock_throughput_report() {
     // Blocks per launch: the production quantum unless a third field says
     // otherwise (1 is the unchained launch a step observer gets).
     let budget = parts.next().unwrap_or(CHAIN_QUANTUM);
-    // The production floor: 100 ns a block at 2 GHz.
+    // Keep the historical 100 ns floor so throughput remains comparable with
+    // the #3703 measurements; production now uses one tick per block.
     let clock = Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
         0, 200,
     ));

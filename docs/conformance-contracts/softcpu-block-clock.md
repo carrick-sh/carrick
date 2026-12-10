@@ -67,11 +67,11 @@ never lower than an earlier one.
 **Bounded skew.** A read includes all of the reading vCPU's own blocks, and
 each running sibling's blocks less at most `BLOCK_TSC_FOLD_BLOCKS - 1 = 63`.
 `MonotonicTscClock::block_skew_budget_ticks` returns that budget in ticks: at
-the production floor of 200 ticks a block at 2 GHz it is 12,600 ticks, or
-6.3 µs, for each running sibling. The skew only delays the floor; a read is
-never ahead of the blocks actually retired. The bound holds wherever the
-sibling is in its chain. A sibling that is parked or stopped holds nothing
-back. When host time is ahead of the floor, which is
+the production floor of one tick a block at 2 GHz it is 63 ticks, or 31.5 ns,
+for each running sibling. The skew only delays the floor; a read is never
+ahead of the blocks actually retired. The bound holds wherever the sibling is
+in its chain. A sibling that is parked or stopped holds nothing back. When
+host time is ahead of the floor, which is
 the usual case on one vCPU, the skew is zero.
 
 A vCPU's own timer is exact. The per-launch timer poll counts the vCPU's
