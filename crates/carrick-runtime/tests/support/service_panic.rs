@@ -96,7 +96,14 @@ int main(void) {
         .expect("prepare panic witness")
         .execute();
     assert_eq!(writes.load(Ordering::SeqCst), 1, "guest reached the writer");
+    if let Err(error) = &outcome {
+        assert!(
+            !error.to_string().contains("physical custody poisoned"),
+            "host stdout panic escaped through the stopped CPU custody guard: {error}"
+        );
+    }
     let result = outcome.expect("carrier panic is a signaled guest exit");
+    assert_eq!(result.terminating_signal, Some(6));
     assert_eq!(result.exit_code, 134);
     carrier.shutdown_wait().expect("join the panicking carrier");
     drop(carrier);
