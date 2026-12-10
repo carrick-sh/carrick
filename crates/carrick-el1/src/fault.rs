@@ -133,17 +133,17 @@ pub fn handle_cow_outcome(
 ) -> CowResolution {
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(crate::cow::CowError::Indeterminate) => crate::ring_fatal!(
+        Err(crate::cow::CowError::Indeterminate) => crate::substrate::ring_fatal!(
             carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
             "el1::fault",
             "EL1 COW translation state indeterminate: failed rollback or alias restore"
         ),
-        Err(crate::cow::CowError::Corrupt) => crate::ring_fatal!(
+        Err(crate::cow::CowError::Corrupt) => crate::substrate::ring_fatal!(
             carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
             "el1::fault",
             "EL1 COW descriptor state corrupt"
         ),
-        Err(crate::cow::CowError::Internal) => crate::ring_fatal!(
+        Err(crate::cow::CowError::Internal) => crate::substrate::ring_fatal!(
             carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
             "el1::fault",
             "EL1 COW internal invariant violation"
@@ -595,7 +595,7 @@ where
     };
     let receipt = claimed.complete(outcome, invalidate_asid);
     if let DescriptorOutcome::Indeterminate(refusal) = receipt.outcome {
-        crate::ring_fatal!(
+        crate::substrate::ring_fatal!(
             carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
             "el1::fault",
             "EL1 descriptor transaction rollback failed: {refusal:?}"
@@ -1363,7 +1363,7 @@ impl CowSupplyStep {
 #[inline(never)]
 #[track_caller]
 fn fault_supply_broken(reason: carrick_core_abi::service::refusal::BrokenReason) -> ! {
-    crate::ring_fatal!(
+    crate::substrate::ring_fatal!(
         carrick_el1_abi::EntryBindingFatalReason::FaultSupplyBroken,
         "el1::fault",
         "fault supply invariant broken: {reason:?}"
@@ -1577,7 +1577,7 @@ impl<'s> FaultSupply<'s> {
                 let authority =
                     unsafe { PortalWaitAuthority::from_retained_zone(venue.zone, handle) };
                 let wait = ticket.into_portal_wait(&authority).unwrap_or_else(|kind| {
-                    crate::ring_fatal!(
+                    crate::substrate::ring_fatal!(
                         carrick_el1_abi::EntryBindingFatalReason::FaultSupplyBroken,
                         "el1::fault",
                         "fault ticket authority invariant: {kind:?}"
@@ -2260,7 +2260,7 @@ fn dispatch_classified_fault<
                     }
                     return Action::Served;
                 }
-                Err(GuestPreparedCommitError::RollbackFailed) => crate::ring_fatal!(
+                Err(GuestPreparedCommitError::RollbackFailed) => crate::substrate::ring_fatal!(
                     carrick_el1_abi::EntryBindingFatalReason::PhysicalCustody,
                     "el1::fault",
                     "EL1 prepared-page commit rollback failed"

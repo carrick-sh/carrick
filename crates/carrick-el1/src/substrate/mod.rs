@@ -7,3 +7,61 @@ pub mod ipc;
 pub mod sched;
 pub mod watches;
 pub mod zone_file_service;
+
+/// Production host fatal sink routed through `carrick_fatal::fatal`.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[track_caller]
+#[cfg(not(target_os = "none"))]
+pub fn fatal_host_prod(domain: &'static str, args: core::fmt::Arguments<'_>) -> ! {
+    carrick_fatal::fatal(domain, args)
+}
+
+/// Host-test unwinding boundary so VM-free `#[should_panic]` and
+/// `std::panic::catch_unwind` witnesses observe the exact fatal message
+/// without aborting the test process. Production host builds route to
+/// `fatal_host_prod`, and bare-metal ring builds route to
+/// `substrate::sched::hw::fatal_entry_binding`.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[track_caller]
+#[cfg(all(not(target_os = "none"), any(test, feature = "host-test")))]
+#[expect(
+    clippy::panic,
+    reason = "host-test unwinding boundary for VM-free #[should_panic] and catch_unwind fatal witnesses"
+)]
+pub fn fatal_host_test(args: core::fmt::Arguments<'_>) -> ! {
+    panic!("{args}")
+}
+
+/// Terminal ring invariant failure:
+/// - Bare-metal EL1/CPL0 (`target_os = "none"`): enters the non-returning
+///   `fatal_entry_binding` boundary without formatting on the ring stack.
+/// - Production host builds: routes to `carrick_fatal::fatal` (`CARRICK_LAST_FATAL` + abort).
+/// - Host-test / unit-test builds: unwinds through `fatal_host_test`.
+#[macro_export]
+macro_rules! ring_fatal {
+    ($reason:expr, $domain:expr, $($arg:tt)+) => {{
+        #[cfg(target_os = "none")]
+        {
+            let _ = || {
+                let _ = ::core::format_args!($($arg)+);
+            };
+            $crate::substrate::sched::hw::fatal_entry_binding($reason)
+        }
+        #[cfg(all(not(target_os = "none"), not(any(test, feature = "host-test"))))]
+        {
+            let _ = $reason;
+            $crate::substrate::fatal_host_prod($domain, ::core::format_args!($($arg)+))
+        }
+        #[cfg(all(not(target_os = "none"), any(test, feature = "host-test")))]
+        {
+            let _ = ($reason, $domain);
+            $crate::substrate::fatal_host_test(::core::format_args!($($arg)+))
+        }
+    }};
+}
+
+pub use ring_fatal;

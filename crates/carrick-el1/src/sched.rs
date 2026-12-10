@@ -319,7 +319,7 @@ pub trait ThreadCpu {
 /// underflow, names no instruction to rerun: a broken invariant.
 #[track_caller]
 fn corrupt_frame_position() -> ! {
-    crate::ring_fatal!(
+    crate::substrate::ring_fatal!(
         carrick_el1_abi::EntryBindingFatalReason::EntryBinding,
         "el1::sched",
         "loaded frame has no syscall instruction to rerun (#2900)"
@@ -1478,7 +1478,7 @@ impl ExitWord {
 #[inline(never)]
 #[track_caller]
 fn idle_exit_without_slot() -> ! {
-    crate::ring_fatal!(
+    crate::substrate::ring_fatal!(
         carrick_el1_abi::EntryBindingFatalReason::EntryBinding,
         "el1::sched",
         "an idle exit names no zone slot to vacate"
@@ -1527,7 +1527,7 @@ fn keeps_installed_root(zone: &ZoneTables, slot: SlotId, mm: u64, live: Option<u
 #[inline(never)]
 #[track_caller]
 fn stale_root(slot: SlotId, mm: u64, live: u64, expected: u64) -> ! {
-    crate::ring_fatal!(
+    crate::substrate::ring_fatal!(
         carrick_el1_abi::EntryBindingFatalReason::SwitchInStaleRoot,
         "el1::sched",
         "switch-in on a stale root: slot={} mm={mm} live={live:#x} expected={expected:#x}",
