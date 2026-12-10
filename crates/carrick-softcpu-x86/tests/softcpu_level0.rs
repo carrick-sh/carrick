@@ -5984,6 +5984,43 @@ fn translation_cache_hot_set_timing() {
     println!("hot_set_ns={}", elapsed.as_nanos());
 }
 
+/// A language runtime's working set stays resident (#3863). One CPython
+/// regrtest row translates about 93,000 distinct blocks; under the earlier
+/// 16,384-block bound its hot code was translated again on nearly every
+/// pass. 60,000 blocks, each a direct jump to the next, run a second pass
+/// here without one translation or eviction, and every one of their exits
+/// keeps its link word (two a resident block).
+#[test]
+fn a_runtime_sized_working_set_stays_resident_and_linked() {
+    const WORKING_SET: usize = 60_000;
+    let (mut cpu, mut mem, va) = setup_hot_set(WORKING_SET);
+    for pass in 0..2 {
+        for _ in 0..WORKING_SET {
+            assert!(matches!(
+                cpu.step_block(&mut mem).unwrap(),
+                SoftCpuExit::Continue { .. }
+            ));
+        }
+        assert_eq!(cpu.context().rip, va);
+        assert_eq!(
+            cpu.translation_count(),
+            WORKING_SET as u64,
+            "pass {pass} translated a block again"
+        );
+    }
+    let residency = cpu.code_residency();
+    assert_eq!(
+        (residency.blocks, residency.evictions),
+        (WORKING_SET, 0),
+        "the working set was not all resident"
+    );
+    assert_eq!(
+        cpu.chain_link_count(),
+        WORKING_SET,
+        "a block past the link words' bound lost its chained exit"
+    );
+}
+
 #[test]
 fn capacity_eviction_keeps_other_resident_blocks() {
     let capacity = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
