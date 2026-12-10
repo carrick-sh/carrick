@@ -41,18 +41,11 @@ use zerocopy::{FromBytes, IntoBytes};
 const U32: u32 = 4;
 const SUPPORTED_SETUP_FLAGS: u32 = 0;
 
-// Limit temporary host storage per SQE, independently of Linux's byte-count
-// limit. Files can return a short count. For message I/O, fail before taking
-// data from the socket rather than truncating a message into this workspace.
-const SQE_STAGING_BYTES: usize = 1024 * 1024;
-
-fn read_staging_len(len: GuestLen) -> usize {
-    len.0.min(MAX_RW_COUNT).min(SQE_STAGING_BYTES)
-}
-
+// Fail before taking data from the socket rather than truncating a message
+// into the per-operation workspace.
 fn message_staging_len(len: GuestLen) -> Result<usize, LinuxErrno> {
     let len = len.0.min(MAX_RW_COUNT);
-    if len > SQE_STAGING_BYTES {
+    if len > IO_STAGING_BYTES {
         return Err(LINUX_ENOMEM);
     }
     Ok(len)
@@ -1032,7 +1025,7 @@ impl SyscallDispatcher {
                 let Some(hfd) = self.regular_host_file_fd(sqe.fd) else {
                     return cqe_err(LINUX_EINVAL);
                 };
-                let len = read_staging_len(GuestLen(sqe.len as usize));
+                let len = bounded_staging_len(GuestLen(sqe.len as usize));
                 let mut buf = vec![0u8; len];
                 let n = unsafe {
                     libc::pread(
@@ -1061,7 +1054,7 @@ impl SyscallDispatcher {
                         cqe_err(LINUX_EINVAL)
                     };
                 };
-                let len = read_staging_len(GuestLen(sqe.len as usize));
+                let len = bounded_staging_len(GuestLen(sqe.len as usize));
                 let Ok(buf) = memory.read_bytes(sqe.addr, len) else {
                     return cqe_err(LINUX_EFAULT);
                 };
@@ -1090,7 +1083,7 @@ impl SyscallDispatcher {
                     Ok(imported) => imported,
                     Err(errno) => return cqe_err(errno),
                 };
-                let total = read_staging_len(len);
+                let total = bounded_staging_len(len);
                 let mut buf = vec![0u8; total];
                 let n = unsafe {
                     libc::pread(
@@ -1125,7 +1118,7 @@ impl SyscallDispatcher {
                     Err(errno) => return cqe_err(errno),
                 };
                 // Gather the iovecs into one buffer, then a single pwrite.
-                let buf = match gather_iovecs(memory, &iovs, read_staging_len(len)) {
+                let buf = match gather_iovecs(memory, &iovs, bounded_staging_len(len)) {
                     Ok(buf) => buf,
                     Err(errno) => return cqe_err(errno),
                 };
