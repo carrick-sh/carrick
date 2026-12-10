@@ -4859,7 +4859,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // against another child's exec in this same block, and both
             // CPUs spin (the #3860 large-image regression). Only this task
             // changes its own loan, and it is here.
-            let borrowed = resources.vfork_lifecycle.is_some();
+            // A borrowing child and an MM owner with a live borrower both
+            // leave a predecessor that must stay open after this exec. The
+            // former keeps it for its lender; the latter orphans its old MM
+            // for the borrower that still runs there.
+            let borrowed = resources.vfork_lifecycle.is_some()
+                || matches!(
+                    graph.vfork_loans.tenancy(self.key),
+                    vfork_loans::MmTenancy::Lent { .. }
+                );
             let result = resources.prepare_close_on_exec(
                 self.key,
                 self.service.exec_fd_map(),
