@@ -2539,7 +2539,7 @@ fn service_native_exec_adopt(
         // moves only the lent record to the successor and owes no
         // predecessor settlement.
         if let Some((id, borrower)) = stock.owner.lifecycle_loan_of(execution) {
-            return match stock.owner.replace_borrowed_for_exec_with_tag(
+            let replaced = stock.owner.replace_borrowed_for_exec_with_tag(
                 id,
                 borrower,
                 execution,
@@ -2547,7 +2547,11 @@ fn service_native_exec_adopt(
                 successor.root,
                 asid,
                 physical,
-            ) {
+            );
+            // The settlement ledger is taken with the stock released, as
+            // the owned branch below takes its predecessor rows.
+            drop(stock);
+            return match replaced {
                 Ok(commit) => {
                     custody.native_borrowed_execs.lock().adopt((), commit);
                     request.accept();
