@@ -25,6 +25,10 @@
 // included) exits 93, printing its errno; one whose bytes differ from the
 // image's exits 90. With -DREADERS -DEXIT_MID_READ the root forks nothing:
 // it sleeps 1.5 s and calls `exit_group(42)` beside the running readers.
+// With -DCLOSERS the siblings instead `dup` the image's descriptor and
+// `close` the copy in a loop, so a descriptor edit meets every exec of the
+// vfork child, which runs on the siblings' address space (#3860). A refused
+// `dup` or `close` counts as a bad edit (exit 99).
 //
 // No libc: the threads are raw `clone` calls on mapped stacks.
 static long sc(long n, long a, long b, long c, long d, long e, long f) {
@@ -170,6 +174,20 @@ static void read_image(void *unused) {
     __sync_fetch_and_add(&workers_done, 1);
 }
 
+#ifdef CLOSERS
+static void cycle_descriptors(void *unused) {
+    (void)unused;
+    while (!stop) {
+        long fd = sc(32, image_fd, 0, 0, 0, 0, 0); // dup
+        if (fd < 0 || sc(3, fd, 0, 0, 0, 0, 0) != 0) { // close
+            __sync_fetch_and_add(&bad, 1);
+            break;
+        }
+    }
+    __sync_fetch_and_add(&workers_done, 1);
+}
+#endif
+
 static void edit_memory(void *unused) {
     (void)unused;
     while (!stop) {
@@ -208,7 +226,7 @@ static void spawn_rounds(void *unused) {
         rounds_done = round + 1;
     }
     spawner_done = 1;
-#ifdef READERS
+#if defined(READERS) || defined(CLOSERS)
     return;
 #endif
     long pause[2] = {1, 0};
@@ -273,6 +291,10 @@ void start_c(long *sp) {
     image_size = image_fd < 0 ? -1 : read_all((long)probe, READ_SPAN);
     if (image_size < (long)sizeof image_pad || image_size >= READ_SPAN) sc(231, 92, 0, 0, 0, 0, 0);
     for (int i = 0; i < WORKERS; i++) spawn(read_image);
+#elif defined(CLOSERS)
+    image_fd = sc(257, -100, (long)argv[0], 0, 0, 0, 0); // openat(AT_FDCWD, image, O_RDONLY)
+    if (image_fd < 0) sc(231, 92, 0, 0, 0, 0, 0);
+    for (int i = 0; i < WORKERS; i++) spawn(cycle_descriptors);
 #else
     for (int i = 0; i < WORKERS; i++) spawn(edit_memory);
 #endif
