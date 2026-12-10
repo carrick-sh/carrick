@@ -8233,12 +8233,6 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     mm_core: anonymous_owner::X86MmCore,
     native_backing_pending:
         std::collections::BTreeMap<carrick_guest_arch::KernelVa, anonymous_owner::PendingPrepare>,
-    /// Native replies whose applied grant an exclusion already settled
-    /// (#3153), until their owner's settlement crossing collects them.
-    native_backing_settled: std::collections::BTreeMap<
-        carrick_guest_arch::KernelVa,
-        anonymous_owner::SettledNativeReply,
-    >,
     /// Refused or withdrawn backings settled while their MM's exclusion was
     /// busy: cancelled at that MM's next exclusion.
     cancelled_backing_pending: Vec<anonymous_owner::PendingPrepare>,
@@ -9751,7 +9745,6 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             anonymous_settled: [const { None }; CPL0_MAX_CPUS],
             mm_core,
             native_backing_pending: std::collections::BTreeMap::new(),
-            native_backing_settled: std::collections::BTreeMap::new(),
             cancelled_backing_pending: Vec::new(),
             window_slots: std::collections::BTreeMap::new(),
             owner_grant_crossings: 0,
