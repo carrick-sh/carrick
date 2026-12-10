@@ -471,6 +471,15 @@ impl ThreadCpu for HardwareCpu {
     fn spin(&mut self) {
         core::hint::spin_loop();
     }
+    /// A CPU that edits a shared address space waits for every CPU running
+    /// it to acknowledge the TLB shootdown, and a masked waiter never takes
+    /// the IPI: it serves the published requests from its own loop, as a
+    /// shootdown sender's wait already does. A CPU with no address space
+    /// installed owes none, and that refusal is not an error here.
+    fn masked_wait_relax(&mut self) {
+        let _ = crate::isa::x86::interrupt::service_shootdowns();
+        core::hint::spin_loop();
+    }
     fn own_sgi_target(&self) -> u64 {
         crate::isa::x86::context::current_thread_cpu()
             .and_then(|slot| slot.checked_add(1))
