@@ -2075,7 +2075,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 true
             }
             Ok(ExecSettlement::Root(settlement)) => {
-                if !self.exec_predecessors.permit_release(settlement.settled()) {
+                let settled = settlement.settled();
+                borrowed = self.exec_predecessors.settle_borrowed(settled);
+                if !borrowed && !self.exec_predecessors.permit_release(settled) {
                     return Err(fail("exec settlement without its predecessor custody"));
                 }
                 // The executor consumes the root's settlement: it commits

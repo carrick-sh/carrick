@@ -2584,7 +2584,13 @@ fn service_native_exec_adopt(
             )
         };
         match replaced {
-            Ok(receipt) => receipt,
+            Ok(carrick_hal::fork_stock::ExecCommit::Replaced(receipt)) => receipt,
+            Ok(carrick_hal::fork_stock::ExecCommit::Borrowed(commit)) => {
+                drop(stock);
+                custody.native_borrowed_execs.lock().adopt((), commit);
+                request.accept();
+                return Ok([METADATA_GRANT_SUCCESS, 0, 0, 0]);
+            }
             Err((_error, _physical)) => {
                 request.refuse();
                 return Ok(refused);
