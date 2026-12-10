@@ -6109,8 +6109,51 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     {
                         return Err(fail(detail));
                     }
+                    // A fatal port reached here is a ring fatal with register
+                    // arguments (an unacknowledged shootdown passes the cpu
+                    // and generation in rsi, the root in rdi): name the
+                    // shootdown table's state with it.
+                    let shootdown = if *port == FATAL_PORT {
+                        custody
+                            .ram
+                            .host_ptr(META_GPA + SHOOTDOWN_OFFSET, size_of::<ShootdownTable>())
+                            .map(|pointer| {
+                                // SAFETY: boot initialized the retained atomic
+                                // table before any CPU ran.
+                                let table = unsafe { &*pointer.cast::<ShootdownTable>() };
+                                let mut text = String::from("; shootdown table:");
+                                for (slot, member) in table.members.iter().enumerate() {
+                                    let root = member.root.load(Ordering::Acquire);
+                                    let running = member.running.load(Ordering::Acquire);
+                                    let revision = member.revision.load(Ordering::Acquire);
+                                    if root == 0 && running == 0 && revision == 0 {
+                                        continue;
+                                    }
+                                    text.push_str(&format!(
+                                        " cpu{slot}[running={running} root={root:#x} revision={revision}]"
+                                    ));
+                                }
+                                for (sender, request) in table.requests.iter().enumerate() {
+                                    let generation = request.generation.load(Ordering::Acquire);
+                                    if generation == 0 {
+                                        continue;
+                                    }
+                                    text.push_str(&format!(
+                                        " request{sender}[generation={generation:#x} root={:#x} ack={:x?} served={:x?}]",
+                                        request.root.load(Ordering::Acquire),
+                                        request.ack.iter().take(4).map(|ack| ack.load(Ordering::Acquire)).collect::<Vec<_>>(),
+                                        request.served.iter().take(4).map(|served| served.load(Ordering::Acquire)).collect::<Vec<_>>(),
+                                    ));
+                                }
+                                text
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let returns = crate::ring_panic::ring_return_addresses(&custody._vm, |reg| lease.io.get_reg(reg))?;
                     let detail = format!(
-                        "unexpected idle peer physical doorbell {port:#x} on cpu {:?}: rax={:#x} rip={:#x} rsp={:#x} cr3={:#x} rsi={:#x} rdi={:#x}",
+                        "unexpected idle peer physical doorbell {port:#x} on cpu {:?}: rax={:#x} rip={:#x} rsp={:#x} cr3={:#x} rsi={:#x} rdi={:#x}; ring return addresses:{returns}{shootdown}",
                         lease.cpu,
                         lease.io.get_reg(X86Reg::Rax)?, lease.io.get_reg(X86Reg::Rip)?,
                         lease.io.get_reg(X86Reg::Rsp)?, lease.io.get_reg(X86Reg::Cr3)?,
