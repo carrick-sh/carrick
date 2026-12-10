@@ -1,3 +1,6 @@
+// Included only by the two integration tests. Their writer must actually unwind.
+#![allow(clippy::panic)]
+
 use std::io::{self, Write};
 use std::process::Command;
 use std::sync::Arc;
