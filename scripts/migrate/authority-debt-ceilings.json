@@ -30078,126 +30078,126 @@
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "freebsd_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "freebsd_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "linux_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "linux_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "macos_cli_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "macos_hvf_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "macos_runtime_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "netbsd_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "netbsd_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "freebsd_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "freebsd_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "linux_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "linux_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "macos_cli_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "macos_hvf_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "macos_runtime_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "netbsd_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "netbsd_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
@@ -30246,63 +30246,63 @@
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_delivery::arm_fallback_posix_timer",
       "lane": "freebsd_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_delivery::arm_fallback_posix_timer",
       "lane": "freebsd_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_delivery::arm_fallback_posix_timer",
       "lane": "linux_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_delivery::arm_fallback_posix_timer",
       "lane": "linux_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_delivery::arm_fallback_posix_timer",
       "lane": "macos_cli_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_delivery::arm_fallback_posix_timer",
       "lane": "macos_hvf_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_delivery::arm_fallback_posix_timer",
       "lane": "macos_runtime_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_delivery::arm_fallback_posix_timer",
       "lane": "netbsd_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::timer_delivery::arm_fallback_posix_timer",
       "lane": "netbsd_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
@@ -30421,56 +30421,56 @@
       "operation": "std::thread::Builder::new",
       "owner": "carrick_kernel::kernel::carrier_process::<ProcessTimerDelivery as carrick_hal::TimerDelivery>::arm_itimer",
       "lane": "freebsd_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_kernel::kernel::carrier_process::<ProcessTimerDelivery as carrick_hal::TimerDelivery>::arm_itimer",
       "lane": "freebsd_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_kernel::kernel::carrier_process::<ProcessTimerDelivery as carrick_hal::TimerDelivery>::arm_itimer",
       "lane": "linux_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_kernel::kernel::carrier_process::<ProcessTimerDelivery as carrick_hal::TimerDelivery>::arm_itimer",
       "lane": "linux_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_kernel::kernel::carrier_process::<ProcessTimerDelivery as carrick_hal::TimerDelivery>::arm_itimer",
       "lane": "macos_cli_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_kernel::kernel::carrier_process::<ProcessTimerDelivery as carrick_hal::TimerDelivery>::arm_itimer",
       "lane": "macos_runtime_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_kernel::kernel::carrier_process::<ProcessTimerDelivery as carrick_hal::TimerDelivery>::arm_itimer",
       "lane": "netbsd_cli",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_kernel::kernel::carrier_process::<ProcessTimerDelivery as carrick_hal::TimerDelivery>::arm_itimer",
       "lane": "netbsd_runtime",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
@@ -31429,42 +31429,42 @@
       "operation": "std::thread::Builder::new",
       "owner": "carrick_vmm_hvf::itimer::spawn_fallback_timer",
       "lane": "macos_cli_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_vmm_hvf::itimer::spawn_fallback_timer",
       "lane": "macos_hvf_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_vmm_hvf::itimer::spawn_fallback_timer",
       "lane": "macos_runtime_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_vmm_hvf::timer_delivery::<HvfTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "macos_cli_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_vmm_hvf::timer_delivery::<HvfTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "macos_hvf_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_vmm_hvf::timer_delivery::<HvfTimerFiring as TimerFiring>::spawn_posix_firing",
       "lane": "macos_runtime_default",
-      "ceiling": 1
+      "ceiling": 0
     },
     {
       "family": "host_substrate",
@@ -36462,6 +36462,69 @@
       "operation": "fatal:hvf::fork_stock",
       "owner": "carrick_vmm_hvf::metadata_grant::broken_release_ends_the_carrier",
       "lane": "hvf",
+      "ceiling": 1
+    },
+    {
+      "family": "host_substrate",
+      "operation": "std::thread::Builder::new",
+      "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
+      "lane": "freebsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_substrate",
+      "operation": "std::thread::Builder::new",
+      "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
+      "lane": "freebsd_runtime",
+      "ceiling": 1
+    },
+    {
+      "family": "host_substrate",
+      "operation": "std::thread::Builder::new",
+      "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
+      "lane": "linux_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_substrate",
+      "operation": "std::thread::Builder::new",
+      "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
+      "lane": "linux_runtime",
+      "ceiling": 1
+    },
+    {
+      "family": "host_substrate",
+      "operation": "std::thread::Builder::new",
+      "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
+      "lane": "macos_cli_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_substrate",
+      "operation": "std::thread::Builder::new",
+      "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
+      "lane": "macos_hvf_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_substrate",
+      "operation": "std::thread::Builder::new",
+      "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
+      "lane": "macos_runtime_default",
+      "ceiling": 1
+    },
+    {
+      "family": "host_substrate",
+      "operation": "std::thread::Builder::new",
+      "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
+      "lane": "netbsd_cli",
+      "ceiling": 1
+    },
+    {
+      "family": "host_substrate",
+      "operation": "std::thread::Builder::new",
+      "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
+      "lane": "netbsd_runtime",
       "ceiling": 1
     }
   ]
