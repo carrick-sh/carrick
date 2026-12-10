@@ -3829,6 +3829,121 @@ fn a_rep_movsq_code_write_inside_a_chained_loop_runs_the_new_block() {
     );
 }
 
+/// A helper that faults after it has already stored still publishes that
+/// store. `A` and `B` form a hot chained loop. On iteration 100, `A` points
+/// `RSP` just past `B` and runs `ENTER 0, 2`: the push of `RBP` overwrites
+/// `B`'s first eight bytes with an asymmetric new immediate, then the level-1
+/// frame-pointer copy reads through the non-canonical `RBP` and raises
+/// `#GP(0)`. The handler skips `ENTER` and `A` jumps into `B`. The partial
+/// code write must retire `B`'s cached translation and its incoming link even
+/// though the helper returned an exception, or every remaining iteration runs
+/// the stale immediate.
+#[test]
+fn a_faulting_enter_that_partly_wrote_a_chained_code_page_runs_the_new_block() {
+    const LOOP_VA: u64 = 0xffff_8000_0005_0000;
+    const FRAME_VA: u64 = LOOP_VA + 0x1000;
+    const PATCHED_VA: u64 = LOOP_VA + 0x2000;
+    const OLD: u64 = 0x1122_3344;
+    const NEW: u64 = 0xa1b2_c3d4;
+    const PATCH_AT: u64 = 100;
+    const ITERATIONS: u64 = 200;
+    #[rustfmt::skip]
+    let patched = [
+        // B:
+        0xbb, 0x44, 0x33, 0x22, 0x11,             // mov ebx, OLD
+        0x48, 0x01, 0xda,                         // add rdx, rbx
+        0x49, 0x81, 0xf9, 0xc8, 0x00, 0x00, 0x00, // cmp r9, ITERATIONS
+        0x0f, 0x85, 0xeb, 0xdf, 0xff, 0xff,       // jne A (two pages back)
+        0xe6, 0x80,                               // out 0x80, al
+    ];
+    // ENTER's push stores exactly these bytes over B's `mov ebx; add rdx`.
+    let mut new_head = [0u8; 8];
+    new_head.copy_from_slice(&patched[..8]);
+    new_head[1..5].copy_from_slice(&(NEW as u32).to_le_bytes());
+    let new_qword = u64::from_le_bytes(new_head);
+    assert!(
+        (new_qword as i64) >> 47 != 0 && (new_qword as i64) >> 47 != -1,
+        "RBP must be non-canonical so the frame copy faults"
+    );
+    let mut stable = vec![
+        // A:
+        0x49, 0xff, 0xc1, // inc r9
+        0x49, 0x83, 0xf9, 0x64, // cmp r9, PATCH_AT
+        0x75, 0x1e, // jne skip
+        0x49, 0x89, 0xe2, // mov r10, rsp
+        0x48, 0xbc, // mov rsp, PATCHED_VA + 8
+    ];
+    stable.extend_from_slice(&(PATCHED_VA + 8).to_le_bytes());
+    stable.extend_from_slice(&[0x48, 0xbd]); // mov rbp, new_qword
+    stable.extend_from_slice(&new_qword.to_le_bytes());
+    stable.extend_from_slice(&[
+        0xc8, 0x00, 0x00, 0x02, // enter 0, 2
+        0x4c, 0x89, 0xd4, // mov rsp, r10
+        // skip:
+        0xe9, // jmp B
+    ]);
+    let skip = stable.len() as u64 + 4;
+    stable.extend_from_slice(&((PATCHED_VA - (LOOP_VA + skip)) as u32).to_le_bytes());
+    assert_eq!(skip, 44);
+    #[rustfmt::skip]
+    let gp_handler = [
+        0x48, 0x83, 0xc4, 0x08,       // add rsp, 8 (error code)
+        0x48, 0x83, 0x04, 0x24, 0x04, // add qword [rsp], 4 (skip ENTER)
+        0x48, 0xcf,                   // iretq
+    ];
+    let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &SPIN);
+    machine.mem_mut().write_gpa(isr_frame.raw(), &gp_handler);
+    machine.mem_mut().write_gpa(
+        data_frame.raw() + 0x100 + 13 * 16,
+        &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+    );
+    let frame = machine.mem_mut().map_page(LOOP_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame.raw(), &stable);
+    // The #GP frame lands on an ordinary data page below B, so only ENTER's
+    // own store touches code.
+    machine.mem_mut().map_page(FRAME_VA, Perms::KERNEL_RW);
+    let code_rw = Perms {
+        writable: true,
+        executable: true,
+        user: false,
+    };
+    let patched_frame = machine.mem_mut().map_page(PATCHED_VA, code_rw);
+    machine.mem_mut().write_gpa(patched_frame.raw(), &patched);
+    let ctx = machine.context_mut();
+    ctx.rip = LOOP_VA;
+    ctx.gpr[reg::RDX] = 0;
+    ctx.gpr[reg::R9] = 0;
+    let mut blocks = 0;
+    loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks < 10_000, "the loop never left"),
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    assert_eq!(
+        machine.mem_mut().read_bytes(patched_frame.raw(), 8),
+        new_head,
+        "ENTER's push did not reach B"
+    );
+    assert_eq!(machine.context().gpr[reg::R9], ITERATIONS);
+    assert_eq!(
+        machine.context().gpr[reg::RDX],
+        (PATCH_AT - 1) * OLD + (ITERATIONS - PATCH_AT + 1) * NEW,
+        "the faulting helper's store did not retire B's stale translation"
+    );
+    assert!(
+        machine.cpu().chained_block_count() + 32 >= blocks,
+        "{} chained of {blocks}",
+        machine.cpu().chained_block_count()
+    );
+}
+
 /// CPUID-view replacement invalidates both cached blocks and the chain state
 /// that names their owned link slots. `A` leaves through a slot, then the
 /// view change drops `A`. Translating `B` may reuse that slot for `B -> C`;
