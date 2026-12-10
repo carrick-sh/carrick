@@ -409,6 +409,38 @@ pub struct NativeLifecycleResources<'a> {
 /// once ([`NativeProcessService::return_vfork_lifecycle`]) or moves to the
 /// child's own MM at its exec commit. Made only from the carrier's answered
 /// lend record, for the borrower the request named.
+///
+/// Only the neutral runtime makes, reads or spends one. Another crate
+/// names the type in a service signature and nothing more: it cannot read
+/// an answer into a loan,
+///
+/// ```compile_fail,E0624
+/// use carrick_el1_abi::{VforkBorrower, VforkLifecycleExchange};
+/// use carrick_el1_linux::native_process_runtime::LentVforkLifecycle;
+/// let borrower = VforkBorrower::from_wire(0x1_0000_0002).unwrap();
+/// let answer = VforkLifecycleExchange::lend(borrower);
+/// let _ = LentVforkLifecycle::from_answer(borrower, &answer);
+/// ```
+///
+/// build one from parts,
+///
+/// ```compile_fail,E0451
+/// use carrick_el1_linux::native_process_runtime::LentVforkLifecycle;
+/// let _ = LentVforkLifecycle {
+///     id: core::num::NonZeroU64::MIN,
+///     borrower: todo!(),
+///     lifecycle: todo!(),
+/// };
+/// ```
+///
+/// or derive a return request from one it was handed:
+///
+/// ```compile_fail,E0624
+/// use carrick_el1_linux::native_process_runtime::LentVforkLifecycle;
+/// fn forge(loan: &LentVforkLifecycle) {
+///     let _ = loan.return_request();
+/// }
+/// ```
 #[derive(Debug)]
 pub struct LentVforkLifecycle {
     id: NonZeroU64,
@@ -418,11 +450,15 @@ pub struct LentVforkLifecycle {
 
 impl LentVforkLifecycle {
     /// Read the carrier's answer to `borrower`'s lend request. `None` for a
-    /// record the carrier never answered (a crossing integrity fault).
-    pub fn from_answer(
+    /// record the carrier never answered (a crossing integrity fault), or
+    /// one answered for another borrower than the request named.
+    pub(crate) fn from_answer(
         borrower: carrick_el1_abi::VforkBorrower,
         answer: &carrick_el1_abi::VforkLifecycleExchange,
     ) -> Option<Result<Self, carrick_el1_abi::ForkStockRefusal>> {
+        if !answer.names(borrower) {
+            return None;
+        }
         Some(answer.take_lend()?.map(|(id, lifecycle, _)| Self {
             id,
             borrower,
@@ -432,7 +468,10 @@ impl LentVforkLifecycle {
     /// A host fixture's loan: its venue double lends heap storage, which
     /// the wire record's aperture check would refuse.
     #[cfg(all(not(target_os = "none"), any(test, feature = "host-test")))]
-    pub fn for_host_fixture(id: NonZeroU64, borrower: carrick_el1_abi::VforkBorrower) -> Self {
+    pub(crate) fn for_host_fixture(
+        id: NonZeroU64,
+        borrower: carrick_el1_abi::VforkBorrower,
+    ) -> Self {
         Self {
             id,
             borrower,
@@ -440,22 +479,22 @@ impl LentVforkLifecycle {
         }
     }
     /// The carrier's loan id: the word an exec adoption names the loan by.
-    pub fn id(&self) -> NonZeroU64 {
+    pub(crate) fn id(&self) -> NonZeroU64 {
         self.id
     }
-    pub fn borrower(&self) -> carrick_el1_abi::VforkBorrower {
+    pub(crate) fn borrower(&self) -> carrick_el1_abi::VforkBorrower {
         self.borrower
     }
-    pub fn lifecycle(&self) -> carrick_el1_abi::ForkLifecycleLoan {
+    pub(crate) fn lifecycle(&self) -> carrick_el1_abi::ForkLifecycleLoan {
         self.lifecycle
     }
     /// The return request for exactly this loan and borrower.
-    pub fn return_request(&self) -> carrick_el1_abi::VforkLifecycleExchange {
+    pub(crate) fn return_request(&self) -> carrick_el1_abi::VforkLifecycleExchange {
         carrick_el1_abi::VforkLifecycleExchange::return_loan(self.id, self.borrower)
     }
     /// Consume the loan against the carrier's answer to its return request.
     /// A refused or unanswered return hands the loan back unchanged.
-    pub fn returned(
+    pub(crate) fn returned(
         self,
         answer: &carrick_el1_abi::VforkLifecycleExchange,
     ) -> Result<(), (Option<carrick_el1_abi::ForkStockRefusal>, Self)> {
@@ -10903,7 +10942,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 self.wake_ipc_channel(ch);
             }
         }
-        let (page, file_table, resources, published, lent, exit_mm) = {
+        let (page, file_table, resources, published, lent) = {
             let mut graph = self.runtime.graph.lock();
             let row = graph
                 .owner
@@ -10916,8 +10955,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // #3799 step 6: a borrower's exit returns its record; it never
             // retires the MM it ran on.
             let lent = row.native_mut().resources_mut().vfork_lifecycle.take();
-            // #3799 step 8: the graph decides who tears this MM down.
-            let exit_mm = graph.vfork_loans.exit_mm(self.key);
             let (resources, published) = match native_process_entry::publish_exit(
                 &mut graph.owner,
                 self.key,
@@ -10933,7 +10970,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Err(_) => return Err(NativeFailure::Quarantined),
             };
             graph.pending.remove_exit(&self.key);
-            (page, file_table, resources, published, lent, exit_mm)
+            (page, file_table, resources, published, lent)
         };
         let record = self
             .source
@@ -11015,11 +11052,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // woken, as Linux releases the mm in exit_mm before exit_notify:
         // a parent that forks again as soon as its wait returns must find
         // this child's stock reclaimable, not still charged to a live MM.
-        if let Some(mm) = resources
-            && !root_exit
-        {
-            self.release_exit_mm(mm, lent, exit_mm)?;
-        }
+        //
+        // #3799 step 8: this is also where the process gives up its hold on
+        // the MM, after its members are cancelled above, so a holder that
+        // leaves later and retires the MM finds nothing of this process on
+        // it but this CPU's own departure.
+        self.release_exit_mm(resources, lent, root_exit)?;
         self.service.retire_fd_table(file_table);
         // A parent may scan without waiting for our notification. Publish
         // status readiness only after the child stock and slot absence are
@@ -11213,56 +11251,60 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         };
         self.fork_publish(child_tid, reservation, CowBirth(prepared))
     }
-    /// #3799 step 6: a borrower's exit returns its lifecycle record and
-    /// leaves its lender's MM, which it never retires. The return crosses
-    /// while this CPU still runs on the lender's MM (the carrier
-    /// authenticates that context); then the CPU leaves the space, which
-    /// stays the lender's. A refused return is a broken invariant: fatal.
-    /// Apply the graph's verdict on an exiting process's MM (#3799 steps 6
-    /// and 8). The row's loan and the table's verdict must agree: a
-    /// borrower row without a loan verdict, or the reverse, is a broken
-    /// invariant and fatal under the loan-mismatch code.
+    /// An exiting process leaves the MM it ran on (#3799 steps 6 and 8).
+    ///
+    /// A borrower first returns its lifecycle record, while it still
+    /// counts as a holder and this CPU still runs on the lender's MM (the
+    /// carrier authenticates that context). Then the process gives up its
+    /// hold and reads the table's verdict in one step under the graph lock
+    /// ([`vfork_loans::VforkLoans::depart`]): of any holders leaving at
+    /// once exactly one is last, and it retires the MM through the ordinary
+    /// path. Every other holder only leaves the space.
+    ///
+    /// The root's MM is no fork stock: the root never retires it and never
+    /// leaves it for a borrower to inherit (its exit crossing ends the
+    /// run). The row's loan and the table's verdict must agree; a refused
+    /// return or a disagreement is a broken invariant, fatal under the
+    /// loan-mismatch code.
     #[inline(never)]
     fn release_exit_mm(
         &mut self,
-        mm: M,
+        mm: Option<M>,
         lent: Option<Box<LentVforkLifecycle>>,
-        verdict: vfork_loans::ExitMm,
+        root_exit: bool,
     ) -> Result<(), NativeFailure> {
         use vfork_loans::ExitMm;
-        match (lent, verdict) {
-            (None, ExitMm::Retire) => self.service.retire_mm(mm),
-            // The MM stays for its borrowers: this CPU only leaves it.
-            (None, ExitMm::Orphan) => {
+        let borrowed = lent.is_some();
+        if let Some(loan) = lent
+            && self.service.return_vfork_lifecycle(*loan).is_err()
+        {
+            vfork_loan_mismatch();
+        }
+        let verdict = self
+            .runtime
+            .graph
+            .lock()
+            .vfork_loans
+            .depart(self.key, root_exit);
+        match (borrowed, verdict, mm) {
+            // The root leaves through its exit crossing, whatever its MM's
+            // tenancy; a process without an MM has none to leave.
+            (false, ExitMm::Retire | ExitMm::Orphan, _) if root_exit => {}
+            (false, ExitMm::Retire, None) => {}
+            (false, ExitMm::Retire, Some(mm)) => self.service.retire_mm(mm),
+            // The last holder of an orphaned MM: its record went back
+            // above, and the MM its owner left retires through the
+            // ordinary path.
+            (true, ExitMm::Inherit, Some(mm)) if !root_exit => self.service.retire_mm(mm),
+            // The MM stays for its other holders: this CPU only leaves it.
+            (false, ExitMm::Orphan, _) | (true, ExitMm::Return, _) if !root_exit => {
                 self.service.vacate_terminal_space(self.source)?;
                 self.service.release_terminal_space(self.source);
             }
-            (Some(loan), ExitMm::Return) => self.return_borrowed_mm(loan)?,
-            // The last holder of an orphaned MM: its record goes back, and
-            // the MM its owner left retires through the ordinary path.
-            (Some(loan), ExitMm::Inherit) => {
-                if self.service.return_vfork_lifecycle(*loan).is_err() {
-                    vfork_loan_mismatch();
-                }
-                self.service.retire_mm(mm);
-            }
             // A borrower past its exec commit holds no loan and no row
             // loan, and reads `Retire` above. Anything else disagrees.
-            (None, ExitMm::Return | ExitMm::Inherit)
-            | (Some(_), ExitMm::Retire | ExitMm::Orphan) => vfork_loan_mismatch(),
+            _ => vfork_loan_mismatch(),
         }
-        Ok(())
-    }
-    // Boxed in the row and passed boxed: `exit_with_status`'s frame is at
-    // its EL1 budget, and the loan by value would grow it.
-    #[allow(clippy::boxed_local)]
-    #[inline(never)]
-    fn return_borrowed_mm(&mut self, loan: Box<LentVforkLifecycle>) -> Result<(), NativeFailure> {
-        if self.service.return_vfork_lifecycle(*loan).is_err() {
-            vfork_loan_mismatch();
-        }
-        self.service.vacate_terminal_space(self.source)?;
-        self.service.release_terminal_space(self.source);
         Ok(())
     }
     /// The published child's MM. A borrowed child's row takes its lifecycle
