@@ -791,3 +791,45 @@ pr = 3813
 test = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status_on_soft_x86"
 reason = "#3802 (PR #3813): renamed to `mounted_static_x86_exit_group_beside_host_file_readers_reports_its_status_on_soft_x86` so the PR #3776 retired name is no longer a substring in `crates/carrick-cli` under baseline `b497997099`'s pre-#3805 comparison tool; `replaced_by` is omitted because the renamed soft-x86 twin stays `#[ignore]` for #3778 and does not start in KVM receipts."
 pr = 3813
+
+[[retired]]
+test = "carrick_hal::guest_timer_bridge::tests::null_bridge_has_no_backend_delivery_and_reads_the_neutral_registry"
+reason = "#3833 (PR #3887): the POSIX timer registry left `GuestTimerBridge` for the carrier kernel's `PosixTimerTable`, so the bridge half of the witness is all that remains under its own name; unknown-id reads are asserted on the table."
+replaced_by = "carrick_hal::guest_timer_bridge::tests::null_bridge_has_no_backend_delivery"
+pr = 3887
+
+[[retired]]
+test = "carrick_hal::posix_timer::tests::clear_empties_registry"
+reason = "#3833 (PR #3887): the process-wide registry became a per-carrier table whose `clear` also joins the carrier's timer thread."
+replaced_by = "carrick_hal::posix_timer::tests::clear_empties_the_table_and_joins_the_timer_thread"
+pr = 3887
+
+[[retired]]
+test = "carrick_hal::posix_timer::tests::cpu_fallback_does_not_fire_after_disarming_settime_returns"
+reason = "#3833 (PR #3887): the per-timer fallback thread became a step driver on the carrier's timer owner; same interleaving, driven through the production arm."
+replaced_by = "carrick_hal::posix_timer::tests::cpu_driver_does_not_fire_after_disarming_settime_returns"
+pr = 3887
+
+[[retired]]
+test = "carrick_hal::posix_timer::tests::cpu_fallback_does_not_fire_after_timer_delete_returns"
+reason = "#3833 (PR #3887): the per-timer fallback thread became a step driver on the carrier's timer owner; same interleaving, driven through the production arm."
+replaced_by = "carrick_hal::posix_timer::tests::cpu_driver_does_not_fire_after_timer_delete_returns"
+pr = 3887
+
+[[retired]]
+test = "carrick_hal::posix_timer::tests::cpu_fallback_stale_worker_leaves_replacement_arm_alone"
+reason = "#3833 (PR #3887): the per-timer fallback thread became a step driver on the carrier's timer owner; same interleaving, driven through the production arm."
+replaced_by = "carrick_hal::posix_timer::tests::cpu_driver_stale_step_leaves_replacement_arm_alone"
+pr = 3887
+
+[[retired]]
+test = "carrick_hal::posix_timer::tests::create_with_clock_kind_preserves_domain"
+reason = "#3833 (PR #3887): merged with the target-tid witness when the free `create_*` functions became `PosixTimerTable` methods."
+replaced_by = "carrick_hal::posix_timer::tests::create_carries_target_tid_and_clock_domain"
+pr = 3887
+
+[[retired]]
+test = "carrick_hal::posix_timer::tests::create_with_target_carries_target_tid"
+reason = "#3833 (PR #3887): merged with the clock-domain witness when the free `create_*` functions became `PosixTimerTable` methods."
+replaced_by = "carrick_hal::posix_timer::tests::create_carries_target_tid_and_clock_domain"
+pr = 3887

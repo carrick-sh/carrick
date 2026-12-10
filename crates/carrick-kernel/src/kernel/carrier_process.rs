@@ -432,13 +432,24 @@ impl ProcessTimerTarget {
 /// delivers.
 struct ProcessItimers {
     table: carrick_timer_core::itimer::ItimerTable,
+    /// Orders whole `setitimer` transitions (the slot arm/disarm AND the
+    /// driver enrolment or cancellation on the carrier's timer owner), so the
+    /// last arm's driver is the one enrolled. Never held by a driver.
+    transitions: std::sync::Mutex<()>,
 }
 
 impl ProcessItimers {
     fn new() -> Self {
         Self {
             table: carrick_timer_core::itimer::ItimerTable::new(),
+            transitions: std::sync::Mutex::new(()),
         }
+    }
+
+    fn transition(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Arm `which`, anchoring a CPU timer's due point at guest CPU total
@@ -468,27 +479,89 @@ impl ProcessItimers {
         self.table.generation(which)
     }
 
-    /// Drive the expiries of arm `generation` of `which` until it is retired,
-    /// superseded, disarmed, or its process is gone (`sample_cpu` returns
-    /// `None` or `deliver` returns `false`). `sample_cpu` reads THIS process's
-    /// guest CPU total for ITIMER_VIRTUAL/PROF and is unused for ITIMER_REAL.
-    /// `deliver` runs under the slot gate: it must stay bounded and must not
-    /// re-enter this table.
-    fn drive(
-        &self,
-        which: usize,
-        generation: u64,
-        spec: carrick_hal::TimerSpecNs,
-        sample_cpu: impl FnMut() -> Option<u64>,
-        deliver: impl FnMut() -> bool,
-    ) {
-        ProcessTimerDelivery::drive_itimer(self, which, generation, spec, sample_cpu, deliver);
+    /// Enrol the driver of arm `generation` of `which` on the carrier's
+    /// timer `owner` under `key`. Each step makes one gated expiry decision
+    /// and runs until the arm is retired, superseded, disarmed, or its
+    /// process is gone (`sample_cpu` returns `None` or `deliver` returns
+    /// `false`). `sample_cpu` reads THIS process's guest CPU total for
+    /// ITIMER_VIRTUAL/PROF and is unused for ITIMER_REAL. `deliver` runs
+    /// under the slot gate: it must stay bounded and must not re-enter this
+    /// table.
+    fn enrol(
+        self: &std::sync::Arc<Self>,
+        owner: &carrick_hal::timer_owner::TimerOwner,
+        key: carrick_hal::timer_owner::TimerKey,
+        arm: ItimerArm,
+        mut sample_cpu: impl FnMut() -> Option<u64> + Send + 'static,
+        mut deliver: impl FnMut() -> bool + Send + 'static,
+    ) -> bool {
+        use carrick_hal::timer_owner::TimerStep;
+        use carrick_timer_core::FireOutcome;
+        use std::time::{Duration, Instant};
+
+        let ItimerArm {
+            which,
+            generation,
+            spec,
+        } = arm;
+        let itimers = std::sync::Arc::clone(self);
+        if carrick_timer_core::itimer::is_cpu_timer(which) {
+            return owner.schedule(
+                key,
+                Instant::now(),
+                Box::new(move || {
+                    // Sampled outside the gate; the decision against the LIVE
+                    // arm happens inside it, so a sample taken before a disarm
+                    // or re-arm can never be charged to the replacement.
+                    let Some(now_ns) = sample_cpu() else {
+                        return TimerStep::Retired;
+                    };
+                    let mut delivered = true;
+                    match itimers
+                        .table
+                        .fire_cpu_if_current(which, generation, now_ns, 1, || {
+                            delivered = deliver();
+                        }) {
+                        FireOutcome::Wait { delay_ns } => {
+                            TimerStep::At(Instant::now() + Duration::from_nanos(delay_ns.raw()))
+                        }
+                        FireOutcome::Fired if delivered => TimerStep::At(Instant::now()),
+                        FireOutcome::Fired | FireOutcome::Retired => TimerStep::Retired,
+                    }
+                }),
+            );
+        }
+        owner.schedule(
+            key,
+            Instant::now() + Duration::from_nanos(spec.value),
+            Box::new(move || {
+                let mut delivered = true;
+                let outcome = itimers.table.fire_wall_if_current(which, generation, || {
+                    delivered = deliver();
+                });
+                if outcome != FireOutcome::Fired || !delivered {
+                    return TimerStep::Retired;
+                }
+                TimerStep::At(Instant::now() + Duration::from_nanos(spec.interval))
+            }),
+        )
     }
+}
+
+/// One `setitimer` arm as its driver needs it: the slot, the generation the
+/// arm was stamped with, and its spec.
+#[derive(Clone, Copy)]
+struct ItimerArm {
+    which: usize,
+    generation: u64,
+    spec: carrick_hal::TimerSpecNs,
 }
 
 pub struct ProcessTimerDelivery {
     target: ProcessTimerTarget,
     itimers: std::sync::Arc<ProcessItimers>,
+    /// This process's key namespace on its carrier's timer owner.
+    scope: carrick_hal::timer_owner::TimerScope,
 }
 
 impl ProcessTimerDelivery {
@@ -502,59 +575,24 @@ impl ProcessTimerDelivery {
                 task,
             },
             itimers: std::sync::Arc::new(ProcessItimers::new()),
+            scope: kernel.posix_timers().owner().allocate_scope(),
         }
     }
 
-    fn drive_itimer(
-        itimers: &ProcessItimers,
-        which: usize,
-        generation: u64,
-        spec: carrick_hal::TimerSpecNs,
-        mut sample_cpu: impl FnMut() -> Option<u64>,
-        mut deliver: impl FnMut() -> bool,
-    ) {
-        use carrick_timer_core::FireOutcome;
-
-        if carrick_timer_core::itimer::is_cpu_timer(which) {
-            loop {
-                // Sampled outside the gate; the decision against the LIVE arm
-                // happens inside it, so a sample taken before a disarm or
-                // re-arm can never be charged to the replacement.
-                let Some(now_ns) = sample_cpu() else {
-                    return;
-                };
-                let mut delivered = true;
-                match itimers
-                    .table
-                    .fire_cpu_if_current(which, generation, now_ns, 1, || {
-                        delivered = deliver();
-                    }) {
-                    FireOutcome::Wait { delay_ns } => {
-                        std::thread::sleep(std::time::Duration::from_nanos(delay_ns.raw()));
-                    }
-                    FireOutcome::Fired if delivered => {}
-                    FireOutcome::Fired | FireOutcome::Retired => return,
-                }
-            }
-        }
-
-        std::thread::sleep(std::time::Duration::from_nanos(spec.value));
-        loop {
-            let mut delivered = true;
-            let outcome = itimers.table.fire_wall_if_current(which, generation, || {
-                delivered = deliver();
-            });
-            if outcome != FireOutcome::Fired || !delivered {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_nanos(spec.interval));
-        }
+    fn itimer_key(&self, which: usize) -> carrick_hal::timer_owner::TimerKey {
+        carrick_hal::timer_owner::TimerKey::new(self.scope, which as u64)
     }
 }
 
 impl Drop for ProcessTimerDelivery {
     fn drop(&mut self) {
+        // Exec/exit teardown: retire every arm, then take this process's
+        // drivers off the carrier's timer owner (waking its thread).
+        let _transition = self.itimers.transition();
         self.itimers.clear();
+        if let Some(kernel) = self.target.kernel.upgrade() {
+            kernel.posix_timers().owner().cancel_scope(self.scope);
+        }
     }
 }
 
@@ -585,9 +623,17 @@ impl carrick_hal::TimerDelivery for ProcessTimerDelivery {
                 .task()
                 .map(|task| task.self_cpu_ns_including_active())
         };
+        let _transition = self.itimers.transition();
+        // A carrier that is gone has no timer owner and nothing to signal.
+        let Some(kernel) = self.target.kernel.upgrade() else {
+            self.itimers.disarm(which);
+            return true;
+        };
+        let owner = kernel.posix_timers().owner();
         let cpu_now_ns = if carrick_timer_core::itimer::is_cpu_timer(which) {
             let Some(now_ns) = sample_cpu() else {
                 self.itimers.disarm(which);
+                owner.cancel(self.itimer_key(which));
                 return true;
             };
             now_ns
@@ -597,88 +643,86 @@ impl carrick_hal::TimerDelivery for ProcessTimerDelivery {
         let Some(generation) = self.itimers.arm(which, spec, cpu_now_ns) else {
             return false;
         };
-        let itimers = std::sync::Arc::clone(&self.itimers);
         let target = self.target.clone();
-        let pid = self.target.task.id.raw();
-        let _ = std::thread::Builder::new()
-            .name(format!("carrick-hvpatch-itimer-{pid}-{which}"))
-            .spawn(move || {
-                let deliver = || {
-                    let siginfo = crate::linux_abi::LinuxSiginfo::kernel(signum);
-                    target.deliver(signum, Some(siginfo))
-                };
-                itimers.drive(which, generation, spec, sample_cpu, deliver);
-            });
+        let deliver = move || {
+            let siginfo = crate::linux_abi::LinuxSiginfo::kernel(signum);
+            target.deliver(signum, Some(siginfo))
+        };
+        // One driver on the carrier's timer owner, replacing this slot's
+        // previous one: no thread per arm.
+        let _ = self.itimers.enrol(
+            owner,
+            self.itimer_key(which),
+            ItimerArm {
+                which,
+                generation,
+                spec,
+            },
+            sample_cpu,
+            deliver,
+        );
         true
     }
 
     fn disarm_itimer(&self, which: usize) {
+        let _transition = self.itimers.transition();
         self.itimers.disarm(which);
+        if let Some(kernel) = self.target.kernel.upgrade() {
+            kernel.posix_timers().owner().cancel(self.itimer_key(which));
+        }
     }
 
-    fn arm_posix(
+    fn posix_firing(
         &self,
         id: i32,
-        spec: carrick_hal::TimerSpecNs,
-    ) -> Option<carrick_hal::PosixTimerSpec> {
-        let armed = carrick_hal::posix_timer::arm(id, spec)?;
-        if spec.value > 0 {
-            let target = self.target.clone();
-            let signum = armed.signum;
-            let generation = armed.generation;
-            let slot = armed.slot.clone();
-            let target_tid = armed.target_tid;
-            let target_cpu = target.clone();
-            let si_value = armed.si_value;
-            let cpu_now: Option<std::sync::Arc<dyn Fn() -> Option<u64> + Send + Sync>> =
-                if slot.clock_kind.is_process_cpu() {
-                    // CLOCK_PROCESS_CPUTIME_ID or dynamic per-process clock
-                    Some(std::sync::Arc::new(move || {
-                        let task = target_cpu.task()?;
+        armed: &carrick_hal::posix_timer::PosixArm,
+    ) -> Option<carrick_hal::posix_timer::PosixFiring> {
+        let target = self.target.clone();
+        let signum = armed.signum;
+        let target_tid = armed.target_tid;
+        let target_cpu = target.clone();
+        let si_value = armed.si_value;
+        let clock_kind = armed.slot.clock_kind;
+        let cpu_now: Option<carrick_hal::posix_timer::PosixCpuClock> =
+            if clock_kind.is_process_cpu() {
+                // CLOCK_PROCESS_CPUTIME_ID or dynamic per-process clock
+                Some(std::sync::Arc::new(move || {
+                    let task = target_cpu.task()?;
+                    Some(
+                        task.self_cpu_ns_including_active()
+                            .saturating_add(task.self_system_cpu_us().saturating_mul(1000)),
+                    )
+                }))
+            } else if clock_kind.is_thread_cpu() {
+                // CLOCK_THREAD_CPUTIME_ID or dynamic per-thread clock
+                Some(std::sync::Arc::new(move || {
+                    let task = target_cpu.task()?;
+                    if let Some(tid) = target_tid {
+                        let linux_tid = crate::kernel::LinuxTid::from_abi_positive(tid).ok()?;
+                        let thread = task.thread(linux_tid)?;
+                        Some(thread.total_cpu_ns_including_active())
+                    } else {
                         Some(
                             task.self_cpu_ns_including_active()
                                 .saturating_add(task.self_system_cpu_us().saturating_mul(1000)),
                         )
-                    }))
-                } else if slot.clock_kind.is_thread_cpu() {
-                    // CLOCK_THREAD_CPUTIME_ID or dynamic per-thread clock
-                    Some(std::sync::Arc::new(move || {
-                        let task = target_cpu.task()?;
-                        if let Some(tid) = target_tid {
-                            let linux_tid = crate::kernel::LinuxTid::from_abi_positive(tid).ok()?;
-                            let thread = task.thread(linux_tid)?;
-                            Some(thread.total_cpu_ns_including_active())
-                        } else {
-                            Some(
-                                task.self_cpu_ns_including_active()
-                                    .saturating_add(task.self_system_cpu_us().saturating_mul(1000)),
-                            )
-                        }
-                    }))
-                } else {
-                    None
-                };
-            let on_fire = move || {
-                let siginfo = crate::linux_abi::LinuxSiginfo::timer(signum, id, 0, si_value);
-                if let Some(tid) = target_tid {
-                    target.deliver_to_thread(tid, signum, Some(siginfo));
-                } else {
-                    target.deliver(signum, Some(siginfo));
-                }
+                    }
+                }))
+            } else {
+                None
             };
-            let _ = std::thread::Builder::new()
-                .name(format!("carrick-hvpatch-ptimer-{id}"))
-                .spawn(move || {
-                    carrick_hal::posix_timer::run_fallback_with_cpu(
-                        slot, generation, spec, cpu_now, on_fire,
-                    );
-                });
-        }
-        Some(armed.old)
-    }
-
-    fn disarm_posix(&self, id: i32) {
-        let _ = carrick_hal::posix_timer::arm(id, carrick_hal::TimerSpecNs::DISARM);
+        let on_fire = move || {
+            let siginfo = crate::linux_abi::LinuxSiginfo::timer(signum, id, 0, si_value);
+            if let Some(tid) = target_tid {
+                target.deliver_to_thread(tid, signum, Some(siginfo));
+            } else {
+                target.deliver(signum, Some(siginfo));
+            }
+        };
+        Some(carrick_hal::posix_timer::PosixFiring {
+            cpu_now,
+            on_fire: Box::new(on_fire),
+        })
     }
 
     fn current_arm(&self, _which: usize) -> Option<carrick_hal::TimerArm> {
@@ -1067,10 +1111,11 @@ mod itimer_linearizability_tests {
         interval: 0,
     };
 
-    /// Spawn the driver for `generation` with a sampler that reports zero CPU
-    /// once (not due), then parks on its second sample until released, and
-    /// reports a CPU total far past the due point. Returns the delivery count,
-    /// the parked signal and the release handle.
+    /// Enrol the production driver for `generation` on a timer owner with a
+    /// sampler that reports zero CPU once (not due), then parks on its second
+    /// sample until released, and reports a CPU total far past the due point.
+    /// Returns the delivery count, the parked signal, the release handle and
+    /// the owner; `finish` is the join point.
     fn park_driver_in_sampler(
         itimers: &Arc<ProcessItimers>,
         generation: u64,
@@ -1078,34 +1123,64 @@ mod itimer_linearizability_tests {
         Arc<AtomicUsize>,
         mpsc::Receiver<()>,
         mpsc::Sender<()>,
-        std::thread::JoinHandle<()>,
+        carrick_hal::timer_owner::TimerOwner,
     ) {
         let fires = Arc::new(AtomicUsize::new(0));
         let (parked_tx, parked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let itimers = Arc::clone(itimers);
         let driver_fires = Arc::clone(&fires);
-        let driver = std::thread::spawn(move || {
-            let mut samples = 0_u32;
-            let sample_cpu = move || {
-                samples += 1;
-                match samples {
-                    1 => Some(0),
-                    2 => {
-                        parked_tx.send(()).expect("test waits for the park");
-                        release_rx.recv().expect("test releases the driver");
-                        Some(1_000_000)
-                    }
-                    _ => None,
+        let mut samples = 0_u32;
+        let sample_cpu = move || {
+            samples += 1;
+            match samples {
+                1 => Some(0),
+                2 => {
+                    parked_tx.send(()).expect("test waits for the park");
+                    release_rx.recv().expect("test releases the driver");
+                    Some(1_000_000)
                 }
-            };
-            let deliver = || {
-                driver_fires.fetch_add(1, Ordering::SeqCst);
-                true
-            };
-            itimers.drive(ITIMER_VIRTUAL, generation, ONE_SHOT, sample_cpu, deliver);
-        });
-        (fires, parked_rx, release_tx, driver)
+                _ => None,
+            }
+        };
+        let deliver = move || {
+            driver_fires.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let owner = carrick_hal::timer_owner::TimerOwner::new();
+        let key = carrick_hal::timer_owner::TimerKey::new(owner.allocate_scope(), 1);
+        assert!(itimers.enrol(
+            &owner,
+            key,
+            super::ItimerArm {
+                which: ITIMER_VIRTUAL,
+                generation,
+                spec: ONE_SHOT,
+            },
+            sample_cpu,
+            deliver
+        ));
+        (fires, parked_rx, release_tx, owner)
+    }
+
+    /// Release the parked step and join the owner thread behind it: the
+    /// expiry decision of the released sample is made in that same step.
+    fn finish(release: &mpsc::Sender<()>, owner: &carrick_hal::timer_owner::TimerOwner) {
+        release.send(()).expect("driver is parked");
+        owner.shutdown();
+        assert!(!owner.has_live_thread());
+    }
+
+    #[test]
+    fn a_parked_driver_left_armed_delivers_once() {
+        // The control for the three transitions below.
+        let itimers = Arc::new(ProcessItimers::new());
+        let generation = itimers
+            .arm(ITIMER_VIRTUAL, ONE_SHOT, 0)
+            .expect("ITIMER_VIRTUAL arms");
+        let (fires, parked, release, owner) = park_driver_in_sampler(&itimers, generation);
+        parked.recv().expect("driver parks in its sampler");
+        finish(&release, &owner);
+        assert_eq!(fires.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1114,12 +1189,11 @@ mod itimer_linearizability_tests {
         let generation = itimers
             .arm(ITIMER_VIRTUAL, ONE_SHOT, 0)
             .expect("ITIMER_VIRTUAL arms");
-        let (fires, parked, release, driver) = park_driver_in_sampler(&itimers, generation);
+        let (fires, parked, release, owner) = park_driver_in_sampler(&itimers, generation);
         parked.recv().expect("driver parks in its sampler");
 
         itimers.disarm(ITIMER_VIRTUAL);
-        release.send(()).expect("driver is parked");
-        driver.join().expect("driver exits");
+        finish(&release, &owner);
 
         assert_eq!(
             fires.load(Ordering::SeqCst),
@@ -1135,7 +1209,7 @@ mod itimer_linearizability_tests {
         let stale = itimers
             .arm(ITIMER_VIRTUAL, ONE_SHOT, 0)
             .expect("ITIMER_VIRTUAL arms");
-        let (fires, parked, release, driver) = park_driver_in_sampler(&itimers, stale);
+        let (fires, parked, release, owner) = park_driver_in_sampler(&itimers, stale);
         parked.recv().expect("driver parks in its sampler");
 
         let replacement_spec = carrick_hal::TimerSpecNs {
@@ -1145,8 +1219,7 @@ mod itimer_linearizability_tests {
         let replacement = itimers
             .arm(ITIMER_VIRTUAL, replacement_spec, 0)
             .expect("ITIMER_VIRTUAL re-arms");
-        release.send(()).expect("driver is parked");
-        driver.join().expect("driver exits");
+        finish(&release, &owner);
 
         assert_eq!(
             fires.load(Ordering::SeqCst),
@@ -1177,13 +1250,12 @@ mod itimer_linearizability_tests {
         let generation = itimers
             .arm(ITIMER_VIRTUAL, ONE_SHOT, 0)
             .expect("ITIMER_VIRTUAL arms");
-        let (fires, parked, release, driver) = park_driver_in_sampler(&itimers, generation);
+        let (fires, parked, release, owner) = park_driver_in_sampler(&itimers, generation);
         parked.recv().expect("driver parks in its sampler");
 
         // What `Drop for ProcessTimerDelivery` runs at exec/exit teardown.
         itimers.clear();
-        release.send(()).expect("driver is parked");
-        driver.join().expect("driver exits");
+        finish(&release, &owner);
 
         assert_eq!(fires.load(Ordering::SeqCst), 0);
         assert!(!itimers.is_armed(ITIMER_VIRTUAL));
@@ -1232,5 +1304,118 @@ mod tests {
         );
         assert!(snapshot.vma_revision.is_some());
         assert!(snapshot.frame_inventory_revision.is_some());
+    }
+}
+
+/// The production `TimerDelivery` of an HVPatch process (the one every ISA's
+/// dispatch arms through) against real carrier kernels: which carrier's timer
+/// owner an arm lands on, and that each retiring site takes its driver off
+/// that owner and reaps the carrier's timer thread (#3833).
+#[cfg(test)]
+mod carrier_timer_owner_tests {
+    #![allow(clippy::expect_used)]
+
+    use std::sync::Arc;
+
+    use carrick_hal::TimerDelivery as _;
+
+    use super::ProcessTimerDelivery;
+    use crate::kernel::{Kernel, KernelContext, RootBootstrap};
+
+    const ITIMER_REAL: usize = 0;
+    const FAR: carrick_hal::TimerSpecNs = carrick_hal::TimerSpecNs {
+        value: 3_600_000_000_000,
+        interval: 0,
+    };
+
+    fn carrier(pid: i32) -> (Arc<Kernel>, KernelContext) {
+        let bootstrap = RootBootstrap::for_reference_model(
+            pid,
+            crate::thread::ThreadId::synthetic_for_tests(pid),
+            format!("carrier-timers-{pid}"),
+        )
+        .expect("root bootstrap");
+        Kernel::bootstrap_root(bootstrap).expect("root kernel")
+    }
+
+    fn process(kernel: &Arc<Kernel>, context: &KernelContext) -> ProcessTimerDelivery {
+        ProcessTimerDelivery::new(kernel, context.task().key())
+    }
+
+    /// `(armed drivers, live timer thread)` of one carrier.
+    fn owner_state(kernel: &Kernel) -> (usize, bool) {
+        let owner = kernel.posix_timers().owner();
+        (owner.armed(), owner.has_live_thread())
+    }
+
+    #[test]
+    fn an_arm_lands_on_its_own_carrier_and_every_retiring_site_reaps_the_timer_thread() {
+        let (kernel_a, context_a) = carrier(4101);
+        let (kernel_b, context_b) = carrier(4102);
+        let process_a = process(&kernel_a, &context_a);
+        let process_b = process(&kernel_b, &context_b);
+        assert_eq!(owner_state(&kernel_a), (0, false));
+        assert_eq!(owner_state(&kernel_b), (0, false));
+
+        // setitimer on carrier A: one driver, one thread, on A only.
+        assert!(process_a.arm_itimer(ITIMER_REAL, FAR, false, carrick_abi::LINUX_SIGALRM));
+        assert_eq!(owner_state(&kernel_a), (1, true));
+        assert_eq!(
+            owner_state(&kernel_b),
+            (0, false),
+            "carrier A's arm must not reach carrier B's timer owner"
+        );
+
+        // timer_settime on carrier A joins the SAME owner: two drivers.
+        let timers_a = kernel_a.posix_timers();
+        let id = timers_a.create_for_clock(1, carrick_abi::LINUX_SIGALRM, None, 0);
+        assert!(
+            timers_a
+                .arm_with_delivery(id, FAR, Some(&process_a))
+                .is_some()
+        );
+        assert_eq!(owner_state(&kernel_a), (2, true));
+
+        // A second process of carrier A arms the same `which`: its own key.
+        let sibling_a = process(&kernel_a, &context_a);
+        assert!(sibling_a.arm_itimer(ITIMER_REAL, FAR, false, carrick_abi::LINUX_SIGALRM));
+        assert_eq!(owner_state(&kernel_a), (3, true));
+        // Its exit/exec teardown retires only its own driver.
+        drop(sibling_a);
+        assert_eq!(owner_state(&kernel_a), (2, true));
+
+        // A disarming setitimer takes the driver off the owner ...
+        process_a.disarm_itimer(ITIMER_REAL);
+        assert_eq!(owner_state(&kernel_a), (1, true));
+        // ... and timer_delete of the last armed timer joins the thread.
+        assert!(timers_a.delete(id));
+        assert_eq!(owner_state(&kernel_a), (0, false));
+
+        // Process teardown with a live arm also leaves no thread.
+        assert!(process_a.arm_itimer(ITIMER_REAL, FAR, false, carrick_abi::LINUX_SIGALRM));
+        assert_eq!(owner_state(&kernel_a), (1, true));
+        drop(process_a);
+        assert_eq!(owner_state(&kernel_a), (0, false));
+
+        // Carrier shutdown: both families armed on B, then no driver, no
+        // thread, and later arms are refused without starting one.
+        let timers_b = kernel_b.posix_timers();
+        let id_b = timers_b.create_for_clock(1, carrick_abi::LINUX_SIGALRM, None, 0);
+        assert!(process_b.arm_itimer(ITIMER_REAL, FAR, false, carrick_abi::LINUX_SIGALRM));
+        assert!(
+            timers_b
+                .arm_with_delivery(id_b, FAR, Some(&process_b))
+                .is_some()
+        );
+        assert_eq!(owner_state(&kernel_b), (2, true));
+        kernel_b.shutdown_timers();
+        assert_eq!(owner_state(&kernel_b), (0, false));
+        assert!(!timers_b.exists(id_b), "shutdown deletes every timer");
+        let _ = process_b.arm_itimer(ITIMER_REAL, FAR, false, carrick_abi::LINUX_SIGALRM);
+        assert_eq!(
+            owner_state(&kernel_b),
+            (0, false),
+            "a shut-down carrier must not start a timer thread"
+        );
     }
 }

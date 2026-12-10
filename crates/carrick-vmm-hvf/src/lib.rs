@@ -62,7 +62,6 @@ pub use hatch::ArmRingFirstHatch;
 pub mod host_signal;
 pub mod io_wait;
 pub mod itimer;
-pub mod posix_timer;
 // AArch64 syscall metadata is platform-neutral ABI data — hoisted to carrick-abi
 // (shared by KVM/bhyve, which used to get a `lookup → None` stub). Re-exported as
 // `crate::syscall` so HVF's compat reporter + the probes provider are unchanged.
