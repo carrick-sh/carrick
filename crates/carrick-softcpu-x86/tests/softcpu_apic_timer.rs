@@ -3711,6 +3711,131 @@ fn a_code_write_inside_a_chained_loop_ends_the_chain_before_the_written_block() 
     );
 }
 
+/// A helper-mediated write has the same code-generation and chain-cut
+/// authority as an inline store. `A` and `B` form a hot chained loop. On
+/// iteration 100, `REP MOVSB` replaces `B`'s asymmetric immediate. `B` must
+/// be retranslated before that iteration reaches it; otherwise the live link
+/// enters the stale translation for the rest of the launch.
+#[test]
+fn a_rep_movsb_code_write_inside_a_chained_loop_runs_the_new_block() {
+    const LOOP_VA: u64 = 0xffff_8000_0005_0000;
+    const PATCHED_VA: u64 = LOOP_VA + 0x1000;
+    const SOURCE_VA: u64 = 0xffff_8000_0007_0000;
+    const OLD: u64 = 0x1122_3344;
+    const NEW: u64 = 0xa1b2_c3d4;
+    const PATCH_AT: u64 = 100;
+    const ITERATIONS: u64 = 200;
+    #[rustfmt::skip]
+    let stable = [
+        // A:
+        0x49, 0xff, 0xc1,                         // inc r9
+        0x49, 0x83, 0xf9, 0x64,                   // cmp r9, PATCH_AT
+        0x75, 0x07,                               // jne skip
+        0xb9, 0x04, 0x00, 0x00, 0x00,             // mov ecx, 4
+        0xf3, 0xa4,                               // rep movsb
+        // skip:
+        0xe9, 0xeb, 0x0f, 0x00, 0x00,             // jmp B (next page)
+    ];
+    #[rustfmt::skip]
+    let patched = [
+        // B:
+        0xbb, 0x44, 0x33, 0x22, 0x11,             // mov ebx, OLD
+        0x48, 0x01, 0xda,                         // add rdx, rbx
+        0x49, 0x81, 0xf9, 0xc8, 0x00, 0x00, 0x00, // cmp r9, ITERATIONS
+        0x0f, 0x85, 0xeb, 0xef, 0xff, 0xff,       // jne A (previous page)
+        0xe6, 0x80,                               // out 0x80, al
+    ];
+    let (mut machine, _, _) = setup_apic_machine(0, &SPIN);
+    let frame = machine.mem_mut().map_page(LOOP_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame.raw(), &stable);
+    let frame = machine.mem_mut().map_page(
+        PATCHED_VA,
+        Perms {
+            writable: true,
+            executable: true,
+            user: false,
+        },
+    );
+    machine.mem_mut().write_gpa(frame.raw(), &patched);
+    let source = machine.mem_mut().map_page(SOURCE_VA, Perms::KERNEL_RW);
+    machine
+        .mem_mut()
+        .write_gpa(source.raw(), &(NEW as u32).to_le_bytes());
+    let ctx = machine.context_mut();
+    ctx.rip = LOOP_VA;
+    ctx.gpr[reg::RCX] = 0;
+    ctx.gpr[reg::RDX] = 0;
+    ctx.gpr[reg::RSI] = SOURCE_VA;
+    ctx.gpr[reg::RDI] = PATCHED_VA + 1;
+    ctx.gpr[reg::R9] = 0;
+    let mut blocks = 0;
+    loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks < 10_000, "the loop never left"),
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    assert_eq!(machine.context().gpr[reg::R9], ITERATIONS);
+    assert_eq!(
+        machine.context().gpr[reg::RDX],
+        (PATCH_AT - 1) * OLD + (ITERATIONS - PATCH_AT + 1) * NEW,
+        "the helper store did not retire B's stale translation before entry"
+    );
+    assert!(
+        machine.cpu().chained_block_count() + 32 >= blocks,
+        "{} chained of {blocks}",
+        machine.cpu().chained_block_count()
+    );
+}
+
+/// CPUID-view replacement invalidates both cached blocks and the chain state
+/// that names their owned link slots. `A` leaves through a slot, then the
+/// view change drops `A`. Translating `B` may reuse that slot for `B -> C`;
+/// the stale `A -> B` site must not relink the reused slot back to `B`.
+#[test]
+fn a_cpuid_view_change_cannot_relink_a_reused_chain_slot_to_itself() {
+    #[rustfmt::skip]
+    let code = [
+        0xeb, 0x00,             // A: jmp B
+        0x48, 0xff, 0xc1,       // B: inc rcx
+        0xeb, 0x00,             //    jmp C
+        0xe6, 0x80,             // C: out 0x80, al
+    ];
+    let (mut machine, _, _) = setup_apic_machine(0, &code);
+
+    let first = machine
+        .running()
+        .run_chain(1, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!(
+        (first.blocks, first.exit, first.last_rip),
+        (1, None, CODE_VA)
+    );
+    assert_eq!(machine.context().rip, CODE_VA + 2);
+
+    machine
+        .cpu_mut()
+        .set_cpuid_view(Box::new(GuestCpuidView::default()))
+        .unwrap();
+
+    let after = machine
+        .running()
+        .run_chain(8, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!(after.blocks, 2, "B's reused exit slot linked back into B");
+    assert!(matches!(
+        after.exit,
+        Some(SoftMachineExit::IoOut { port: 0x80, .. })
+    ));
+    assert_eq!(machine.context().gpr[reg::RCX], 1);
+}
+
 /// A local APIC read in a block reached through link words includes the
 /// blocks the launch chained before it. `A` (`inc rcx; jmp B`), `B` (read
 /// the timer's current count, `out 0x80`) and `C` (`jmp A`) run as
