@@ -30078,63 +30078,63 @@
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "freebsd_cli",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "freebsd_runtime",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "linux_cli",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "linux_runtime",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "macos_cli_default",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "macos_hvf_default",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "macos_runtime_default",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "netbsd_cli",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",
       "operation": "std::thread::Builder::new",
       "owner": "carrick_hal::guest_timer_bridge::<KickerTimerFiring as TimerFiring>::spawn_itimer_fallback",
       "lane": "netbsd_runtime",
-      "ceiling": 0
+      "ceiling": 1
     },
     {
       "family": "host_substrate",

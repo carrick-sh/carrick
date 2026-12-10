@@ -609,6 +609,13 @@
       "issue": 1790
     },
     {
+      "family": "personality_ref",
+      "crate_name": "carrick-hal",
+      "ceiling": 145,
+      "reason": "#3833 consolidates POSIX timer arm, expiry and retirement under the per-carrier neutral owner while retaining carrick-hal's existing Linux signal-delivery boundary. The source census sees five more references across compiled lane variants, but this adds no dependency or backend copy and deletes the HVF timer implementation; the remaining personality delivery boundary retires under #3734.",
+      "issue": 3734
+    },
+    {
       "family": "personality_reach",
       "crate_name": "carrick-runtime",
       "ceiling": 34,
