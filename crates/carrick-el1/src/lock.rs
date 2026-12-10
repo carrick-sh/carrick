@@ -12,15 +12,18 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// spinning on a lock the editor holds, interrupts masked, would never
 /// take the IPI, and both CPUs would wait on each other until the editor's
 /// five-second acknowledgement bound ends the run (#3860, the class in
-/// #3226). So the waiter acknowledges from its own loop, as a shootdown
-/// sender's wait loop already does. A CPU with no address space installed
-/// owes none, and the refusal is not an error here. AArch64 invalidates by
-/// broadcast TLBI, which needs no acknowledgement: there the step is only
-/// the spin hint.
+/// #3226). So the waiter takes this step, which is the hardware CPU's own
+/// ([`crate::substrate::sched::ThreadCpu::masked_wait_relax`]): x86 serves
+/// the published shootdowns; AArch64 invalidates by broadcast TLBI, which
+/// needs no acknowledgement, and only spins. A host build has no peer CPU
+/// to answer.
 #[inline]
 pub fn masked_wait_relax() {
-    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-    let _ = crate::isa::x86::interrupt::service_shootdowns();
+    #[cfg(target_os = "none")]
+    crate::substrate::sched::ThreadCpu::masked_wait_relax(
+        &mut crate::substrate::sched::hw::HardwareCpu,
+    );
+    #[cfg(not(target_os = "none"))]
     core::hint::spin_loop();
 }
 
