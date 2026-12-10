@@ -4,6 +4,12 @@ use super::*;
 use carrick_guest_mem::CurrentMmMemory;
 use std::path::Path;
 
+fn lock_tmpfile_offset(
+    description: &crate::kernel::FileDescription,
+) -> Result<impl Drop + '_, LinuxErrno> {
+    crate::kernel::FileDescription::write_for_io(description).ok_or(LINUX_EBADF)
+}
+
 /// Encode the next repeatable portion without publishing a directory cursor.
 pub(in crate::dispatch) fn directory_record_batch(
     entries: &[RootFsDirEntry],
@@ -576,10 +582,7 @@ impl<'a> FsView<'a> {
                     let mut scratch = vec![0; size.min(CHUNK_BYTES)];
                     let mut offset = 0;
                     let offset_lock = match &source {
-                        Source::Host { description, .. } => Some(
-                            crate::kernel::FileDescription::write_for_io(description)
-                                .ok_or(LINUX_EBADF)?,
-                        ),
+                        Source::Host { description, .. } => Some(lock_tmpfile_offset(description)?),
                         Source::Memory(_) => None,
                     };
                     let seek = |fd: &HostFdRef, offset, whence| loop {
