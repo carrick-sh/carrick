@@ -221,9 +221,12 @@ pub(super) enum GrantBacking {
         inventory: Box<InitialInventory>,
         handle: BackingHandle,
     },
-    /// One page of a shared file window slot. The carrier keeps the slot for
-    /// the run, so the grant owns nothing to cancel.
-    Window,
+    /// One page of a shared file window slot. Retain the source until the
+    /// descriptor settlement either publishes an alias or withdraws it, so
+    /// reclamation cannot revoke the slot between planning and settlement.
+    Window {
+        _source: Arc<dyn carrick_hal::fork_stock::HostBackingRetention>,
+    },
     /// An inherited prepared leaf whose physical custody already belongs to
     /// the MM; this grant only publishes `PRESENT`.
     InheritedPrepared,
@@ -3433,7 +3436,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 GrantBacking::Private { inventory, .. } => {
                     self._vm.publish(native, publication, &mut **inventory)
                 }
-                GrantBacking::Window
+                GrantBacking::Window { .. }
                 | GrantBacking::InheritedPrepared
                 | GrantBacking::Reclaimed { .. } => {
                     self._vm
@@ -3517,7 +3520,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 unsafe { self._vm.restore_vacated(*mm, *handle) }
                     .map_err(|error| fail(error.to_string()))
             }
-            GrantBacking::Window | GrantBacking::InheritedPrepared => Ok(()),
+            GrantBacking::Window { .. } | GrantBacking::InheritedPrepared => Ok(()),
         }
     }
 
@@ -4011,7 +4014,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             owner,
             BackingGrant {
                 op,
-                backing: GrantBacking::Window,
+                backing: GrantBacking::Window {
+                    _source: file.source,
+                },
             },
             reply,
             stock_observed,
@@ -4712,6 +4717,9 @@ pub(in crate::cpl0_boot) struct WindowFile {
     inode: u64,
     /// The file's size when the fault was served.
     len: u64,
+    /// Exact source authority retained from supply through descriptor
+    /// settlement. Its strong reference keeps the admitted slot live.
+    source: Arc<dyn carrick_hal::fork_stock::HostBackingRetention>,
 }
 impl FileSupplyRequest {
     pub(in crate::cpl0_boot) fn read(self) -> Result<FileSupply, TrapError> {
@@ -4731,6 +4739,7 @@ impl FileSupplyRequest {
                     device: metadata.device,
                     inode: metadata.inode,
                     len: metadata.len,
+                    source: self.source,
                 }),
             });
         }
