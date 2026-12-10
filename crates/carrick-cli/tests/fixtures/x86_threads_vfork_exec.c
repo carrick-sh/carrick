@@ -101,7 +101,9 @@ __asm__(".globl vfork_exec\n"
 #ifndef WORKERS
 #define WORKERS 4
 #endif
+#ifndef ROUNDS
 #define ROUNDS 16
+#endif
 #define SPAN (16 * 4096)
 // With READERS, each sibling reads a large image into a large fresh map, so
 // every read's completion writes hundreds of never-touched destination pages.
