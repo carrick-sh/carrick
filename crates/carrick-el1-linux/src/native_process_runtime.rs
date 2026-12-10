@@ -3924,12 +3924,10 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         let state = self.state.lock();
         let key = state.records.get(&Self::record_key(zone, record))?;
         let member = state.members.get(key)?;
-        let tenancy = member
-            .runtime
-            .graph
-            .lock()
-            .vfork_loans
-            .tenancy(member.process);
+        let tenancy = member.runtime.graph.lock().vfork_loans.tenancy_on(
+            member.process,
+            carrick_el1_abi::ReservationMm::new(member.address.mm.raw().get())?,
+        );
         Some(match tenancy {
             vfork_loans::MmTenancy::Owned => 0,
             vfork_loans::MmTenancy::Lent { holders } => holders.get(),
@@ -11282,12 +11280,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         {
             vfork_loan_mismatch();
         }
-        let verdict = self
-            .runtime
-            .graph
-            .lock()
-            .vfork_loans
-            .depart(self.key, root_exit);
+        let verdict = self.runtime.graph.lock().vfork_loans.depart_on(
+            self.key,
+            carrick_el1_abi::ReservationMm::new(self.caller_address.mm.raw().get())
+                .ok_or(NativeFailure::Stale)?,
+            root_exit,
+        );
         match (borrowed, verdict, mm) {
             // The root leaves through its exit crossing, whatever its MM's
             // tenancy; a process without an MM has none to leave.
@@ -12186,12 +12184,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if vfork {
             // A fresh child already holding a loan is a broken invariant:
             // fatal, never an errno (the child is already bound).
-            let lent = self
-                .runtime
-                .graph
-                .lock()
-                .vfork_loans
-                .lend(self.key, child_key);
+            let lent = self.runtime.graph.lock().vfork_loans.lend_on(
+                self.key,
+                carrick_el1_abi::ReservationMm::new(self.caller_address.mm.raw().get())
+                    .ok_or(NativeProcessError::Stale)?,
+                child_key,
+            );
             if lent.is_err() {
                 super::dispatch::invalid_completion(
                     super::dispatch::NativeInvariant::PhysicalCustody(
