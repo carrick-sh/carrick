@@ -950,6 +950,57 @@ fn two_loans_naming_one_task_answer_no_lifecycle_loan() {
     assert_eq!(stock.lent_lifecycles(), 2);
 }
 
+/// An execution on the lender's context whose task id equals the
+/// borrower's serial (the word's high half) is not the borrower: task ids
+/// and serials share one small range (#3860 review P0-2).
+#[test]
+fn a_task_whose_id_is_the_borrowers_serial_has_no_lifecycle_loan() {
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let mut binding = borrower.binding;
+    binding.task = carrick_el1_abi::EntryTaskKey::from_raw(child().wire() >> 32);
+    let serial_named = GrantExecution::new(borrower.cpu, binding, borrower.context);
+    let before = stock.counters();
+    assert_eq!(stock.lifecycle_loan_of(serial_named), None);
+    assert_eq!(
+        stock.lifecycle_loan_of(borrowing_task(borrower)),
+        Some((grant.id, child()))
+    );
+    assert_eq!(stock.lent_lifecycles(), 1);
+    assert_eq!(stock.counters(), before);
+}
+
+/// Two live loans on one MM (sibling threads' vforks, or a nested vfork)
+/// where one borrower's serial is the other's task id: each borrower's
+/// exec still resolves its own loan.
+#[test]
+fn a_loan_whose_serial_is_a_sibling_loans_task_id_resolves_each_borrower() {
+    let (mut stock, lender, borrower) = lender_stock();
+    // First: task 0x7fff_fff1, serial 0x7fff_fff2. Second: task
+    // 0x7fff_fff2 (the first's serial), serial 0x8000_0005.
+    let first_child = VforkBorrower::from_wire(0x7fff_fff2_7fff_fff1).unwrap();
+    let second_child = VforkBorrower::from_wire(0x8000_0005_7fff_fff2).unwrap();
+    let first = stock.lend_lifecycle(lender, first_child, |_| true).unwrap();
+    let second = stock
+        .lend_lifecycle(lender, second_child, |_| true)
+        .unwrap();
+    let on = |task: u64| {
+        let mut binding = borrower.binding;
+        binding.task = carrick_el1_abi::EntryTaskKey::from_raw(task);
+        GrantExecution::new(borrower.cpu, binding, borrower.context)
+    };
+    assert_eq!(
+        stock.lifecycle_loan_of(on(0x7fff_fff1)),
+        Some((first.id, first_child))
+    );
+    assert_eq!(
+        stock.lifecycle_loan_of(on(0x7fff_fff2)),
+        Some((second.id, second_child))
+    );
+    assert_eq!(stock.lifecycle_loan_of(on(0x8000_0005)), None);
+    assert_eq!(stock.lent_lifecycles(), 2);
+}
+
 /// The shared settlement ledger spends a borrowed exec once, and only for
 /// the exact adoption key, lender and successor its commit recorded.
 #[test]
