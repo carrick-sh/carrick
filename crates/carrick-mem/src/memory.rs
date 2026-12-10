@@ -7718,6 +7718,39 @@ mod loader_tests {
     }
 
     #[test]
+    fn arm_elf_load_retains_only_initialized_bytes() {
+        let start = 0x400000;
+        let mut elf = synthetic_elf(ET_EXEC_TYPE, 183, start, start, None);
+        elf[104..112].copy_from_slice(&0x2_0000_u64.to_le_bytes());
+        let image = AddressSpace::load_elf_bytes(&elf).expect("AArch64 ELF loads");
+        let text = image
+            .regions()
+            .iter()
+            .find(|region| region.start == start)
+            .unwrap();
+        assert_eq!(text.len(), 0x2_0000);
+        assert_eq!(text.bytes().len(), 4);
+        assert_eq!(text.bytes(), &[0xc3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn x86_elf_load_retains_only_initialized_bytes() {
+        let start = 0x400000;
+        let mut elf = synthetic_elf(ET_EXEC_TYPE, EM_X86_64, start, start, None);
+        elf[104..112].copy_from_slice(&0x2_0000_u64.to_le_bytes());
+        let image = AddressSpace::load_elf_bytes_with_reader_for(&elf, &|_| None, EM_X86_64)
+            .expect("x86 ELF loads");
+        let text = image
+            .regions()
+            .iter()
+            .find(|region| region.start == start)
+            .unwrap();
+        assert_eq!(text.len(), 0x2_0000);
+        assert_eq!(text.bytes().len(), 4);
+        assert_eq!(text.bytes(), &[0xc3, 0, 0, 0]);
+    }
+
+    #[test]
     fn load_elf_bytes_with_reader_for_applies_machine_to_interpreter() {
         let main = synthetic_elf(
             ET_EXEC_TYPE,
