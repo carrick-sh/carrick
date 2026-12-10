@@ -144,14 +144,19 @@ impl RunResult {
 
 /// A native terminal status as a run's `(exit_code, terminating_signal)`:
 /// an exit keeps its code; a signal death takes the shell's `128 + signum`
-/// and names its signal. `None` when the code exceeds the result domain.
+/// and names its signal. `None` when the status exceeds the result domain.
 pub fn native_terminal_exit(
     status: carrick_sched_core::process::TerminationStatus,
 ) -> Option<(i32, Option<i32>)> {
+    use carrick_sched_core::process::{LinuxSignal, TerminationKind};
+
     let code = i32::try_from(status.code()).ok()?;
     Some(match status.kind() {
-        carrick_sched_core::process::TerminationKind::Exited => (code, None),
-        carrick_sched_core::process::TerminationKind::Signaled { .. } => (128 + code, Some(code)),
+        TerminationKind::Exited => (code, None),
+        TerminationKind::Signaled { .. } => {
+            let signal = LinuxSignal::for_signal_number(code).ok()?;
+            (128 + signal.raw(), Some(signal.raw()))
+        }
     })
 }
 

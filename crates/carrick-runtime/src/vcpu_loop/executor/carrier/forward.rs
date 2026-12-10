@@ -662,7 +662,7 @@ impl SharedForwardHost {
 }
 
 /// How a carrier run's root ended: its exit status, or the signal that
-/// killed it. Built only from a terminal [`ForwardDisposition`].
+/// killed it. Both native root exits and terminal forwards publish it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GuestTerminal {
     Exited(GuestExitStatus),
