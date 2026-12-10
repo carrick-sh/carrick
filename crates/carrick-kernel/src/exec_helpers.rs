@@ -22,10 +22,14 @@ use crate::linux_abi::LinuxErrno;
 
 /// Translate an executable-image load failure at the Linux execve boundary.
 pub fn exec_image_errno(error: carrick_mem::memory::AddressSpaceError) -> LinuxErrno {
-    use crate::linux_abi::{LINUX_EIO, LINUX_ELIBBAD, LINUX_ENOENT, LINUX_ENOEXEC};
+    use crate::linux_abi::{LINUX_EIO, LINUX_ELIBBAD, LINUX_ENOENT, LINUX_ENOEXEC, LINUX_ENOMEM};
     use carrick_mem::{elf::ElfInspectError, memory::AddressSpaceError};
     match error {
-        AddressSpaceError::Interpreter(_) => LINUX_ELIBBAD,
+        AddressSpaceError::LoadPayloadTooLarge(_) => LINUX_ENOMEM,
+        AddressSpaceError::Interpreter(error) => match *error {
+            AddressSpaceError::LoadPayloadTooLarge(_) => LINUX_ENOMEM,
+            _ => LINUX_ELIBBAD,
+        },
         AddressSpaceError::Io(error) | AddressSpaceError::Elf(ElfInspectError::Io(error)) => {
             if error.kind() == std::io::ErrorKind::NotFound {
                 LINUX_ENOENT
@@ -524,6 +528,12 @@ mod tests {
                 AddressSpaceError::Elf(ElfInspectError::NotElf)
             ))),
             crate::linux_abi::LINUX_ELIBBAD
+        );
+        let refusal = || AddressSpaceError::LoadPayloadTooLarge(0x1_0000);
+        assert_eq!(exec_image_errno(refusal()).get(), 12);
+        assert_eq!(
+            exec_image_errno(AddressSpaceError::Interpreter(Box::new(refusal()))).get(),
+            12
         );
         assert_eq!(crate::linux_abi::LINUX_ELIBBAD.get(), 80);
         assert_eq!(
