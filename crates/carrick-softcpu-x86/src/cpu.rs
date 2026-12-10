@@ -448,7 +448,7 @@ impl SoftCpu {
         self.ctx.lapic.set_apic_id(cpuid.apic_id());
         // Planning admits x87, CX16 and baseline encodings against this view.
         // Cached plans must not retain either admission or refusal across a change.
-        self.blocks.clear();
+        self.invalidate_translated_blocks();
         self.cpuid = cpuid;
         Ok(())
     }
@@ -611,6 +611,18 @@ impl SoftCpu {
         for slot in self.chain_linked.drain(..) {
             self.chain_slots.unlink(slot);
         }
+    }
+
+    /// Invalidate cached translations and every piece of dispatcher/JIT
+    /// chain state that can name their owned links. Chain slots may be reused
+    /// as soon as the cache is cleared, so no slot identity may cross this
+    /// boundary.
+    fn invalidate_translated_blocks(&mut self) {
+        self.chain_site = None;
+        self.chain_pred = BlockLink::NONE;
+        self.unlink_all_chains();
+        self.chain_generation = None;
+        self.blocks.clear();
     }
 
     /// Whether the last block ended in plain control flow (a fallthrough or

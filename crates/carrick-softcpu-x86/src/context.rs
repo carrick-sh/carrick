@@ -1532,6 +1532,14 @@ impl SoftCpuContext {
             }
         }
     }
+
+    /// Publish every code frame authenticated for the guest writes that just
+    /// committed, then stop this launch before it can follow a stale link.
+    /// All translated and helper store paths converge here.
+    fn commit_guest_write(&mut self) {
+        self.flush_pending_code_writes();
+        self.cut_chain_on_code_write();
+    }
 }
 
 fn translate_or_record_ram(
@@ -1718,8 +1726,7 @@ extern "sysv64" fn softcpu_commit_bounce(ctx: &mut SoftCpuContext) {
         ctx.lapic_mmio_write(ctx.lapic_mmio_offset, &bytes[..size]);
         ctx.bounce_active = 0;
     }
-    ctx.flush_pending_code_writes();
-    ctx.cut_chain_on_code_write();
+    ctx.commit_guest_write();
 }
 
 fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
@@ -1763,7 +1770,7 @@ extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64)
     } {
         Ok(()) => {
             // A string store, a push or an FP store may have written code.
-            ctx.cut_chain_on_code_write();
+            ctx.commit_guest_write();
             u64::from(ctx.exit_reason != EXIT_REASON_RESTART)
         }
         Err(exc) => {
@@ -2750,6 +2757,11 @@ fn string_copy_chunk(
     limit: u64,
     rip: u64,
 ) -> Result<u64, X86Exception> {
+    // A previous page-sized string chunk has committed. Publish it before
+    // authenticating another page so the two-frame inline-store buffer can
+    // never discard an earlier code write. The helper epilogue publishes the
+    // last chunk, including when it stops at the REP budget.
+    ctx.commit_guest_write();
     let (src, dst) = (ctx.gpr[reg::RSI], ctx.gpr[reg::RDI]);
     let reverse = delta >> 63 != 0;
     let page_elements = |va: u64| {
