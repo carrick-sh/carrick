@@ -34920,6 +34920,13 @@
     {
       "family": "k1_inspect_misc",
       "operation": "write_for_io",
+      "owner": "carrick_kernel::dispatch::fs::directory::FsView<'a>::materialize_anon_fd_to",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "k1_inspect_misc",
+      "operation": "write_for_io",
       "owner": "carrick_kernel::dispatch::fs::locks::FsView<'a>::fcntl",
       "lane": "shared",
       "ceiling": 2
