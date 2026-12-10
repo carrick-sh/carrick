@@ -3633,6 +3633,30 @@ fn mounted_static_x86_descriptor_edits_beside_a_vfork_exec() {
     threads_vfork_exec_matches_native(&["-DCLOSERS"], "threads-vfork-exec-closers");
 }
 
+/// #3860 review P0-1: two threads repeatedly vfork+exec beside two siblings
+/// taking the production graph lock, on four CPUs. With `SpinLock::lock`
+/// reduced to a plain spin, one exec owner holds the fd-map lock while a
+/// second holds the graph lock waiting for it and a third spins on the graph
+/// lock without acknowledging the first owner's TLB shootdown. KVM then dies
+/// at `fatal_unacknowledged_shootdown`; Linux prints `ok=16` and exits 7.
+#[test]
+fn mounted_static_x86_parallel_vfork_exec_graph_waiters_acknowledge_shootdowns() {
+    threads_vfork_exec_matches_native_on_cpus(
+        &["-DPARALLEL_EXEC", "-DWORKERS=2"],
+        "parallel-vfork-exec-graph-waiters",
+        &[4],
+    );
+}
+
+/// #3860 review P0-2: a lender thread is suspended in vfork while the child
+/// blocks on a pipe and the lender's root sibling execs. Linux kills the
+/// suspended thread, installs the successor, and leaves the child running on
+/// the old MM until it receives and acknowledges the successor's pipe byte.
+#[test]
+fn mounted_static_x86_vfork_lender_sibling_exec_orphans_the_old_mm() {
+    threads_vfork_exec_matches_native(&["-DLENDER_EXEC"], "vfork-lender-sibling-exec");
+}
+
 /// #3759: `exit_group` beside four threads mid host-file `pread` into fresh
 /// maps (`-DREADERS -DEXIT_MID_READ`: the root sleeps 1.5 s, then calls
 /// `exit_group(42)` with no vfork). A reader whose copy faulted while a

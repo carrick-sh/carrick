@@ -427,11 +427,10 @@ fn a_lenders_reclaim_waits_for_its_borrowers_return() {
 }
 
 /// A sibling thread of the lender execs while the vfork child still runs
-/// on the lender's MM: the exec may not replace (and schedule teardown of)
-/// that MM. It is refused with nothing moved; once the loan ends the same
-/// exec commits.
+/// on the lender's MM: the successor takes the lender's process custody,
+/// while the old MM stays intact and quarantined until the borrower leaves.
 #[test]
-fn an_exec_cannot_replace_a_lent_child_mm() {
+fn a_lent_child_lender_execs_without_reclaiming_its_old_mm() {
     let (mut stock, lender, borrower) = lender_stock();
     let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
     let owner = stock.child_owner(mm(LENDER_MM));
@@ -448,18 +447,19 @@ fn an_exec_cannot_replace_a_lent_child_mm() {
             .map(|_| ())
             .map_err(|(error, ())| error)
     };
-    assert_eq!(exec(&mut stock), Err(ForkStockServiceError::StaleExecution));
+    exec(&mut stock).unwrap();
     assert_eq!(stock.child_owner(mm(LENDER_MM)), owner, "the lender stays");
-    assert_eq!(stock.child_owner(mm(0x5_0000_0501)), None);
+    assert!(stock.child_owner(mm(0x5_0000_0501)).is_some());
+    assert!(stock.is_quarantined(mm(LENDER_MM)));
     stock
         .return_lent_lifecycle(grant.id, borrower, child(), |_| true)
         .unwrap();
-    exec(&mut stock).unwrap();
 }
 
-/// The same for a run root lender (the carrier's boot-built MM).
+/// The same for a run root lender: its boot-built predecessor remains outside
+/// child stock while the fresh successor is admitted.
 #[test]
-fn an_exec_cannot_replace_a_lent_root_mm() {
+fn a_lent_root_lender_execs_without_reclaiming_its_old_mm() {
     let mut stock = stock(UntaggedRoots, 8, 2);
     let grant = stock.lend_lifecycle(parent(), child(), |_| true).unwrap();
     let exec = |stock: &mut ForkStock<UntaggedRoots>| {
@@ -475,12 +475,11 @@ fn an_exec_cannot_replace_a_lent_root_mm() {
             .map(|_| ())
             .map_err(|(error, ())| error)
     };
-    assert_eq!(exec(&mut stock), Err(ForkStockServiceError::StaleExecution));
-    assert_eq!(stock.child_owner(mm(0x5_0000_0601)), None);
+    exec(&mut stock).unwrap();
+    assert!(stock.child_owner(mm(0x5_0000_0601)).is_some());
     stock
         .return_lent_lifecycle(grant.id, borrower(), child(), |_| true)
         .unwrap();
-    exec(&mut stock).unwrap();
 }
 
 // --- #3804 review P0-3: a lent control window and record stay accounted ---

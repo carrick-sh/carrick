@@ -118,6 +118,7 @@ static volatile int bad;
 static volatile int failed_round = -1;
 static volatile int failed_status;
 static volatile int failed_clone;
+static volatile int lender_child_started;
 static volatile long read_answer;
 // Set with the first wrong read answer, so a zero-byte answer is caught.
 static volatile int read_wrong;
@@ -206,6 +207,37 @@ static void edit_memory(void *unused) {
     for (;;) sc(35, (long)pause, 0, 0, 0, 0, 0);
 }
 
+#ifdef PARALLEL_EXEC
+static void take_graph_lock(void *unused) {
+    (void)unused;
+    while (!stop) sc(110, 0, 0, 0, 0, 0, 0); // getppid
+    __sync_fetch_and_add(&workers_done, 1);
+}
+#endif
+
+#ifdef LENDER_EXEC
+// A thread suspends in vfork while its child blocks on fd 3. The root sibling
+// then execs this image with argv[1] == "l". Linux kills the suspended thread,
+// installs the new image, and leaves the child on the old MM long enough to
+// receive fd 4's byte and acknowledge on fd 6.
+static void lend_then_wait(void *unused) {
+    (void)unused;
+    long child = sc(56, 0x4111, 0, 0, 0, 0, 0);
+    if (child == 0) {
+        char byte = 0;
+        lender_child_started = 1;
+        if (sc(0, 3, (long)&byte, 1, 0, 0, 0) != 1 || byte != 'E')
+            sc(231, 91, 0, 0, 0, 0, 0);
+        byte = 'C';
+        if (sc(1, 6, (long)&byte, 1, 0, 0, 0) != 1)
+            sc(231, 92, 0, 0, 0, 0, 0);
+        sc(231, 0, 0, 0, 0, 0, 0);
+    }
+    // The successful sibling exec kills this suspended lender thread.
+    sc(231, 93, 0, 0, 0, 0, 0);
+}
+#endif
+
 static void spawn_rounds(void *unused) {
     (void)unused;
     for (int round = 0; round < ROUNDS; round++) {
@@ -223,9 +255,9 @@ static void spawn_rounds(void *unused) {
             failed_round = round;
             break;
         }
-        rounds_done = round + 1;
+        __sync_fetch_and_add(&rounds_done, 1);
     }
-    spawner_done = 1;
+    __sync_fetch_and_add(&spawner_done, 1);
 #if defined(READERS) || defined(CLOSERS)
     return;
 #endif
@@ -273,6 +305,17 @@ void start_c(long *sp) {
     long argc = sp[0];
     char **argv = (char **)(sp + 1);
     char **envp = argv + argc + 1;
+#ifdef LENDER_EXEC
+    if (argc > 1 && argv[1][0] == 'l') {
+        char byte = 'E';
+        if (sc(1, 4, (long)&byte, 1, 0, 0, 0) != 1)
+            sc(231, 94, 0, 0, 0, 0, 0);
+        if (sc(0, 5, (long)&byte, 1, 0, 0, 0) != 1 || byte != 'C')
+            sc(231, 95, 0, 0, 0, 0, 0);
+        sc(1, 1, (long)"ok=16\n", 6, 0, 0, 0);
+        sc(231, 7, 0, 0, 0, 0, 0);
+    }
+#endif
     if (argc > 1) sc(231, 0, 0, 0, 0, 0, 0);
     unsigned long mask[16];
     if (sc(204, 0, sizeof mask, (long)mask, 0, 0, 0) <= 0) // sched_getaffinity, as Go sizes its Ps
@@ -285,6 +328,23 @@ void start_c(long *sp) {
     req.fallback = "/proc/self/exe";
     req.argv = args;
     req.envp = envp;
+#ifdef LENDER_EXEC
+    int first[2] = {-1, -1};
+    int second[2] = {-1, -1};
+    if (sc(293, (long)first, 0, 0, 0, 0, 0) != 0 || first[0] != 3 || first[1] != 4
+        || sc(293, (long)second, 0, 0, 0, 0, 0) != 0 || second[0] != 5 || second[1] != 6)
+        sc(231, 90, 0, 0, 0, 0, 0);
+    args[1] = "l";
+    spawn(lend_then_wait);
+    wait_for(&lender_child_started, 1);
+    sc(59, (long)req.path, (long)req.argv, (long)req.envp, 0, 0, 0);
+    sc(231, 89, 0, 0, 0, 0, 0);
+#elif defined(PARALLEL_EXEC)
+    for (int i = 0; i < WORKERS; i++) spawn(take_graph_lock);
+    spawn(spawn_rounds);
+    spawn(spawn_rounds);
+    wait_for(&spawner_done, 2);
+#else
 #ifdef READERS
     image_fd = sc(257, -100, (long)argv[0], 0, 0, 0, 0); // openat(AT_FDCWD, image, O_RDONLY)
     for (long off = 0; off < READ_SPAN; off += 4096) probe[off] = 1;
@@ -298,7 +358,10 @@ void start_c(long *sp) {
 #else
     for (int i = 0; i < WORKERS; i++) spawn(edit_memory);
 #endif
-#ifdef FROM_MAIN
+#endif
+#if defined(LENDER_EXEC) || defined(PARALLEL_EXEC)
+    // These shapes completed above.
+#elif defined(FROM_MAIN)
     // Control: the root's own thread forks, with no spawner thread.
     for (int round = 0; round < ROUNDS && failed_round < 0; round++) {
         long pid = vfork_exec(&req);
