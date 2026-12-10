@@ -87,6 +87,24 @@ pub fn fatal_port_panic_detail<M: CarrierMemoryIo, E>(
     Ok(Some(detail))
 }
 
+/// The ring return addresses of a stopped CPU's frame chain, as text, for a
+/// fatal exit that carries no panic record. Best effort: empty when the
+/// host cannot read the stack.
+pub fn ring_return_addresses<M: CarrierMemoryIo, E>(
+    memory: &CarrierMemory<M>,
+    mut gpr: impl FnMut(X86Reg) -> Result<u64, E>,
+) -> Result<String, E> {
+    let frame = gpr(X86Reg::Rbp)?;
+    let returns = RootGpa::page_aligned(FrameGpa::new(gpr(X86Reg::Cr3)? & !0xfff))
+        .map(|root| walk_ring_frames(frame, |va| read_supervisor_word(memory, root, va)))
+        .unwrap_or_default();
+    let mut text = String::new();
+    for address in returns {
+        text.push_str(&format!(" {address:#x}"));
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
