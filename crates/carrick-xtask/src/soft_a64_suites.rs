@@ -94,6 +94,8 @@ pub enum SoftA64SuitesError {
     },
     #[error("{0}")]
     Invalid(String),
+    #[error("language suite has {count} hung/timed-out row(s): {rows}")]
+    HungRows { count: usize, rows: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -785,6 +787,106 @@ fn run_write_rootfs_map(args: WriteRootfsMapArgs) -> Result<(), SoftA64SuitesErr
     Ok(())
 }
 
+/// Typed `verdict` values emitted by `carrick-conformance` JSONL reports
+/// (mirrors `carrick_conformance::verdict::Verdict` in `snake_case`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowVerdict {
+    Match,
+    Incomplete,
+    Diff,
+    Regression,
+    New,
+    CarrickCrash,
+    Timeout,
+    Hung,
+    BudgetKill,
+    Capped,
+    NotRun,
+    ShardCrash,
+    OracleFail,
+}
+
+impl RowVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Match => "match",
+            Self::Incomplete => "incomplete",
+            Self::Diff => "diff",
+            Self::Regression => "regression",
+            Self::New => "new",
+            Self::CarrickCrash => "carrick_crash",
+            Self::Timeout => "timeout",
+            Self::Hung => "hung",
+            Self::BudgetKill => "budget_kill",
+            Self::Capped => "capped",
+            Self::NotRun => "not_run",
+            Self::ShardCrash => "shard_crash",
+            Self::OracleFail => "oracle_fail",
+        }
+    }
+}
+
+/// Typed side-level `result` values emitted by `carrick-conformance`
+/// (mirrors `carrick_conformance::parsers::SuiteOutcome` in `snake_case`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideOutcome {
+    Success,
+    Failure,
+    None,
+    Empty,
+    Truncated,
+}
+
+impl SideOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::None => "none",
+            Self::Empty => "empty",
+            Self::Truncated => "truncated",
+        }
+    }
+}
+
+/// Typed classification of a language-suite row for the summary line and
+/// `render-table` gate verdict (#3876).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowOutcome {
+    Matched,
+    Capped,
+    Hung,
+    Incomplete,
+    Divergent,
+}
+
+impl RowOutcome {
+    pub const fn classify(verdict: RowVerdict, carrick_result: SideOutcome) -> Self {
+        match verdict {
+            RowVerdict::NotRun | RowVerdict::ShardCrash | RowVerdict::BudgetKill => {
+                Self::Incomplete
+            }
+            RowVerdict::Capped => Self::Capped,
+            RowVerdict::Hung | RowVerdict::Timeout => Self::Hung,
+            _ if matches!(carrick_result, SideOutcome::Truncated) => Self::Hung,
+            RowVerdict::Match => Self::Matched,
+            RowVerdict::Incomplete => Self::Incomplete,
+            RowVerdict::Diff
+            | RowVerdict::Regression
+            | RowVerdict::New
+            | RowVerdict::CarrickCrash
+            | RowVerdict::OracleFail => Self::Divergent,
+        }
+    }
+
+    /// Whether this outcome fails the `render-table` gate.
+    pub const fn fails_gate(self) -> bool {
+        matches!(self, Self::Hung)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ConformanceTotals {
     #[serde(default)]
@@ -797,7 +899,7 @@ struct ConformanceTotals {
 
 #[derive(Debug, Deserialize)]
 struct ConformanceSide {
-    result: String,
+    result: SideOutcome,
     totals: ConformanceTotals,
 }
 
@@ -813,7 +915,7 @@ struct ConformancePerf {
 #[derive(Debug, Deserialize)]
 struct ConformanceRow {
     name: String,
-    verdict: String,
+    verdict: RowVerdict,
     carrick: ConformanceSide,
     docker: ConformanceSide,
     #[serde(default)]
@@ -836,6 +938,9 @@ pub struct RenderedSummary {
     pub pass: usize,
     pub fail_abort: usize,
     pub timeout: usize,
+    pub hung: usize,
+    pub incomplete: usize,
+    pub divergent: usize,
     pub capped: usize,
     pub not_run: usize,
     pub shard_crash: usize,
@@ -903,6 +1008,9 @@ pub fn render_from_jsonl_for_backend(
     let mut pass = 0usize;
     let mut fail_abort = 0usize;
     let mut timeout = 0usize;
+    let mut hung = 0usize;
+    let mut incomplete = 0usize;
+    let mut divergent = 0usize;
     let mut capped = 0usize;
     let mut not_run = 0usize;
     let mut shard_crash = 0usize;
@@ -922,19 +1030,22 @@ pub fn render_from_jsonl_for_backend(
     let mut table_rows = String::new();
 
     for row in &rows {
-        let is_not_run = row.verdict == "not_run";
-        let is_shard_crash = row.verdict == "shard_crash";
-        let is_capped = row.verdict == "capped";
-        let is_timeout = !is_not_run
-            && !is_shard_crash
-            && !is_capped
-            && (row.carrick.result == "truncated"
-                || row.verdict == "timeout"
-                || row.verdict == "hung");
+        let outcome = RowOutcome::classify(row.verdict, row.carrick.result);
+        match outcome {
+            RowOutcome::Hung => hung += 1,
+            RowOutcome::Incomplete => incomplete += 1,
+            RowOutcome::Divergent => divergent += 1,
+            RowOutcome::Matched | RowOutcome::Capped => {}
+        }
+
+        let is_not_run = row.verdict == RowVerdict::NotRun;
+        let is_shard_crash = row.verdict == RowVerdict::ShardCrash;
+        let is_capped = row.verdict == RowVerdict::Capped;
+        let is_timeout = outcome.fails_gate();
         let is_all_skipped = !is_not_run
             && !is_shard_crash
             && !is_capped
-            && row.carrick.result == "success"
+            && row.carrick.result == SideOutcome::Success
             && row.carrick.totals.passed == 0
             && row.carrick.totals.failed == 0
             && row.carrick.totals.skipped > 0;
@@ -963,7 +1074,7 @@ pub fn render_from_jsonl_for_backend(
             timed_out_rows.push(row.name.clone());
         } else if is_all_skipped {
             skip += 1;
-        } else if row.carrick.result == "success" {
+        } else if row.carrick.result == SideOutcome::Success {
             pass += 1;
         } else {
             fail_abort += 1;
@@ -971,7 +1082,7 @@ pub fn render_from_jsonl_for_backend(
 
         let guest_ms = row.perf.as_ref().map(|p| p.carrick_ms);
         let docker_ms = row.perf.as_ref().and_then(|p| p.oracle_ms);
-        let completed_ratio = if row.carrick.result == "success"
+        let completed_ratio = if row.carrick.result == SideOutcome::Success
             && !is_timeout
             && !is_capped
             && !is_not_run
@@ -1043,7 +1154,7 @@ pub fn render_from_jsonl_for_backend(
             row.name,
             run_id,
             guest_outcome,
-            row.verdict,
+            row.verdict.as_str(),
             guest_ms_str,
             docker_ms_str,
             ratio_str,
@@ -1056,7 +1167,7 @@ pub fn render_from_jsonl_for_backend(
             row.name,
             run_id,
             guest_outcome,
-            row.verdict,
+            row.verdict.as_str(),
             guest_ms_str,
             docker_ms_str,
             ratio_str,
@@ -1098,6 +1209,10 @@ pub fn render_from_jsonl_for_backend(
     let _ = writeln!(markdown, "- **HEAD**: `{head}`");
     let _ = writeln!(markdown, "- **Carrick SHA-256**: `{carrick_sha256}`");
     let _ = writeln!(markdown, "- **Fixture image**: `{image_pin}`");
+    let _ = writeln!(
+        markdown,
+        "- **Outcome summary**: hung: {hung}, incomplete: {incomplete}, divergent: {divergent}"
+    );
     if let Some(agg) = completed_aggregate_ratio {
         let _ = writeln!(
             markdown,
@@ -1170,6 +1285,9 @@ pub fn render_from_jsonl_for_backend(
         pass,
         fail_abort,
         timeout,
+        hung,
+        incomplete,
+        divergent,
         capped,
         not_run,
         shard_crash,
@@ -1236,6 +1354,12 @@ fn run_render_table(
             path: PathBuf::from("<stdout>"),
             source,
         })?;
+    if rendered.summary.hung > 0 {
+        return Err(SoftA64SuitesError::HungRows {
+            count: rendered.summary.hung,
+            rows: rendered.summary.timed_out_rows.join(", "),
+        });
+    }
     Ok(())
 }
 
@@ -1594,7 +1718,242 @@ mod tests {
         assert_eq!(rendered.summary.rows_with_verdict, 0);
         assert_eq!(rendered.summary.fail_abort, 0);
         assert_eq!(rendered.summary.not_run, 1);
+        assert_eq!(rendered.summary.hung, 0);
+        assert_eq!(rendered.summary.incomplete, 2);
+        assert_eq!(rendered.summary.divergent, 0);
+        assert!(
+            rendered
+                .markdown
+                .contains("hung: 0, incomplete: 2, divergent: 0")
+        );
         assert!(rendered.markdown.contains("shard crash (shard 3/12)"));
         assert!(rendered.markdown.contains("Shard crash"));
+    }
+
+    #[test]
+    fn render_table_exits_nonzero_on_hung_or_timeout_after_writing_all_outputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hung_jsonl = dir.path().join("with-hung.jsonl");
+        let hung_lines = [
+            serde_json::json!({
+                "name": "cpython-test_ok",
+                "verdict": "match",
+                "carrick": { "result": "success", "totals": { "passed": 5, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "success", "totals": { "passed": 5, "failed": 0, "skipped": 0 } },
+                "carrick_run_id": "sb-1-c00"
+            }),
+            serde_json::json!({
+                "name": "cpython-test_hung",
+                "verdict": "hung",
+                "carrick": { "result": "truncated", "totals": { "passed": 1, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "success", "totals": { "passed": 10, "failed": 0, "skipped": 0 } },
+                "carrick_run_id": "sb-1-c01"
+            }),
+            serde_json::json!({
+                "name": "cpython-test_incomplete",
+                "verdict": "incomplete",
+                "carrick": { "result": "success", "totals": { "passed": 0, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "success", "totals": { "passed": 4, "failed": 0, "skipped": 0 } },
+                "carrick_run_id": "sb-1-c02"
+            }),
+            serde_json::json!({
+                "name": "cpython-test_diff",
+                "verdict": "diff",
+                "carrick": { "result": "failure", "totals": { "passed": 3, "failed": 1, "skipped": 0 } },
+                "docker": { "result": "success", "totals": { "passed": 4, "failed": 0, "skipped": 0 } },
+                "carrick_run_id": "sb-1-c03"
+            }),
+        ];
+        let body: String = hung_lines
+            .iter()
+            .map(|v| format!("{}\n", serde_json::to_string(v).expect("json")))
+            .collect();
+        std::fs::write(&hung_jsonl, body).expect("write hung jsonl");
+
+        let out_hung = dir.path().join("out-hung");
+        let mut stdout = Vec::new();
+        let err = run(
+            dir.path(),
+            SoftA64SuitesArgs {
+                command: SoftA64SuitesCommand::RenderTable(RenderTableArgs {
+                    jsonl: hung_jsonl,
+                    backend: SuiteBackend::SoftX86,
+                    suite: LanguageSuite::Cpython,
+                    head: "0123456789abcdef0123456789abcdef01234567".into(),
+                    carrick_sha256: "deadbeef".into(),
+                    image_pin: "localhost:5050/cpython-test@sha256:0000".into(),
+                    total_manifest_rows: Some(4),
+                    out_dir: out_hung.clone(),
+                }),
+            },
+            &mut stdout,
+        )
+        .expect_err("hung row must fail render-table");
+        assert!(
+            matches!(err, SoftA64SuitesError::HungRows { count: 1, .. }),
+            "expected HungRows(1), got {err:?}"
+        );
+        // All outputs must still be written before exiting non-zero so CI uploads them.
+        let md = std::fs::read_to_string(out_hung.join("row-table.md")).expect("row-table.md");
+        assert!(md.contains("hung: 1, incomplete: 1, divergent: 1"), "{md}");
+        assert!(out_hung.join("row-table.tsv").is_file());
+        assert!(out_hung.join("summary.json").is_file());
+        assert!(!stdout.is_empty());
+
+        // Timeout verdict also fails render-table after writing outputs.
+        let timeout_jsonl = dir.path().join("with-timeout.jsonl");
+        let timeout_row = serde_json::json!({
+            "name": "cpython-test_timeout",
+            "verdict": "timeout",
+            "carrick": { "result": "truncated", "totals": { "passed": 0, "failed": 0, "skipped": 0 } },
+            "docker": { "result": "success", "totals": { "passed": 2, "failed": 0, "skipped": 0 } },
+            "carrick_run_id": "sb-2-c00"
+        });
+        std::fs::write(
+            &timeout_jsonl,
+            format!("{}\n", serde_json::to_string(&timeout_row).expect("json")),
+        )
+        .expect("write timeout jsonl");
+        let out_timeout = dir.path().join("out-timeout");
+        let mut stdout_timeout = Vec::new();
+        let err = run(
+            dir.path(),
+            SoftA64SuitesArgs {
+                command: SoftA64SuitesCommand::RenderTable(RenderTableArgs {
+                    jsonl: timeout_jsonl,
+                    backend: SuiteBackend::SoftX86,
+                    suite: LanguageSuite::Cpython,
+                    head: "0123456789abcdef0123456789abcdef01234567".into(),
+                    carrick_sha256: "deadbeef".into(),
+                    image_pin: "localhost:5050/cpython-test@sha256:0000".into(),
+                    total_manifest_rows: Some(1),
+                    out_dir: out_timeout.clone(),
+                }),
+            },
+            &mut stdout_timeout,
+        )
+        .expect_err("timeout row must fail render-table");
+        assert!(matches!(err, SoftA64SuitesError::HungRows { count: 1, .. }));
+        let md_timeout =
+            std::fs::read_to_string(out_timeout.join("row-table.md")).expect("row-table.md");
+        assert!(
+            md_timeout.contains("hung: 1, incomplete: 0, divergent: 0"),
+            "{md_timeout}"
+        );
+
+        // Clean fixture (match + capped truncated + incomplete + diff, no hung/timeout) exits 0.
+        let clean_jsonl = dir.path().join("no-hung.jsonl");
+        let clean_lines = [
+            serde_json::json!({
+                "name": "cpython-test_ok",
+                "verdict": "match",
+                "carrick": { "result": "success", "totals": { "passed": 5, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "success", "totals": { "passed": 5, "failed": 0, "skipped": 0 } },
+                "carrick_run_id": "sb-3-c00"
+            }),
+            serde_json::json!({
+                "name": "cpython-test_capped",
+                "verdict": "capped",
+                "carrick": { "result": "truncated", "totals": { "passed": 1, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "success", "totals": { "passed": 5, "failed": 0, "skipped": 0 } },
+                "carrick_run_id": "sb-3-c01"
+            }),
+            serde_json::json!({
+                "name": "cpython-test_incomplete",
+                "verdict": "incomplete",
+                "carrick": { "result": "success", "totals": { "passed": 0, "failed": 0, "skipped": 0 } },
+                "docker": { "result": "success", "totals": { "passed": 2, "failed": 0, "skipped": 0 } },
+                "carrick_run_id": "sb-3-c02"
+            }),
+            serde_json::json!({
+                "name": "cpython-test_diff",
+                "verdict": "diff",
+                "carrick": { "result": "failure", "totals": { "passed": 1, "failed": 1, "skipped": 0 } },
+                "docker": { "result": "success", "totals": { "passed": 2, "failed": 0, "skipped": 0 } },
+                "carrick_run_id": "sb-3-c03"
+            }),
+        ];
+        let clean_body: String = clean_lines
+            .iter()
+            .map(|v| format!("{}\n", serde_json::to_string(v).expect("json")))
+            .collect();
+        std::fs::write(&clean_jsonl, clean_body).expect("write clean jsonl");
+        let out_clean = dir.path().join("out-clean");
+        let mut stdout_clean = Vec::new();
+        run(
+            dir.path(),
+            SoftA64SuitesArgs {
+                command: SoftA64SuitesCommand::RenderTable(RenderTableArgs {
+                    jsonl: clean_jsonl,
+                    backend: SuiteBackend::SoftX86,
+                    suite: LanguageSuite::Cpython,
+                    head: "0123456789abcdef0123456789abcdef01234567".into(),
+                    carrick_sha256: "deadbeef".into(),
+                    image_pin: "localhost:5050/cpython-test@sha256:0000".into(),
+                    total_manifest_rows: Some(4),
+                    out_dir: out_clean.clone(),
+                }),
+            },
+            &mut stdout_clean,
+        )
+        .expect("fixture without hung rows must exit 0");
+        let md_clean =
+            std::fs::read_to_string(out_clean.join("row-table.md")).expect("row-table.md");
+        assert!(
+            md_clean.contains("hung: 0, incomplete: 1, divergent: 1"),
+            "{md_clean}"
+        );
+    }
+
+    #[test]
+    fn row_outcome_classifies_every_verdict_variant() {
+        assert_eq!(
+            RowOutcome::classify(RowVerdict::Match, SideOutcome::Success),
+            RowOutcome::Matched
+        );
+        assert_eq!(
+            RowOutcome::classify(RowVerdict::Capped, SideOutcome::Truncated),
+            RowOutcome::Capped
+        );
+        assert_eq!(
+            RowOutcome::classify(RowVerdict::Hung, SideOutcome::Truncated),
+            RowOutcome::Hung
+        );
+        assert_eq!(
+            RowOutcome::classify(RowVerdict::Timeout, SideOutcome::Failure),
+            RowOutcome::Hung
+        );
+        assert_eq!(
+            RowOutcome::classify(RowVerdict::Diff, SideOutcome::Truncated),
+            RowOutcome::Hung
+        );
+        assert_eq!(
+            RowOutcome::classify(RowVerdict::Incomplete, SideOutcome::Success),
+            RowOutcome::Incomplete
+        );
+        assert_eq!(
+            RowOutcome::classify(RowVerdict::NotRun, SideOutcome::None),
+            RowOutcome::Incomplete
+        );
+        assert_eq!(
+            RowOutcome::classify(RowVerdict::ShardCrash, SideOutcome::None),
+            RowOutcome::Incomplete
+        );
+        assert_eq!(
+            RowOutcome::classify(RowVerdict::BudgetKill, SideOutcome::Truncated),
+            RowOutcome::Incomplete
+        );
+        for v in [
+            RowVerdict::Diff,
+            RowVerdict::Regression,
+            RowVerdict::New,
+            RowVerdict::CarrickCrash,
+            RowVerdict::OracleFail,
+        ] {
+            assert_eq!(
+                RowOutcome::classify(v, SideOutcome::Failure),
+                RowOutcome::Divergent
+            );
+        }
     }
 }
