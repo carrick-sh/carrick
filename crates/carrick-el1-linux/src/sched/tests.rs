@@ -1274,6 +1274,150 @@ fn the_virtual_timer_preempts_a_compute_loop() {
     );
 }
 
+/// Sealing a user return re-anchors a freshly started preemption slice right
+/// before `eret` (after EL1 return epilogues such as `arm_signal_user_return`
+/// and `cpu_enter_user`), so an epilogue slower than `PREEMPT_SLICE_NS` never
+/// returns to EL0 with an already-expired virtual timer. It must not extend
+/// an ongoing slice on a later entry, must not delay an earlier timed park,
+/// and must discharge any owed refresh on non-user exits (`Forward`).
+#[test]
+fn seal_entry_exit_reanchors_started_slice_without_extending_ongoing_or_timed_parks() {
+    let zone = zone();
+    let word = AtomicU32::new(0);
+    let uaddr = word.as_ptr() as u64;
+    let task = task_for(101);
+    let counters = counters();
+    let b = host_park(&zone, 202, uaddr, thread_ctx(0xB, uaddr));
+    let (mut frame, mut cpu) = live(0xA, uaddr, FUTEX_WAKE_PRIVATE, 1);
+    frame.slot = u64::from(SLOT.raw());
+    assert_eq!(
+        serve_on(SLOT, &mut frame, &task, &zone, &mut cpu, counters),
+        RETURNED
+    );
+    let slice = cpu.freq / 1000 * 2;
+    let seal_served = |frame: &TrapFrame, cpu: &mut FakeCpu| {
+        assert_eq!(
+            crate::dispatch::seal_entry_exit_with(
+                frame,
+                carrick_el1_abi::Action::Served,
+                &zone,
+                cpu,
+            ),
+            El1Exit::Served
+        );
+    };
+    // Initial wake started a slice; sealing consumes it.
+    seal_served(&frame, &mut cpu);
+    // Preempt A -> B, then let the clock advance past a full slice before
+    // `seal_entry_exit_with` runs (simulating a slow EL1 return epilogue).
+    cpu.now += slice;
+    frame.syscall_position =
+        carrick_guest_arch::SavedSyscallPcWord::new(carrick_sched_core::SavedSyscallPc::AtSyscall);
+    let action = Sched {
+        handoff: None,
+        zone: &zone,
+        slot: SLOT,
+        task: &task,
+        cpu: &mut cpu,
+        user: &HardwareUserWord,
+        counters,
+    }
+    .serve_irq(&mut frame);
+    assert_eq!(action, carrick_el1_abi::Action::Served);
+    assert_eq!(zone.slot(SLOT).current(), Some(b));
+    let stale_cval = cpu.timer.expect("load armed slice timer");
+    cpu.now = stale_cval + slice / 2;
+    assert!(
+        cpu.now > stale_cval,
+        "pre-seal timer is already overdue before eret"
+    );
+    seal_served(&frame, &mut cpu);
+    let refreshed = cpu.now + slice;
+    assert_eq!(
+        cpu.timer,
+        Some(refreshed),
+        "seal must re-anchor the newly started slice so EL0 gets a full slice"
+    );
+    assert_eq!(zone.slot(SLOT).timer_cval(), refreshed);
+    assert_eq!(zone.slot(SLOT).queued_since(), cpu.now);
+
+    // A later entry with no switch/slice start must not extend B's ongoing slice.
+    let ongoing_since = zone.slot(SLOT).queued_since();
+    cpu.now += slice / 4;
+    seal_served(&frame, &mut cpu);
+    assert_eq!(
+        cpu.timer,
+        Some(refreshed),
+        "ongoing slice must not be extended on a non-switching return"
+    );
+    assert_eq!(zone.slot(SLOT).queued_since(), ongoing_since);
+
+    // An earlier timed park on this slot must still fire before the refreshed slice.
+    let park_deadline = refreshed + slice + slice / 3;
+    let c = zone
+        .alloc_record(identity(303))
+        .expect("alloc timed waiter");
+    let seq = zone.next_seq(c);
+    zone.set_deadline(c, park_deadline);
+    zone.arm_timer(SLOT, c, seq).expect("arm timed waiter");
+    zone.publish_park(c, seq);
+    // Preempt B -> A, advance past A's pre-seal slice, and confirm the earlier
+    // timed park deadline wins over `now + slice`.
+    cpu.now = refreshed;
+    let action = Sched {
+        handoff: None,
+        zone: &zone,
+        slot: SLOT,
+        task: &task,
+        cpu: &mut cpu,
+        user: &HardwareUserWord,
+        counters,
+    }
+    .serve_irq(&mut frame);
+    assert_eq!(action, carrick_el1_abi::Action::Served);
+    cpu.now = park_deadline - slice / 2;
+    seal_served(&frame, &mut cpu);
+    assert_eq!(
+        cpu.timer,
+        Some(park_deadline),
+        "refresh must preserve an earlier timed-park hardware deadline"
+    );
+    assert_eq!(zone.slot(SLOT).timer_cval(), park_deadline);
+
+    // A non-user exit (`Forward`) must discharge any owed slice refresh so a
+    // subsequent `Served` seal does not extend an ongoing slice.
+    cpu.now = park_deadline + slice;
+    let action = Sched {
+        handoff: None,
+        zone: &zone,
+        slot: SLOT,
+        task: &task,
+        cpu: &mut cpu,
+        user: &HardwareUserWord,
+        counters,
+    }
+    .serve_irq(&mut frame);
+    assert_eq!(action, carrick_el1_abi::Action::Served);
+    let armed_before_forward = cpu.timer;
+    let since_before_forward = zone.slot(SLOT).queued_since();
+    assert_eq!(
+        crate::dispatch::seal_entry_exit_with(
+            &frame,
+            carrick_el1_abi::Action::Forward,
+            &zone,
+            &mut cpu,
+        ),
+        El1Exit::Forward
+    );
+    cpu.now += slice / 2;
+    seal_served(&frame, &mut cpu);
+    assert_eq!(
+        cpu.timer, armed_before_forward,
+        "Forward seal must discharge owed slice refresh"
+    );
+    assert_eq!(zone.slot(SLOT).queued_since(), since_before_forward);
+}
+
 /// A host kick taken at EL0 sends the vCPU to the host at that boundary.
 #[test]
 fn a_kick_taken_at_el0_forwards() {
