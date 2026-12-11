@@ -412,7 +412,7 @@ fn go_fixture_rootfs(source: &str, name: &str) -> tempfile::TempDir {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(source);
-    let build = Command::new("go")
+    let build = Command::new(go_tool())
         .timeout(Duration::from_secs(300))
         .current_dir(&source)
         .env("CGO_ENABLED", "0")
@@ -709,19 +709,17 @@ fn go_tool() -> PathBuf {
     )
 }
 
-/// #3897: an empty static Go main (`package main; func main() {}`) on soft
-/// A64 reaches its first thread `clone` at a bounded soft CPU cost, and ends
-/// there as the root-only carrier's refusal makes it: Go retries the
-/// counted `EAGAIN` and exits 2 with `fatal error: newosproc`. Linux and
-/// KVM run it to exit 0; soft A64 has no sibling thread executor (#1236 M2),
-/// so no Go program passes here yet.
+/// #3897 / #3901: an empty static Go main (`package main; func main() {}`) on
+/// soft A64 spawns its runtime OS threads through the shared executor pool
+/// and exits 0 at a bounded soft CPU cost.
 ///
-/// The cost is counted, not timed: on main the translator sent Go's every
-/// prologue and epilogue and its indexed loads to the memory handler, 2.2 M
-/// memory exits for 16.5 M retired instructions (one per 7.5, hosted run
-/// 48701211112); inline, 0.77 M (one per 21.6, run 48705966577).
+/// The cost is counted, not timed: before inline scalar admission the
+/// translator sent Go's every prologue and epilogue and its indexed loads to
+/// the memory handler, 2.2 M memory exits for 16.5 M retired instructions
+/// (one per 7.5, hosted run 48701211112); inline, 0.77 M (one per 21.6, run
+/// 48705966577).
 #[test]
-fn soft_run_empty_go_main_ends_at_its_thread_refusal_at_a_bounded_cost() {
+fn soft_run_empty_go_main_exits_zero_at_a_bounded_cost() {
     let rootfs = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -750,13 +748,9 @@ fn soft_run_empty_go_main_ends_at_its_thread_refusal_at_a_bounded_cost() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         out.status.code(),
-        Some(2),
-        "the empty Go main did not end at its refused thread clone after {elapsed:?}: \
+        Some(0),
+        "the empty Go main did not exit 0 after {elapsed:?}: \
          {record}; stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("errno=11") && stderr.contains("fatal error: newosproc"),
-        "Go's exit 2 was not its newosproc EAGAIN: {stderr}"
     );
     let work = &record["soft_cpu"];
     let field = |name: &str| {

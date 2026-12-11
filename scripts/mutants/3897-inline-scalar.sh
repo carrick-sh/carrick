@@ -15,7 +15,7 @@
 #   M6: a scalar's writeback is dropped            -> wrong value or exit
 #   M7: main's admission (M1-M4 together)         -> the empty Go main's
 #       memory exits exceed one per 15 retired instructions
-#       (`soft_run_empty_go_main_ends_at_its_thread_refusal_at_a_bounded_cost`)
+#       (`soft_run_empty_go_main_exits_zero_at_a_bounded_cost`)
 #
 # A mutant counts as killed only when the witness's test result reads
 # FAILED; a build error is reported NOT RUN and fails the runner.
@@ -34,7 +34,7 @@ elf=$(find target -path '*el1-target/aarch64-unknown-none-softfloat/el1-image/ca
 [ -n "$elf" ] || { echo "production EL1 ELF not built (run just test-soft-a64-runtime first)" >&2; exit 1; }
 export CARRICK_A64_ELF="$PWD/$elf"
 test_name=soft_run_go_shaped_frames_run_inline_without_memory_exits
-go_test=soft_run_empty_go_main_ends_at_its_thread_refusal_at_a_bounded_cost
+go_test=soft_run_empty_go_main_exits_zero_at_a_bounded_cost
 
 witness() {
     cargo test -p carrick-cli --no-default-features --features syscall-shim,platform-linux \

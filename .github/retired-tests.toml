@@ -881,3 +881,9 @@ test = "soft_seats::soft_carrier_boot_stamps_one_root_only_capability_record"
 reason = "#3901: the soft carrier publishes ThreadExecutors::Siblings, so the capability-record witness asserts that value under its new name."
 replaced_by = "soft_seats::soft_carrier_boot_stamps_one_sibling_capability_record"
 pr = 3902
+
+[[retired]]
+test = "a64_soft_run::soft_run_empty_go_main_ends_at_its_thread_refusal_at_a_bounded_cost"
+reason = "#3901: soft A64 now runs guest threads through the shared executor pool, so the empty Go main exits 0 instead of failing with newosproc EAGAIN; the witness keeps the exact same retired-instruction and memory-exit-ratio bounds under its new name."
+replaced_by = "a64_soft_run::soft_run_empty_go_main_exits_zero_at_a_bounded_cost"
+pr = 3902
