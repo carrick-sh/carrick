@@ -4873,14 +4873,16 @@ pub const LINUX_SOCKET_TYPE_SUPPORTED_MASK: u64 = LinuxSocketTypeFlags::SUPPORTE
 /// Shared by the in-ring native socket venue (ARM EL1 and x86 CPL0) and the
 /// carrier host network dispatcher (`carrick-kernel`), so both ISAs and both
 /// venues return identical typed [`LinuxErrno`] answers (`socket(2)`,
-/// `address_families(7)`):
+/// `address_families(7)`, `ip(7)`, `ipv6(7)`):
 /// - unknown socket type or unknown type flag bits -> [`LINUX_EINVAL`]
 /// - unserved or out-of-range address family -> [`LINUX_EAFNOSUPPORT`]
-/// - unsupported socket type for `AF_INET`/`AF_INET6` (`SOCK_RDM`) or
-///   `AF_NETLINK` -> [`LINUX_ESOCKTNOSUPPORT`]
-/// - unsupported protocol within `AF_INET`, `AF_INET6` or `AF_NETLINK` ->
-///   [`LINUX_EPROTONOSUPPORT`] (or [`LINUX_EINVAL`] for out-of-range raw IP
-///   protocols outside `0..=255`).
+/// - negative `protocol` on `AF_INET`/`AF_INET6` (checked before type/protocol
+///   dispatch on Linux) -> [`LINUX_EINVAL`]
+/// - unsupported socket type for `AF_INET`/`AF_INET6` (`SOCK_RDM`,
+///   `SOCK_SEQPACKET`) or `AF_NETLINK` -> [`LINUX_ESOCKTNOSUPPORT`]
+/// - unsupported protocol within `AF_INET`, `AF_INET6` (including cross-family
+///   ICMP/ICMPv6 on `SOCK_DGRAM`) or `AF_NETLINK` -> [`LINUX_EPROTONOSUPPORT`]
+///   (or [`LINUX_EINVAL`] for raw IP protocols above `255`).
 ///
 /// `AF_UNIX` and `AF_PACKET` pass family validation here: ARM's host route
 /// serves them, while the native venue keeps them unrouted (`ENOSYS`) until
@@ -4899,37 +4901,54 @@ pub fn validate_socket_tuple(domain: i32, base_type: i32, protocol: i32) -> Resu
         return Err(LINUX_EINVAL);
     }
     match domain {
-        LINUX_AF_INET | LINUX_AF_INET6 => match base_type {
-            // Stream sockets accept default (0), TCP, or SCTP (Carrick backs
-            // stream SCTP over TCP; CPython test_socket exercises it).
-            LINUX_SOCK_STREAM => {
-                if !matches!(protocol, 0 | LINUX_IPPROTO_TCP | LINUX_IPPROTO_SCTP) {
-                    return Err(LINUX_EPROTONOSUPPORT);
-                }
-            }
-            // Datagram sockets accept default (0), UDP, UDP-Lite, or ICMP/ICMPv6.
-            LINUX_SOCK_DGRAM => {
-                if !matches!(
-                    protocol,
-                    0 | LINUX_IPPROTO_UDP
-                        | LINUX_IPPROTO_UDPLITE
-                        | LINUX_IPPROTO_ICMP
-                        | LINUX_IPPROTO_ICMPV6
-                ) {
-                    return Err(LINUX_EPROTONOSUPPORT);
-                }
-            }
-            // Raw sockets accept an 8-bit IP protocol (subject to CAP_NET_RAW),
-            // never 0 (LTP `socket01` / `socketpair01`).
-            LINUX_SOCK_RAW if !(0..=u8::MAX as i32).contains(&protocol) => {
+        LINUX_AF_INET | LINUX_AF_INET6 => {
+            // Linux rejects negative IP protocol numbers with EINVAL before
+            // type/protocol dispatch (`socket(2)`, `ip(7)`, `ipv6(7)`).
+            if protocol < 0 {
                 return Err(LINUX_EINVAL);
             }
-            LINUX_SOCK_RAW if protocol == 0 => {
-                return Err(LINUX_EPROTONOSUPPORT);
+            match base_type {
+                // Stream sockets accept default (0), TCP, or SCTP (Carrick backs
+                // stream SCTP over TCP; CPython test_socket exercises it).
+                LINUX_SOCK_STREAM => {
+                    if !matches!(protocol, 0 | LINUX_IPPROTO_TCP | LINUX_IPPROTO_SCTP) {
+                        return Err(LINUX_EPROTONOSUPPORT);
+                    }
+                }
+                // Datagram sockets accept default (0), UDP, UDP-Lite, or the
+                // family's own ICMP ping protocol (IPv4 ICMP on AF_INET,
+                // ICMPv6 on AF_INET6; cross-family ICMP is EPROTONOSUPPORT per
+                // `ip(7)` and `ipv6(7)`).
+                LINUX_SOCK_DGRAM => {
+                    let family_icmp = if domain == LINUX_AF_INET {
+                        LINUX_IPPROTO_ICMP
+                    } else {
+                        LINUX_IPPROTO_ICMPV6
+                    };
+                    if protocol != 0
+                        && protocol != LINUX_IPPROTO_UDP
+                        && protocol != LINUX_IPPROTO_UDPLITE
+                        && protocol != family_icmp
+                    {
+                        return Err(LINUX_EPROTONOSUPPORT);
+                    }
+                }
+                // Raw sockets accept an 8-bit IP protocol (subject to CAP_NET_RAW),
+                // never 0 (LTP `socket01` / `socketpair01`).
+                LINUX_SOCK_RAW if protocol > u8::MAX as i32 => {
+                    return Err(LINUX_EINVAL);
+                }
+                LINUX_SOCK_RAW if protocol == 0 => {
+                    return Err(LINUX_EPROTONOSUPPORT);
+                }
+                LINUX_SOCK_RAW => {}
+                // Carrick does not serve AF_INET/AF_INET6 SOCK_RDM or
+                // SOCK_SEQPACKET (multi-streamed SCTP is deliberately unserved,
+                // matching Linux without an SCTP seqpacket provider).
+                LINUX_SOCK_RDM | LINUX_SOCK_SEQPACKET => return Err(LINUX_ESOCKTNOSUPPORT),
+                _ => return Err(LINUX_EINVAL),
             }
-            LINUX_SOCK_RDM => return Err(LINUX_ESOCKTNOSUPPORT),
-            _ => {}
-        },
+        }
         LINUX_AF_NETLINK => {
             if !matches!(base_type, LINUX_SOCK_DGRAM | LINUX_SOCK_RAW) {
                 return Err(LINUX_ESOCKTNOSUPPORT);
