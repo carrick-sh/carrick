@@ -1700,6 +1700,29 @@ impl KernelState {
     }
 }
 
+/// Publish the host-owned thread retirement receipt on the process's
+/// `ThreadLifecyclePage` and wake any in-ring `exit_group` waiting on
+/// `page.exit_wait()`. Shared between HVF (`binding.rs`) and Soft A64
+/// (`soft_a64.rs`).
+pub(crate) fn publish_host_thread_retirement(context: &carrick_kernel::kernel::KernelContext) {
+    let Some(receipt) =
+        carrick_kernel::kernel::host_birth_identity(context.task().key(), context.thread().key())
+    else {
+        tracing::error!("retired thread lost exact identity");
+        return;
+    };
+    let page = context.lifecycle_page();
+    page.publish_exact_host_retirement(context.thread().control_slot(), receipt.retirement());
+    // An Open process can reuse a completed host-birth slot. Closing retains
+    // the address until Settled, so a concurrent ring reader never observes
+    // freed control storage.
+    if let Some((mm, address)) = page.exit_wait()
+        && let Some(address) = std::num::NonZeroU64::new(address)
+    {
+        let _ = carrick_kernel::el1_zone::wake_exit_wait_channel(mm, address);
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod child_tid_owner_tests {

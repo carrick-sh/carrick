@@ -301,6 +301,10 @@ pub struct SoftZone {
     registry: Arc<dyn VcpuRegistry>,
     tid: carrick_hal::ThreadId,
     mm: carrick_kernel::kernel::MmId,
+    /// The root address space's `TTBR0_EL1` (stage-1 root GPA + `SOFT_ROOT_ASID`),
+    /// retained so host first-touch fault supply can edit the root page tables
+    /// even when EL1 left the idle vCPU on the maintenance root.
+    lease_ttbr0: u64,
     in_guest: InGuestFlag,
     /// The zone was closed: its slot left, its space retired.
     closed: bool,
@@ -350,6 +354,11 @@ impl SoftZone {
     /// scheduler holds the root's records while the zone schedules it.
     pub const fn slot(&self) -> SlotId {
         SOFT_ZONE_SLOT
+    }
+
+    /// The root process's `TTBR0_EL1` value (stage-1 base GPA + `SOFT_ROOT_ASID`).
+    pub const fn root_ttbr0(&self) -> u64 {
+        self.lease_ttbr0
     }
 
     /// Start the zone for the booted `root` on `engine`'s one slot.
@@ -414,6 +423,7 @@ impl SoftZone {
             registry,
             tid,
             mm,
+            lease_ttbr0,
             in_guest,
             closed: false,
             _kicker: kicker,
