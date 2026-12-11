@@ -611,6 +611,13 @@ impl ForwardSeat for SoftA64Seat {
     }
 }
 
+/// A non-last thread exit parked on `TaskBusy` until the holding task
+/// reservation releases and `reservation_epoch` advances.
+struct PendingThreadExitRetry {
+    status: GuestExitStatus,
+    _subscription: Option<carrick_kernel::kernel::ReservationChangeSubscription>,
+}
+
 /// One soft A64 task's binding: its ARM load identity, its Kernel thread,
 /// and the forward it keeps while parked.
 pub(crate) struct SoftA64TaskBinding {
@@ -630,6 +637,9 @@ pub(crate) struct SoftA64TaskBinding {
     /// next save keeps `loaded_image`, since the vCPU holds EL1's idle
     /// frame and the thread's registers are in its record.
     zone_parked: AtomicBool,
+    /// Pending raw `exit(2)` parked on `KernelOperationError::TaskBusy`,
+    /// holding its `reservation_epoch` subscription until the retry runs.
+    pending_thread_exit: Mutex<Option<PendingThreadExitRetry>>,
 }
 
 impl SoftA64TaskBinding {
@@ -668,7 +678,16 @@ impl SoftA64TaskBinding {
             futex,
             loaded_image: Mutex::new(None),
             zone_parked: AtomicBool::new(false),
+            pending_thread_exit: Mutex::new(None),
         })
+    }
+
+    fn pending_thread_exit(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<PendingThreadExitRetry>>, TrapError> {
+        self.pending_thread_exit
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 pending thread exit poisoned".into()))
     }
 
     fn image_slot(&self) -> Result<std::sync::MutexGuard<'_, Option<GuestCpuState>>, TrapError> {
@@ -781,7 +800,9 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
             engine.discard_terminal_syscall_continuation()?;
             clear_syscall_continuation(self.loaded_image()?)
         } else {
-            engine.snapshot_task_state_from_live_executor()?
+            let saved = engine.snapshot_task_state_from_live_executor()?;
+            *self.image_slot()? = Some(saved.clone());
+            saved
         };
         if let Some(zone) = zone {
             zone.vacate_task_slot();
@@ -1387,18 +1408,16 @@ impl SoftA64ExitService {
         Ok(LoadedStop::Settled(ExecutorExit::Exited))
     }
 
-    /// Retire one non-last thread on a forwarded raw `exit(2)`: clear and
-    /// futex-wake `clear_child_tid`, discard any pending syscall continuation,
-    /// and retire only this thread from the Kernel graph (publishing process
-    /// exit only if it became the last thread concurrently).
-    fn settle_thread_exit(
+    /// Clear and futex-wake `clear_child_tid` after graph retirement has
+    /// committed (never before `exit_thread` decides retirement, so a
+    /// `TaskBusy` retry never releases the joiner while this thread is still
+    /// live).
+    fn clear_and_wake_child_tid(
         lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
         binding: &Arc<SoftA64TaskBinding>,
         context: &KernelContext,
-        status: GuestExitStatus,
-    ) -> Result<ExecutorExit, TrapError> {
+    ) -> Result<(), TrapError> {
         use carrick_guest_mem::GuestMemory as _;
-        use carrick_kernel::kernel::KernelOperationError;
 
         let closing = carrick_el1_abi::Lifecycle::process_exit_custody(&*context.lifecycle_page())
             .caller_reserved();
@@ -1430,20 +1449,55 @@ impl SoftA64ExitService {
                 .wake_child_tid(binding.futex(), clear_tid);
             carrick_kernel::el1_zone::hand_back(&woken.handed);
         }
-        lane.seat_mut()
-            .engine_mut()?
-            .discard_terminal_syscall_continuation()?;
+        Ok(())
+    }
+
+    /// Retire one non-last thread on a forwarded raw `exit(2)`: decide
+    /// retirement in the Kernel graph first; on `TaskBusy` enrol on
+    /// `reservation_epoch` (shared `subscribe_thread_exit_retry`) and park in
+    /// `Blocked(ChildState)` without clearing `clear_child_tid` or discarding
+    /// the syscall continuation; only once retirement commits, clear and wake
+    /// `clear_child_tid`, discard the continuation, and publish host retirement.
+    fn settle_thread_exit(
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        context: &KernelContext,
+        status: GuestExitStatus,
+    ) -> Result<ExecutorExit, TrapError> {
+        use carrick_kernel::kernel::KernelOperationError;
+
+        let observed_epoch = context.kernel().reservation_epoch();
         match context.kernel().exit_thread(context, None) {
             Ok(_) => {
+                Self::clear_and_wake_child_tid(lane, binding, context)?;
+                lane.seat_mut()
+                    .engine_mut()?
+                    .discard_terminal_syscall_continuation()?;
                 crate::vcpu_loop::threads::publish_host_thread_retirement(context);
                 Ok(ExecutorExit::Exited)
             }
             Err(KernelOperationError::LastThreadRequiresTaskExit(_)) => {
+                lane.seat_mut()
+                    .engine_mut()?
+                    .discard_terminal_syscall_continuation()?;
                 crate::vcpu_loop::threads::publish_host_thread_retirement(context);
                 lane.publish_exit(GuestTerminal::Exited(status))?;
                 Ok(ExecutorExit::Exited)
             }
-            Err(KernelOperationError::TaskBusy(_)) => Ok(ExecutorExit::Yielded),
+            Err(KernelOperationError::TaskBusy(_)) => {
+                let subscription = crate::vcpu_loop::threads::subscribe_thread_exit_retry(
+                    context,
+                    Arc::clone(lane.scheduler()),
+                    observed_epoch,
+                );
+                *binding.pending_thread_exit()? = Some(PendingThreadExitRetry {
+                    status,
+                    _subscription: subscription,
+                });
+                Ok(ExecutorExit::Blocked(
+                    carrick_kernel::kernel::objects::BlockedReason::ChildState,
+                ))
+            }
             Err(error) => Err(TrapError::Hypervisor(format!(
                 "retire soft A64 thread {:?}: {error:?}",
                 context.thread().key()
@@ -1845,6 +1899,20 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             target,
             host_signal,
         })
+    }
+
+    fn resume_pending_retry(
+        &mut self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        _task: SoftA64Task,
+        _submission: &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<Option<ExecutorExit>, TrapError> {
+        let Some(retry) = binding.pending_thread_exit()?.take() else {
+            return Ok(None);
+        };
+        let context = binding.fresh_context()?;
+        Self::settle_thread_exit(lane, binding, &context, retry.status).map(Some)
     }
 
     /// The parked task holds a CPU again: its continuation's completion

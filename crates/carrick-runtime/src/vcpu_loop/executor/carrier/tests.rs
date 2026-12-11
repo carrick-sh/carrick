@@ -1683,3 +1683,407 @@ mod thread_births {
         }
     }
 }
+
+/// #3901 Runtime P0-2 (portable x86+arm64 witness): a non-last thread exit
+/// that hits `KernelOperationError::TaskBusy` parks in `Blocked(ChildState)`
+/// via the shared `subscribe_thread_exit_retry` without clearing
+/// `clear_child_tid` or releasing its joiner, wakes when the holding
+/// reservation releases, and retires via `CarrierExecutor::run_loaded`'s
+/// `resume_pending_retry` without ever re-entering the guest.
+#[test]
+fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_without_reentering_guest()
+ {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use carrick_kernel::kernel::KernelOperationError;
+    use carrick_kernel::kernel::objects::BlockedReason;
+
+    use super::super::{
+        ExecutorBoundaryAudit, ExecutorPool, ExecutorPoolConfig, TaskActivationProof,
+    };
+    use super::{CarrierRootPoolConfig, assemble_carrier_root_pool};
+
+    struct RetrySeat {
+        cpu: ProbeCpu,
+        entries: Arc<AtomicUsize>,
+    }
+    struct RetrySeats {
+        entries: Arc<AtomicUsize>,
+    }
+    impl CarrierSeatFactory for RetrySeats {
+        type Seat = RetrySeat;
+        fn claim(&self, _: usize) -> Result<RetrySeat, TrapError> {
+            Ok(RetrySeat {
+                cpu: ProbeCpu::new(),
+                entries: Arc::clone(&self.entries),
+            })
+        }
+    }
+    impl CarrierSeat for RetrySeat {
+        type TaskId = ProbeTask;
+        type Cpu = ProbeCpu;
+        type Factory = RetrySeats;
+        type Stopped = ();
+        type IdleStopped = ();
+        fn physical_slot(&self) -> Option<CpuId> {
+            Some(CpuId::new(0))
+        }
+        fn can_save_loaded_leader(&self, _: ProbeTask) -> Result<bool, TrapError> {
+            Ok(true)
+        }
+        fn prepare_entry(&mut self) -> Result<(), TrapError> {
+            Ok(())
+        }
+        fn arm_loaded_kick(
+            &mut self,
+            _: ProbeTask,
+            kick: &ProbeKick,
+        ) -> Result<ArmedKick<ProbeCpu>, TrapError> {
+            ArmedKick::arm(&mut self.cpu, kick)
+        }
+        fn run_loaded(&mut self, _: ProbeTask, _: &ArmedKick<ProbeCpu>) -> Result<(), TrapError> {
+            self.entries.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn reset_for_shutdown(&mut self, _: ProbeTask) -> Result<(), TrapError> {
+            Ok(())
+        }
+        fn audit_boundary(&mut self) -> Result<(), TrapError> {
+            Ok(())
+        }
+        fn is_idle_peer_slot(&self) -> bool {
+            false
+        }
+        fn arm_idle_kick(&mut self, kick: &ProbeKick) -> Result<ArmedKick<ProbeCpu>, TrapError> {
+            ArmedKick::arm(&mut self.cpu, kick)
+        }
+        fn run_idle_peer(&mut self, _: &ArmedKick<ProbeCpu>) -> Result<(), TrapError> {
+            no_guest()
+        }
+        fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
+            None
+        }
+    }
+
+    struct RetryBinding {
+        identity: TaskLoadIdentity,
+        thread: ThreadKey,
+        kernel_binding: carrick_kernel::kernel::KernelTaskBinding,
+        loaded: Mutex<Option<GuestCpuState>>,
+        pending: Mutex<Option<Option<carrick_kernel::kernel::ReservationChangeSubscription>>>,
+        tid_word: Arc<AtomicU32>,
+    }
+    impl PersistentTaskBinding for RetryBinding {
+        fn load_identity(&self) -> TaskLoadIdentity {
+            self.identity
+        }
+        fn validate_task_state(&self, _: &MigratableTaskState) -> Result<(), TrapError> {
+            Ok(())
+        }
+    }
+    impl super::super::binding::TaskBindingResolver<RetryBinding>
+        for super::super::binding::TaskBindingDirectory<RetryBinding>
+    {
+        fn install_scheduler(
+            self: &Arc<Self>,
+            scheduler: &Arc<Scheduler>,
+        ) -> Result<(), TrapError> {
+            super::super::binding::TaskBindingDirectory::install_scheduler(self, scheduler)
+        }
+        fn resolve(
+            &self,
+            thread: ThreadKey,
+            generation: ExecutionGeneration,
+        ) -> Result<Arc<RetryBinding>, TrapError> {
+            self.resolve_active(thread, generation)
+        }
+    }
+    impl IsaTaskBinding<RetrySeat> for RetryBinding {
+        type Service = RetryService;
+        type SavedSide = ();
+        fn task(&self) -> ProbeTask {
+            TASK
+        }
+        fn thread(&self) -> ThreadKey {
+            self.thread
+        }
+        fn is_exec_transferred(&self) -> bool {
+            false
+        }
+        fn load_image(
+            &self,
+            _: &mut RetrySeat,
+            _: &ThreadExecutionLease,
+            state: &MigratableTaskState,
+        ) -> Result<(), TrapError> {
+            *self.loaded.lock().unwrap() = Some(state.cpu.clone());
+            Ok(())
+        }
+        fn save_image(
+            &self,
+            _: &mut RetrySeat,
+            _: ProbeTask,
+        ) -> Result<(GuestCpuState, ()), TrapError> {
+            Ok((self.loaded.lock().unwrap().clone().unwrap(), ()))
+        }
+        fn commit_saved(&self, (): ()) -> Result<(), TrapError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct RetrySignals {
+        busy_seen: Arc<Mutex<mpsc::Sender<()>>>,
+        retired: Arc<Mutex<mpsc::Sender<()>>>,
+    }
+
+    struct RetryService {
+        signals: RetrySignals,
+    }
+    impl RetryService {
+        fn try_retire(
+            &self,
+            lane: &mut Lane<RetrySeat, RetryBinding>,
+            binding: &Arc<RetryBinding>,
+        ) -> Result<ExecutorExit, TrapError> {
+            let context = binding
+                .kernel_binding
+                .capture(binding.thread.tid)
+                .map_err(|e| TrapError::Hypervisor(e.to_string()))?;
+            let observed = context.kernel().reservation_epoch();
+            match context.kernel().exit_thread(&context, None) {
+                Ok(_) => {
+                    binding.tid_word.store(0, Ordering::Release);
+                    let _ = self.signals.retired.lock().unwrap().send(());
+                    lane.publish_exit(())?;
+                    Ok(ExecutorExit::Exited)
+                }
+                Err(KernelOperationError::TaskBusy(_)) => {
+                    let sub = crate::vcpu_loop::threads::subscribe_thread_exit_retry(
+                        &context,
+                        Arc::clone(lane.scheduler()),
+                        observed,
+                    );
+                    *binding.pending.lock().unwrap() = Some(sub);
+                    let _ = self.signals.busy_seen.lock().unwrap().send(());
+                    Ok(ExecutorExit::Blocked(BlockedReason::ChildState))
+                }
+                Err(error) => Err(TrapError::Hypervisor(format!("{error:?}"))),
+            }
+        }
+    }
+    impl IsaExitService<RetrySeat, RetryBinding> for RetryService {
+        type Shared = RetrySignals;
+        type RunExit = ();
+        type Ingress = ();
+        fn create(shared: &Self::Shared) -> Self {
+            Self {
+                signals: shared.clone(),
+            }
+        }
+        fn publish_ingress(
+            &mut self,
+            _: &mut Lane<RetrySeat, RetryBinding>,
+            _: &Arc<RetryBinding>,
+            _: ProbeTask,
+            _: ExecutionGeneration,
+        ) -> Result<(), TrapError> {
+            Ok(())
+        }
+        fn resume_pending_retry(
+            &mut self,
+            lane: &mut Lane<RetrySeat, RetryBinding>,
+            binding: &Arc<RetryBinding>,
+            _: ProbeTask,
+            _: &mut ExecutorSubmissionContext<'_>,
+        ) -> Result<Option<ExecutorExit>, TrapError> {
+            if binding.pending.lock().unwrap().take().is_none() {
+                return Ok(None);
+            }
+            self.try_retire(lane, binding).map(Some)
+        }
+        fn resume_blocked(
+            &mut self,
+            _: &mut Lane<RetrySeat, RetryBinding>,
+            _: &Arc<RetryBinding>,
+            _: ProbeTask,
+            _: &mut ExecutorSubmissionContext<'_>,
+        ) -> Result<ExecutorExit, TrapError> {
+            no_guest()
+        }
+        fn signal_pending_at_entry(&self, _: &Lane<RetrySeat, RetryBinding>, (): &()) -> bool {
+            false
+        }
+        fn service_loaded_stop(
+            &mut self,
+            lane: &mut Lane<RetrySeat, RetryBinding>,
+            binding: &Arc<RetryBinding>,
+            _: ProbeTask,
+            _: ExecutionGeneration,
+            (): (),
+            (): (),
+            _: usize,
+            _: &mut ExecutorSubmissionContext<'_>,
+        ) -> Result<LoadedStop, TrapError> {
+            self.try_retire(lane, binding).map(LoadedStop::Settled)
+        }
+        fn service_idle_stop(
+            &mut self,
+            _: &mut Lane<RetrySeat, RetryBinding>,
+            (): (),
+        ) -> Result<IdleStop, TrapError> {
+            Ok(IdleStop::Unsupported)
+        }
+        fn retarget_loaded_exec(
+            &mut self,
+            _: &mut RetrySeat,
+            _: &Arc<RetryBinding>,
+            _: &Arc<RetryBinding>,
+        ) -> Result<(), TrapError> {
+            no_guest()
+        }
+    }
+
+    let (kernel, root) = bootstrap(39021);
+    let state = MigratableTaskState {
+        cpu: crate::vcpu_loop::executor::tests::test_guest_cpu_state(0x4000),
+        mm: root.shared().mm().id(),
+        asid_generation: 1,
+    };
+    let entries = Arc::new(AtomicUsize::new(0));
+    let tid_word = Arc::new(AtomicU32::new(0xdead_beef));
+    let (busy_tx, busy_rx) = mpsc::channel();
+    let (retired_tx, retired_rx) = mpsc::channel();
+    let pool = assemble_carrier_root_pool::<RetrySeat, RetryBinding>(
+        &root,
+        CarrierRootPoolConfig {
+            seats: Arc::new(RetrySeats {
+                entries: Arc::clone(&entries),
+            }),
+            cpu_count: 1,
+            state: state.clone(),
+            max_loaded_exits: 16,
+            max_idle_exits: 16,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        },
+        {
+            let root_key = root.thread().key();
+            let kernel_binding = root.task_binding();
+            let tid_word = Arc::clone(&tid_word);
+            move |state, _| {
+                Ok(RetryBinding {
+                    identity: TaskLoadIdentity {
+                        abi: LinuxGuestAbi::Aarch64,
+                        version: 1,
+                        mm: state.mm,
+                        asid_generation: state.asid_generation,
+                    },
+                    thread: root_key,
+                    kernel_binding,
+                    loaded: Mutex::new(None),
+                    pending: Mutex::new(None),
+                    tid_word,
+                })
+            }
+        },
+        move |_| {
+            Ok(RetrySignals {
+                busy_seen: Arc::new(Mutex::new(busy_tx)),
+                retired: Arc::new(Mutex::new(retired_tx)),
+            })
+        },
+    )
+    .expect("assemble pool");
+
+    // Keep a live sibling so `root`'s raw `exit` is a non-last thread exit,
+    // and hold an exclusive task reservation so `exit_thread` returns `TaskBusy`.
+    let sibling_ctx = sibling(&kernel, &root, 39022);
+    let reservation = kernel
+        .prepare_exec(&sibling_ctx, None)
+        .expect("hold exclusive exec reservation");
+
+    let executors = ExecutorPool::start(
+        ExecutorPoolConfig {
+            bound_workers: 1,
+            spare_executors: 0,
+            vcpu_ceiling: 1,
+            reserve: 0,
+        },
+        Arc::clone(&pool.scheduler),
+        Arc::clone(&pool.factory),
+        Arc::clone(&pool.directory),
+        ExecutorBoundaryAudit,
+    )
+    .expect("start pool");
+
+    let start_gate = root
+        .thread()
+        .take_opened_start_gate(pool.generation)
+        .expect("start gate");
+    let proof = TaskActivationProof::validate(
+        &root,
+        &state,
+        pool.generation,
+        pool.binding.load_identity(),
+        start_gate,
+    )
+    .expect("activation proof");
+    pool.dormant
+        .activate(&pool.scheduler, Arc::clone(root.thread()), proof)
+        .expect("activate exiting thread");
+
+    busy_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must hit TaskBusy and park");
+    assert_eq!(entries.load(Ordering::Acquire), 1);
+    assert_eq!(
+        tid_word.load(Ordering::Acquire),
+        0xdead_beef,
+        "clear_child_tid must stay untouched while TaskBusy"
+    );
+    assert!(
+        retired_rx.try_recv().is_err(),
+        "worker must not retire while reservation is held"
+    );
+
+    // Releasing the reservation advances `reservation_epoch` and wakes worker.
+    let epoch_before_drop = kernel.reservation_epoch();
+    drop(reservation);
+    let epoch_after_drop = kernel.reservation_epoch();
+
+    retired_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| {
+        panic!(
+            "reservation release must wake and retire worker ({e:?}): epoch {epoch_before_drop}->{epoch_after_drop}, state={:?}, completed={:?}, summary={:?}, entries={}",
+            root.thread().execution_state(),
+            pool.completed.try_recv(),
+            pool.scheduler.scheduler_summary(),
+            entries.load(Ordering::Acquire),
+        )
+    });
+    let completion = pool
+        .completed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pool completion");
+    assert_eq!(completion, Ok(()));
+    executors.shutdown().expect("shutdown pool");
+    assert_eq!(
+        entries.load(Ordering::Acquire),
+        1,
+        "retry must retire through resume_pending_retry without re-entering guest"
+    );
+    assert_eq!(
+        tid_word.load(Ordering::Acquire),
+        0,
+        "clear_child_tid is cleared only once retirement commits"
+    );
+    assert!(
+        root.task_binding()
+            .capture(root.thread().key().tid)
+            .is_err(),
+        "exiting thread retired from kernel graph"
+    );
+}

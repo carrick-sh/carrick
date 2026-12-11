@@ -275,6 +275,19 @@ pub(crate) trait IsaExitService<S: CarrierSeat, B: IsaTaskBinding<S, Service = S
         generation: ExecutionGeneration,
     ) -> Result<Self::Ingress, TrapError>;
 
+    /// Retry a carrier-owned deferred exit (such as a Busy non-last thread
+    /// exit parked on `reservation_epoch`) after the scheduler woke the task,
+    /// before entering the guest. `None` means no retry is pending.
+    fn resume_pending_retry(
+        &mut self,
+        _lane: &mut Lane<S, B>,
+        _binding: &Arc<B>,
+        _task: S::TaskId,
+        _submission: &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<Option<ExecutorExit>, TrapError> {
+        Ok(None)
+    }
+
     /// Finish the loaded lease's blocked continuation.
     fn resume_blocked(
         &mut self,
@@ -897,6 +910,9 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             lane.task,
         )?;
         let mut ingress = service.publish_ingress(lane, &binding, task, loaded_generation)?;
+        if let Some(exit) = service.resume_pending_retry(lane, &binding, task, submission)? {
+            return Ok(exit);
+        }
         if submission
             .execution_lease_mut()?
             .blocked_continuation()

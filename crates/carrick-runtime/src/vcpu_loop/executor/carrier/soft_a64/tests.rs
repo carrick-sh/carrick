@@ -992,3 +992,221 @@ fn soft_a64_seat_factory_refuses_a_second_carrier_and_leaves_it_with_its_owner()
         "the seat claims the supplied carrier"
     );
 }
+
+/// #3901 Runtime P0-2 (production Soft A64 path): when a non-last thread's raw
+/// `exit(2)` hits `KernelOperationError::TaskBusy`, `SoftA64ExitService` must:
+/// 1. leave `clear_child_tid` untouched (joiner stays parked);
+/// 2. keep the terminal syscall continuation intact (not discarded);
+/// 3. park in `ExecutorExit::Blocked(BlockedReason::ChildState)` subscribed to
+///    `reservation_epoch`;
+/// 4. wake when the reservation drops, retry via `resume_pending_retry` without
+///    re-entering EL0 (never reaching the `brk #0` after `svc #0`), commit
+///    retirement, clear `clear_child_tid` to 0, and discard the continuation.
+#[test]
+fn soft_a64_busy_raw_exit_defers_clear_tid_and_continuation_until_reservation_releases() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use carrick_guest_mem::GuestMemory as _;
+    use carrick_kernel::dispatch::SyscallDispatcher;
+    use carrick_kernel::kernel::objects::BlockedReason;
+
+    use super::super::forward::SharedForwardHost;
+    use super::super::{CarrierRootPoolConfig, assemble_carrier_root_pool};
+    use crate::vcpu_loop::executor::tests::sibling;
+    use crate::vcpu_loop::executor::{
+        ExecutorBoundaryAudit, ExecutorPool, ExecutorPoolConfig, PersistentTaskBinding as _,
+        TaskActivationProof,
+    };
+
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+
+    // Guest code: mov x0, #0; mov x8, #93 (SYS_exit); svc #0; brk #0
+    // If a Busy raw exit discarded its continuation and re-entered EL0, the
+    // guest would hit `brk #0` instead of retiring cleanly on retry.
+    const MOV_X0_0: u32 = 0xd280_0000;
+    const MOV_X8_93: u32 = 0xd280_0ba8;
+    const SVC_0: u32 = 0xd400_0001;
+    const BRK_0: u32 = 0xd420_0000;
+    let elf = program_elf(&[MOV_X0_0, MOV_X8_93, SVC_0, BRK_0], &[]);
+
+    let dispatcher = SyscallDispatcher::new();
+    let root = dispatcher
+        .capture_one_task_context()
+        .expect("capture root context");
+    let kernel = Arc::clone(root.kernel());
+
+    let image = finalize_soft_root_image(loaded_program(&elf)).expect("seed root image");
+    let mut engine = SoftAarch64Vmm::bring_up(&image, None, None).expect("soft carrier bring-up");
+    let mm = root.shared().mm().id();
+    engine.bind_task_snapshot_identity(mm.raw(), mm.raw());
+
+    // Stamp a non-zero sentinel at a writable stack address and install it as
+    // `root`'s `clear_child_tid`.
+    let sp = Aarch64Vcpu::get_reg(engine.vcpu_mut(), Reg::Sp).expect("initial sp");
+    let tid_va = (sp - 64) & !0xf;
+    let sentinel = 0xdead_beef_u32.to_le_bytes();
+    engine
+        .write_bytes(tid_va, &sentinel)
+        .expect("write clear_child_tid sentinel");
+    root.thread().control_slot().set_clear_child_tid(tid_va);
+
+    let state = MigratableTaskState {
+        cpu: engine.snapshot_initial_task_state().expect("snapshot"),
+        mm,
+        asid_generation: mm.raw(),
+    };
+    let capabilities =
+        carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+    let dispatcher = Arc::new(Mutex::new(dispatcher));
+    let futex = Arc::new(carrick_thread::thread::FutexTable::new());
+    let join_wait = futex.prepare_wait(tid_va);
+    let seats = Arc::new(SoftA64SeatFactory::new(engine));
+    let pool = assemble_carrier_root_pool::<SoftA64Seat, SoftA64TaskBinding>(
+        &root,
+        CarrierRootPoolConfig {
+            seats: Arc::clone(&seats),
+            cpu_count: 1,
+            state: state.clone(),
+            max_loaded_exits: 64,
+            max_idle_exits: 64,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        },
+        {
+            let futex = Arc::clone(&futex);
+            let root_ref = &root;
+            move |state, _generation| SoftA64TaskBinding::new(root_ref, state, futex)
+        },
+        |_| {
+            Ok((
+                SharedForwardHost::new(Arc::clone(&dispatcher)),
+                capabilities,
+                Arc::default(),
+            ))
+        },
+    )
+    .expect("assemble soft A64 pool");
+
+    // Keep a live sibling so `root`'s raw `exit` is a non-last thread exit,
+    // and hold an exclusive reservation so `exit_thread` returns `TaskBusy`.
+    let sibling_ctx = sibling(&kernel, &root, 39023);
+    let reservation = kernel
+        .prepare_exec(&sibling_ctx, None)
+        .expect("hold exclusive exec reservation");
+
+    let executors = ExecutorPool::start(
+        ExecutorPoolConfig {
+            bound_workers: 1,
+            spare_executors: 0,
+            vcpu_ceiling: 1,
+            reserve: 0,
+        },
+        Arc::clone(&pool.scheduler),
+        Arc::clone(&pool.factory),
+        Arc::clone(&pool.directory),
+        ExecutorBoundaryAudit,
+    )
+    .expect("start soft A64 executor pool");
+
+    let start_gate = root
+        .thread()
+        .take_opened_start_gate(pool.generation)
+        .expect("root start gate");
+    let proof = TaskActivationProof::validate(
+        &root,
+        &state,
+        pool.generation,
+        pool.binding.load_identity(),
+        start_gate,
+    )
+    .expect("root activation proof");
+    pool.dormant
+        .activate(&pool.scheduler, Arc::clone(root.thread()), proof)
+        .expect("activate exiting thread");
+
+    // Wait for the thread to hit `SYS_exit`, observe `TaskBusy`, and settle
+    // into `Blocked(ChildState)` in the scheduler with its pending retry held.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(
+        root.thread().execution_state(),
+        carrick_kernel::kernel::objects::ThreadExecutionState::Blocked {
+            reason: BlockedReason::ChildState,
+            ..
+        }
+    ) {
+        assert!(
+            Instant::now() < deadline,
+            "exiting thread never settled into Blocked(ChildState): {:?}",
+            root.thread().execution_state()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        pool.binding
+            .pending_thread_exit()
+            .expect("pending slot")
+            .is_some(),
+        "Busy raw exit must retain its pending retry subscription"
+    );
+    assert_eq!(
+        pool.factory.total_exits(),
+        1,
+        "thread entered EL0 once for SYS_exit and parked without spinning"
+    );
+    assert!(
+        !futex.is_woken(&join_wait),
+        "joiner waiting on clear_child_tid must NOT be woken while TaskBusy"
+    );
+    let saved_while_busy = pool
+        .binding
+        .loaded_image()
+        .expect("saved image while parked");
+    let GuestCpuState::Aarch64V1(saved_v1) = saved_while_busy else {
+        panic!("expected Aarch64V1 state");
+    };
+    assert!(
+        saved_v1.syscall_continuation.is_some(),
+        "terminal syscall continuation must NOT be discarded while TaskBusy"
+    );
+    assert!(
+        pool.completed.try_recv().is_err(),
+        "thread must not fail or exit while reservation is held"
+    );
+
+    // Release the reservation: `reservation_epoch` advances, waking `root`.
+    drop(reservation);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while root.task_binding().capture(root.thread().key().tid).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "thread never retired after reservation release: {:?}",
+            root.thread().execution_state()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        futex.is_woken(&join_wait),
+        "joiner waiting on clear_child_tid MUST be woken once retirement commits"
+    );
+    assert_eq!(
+        pool.factory.total_exits(),
+        1,
+        "retry must retire through resume_pending_retry without re-entering EL0"
+    );
+    executors.shutdown().expect("shutdown executor pool");
+    let carrier = seats.take_back().expect("reclaim carrier");
+    let bytes = carrier
+        .engine()
+        .expect("reclaimed engine")
+        .read_bytes(tid_va, 4)
+        .expect("read cleared tid word");
+    assert_eq!(
+        bytes.as_slice(),
+        &[0u8; 4],
+        "clear_child_tid must be zeroed once retirement commits"
+    );
+}
