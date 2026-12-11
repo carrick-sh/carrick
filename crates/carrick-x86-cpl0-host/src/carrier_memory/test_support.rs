@@ -2072,11 +2072,10 @@ pub fn released_window_map_accepts_a_sibling_protect_of_its_frame(make: fn() -> 
 
     // With the editor held, nobody could have protected the leaf.
     let (held, memory) = settle(rw, Some(ro), SettlementCustody::EditorHeld);
-    let reason = format!(
-        "{:?}",
-        held.expect_err("a held editor admits no sibling edit")
+    assert!(
+        matches!(&held, Err(reason) if format!("{reason:?}").contains("live descriptor mismatch")),
+        "a held editor admits no sibling edit: {held:?}"
     );
-    assert!(reason.contains("live descriptor mismatch"), "{reason}");
     assert!(memory.is_quarantined());
     assert!(memory.aliases.get(&nz(1)).is_none_or(BTreeMap::is_empty));
 
@@ -2087,10 +2086,9 @@ pub fn released_window_map_accepts_a_sibling_protect_of_its_frame(make: fn() -> 
         SettlementCustody::EditorReleased,
     ] {
         let (above, memory) = settle(ro, Some(rw), custody);
-        let reason = format!("{:?}", above.expect_err("WRITE above the Map's ceiling"));
         assert!(
-            reason.contains("live descriptor mismatch"),
-            "{custody:?}: {reason}"
+            matches!(&above, Err(reason) if format!("{reason:?}").contains("live descriptor mismatch")),
+            "{custody:?}: WRITE above the Map's ceiling: {above:?}"
         );
         assert!(memory.is_quarantined());
     }
