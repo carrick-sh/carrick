@@ -462,20 +462,42 @@ fn hung_dump(pid: u32) -> String {
             ));
         }
     }
-    if let Ok(out) = std::process::Command::new("sudo")
-        .args(["-n", "gdb", "-batch", "-nx", "-p"])
-        .arg(pid.to_string())
-        .args(["-ex", "thread apply all bt 40"])
-        .output()
-    {
-        dump.push_str(&String::from_utf8_lossy(&out.stdout));
-        dump.push_str(&String::from_utf8_lossy(&out.stderr));
+    static GDB: std::sync::Once = std::sync::Once::new();
+    GDB.call_once(|| {
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("command -v gdb >/dev/null || sudo -n apt-get install -y -qq gdb >/dev/null 2>&1")
+            .status();
+    });
+    for sample in 0..2 {
+        if let Ok(out) = std::process::Command::new("sudo")
+            .args(["-n", "gdb", "-batch", "-nx", "-p"])
+            .arg(pid.to_string())
+            .args(["-ex", "thread apply all bt 30"])
+            .output()
+        {
+            dump.push_str(&format!("--- gdb sample {sample}\n"));
+            dump.push_str(&String::from_utf8_lossy(&out.stdout));
+        }
+        std::thread::sleep(Duration::from_secs(2));
     }
     dump
 }
 
 /// Run `/name` on soft A64 with `env`, bounded by `limit`: the outcome line.
 fn go_row(rootfs: &Path, name: &str, env: &[&str], limit: Duration) -> String {
+    go_row_with(rootfs, name, env, &[], &[], limit)
+}
+
+/// [`go_row`] with host environment `host_env` and extra soft-run flags.
+fn go_row_with(
+    rootfs: &Path,
+    name: &str,
+    env: &[&str],
+    host_env: &[(&str, &str)],
+    flags: &[&str],
+    limit: Duration,
+) -> String {
     let summary = rootfs.join(format!("{name}-summary.json"));
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
     command
@@ -484,7 +506,9 @@ fn go_row(rootfs: &Path, name: &str, env: &[&str], limit: Duration) -> String {
         .arg("--el1-elf")
         .arg(el1_elf())
         .arg("--summary-out")
-        .arg(&summary);
+        .arg(&summary)
+        .args(flags)
+        .envs(host_env.iter().copied());
     for entry in env {
         command.args(["--env", entry]);
     }
@@ -499,7 +523,7 @@ fn go_row(rootfs: &Path, name: &str, env: &[&str], limit: Duration) -> String {
         if let Some(status) = child.try_wait().unwrap() {
             let out = child.wait_with_output().unwrap();
             return format!(
-                "{name} {env:?}: {status} after {:?}\nstdout: {}\nstderr: {}\nsummary: {}\n",
+                "{name} {env:?} {host_env:?} {flags:?}: {status} after {:?}\nstdout: {}\nstderr: {}\nsummary: {}\n",
                 started.elapsed(),
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr),
@@ -511,7 +535,7 @@ fn go_row(rootfs: &Path, name: &str, env: &[&str], limit: Duration) -> String {
             let _ = child.kill();
             let out = child.wait_with_output().unwrap();
             return format!(
-                "{name} {env:?}: HUNG after {limit:?}\n{dump}\nstderr: {}\n",
+                "{name} {env:?} {host_env:?} {flags:?}: HUNG after {limit:?}\n{dump}\nstderr: {}\n",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
