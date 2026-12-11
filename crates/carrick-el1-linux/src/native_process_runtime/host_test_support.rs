@@ -173,6 +173,12 @@ std::thread_local! {
     static VFORK_VENUE: std::cell::RefCell<VforkVenueLog> =
         std::cell::RefCell::new(VforkVenueLog::default());
     static VFORK_LOAN_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0x8000_0000_0000_0100) };
+    /// Exact control-slot slice lent with each `Physical::lend_vfork_lifecycle`
+    /// loan id, so nested vfork tests that swap `service.controls` still check
+    /// the returning loan's own control slots in `return_vfork_lifecycle`
+    /// (matching production `ForkStock::return_lent_lifecycle`).
+    static VFORK_LENT_CONTROLS: std::cell::RefCell<BTreeMap<u64, (*const ThreadControlSlot, usize)>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
     static VFORK_REFUSE_RETURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Runs once inside the next exec adoption crossing, where another CPU's
     /// borrower may leave: the graph lock is not held across it.
@@ -762,6 +768,10 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
             ids.get()
         });
         let loan = LentVforkLifecycle::for_host_fixture(NonZeroU64::new(id).unwrap(), borrower);
+        VFORK_LENT_CONTROLS.with(|map| {
+            map.borrow_mut()
+                .insert(id, (self.controls.as_ptr(), self.controls.len()));
+        });
         VFORK_VENUE.with(|log| log.borrow_mut().lends.push(borrower));
         Ok((
             loan,
@@ -776,11 +786,21 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         loan: LentVforkLifecycle,
     ) -> Result<(), (NativeProcessError, LentVforkLifecycle)> {
         let mut exchange = loan.return_request();
-        // Match production `LifecycleWindow::clear`: refuse when any control
-        // slot in this lifecycle record still has a live `MemberControlCustody`
-        // reference (`GRAPH_REFERENCE > 0`).
-        let controls_clear = self
-            .controls
+        // Match production `LifecycleWindow::clear`: check the returning
+        // loan's own control slots (or `self.controls` for fixture-seeded
+        // loans) and refuse when any slot still has a live
+        // `MemberControlCustody` reference (`GRAPH_REFERENCE > 0`).
+        let lent_controls = exchange
+            .returned_id()
+            .and_then(|id| VFORK_LENT_CONTROLS.with(|map| map.borrow_mut().remove(&id.get())));
+        let controls = match lent_controls {
+            // SAFETY: the lent control slice lives for `'a`, outliving the
+            // runtime and its live `LentVforkLifecycle` loan (same lifetime as
+            // `NativeLifecycleResources<'a>` returned by `lend_vfork_lifecycle`).
+            Some((ptr, len)) => unsafe { core::slice::from_raw_parts(ptr, len) },
+            None => self.controls,
+        };
+        let controls_clear = controls
             .iter()
             .map(|control| control.reserve_reset_for_reclaim().ok())
             .collect::<Option<Vec<_>>>();
