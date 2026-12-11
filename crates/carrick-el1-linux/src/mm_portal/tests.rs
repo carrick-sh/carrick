@@ -5236,12 +5236,6 @@ fn fork_child_write_preparation_mode(prepare_first: bool, race_drain: bool) {
         {
             type Error = ();
             type Returns = ();
-            fn settle_applied_grants(
-                &mut self,
-                _: &carrick_sched_core::ExcludedEditor<'_>,
-            ) -> Result<(), ()> {
-                Ok(()) // This drain has no pending grant.
-            }
             fn settle_cow_completions(
                 &mut self,
                 excluded: &carrick_sched_core::ExcludedEditor<'_>,

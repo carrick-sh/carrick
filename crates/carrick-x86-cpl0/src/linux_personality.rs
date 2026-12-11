@@ -1569,13 +1569,30 @@ fn serve_selected_window(
                     Ok(carrick_core::mm::frames::try_apply_grant::<
                         carrick_mmu_core::x86::owner_mmu::X86Mmu,
                         _,
-                    >(grant_slot, words, view, target, || {}))
+                    >(
+                        grant_slot,
+                        words,
+                        view,
+                        target,
+                        || {},
+                        // The host publishes an applied grant while this
+                        // CPU still holds the MM's editor (#3153): no
+                        // sibling edit lands between apply and publish.
+                        |_| cross_owner_grant(cpu, fault.address),
+                    ))
                 },
             )
         };
-        // Publish an applied receipt; settle a refused one or withdraw an
-        // unserved window. Either way this CPU's slot is idle again.
-        cross_owner_grant(cpu, fault.address);
+        // An applied receipt crossed under the editor above. Settle a refused
+        // one or withdraw an unserved window; either way this CPU's slot is
+        // idle again.
+        if !matches!(
+            &outcome,
+            Ok(GrantServeOutcome::Completed(receipt))
+                if matches!(receipt.outcome, DescriptorOutcome::Applied(_))
+        ) {
+            cross_owner_grant(cpu, fault.address);
+        }
         let reason = match outcome {
             Ok(GrantServeOutcome::Completed(receipt)) => match receipt.outcome {
                 DescriptorOutcome::Applied(_) => return UserFaultSupply::Served,

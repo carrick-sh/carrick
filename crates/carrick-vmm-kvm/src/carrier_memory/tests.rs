@@ -13,16 +13,6 @@ fn carrier_publication_requires_an_already_applied_guest_edit() {
     test_support::carrier_publication_requires_an_already_applied_guest_edit(real_memory_io);
 }
 #[test]
-fn released_window_map_accepts_only_an_absent_superseding_edit() {
-    carrick_test_support::require_kvm!();
-    test_support::released_window_map_accepts_only_an_absent_superseding_edit(real_memory_io);
-}
-#[test]
-fn released_window_map_accepts_a_sibling_protect_of_its_frame() {
-    carrick_test_support::require_kvm!();
-    test_support::released_window_map_accepts_a_sibling_protect_of_its_frame(real_memory_io);
-}
-#[test]
 fn failed_second_memslot_install_restores_custody_and_reuses_slot_zero() {
     carrick_test_support::require_kvm!();
     test_support::failed_second_memslot_install_restores_custody_and_reuses_slot_zero(
@@ -116,11 +106,6 @@ fn a_released_slot_its_retiring_mm_still_maps_quarantines_the_carrier() {
     );
 }
 #[test]
-fn prepare_settlement_accepts_a_sibling_protect_applied_before_it() {
-    carrick_test_support::require_kvm!();
-    test_support::prepare_settlement_accepts_a_sibling_protect_applied_before_it(real_memory_io);
-}
-#[test]
 fn prepare_settlement_with_its_editor_held_refuses_changed_permissions() {
     carrick_test_support::require_kvm!();
     test_support::prepare_settlement_with_its_editor_held_refuses_changed_permissions(
@@ -131,21 +116,6 @@ fn prepare_settlement_with_its_editor_held_refuses_changed_permissions() {
 fn prepare_settlement_refuses_a_leaf_outside_its_ceiling() {
     carrick_test_support::require_kvm!();
     test_support::prepare_settlement_refuses_a_leaf_outside_its_ceiling(real_memory_io);
-}
-#[test]
-fn prepare_settlement_accepts_a_page_a_sibling_unmapped_before_it() {
-    carrick_test_support::require_kvm!();
-    test_support::prepare_settlement_accepts_a_page_a_sibling_unmapped_before_it(real_memory_io);
-}
-#[test]
-fn prepare_settlement_with_its_editor_held_refuses_a_retired_leaf() {
-    carrick_test_support::require_kvm!();
-    test_support::prepare_settlement_with_its_editor_held_refuses_a_retired_leaf(real_memory_io);
-}
-#[test]
-fn prepare_settlement_refuses_a_page_whose_return_settled_before_it() {
-    carrick_test_support::require_kvm!();
-    test_support::prepare_settlement_refuses_a_page_whose_return_settled_before_it(real_memory_io);
 }
 #[test]
 fn inherited_inventory_edge_survives_protect_advancing_mapping_generation() {
@@ -164,4 +134,10 @@ fn retire_child_keeps_a_shared_file_window_slot_for_the_run() {
 fn forked_shared_file_window_leaf_is_never_an_inventoried_frame() {
     carrick_test_support::require_kvm!();
     test_support::forked_shared_file_window_leaf_is_never_an_inventoried_frame(real_memory_io);
+}
+
+#[test]
+fn window_map_publication_is_exact() {
+    carrick_test_support::require_kvm!();
+    test_support::window_map_publication_is_exact(real_memory_io);
 }

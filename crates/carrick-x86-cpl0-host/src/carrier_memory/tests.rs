@@ -49,18 +49,6 @@ fn carrier_publication_requires_an_already_applied_guest_edit() {
     });
 }
 #[test]
-fn released_window_map_accepts_only_an_absent_superseding_edit() {
-    test_support::released_window_map_accepts_only_an_absent_superseding_edit(|| {
-        test_support::MemoryTestIo::new(TestMemoryIo::default())
-    });
-}
-#[test]
-fn released_window_map_accepts_a_sibling_protect_of_its_frame() {
-    test_support::released_window_map_accepts_a_sibling_protect_of_its_frame(|| {
-        test_support::MemoryTestIo::new(TestMemoryIo::default())
-    });
-}
-#[test]
 fn failed_second_memslot_install_restores_custody_and_reuses_slot_zero() {
     test_support::failed_second_memslot_install_restores_custody_and_reuses_slot_zero(|| {
         test_support::MemoryTestIo::new(TestMemoryIo::default())
@@ -157,12 +145,6 @@ fn a_released_slot_its_retiring_mm_still_maps_quarantines_the_carrier() {
     });
 }
 #[test]
-fn prepare_settlement_accepts_a_sibling_protect_applied_before_it() {
-    test_support::prepare_settlement_accepts_a_sibling_protect_applied_before_it(|| {
-        test_support::MemoryTestIo::new(TestMemoryIo::default())
-    });
-}
-#[test]
 fn prepare_settlement_with_its_editor_held_refuses_changed_permissions() {
     test_support::prepare_settlement_with_its_editor_held_refuses_changed_permissions(|| {
         test_support::MemoryTestIo::new(TestMemoryIo::default())
@@ -171,24 +153,6 @@ fn prepare_settlement_with_its_editor_held_refuses_changed_permissions() {
 #[test]
 fn prepare_settlement_refuses_a_leaf_outside_its_ceiling() {
     test_support::prepare_settlement_refuses_a_leaf_outside_its_ceiling(|| {
-        test_support::MemoryTestIo::new(TestMemoryIo::default())
-    });
-}
-#[test]
-fn prepare_settlement_accepts_a_page_a_sibling_unmapped_before_it() {
-    test_support::prepare_settlement_accepts_a_page_a_sibling_unmapped_before_it(|| {
-        test_support::MemoryTestIo::new(TestMemoryIo::default())
-    });
-}
-#[test]
-fn prepare_settlement_with_its_editor_held_refuses_a_retired_leaf() {
-    test_support::prepare_settlement_with_its_editor_held_refuses_a_retired_leaf(|| {
-        test_support::MemoryTestIo::new(TestMemoryIo::default())
-    });
-}
-#[test]
-fn prepare_settlement_refuses_a_page_whose_return_settled_before_it() {
-    test_support::prepare_settlement_refuses_a_page_whose_return_settled_before_it(|| {
         test_support::MemoryTestIo::new(TestMemoryIo::default())
     });
 }
@@ -690,4 +654,11 @@ fn slot_ids_hand_out_the_lowest_free_id_and_stop_at_the_limit() {
     assert_eq!((top.first(), top.len()), (None, 0));
     top.insert(u32::MAX - 1);
     assert_eq!((top.first(), top.len()), (Some(u32::MAX - 1), 1));
+}
+
+#[test]
+fn window_map_publication_is_exact() {
+    test_support::window_map_publication_is_exact(|| {
+        test_support::MemoryTestIo::new(TestMemoryIo::default())
+    });
 }

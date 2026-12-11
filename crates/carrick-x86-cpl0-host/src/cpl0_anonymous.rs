@@ -19,6 +19,12 @@ use carrick_mmu_core::aarch64::descriptor_txn::{
 use carrick_mmu_core::aarch64::{GuestLeafPublication, SubstrateGpa};
 use carrick_mmu_core::x86::owner_mmu::X86Mmu;
 
+/// Proof that a grant settlement crossing holds its MM's editor: the
+/// crossing CPU's worker is the editor's active holder
+/// (`crossing_custody`). An applied grant publishes only with it (#3153).
+#[derive(Clone, Copy)]
+struct EditorHeldCrossing(());
+
 fn decode_fork_custody(bytes: &[u8]) -> Option<carrick_el1_abi::PortalForkCustody> {
     if bytes.len() != 32 {
         return None;
@@ -2970,12 +2976,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // The guest published the replacement before it crossed, so a
         // sibling may already have re-protected it (#2875).
         self._vm
-            .publish(
-                &txn,
-                publication,
-                crate::carrier_memory::SettlementCustody::EditorReleased,
-                &mut supplied.inventory,
-            )
+            .publish(&txn, publication, &mut supplied.inventory)
             .map_err(|error| fail(error.to_string()))?;
         supplied.inventory.finish()?;
         if !self.cow_pool()?.finish(excluded, &supplied.grant) {
@@ -3117,7 +3118,11 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 .inspect_receipt(pending.window, &pending.txn)
                 .is_some_and(|receipt| matches!(receipt.outcome, DescriptorOutcome::Applied(_)));
             if applied {
-                if !self.settle_backing_grant(pending, reply, None)? {
+                // The ring crosses with an applied receipt while it still
+                // holds the MM's editor (#3153), so the leaves are exactly
+                // the grant's.
+                let held = self.crossing_custody(execution)?;
+                if !self.settle_backing_grant(pending, reply, None, held)? {
                     return Err(fail("owner grant refused"));
                 }
                 return Ok(());
@@ -3144,11 +3149,11 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             };
             match self.settled_pause(release, pending.window.operation.mm)? {
                 Ok((pause, _)) => {
-                    self.settle_backing_grant(pending, reply, Some(pause.proof()))?;
+                    self.settle_backing_grant(pending, reply, Some(pause.proof()), None)?;
                     drop(pause);
                 }
                 Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => {
-                    self.settle_backing_grant(pending, reply, None)?;
+                    self.settle_backing_grant(pending, reply, None, None)?;
                 }
                 Err(_) => return Err(fail("owner grant settlement MM changed")),
             }
@@ -3255,6 +3260,17 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // SAFETY: exact stopped task/MM and retained reply authenticate the complete
         // slot. The ring owns it until this receipt or withdrawal is settled.
         let reply = unsafe { &*pointer.cast::<carrick_el1_abi::PortalGrantSlot>() };
+        // An applied receipt crosses while its ring still holds the MM's
+        // editor (#3153): that editor is this settlement's custody, and no
+        // exclusion of the MM can be taken (or is needed) until it returns.
+        if let Some(held) = self.crossing_custody(execution)? {
+            let pending = self
+                .native_backing_pending
+                .remove(&address)
+                .ok_or_else(|| fail("native fault retained reply absent"))?;
+            self.settle_backing_grant(pending, reply, None, Some(held))?;
+            return Ok(true);
+        }
         let ram = Arc::clone(&self.ram);
         let zone = retained_cow_zone(&ram)?;
         let wake = HostCowWake::new(&ram, self._vm.clone_vm())?;
@@ -3286,74 +3302,38 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .native_backing_pending
             .remove(&address)
             .ok_or_else(|| fail("native fault retained reply absent"))?;
-        self.settle_backing_grant(pending, reply, Some(pause.proof()))?;
+        self.settle_backing_grant(pending, reply, Some(pause.proof()), None)?;
         drop(pause);
         wake.finish()?;
         Ok(true)
     }
 
-    /// Settle every backing grant of the excluded MM that its
-    /// ring already applied (#3153), before this exclusion settles the MM's
-    /// owed returns
-    /// ([`carrick_hal::return_settlement::ExclusionSettlement::settle_applied_grants`]).
-    ///
-    /// The ring applies a grant under the MM's editor, releases the editor,
-    /// and only then crosses with the receipt. In that gap a sibling thread
-    /// may `munmap` pages of the grant's window; its retired leaves are an
-    /// owed return, and any CPU's next exclusion would clear them and drop
-    /// their alias edges before the grant recorded its own. The grant's
-    /// settlement would then find leaves it never stored (cleared, or a
-    /// later grant's) and quarantine the carrier, and its late alias would
-    /// name a span no descriptor holds. Settling the grant first keeps the
-    /// carrier's alias book in the ring's edit order.
-    ///
-    /// The editor is excluded and the ring completes its receipt before it
-    /// releases the editor, so a pending grant with no applied receipt has
-    /// stored no leaf: it stays pending for its own crossing.
-    ///
-    /// This settles the CPU-lane grants (`anonymous_pending`). A
-    /// native-service grant (`native_backing_pending`) still settles only at
-    /// its own crossing; ordering it here is #3885, which lands with its own
-    /// witness.
-    pub(super) fn settle_applied_backing_for_excluded(
-        &mut self,
-        excluded: &carrick_el1_abi::ExcludedEditor<'_>,
-    ) -> Result<(), TrapError> {
-        use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome;
-        let applied = |reply: &carrick_el1_abi::PortalGrantSlot, pending: &PendingPrepare| {
-            pending.window.operation.mm.raw() == excluded.key()
-                && reply
-                    .inspect_receipt(pending.window, &pending.txn)
-                    .is_some_and(|receipt| matches!(receipt.outcome, DescriptorOutcome::Applied(_)))
-        };
-        for index in 0..self.anonymous_pending.len() {
-            let Some(pending) = &self.anonymous_pending[index] else {
-                continue;
-            };
-            let reply = self
-                .grant_portal()?
-                .grant(index)
-                .ok_or_else(|| fail("owner grant slot"))?
-                as *const carrick_el1_abi::PortalGrantSlot;
-            // SAFETY: the carrier retains this initialized physical reply.
-            let reply = unsafe { &*reply };
-            if !applied(reply, pending) {
-                continue;
-            }
-            let Some(pending) = self.anonymous_pending[index].take() else {
-                continue;
-            };
-            if !self.settle_backing_grant(pending, reply, Some(excluded))? {
-                return Err(fail("owner grant refused"));
-            }
-        }
-        Ok(())
+    /// Whether a grant settlement crossing from `execution`'s CPU holds the
+    /// execution MM's editor: `Some` exactly when that CPU's worker is the
+    /// editor's active holder now. The ring crosses with an applied receipt
+    /// only from inside its editor
+    /// (`carrick_core::mm::frames::try_apply_grant`'s `settle_held`, #3153).
+    fn crossing_custody(
+        &self,
+        execution: GrantExecution,
+    ) -> Result<Option<EditorHeldCrossing>, TrapError> {
+        use carrick_sched_core::spaces::EditorHolder;
+        let spaces = &retained_cow_zone(&self.ram)?.spaces;
+        let holder = EditorHolder::from_worker(execution.cpu.raw())
+            .ok_or_else(|| fail("grant settlement CPU holder"))?;
+        let held = spaces
+            .find(execution.context.mm.raw().get())
+            .and_then(|index| spaces.active_editor(index))
+            == Some(holder);
+        Ok(held.then_some(EditorHeldCrossing(())))
     }
+
     fn settle_backing_grant(
         &mut self,
         mut pending: PendingPrepare,
         reply: &carrick_el1_abi::PortalGrantSlot,
         exclusion: Option<&carrick_el1_abi::ExcludedEditor<'_>>,
+        held: Option<EditorHeldCrossing>,
     ) -> Result<bool, TrapError> {
         use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome;
         let (receipt, trace) = reply
@@ -3420,22 +3400,27 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 };
                 fail(format!("owner grant refused: {:?}; cpu={} mm={} root={:#x} window_va={:#x} window_len={:#x} offered_tables={} receipt_tables_linked={linked:?}", receipt.outcome, pending.execution.cpu.raw(), pending.execution.context.mm.raw(), pending.execution.context.root.address().raw(), pending.window.range.start(), pending.window.range.len(), pending.txn.tables.len()))
             })?;
-        // The ring released the editor before this settlement crossed: the
-        // publish and the private witness judge the leaves by that one custody.
-        let custody = crate::carrier_memory::SettlementCustody::EditorReleased;
+        // The ring publishes an applied grant while it holds the MM's editor
+        // (#3153): the publish and the private witness read exactly the
+        // leaves it stored, so their checks stay exact. An applied receipt
+        // settled after its editor's release breaks that order.
+        if held.is_none() {
+            return Err(fail(
+                "applied owner grant settled after its editor's release",
+            ));
+        }
         X86Mmu::project_grant(
             pending.txn.root.raw(),
             &pending.txn,
             |native| match &mut pending.backing {
                 GrantBacking::Private { inventory, .. } => {
-                    self._vm
-                        .publish(native, publication, custody, &mut **inventory)
+                    self._vm.publish(native, publication, &mut **inventory)
                 }
                 GrantBacking::Window
                 | GrantBacking::InheritedPrepared
                 | GrantBacking::Reclaimed { .. } => {
                     self._vm
-                        .publish(native, publication, custody, &mut RetainedInventory)
+                        .publish(native, publication, &mut RetainedInventory)
                 }
             },
         )
@@ -3462,7 +3447,6 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     window: pending.window,
                     txn: &pending.txn,
                     publication,
-                    custody,
                     peer: pending.peer.close(&self.actual_run),
                 },
             )?;

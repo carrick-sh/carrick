@@ -259,28 +259,11 @@ impl carrick_hal::FrameCowAuthority for SettledRow {
 /// settlement calls it.
 fn witness_owner_grant(
     fork_arms: bool,
-    custody: crate::carrier_memory::SettlementCustody,
-) -> (Result<(), carrick_hal::TrapError>, PrivateAnonymousWitness) {
-    use crate::carrier_memory::test_support::SiblingEdit;
-    witness_owner_grant_after(
-        if fork_arms {
-            SiblingEdit::ForkArms
-        } else {
-            SiblingEdit::None
-        },
-        custody,
-    )
-}
-
-/// [`witness_owner_grant`] for any sibling edit before the settlement.
-fn witness_owner_grant_after(
-    edit: crate::carrier_memory::test_support::SiblingEdit,
-    custody: crate::carrier_memory::SettlementCustody,
 ) -> (Result<(), carrick_hal::TrapError>, PrivateAnonymousWitness) {
     use crate::carrier_memory::test_support;
-    let settled = test_support::owner_grant_settled_after(
+    let settled = test_support::owner_grant_settled_after_a_fork(
         || test_support::MemoryTestIo::new(test_support::TestMemoryIo::default()),
-        edit,
+        fork_arms,
     );
     let mm = settled.context.mm.raw();
     let window = carrick_el1_abi::PortalGrantWindow {
@@ -313,7 +296,6 @@ fn witness_owner_grant_after(
         window,
         txn: &settled.wire,
         publication: settled.publication,
-        custody,
         peer: PeerActivity(true),
     });
     (recorded, witness)
@@ -323,72 +305,19 @@ fn witness_owner_grant_after(
 /// settled leaves are authenticated.
 #[test]
 fn an_owner_grant_settled_with_no_fork_is_witnessed() {
-    let (recorded, witness) = witness_owner_grant(
-        false,
-        crate::carrier_memory::SettlementCustody::EditorReleased,
-    );
+    let (recorded, witness) = witness_owner_grant(false);
     recorded.unwrap();
     assert_eq!(witness.private_pages(), 2);
-}
-
-/// #3153: a sibling thread's vfork (served as a copy-on-write fork) arms
-/// a reader's freshly granted leaves after the ring released the editor
-/// and before the host settles the grant. `CarrierMemory::publish`
-/// accepts those leaves (#3151); the witness killed the carrier on them
-/// ("private witness terminal/backing mismatch", exit 125, 3/40 under
-/// load), though they keep the grant's frame and identity.
-#[test]
-fn an_owner_grant_a_fork_armed_before_settlement_is_witnessed() {
-    let (recorded, witness) = witness_owner_grant(
-        true,
-        crate::carrier_memory::SettlementCustody::EditorReleased,
-    );
-    recorded.unwrap();
-    assert_eq!(witness.private_pages(), 2);
-    assert_eq!(witness.cross_mm_private_aliases(), 0);
 }
 
 /// With the editor held through settlement no fork could have armed the
 /// leaves, so an armed leaf is still a broken guest.
 #[test]
 fn an_armed_leaf_under_a_held_editor_is_still_a_mismatch() {
-    let (recorded, witness) =
-        witness_owner_grant(true, crate::carrier_memory::SettlementCustody::EditorHeld);
+    let (recorded, witness) = witness_owner_grant(true);
     let error = recorded.unwrap_err();
     assert!(
         format!("{error:?}").contains("private witness terminal/backing mismatch"),
-        "{error:?}"
-    );
-    assert_eq!(witness.private_pages(), 0);
-}
-
-/// #3153: a sibling thread's `munmap` retires one of a first touch's
-/// freshly granted pages after the ring released the editor and before the
-/// host settles the grant. The retired leaf keeps the grant's frame and
-/// identity for its owed return; the witness killed the carrier on it
-/// ("private witness terminal/backing mismatch", exit 125).
-#[test]
-fn an_owner_grant_a_sibling_unmapped_before_settlement_is_witnessed() {
-    let (recorded, witness) = witness_owner_grant_after(
-        crate::carrier_memory::test_support::SiblingEdit::Unmaps,
-        crate::carrier_memory::SettlementCustody::EditorReleased,
-    );
-    recorded.unwrap();
-    assert_eq!(witness.private_pages(), 2);
-    assert_eq!(witness.cross_mm_private_aliases(), 0);
-}
-
-/// With the editor held through settlement no sibling could have unmapped
-/// the page, so a retired leaf is still a broken guest.
-#[test]
-fn a_retired_leaf_under_a_held_editor_is_still_a_mismatch() {
-    let (recorded, witness) = witness_owner_grant_after(
-        crate::carrier_memory::test_support::SiblingEdit::Unmaps,
-        crate::carrier_memory::SettlementCustody::EditorHeld,
-    );
-    let error = recorded.unwrap_err();
-    assert!(
-        format!("{error:?}").contains("private witness terminal/backing mismatch: va=0x5000 "),
         "{error:?}"
     );
     assert_eq!(witness.private_pages(), 0);

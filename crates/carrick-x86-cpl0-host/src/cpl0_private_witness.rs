@@ -12,9 +12,6 @@ pub(crate) struct SettledPrivateGrant<'a, M: crate::carrier_memory::CarrierMemor
     pub window: carrick_el1_abi::PortalGrantWindow,
     pub txn: &'a carrick_mmu_core::aarch64::descriptor_txn::DescriptorTxn,
     pub publication: carrick_el1_abi::GuestMmuPublication,
-    /// Who could edit the leaves between the guest edit and this
-    /// settlement: the same custody `CarrierMemory::publish` judged them by.
-    pub custody: crate::carrier_memory::SettlementCustody,
     pub peer: PeerActivity,
 }
 /// Whether the peer CPU executed guest code while one grant was in flight.
@@ -74,11 +71,10 @@ impl PrivateAnonymousWitness {
         &mut self,
         grant: SettledPrivateGrant<'_, M>,
     ) -> Result<(), carrick_hal::TrapError> {
-        use crate::carrier_memory::SettlementCustody;
         use carrick_guest_arch::{FrameGpa, UserVa};
         use carrick_mmu_core::x86::descriptor_txn::{
-            ADDRESS, COW, DescriptorOp, PAGE, PREPARED, PRESENT, PRIVATE, RETIRED, WRITE,
-            private_leaf_state, read_terminal_descriptor,
+            ADDRESS, COW, DescriptorOp, PAGE, PREPARED, PRESENT, PRIVATE, RETIRED,
+            read_terminal_descriptor,
         };
         let fail = |message: &str| carrick_hal::TrapError::Hypervisor(message.to_owned());
         let mm = grant.context.mm.raw();
@@ -148,32 +144,13 @@ impl PrivateAnonymousWitness {
                     let (entry, size) =
                         read_terminal_descriptor(&grant.memory.words(), txn.root, UserVa::new(va))
                             .map_err(|_| fail("private witness terminal unavailable"))?;
-                    // A COW-armed leaf is still this grant's settled page when
-                    // the ring released the editor before this settlement: a
-                    // sibling's fork (a vfork is served as one) may have armed
-                    // it in between (#3153), as `CarrierMemory::publish`
-                    // accepts (#3151). It keeps this frame and identity
-                    // (checked below) and has no hardware write. With the
-                    // editor held nobody could have armed it.
-                    let armed = match grant.custody {
-                        SettlementCustody::EditorReleased => entry & COW != 0 && entry & WRITE == 0,
-                        SettlementCustody::EditorHeld => false,
-                    };
-                    // Likewise a sibling's `munmap` may have retired it
-                    // (#3153): the leaf keeps this frame and identity until
-                    // its owed return settles, after this grant.
-                    let retired = match grant.custody {
-                        SettlementCustody::EditorReleased => {
-                            private_leaf_state(entry)
-                                == carrick_guest_arch::El1PrivateLeafState::Retired
-                        }
-                        SettlementCustody::EditorHeld => false,
-                    };
+                    // The grant settles while its ring holds the MM's
+                    // editor (#3153): no sibling fork can have armed it.
                     if size != PAGE
                         || entry & PRIVATE == 0
-                        || (entry & (PRESENT | PREPARED) == 0) != retired
-                        || (entry & RETIRED != 0) != retired
-                        || (entry & COW != 0 && !armed)
+                        || entry & (PRESENT | PREPARED) == 0
+                        || entry & RETIRED != 0
+                        || entry & COW != 0
                         || entry & ADDRESS != pa
                         || grant
                             .memory
@@ -181,11 +158,7 @@ impl PrivateAnonymousWitness {
                             .map_err(|_| fail("private witness frame unavailable"))?
                             != backing
                     {
-                        return Err(fail(&format!(
-                            "private witness terminal/backing mismatch: va={va:#x} \
-                             entry={entry:#x} expected_pa={pa:#x} span={:#x}+{:#x}",
-                            span.va, span.len
-                        )));
+                        return Err(fail("private witness terminal/backing mismatch"));
                     }
                     leaves.push((va, pa, backing.frame_id.get()));
                 }

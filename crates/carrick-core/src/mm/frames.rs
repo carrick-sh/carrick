@@ -977,6 +977,7 @@ pub unsafe fn serve_grant_with_allocator<
                     residency,
                     target,
                     &mut invalidate,
+                    |_| {},
                 ))
             },
         )
@@ -1082,14 +1083,29 @@ fn note_grant_after_injected_refusal(
 /// Attempt one grant application under `target`'s MM editor. On residency
 /// capacity exhaustion, releases both the descriptor claim (`SUBMITTED`) and
 /// the MM editor without publishing a terminal refusal receipt.
+///
+/// `settle_held` runs once, for an applied receipt only, after the receipt is
+/// published in `slot` and **before** the MM's editor is released (#3153).
+/// The editor orders every edit of the MM's ranges, so a venue that settles
+/// the grant's host publication there reads exactly the leaves this grant
+/// stored: no sibling `mprotect` or `munmap` can edit them in between.
 pub fn try_apply_grant<B: OwnerGrantMmu, W: LiveDescriptorWords + ?Sized>(
     slot: &carrick_core_abi::PortalGrantSlot,
     words: &W,
     residency: &FrameGrantResidencyTable<impl FrameGrantResidencyAccess>,
     target: GrantTarget<'_, impl Copy + Send + Sync + zerocopy::FromZeros>,
     invalidate: impl FnOnce(),
+    settle_held: impl FnOnce(&carrick_mmu_core::aarch64::descriptor_txn::DescriptorReceipt),
 ) -> GrantApplyOutcome {
-    apply_grant_inner::<B, _>(slot, words, residency, target, invalidate, true)
+    apply_grant_inner::<B, _>(
+        slot,
+        words,
+        residency,
+        target,
+        invalidate,
+        settle_held,
+        true,
+    )
 }
 
 pub fn apply_grant<B: OwnerGrantMmu, W: LiveDescriptorWords + ?Sized>(
@@ -1099,7 +1115,7 @@ pub fn apply_grant<B: OwnerGrantMmu, W: LiveDescriptorWords + ?Sized>(
     target: GrantTarget<'_, impl Copy + Send + Sync + zerocopy::FromZeros>,
     invalidate: impl FnOnce(),
 ) -> Option<carrick_mmu_core::aarch64::descriptor_txn::DescriptorReceipt> {
-    match apply_grant_inner::<B, _>(slot, words, residency, target, invalidate, false) {
+    match apply_grant_inner::<B, _>(slot, words, residency, target, invalidate, |_| {}, false) {
         GrantApplyOutcome::Completed(receipt) => Some(receipt),
         GrantApplyOutcome::Empty | GrantApplyOutcome::ResidencyCapacity { .. } => None,
     }
@@ -1112,6 +1128,7 @@ fn apply_grant_inner<B: OwnerGrantMmu, W: LiveDescriptorWords + ?Sized>(
     residency: &FrameGrantResidencyTable<impl FrameGrantResidencyAccess>,
     target: GrantTarget<'_, impl Copy + Send + Sync + zerocopy::FromZeros>,
     invalidate: impl FnOnce(),
+    settle_held: impl FnOnce(&carrick_mmu_core::aarch64::descriptor_txn::DescriptorReceipt),
     release_on_capacity: bool,
 ) -> GrantApplyOutcome {
     use carrick_mmu_core::aarch64::descriptor_txn::{
@@ -1372,6 +1389,11 @@ fn apply_grant_inner<B: OwnerGrantMmu, W: LiveDescriptorWords + ?Sized>(
                 invalidate,
                 trace_requested.then(|| trace.get()),
             );
+            if matches!(receipt.outcome, DescriptorOutcome::Applied(_)) {
+                // Publish while the editor still orders this range: release
+                // follows the host's settlement, never precedes it (#3153).
+                settle_held(&receipt);
+            }
             drop(editor);
             GrantApplyOutcome::Completed(receipt)
         }
@@ -1666,9 +1688,16 @@ mod owed_window_publication_tests {
         assert!(slot.submit(window, &txn));
         let before = words.snapshot();
         let target = grant_target(portal, &window, 0).unwrap();
-        let GrantApplyOutcome::Completed(refused) =
-            try_apply_grant::<B, _>(&slot, words, residency, target, || {})
-        else {
+        // A refused receipt is not settled under the editor (#3153): only an
+        // applied one has leaves a host publication reads.
+        let GrantApplyOutcome::Completed(refused) = try_apply_grant::<B, _>(
+            &slot,
+            words,
+            residency,
+            target,
+            || {},
+            |receipt| panic!("a refused grant settles after its editor's release: {receipt:?}"),
+        ) else {
             panic!("stale grant must complete with a refusal");
         };
         assert_eq!(
@@ -1684,12 +1713,39 @@ mod owed_window_publication_tests {
         }
         assert!(slot.submit(window, &txn));
         let target = grant_target(portal, &window, 0).unwrap();
-        let GrantApplyOutcome::Completed(applied) =
-            try_apply_grant::<B, _>(&slot, words, residency, target, || {})
-        else {
+        let space = portal.spaces.find(mm.raw()).unwrap();
+        let holder = carrick_sched_core::EditorHolder::from_worker(0).unwrap();
+        let mut settled_held = None;
+        let GrantApplyOutcome::Completed(applied) = try_apply_grant::<B, _>(
+            &slot,
+            words,
+            residency,
+            target,
+            || {},
+            |receipt| {
+                // The applied receipt is already in the slot for the host
+                // to settle, and this worker still holds the MM's editor:
+                // no sibling edit can land before the publication (#3153).
+                settled_held = Some((
+                    *receipt,
+                    slot.inspect_receipt(window, &txn),
+                    portal.spaces.active_editor(space),
+                ));
+            },
+        ) else {
             panic!("settled grant must complete");
         };
         assert!(matches!(applied.outcome, DescriptorOutcome::Applied(_)));
+        assert_eq!(
+            settled_held,
+            Some((applied, Some(applied), Some(holder))),
+            "an applied grant settles once, published and inside its editor"
+        );
+        assert_eq!(
+            portal.spaces.active_editor(space),
+            None,
+            "the editor is released after the settlement"
+        );
         assert_ne!(words.snapshot(), before);
         assert_eq!(slot.take_receipt(window, &txn), Some(applied));
         assert_eq!(
@@ -1706,6 +1762,14 @@ mod owed_window_publication_tests {
             .raw(),
             IPA
         );
+    }
+
+    /// #3153: `try_apply_grant` hands an applied receipt to `settle_held`
+    /// while the MM's editor is still held, and a refused one never: the
+    /// one neutral order every venue's ring publishes in.
+    #[test]
+    fn an_applied_grant_settles_inside_its_editor_on_both_isas() {
+        owed_window_publication_is_refused_on_both_isas();
     }
 
     #[test]
