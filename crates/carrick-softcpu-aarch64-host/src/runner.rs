@@ -313,8 +313,9 @@ pub struct SoftZone {
 pub enum SoftZoneExit {
     /// The root's own: a syscall, fault or kick of its thread.
     Root,
-    /// EL1's idle exit, with the root parked in the zone.
-    IdleWithRootParked,
+    /// EL1's idle exit, with the loaded thread parked in the zone on its
+    /// record `own`: the exit carries no call of the thread's.
+    Parked { own: carrick_el1_abi::RecordId },
 }
 
 /// The soft mechanics of the stopped-slot publication: its vCPU's own SGI
@@ -480,8 +481,8 @@ impl SoftZone {
             } => (SoftZoneExit::Root, self.mm.raw()),
             ZoneExitSettlement::Held {
                 current: None,
-                own: Some(_),
-            } => (SoftZoneExit::IdleWithRootParked, 0),
+                own: Some(own),
+            } => (SoftZoneExit::Parked { own }, 0),
             other => {
                 return Err(format!(
                     "the soft root's slot settled into a state its single executor cannot own: {other:?}"
@@ -510,12 +511,17 @@ impl SoftZone {
         X: SpawnExecutor + Send + 'static,
         X::Error: core::fmt::Debug,
     {
-        settle_pending_host_work_for(SOFT_ZONE_SLOT.index(), dispatcher);
+        self.settle_idle_host_work(dispatcher);
         let frame = carrick_el1_abi::prepare_idle_frame(SOFT_ZONE_SLOT.index())
             .ok_or("the soft idle entry has no EL1 region")?;
         engine
             .enter_idle_entry(frame)
             .map_err(|e| format!("return the soft vCPU to the idle entry: {e}"))
+    }
+
+    /// Settle the host work EL1 left its idle loop for on the zone's slot.
+    pub fn settle_idle_host_work(&self, dispatcher: &SyscallDispatcher) {
+        settle_pending_host_work_for(SOFT_ZONE_SLOT.index(), dispatcher);
     }
 
     /// Wait in EL1's idle loop on the zone's slot while the executor holds
@@ -568,6 +574,36 @@ impl SoftZone {
                 "the soft idle slot settled into {other:?} with space {installed:#x} installed"
             )),
         }
+    }
+
+    /// Settle the loaded `thread`, which EL1 parked on its record `own`,
+    /// into a host zone wait: the record stops being slot 0's home, so the
+    /// slot is free for another thread's load, and a deadline the slot's
+    /// timer kept for the park is the host's to keep (`until` converts the
+    /// virtual count to what is left of it). Returns the record, the park's
+    /// sequence and its remaining time (`None`: untimed).
+    pub fn settle_parked(
+        &self,
+        thread: &carrick_kernel::kernel::Thread,
+        own: carrick_el1_abi::RecordId,
+        until: impl FnOnce(u64) -> Option<std::time::Duration>,
+    ) -> Result<(carrick_el1_abi::RecordRef, u32, Option<std::time::Duration>), String> {
+        let Some(zone) = carrick_kernel::el1_zone::zone() else {
+            return Err("the soft carrier's zone turned off under a parked thread".to_owned());
+        };
+        let affinity = thread.affinity().words()[0];
+        let (seq, timeout) = match zone.unhome(SOFT_ZONE_SLOT, own, affinity) {
+            Some((seq, deadline)) => (
+                seq,
+                Some(until(deadline).ok_or_else(|| {
+                    format!(
+                        "the parked thread's deadline {deadline:#x} is outside the soft counter"
+                    )
+                })?),
+            ),
+            None => (0, None),
+        };
+        Ok((zone.record_ref(own), seq, timeout))
     }
 
     /// Close the zone in order: the root's address space retires, its
@@ -2246,7 +2282,7 @@ where
         X::Error: core::fmt::Debug,
     {
         let SoftStopped { next, exit } = stopped;
-        if exit == SoftZoneExit::IdleWithRootParked {
+        if matches!(exit, SoftZoneExit::Parked { .. }) {
             if !matches!(next, Ok(None)) {
                 return Err(format!(
                     "EL1's idle exit with the root parked surfaced as {next:?}"

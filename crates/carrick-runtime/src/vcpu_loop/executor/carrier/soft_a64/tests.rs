@@ -144,7 +144,14 @@ fn bound_on(pid: i32, mut engine: SoftAarch64Engine) -> Bound {
                 .expect("transitional executor"),
         )
         .expect("claim the running lease");
-    let binding = Arc::new(SoftA64TaskBinding::new(&context, &state).expect("bind the task"));
+    let binding = Arc::new(
+        SoftA64TaskBinding::new(
+            &context,
+            &state,
+            Arc::new(carrick_thread::thread::FutexTable::new()),
+        )
+        .expect("bind the task"),
+    );
     let seat = SoftA64SeatFactory::new(engine)
         .claim(0)
         .expect("claim slot 0");
@@ -275,7 +282,12 @@ fn soft_a64_binding_refuses_a_stale_generation_and_leaves_the_seat_empty() {
         ..state.clone()
     };
     assert!(
-        SoftA64TaskBinding::new(&context, &stale).is_err(),
+        SoftA64TaskBinding::new(
+            &context,
+            &stale,
+            Arc::new(carrick_thread::thread::FutexTable::new())
+        )
+        .is_err(),
         "a binding over a stale ASID generation was issued"
     );
     seat.engine_mut()
@@ -617,7 +629,13 @@ fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelConte
             #[cfg(feature = "carrier-pool-test-control")]
             injected_death: None,
         },
-        |state, _generation| SoftA64TaskBinding::new(&context, state),
+        |state, _generation| {
+            SoftA64TaskBinding::new(
+                &context,
+                state,
+                Arc::new(carrick_thread::thread::FutexTable::new()),
+            )
+        },
         |_| {
             Ok((
                 SharedForwardHost::new(Arc::clone(&dispatcher)),
