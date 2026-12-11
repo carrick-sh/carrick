@@ -1677,6 +1677,15 @@ mod tests {
         assert_eq!(slot.publish_register_resume_if_outstanding(), Ok(true));
         assert_eq!(slot.pending_normal_return(), Ok(None));
     }
+
+    #[test]
+    fn needs_clock_entry_latch_matches_only_clock_gettime_svc() {
+        assert!(needs_clock_entry_latch(113, (0x15 << 26) | (1 << 25)));
+        for nr in [80, 172, 178, 114] {
+            assert!(!needs_clock_entry_latch(nr, 0x15 << 26));
+        }
+        assert!(!needs_clock_entry_latch(113, 0x24 << 26));
+    }
 }
 
 #[cfg(test)]

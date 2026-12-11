@@ -3981,13 +3981,19 @@ mod clock_kick_policy_tests {
     #[test]
     fn only_raw_clock_svc_latches_before_handler_entry() {
         let _global_state_guard = crate::trap::foreign_mm_tests::global_state_test_lock();
-        assert!(super::needs_clock_entry_latch(
+        assert!(carrick_aarch64::mailbox::needs_clock_entry_latch(
             113,
             (0x15 << 26) | (1 << 25)
         ));
         for nr in [80, 172, 178, 114] {
-            assert!(!super::needs_clock_entry_latch(nr, 0x15 << 26));
+            assert!(!carrick_aarch64::mailbox::needs_clock_entry_latch(
+                nr,
+                0x15 << 26
+            ));
         }
-        assert!(!super::needs_clock_entry_latch(113, 0x24 << 26));
+        assert!(!carrick_aarch64::mailbox::needs_clock_entry_latch(
+            113,
+            0x24 << 26
+        ));
     }
 }
