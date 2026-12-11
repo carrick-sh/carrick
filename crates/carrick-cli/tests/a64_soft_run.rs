@@ -275,6 +275,7 @@ fn soft_run_bounded(
     let dir = tempfile::tempdir().unwrap();
     let summary = dir.path().join("summary.json");
     let (stdout, stderr) = (dir.path().join("stdout"), dir.path().join("stderr"));
+    let stall_report = dir.path().join("stall");
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"))
         .args(["debug", "soft-run", "--rootfs"])
         .arg(rootfs)
@@ -283,6 +284,7 @@ fn soft_run_bounded(
         .arg("--summary-out")
         .arg(&summary)
         .args(["--", command])
+        .env("CARRICK_SOFT_RUN_STALL_REPORT", &stall_report)
         .stdin(std::process::Stdio::null())
         .stdout(std::fs::File::create(&stdout).unwrap())
         .stderr(std::fs::File::create(&stderr).unwrap())
@@ -313,11 +315,13 @@ fn soft_run_bounded(
             (
                 None,
                 Some(format!(
-                    "still running after {bound:?}; SIGTERM {}; host threads:\n{threads}",
+                    "still running after {bound:?}; SIGTERM {}; host threads:\n{threads}carrier:\n{}",
                     match ended {
                         Some(status) => format!("ended it ({status})"),
                         None => "did not end it (killed)".to_owned(),
-                    }
+                    },
+                    std::fs::read_to_string(&stall_report)
+                        .unwrap_or_else(|error| format!("  no stall report ({error})\n")),
                 )),
             )
         }
