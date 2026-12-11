@@ -1101,6 +1101,28 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
         let editor_wait = owner
             .observe_wait(handle, carrick_el1_abi::PortalWaitCause::Editor)?
             .ok_or(MmError::Stale)?;
+        // Hand the receipt (or the withdrawal of an unapplied reply) to host
+        // custody. Host settlement authenticates the exact task, MM,
+        // generation and reply allocation.
+        let settle = || -> Option<Result<(), ()>> {
+            let owner = unsafe {
+                // SAFETY: a candidate copied from the retained reply.
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                    window.operation.carrier,
+                    window.operation.mm,
+                    window.operation.incarnation,
+                )
+            };
+            let address = KernelVa::new(core::ptr::from_ref(reply).addr() as u64);
+            let mut settlement = carrick_el1_abi::NativeDescriptorSettlement::EMPTY;
+            settlement.initialize(owner, window.operation.sequence, address)?;
+            unsafe {
+                core::arch::asm!("out dx, eax", in("dx") FORK_STOCK_PORT,
+                    in("rax") &raw mut settlement, options(nostack));
+            }
+            settlement.take(owner, window.operation.sequence, address)
+        };
+        let mut settled_held = None;
         let applied = if disposition == FaultReplyDisposition::Cancel {
             None
         } else {
@@ -1126,14 +1148,27 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             } else {
                 // SAFETY: `residency` and `GLOBAL_ALLOCATOR` share CPL0's guest venue.
                 unsafe {
-                    carrick_core::mm::frames::serve_grant_with_allocator(
+                    carrick_core::mm::frames::serve_grant_with_venue(
                         &owner,
                         reply,
-                        &words,
                         residency,
                         &carrick_el1::alloc::GLOBAL_ALLOCATOR,
                         self.worker(),
-                        || {},
+                        |target, view| {
+                            Ok(carrick_core::mm::frames::try_apply_grant::<
+                                carrick_mmu_core::x86::owner_mmu::X86Mmu,
+                                _,
+                            >(
+                                reply,
+                                &words,
+                                view,
+                                target,
+                                || {},
+                                // The host publishes an applied grant while
+                                // this CPU still holds the MM's editor (#3153).
+                                |_| settled_held = Some(settle()),
+                            ))
+                        },
                     )
                 }
             };
@@ -1163,27 +1198,14 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
                 Err(_) => Some(false),
             }
         };
-        // All MM guards and descriptor traversal frames have unwound before
-        // returning the receipt (or withdrawing an unapplied reply) to custody.
-        let owner = unsafe {
-            // SAFETY: a candidate copied from the retained reply; host settlement
-            // authenticates the exact task, MM, generation and reply allocation.
-            carrick_el1_abi::El1MmHandle::from_admitted_owner(
-                window.operation.carrier,
-                window.operation.mm,
-                window.operation.incarnation,
-            )
+        // An applied receipt settled under the editor above; anything else
+        // crosses now, with every MM guard and descriptor traversal frame
+        // unwound.
+        let settled = match settled_held {
+            Some(settled) => settled,
+            None => settle(),
         };
-        let address = KernelVa::new(core::ptr::from_ref(reply).addr() as u64);
-        let mut settlement = carrick_el1_abi::NativeDescriptorSettlement::EMPTY;
-        settlement
-            .initialize(owner, window.operation.sequence, address)
-            .ok_or(MmError::Stale)?;
-        unsafe {
-            core::arch::asm!("out dx, eax", in("dx") FORK_STOCK_PORT,
-                in("rax") &raw mut settlement, options(nostack));
-        }
-        match settlement.take(owner, window.operation.sequence, address) {
+        match settled {
             Some(Ok(())) => {}
             Some(Err(())) => return Err(MmError::Wait(editor_wait)),
             None => return Err(MmError::Stale),

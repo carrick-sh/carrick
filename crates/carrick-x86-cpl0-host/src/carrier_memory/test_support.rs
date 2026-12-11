@@ -174,11 +174,7 @@ pub fn carrier_publication_requires_an_already_applied_guest_edit(_make: fn() ->
         live_stores: 4,
         tables_linked: 3,
     };
-    assert!(
-        memory
-            .publish(&txn, forged, SettlementCustody::EditorHeld, &mut inventory)
-            .is_err()
-    );
+    assert!(memory.publish(&txn, forged, &mut inventory).is_err());
     assert!(memory.is_quarantined());
     assert_eq!(memory.words().load(0x1000).unwrap(), 0);
 }
@@ -292,16 +288,7 @@ pub fn inventory_failure_before_guest_edit_rolls_back_and_after_edit_quarantines
                 &mut InlineJournal::new(),
             );
             let publication = GuestMmuPublication::from_x86_receipt(&txn, &receipt).unwrap();
-            assert!(
-                memory
-                    .publish(
-                        &txn,
-                        publication,
-                        SettlementCustody::EditorHeld,
-                        &mut inventory
-                    )
-                    .is_err()
-            );
+            assert!(memory.publish(&txn, publication, &mut inventory).is_err());
             assert!(memory.is_quarantined());
             assert!(inventory.live);
             assert_eq!(memory.slot_count(), 2);
@@ -642,14 +629,7 @@ pub fn inherited_inventory_edges_authorize_only_selected_child_pages(_make: fn()
         );
         let publication = GuestMmuPublication::from_x86_receipt(&txn, &receipt).unwrap();
         if index == 0 {
-            memory
-                .publish(
-                    &txn,
-                    publication,
-                    SettlementCustody::EditorHeld,
-                    &mut inventory,
-                )
-                .unwrap();
+            memory.publish(&txn, publication, &mut inventory).unwrap();
         }
     }
     let selection = carrick_el1_abi::PortalForkCustody::Frame {
@@ -1659,12 +1639,7 @@ pub fn inherited_inventory_edge_survives_protect_advancing_mapping_generation(
     );
     let publication = GuestMmuPublication::from_x86_receipt(&map_txn, &receipt).unwrap();
     memory
-        .publish(
-            &map_txn,
-            publication,
-            SettlementCustody::EditorHeld,
-            &mut inventory,
-        )
+        .publish(&map_txn, publication, &mut inventory)
         .unwrap();
 
     // 2. Protect the page in parent (e.g. mprotect to read-only), advancing mapping generation to 2.
@@ -1718,12 +1693,7 @@ pub fn inherited_inventory_edge_survives_protect_advancing_mapping_generation(
     );
     let publication = GuestMmuPublication::from_x86_receipt(&protect_txn, &receipt).unwrap();
     memory
-        .publish(
-            &protect_txn,
-            publication,
-            SettlementCustody::EditorHeld,
-            &mut inventory,
-        )
+        .publish(&protect_txn, publication, &mut inventory)
         .unwrap();
 
     // 3. Fork: select inherited frames from parent.
@@ -1822,145 +1792,19 @@ fn window_backing(base: u64, tag: u64) -> (std::fs::File, PreparedBacking) {
     )
 }
 
-/// #3153: host publication revalidates a shared-window Map after the ring
-/// released the editor. A sibling's later unmap may make the whole span
-/// absent, in which case there is no alias to publish. A nonzero replacement
-/// is not that case and remains a fatal descriptor mismatch.
-pub fn released_window_map_accepts_only_an_absent_superseding_edit(make: fn() -> MemoryTestIo) {
-    let settle = |replacement: bool| {
-        let mut memory = CarrierMemory::new(make()).unwrap();
-        memory.install(&[backing(0x1000, 0x4000, 90)]).unwrap();
-        let context = AddressContext {
-            root: root(0x1000),
-            mm: MmGeneration::new(nz(1)),
-            generation: ContextGeneration::new(nz(1)),
-        };
-        memory.install_root(nz(1), context).unwrap();
-        let (_first_file, first) = window_backing(0x3_0000_0000, 91);
-        let first_identity = first.identity;
-        let first_handle = memory.install(&[first]).unwrap()[0];
-        let first_edge = memory.share(first_handle).unwrap();
-        memory.attach_shared(nz(1), &first_edge).unwrap();
-        let first = DescriptorTxn {
-            id: DescriptorTxnId {
-                mm_key: nz(1),
-                generation: nz(1),
-            },
-            root: context.root,
-            tables: &[root(0x2000), root(0x3000), root(0x4000)],
-            op: DescriptorOp::Map {
-                span: PageSpan::new(0x4000, PAGE),
-                output: FrameGpa::new(0x3_0000_0000),
-                permissions: Permissions {
-                    writable: true,
-                    executable: false,
-                    user: true,
-                },
-                size: LeafSize::Page,
-                resident: true,
-                backing: first_identity,
-            },
-        };
-        let first_receipt = execute_descriptor_txn(
-            &memory.words(),
-            &first,
-            context.root,
-            &mut InlineJournal::new(),
-        );
-        let publication = GuestMmuPublication::from_x86_receipt(&first, &first_receipt).unwrap();
-        let unmap = DescriptorTxn {
-            id: DescriptorTxnId {
-                mm_key: nz(1),
-                generation: nz(2),
-            },
-            root: context.root,
-            tables: &[],
-            op: DescriptorOp::UnmapWindow(PageSpan::new(0x4000, PAGE)),
-        };
-        let unmap_receipt = execute_descriptor_txn(
-            &memory.words(),
-            &unmap,
-            context.root,
-            &mut InlineJournal::new(),
-        );
-        assert!(matches!(
-            unmap_receipt.outcome,
-            DescriptorOutcome::Applied { .. }
-        ));
-        let mut _second_file = None;
-        if replacement {
-            let (file, second) = window_backing(0x3_0000_1000, 92);
-            _second_file = Some(file);
-            let identity = second.identity;
-            let handle = memory.install(&[second]).unwrap()[0];
-            let edge = memory.share(handle).unwrap();
-            memory.attach_shared(nz(1), &edge).unwrap();
-            let second = DescriptorTxn {
-                id: DescriptorTxnId {
-                    mm_key: nz(1),
-                    generation: nz(3),
-                },
-                root: context.root,
-                tables: &[],
-                op: DescriptorOp::Map {
-                    span: PageSpan::new(0x4000, PAGE),
-                    output: FrameGpa::new(0x3_0000_1000),
-                    permissions: Permissions {
-                        writable: true,
-                        executable: false,
-                        user: true,
-                    },
-                    size: LeafSize::Page,
-                    resident: true,
-                    backing: identity,
-                },
-            };
-            let receipt = execute_descriptor_txn(
-                &memory.words(),
-                &second,
-                context.root,
-                &mut InlineJournal::new(),
-            );
-            assert!(matches!(receipt.outcome, DescriptorOutcome::Applied { .. }));
-        }
-        let mut inventory = Inventory {
-            live: true,
-            fail_publish: false,
-            fail_commit: false,
-            fail_rollback: false,
-        };
-        let result = memory.publish(
-            &first,
-            publication,
-            SettlementCustody::EditorReleased,
-            &mut inventory,
-        );
-        (result, memory)
-    };
-
-    let (absent, memory) = settle(false);
-    assert!(
-        absent.is_ok(),
-        "a later unmap supersedes the Map: {absent:?}"
-    );
-    assert!(!memory.is_quarantined());
-    assert!(memory.aliases.get(&nz(1)).is_none_or(BTreeMap::is_empty));
-
-    let (replaced, memory) = settle(true);
-    assert!(replaced.is_err(), "a foreign live Map is not superseded");
-    assert!(memory.is_quarantined());
-    assert!(memory.aliases.get(&nz(1)).is_none_or(BTreeMap::is_empty));
-}
-
-/// #3153: a sibling's `mprotect` of a shared-file window page rewrites the
-/// leaf's access bits in place (`ProtectWindow`) after the ring applied a
-/// fault's Map and released the editor, before the host published that Map.
-/// With the editor released, the publication accepts the protected leaf of
-/// its own frame and records its alias. With the editor held nobody else
-/// could have edited the leaf, so the same leaf is a mismatch. A protect
-/// cannot raise WRITE above the Map's MAY_WRITE ceiling, so that leaf is
-/// refused under either custody.
-pub fn released_window_map_accepts_a_sibling_protect_of_its_frame(make: fn() -> MemoryTestIo) {
+/// #3153: a shared-window `Map` publishes while its ring holds the MM's
+/// editor, so its postcondition is exact. The publish
+/// accepts the Map's own leaf and refuses, quarantining the carrier and
+/// recording no alias, every leaf the Map did not store: a sibling's
+/// protect (downgrade or upgrade), and a corrupted `USER` bit, which no
+/// legal edit of a lower-half leaf produces.
+pub fn window_map_publication_is_exact(make: fn() -> MemoryTestIo) {
+    #[derive(Clone, Copy, Debug)]
+    enum Edit {
+        None,
+        Protect(Permissions),
+        ClearUser,
+    }
     let rw = Permissions {
         writable: true,
         executable: false,
@@ -1971,7 +1815,7 @@ pub fn released_window_map_accepts_a_sibling_protect_of_its_frame(make: fn() -> 
         executable: false,
         user: true,
     };
-    let settle = |map: Permissions, protect: Option<Permissions>, custody: SettlementCustody| {
+    let settle = |map: Permissions, edit: Edit| {
         let mut memory = CarrierMemory::new(make()).unwrap();
         memory.install(&[backing(0x1000, 0x4000, 90)]).unwrap();
         let context = AddressContext {
@@ -1980,7 +1824,7 @@ pub fn released_window_map_accepts_a_sibling_protect_of_its_frame(make: fn() -> 
             generation: ContextGeneration::new(nz(1)),
         };
         memory.install_root(nz(1), context).unwrap();
-        let (file, window) = window_backing(0x3_0000_0000, 94);
+        let (file, window) = window_backing(0x3_0000_0000, 95);
         let identity = window.identity;
         let handle = memory.install(&[window]).unwrap()[0];
         let edge = memory.share(handle).unwrap();
@@ -2009,30 +1853,49 @@ pub fn released_window_map_accepts_a_sibling_protect_of_its_frame(make: fn() -> 
         );
         assert!(matches!(receipt.outcome, DescriptorOutcome::Applied { .. }));
         let publication = GuestMmuPublication::from_x86_receipt(&first, &receipt).unwrap();
-        if let Some(permissions) = protect {
-            let protect = DescriptorTxn {
-                id: DescriptorTxnId {
-                    mm_key: nz(1),
-                    generation: nz(2),
-                },
-                root: context.root,
-                tables: &[],
-                op: DescriptorOp::ProtectWindow {
-                    span: PageSpan::new(0x4000, PAGE),
-                    permissions,
-                },
-            };
-            let receipt = execute_descriptor_txn(
-                &memory.words(),
-                &protect,
-                context.root,
-                &mut InlineJournal::new(),
-            );
-            assert!(
-                matches!(receipt.outcome, DescriptorOutcome::Applied { .. }),
-                "the sibling's mprotect rewrites the window leaf: {:?}",
-                receipt.outcome
-            );
+        match edit {
+            Edit::None => {}
+            Edit::Protect(permissions) => {
+                let protect = DescriptorTxn {
+                    id: DescriptorTxnId {
+                        mm_key: nz(1),
+                        generation: nz(2),
+                    },
+                    root: context.root,
+                    tables: &[],
+                    op: DescriptorOp::ProtectWindow {
+                        span: PageSpan::new(0x4000, PAGE),
+                        permissions,
+                    },
+                };
+                let receipt = execute_descriptor_txn(
+                    &memory.words(),
+                    &protect,
+                    context.root,
+                    &mut InlineJournal::new(),
+                );
+                assert!(
+                    matches!(receipt.outcome, DescriptorOutcome::Applied { .. }),
+                    "the protect rewrites the window leaf: {:?}",
+                    receipt.outcome
+                );
+            }
+            Edit::ClearUser => {
+                let words = memory.words();
+                let (entry, _) = read_terminal_descriptor(
+                    &words,
+                    context.root,
+                    carrick_guest_arch::UserVa::new(0x4000),
+                )
+                .unwrap();
+                assert_ne!(entry & USER, 0, "the Map stored a user leaf: {entry:#x}");
+                // The leaf word's address: the one table word holding it.
+                let pa = (0x1000..0x5000)
+                    .step_by(8)
+                    .find(|pa| words.load(*pa) == Ok(entry))
+                    .unwrap();
+                assert!(words.compare_exchange(pa, entry, entry & !USER).unwrap());
+            }
         }
         let mut inventory = Inventory {
             live: true,
@@ -2040,57 +1903,39 @@ pub fn released_window_map_accepts_a_sibling_protect_of_its_frame(make: fn() -> 
             fail_commit: false,
             fail_rollback: false,
         };
-        let result = memory.publish(&first, publication, custody, &mut inventory);
+        let result = memory.publish(&first, publication, &mut inventory);
         drop(file);
         (result, memory)
     };
-
-    // The production race: RW Map, then a sibling's PROT_READ.
-    let (protected, memory) = settle(rw, Some(ro), SettlementCustody::EditorReleased);
-    assert!(
-        protected.is_ok(),
-        "a sibling's mprotect follows the Map in edit order: {protected:?}"
-    );
-    assert!(!memory.is_quarantined());
-    assert!(
-        memory
-            .aliases
-            .get(&nz(1))
-            .is_some_and(|aliases| aliases.contains_key(&0x4000)),
-        "the protected leaf still names the Map's frame: its alias is recorded"
-    );
-
-    // Unprotected, under either custody: the exact Map is accepted.
-    for custody in [
-        SettlementCustody::EditorHeld,
-        SettlementCustody::EditorReleased,
-    ] {
-        let (exact, memory) = settle(rw, None, custody);
-        assert!(exact.is_ok(), "{custody:?}: {exact:?}");
+    for map in [rw, ro] {
+        let (exact, memory) = settle(map, Edit::None);
+        assert!(exact.is_ok(), "{map:?}: the exact Map: {exact:?}");
         assert!(!memory.is_quarantined());
-    }
-
-    // With the editor held, nobody could have protected the leaf.
-    let (held, memory) = settle(rw, Some(ro), SettlementCustody::EditorHeld);
-    assert!(
-        matches!(&held, Err(reason) if format!("{reason:?}").contains("live descriptor mismatch")),
-        "a held editor admits no sibling edit: {held:?}"
-    );
-    assert!(memory.is_quarantined());
-    assert!(memory.aliases.get(&nz(1)).is_none_or(BTreeMap::is_empty));
-
-    // A read-only Map has no MAY_WRITE: a leaf that became writable was not
-    // reached by a legal protect of this Map, under either custody.
-    for custody in [
-        SettlementCustody::EditorHeld,
-        SettlementCustody::EditorReleased,
-    ] {
-        let (above, memory) = settle(ro, Some(rw), custody);
         assert!(
-            matches!(&above, Err(reason) if format!("{reason:?}").contains("live descriptor mismatch")),
-            "{custody:?}: WRITE above the Map's ceiling: {above:?}"
+            memory
+                .aliases
+                .get(&nz(1))
+                .is_some_and(|aliases| aliases.contains_key(&0x4000)),
+            "{map:?}: the exact Map records its alias"
         );
-        assert!(memory.is_quarantined());
+    }
+    for (map, edit) in [
+        (rw, Edit::Protect(ro)),
+        (ro, Edit::Protect(rw)),
+        (rw, Edit::ClearUser),
+        (ro, Edit::ClearUser),
+    ] {
+        let (refused, memory) = settle(map, edit);
+        assert!(
+            matches!(&refused, Err(reason)
+                if format!("{reason:?}").contains("live descriptor mismatch")),
+            "{map:?} {edit:?}: a leaf the Map did not store: {refused:?}"
+        );
+        assert!(memory.is_quarantined(), "{edit:?}");
+        assert!(
+            memory.aliases.get(&nz(1)).is_none_or(BTreeMap::is_empty),
+            "{edit:?}: a refused Map records no alias"
+        );
     }
 }
 
@@ -2193,14 +2038,7 @@ pub fn forked_shared_file_window_leaf_is_never_an_inventoried_frame(_make: fn() 
         );
         let publication = GuestMmuPublication::from_x86_receipt(&txn, &receipt).unwrap();
         if index == 0 {
-            memory
-                .publish(
-                    &txn,
-                    publication,
-                    SettlementCustody::EditorHeld,
-                    &mut inventory,
-                )
-                .unwrap();
+            memory.publish(&txn, publication, &mut inventory).unwrap();
         }
     }
     assert_eq!(memory.holds.alias_count(window.slot), 1);
@@ -2375,12 +2213,7 @@ pub fn cow_settlement_accepts_a_replacement_a_sibling_protected_first(_make: fn(
             );
             let publication = publication.unwrap();
             if publish {
-                memory.publish(
-                    &txn,
-                    publication,
-                    SettlementCustody::EditorReleased,
-                    inventory,
-                )
+                memory.publish(&txn, publication, inventory)
             } else {
                 Ok(publication)
             }
@@ -2427,12 +2260,7 @@ pub fn cow_settlement_accepts_a_replacement_a_sibling_protected_first(_make: fn(
             tables: &[],
             op: repoint,
         };
-        let settled = memory.publish(
-            &repoint_txn,
-            publication,
-            SettlementCustody::EditorReleased,
-            &mut inventory,
-        );
+        let settled = memory.publish(&repoint_txn, publication, &mut inventory);
         assert!(
             settled.is_ok() && !memory.is_quarantined(),
             "a sibling's {sibling:?} of the replacement is an owned state, not a broken \
@@ -2471,7 +2299,6 @@ enum LeafEdit {
 /// through `CarrierMemory::publish` with `custody`.
 fn settle_prepare_after_a_sibling_protect(
     make: fn() -> MemoryTestIo,
-    custody: SettlementCustody,
     edit: LeafEdit,
 ) -> (Result<GuestMmuPublication, MemoryError>, bool) {
     let mut memory = CarrierMemory::new(make()).unwrap();
@@ -2581,27 +2408,9 @@ fn settle_prepare_after_a_sibling_protect(
                 .unwrap()
         );
     }
-    let settled = memory.publish(&prepare, publication, custody, &mut inventory);
+    let settled = memory.publish(&prepare, publication, &mut inventory);
     let quarantined = memory.is_quarantined();
     (settled, quarantined)
-}
-
-/// #2766: with the editor released, the settlement accepts the sibling's
-/// re-protected leaves: the Prepare owns their frame, PRIVATE and
-/// residency, not the permissions a later protection owns. It used to
-/// quarantine the carrier ("guest MMU publication live descriptor
-/// mismatch").
-pub fn prepare_settlement_accepts_a_sibling_protect_applied_before_it(make: fn() -> MemoryTestIo) {
-    let (settled, quarantined) = settle_prepare_after_a_sibling_protect(
-        make,
-        SettlementCustody::EditorReleased,
-        LeafEdit::Keep,
-    );
-    assert!(
-        settled.is_ok(),
-        "a Prepare settles over a sibling's later protect: {settled:?}"
-    );
-    assert!(!quarantined);
 }
 
 /// #3151's pre-review: a settlement whose editor was held through it (the
@@ -2610,15 +2419,13 @@ pub fn prepare_settlement_accepts_a_sibling_protect_applied_before_it(make: fn()
 pub fn prepare_settlement_with_its_editor_held_refuses_changed_permissions(
     make: fn() -> MemoryTestIo,
 ) {
-    let (settled, quarantined) =
-        settle_prepare_after_a_sibling_protect(make, SettlementCustody::EditorHeld, LeafEdit::Keep);
+    let (settled, quarantined) = settle_prepare_after_a_sibling_protect(make, LeafEdit::Keep);
     let error = settled.unwrap_err();
     assert!(
         error
             .0
-            .starts_with("guest MMU publication live descriptor mismatch: va="),
-        "{}",
-        error.0
+            .starts_with("guest MMU publication live descriptor mismatch"),
+        "{error:?}"
     );
     assert!(quarantined);
 }
@@ -2626,247 +2433,16 @@ pub fn prepare_settlement_with_its_editor_held_refuses_changed_permissions(
 /// With the editor released the settlement still refuses a leaf whose
 /// hardware write has no MAY_WRITE ceiling: no protection writes that.
 pub fn prepare_settlement_refuses_a_leaf_outside_its_ceiling(make: fn() -> MemoryTestIo) {
-    let (settled, quarantined) = settle_prepare_after_a_sibling_protect(
-        make,
-        SettlementCustody::EditorReleased,
-        LeafEdit::WriteOutsideCeiling,
-    );
+    let (settled, quarantined) =
+        settle_prepare_after_a_sibling_protect(make, LeafEdit::WriteOutsideCeiling);
     let error = settled.unwrap_err();
     assert!(
         error
             .0
-            .starts_with("guest MMU publication live descriptor mismatch: va="),
-        "{}",
-        error.0
+            .starts_with("guest MMU publication live descriptor mismatch"),
+        "{error:?}"
     );
     assert!(quarantined);
-}
-
-/// How far a sibling's `munmap` of the grant's second page got before the
-/// grant's settlement ([`settle_prepare_after_a_sibling_unmap`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SiblingUnmap {
-    /// The ring retired the leaf; its return is still owed.
-    Retired,
-    /// The owed return was settled too, ahead of the grant: the leaf is
-    /// cleared. Out of edit order.
-    ReturnSettled,
-}
-
-/// The retired terminals of `span`, as the owed-return settlement observes
-/// them under its exclusion.
-fn owed_terminals(
-    memory: &CarrierMemory<MemoryTestIo>,
-    root: RootGpa,
-    span: PageSpan,
-) -> Vec<carrick_el1::memory::RetiredTerminal> {
-    let words = memory.words();
-    let mut terminals = Vec::new();
-    carrick_el1::memory::owed_retired_terminals::<carrick_el1::memory::X86AnonymousDecode>(
-        &|pa| words.load(pa).ok(),
-        root.address().raw(),
-        span.va,
-        span.len,
-        &mut |terminal| terminals.push(terminal),
-    )
-    .unwrap();
-    terminals
-}
-
-/// #3153: the ring applies a first touch's Prepare (RW, two pages, the
-/// first resident) and releases the MM's editor before the host settles it,
-/// so a sibling thread's `munmap` of the second page can land between the
-/// two: the ring retires the leaf (`unmap`), and an exclusion may settle its
-/// owed return. Applies every edit through the production descriptor
-/// executor and `CarrierMemory::clear_settled_return`, then settles the
-/// Prepare through `CarrierMemory::publish` with `custody`. Returns the
-/// settlement, whether the carrier is quarantined, and the memory.
-fn settle_prepare_after_a_sibling_unmap(
-    make: fn() -> MemoryTestIo,
-    custody: SettlementCustody,
-    unmap: SiblingUnmap,
-) -> (
-    Result<GuestMmuPublication, MemoryError>,
-    bool,
-    CarrierMemory<MemoryTestIo>,
-    AddressContext<RootGpa>,
-) {
-    let mut memory = CarrierMemory::new(make()).unwrap();
-    memory.install(&[backing(0x1000, 0x4000, 1)]).unwrap();
-    let context = AddressContext {
-        root: root(0x1000),
-        mm: MmGeneration::new(nz(1)),
-        generation: ContextGeneration::new(nz(1)),
-    };
-    memory.install_root(nz(1), context).unwrap();
-    let data = backing(0x800000, 2 * PAGE as usize, 2);
-    let tables = [root(0x2000), root(0x3000), root(0x4000)];
-    let prepare = DescriptorTxn {
-        id: DescriptorTxnId {
-            mm_key: nz(1),
-            generation: nz(1),
-        },
-        root: context.root,
-        tables: &tables,
-        op: DescriptorOp::Prepare {
-            span: PageSpan::new(0x4000, 2 * PAGE),
-            output: FrameGpa::new(0x800000),
-            permissions: Permissions {
-                writable: true,
-                executable: false,
-                user: true,
-            },
-            resident: PageSpan::new(0x4000, PAGE),
-            backing: data.identity,
-        },
-    };
-    let mut inventory = Inventory {
-        live: true,
-        fail_publish: false,
-        fail_commit: false,
-        fail_rollback: false,
-    };
-    memory.prepare(&[data], &mut inventory).unwrap();
-    let receipt = execute_descriptor_txn(
-        &memory.words(),
-        &prepare,
-        context.root,
-        &mut InlineJournal::new(),
-    );
-    let publication = GuestMmuPublication::from_x86_receipt(&prepare, &receipt).unwrap();
-    // The sibling's munmap of the second page, applied in the ring after
-    // the editor's release and before this settlement.
-    let unmapped = PageSpan::new(0x5000, PAGE);
-    let retire = DescriptorTxn {
-        id: DescriptorTxnId {
-            mm_key: nz(1),
-            generation: nz(2),
-        },
-        root: context.root,
-        tables: &[],
-        op: DescriptorOp::Retire(unmapped),
-    };
-    let retired = execute_descriptor_txn(
-        &memory.words(),
-        &retire,
-        context.root,
-        &mut InlineJournal::new(),
-    );
-    assert!(
-        matches!(retired.outcome, DescriptorOutcome::Applied { .. }),
-        "the sibling's munmap retires the leaf: {:?}",
-        retired.outcome
-    );
-    let (entry, _) = read_terminal_descriptor(
-        &memory.words(),
-        context.root,
-        carrick_guest_arch::UserVa::new(0x5000),
-    )
-    .unwrap();
-    // Not present, retired, and still naming the grant's own frame.
-    assert_eq!(
-        entry & (PRESENT | PREPARED | RETIRED | ADDRESS),
-        RETIRED | 0x801000,
-        "{entry:#x}"
-    );
-    if unmap == SiblingUnmap::ReturnSettled {
-        let terminals = owed_terminals(&memory, context.root, unmapped);
-        assert_eq!(terminals.len(), 1);
-        memory
-            .clear_settled_return(nz(1), context.root, unmapped, &terminals)
-            .unwrap();
-    }
-    let settled = memory.publish(&prepare, publication, custody, &mut inventory);
-    let quarantined = memory.is_quarantined();
-    (settled, quarantined, memory, context)
-}
-
-/// #3153: with the editor released, the settlement accepts a page a
-/// sibling's `munmap` already retired: the leaf still names the grant's own
-/// frame, kept for its owed return. It used to quarantine the carrier
-/// ("guest MMU publication live descriptor mismatch"). The return then
-/// settles after the grant and releases exactly that page's alias edge.
-pub fn prepare_settlement_accepts_a_page_a_sibling_unmapped_before_it(make: fn() -> MemoryTestIo) {
-    let (settled, quarantined, mut memory, context) = settle_prepare_after_a_sibling_unmap(
-        make,
-        SettlementCustody::EditorReleased,
-        SiblingUnmap::Retired,
-    );
-    assert!(
-        settled.is_ok(),
-        "a Prepare settles over a sibling's later munmap: {settled:?}"
-    );
-    assert!(!quarantined);
-    let spans = |memory: &CarrierMemory<MemoryTestIo>| -> Vec<(u64, u64)> {
-        memory.aliases[&nz(1)]
-            .values()
-            .map(|alias| (alias.span.va, alias.span.len))
-            .collect()
-    };
-    assert_eq!(spans(&memory), [(0x4000, 2 * PAGE)]);
-    // The owed return settles next, in edit order.
-    let unmapped = PageSpan::new(0x5000, PAGE);
-    let terminals = owed_terminals(&memory, context.root, unmapped);
-    assert_eq!(terminals.len(), 1);
-    memory
-        .clear_settled_return(nz(1), context.root, unmapped, &terminals)
-        .unwrap();
-    assert!(!memory.is_quarantined());
-    assert_eq!(
-        spans(&memory),
-        [(0x4000, PAGE)],
-        "the return released the unmapped page's alias edge and kept the live one"
-    );
-}
-
-/// A settlement whose editor was held through it has no sibling to explain
-/// a retired leaf: it is still a broken guest.
-pub fn prepare_settlement_with_its_editor_held_refuses_a_retired_leaf(make: fn() -> MemoryTestIo) {
-    let (settled, quarantined, _, _) = settle_prepare_after_a_sibling_unmap(
-        make,
-        SettlementCustody::EditorHeld,
-        SiblingUnmap::Retired,
-    );
-    let error = settled.unwrap_err();
-    assert!(
-        error
-            .0
-            .starts_with("guest MMU publication live descriptor mismatch: va=0x5000 "),
-        "{}",
-        error.0
-    );
-    assert!(quarantined);
-}
-
-/// #3153: a leaf whose owed return already settled is cleared, and no
-/// custody explains a cleared leaf to a grant's settlement: the grant's
-/// alias edge would name a page no descriptor holds. The settlement refuses
-/// it; the exclusion sequence keeps this order from happening
-/// (`ExclusionSettlement::settle_applied_grants`).
-pub fn prepare_settlement_refuses_a_page_whose_return_settled_before_it(
-    make: fn() -> MemoryTestIo,
-) {
-    let (settled, quarantined, memory, _) = settle_prepare_after_a_sibling_unmap(
-        make,
-        SettlementCustody::EditorReleased,
-        SiblingUnmap::ReturnSettled,
-    );
-    let error = settled.unwrap_err();
-    assert!(
-        error
-            .0
-            .starts_with("guest MMU publication live descriptor mismatch: va=0x5000 entry=0x0 "),
-        "{}",
-        error.0
-    );
-    assert!(quarantined);
-    assert!(
-        memory
-            .aliases
-            .get(&nz(1))
-            .is_none_or(|aliases| aliases.is_empty()),
-        "a refused settlement records no alias edge"
-    );
 }
 
 /// What the private-anonymous witness reads after an owner grant settled.
@@ -2879,49 +2455,17 @@ pub struct SettledOwnerGrant {
     pub backing: BackingIdentity,
 }
 
-/// #3153: the ring applies an owner grant's Prepare (RW, two pages, the
-/// first resident) and releases the MM's editor before the host settles it.
-/// A sibling thread's vfork, which Carrick serves as a copy-on-write fork,
-/// can arm the parent's private leaves in between. Applies the grant from
-/// its wire form and, with `fork_arms`, the fork's `ArmCow`, both through
-/// the production projection and descriptor executor, then settles the
-/// grant through `CarrierMemory::publish` as the owner grant does
-/// ([`SettlementCustody::EditorReleased`]).
+/// The ring applies an owner grant's Prepare (RW, two pages, the first
+/// resident) and the host publishes it through `CarrierMemory::publish`
+/// while the ring still holds the MM's editor (#3153). With `fork_arms`, a
+/// sibling's later fork (a vfork is served as one) then arms the parent's
+/// private leaves with `ArmCow`, after the publication. Both edits go
+/// through the production projection and descriptor executor.
 pub fn owner_grant_settled_after_a_fork(
     make: fn() -> MemoryTestIo,
     fork_arms: bool,
 ) -> SettledOwnerGrant {
-    owner_grant_settled_after(
-        make,
-        if fork_arms {
-            SiblingEdit::ForkArms
-        } else {
-            SiblingEdit::None
-        },
-    )
-}
-
-/// What a sibling thread did to an owner grant's leaves between the ring's
-/// editor release and the host's settlement ([`owner_grant_settled_after`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SiblingEdit {
-    None,
-    /// A fork (a vfork is served as one) armed both leaves (#3151).
-    ForkArms,
-    /// A `munmap` retired the second page; its return is still owed (#3153).
-    Unmaps,
-}
-
-/// [`owner_grant_settled_after_a_fork`] for any [`SiblingEdit`]: the grant
-/// and the sibling's edit go through the production projection and
-/// descriptor executor, and the grant settles through
-/// `CarrierMemory::publish` ([`SettlementCustody::EditorReleased`]).
-pub fn owner_grant_settled_after(
-    make: fn() -> MemoryTestIo,
-    edit: SiblingEdit,
-) -> SettledOwnerGrant {
     use carrick_mmu_core::aarch64::descriptor_txn as wire;
-    let fork_arms = edit == SiblingEdit::ForkArms;
     let mut memory = CarrierMemory::new(make()).unwrap();
     memory.install(&[backing(0x1000, 0x4000, 1)]).unwrap();
     let context = AddressContext {
@@ -2973,6 +2517,13 @@ pub fn owner_grant_settled_after(
         .unwrap()
         // The ring applies the grant.
         .unwrap();
+    // The ring publishes the grant while it holds the MM's editor (#3153):
+    // the leaves are exactly the grant's.
+    carrick_mmu_core::x86::owner_mmu::X86Mmu::project_grant(register, &grant, |native| {
+        memory.publish(native, publication, &mut inventory)
+    })
+    .unwrap()
+    .unwrap();
     if fork_arms {
         let arm = DescriptorTxn {
             id: DescriptorTxnId {
@@ -3004,40 +2555,6 @@ pub fn owner_grant_settled_after(
             assert_eq!(entry & (COW | WRITE), COW, "{va:#x}: {entry:#x}");
         }
     }
-    if edit == SiblingEdit::Unmaps {
-        let retire = DescriptorTxn {
-            id: DescriptorTxnId {
-                mm_key: nz(1),
-                generation: nz(2),
-            },
-            root: context.root,
-            tables: &[],
-            op: DescriptorOp::Retire(PageSpan::new(0x5000, PAGE)),
-        };
-        let retired = execute_descriptor_txn(
-            &memory.words(),
-            &retire,
-            context.root,
-            &mut InlineJournal::new(),
-        );
-        assert!(
-            matches!(retired.outcome, DescriptorOutcome::Applied { .. }),
-            "the sibling's munmap retires the second page: {:?}",
-            retired.outcome
-        );
-    }
-    carrick_mmu_core::x86::owner_mmu::X86Mmu::project_grant(register, &grant, |native| {
-        memory.publish(
-            native,
-            publication,
-            SettlementCustody::EditorReleased,
-            &mut inventory,
-        )
-    })
-    .unwrap()
-    // #3151, #3153: an owner grant settles over leaves a fork armed, or a
-    // sibling's munmap retired, after the editor's release.
-    .unwrap();
     SettledOwnerGrant {
         memory,
         context,

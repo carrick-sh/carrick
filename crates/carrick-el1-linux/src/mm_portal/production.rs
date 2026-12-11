@@ -454,6 +454,10 @@ pub fn serve_grant_hw(frame: &mut carrick_el1_abi::TrapFrame) {
                             carrick_el1::isa::x86::fatal_entry_binding();
                         }
                     },
+                    // This venue's host settles from the authenticated
+                    // receipt alone and reads no live leaf
+                    // (`PhysicalGrants::settle_backing_reply`).
+                    |_| {},
                 ))
             },
         )

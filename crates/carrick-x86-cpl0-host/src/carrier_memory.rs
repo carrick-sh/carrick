@@ -30,27 +30,6 @@ pub struct CarrierMemoryRegion {
     pub userspace_addr: u64,
 }
 
-/// Who may have edited a guest publication's leaves between its guest edit
-/// and the host's settlement ([`CarrierMemory::publish`]).
-#[derive(
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::fmt::Debug,
-    ::core::cmp::Eq,
-    ::core::cmp::PartialEq,
-)]
-pub enum SettlementCustody {
-    /// The MM's editor was held from the guest edit through this settlement
-    /// (the initial image, a closed exec successor): the leaves are exactly
-    /// the edit's.
-    EditorHeld,
-    /// The editor was released before this settlement (an owner grant's
-    /// first touch, #2766; a COW replacement the guest published before it
-    /// crossed, #2875): a sibling thread's `mprotect` may already have
-    /// re-protected the leaves.
-    EditorReleased,
-}
-
 pub trait CarrierMemoryIo: Send + Sync + 'static {
     fn carrier_slot_limit(&self) -> Result<u32, carrick_hal::OsError>;
     /// Register a user memory region in the carrier.
@@ -2068,16 +2047,16 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
     }
 
     /// Consume a guest-owned publication after the exact-MM edit and local
-    /// drain. `custody` says whether the MM's editor was held from that edit
-    /// through this settlement, and so who may have edited the leaves in
-    /// between. The caller keeps entry exclusion until this record, N1
+    /// drain. The leaves must be exactly the edit's: every publisher settles
+    /// while the MM's editor that ordered the edit is still held, or reads
+    /// only what no later edit changes in place (`CowRepoint`'s frame).
+    /// The caller keeps entry exclusion until this record, N1
     /// inventory and subsequent cross-CPU drain have settled.
     /// This method never plans, applies or undoes a guest descriptor.
     pub fn publish<I: InventoryTransaction>(
         &mut self,
         txn: &DescriptorTxn<'_>,
         publication: GuestMmuPublication,
-        custody: SettlementCustody,
         inventory: &mut I,
     ) -> Result<GuestMmuPublication, MemoryError> {
         self.admit()?;
@@ -2096,6 +2075,14 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             self.quarantined = true;
             return Err(error("guest MMU publication transaction identity mismatch"));
         }
+        if let Err((va, entry)) = self.guest_postcondition(txn) {
+            self.quarantined = true;
+            return Err(error(format!(
+                "guest MMU publication live descriptor mismatch: va={va:#x} entry={entry:#x} \
+                 generation={} op={:?}",
+                txn.id.generation, txn.op
+            )));
+        }
         let target = match self.authenticate(txn.id.mm_key, txn.op) {
             Ok(index) => index,
             Err(reason) => {
@@ -2103,38 +2090,6 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                 return Err(reason);
             }
         };
-        if let Err((va, entry)) = self.guest_postcondition(txn, custody) {
-            // A shared-window Map may have been applied and then removed by
-            // a sibling after the ring released the editor. Revalidate under
-            // the host custody this publication holds (no owed return of the
-            // span settles, so no VA reuse is published, until it returns):
-            // an entirely absent span means
-            // that later edit superseded the publication, so there is no live
-            // alias to record. Any nonzero descriptor remains a mismatch.
-            let superseded = custody == SettlementCustody::EditorReleased
-                && matches!(txn.op, DescriptorOp::Map { .. })
-                && target.is_some_and(|index| {
-                    self.slots
-                        .get(&index)
-                        .is_some_and(|slot| slot.backing.extent.is_host_file_window())
-                })
-                && self.map_span_is_absent(txn);
-            if superseded {
-                inventory.commit(&publication).map_err(|reason| {
-                    self.quarantined = true;
-                    error(format!(
-                        "inventory commit after superseded guest edit: {reason}"
-                    ))
-                })?;
-                return Ok(publication);
-            }
-            self.quarantined = true;
-            return Err(error(format!(
-                "guest MMU publication live descriptor mismatch: va={va:#x} entry={entry:#x} \
-                 custody={custody:?} generation={} op={:?}",
-                txn.id.generation, txn.op
-            )));
-        }
         if let Err(reason) = inventory.commit(&publication) {
             self.quarantined = true;
             return Err(error(format!(
@@ -2177,33 +2132,9 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         Ok(publication)
     }
 
-    /// Under the host custody that orders owed-return settlement after this
-    /// publication, prove that a later edit removed every terminal in a
-    /// released-custody Map rather than replacing any of them.
-    fn map_span_is_absent(&self, txn: &DescriptorTxn<'_>) -> bool {
-        let span = txn.op.span();
-        let Some(end) = span.end() else {
-            return false;
-        };
-        let words = self.words();
-        let mut va = span.va;
-        while va < end {
-            match read_terminal_descriptor(&words, txn.root, carrick_guest_arch::UserVa::new(va)) {
-                Ok((0, size)) => va = va.saturating_add(size).min(end),
-                Err(DescriptorRefusal::MissingTable) => return true,
-                _ => return false,
-            }
-        }
-        true
-    }
-
     /// Read the terminal graph after the guest edit. Only bounded terminal
     /// leaves in the edited span are visited; unrelated branches cost nothing.
-    fn guest_postcondition(
-        &self,
-        txn: &DescriptorTxn<'_>,
-        custody: SettlementCustody,
-    ) -> Result<(), (u64, u64)> {
+    fn guest_postcondition(&self, txn: &DescriptorTxn<'_>) -> Result<(), (u64, u64)> {
         let span = txn.op.span();
         let Some(end) = span.end() else {
             return Err((span.va, 0));
@@ -2222,8 +2153,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                             | DescriptorOp::UnmapWindow(_)
                             | DescriptorOp::Retire(_)
                             | DescriptorOp::ProtectWindow { .. }
-                    ) || (custody == SettlementCustody::EditorReleased
-                        && matches!(txn.op, DescriptorOp::Publish { .. })) =>
+                    ) =>
                 {
                     (0, PAGE)
                 }
@@ -2234,11 +2164,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                 DescriptorOp::Map { output, .. } | DescriptorOp::Prepare { output, .. } => {
                     Some(output.raw())
                 }
-                DescriptorOp::Publish { expected, .. }
-                    if custody == SettlementCustody::EditorHeld =>
-                {
-                    Some(expected.raw())
-                }
+                DescriptorOp::Publish { expected, .. } => Some(expected.raw()),
                 DescriptorOp::CowRepoint { new, .. } => Some(new.raw()),
                 _ => None,
             };
@@ -2256,32 +2182,11 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                     permissions,
                     ..
                 } => {
-                    // The Map owns the leaf's frame (checked above), its
-                    // residency, its host-mapped (not private) custody and
-                    // its MAY_WRITE ceiling: no later edit of the MM's
-                    // editor changes those in place.
-                    let owned = (entry & PRESENT != 0) == resident
+                    (entry & PRESENT != 0) == resident
                         && (entry & PREPARED != 0) != resident
                         && entry & (PRIVATE | MAY_EXEC) == 0
-                        && (entry & MAY_WRITE != 0) == permissions.writable;
-                    owned
-                        && match custody {
-                            // Nobody else could edit the leaf: it carries
-                            // exactly the Map's access bits.
-                            SettlementCustody::EditorHeld => {
-                                Self::matches_permissions(entry, permissions)
-                            }
-                            // The ring released the editor before this
-                            // settlement, so a sibling's legal `mprotect`
-                            // (`ProtectWindow`, #3153) may already have
-                            // rewritten WRITE, USER and NX in place. Those
-                            // are the mapping's latest protection, not this
-                            // Map's; a hardware write still needs the Map's
-                            // MAY_WRITE ceiling.
-                            SettlementCustody::EditorReleased => {
-                                entry & WRITE == 0 || entry & MAY_WRITE != 0
-                            }
-                        }
+                        && (entry & MAY_WRITE != 0) == permissions.writable
+                        && Self::matches_permissions(entry, permissions)
                 }
                 DescriptorOp::Prepare {
                     resident,
@@ -2295,17 +2200,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                     // runs without excluding the other CPU: its in-guest
                     // first touch may already have published one (same
                     // output, checked above) and written it.
-                    // With the editor released, a sibling's `munmap` may
-                    // already have retired the page (#3153): the leaf keeps
-                    // this grant's frame (checked above) for its owed
-                    // return, which settles after this grant
-                    // (`ExclusionSettlement::settle_applied_grants`).
-                    let retired = custody == SettlementCustody::EditorReleased
-                        && private_leaf_state(entry)
-                            == carrick_guest_arch::El1PrivateLeafState::Retired;
-                    let state = if retired {
-                        true
-                    } else if resident.contains(va) {
+                    let state = if resident.contains(va) {
                         present && !prepared
                     } else {
                         present != prepared
@@ -2315,29 +2210,16 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                     // bit.
                     let owned =
                         state && entry & PRIVATE != 0 && (entry & USER != 0) == permissions.user;
+                    // The grant publishes while its ring holds the MM's
+                    // editor (#3153): nobody else could edit these leaves,
+                    // so they carry exactly the Prepare's permissions and
+                    // ceiling.
                     owned
-                        && match custody {
-                            // Nobody else could edit these leaves: they carry
-                            // exactly the Prepare's permissions and ceiling.
-                            SettlementCustody::EditorHeld => {
-                                (entry & MAY_WRITE != 0) == permissions.writable
-                                    && (entry & MAY_EXEC != 0) == permissions.executable
-                                    && Self::matches_permissions(entry, permissions)
-                            }
-                            // The ring released the editor before this
-                            // settlement, so a sibling's legal `mprotect` may
-                            // already have rewritten WRITE, NX and the
-                            // MAY_WRITE / MAY_EXEC ceiling (#2766). Those
-                            // belong to the mapping's latest protection, not
-                            // to this Prepare; the leaf must still hold a
-                            // protection inside its own ceiling.
-                            SettlementCustody::EditorReleased => Self::within_ceiling(entry),
-                        }
+                        && (entry & MAY_WRITE != 0) == permissions.writable
+                        && (entry & MAY_EXEC != 0) == permissions.executable
+                        && Self::matches_permissions(entry, permissions)
                 }
-                DescriptorOp::Publish { .. } => match custody {
-                    SettlementCustody::EditorHeld => entry & PRESENT != 0 && entry & PREPARED == 0,
-                    SettlementCustody::EditorReleased => entry & PREPARED == 0,
-                },
+                DescriptorOp::Publish { .. } => entry & PRESENT != 0 && entry & PREPARED == 0,
                 // A COW-armed leaf records write as intent (#3121).
                 DescriptorOp::Protect { permissions, .. } if entry & COW != 0 => {
                     entry & (PRESENT | PREPARED) != 0
@@ -2417,11 +2299,6 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         Ok(())
     }
 
-    /// A hardware write needs the MAY_WRITE ceiling, and execution (NX
-    /// clear) the MAY_EXEC one.
-    fn within_ceiling(entry: u64) -> bool {
-        (entry & WRITE == 0 || entry & MAY_WRITE != 0) && (entry & NX != 0 || entry & MAY_EXEC != 0)
-    }
     fn matches_permissions(entry: u64, permissions: Permissions) -> bool {
         (entry & USER != 0) == permissions.user
             && (entry & WRITE != 0) == permissions.writable

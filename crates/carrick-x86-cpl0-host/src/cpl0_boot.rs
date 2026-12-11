@@ -2383,6 +2383,15 @@ mod forward_execution_tests {
             "expected WireOp::Publish for inherited frame, got {:?}",
             txn.op
         );
+        // The ring applies the grant under CPU 0's hold of the MM's editor
+        // (`carrick_core::mm::frames::try_apply_grant`).
+        let editor = access
+            .try_begin_edit(
+                mm_index,
+                mm,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
+            .unwrap();
         let outcome =
             X86Mmu::execute_grant(&fixture.custody.0._vm.words(), root.address().raw(), txn);
         assert!(
@@ -2404,21 +2413,26 @@ mod forward_execution_tests {
             "inherited frame backing must be preserved"
         );
 
-        // Simulate a sibling in the same MM COW-repointing the now-present leaf
-        // after the ring drops the editor and before the second host crossing settles.
-        let sibling_cow_frame = 0x22000_u64;
-        write_u64(
-            0x5000 + (fault_va >> 12) * 8,
-            sibling_cow_frame | PRIVATE | PRESENT | USER | WRITE | MAY_WRITE | NX,
+        // A sibling in the same MM cannot COW-repoint (or unmap) the
+        // now-present leaf before the second host crossing settles it: the
+        // ring crosses from inside the MM's editor (#3153).
+        assert!(
+            access
+                .try_begin_edit(
+                    mm_index,
+                    mm,
+                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+                )
+                .is_none(),
+            "a sibling's edit waits for the editor-held publication"
         );
 
         fixture
             .custody
             .0
             .service_anonymous_grant(&lease, None)
-            .expect(
-                "second host crossing settles state-5 Publish grant even after sibling COW repoint",
-            );
+            .expect("second host crossing settles the state-5 Publish grant exactly");
+        drop(editor);
         assert!(!fixture.custody.0._vm.is_quarantined());
         assert!(fixture.custody.0.anonymous_pending[0].is_none());
         assert_eq!(grant_slot.selection_snapshot().0, 0);
@@ -2505,10 +2519,20 @@ mod forward_execution_tests {
             before,
             |_| {},
             |flight| between(flight.lanes),
+            RingCrossing::HoldingEditor,
         )
         .expect("second host crossing settles the fresh anonymous grant");
         assert_ne!(leaf & PRIVATE, 0, "the settled leaf is PRIVATE");
         (private_pages, peer_active)
+    }
+
+    /// When CPU 0's ring crosses with its applied receipt.
+    #[derive(Clone, Copy)]
+    enum RingCrossing {
+        /// Production: from inside the MM's editor (#3153).
+        HoldingEditor,
+        /// The order #3153 removed: after the editor's release.
+        AfterRelease,
     }
 
     /// A fresh anonymous grant of CPU 0 that the ring has applied and whose
@@ -2530,6 +2554,7 @@ mod forward_execution_tests {
         ),
         submitted: impl FnOnce(&mut GrantInFlight<'_>),
         between: impl FnOnce(&mut GrantInFlight<'_>),
+        ring: RingCrossing,
     ) -> Result<(u64, u64, u64), TrapError> {
         use carrick_mmu_core::aarch64::descriptor_txn::{DescriptorOp, DescriptorOutcome};
         use carrick_mmu_core::owner_mmu::OwnerGrantMmu;
@@ -2675,6 +2700,15 @@ mod forward_execution_tests {
             "expected a fresh anonymous Prepare, got {:?}",
             txn.op
         );
+        // The ring applies the grant under CPU 0's hold of the MM's editor
+        // (`carrick_core::mm::frames::try_apply_grant`).
+        let editor = access
+            .try_begin_edit(
+                mm_index,
+                mm,
+                carrick_sched_core::EditorHolder::from_worker(0).unwrap(),
+            )
+            .unwrap();
         let outcome =
             X86Mmu::execute_grant(&fixture.custody.0._vm.words(), root.address().raw(), txn);
         assert!(
@@ -2682,6 +2716,15 @@ mod forward_execution_tests {
             "Prepare must apply on an empty leaf: {outcome:?}"
         );
         claimed.complete(outcome, || {});
+        // Production crosses with the applied receipt from inside the
+        // editor (`settle_held`) and releases it after the host returns.
+        let editor = match ring {
+            RingCrossing::HoldingEditor => Some(editor),
+            RingCrossing::AfterRelease => {
+                drop(editor);
+                None
+            }
+        };
         between(&mut GrantInFlight {
             custody: &mut fixture.custody,
             lanes: &lanes,
@@ -2692,7 +2735,9 @@ mod forward_execution_tests {
             !lanes[0].is_running() && !lanes[1].is_running(),
             "no lane is inside its guest run at settlement"
         );
-        fixture.custody.0.service_anonymous_grant(&lease, None)?;
+        let settled = fixture.custody.0.service_anonymous_grant(&lease, None);
+        drop(editor);
+        settled?;
         assert!(!fixture.custody.0._vm.is_quarantined());
         assert!(fixture.custody.0.anonymous_pending[0].is_none());
         let leaf = carrick_mmu_core::x86::descriptor_txn::read_terminal_descriptor(
@@ -2707,43 +2752,6 @@ mod forward_execution_tests {
             witness.peer_active_private_grants(),
             leaf,
         ))
-    }
-
-    /// A sibling thread's `munmap` of the grant's page, as the ring applies
-    /// it after the grant's editor release: the production `Retire`.
-    fn sibling_retires_the_granted_page(flight: &mut GrantInFlight<'_>) -> u64 {
-        use carrick_mmu_core::x86::descriptor_txn::{
-            DescriptorOp, DescriptorOutcome, DescriptorTxn, DescriptorTxnId, InlineJournal,
-            PRESENT, PageSpan, RETIRED, execute_descriptor_txn, read_terminal_descriptor,
-        };
-        let retire = DescriptorTxn {
-            id: DescriptorTxnId {
-                mm_key: NonZeroU64::new(INITIAL_MM_KEY).unwrap(),
-                generation: NonZeroU64::new(14).unwrap(),
-            },
-            root: flight.root,
-            tables: &[],
-            op: DescriptorOp::Retire(PageSpan::new(flight.fault_va, 4096)),
-        };
-        let receipt = execute_descriptor_txn(
-            &flight.custody.0._vm.words(),
-            &retire,
-            flight.root,
-            &mut InlineJournal::new(),
-        );
-        assert!(
-            matches!(receipt.outcome, DescriptorOutcome::Applied { .. }),
-            "the sibling's munmap retires the granted page: {:?}",
-            receipt.outcome
-        );
-        let (leaf, _) = read_terminal_descriptor(
-            &flight.custody.0._vm.words(),
-            flight.root,
-            carrick_guest_arch::UserVa::new(flight.fault_va),
-        )
-        .unwrap();
-        assert_eq!(leaf & (PRESENT | RETIRED), RETIRED, "{leaf:#x}");
-        leaf
     }
 
     /// Another member of the MM, stopped on CPU 1, crosses with no selection
@@ -2789,82 +2797,50 @@ mod forward_execution_tests {
         flight.custody.0.service_anonymous_grant(&lease, None)
     }
 
-    /// The owed return of the retired page settles: the production clear of
-    /// its retired terminal and release of its alias edge
-    /// (`CarrierMemory::clear_settled_return`, what `Cpl0OwedReturns::apply`
-    /// runs under the exclusion).
-    fn owed_return_of_the_granted_page_settles(
-        flight: &mut GrantInFlight<'_>,
-    ) -> Result<(), crate::carrier_memory::MemoryError> {
-        use carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords;
-        let span = carrick_mmu_core::x86::descriptor_txn::PageSpan::new(flight.fault_va, 4096);
-        let words = flight.custody.0._vm.words();
-        let mut terminals = Vec::new();
-        carrick_el1::memory::owed_retired_terminals::<carrick_el1::memory::X86AnonymousDecode>(
-            &|pa| words.load(pa).ok(),
-            flight.root.address().raw(),
-            span.va,
-            span.len,
-            &mut |terminal| terminals.push(terminal),
-        )
-        .unwrap();
-        assert_eq!(terminals.len(), 1, "one retired terminal is owed");
-        flight.custody.0._vm.clear_settled_return(
-            NonZeroU64::new(INITIAL_MM_KEY).unwrap(),
-            flight.root,
-            span,
-            &terminals,
-        )
-    }
-
-    /// #3153, the interleaving that killed the carrier under load. CPU 0's
-    /// ring applies a first-touch grant and releases the MM's editor; before
-    /// CPU 0's settlement crossing reaches the host, a sibling thread
-    /// `munmap`s the page (the leaf is retired, its return owed) and another
-    /// CPU takes the MM's exclusion, which settles that return and clears
-    /// the leaf. The grant then settled over a leaf it never stored: "guest
-    /// MMU publication live descriptor mismatch", and the carrier was
-    /// quarantined. Every exclusion now settles the MM's applied grants
-    /// first, so the grant's alias edge exists when the return releases it.
+    /// #3153, the interleaving that killed the carrier under load: another
+    /// CPU's exclusion of the MM landing between CPU 0's grant application
+    /// and its host publication, then settling an owed return over the
+    /// grant's leaf. CPU 0's ring now crosses from inside the MM's editor,
+    /// so that exclusion is refused (`Busy`, not now) and changes nothing:
+    /// the grant stays pending, no page is witnessed, the leaf is the
+    /// grant's own, and CPU 0's crossing publishes it exactly.
     #[test]
-    fn an_exclusion_settles_an_applied_grant_before_its_page_s_owed_return() {
-        let settled = settle_fresh_private_grant_on_cpu0_after(
+    fn an_exclusion_cannot_land_between_a_grant_s_application_and_its_publication() {
+        let mut applied_leaf = 0;
+        let (private_pages, _, leaf) = settle_fresh_private_grant_on_cpu0_after(
             |_| {},
             |_| {},
             |flight| {
-                let retired = sibling_retires_the_granted_page(flight);
-                cpu1_member_takes_the_exclusion(flight).expect("CPU 1's exclusion settles the MM");
-                assert!(
-                    flight.custody.0.anonymous_pending[0].is_none(),
-                    "the exclusion settled CPU 0's applied grant in edit order"
-                );
-                assert_eq!(
-                    flight.custody.0.private_anonymous_witness.private_pages(),
-                    1,
-                    "the grant's page was witnessed, though retired since"
-                );
-                // The exclusion read the leaf and left it for its return.
-                let (leaf, _) = carrick_mmu_core::x86::descriptor_txn::read_terminal_descriptor(
+                applied_leaf = carrick_mmu_core::x86::descriptor_txn::read_terminal_descriptor(
                     &flight.custody.0._vm.words(),
                     flight.root,
                     carrick_guest_arch::UserVa::new(flight.fault_va),
                 )
-                .unwrap();
-                assert_eq!(leaf, retired, "settling a grant stores no descriptor");
-                owed_return_of_the_granted_page_settles(flight)
-                    .expect("the return clears the leaf and releases the grant's alias");
+                .unwrap()
+                .0;
+                cpu1_member_takes_the_exclusion(flight)
+                    .expect("CPU 1's refused exclusion is not now, never fatal");
+                assert!(
+                    flight.custody.0.anonymous_pending[0].is_some(),
+                    "the editor-held grant stays pending for its own crossing"
+                );
+                assert_eq!(
+                    flight.custody.0.private_anonymous_witness.private_pages(),
+                    0,
+                    "the refused exclusion witnessed nothing"
+                );
+                assert!(!flight.custody.0._vm.is_quarantined());
             },
-        );
-        let (private_pages, _, leaf) =
-            settled.expect("CPU 0's own crossing finds its grant already settled");
-        assert_eq!(private_pages, 1, "the grant is witnessed once, not twice");
-        assert_eq!(leaf, 0, "the owed return cleared the leaf");
+            RingCrossing::HoldingEditor,
+        )
+        .expect("CPU 0's editor-held crossing publishes its grant");
+        assert_eq!(private_pages, 1, "the grant is witnessed once");
+        assert_eq!(leaf, applied_leaf, "the published leaf is the grant's own");
     }
 
-    /// #3153, the refusal: an exclusion settles only a grant whose receipt
-    /// its ring already applied. A grant the host submitted and the ring has
-    /// not applied yet has stored no leaf; the exclusion leaves it pending,
-    /// witnesses no page for it, and it settles at its own crossing.
+    /// #3153: an exclusion of the MM taken while the host has submitted a
+    /// grant that the ring has not applied (no editor is held yet) settles
+    /// nothing for it; the grant settles at its own editor-held crossing.
     #[test]
     fn an_exclusion_leaves_a_submitted_grant_its_ring_has_not_applied_pending() {
         let (private_pages, _, _) = settle_fresh_private_grant_on_cpu0_after(
@@ -2883,29 +2859,31 @@ mod forward_execution_tests {
                 assert!(!flight.custody.0._vm.is_quarantined());
             },
             |_| {},
+            RingCrossing::HoldingEditor,
         )
         .expect("the grant settles at its own crossing");
         assert_eq!(private_pages, 1);
     }
 
-    /// #3153: the same sibling `munmap` with its return still owed when CPU
-    /// 0's own crossing settles the grant, with no exclusion in between (the
-    /// most frequent failure: "live descriptor mismatch" or "private witness
-    /// terminal/backing mismatch" on a retired leaf of the grant's own
-    /// frame). The retired leaf still names this grant's frame; it settles.
+    /// #3153, the refusal: an applied receipt that crosses after its ring
+    /// released the MM's editor (the order this issue removed, in which a
+    /// sibling could edit the leaves first) is refused before anything is
+    /// published or witnessed.
     #[test]
-    fn a_grant_settles_over_its_page_a_sibling_already_unmapped() {
-        use carrick_mmu_core::x86::descriptor_txn::{PRESENT, PRIVATE, RETIRED};
-        let (private_pages, _, leaf) = settle_fresh_private_grant_on_cpu0_after(
+    fn an_applied_grant_crossing_after_its_editor_s_release_is_refused() {
+        let refused = settle_fresh_private_grant_on_cpu0_after(
             |_| {},
             |_| {},
             |flight| {
-                sibling_retires_the_granted_page(flight);
+                assert!(flight.custody.0.anonymous_pending[0].is_some());
             },
-        )
-        .expect("the grant settles over its retired page");
-        assert_eq!(private_pages, 1);
-        assert_eq!(leaf & (PRESENT | RETIRED | PRIVATE), RETIRED | PRIVATE);
+            RingCrossing::AfterRelease,
+        );
+        assert!(
+            matches!(&refused, Err(TrapError::Hypervisor(reason))
+                if reason.contains("settled after its editor's release")),
+            "{refused:?}"
+        );
     }
 
     /// #3638: the peer CPU enters and leaves its guest run strictly between
@@ -11883,12 +11861,7 @@ pub fn load_guest_mm<C: Cpl0BootCarrier>(
             carrier
                 .custody_mut()
                 .memory_mut()
-                .publish(
-                    &txn,
-                    publication,
-                    crate::carrier_memory::SettlementCustody::EditorHeld,
-                    &mut inventory,
-                )
+                .publish(&txn, publication, &mut inventory)
                 .map_err(|error| fail(error.to_string()))?;
             used_tables = used_tables
                 .checked_add(publication.tables_linked as usize)

@@ -226,11 +226,10 @@ pub fn settle_owed_returns<J: ReturnJournalAccess, B: OwedReturnRetirement>(
         .map_err(ReturnSettlementError::Journal)
 }
 
-/// Proof that the excluded MM's applied grants and outstanding COW
-/// completions were settled under the current exclusion (#3153, #1482
-/// P0-3). Only [`settle_cow_then_returns`] mints one, after its venue's
-/// grant and COW steps succeeded, so no ring-owned owed return is settled
-/// ahead of a grant or a completion that may name its leaf.
+/// Proof that the excluded MM's outstanding COW completions were settled
+/// under the current exclusion (#1482 P0-3). Only [`settle_cow_then_returns`]
+/// mints one, after its venue's COW step succeeded, so no ring-owned owed
+/// return is settled ahead of a completion that may name its leaf.
 #[must_use]
 #[derive(Debug)]
 pub struct CowSettled<'a> {
@@ -253,26 +252,11 @@ impl CowSettled<'_> {
     }
 }
 
-/// A venue's applied-grant, COW, retired-holder reclaim and owed-return steps
-/// under one exclusion.
+/// A venue's COW, retired-holder reclaim and owed-return steps under one exclusion.
 pub trait ExclusionSettlement {
     type Error;
     /// What the venue's owed-return step answered.
     type Returns;
-    /// Settle every grant of the excluded MM that its ring already applied
-    /// and this venue has not yet settled (#3153). The ring releases the
-    /// MM's editor before its applied receipt crosses, so a sibling's
-    /// `munmap` may already have retired the grant's leaves. Settlement
-    /// follows edit order: the grant that made a leaf settles before the
-    /// owed return that clears it, or the return would settle ahead of the
-    /// venue's record of the leaf it clears. The editor is excluded, so a
-    /// grant with no receipt has made no leaf and stays pending. A venue
-    /// whose grant settlement reads no leaf and keeps no record an owed
-    /// return releases has nothing to order and answers `Ok(())`.
-    fn settle_applied_grants(
-        &mut self,
-        excluded: &carrick_sched_core::ExcludedEditor<'_>,
-    ) -> Result<(), Self::Error>;
     /// Settle every outstanding COW completion of the excluded MM: a retired
     /// leaf may name a replacement frame whose completion is not yet
     /// published. A completion the guest has not finished stays outstanding.
@@ -297,14 +281,13 @@ pub trait ExclusionSettlement {
 }
 
 /// The one sequence every exclusion obtained for settlement runs, on every
-/// venue (#1482): the excluded MM's applied grants (#3153), its outstanding
-/// COW completions, retired fork holders through the existing quarantine
-/// drain, then its owed returns. A failed step settles no return.
+/// venue (#1482): the excluded MM's outstanding COW completions, retired fork
+/// holders through the existing quarantine drain, then its owed returns. A
+/// failed step settles no return.
 pub fn settle_cow_then_returns<V: ExclusionSettlement>(
     venue: &mut V,
     excluded: &carrick_sched_core::ExcludedEditor<'_>,
 ) -> Result<V::Returns, V::Error> {
-    venue.settle_applied_grants(excluded)?;
     venue.settle_cow_completions(excluded)?;
     venue.reclaim_retired_holders(excluded)?;
     let cow = CowSettled {
