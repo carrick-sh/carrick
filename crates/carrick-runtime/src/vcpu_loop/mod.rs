@@ -4530,6 +4530,82 @@ pub(crate) mod tests {
     }
     pub(crate) use test_carrier_graph_with_dispatcher;
 
+    /// Shared test fixture for an EL1 zone + admitted `MmPortal` bound to a
+    /// carrier slot, reused across `vcpu_loop` unit tests (`zone.rs`,
+    /// `ipc_lock_park_tests.rs`).
+    pub(super) struct TestOwnerZonePortal {
+        pub(super) zone: &'static carrick_el1_abi::ZoneTables,
+        pub(super) region_ptr: *mut u8,
+        pub(super) mm_raw: u64,
+        portal: &'static carrick_el1_linux::mm_portal::MmPortal<
+            'static,
+            carrick_el1_linux::mm_portal::test_support::NoPin,
+        >,
+        handle: carrick_core_abi::El1MmHandle,
+    }
+
+    impl TestOwnerZonePortal {
+        pub(super) fn new_zone_only() -> &'static carrick_el1_abi::ZoneTables {
+            Box::leak(Box::new(
+                carrick_el1_linux::mm_portal::test_support::Region::new(),
+            ))
+            .zone()
+        }
+
+        pub(super) fn new_leaked(mm_raw: u64, carrier_id: u64) -> Self {
+            use carrick_el1_linux::mm_portal::{
+                MmPortal,
+                test_support::{ROOT, Region, admit_notified, nodes},
+            };
+            let carrier = std::num::NonZeroU64::new(carrier_id).expect("nonzero carrier id");
+            let region = Box::leak(Box::new(Region::new()));
+            let zone = region.zone();
+            let mm = admit_notified(region, mm_raw, ROOT, 1, 0);
+            let view = Box::leak(Box::new(nodes(region)));
+            let portal = Box::leak(Box::new(
+                MmPortal::new(carrier, region.table(), &zone.spaces, view)
+                    .with_zone(zone)
+                    .unwrap(),
+            ));
+            let handle = portal.admitted_handle(mm, 0).unwrap();
+            assert!(region.portal_slots().bind_carrier(carrier));
+            Self {
+                zone,
+                region_ptr: region.ptr.as_ptr(),
+                mm_raw: mm.raw(),
+                portal,
+                handle,
+            }
+        }
+
+        pub(super) fn observe_editor_wait(&self) -> carrick_core_abi::PortalOwnerWait {
+            self.portal
+                .observe_wait(self.handle, carrick_core_abi::PortalWaitCause::Editor)
+                .unwrap()
+                .unwrap()
+        }
+
+        pub(super) fn try_begin_editor(
+            zone: &'static carrick_el1_abi::ZoneTables,
+            space_mm: u64,
+            mm_raw: u64,
+            slot: u8,
+            worker: u32,
+        ) -> impl Drop + 'static {
+            let access = carrick_el1::substrate::sched::object_wait::space_access(
+                zone,
+                carrick_sched_core::SlotId::new(slot),
+            );
+            access
+                .try_begin_edit(
+                    zone.spaces.find(space_mm).unwrap(),
+                    mm_raw,
+                    carrick_sched_core::EditorHolder::from_worker(worker).unwrap(),
+                )
+                .unwrap()
+        }
+    }
+
     #[test]
     fn clone_tid_pair_waits_for_live_sibling_gate_before_any_output() {
         use carrick_el1_abi::PortalWaitCause;
@@ -4796,7 +4872,6 @@ pub(crate) mod tests {
 
     #[test]
     fn serial_host_native_owner_wait_fatal_callback_budget() {
-        use carrick_el1_linux::mm_portal::test_support::{ROOT, Region, admit_notified};
         use carrick_kernel::kernel::continuation::{NativeOwnerWaitRegistration, NativeWaitSource};
         use carrick_kernel::kernel::objects::TaskWakeEnrollment;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4808,10 +4883,9 @@ pub(crate) mod tests {
                 test_carrier_graph_with_dispatcher!(73_900, SyscallDispatcher::new());
             root.thread()
                 .set_affinity(carrick_hal::CpuAffinity::from_words(&[1]));
-            let region = Box::leak(Box::new(Region::new()));
-            let zone = region.zone();
-            let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
-            admit_notified(region, root.shared().mm().id().raw(), ROOT, 1, 0);
+            let owner_portal = TestOwnerZonePortal::new_leaked(root.shared().mm().id().raw(), 713);
+            let zone = owner_portal.zone;
+            let _published = host_globals.publish_el1_region(owner_portal.region_ptr);
             let mut owner = native_owner_fixture(&root, zone);
             let callbacks = Arc::new(AtomicUsize::new(0));
             let mut waits = Vec::new();

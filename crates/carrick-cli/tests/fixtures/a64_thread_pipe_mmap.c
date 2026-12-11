@@ -2,17 +2,22 @@
  * Two live threads reading from ring pipes into untouched anonymous mmap pages
  * (#3901 N1 / IPC owner-memory convergence witness).
  *
- * Round 1 (blocking read -> Custody -> untouched mmap destination):
+ * Round 1 (blocking worker read -> Custody -> untouched mmap destination):
  *   The worker maps a fresh, untouched anonymous page `buf1` and blocks in
  *   `read(pipe_a[0], buf1, 4)` on an empty pipe. Root sleeps 25 ms in ring
- *   (`nanosleep`) and writes "MMAP" to `pipe_a[1]`, waking the worker through
- *   `ZoneWaitEnding::Custody` -> shared `resume_ipc_operation` + host copyout
- *   into the non-resident page.
+ *   (`nanosleep`) and writes "MMAP" to `pipe_a[1]`.
  *
- * Round 2 (ready pipe -> untouched mmap destination across callee frame):
- *   The worker writes "PAGE" to `pipe_b[1]` and publishes `worker_wrote = 1`.
- *   Root maps a second untouched anonymous page `buf2` and calls a noinline
- *   helper that issues `read(pipe_b[0], buf2, 4)` and checks the bytes and
+ * Round 2 (blocking root read -> Custody -> untouched mmap destination):
+ *   Root maps a fresh, untouched anonymous page `buf2` and blocks in
+ *   `read(pipe_b[0], buf2, 2)` on an empty pipe while the worker sleeps 25 ms
+ *   and writes "PA" to `pipe_b[1]`, waking root through
+ *   `ZoneWaitEnding::Custody` -> shared `resume_ipc_operation` + copyout into
+ *   the non-resident page.
+ *
+ * Round 3 (ready pipe -> untouched mmap destination across callee frame):
+ *   The worker writes "GE" to `pipe_c[1]` and publishes `worker_wrote = 1`.
+ *   Root maps a third untouched anonymous page `buf3` and calls a noinline
+ *   helper that issues `read(pipe_c[0], buf3, 2)` and checks the bytes and
  *   its return link/frame state.
  *
  * The worker exits via raw `exit(0)` (CLONE_CHILD_CLEARTID); root joins on
@@ -23,7 +28,7 @@
  *   92: clone failed
  *   93: root write to pipe_a failed
  *   94: mmap failed
- *   95: root read from pipe_b into untouched mmap failed or wrong bytes
+ *   95: root read from pipe_b or pipe_c into untouched mmap failed or wrong bytes
  *   96: join futex wait failed or tidword not cleared
  *   97: worker reported failure
  */
@@ -100,6 +105,7 @@ static __attribute__((noreturn)) void exit_thread(int code) {
 
 static int pipe_a[2];
 static int pipe_b[2];
+static int pipe_c[2];
 static volatile u32 tidword = 1;
 static volatile u32 worker_state = 0; /* 1 = entered, 2 = ok, 3 = err */
 static volatile u32 worker_wrote = 0;
@@ -132,7 +138,7 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         exit_thread(0);
     }
     __atomic_store_n(&worker_state, 1, __ATOMIC_RELEASE);
-    /* Block on empty pipe_a[0] into the untouched mmap page `buf1`. */
+    /* Round 1: block on empty pipe_a[0] into untouched mmap page `buf1`. */
     i64 n = read_into_page(pipe_a[0], buf1, 4);
     if (n != 4 || buf1[0] != 'M' || buf1[1] != 'M' || buf1[2] != 'A' || buf1[3] != 'P') {
         __atomic_store_n(&worker_state, 3, __ATOMIC_RELEASE);
@@ -141,10 +147,16 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
     for (int i = 0; i < 4; i++) {
         worker_result[i] = buf1[i];
     }
-    /* Now write "PAGE" to pipe_b[1] before root reads into its untouched mmap page. */
-    const char page[4] = { 'P', 'A', 'G', 'E' };
-    i64 w = sys3(64, (u64)pipe_b[1], (u64)page, 4);
-    if (w != 4) {
+    /* Round 2: let root block on empty pipe_b[0] into untouched `buf2`, then wake it. */
+    sleep_ms(25);
+    const char pa[2] = { 'P', 'A' };
+    if (sys3(64, (u64)pipe_b[1], (u64)pa, 2) != 2) {
+        __atomic_store_n(&worker_state, 3, __ATOMIC_RELEASE);
+        exit_thread(0);
+    }
+    /* Round 3: write "GE" to pipe_c[1] before root reads into untouched `buf3`. */
+    const char ge[2] = { 'G', 'E' };
+    if (sys3(64, (u64)pipe_c[1], (u64)ge, 2) != 2) {
         __atomic_store_n(&worker_state, 3, __ATOMIC_RELEASE);
         exit_thread(0);
     }
@@ -175,10 +187,8 @@ static i64 spawn_worker(void) {
 }
 
 void _start(void) {
-    if (sys2(59, (u64)pipe_a, 0) != 0) {
-        exit_group(91);
-    }
-    if (sys2(59, (u64)pipe_b, 0) != 0) {
+    if (sys2(59, (u64)pipe_a, 0) != 0 || sys2(59, (u64)pipe_b, 0) != 0 ||
+        sys2(59, (u64)pipe_c, 0) != 0) {
         exit_group(91);
     }
     if (spawn_worker() < 0) {
@@ -192,15 +202,25 @@ void _start(void) {
     if (sys3(64, (u64)pipe_a[1], (u64)mmap_msg, 4) != 4) {
         exit_group(93);
     }
-    while (__atomic_load_n(&worker_wrote, __ATOMIC_ACQUIRE) == 0) {
-        sleep_ms(1);
-    }
+    /* Round 2: root blocks on empty pipe_b[0] into untouched mmap page `buf2`. */
     char *buf2 = mmap_untouched_page();
     if (!buf2) {
         exit_group(94);
     }
-    i64 n = read_into_page(pipe_b[0], buf2, 4);
-    if (n != 4 || buf2[0] != 'P' || buf2[1] != 'A' || buf2[2] != 'G' || buf2[3] != 'E') {
+    i64 n2 = read_into_page(pipe_b[0], buf2, 2);
+    if (n2 != 2 || buf2[0] != 'P' || buf2[1] != 'A') {
+        exit_group(95);
+    }
+    /* Round 3: ready read from pipe_c[0] into untouched mmap page `buf3`. */
+    while (__atomic_load_n(&worker_wrote, __ATOMIC_ACQUIRE) == 0) {
+        sleep_ms(1);
+    }
+    char *buf3 = mmap_untouched_page();
+    if (!buf3) {
+        exit_group(94);
+    }
+    i64 n3 = read_into_page(pipe_c[0], buf3, 2);
+    if (n3 != 2 || buf3[0] != 'G' || buf3[1] != 'E') {
         exit_group(95);
     }
     struct timespec join_timeout = { 20, 0 };
@@ -222,7 +242,7 @@ void _start(void) {
     }
     char out[9] = {
         worker_result[0], worker_result[1], worker_result[2], worker_result[3],
-        buf2[0], buf2[1], buf2[2], buf2[3], '\n',
+        buf2[0], buf2[1], buf3[0], buf3[1], '\n',
     };
     (void)sys3(64, 1, (u64)out, 9);
     exit_group(42);

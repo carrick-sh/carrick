@@ -71,6 +71,8 @@ struct SoftRunSummary {
     executor_entries: u64,
     /// Zone-wait `Custody` resumes that ran through the shared IPC resume path.
     ipc_custody_resumes: u64,
+    /// `IPC_HANDBACK_NR` traps settled through the shared `drive_ipc_route` path.
+    ipc_handbacks: u64,
     /// The root vCPU's soft-CPU work across the whole run; absent when the
     /// carrier failed.
     soft_cpu: Option<SoftCpuWork>,
@@ -235,10 +237,11 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         census_published: false,
         executor_entries: 0,
         ipc_custody_resumes: 0,
+        ipc_handbacks: 0,
         soft_cpu: None,
     };
     let status = match run_root(&config, options.stall_report) {
-        Ok((run, executor_entries, ipc_custody_resumes)) => {
+        Ok((run, metrics)) => {
             use std::io::Write as _;
             std::io::stdout().write_all(&run.stdout)?;
             std::io::stdout().flush()?;
@@ -264,8 +267,9 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                     .collect()
             });
             summary.census_published = publish_census(&run.engine)?;
-            summary.executor_entries = executor_entries;
-            summary.ipc_custody_resumes = ipc_custody_resumes;
+            summary.executor_entries = metrics.executor_entries;
+            summary.ipc_custody_resumes = metrics.ipc_custody_resumes;
+            summary.ipc_handbacks = metrics.ipc_handbacks;
             summary.soft_cpu = Some(SoftCpuWork::from_vcpu(
                 run.engine.vcpu().run_work(),
                 run.engine.vcpu().memory_exit_census(),
@@ -305,13 +309,11 @@ fn run_root(
 ) -> Result<
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
-        u64,
-        u64,
+        carrick_runtime::vcpu_loop::executor::carrier::CarrierRunMetrics,
     ),
     String,
 > {
     carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(config, stall_report)
-        .map(|(run, metrics)| (run, metrics.executor_entries, metrics.ipc_custody_resumes))
 }
 
 /// Anywhere else the soft CPU's block runner refuses the host.
@@ -322,8 +324,7 @@ fn run_root(
 ) -> Result<
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
-        u64,
-        u64,
+        carrick_runtime::vcpu_loop::executor::carrier::CarrierRunMetrics,
     ),
     String,
 > {

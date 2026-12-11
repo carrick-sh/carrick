@@ -21,7 +21,7 @@
 )]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use carrick_hal::guest_arch_binding::core_arch::CpuId;
@@ -70,6 +70,23 @@ pub(crate) type ServiceOf<S, B> = <B as IsaTaskBinding<S>>::Service;
 pub(crate) type RunExitOf<S, B> = <ServiceOf<S, B> as IsaExitService<S, B>>::RunExit;
 /// The run's one completion: its terminal exit, or the lane error that ended it.
 pub(crate) type RunCompletion<S, B> = Result<RunExitOf<S, B>, String>;
+
+/// Shared per-run carrier counters collected alongside a `CarrierExecutor` run
+/// (carrier-specific tally plus IPC `Custody` resume and handback counts).
+#[derive(Default)]
+pub(crate) struct CarrierRunReport<T = ()> {
+    pub(crate) tally: std::sync::Mutex<T>,
+    pub(crate) ipc_custody_resumes: AtomicU64,
+    pub(crate) ipc_handbacks: AtomicU64,
+}
+
+/// Snapshot of carrier-level counters returned at the end of a carrier run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CarrierRunMetrics {
+    pub executor_entries: u64,
+    pub ipc_custody_resumes: u64,
+    pub ipc_handbacks: u64,
+}
 
 /// Hands each bound CPU's seat to the one executor created for it.
 pub(crate) trait CarrierSeatFactory: Send + Sync + 'static {

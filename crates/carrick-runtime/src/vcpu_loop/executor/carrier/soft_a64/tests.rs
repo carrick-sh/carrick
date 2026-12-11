@@ -1239,23 +1239,54 @@ fn soft_a64_ipc_handback_route_completes_via_complete_forward_and_preserves_el0_
 
     let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
 
-    // Guest code:
-    //   svc #0              (x8 = IPC_HANDBACK_NR, x0 = packed IpcOpToken)
-    //   eor x1, x19, x20    (0 if EL0 callee-saved regs survived intact)
-    //   add x0, x0, x1      (x0 == 6 from pipe read)
-    //   add x0, x0, #36     (x0 == 42)
-    //   movz x8, #94        (SYS_exit_group)
+    // Guest code (runs after the EL0 trampoline `eret`s into EL0):
+    //   sub x2, sp, #16        (slot where host placed packed IpcOpToken)
+    //   ldr x0, [x2]           (x0 = packed IpcOpToken)
+    //   movz x8, #0x0002
+    //   movk x8, #0xca88, lsl #16 (x8 = IPC_HANDBACK_NR = 0xCA88_0002)
+    //   movz x19, #0x5a5
+    //   movz x20, #0x5a5
     //   svc #0
+    //   eor x1, x19, x20       (0 if EL0 callee-saved regs survived intact)
+    //   add x0, x0, x1         (x0 == 6 from pipe read)
+    //   sub x2, sp, #64        (buf_va = sp - 64)
+    //   ldrb w3, [x2]          (first byte copied from pipe == 'r' = 0x72)
+    //   sub w3, w3, #0x72      (0 if payload landed in buf_va)
+    //   add x0, x0, x3
+    //   add x0, x0, #36        (x0 == 42)
+    //   movz x8, #94           (SYS_exit_group)
+    //   svc #0
+    const SUB_X2_SP_16: u32 = 0xd100_43e2;
+    const LDR_X0_X2: u32 = 0xf940_0040;
+    const MOVZ_X8_0002: u32 = 0xd280_0048;
+    const MOVK_X8_CA88_LSL16: u32 = 0xf2b9_5108;
+    const MOVZ_X19_5A5: u32 = 0xd280_b4b3;
+    const MOVZ_X20_5A5: u32 = 0xd280_b4b4;
     const SVC_0: u32 = 0xd400_0001;
     const EOR_X1_X19_X20: u32 = 0xca14_0261;
     const ADD_X0_X0_X1: u32 = 0x8b01_0000;
+    const SUB_X2_SP_64: u32 = 0xd101_03e2;
+    const LDRB_W3_X2: u32 = 0x3940_0043;
+    const SUB_W3_W3_R: u32 = 0x5101_c863;
+    const ADD_X0_X0_X3: u32 = 0x8b03_0000;
     const ADD_X0_X0_36: u32 = 0x9100_9000;
     const MOV_X8_94: u32 = 0xd280_0bc8;
+    assert_eq!(carrick_el1_abi::ipc::IPC_HANDBACK_NR, 0xCA88_0002);
     let elf = program_elf(
         &[
+            SUB_X2_SP_16,
+            LDR_X0_X2,
+            MOVZ_X8_0002,
+            MOVK_X8_CA88_LSL16,
+            MOVZ_X19_5A5,
+            MOVZ_X20_5A5,
             SVC_0,
             EOR_X1_X19_X20,
             ADD_X0_X0_X1,
+            SUB_X2_SP_64,
+            LDRB_W3_X2,
+            SUB_W3_W3_R,
+            ADD_X0_X0_X3,
             ADD_X0_X0_36,
             MOV_X8_94,
             SVC_0,
@@ -1274,7 +1305,9 @@ fn soft_a64_ipc_handback_route_completes_via_complete_forward_and_preserves_el0_
     engine.bind_task_snapshot_identity(mm.raw(), mm.raw());
 
     let sp = Aarch64Vcpu::get_reg(engine.vcpu_mut(), Reg::Sp).expect("initial sp");
-    let buf_va = (sp - 64) & !0xf;
+    assert_eq!(sp & 0xf, 0, "initial SP_EL0 must be 16-byte aligned");
+    let token_slot_va = sp - 16;
+    let buf_va = sp - 64;
 
     let owner = root.kernel().ipc().expect("kernel ipc");
     struct ClearIpcWindow;
@@ -1337,23 +1370,8 @@ fn soft_a64_ipc_handback_route_completes_via_complete_forward_and_preserves_el0_
         })
         .expect("begin ipc op");
     let packed = token.into_raw().pack();
-
-    engine
-        .vcpu_mut()
-        .set_reg(Reg::X(0), packed)
-        .expect("set packed token");
-    engine
-        .vcpu_mut()
-        .set_reg(Reg::X(8), carrick_el1_abi::ipc::IPC_HANDBACK_NR)
-        .expect("set IPC_HANDBACK_NR");
-    engine
-        .vcpu_mut()
-        .set_reg(Reg::X(19), 0x5a5)
-        .expect("set x19 sentinel");
-    engine
-        .vcpu_mut()
-        .set_reg(Reg::X(20), 0x5a5)
-        .expect("set x20 sentinel");
+    carrick_guest_mem::GuestMemory::write_bytes(&mut engine, token_slot_va, &packed.to_le_bytes())
+        .expect("write packed token onto guest stack");
 
     let state = MigratableTaskState {
         cpu: engine.snapshot_initial_task_state().expect("snapshot"),
