@@ -22,13 +22,8 @@ use carrick_abi::{LinuxCloneFlags, syscall::nr};
 use carrick_el1_abi::ipc::pipe::{End, WaitFor};
 use carrick_el1_abi::ipc::{IpcBacking, IpcObjectHandle, object_wait_key};
 use carrick_el1_abi::{Aarch64ParkedContext, ZoneTables};
-use carrick_el1_linux::mm_portal::{
-    MmPortal,
-    test_support::{ROOT, Region, admit_notified, nodes},
-};
 use carrick_kernel::el1_zone::HostLockWait;
 use carrick_sched_core::object_wait::OwnedObjectWakeEffects;
-use std::num::NonZeroU64;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -116,7 +111,7 @@ impl Drop for LaneHolder {
 /// the time this returns; dropping the operation rolls the create back.
 pub(super) fn contended_pipe2()
 -> Box<carrick_kernel::kernel::continuation::ipc_lock::RetainedIpcLockOperation> {
-    let zone = Box::leak(Box::new(Region::new())).zone();
+    let zone = TestOwnerZonePortal::new_zone_only();
     let dispatcher = SyscallDispatcher::new();
     let context = dispatcher.capture_one_task_context().unwrap();
     crate::host_globals_tests::with_test_zone(zone, || {
@@ -185,28 +180,11 @@ pub(super) fn exercise_ipc_lock_park(case: IpcLockCase) {
     let root = kernel.dispatcher.capture_one_task_context().unwrap();
     root.thread()
         .set_affinity(carrick_hal::CpuAffinity::from_words(&[1]));
-    let region = Box::leak(Box::new(Region::new()));
-    let zone = region.zone();
-    let mm = admit_notified(region, root.shared().mm().id().raw(), ROOT, 1, 0);
-    let view = Box::leak(Box::new(nodes(region)));
-    let portal = Box::leak(Box::new(
-        MmPortal::new(
-            NonZeroU64::new(716).unwrap(),
-            region.table(),
-            &zone.spaces,
-            view,
-        )
-        .with_zone(zone)
-        .unwrap(),
-    ));
-    let handle = portal.admitted_handle(mm, 0).unwrap();
-    assert!(
-        region
-            .portal_slots()
-            .bind_carrier(NonZeroU64::new(716).unwrap())
-    );
+    let owner_portal = TestOwnerZonePortal::new_leaked(root.shared().mm().id().raw(), 716);
+    let zone = owner_portal.zone;
+    let mm_raw = owner_portal.mm_raw;
     let host_globals = carrick_test_support::HostGlobalsLease::acquire();
-    let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
+    let _published = host_globals.publish_el1_region(owner_portal.region_ptr);
     // A second live thread of the same process: its MM editor refuses the
     // resumed create's output in `OutputRefusedOnResume`.
     let sibling = root
@@ -425,7 +403,7 @@ pub(super) fn exercise_ipc_lock_park(case: IpcLockCase) {
 
                 // 2. The production executor routes the outcome: enroll on the
                 // lock's release and surrender the executor.
-                state.zone_mm = Some(mm.raw());
+                state.zone_mm = Some(mm_raw);
                 let mut snapshot = executor::tests::task_state(&root, 503).cpu;
                 let carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu) = &mut snapshot else {
                     unreachable!()
@@ -615,17 +593,8 @@ pub(super) fn exercise_ipc_lock_park(case: IpcLockCase) {
                 let editor = (case == IpcLockCase::OutputRefusedOnResume).then(|| {
                     let sibling_mm = sibling.shared().mm().id().raw();
                     scope.spawn(move || {
-                        let access = carrick_el1_linux::sched::object_wait::space_access(
-                            zone,
-                            carrick_sched_core::SlotId::new(1),
-                        );
-                        let editor = access
-                            .try_begin_edit(
-                                zone.spaces.find(sibling_mm).unwrap(),
-                                mm.raw(),
-                                carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
-                            )
-                            .unwrap();
+                        let editor =
+                            TestOwnerZonePortal::try_begin_editor(zone, sibling_mm, mm_raw, 1, 1);
                         editor_tx.send(()).unwrap();
                         let _ = edit_release_rx.recv_timeout(HOLDER_BOUND);
                         drop(editor);
@@ -633,10 +602,7 @@ pub(super) fn exercise_ipc_lock_park(case: IpcLockCase) {
                 });
                 if editor.is_some() {
                     editor_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    let wait = portal
-                        .observe_wait(handle, carrick_el1_abi::PortalWaitCause::Editor)
-                        .unwrap()
-                        .unwrap();
+                    let wait = owner_portal.observe_editor_wait();
                     engine.copyout_prepare = None;
                     engine.copyout_owner_probe = Some(CopyoutOwnerProbe::new(wait, zone));
                 }
@@ -990,7 +956,7 @@ fn pipe2_lane_contention_does_not_exhaust_the_default_executor_pool() {
     const PINNED: Duration = Duration::from_secs(3);
     let workers = default_single_cpu_pool();
     let waiters = workers + 1;
-    let zone = Box::leak(Box::new(Region::new())).zone();
+    let zone = TestOwnerZonePortal::new_zone_only();
     let dispatcher = SyscallDispatcher::new();
     let context = dispatcher.capture_one_task_context().unwrap();
     let owner = context.kernel().ipc().unwrap();

@@ -21,7 +21,7 @@
 //!   the shared soft root boot, then the root's pool over this seat,
 //!   binding and service, as KVM x86 and soft x86 run theirs.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
@@ -642,20 +642,7 @@ struct PendingIpcOwnerPhysical {
     frame: Option<SoftA64ForwardFrame>,
 }
 
-/// Shared per-run report counters accumulated by `SoftA64ExitService`.
-#[derive(Default)]
-pub(crate) struct SoftA64RunReport {
-    tally: Mutex<SoftRunTally>,
-    ipc_custody_resumes: AtomicU64,
-}
-
-/// Run-level executor pool metrics returned alongside `SoftProcessRun` from
-/// [`run_soft_a64_root`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SoftA64RunMetrics {
-    pub executor_entries: u64,
-    pub ipc_custody_resumes: u64,
-}
+pub use super::CarrierRunMetrics;
 
 /// One soft A64 task's binding: its ARM load identity, its Kernel thread,
 /// and the forward it keeps while parked.
@@ -927,7 +914,7 @@ impl ForwardBinding<SoftA64Seat> for SoftA64TaskBinding {
 pub(crate) struct SoftA64ExitService {
     host: SharedForwardHost,
     capabilities: CarrierCapabilities,
-    report: Arc<SoftA64RunReport>,
+    report: Arc<super::CarrierRunReport<SoftRunTally>>,
     external_signals: HostSignalIngressProducer,
     native_terminal_wakes:
         parking_lot::Mutex<Option<carrick_kernel::kernel::objects::ThreadLifecycleLease>>,
@@ -2194,6 +2181,7 @@ impl SoftA64ExitService {
         let context = binding.fresh_context()?;
         let mut request = SyscallRequest::from_raw(raw);
         if request.number.raw() == carrick_el1_abi::ipc::IPC_HANDBACK_NR {
+            self.report.ipc_handbacks.fetch_add(1, Ordering::Relaxed);
             let zone_mm = Some(context.shared().mm().id().raw());
             let this_tid = context.thread().registry_id();
             let generation = submission.execution_lease_mut()?.generation().raw();
@@ -2424,7 +2412,7 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
     type Shared = (
         SharedForwardHost,
         CarrierCapabilities,
-        Arc<SoftA64RunReport>,
+        Arc<super::CarrierRunReport<SoftRunTally>>,
     );
     type RunExit = GuestTerminal;
     type Ingress = LoadedHostIngress;
@@ -2827,7 +2815,7 @@ impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64Tas
 pub fn run_soft_a64_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
     stall_report: Option<&std::path::Path>,
-) -> Result<(SoftProcessRun<HostBlockRunner>, SoftA64RunMetrics), String> {
+) -> Result<(SoftProcessRun<HostBlockRunner>, CarrierRunMetrics), String> {
     let (run, metrics, _) = execute_root(config, RootDriverStop::default(), stall_report)?;
     Ok((run, metrics))
 }
@@ -2899,7 +2887,7 @@ struct SoftRootDriven {
     /// drops that handle before it samples, so before the carrier retires.
     host: SharedForwardHost,
     report: SoftRunTally,
-    metrics: SoftA64RunMetrics,
+    metrics: CarrierRunMetrics,
 }
 
 fn execute_root(
@@ -2909,7 +2897,7 @@ fn execute_root(
 ) -> Result<
     (
         SoftProcessRun<HostBlockRunner>,
-        SoftA64RunMetrics,
+        CarrierRunMetrics,
         GuestTerminal,
     ),
     String,
@@ -3112,7 +3100,7 @@ fn drive_root_pool(
     let shared = (
         SharedForwardHost::new(Arc::clone(dispatcher)),
         capabilities,
-        Arc::<SoftA64RunReport>::default(),
+        Arc::<super::CarrierRunReport<SoftRunTally>>::default(),
     );
     let budget = config.max_syscalls.max(1);
     let futex = Arc::new(carrick_thread::thread::FutexTable::new());
@@ -3242,6 +3230,7 @@ fn drive_root_pool(
     let report = Arc::try_unwrap(report)
         .map_err(|_| "the soft A64 run report outlived its pool".to_owned())?;
     let ipc_custody_resumes = report.ipc_custody_resumes.into_inner();
+    let ipc_handbacks = report.ipc_handbacks.into_inner();
     let report = report
         .tally
         .into_inner()
@@ -3250,9 +3239,10 @@ fn drive_root_pool(
         terminal,
         host,
         report,
-        metrics: SoftA64RunMetrics {
+        metrics: CarrierRunMetrics {
             executor_entries,
             ipc_custody_resumes,
+            ipc_handbacks,
         },
     })
 }

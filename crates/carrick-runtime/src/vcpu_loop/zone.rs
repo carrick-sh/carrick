@@ -4020,12 +4020,7 @@ mod ipc_tests {
     #[test]
     fn drive_ipc_route_parks_owner_memory_wait_and_physical_wait_and_enforces_cancellation_and_receipts()
      {
-        use carrick_el1_linux::mm_portal::{
-            MmPortal,
-            test_support::{ROOT, Region, admit_notified, nodes},
-        };
         use carrick_hal::threaded::NativeOwnerWaitOrigin;
-        use std::num::NonZeroU64;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct TestPhysicalBacking {
@@ -4066,27 +4061,9 @@ mod ipc_tests {
             context.kernel(),
         )));
 
-        let el1_region = Box::leak(Box::new(Region::new()));
-        let zone = el1_region.zone();
-        let mm = admit_notified(el1_region, mm_raw, ROOT, 1, 0);
-        let view = Box::leak(Box::new(nodes(el1_region)));
-        let portal = Box::leak(Box::new(
-            MmPortal::new(
-                NonZeroU64::new(719).unwrap(),
-                el1_region.table(),
-                &zone.spaces,
-                view,
-            )
-            .with_zone(zone)
-            .unwrap(),
-        ));
-        let handle = portal.admitted_handle(mm, 0).unwrap();
-        assert!(
-            el1_region
-                .portal_slots()
-                .bind_carrier(NonZeroU64::new(719).unwrap())
-        );
-        let _published = host_globals.publish_el1_region(el1_region.ptr.as_ptr());
+        let owner_portal = super::super::tests::TestOwnerZonePortal::new_leaked(mm_raw, 719);
+        let zone = owner_portal.zone;
+        let _published = host_globals.publish_el1_region(owner_portal.region_ptr);
 
         let buf_va = 0x71_1020_u64;
         let request = SyscallRequest::new(
@@ -4098,21 +4075,10 @@ mod ipc_tests {
         crate::host_globals_tests::with_test_zone(zone, || {
             // Subcase A: OwnerMemoryWait -> OwnerZoneParked -> negative foreign-serial
             // refusal -> release -> resume -> Complete.
-            let access = carrick_el1_linux::sched::object_wait::space_access(
-                zone,
-                carrick_sched_core::SlotId::new(1),
+            let editor = super::super::tests::TestOwnerZonePortal::try_begin_editor(
+                zone, mm_raw, mm_raw, 1, 1,
             );
-            let editor = access
-                .try_begin_edit(
-                    zone.spaces.find(mm_raw).unwrap(),
-                    mm_raw,
-                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
-                )
-                .unwrap();
-            let wait = portal
-                .observe_wait(handle, carrick_el1_abi::PortalWaitCause::Editor)
-                .unwrap()
-                .unwrap();
+            let wait = owner_portal.observe_editor_wait();
             let (_owner_a, _obj_a, token_a) =
                 pipe_read_operation(&context, mm_raw, buf_va, Some(b"retain"));
             let pending_a = host_ipc::RetainedIpcOperation::new(context.kernel(), token_a).unwrap();
@@ -4220,17 +4186,10 @@ mod ipc_tests {
             );
 
             // Subcase B: Changed race at OwnerMemoryWait enrollment retries immediately.
-            let editor_b = access
-                .try_begin_edit(
-                    zone.spaces.find(mm_raw).unwrap(),
-                    mm_raw,
-                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
-                )
-                .unwrap();
-            let stale_wait = portal
-                .observe_wait(handle, carrick_el1_abi::PortalWaitCause::Editor)
-                .unwrap()
-                .unwrap();
+            let editor_b = super::super::tests::TestOwnerZonePortal::try_begin_editor(
+                zone, mm_raw, mm_raw, 1, 1,
+            );
+            let stale_wait = owner_portal.observe_editor_wait();
             drop(editor_b);
             let (_owner_b, _obj_b, token_b) =
                 pipe_read_operation(&context, mm_raw, buf_va, Some(b"raced!"));
