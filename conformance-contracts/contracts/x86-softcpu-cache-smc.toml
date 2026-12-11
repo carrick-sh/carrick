@@ -37,6 +37,7 @@ vm_free = [
   "carrick-softcpu-x86::softcpu_apic_timer::a_rep_movsq_code_write_inside_a_chained_loop_runs_the_new_block",
   "carrick-softcpu-x86::softcpu_apic_timer::a_faulting_enter_that_partly_wrote_a_chained_code_page_runs_the_new_block",
   "carrick-softcpu-x86::softcpu_apic_timer::a_helper_push_into_a_chained_code_page_cuts_the_chain_before_the_written_block",
+  "carrick-softcpu-x86::softcpu_apic_timer::a_direct_call_push_into_a_chained_code_page_cuts_the_chain_before_the_written_block",
   "carrick-softcpu-x86::softcpu_apic_timer::a_cpuid_view_change_cannot_relink_a_reused_chain_slot_to_itself",
 ]
 [bindings.unresolved]
