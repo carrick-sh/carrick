@@ -2824,6 +2824,49 @@ impl<X: ExecuteBlock + Send> Aarch64Vcpu for SoftAarch64Vcpu<X>
 where
     X::Error: core::fmt::Debug,
 {
+    fn force_clock_host_boundary(&mut self) -> Result<bool, TrapError> {
+        let pc = self.cpu.pc.0;
+        if !carrick_mem::memory::is_carrick_el1_clock_handler_va(pc)
+            && !carrick_mem::memory::is_carrick_el0_clock_stub_va(pc)
+        {
+            if !carrick_aarch64::mailbox::needs_clock_entry_latch(
+                self.read_gpr(8)?,
+                self.cpu.el1.esr.0,
+            ) {
+                return Ok(false);
+            }
+            let Some(mailbox) = self.mailbox.as_mut() else {
+                return Ok(false);
+            };
+            return mailbox
+                .force_clock_host_boundary()
+                .map(|()| false)
+                .map_err(|error| {
+                    TrapError::Hypervisor(format!("mailbox kick latch failed: {error:?}"))
+                });
+        }
+        let Some(mailbox) = self.mailbox.as_mut() else {
+            return Ok(false);
+        };
+        let esr = self.cpu.el1.esr.0;
+        let elr = self.cpu.el1.elr.0;
+        let spsr = self.cpu.el1.spsr.0;
+        let restart = mailbox
+            .clock_kick_restart(pc, elr, spsr, esr)
+            .map_err(|error| {
+                TrapError::Hypervisor(format!("mailbox kick normalization failed: {error:?}"))
+            })?;
+        if let Some(restart) = restart {
+            for (r, value) in restart.registers {
+                self.set_reg(Reg::X(r), value)?;
+            }
+            self.set_reg(Reg::Pc, restart.pc)?;
+            self.set_reg(Reg::Pstate, restart.pstate)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn mailbox_slot(&self) -> Option<usize> {
         self.mailbox.as_ref().map(|_| 0)
     }
@@ -5690,6 +5733,71 @@ mod tests {
         assert!(
             err.to_string().contains("no syscall mailbox"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// A kick inside the EL1 clock handler (`MailboxState::ClockActive`) must
+    /// be normalized back to the original EL0 `SVC` with the mailbox returned to
+    /// `Idle`, so saving/detaching the task never hits `UnexpectedState(3)`.
+    #[test]
+    fn soft_vcpu_force_clock_host_boundary_normalizes_clock_active_kick() {
+        let (mut vmm, _dispatcher, _kernel, _mm) = make_test_vmm();
+        // SAFETY: `Aarch64SyscallMailbox` is `#[repr(C)]` plain integer/atomic ABI storage.
+        let mut storage: Box<carrick_aarch64::mailbox::Aarch64SyscallMailbox> =
+            Box::new(unsafe { core::mem::zeroed() });
+        let ptr = core::ptr::NonNull::from(storage.as_mut());
+        // SAFETY: `storage` outlives `vcpu` and is exclusively owned by this test.
+        let mailbox = unsafe { MailboxSlot::new(ptr, 1) };
+        // Populate `ClockActive` after `MailboxSlot::new` initializes the slot header.
+        storage.state.store(
+            carrick_aarch64::mailbox::MailboxState::ClockActive.raw(),
+            Ordering::Release,
+        );
+        storage.resume_pc = 0x8004;
+        storage.spsr = 0x6000_0000;
+        storage.native_nr = 113;
+        storage.args = [1, 0x2000, 0, 0, 0, 0];
+        storage.resume_x16 = 0x16;
+        storage.resume_x17 = 0x17;
+        let mut vcpu = SoftAarch64Vcpu::new_seated(
+            boot_cpu(0, vmm.boot_count),
+            DummyExecutor,
+            Arc::clone(&vmm.stage2),
+            Arc::clone(&vmm.seat),
+            None,
+            Some(mailbox),
+            vmm.boot_count,
+        );
+        // Outside the clock handler and non-clock syscall: leaves PC and state untouched.
+        vcpu.cpu.pc = ProgramCounter(0x10_0000);
+        vcpu.write_gpr(8, 64).unwrap();
+        assert!(
+            !vcpu
+                .force_clock_host_boundary()
+                .expect("non-clock PC must not fail"),
+            "non-clock PC must not normalize"
+        );
+        assert_eq!(vcpu.get_reg(Reg::Pc).unwrap(), 0x10_0000);
+        assert_eq!(
+            storage.state.load(Ordering::Acquire),
+            carrick_aarch64::mailbox::MailboxState::ClockActive.raw()
+        );
+
+        vcpu.cpu.pc = ProgramCounter(carrick_mem::memory::clock_handler_layout().start + 16);
+        assert!(
+            vcpu.force_clock_host_boundary()
+                .expect("normalize clock kick"),
+            "kick inside ClockActive handler must normalize to EL0 SVC"
+        );
+        assert_eq!(vcpu.get_reg(Reg::Pc).unwrap(), 0x8000);
+        assert_eq!(vcpu.get_reg(Reg::Pstate).unwrap(), 0x6000_0000);
+        assert_eq!(vcpu.get_reg(Reg::X(8)).unwrap(), 113);
+        assert_eq!(vcpu.get_reg(Reg::X(0)).unwrap(), 1);
+        assert_eq!(vcpu.get_reg(Reg::X(1)).unwrap(), 0x2000);
+        assert_eq!(
+            vmm.take_task_continuation_for_executor_switch(&mut vcpu)
+                .expect("detach after clock normalization must succeed"),
+            None
         );
     }
 }
