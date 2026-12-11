@@ -900,19 +900,40 @@ pub fn soft_stall_census() -> String {
             .map(|id| {
                 let rec = zone.record(id);
                 let ident = rec.identity();
+                let claim = rec.claim();
+                let ctx_pc = if matches!(
+                    claim,
+                    carrick_el1_abi::Claim::Queued { .. }
+                        | carrick_el1_abi::Claim::Parked { .. }
+                        | carrick_el1_abi::Claim::Host { .. }
+                ) {
+                    // SAFETY: record is not OnCpu or Free; read-only diagnostic snapshot of EL0 PC/x0.
+                    let ctx = unsafe { rec.ctx_mut() };
+                    Some((
+                        ctx.native.pc,
+                        ctx.native.pstate,
+                        ctx.native.x[0],
+                        ctx.native.x[8],
+                        ctx.saved_syscall_pc(),
+                    ))
+                } else {
+                    None
+                };
                 (
                     id.raw(),
-                    rec.claim(),
+                    claim,
                     ident.tid,
                     ident.serial,
                     rec.holds_custody(),
+                    ctx_pc,
                 )
             })
             .collect();
         let _ = writeln!(
             census,
-            "records 1..=4 (id, claim, tid, serial, custody): {records:?}"
+            "records 1..=4 (id, claim, tid, serial, custody, ctx): {records:?}"
         );
+        census.push_str(&crate::facade::snapshot_last_vcpu_census());
         let c = &zone.counters;
         let claims: Vec<u64> = c.host_claims.iter().map(|n| n.load(Relaxed)).collect();
         let _ = writeln!(
