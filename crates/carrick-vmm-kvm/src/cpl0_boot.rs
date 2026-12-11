@@ -978,6 +978,14 @@ impl Cpl0Carrier {
         )
     }
 
+    /// Total non-zero `IA32_TSC_DEADLINE` (MSR `0x6e0`) timer arms executed
+    /// across every vCPU in this carrier (#3915).
+    pub fn tsc_deadline_arms(&self) -> u64 {
+        (0..self.cpus.len())
+            .map(|index| self.binding(index).tsc_deadline_arms.load())
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// Pages whose PRIVATE native descriptors and physical custody were
     /// checked at the stopped guest's applied owner-grant completion.
     pub fn anonymous_private_pages(&self) -> u64 {

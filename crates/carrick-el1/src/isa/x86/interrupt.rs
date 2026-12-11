@@ -1361,9 +1361,15 @@ impl InterruptBackend for X86Backend {
             unsafe { binding.apic_timer_hz.publish(apic_state) };
         }
         if apic_state == TSC_DEADLINE {
+            let value = deadline.map(|d| d.0.raw()).filter(|v| *v != 0);
             // SAFETY: CPUID qualified IA32_TSC_DEADLINE; the argument uses
             // the same absolute TSC domain as `counter()`.
-            unsafe { interrupts::hardware::arm_tsc_deadline(deadline.map(|d| d.0.raw())) };
+            unsafe { interrupts::hardware::arm_tsc_deadline(value) };
+            if value.is_some() {
+                // SAFETY: this vCPU owns `binding` and just wrote a non-zero
+                // deadline to `IA32_TSC_DEADLINE`.
+                unsafe { binding.tsc_deadline_arms.record_arm() };
+            }
         } else {
             let tsc_hz = self.frequency()?.raw().get();
             let mut apic_hz = apic_state;

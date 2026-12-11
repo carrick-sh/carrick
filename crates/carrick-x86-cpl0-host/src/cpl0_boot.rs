@@ -8018,6 +8018,25 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
         Ok(counters.copy_snapshot())
     }
 
+    /// Total non-zero `IA32_TSC_DEADLINE` (MSR `0x6e0`) timer arms executed
+    /// across every vCPU in this carrier (#3915).
+    pub fn tsc_deadline_arms(&self) -> Result<u64, TrapError> {
+        let custody = self
+            .custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?;
+        let mut total = 0u64;
+        for index in 0..self.cpu_count {
+            total = total.saturating_add(
+                custody
+                    .binding(carrick_guest_arch::CpuId::new(index as u32))
+                    .tsc_deadline_arms
+                    .load(),
+            );
+        }
+        Ok(total)
+    }
+
     pub fn refusal_count(&self, nr: carrick_abi::NativeNr) -> Result<u64, TrapError> {
         let custody = self
             .custody
@@ -11150,6 +11169,7 @@ fn bootstrap_cpu_binding(index: usize, scheduler_witness: u64) -> CpuBinding {
         cr4_snapshot: AtomicU64::new(0),
         owed_resched: core::array::from_fn(|_| AtomicU64::new(0)),
         icr_failing_since: AtomicU64::new(0),
+        tsc_deadline_arms: carrick_x86::cpl0_entry::TscDeadlineArmCounter::zero(),
     }
 }
 
