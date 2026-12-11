@@ -16,7 +16,7 @@ invalidation, CR3 changes and domain shootdowns cannot reuse stale authority.
 Generation changes invalidate alias writes. Clearing or retiring a code page
 also refuses reuse. Debug single-instruction policy and caller block limits
 participate in cache identity. The cache owns at most `X86_RESIDENCY` immutable
-RX blocks (16,384 blocks and 64 MiB of mappings, #2717); one-at-a-time eviction
+RX blocks (65,536 blocks and 256 MiB of code slots, #2717, #3863); one-at-a-time eviction
 occurs between blocks. Shared plans avoid copying decoded vectors on
 hits. No executable pointer survives its owning cache entry.
 

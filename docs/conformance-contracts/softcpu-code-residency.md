@@ -21,21 +21,32 @@ by every 1,024 cold blocks that passed through.
 - **Typed owner budgets.** Each owner passes a `ResidencyBudget`: a
   `ResidentBlocks` count and a `CodeBytes` byte budget. Both hold after every
   insert. A single block larger than the byte budget is kept alone. The
-  owners' budgets are `AARCH64_RESIDENCY` (`carrick-softcpu-aarch64`
-  `dispatch.rs`) and `X86_RESIDENCY` (`carrick-softcpu-x86` `cpu.rs`):
-  16,384 blocks and 64 MiB each.
-- **Bytes are host mappings.** Prepared code reports its footprint through
-  `CodeFootprint`. Each block is published into its own
-  `JitCodeBuffer`, so its footprint is `JitCodeBuffer::mapped_bytes`, the
-  page-rounded mapping (4 KiB for every block up to 4 KiB of host code).
-  At 16,384 blocks the cache holds at most 64 MiB of executable mappings,
-  and the separate mappings stay far below Linux's default
-  `vm.max_map_count` of 65,530.
+  owners' budgets are:
+  - `AARCH64_RESIDENCY` (`carrick-softcpu-aarch64` `dispatch.rs`): 16,384
+    blocks and 64 MiB (unchanged until AArch64 CPython translations are
+    measured).
+  - `X86_RESIDENCY` (`carrick-softcpu-x86` `cpu.rs`): 65,536 blocks and
+    256 MiB (4 KiB per block, paired with 131,072 chain link slots, #3863).
+    An x86 block terminates at every branch, so a CPython regrtest row
+    (`cpython-fnmatch`) needs ~93,000 distinct blocks; under the earlier
+    16,384-block bound it translated ~1.86 million times (~1.7–1.8× slower).
+    **Memory cost:** the larger block cache, metadata and chain link table
+    raise soft x86 peak RSS by ~115 MiB per vCPU on `cpython-fnmatch` and
+    `cpython-getpass` (code slots remain bounded by the 256 MiB `CodeBytes`
+    cap).
+- **Bytes are arena slots.** Since #3710 each block's code lives in a
+  cache-line-rounded slot inside its CPU's `carrick-host-jit::CodeArena`
+  (2 MiB read-execute shared regions), not a separate per-block host mapping.
+  `CodeBytes` counts live slot bytes; raising `X86_RESIDENCY` to 65,536
+  blocks therefore adds only a handful of 2 MiB mappings and stays far below
+  Linux's default `vm.max_map_count` of 65,530.
 - **Reclamation follows eviction.** Evicting an entry drops its value at
-  once. When nothing else holds the block, its `JitCodeBuffer` is unmapped
-  then. On the AArch64 carrier a native link may hold an evicted block until
-  the links are revoked, which happens at least at every dispatcher return,
-  so at most `2 * CHAIN_SLOTS` evicted blocks outlive their entry.
+  once. When nothing else holds the block, its arena slot is returned to the
+  free list immediately and emptied 2 MiB regions (all but one kept region)
+  are unmapped. On the AArch64 carrier a native link may hold an evicted
+  block until the links are revoked, which happens at least at every
+  dispatcher return, so at most `2 * CHAIN_SLOTS` evicted blocks outlive
+  their entry.
 - **Opt-out.** `CARRICK_SOFT_CODE_RESIDENCY=0` (exactly `0`) selects
   `ResidencyBudget::OPT_OUT` for both soft CPUs: 1,024 blocks, no byte
   budget, insertion order. It is the same implementation with no reference
@@ -70,9 +81,15 @@ x86, on `SoftCpu::step_block`:
 - `working_set_of_4096_blocks_stays_resident_across_passes`: each of the
   4,097 blocks translates and emits once at 3, 10 and 30 passes. The FIFO
   translated 12,291, 40,970 and 122,910.
+- `a_runtime_sized_working_set_stays_resident_and_linked`: 60,000 blocks
+  run two passes with zero re-translations, zero evictions, and every block
+  keeping its chained exit link word (#3863).
 - `hot_loop_survives_a_cold_scan`: a 16-block hot loop is never
-  re-translated across 65,536 cold blocks. The FIFO re-translated it after
-  16 cold chunks.
+  re-translated across a 4× `X86_RESIDENCY` cold scan (262,144 cold blocks,
+  196,624 evictions). The FIFO re-translated it after 16 cold chunks.
+- `translating_blocks_makes_no_mapping_call_per_block`: translating 1,024,
+  4,096 and 1.5× `X86_RESIDENCY` (98,304 blocks, 32,768 evictions) makes at
+  most 8 host mapping calls and zero `mprotect` calls.
 - `capacity_eviction_keeps_other_resident_blocks`: one block past the
   budget evicts exactly one block, and the second key stays resident.
 
