@@ -323,6 +323,308 @@ pub(super) fn owner_wait_interruption(
     }
 }
 
+/// Derive killable owner-wait cancellation from a resumed continuation result
+/// and the thread's current fatal/process-exit obligation. Shared by HVF
+/// (`resume_owner_zone`) and Soft A64 (`resume_blocked` owner-zone resume).
+pub(super) fn owner_wait_cancellation_from_result(
+    result: &carrick_kernel::kernel::continuation::ContinuationResult,
+    context: &carrick_kernel::kernel::KernelContext,
+) -> Option<carrick_kernel::kernel::continuation::OwnerWaitCancellation> {
+    use carrick_kernel::kernel::continuation::{ContinuationCompletion, OwnerWaitCancellation};
+    let from_result = match result.completion {
+        ContinuationCompletion::OwnerCancelled(cancellation) => Some(cancellation),
+        _ if result
+            .reserved_signal()
+            .is_some_and(|signal| signal.signum() == carrick_abi::LINUX_SIGKILL) =>
+        {
+            Some(OwnerWaitCancellation::Carrier)
+        }
+        _ => None,
+    };
+    from_result.or_else(|| carrick_kernel::kernel::continuation::owner_wait_cancellation(context))
+}
+
+/// Reconcile EL1 deferred returns under the executor's MM participation and
+/// supply owner memory on `engine`. Returns `Ok(None)` when supplied, or
+/// `Ok(Some(OwnerSupplyWait))` when contention requires parking ("not now").
+/// Shared by HVF (`ProductionHvpatchLoopJob::supply_owner_memory`) and Soft A64
+/// (`drive_ipc_route`).
+pub(super) fn supply_owner_memory_for_executor<E: ThreadedEngine>(
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    context: &carrick_kernel::kernel::KernelContext,
+    executor: &mut carrick_kernel::dispatch::MmExecutorParticipation,
+    engine: &mut E,
+    request: carrick_guest_mem::MemorySupplyRequest,
+) -> Result<Option<super::binding::OwnerSupplyWait>, RuntimeError> {
+    let (grant_va, grant_len) = match request {
+        carrick_guest_mem::MemorySupplyRequest::Grant(window)
+        | carrick_guest_mem::MemorySupplyRequest::Cow(window) => {
+            (window.range.start(), window.range.len())
+        }
+        carrick_guest_mem::MemorySupplyRequest::Metadata { .. } => (0, 0),
+    };
+    let reconciled = {
+        let mutation =
+            carrick_kernel::dispatch::mm_mutation::from_executor(executor).map_err(|error| {
+                RuntimeError::Configuration(format!(
+                    "owner supply could not exclude an EL1 edit: {error:?}"
+                ))
+            })?;
+        let permit = mutation.host_alias_permit();
+        if context.shared().mm().id() != permit.mm() {
+            return Err(RuntimeError::Configuration(
+                "owner supply MM differs from saved syscall".to_owned(),
+            ));
+        }
+        dispatcher
+            .with_kernel_resources(context, || {
+                dispatcher.reconcile_el1_deferred_returns(&permit, engine)
+            })
+            .map_err(|error| {
+                RuntimeError::Configuration(format!(
+                    "owner supply could not settle EL1 predecessor: {error:?}"
+                ))
+            })?
+    };
+    carrick_observability::probes::hvpatch_el1_owner_grant_supply(
+        grant_va,
+        grant_len,
+        6,
+        reconciled as u64,
+    );
+    // The grant service takes its own EL1 editor after the host
+    // predecessor settlement releases its mutation exclusion.
+    let supplied = match engine.supply_memory(request) {
+        Err(carrick_guest_mem::MemoryError::OwnerWait(wait)) => {
+            return Ok(Some(super::binding::OwnerSupplyWait::Owner(wait)));
+        }
+        Err(carrick_guest_mem::MemoryError::Physical(wait)) => {
+            return Ok(Some(super::binding::OwnerSupplyWait::Physical(wait)));
+        }
+        result => result.map_err(|error| {
+            RuntimeError::Configuration(format!("owner supply failed: {error}"))
+        })?,
+    };
+    carrick_observability::probes::hvpatch_el1_owner_grant_supply(
+        grant_va,
+        grant_len,
+        7,
+        u64::from(supplied),
+    );
+    if !supplied {
+        return Err(RuntimeError::Configuration(
+            "owner supply declined an exact grant after predecessor reconciliation".to_owned(),
+        ));
+    }
+    Ok(None)
+}
+
+/// How enrolling a killable host owner-memory zone wait ended.
+pub(super) enum OwnerZoneParkAttempt {
+    Parked {
+        state: Option<GuestCpuState>,
+        record: RecordRef,
+        seq: u32,
+    },
+    /// The producer released before enrollment (`Changed`) or retired (`Stale`).
+    Ready { stale: bool },
+}
+
+/// Authenticate `wait` against the carrier's `MmPortalSlots`, allocate a zone
+/// record carrying `OperationToken::metadata_request(serial)`, and enroll it
+/// with `park_host`. Shared by HVF (`park_owner_memory_action`) and Soft A64
+/// (`drive_ipc_route`).
+pub(super) fn enroll_owner_memory_zone_record<E: ThreadedEngine>(
+    context: &carrick_kernel::kernel::KernelContext,
+    zone_mm: Option<u64>,
+    submission_generation: u64,
+    engine: &mut E,
+    snapshot_exit: Option<ZoneExit>,
+    wait: carrick_el1_abi::PortalOwnerWait,
+    fault_stale_cancel: bool,
+) -> Result<OwnerZoneParkAttempt, RuntimeError> {
+    use carrick_sched_core::object_wait::{ObjectWaitError, OperationToken};
+    let Some((zone, mm)) = zone_for(zone_mm) else {
+        return Err(RuntimeError::Configuration(
+            "owner memory wait has no exact carrier zone".to_owned(),
+        ));
+    };
+    let region = carrick_el1_abi::get_el1_region_host_ptr();
+    if region == 0 {
+        return Err(RuntimeError::Configuration(
+            "owner memory wait has no carrier portal".to_owned(),
+        ));
+    }
+    // SAFETY: the live engine retains this carrier's complete ABI region;
+    // authenticate_wait independently checks its relation to `zone`.
+    let slots = unsafe {
+        &*((region + carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+            as *const carrick_el1_abi::MmPortalSlots)
+    };
+    let snapshot = match snapshot_exit {
+        Some(exit) => {
+            let state = engine.snapshot_guest_state_for_publication()?;
+            let ctx = zone_ctx_from_state(&state, exit)?;
+            Some((state, ctx))
+        }
+        None => None,
+    };
+    let linux_tid = context.thread().key().tid;
+    let identity = ThreadIdentity {
+        tid: carrick_el1_abi::El1TaskId::from_linux_tid(linux_tid.raw()).raw(),
+        serial: context.thread().key().serial.raw(),
+        mm,
+        file_table: context.resources().files().id().raw(),
+        generation: submission_generation,
+        affinity_source: context.thread().control_slot().affinity_source(),
+        affinity: context.thread().affinity().words()[0],
+        lifecycle_page: 0,
+        control_slot: 0,
+    };
+    let enrollment = match slots.authenticate_wait(zone, wait) {
+        Ok(enrollment) => enrollment,
+        Err(ObjectWaitError::Stale) if fault_stale_cancel => {
+            return Ok(OwnerZoneParkAttempt::Ready { stale: true });
+        }
+        Err(error) => {
+            return Err(RuntimeError::Configuration(format!(
+                "owner wait receipt rejected: {error:?}"
+            )));
+        }
+    };
+    let token = OperationToken::metadata_request(context.thread().key().serial.raw())
+        .ok_or_else(|| RuntimeError::Configuration("owner wait serial is zero".to_owned()))?;
+    let record = zone.alloc_record(identity).map_err(|error| {
+        RuntimeError::Configuration(format!("owner wait record unavailable: {error:?}"))
+    })?;
+    // SAFETY: this freshly allocated record has not been published.
+    if let Some((state, ctx)) = &snapshot {
+        unsafe { *zone.record(record).ctx_mut() = parked_context(ctx, state, identity)? };
+    }
+    let seq = zone.next_seq(record);
+    let complete = |effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        Aarch64ParkedContext,
+    >| {
+        carrick_sched_core::LockWait::complete_object_wake(&HostLockWait, zone, effects)
+    };
+    match enrollment.park_host(record, token, &complete) {
+        Ok(()) => {
+            zone.counters
+                .host_parks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(OwnerZoneParkAttempt::Parked {
+                state: snapshot.map(|(state, _)| state),
+                record: zone.record_ref(record),
+                seq,
+            })
+        }
+        Err((error @ (ObjectWaitError::Changed | ObjectWaitError::Stale), _token)) => {
+            zone.free_record(record);
+            Ok(OwnerZoneParkAttempt::Ready {
+                stale: matches!(error, ObjectWaitError::Stale),
+            })
+        }
+        Err((error, _token)) => {
+            zone.free_record(record);
+            Err(RuntimeError::Configuration(format!(
+                "owner wait enrollment refused: {error:?}"
+            )))
+        }
+    }
+}
+
+/// Authenticate and free a handed-back owner-memory zone wait receipt record.
+/// Shared by HVF (`consume_owner_zone_for`) and Soft A64 (`resume_blocked`).
+pub(super) fn consume_owner_zone_record(
+    zone: &ZoneTables,
+    record: RecordRef,
+    expected_serial: u64,
+    allow_missing: bool,
+) -> Result<(), RuntimeError> {
+    let Some(rec) = zone.live(record) else {
+        if allow_missing {
+            return Ok(());
+        }
+        return Err(RuntimeError::Configuration(format!(
+            "owner wait record {record:?} is gone"
+        )));
+    };
+    // SAFETY: the host owns this handed-back record and has consumed its
+    // exact completion event. The token is the metadata-form receipt
+    // installed by enroll_owner_memory_zone_record, not an IPC operation.
+    let token = unsafe { rec.take_object_operation() };
+    zone.free_record(record.id);
+    if token.and_then(|token| token.metadata_generation()) != Some(expected_serial) {
+        return Err(RuntimeError::Configuration(
+            "owner wait wake returned another operation".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Physical-wait dependency and wake subscriptions held across `Blocked(HostWait)`.
+pub(super) type OwnerPhysicalDependency = (
+    carrick_guest_mem::OwnedMemoryWait,
+    Box<dyn std::fmt::Debug + Send + Sync>,
+);
+
+/// Enroll a killable physical-backing wait (`OwnedMemoryWait`) together with
+/// task-wake cancellation and `NativeOwnerWaitRegistration`. Returns the
+/// settled-on-resume `OwnerWait` and whether `wait.0` was already ready at
+/// enrollment. Shared by HVF (`service_outcome`) and Soft A64 (`drive_ipc_route`).
+pub(super) fn enroll_owner_physical_wait<R>(
+    context: &carrick_kernel::kernel::KernelContext,
+    scheduler: Arc<carrick_kernel::kernel::Scheduler>,
+    wait: carrick_guest_mem::OwnedMemoryWait,
+    resume: R,
+) -> (
+    super::owner_wait::OwnerWait<OwnerPhysicalDependency, R>,
+    bool,
+) {
+    let wake = super::binding::registration_wake_callback(scheduler, context.thread().key(), false);
+    let mut observed = context.task().wake_generation();
+    let native_wait = carrick_kernel::kernel::continuation::NativeOwnerWaitRegistration::enroll(
+        context,
+        carrick_kernel::kernel::continuation::NativeWaitSource::Cancellation,
+    );
+    let signal_wake = Arc::clone(&wake);
+    let signal_context = context.retain_exact();
+    let signal_callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |_| {
+        if carrick_kernel::kernel::continuation::owner_wait_cancellation(&signal_context).is_some()
+        {
+            signal_wake();
+        }
+    });
+    let signal_subscription = loop {
+        match context
+            .task()
+            .subscribe_wake(observed, Arc::clone(&signal_callback))
+        {
+            carrick_kernel::kernel::objects::TaskWakeEnrollment::Subscribed(subscription) => {
+                break carrick_kernel::kernel::continuation::wait_service::ProducerSubscription::Task(
+                    subscription,
+                );
+            }
+            carrick_kernel::kernel::objects::TaskWakeEnrollment::Ready(current) => {
+                signal_callback(current);
+                observed = current;
+            }
+        }
+    };
+    let (subscription, ready) = wait.0.enroll(Arc::clone(&wake));
+    (
+        super::owner_wait::OwnerWait::new(
+            (
+                wait,
+                Box::new((subscription, signal_subscription, native_wait)),
+            ),
+            resume,
+        ),
+        ready,
+    )
+}
+
 /// Hand each host-owned zone thread (a host wake no vCPU could take) back
 /// to its host continuation.
 /// Take a thread EL1 switched onto `slot` off the stopped vCPU, save its live
@@ -1077,7 +1379,6 @@ where
         action: OwnerMemoryAction,
         wait: carrick_el1_abi::PortalOwnerWait,
     ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
-        use carrick_sched_core::object_wait::{ObjectWaitError, OperationToken};
         let terminal_wait = if matches!(action, OwnerMemoryAction::Retained) {
             let context = self.state.service_kernel_context.as_ref().ok_or_else(|| {
                 RuntimeError::Configuration("terminal memory wait lost its exact context".into())
@@ -1100,28 +1401,8 @@ where
             .as_ref()
             .map_or(self.state.zone_mm, |wait| Some(wait.mm().raw()));
         let wait = terminal_wait.as_ref().map_or(wait, |wait| wait.receipt());
-        let Some((zone, mm)) = zone_for(zone_mm) else {
-            return Err(RuntimeError::Configuration(
-                "owner memory wait has no exact carrier zone".to_owned(),
-            )
-            .into());
-        };
-        let region = carrick_el1_abi::get_el1_region_host_ptr();
-        if region == 0 {
-            return Err(RuntimeError::Configuration(
-                "owner memory wait has no carrier portal".to_owned(),
-            )
-            .into());
-        }
-        // SAFETY: the live engine retains this carrier's complete ABI region;
-        // authenticate_wait independently checks its relation to `zone`.
-        let slots = unsafe {
-            &*((region + carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
-                as *const carrick_el1_abi::MmPortalSlots)
-        };
-        let syscall_state = match &action {
+        let (snapshot_exit, request) = match &action {
             OwnerMemoryAction::Syscall { .. } => {
-                let state = engine.snapshot_guest_state_for_publication()?;
                 let (exit, request) = match self.state.ipc_user_return {
                     Some(request) => (ZoneExit::El0, request),
                     None => (
@@ -1133,173 +1414,123 @@ where
                             .request,
                     ),
                 };
-                let ctx = zone_ctx_from_state(&state, exit)?;
-                Some((state, ctx, request))
+                (Some(exit), Some(request))
             }
-            OwnerMemoryAction::Retained | OwnerMemoryAction::Fault => None,
+            OwnerMemoryAction::Retained | OwnerMemoryAction::Fault => (None, None),
         };
-        let context = self.state.service_kernel_context.as_ref().ok_or_else(|| {
-            RuntimeError::Configuration("owner wait lost its Kernel context".to_owned())
-        })?;
-        let identity = ThreadIdentity {
-            tid: carrick_el1_abi::El1TaskId::from_linux_tid(self.state.linux_tid.raw()).raw(),
-            serial: context.thread().key().serial.raw(),
-            mm,
-            file_table: context.resources().files().id().raw(),
-            generation: control
-                .current_submission_key()
-                .map(|(_, generation)| generation.raw())
-                .unwrap_or(0),
-            affinity_source: context.thread().control_slot().affinity_source(),
-            affinity: context.thread().affinity().words()[0],
-            lifecycle_page: 0,
-            control_slot: 0,
-        };
-        let enrollment = match slots.authenticate_wait(zone, wait) {
-            Ok(enrollment) => enrollment,
-            Err(ObjectWaitError::Stale) if matches!(action, OwnerMemoryAction::Fault) => {
-                return self.resume_fault_owner_ready(
+        let context = self
+            .state
+            .service_kernel_context
+            .as_ref()
+            .ok_or_else(|| {
+                RuntimeError::Configuration("owner wait lost its Kernel context".to_owned())
+            })?
+            .retain_exact();
+        let generation = control
+            .current_submission_key()
+            .map(|(_, generation)| generation.raw())
+            .unwrap_or(0);
+        match enroll_owner_memory_zone_record(
+            &context,
+            zone_mm,
+            generation,
+            engine,
+            snapshot_exit,
+            wait,
+            matches!(action, OwnerMemoryAction::Fault),
+        )? {
+            OwnerZoneParkAttempt::Parked { state, record, seq } => match (action, state, request) {
+                (OwnerMemoryAction::Syscall { frame, resume }, Some(state), Some(request)) => {
+                    let origin = self.state.owner_wait_origin()?;
+                    let exit = self.settle_into_zone(
+                        control,
+                        continuation::quantum::ZoneSave {
+                            base: state,
+                            record,
+                            origin: match origin {
+                                carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0 => {
+                                    executor::residency::ZoneResumeOrigin::HostEl0
+                                }
+                                carrick_hal::threaded::NativeOwnerWaitOrigin::HostTrap => {
+                                    executor::residency::ZoneResumeOrigin::HostTrap
+                                }
+                            },
+                        },
+                        seq,
+                        ZoneWaitPolicy::for_owner_resume(&resume),
+                        request,
+                    )?;
+                    self.phase = HvpatchProductionPhase::ResumeOwnerZone {
+                        frame,
+                        resume,
+                        origin,
+                    };
+                    Ok(exit)
+                }
+                (OwnerMemoryAction::Retained, None, None) => {
+                    let wait = carrick_kernel::kernel::continuation::ZoneWait::new(record, seq);
+                    let continuation = carrick_kernel::kernel::continuation::BlockedContinuation::from_retained_memory_zone_park(
+                        &context,
+                        control.execution_lease_mut().map_err(RuntimeError::Trap)?,
+                        wait,
+                    ).map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+                    // The ordinary CPU save remains authoritative. A terminal
+                    // action has no syscall continuation for ZoneSave to fold.
+                    let action = self.take_retained_memory_action()?;
+                    self.phase = HvpatchProductionPhase::ResumeRetainedOwner {
+                        action: Box::new(action),
+                    };
+                    Ok(self.suspend(
+                        HvpatchLoopSuspension::BlockedContinuation,
+                        executor::ExecutorExit::BlockedContinuation {
+                            continuation: Box::new(continuation),
+                            vfork_activation: None,
+                        },
+                    ))
+                }
+                (OwnerMemoryAction::Fault, None, None) => {
+                    let zone_wait =
+                        carrick_kernel::kernel::continuation::ZoneWait::new(record, seq);
+                    let continuation = carrick_kernel::kernel::continuation::BlockedContinuation::from_fault_owner_zone_park(
+                        &context,
+                        control.execution_lease_mut().map_err(RuntimeError::Trap)?,
+                        zone_wait,
+                    ).map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+                    // The CPU snapshot owns the uncompleted fault. No MM,
+                    // root, descriptor editor or vCPU-slot claim survives.
+                    self.phase = HvpatchProductionPhase::ResumeFaultOwner { wait };
+                    Ok(self.suspend(
+                        HvpatchLoopSuspension::BlockedContinuation,
+                        executor::ExecutorExit::BlockedContinuation {
+                            continuation: Box::new(continuation),
+                            vfork_activation: None,
+                        },
+                    ))
+                }
+                _ => {
+                    carrick_kernel::el1_zone::cancel(record);
+                    Err(
+                        RuntimeError::Configuration("owner wait capture changed action".to_owned())
+                            .into(),
+                    )
+                }
+            },
+            OwnerZoneParkAttempt::Ready { stale } => match action {
+                OwnerMemoryAction::Syscall { frame, resume } => {
+                    self.resume_owner_ready(engine, control, frame, resume)
+                }
+                OwnerMemoryAction::Retained => {
+                    let action = self.take_retained_memory_action()?;
+                    self.drive_retained_memory(engine, control, action)
+                }
+                OwnerMemoryAction::Fault => self.resume_fault_owner_ready(
                     engine,
                     control,
-                    Some(carrick_kernel::kernel::continuation::OwnerWaitCancellation::GroupExit),
-                );
-            }
-            Err(error) => {
-                return Err(RuntimeError::Configuration(format!(
-                    "owner wait receipt rejected: {error:?}"
-                ))
-                .into());
-            }
-        };
-        let token = OperationToken::metadata_request(context.thread().key().serial.raw())
-            .ok_or_else(|| RuntimeError::Configuration("owner wait serial is zero".to_owned()))?;
-        let record = zone.alloc_record(identity).map_err(|error| {
-            RuntimeError::Configuration(format!("owner wait record unavailable: {error:?}"))
-        })?;
-        // SAFETY: this freshly allocated record has not been published.
-        if let Some((state, ctx, _)) = &syscall_state {
-            unsafe { *zone.record(record).ctx_mut() = parked_context(ctx, state, identity)? };
-        }
-        let seq = zone.next_seq(record);
-        let complete = |effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
-            '_,
-            Aarch64ParkedContext,
-        >| {
-            carrick_sched_core::LockWait::complete_object_wake(&HostLockWait, zone, effects)
-        };
-        match enrollment.park_host(record, token, &complete) {
-            Ok(()) => {
-                zone.counters
-                    .host_parks
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                match (action, syscall_state) {
-                    (OwnerMemoryAction::Syscall { frame, resume }, Some((state, _, request))) => {
-                        let origin = self.state.owner_wait_origin()?;
-                        let exit = self.settle_into_zone(
-                            control,
-                            continuation::quantum::ZoneSave {
-                                base: state,
-                                record: zone.record_ref(record),
-                                origin: match origin {
-                                    carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0 => {
-                                        executor::residency::ZoneResumeOrigin::HostEl0
-                                    }
-                                    carrick_hal::threaded::NativeOwnerWaitOrigin::HostTrap => {
-                                        executor::residency::ZoneResumeOrigin::HostTrap
-                                    }
-                                },
-                            },
-                            seq,
-                            ZoneWaitPolicy::for_owner_resume(&resume),
-                            request,
-                        )?;
-                        self.phase = HvpatchProductionPhase::ResumeOwnerZone {
-                            frame,
-                            resume,
-                            origin,
-                        };
-                        Ok(exit)
-                    }
-                    (OwnerMemoryAction::Retained, None) => {
-                        let wait = carrick_kernel::kernel::continuation::ZoneWait::new(
-                            zone.record_ref(record),
-                            seq,
-                        );
-                        let continuation = carrick_kernel::kernel::continuation::BlockedContinuation::from_retained_memory_zone_park(
-                            context,
-                            control.execution_lease_mut().map_err(RuntimeError::Trap)?,
-                            wait,
-                        ).map_err(|error| RuntimeError::Configuration(error.to_string()))?;
-                        // The ordinary CPU save remains authoritative. A terminal
-                        // action has no syscall continuation for ZoneSave to fold.
-                        let action = self.take_retained_memory_action()?;
-                        self.phase = HvpatchProductionPhase::ResumeRetainedOwner {
-                            action: Box::new(action),
-                        };
-                        Ok(self.suspend(
-                            HvpatchLoopSuspension::BlockedContinuation,
-                            executor::ExecutorExit::BlockedContinuation {
-                                continuation: Box::new(continuation),
-                                vfork_activation: None,
-                            },
-                        ))
-                    }
-                    (OwnerMemoryAction::Fault, None) => {
-                        let zone_wait = carrick_kernel::kernel::continuation::ZoneWait::new(
-                            zone.record_ref(record),
-                            seq,
-                        );
-                        let continuation = carrick_kernel::kernel::continuation::BlockedContinuation::from_fault_owner_zone_park(
-                            context,
-                            control.execution_lease_mut().map_err(RuntimeError::Trap)?,
-                            zone_wait,
-                        ).map_err(|error| RuntimeError::Configuration(error.to_string()))?;
-                        // The CPU snapshot owns the uncompleted fault. No MM,
-                        // root, descriptor editor or vCPU-slot claim survives.
-                        self.phase = HvpatchProductionPhase::ResumeFaultOwner { wait };
-                        Ok(self.suspend(
-                            HvpatchLoopSuspension::BlockedContinuation,
-                            executor::ExecutorExit::BlockedContinuation {
-                                continuation: Box::new(continuation),
-                                vfork_activation: None,
-                            },
-                        ))
-                    }
-                    _ => {
-                        carrick_kernel::el1_zone::cancel(zone.record_ref(record));
-                        Err(RuntimeError::Configuration(
-                            "owner wait capture changed action".to_owned(),
-                        )
-                        .into())
-                    }
-                }
-            }
-            Err((error @ (ObjectWaitError::Changed | ObjectWaitError::Stale), _token)) => {
-                zone.free_record(record);
-                match action {
-                    OwnerMemoryAction::Syscall { frame, resume } => {
-                        self.resume_owner_ready(engine, control, frame, resume)
-                    }
-                    OwnerMemoryAction::Retained => {
-                        let action = self.take_retained_memory_action()?;
-                        self.drive_retained_memory(engine, control, action)
-                    }
-                    OwnerMemoryAction::Fault => self.resume_fault_owner_ready(
-                        engine,
-                        control,
-                        matches!(error, ObjectWaitError::Stale).then_some(
-                            carrick_kernel::kernel::continuation::OwnerWaitCancellation::GroupExit,
-                        ),
+                    stale.then_some(
+                        carrick_kernel::kernel::continuation::OwnerWaitCancellation::GroupExit,
                     ),
-                }
-            }
-            Err((error, _token)) => {
-                zone.free_record(record);
-                Err(RuntimeError::Configuration(format!(
-                    "owner wait enrollment refused: {error:?}"
-                ))
-                .into())
-            }
+                ),
+            },
         }
     }
 
@@ -1314,28 +1545,13 @@ where
         origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
     ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
         let mut result = self.consume_owner_zone(control)?;
-        use carrick_kernel::kernel::continuation::{ContinuationCompletion, OwnerWaitCancellation};
-        let cancellation = match result.completion {
-            ContinuationCompletion::OwnerCancelled(cancellation) => Some(cancellation),
-            _ if result
-                .reserved_signal()
-                .is_some_and(|signal| signal.signum() == carrick_abi::LINUX_SIGKILL) =>
-            {
-                Some(OwnerWaitCancellation::Carrier)
-            }
-            _ => None,
-        };
         let context = self.state.service_kernel_context.as_ref().ok_or_else(|| {
             RuntimeError::Configuration("owner zone resume lost context".to_owned())
         })?;
-        let resume = match super::owner_wait::OwnerWait::new((), resume).settle(
-            || {
-                cancellation.or_else(|| {
-                    carrick_kernel::kernel::continuation::owner_wait_cancellation(context)
-                })
-            },
-            |()| true,
-        ) {
+        let cancellation = owner_wait_cancellation_from_result(&result, context);
+        let resume = match super::owner_wait::OwnerWait::new((), resume)
+            .settle(|| cancellation, |()| true)
+        {
             super::owner_wait::Settlement::Resume(resume) => resume,
             super::owner_wait::Settlement::Cancelled(cancellation) => {
                 drop(result);
@@ -1456,34 +1672,17 @@ where
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             RuntimeError::Configuration("owner wait resume without zone".to_owned())
         })?;
-        let Some(rec) = zone.live(record) else {
-            if fault
-                && matches!(
-                    result.completion,
-                    carrick_kernel::kernel::continuation::ContinuationCompletion::OwnerCancelled(_)
-                )
-            {
-                self.state.service_kernel_context = Some(context.retain_exact());
-                return Ok(result);
-            }
-            return Err(RuntimeError::Configuration(format!(
-                "owner wait record {record:?} is gone"
-            ))
-            .into());
-        };
-        // SAFETY: the host owns this handed-back record and has consumed its
-        // exact completion event. The token is the metadata-form receipt
-        // installed by owner_memory_park, not an IPC operation.
-        let token = unsafe { rec.take_object_operation() };
-        zone.free_record(record.id);
-        if token.and_then(|token| token.metadata_generation())
-            != Some(context.thread().key().serial.raw())
-        {
-            return Err(RuntimeError::Configuration(
-                "owner wait wake returned another operation".to_owned(),
-            )
-            .into());
-        }
+        let allow_missing = fault
+            && matches!(
+                result.completion,
+                carrick_kernel::kernel::continuation::ContinuationCompletion::OwnerCancelled(_)
+            );
+        consume_owner_zone_record(
+            zone,
+            record,
+            context.thread().key().serial.raw(),
+            allow_missing,
+        )?;
         self.state.service_kernel_context = Some(context.retain_exact());
         Ok(result)
     }
@@ -1538,7 +1737,7 @@ where
             executor::carrier::aarch64::ZoneWaitEnding::Finished {
                 value, disposition, ..
             } => (value, disposition),
-            executor::carrier::aarch64::ZoneWaitEnding::TerminalRetired => {
+            executor::carrier::aarch64::ZoneWaitEnding::TerminalRetired { .. } => {
                 return Err(RuntimeError::Configuration(
                     "active EL1 zone wait resume returned TerminalRetired".to_owned(),
                 )
@@ -1864,6 +2063,36 @@ pub(super) fn ipc_route(
     })
 }
 
+/// Resume a retained IPC operation after its owner-memory dependency settled
+/// and route the resulting host outcome. Shared by HVF (`ThreadRuntimeState::resume_ipc_copyout`)
+/// and Soft A64 / shared `drive_ipc_route`.
+pub(super) fn resume_ipc_copyout_route<E: ThreadedEngine>(
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    context: &carrick_kernel::kernel::KernelContext,
+    this_tid: ThreadId,
+    zone_mm: Option<u64>,
+    engine: &mut E,
+    pending: host_ipc::RetainedIpcOperation,
+    external_signals: &mut super::signal_ingress_producer::HostSignalIngressProducer,
+) -> Result<IpcHandbackRoute, RuntimeError> {
+    let object = pending
+        .object()
+        .map_err(|error| ipc_error("retained object", error))?;
+    let snapshots =
+        carrick_kernel::el1_zone::zone().map(|zone| host_ipc::lane_snapshots(zone, object));
+    let outcome = pending
+        .resume(context, IpcMmKey(zone_mm.unwrap_or(0)), engine)
+        .map_err(|error| ipc_error("resume copyout", error))?;
+    ipc_route(
+        dispatcher,
+        context,
+        this_tid,
+        outcome,
+        snapshots,
+        external_signals,
+    )
+}
+
 impl<E: ThreadedEngine + 'static> ThreadRuntimeState<E> {
     pub(super) fn resume_ipc_copyout(
         &mut self,
@@ -1871,23 +2100,16 @@ impl<E: ThreadedEngine + 'static> ThreadRuntimeState<E> {
         engine: &mut E,
         pending: host_ipc::RetainedIpcOperation,
     ) -> Result<DispatchOutcome, RuntimeError> {
-        let object = pending
-            .object()
-            .map_err(|error| ipc_error("retained object", error))?;
-        let snapshots =
-            carrick_kernel::el1_zone::zone().map(|zone| host_ipc::lane_snapshots(zone, object));
         let context = self.service_kernel_context.as_ref().ok_or_else(|| {
             RuntimeError::Configuration("IPC copyout lost its context".to_owned())
         })?;
-        let outcome = pending
-            .resume(context, IpcMmKey(self.zone_mm.unwrap_or(0)), engine)
-            .map_err(|error| ipc_error("resume copyout", error))?;
-        match ipc_route(
+        match resume_ipc_copyout_route(
             &kernel.dispatcher,
             context,
             self.this_tid,
-            outcome,
-            snapshots,
+            self.zone_mm,
+            engine,
+            pending,
             &mut self.external_signals,
         )? {
             IpcHandbackRoute::Complete(outcome) => Ok(outcome),
@@ -1919,12 +2141,487 @@ pub(super) enum IpcRecordParkAttempt {
     Changed(IpcOpToken),
 }
 
-/// How an attempt to park an IPC operation on an HVPatch job ended.
-enum IpcParkAttempt {
-    Parked(executor::ExecutorExit),
-    /// Readiness changed between the check and the park: the operation
-    /// (token returned) runs again.
-    Changed(IpcOpToken),
+/// How the shared IPC park -> `Changed` -> continue loop settled.
+pub(super) enum IpcParkDriveOutcome {
+    Parked {
+        state: GuestCpuState,
+        record: RecordRef,
+        seq: u32,
+        deadline: Option<u64>,
+        request: SyscallRequest,
+    },
+    Complete(DispatchOutcome),
+    OwnerMemory {
+        pending: host_ipc::RetainedIpcOperation,
+        outcome: DispatchOutcome,
+    },
+}
+
+/// How the shared IPC route + owner-memory orchestration loop settled on
+/// either HVF or Soft A64. Every variant carries its immutable architectural
+/// completion origin (`NativeOwnerWaitOrigin::HostTrap` vs `HostEl0`).
+pub(super) enum IpcDriveOutcome {
+    Complete {
+        outcome: DispatchOutcome,
+        origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+    },
+    Restart,
+    IpcParked {
+        state: GuestCpuState,
+        record: RecordRef,
+        seq: u32,
+        deadline: Option<u64>,
+        request: SyscallRequest,
+        origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+    },
+    OwnerZoneParked {
+        state: GuestCpuState,
+        record: RecordRef,
+        seq: u32,
+        pending: host_ipc::RetainedIpcOperation,
+        request: SyscallRequest,
+        origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+    },
+    OwnerPhysicalParked {
+        wait: super::owner_wait::OwnerWait<OwnerPhysicalDependency, host_ipc::RetainedIpcOperation>,
+        request: SyscallRequest,
+        origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+    },
+    Cancelled {
+        cancellation: carrick_kernel::kernel::continuation::OwnerWaitCancellation,
+        origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+    },
+}
+
+/// Complete an IPC operation whose engine state sits at EL0 `SVC`
+/// (`NativeOwnerWaitOrigin::HostEl0`, never a live mailbox `HostTrap` frame):
+/// write `x0` and advance `PC += 4`.
+pub(super) fn complete_ipc_el0<E: ThreadedEngine>(
+    engine: &mut E,
+    outcome: DispatchOutcome,
+) -> Result<i64, RuntimeError> {
+    let value = match outcome {
+        DispatchOutcome::Errno { errno } => errno.guest_retval(),
+        DispatchOutcome::Returned { value } => value,
+        _ => 0,
+    };
+    let pc = engine.current_pc()?;
+    engine
+        .set_reg(carrick_hal::Reg::X(0), value as u64)
+        .map_err(|error| ipc_error("resume x0", error))?;
+    engine
+        .set_reg(carrick_hal::Reg::Pc, pc.wrapping_add(4))
+        .map_err(|error| ipc_error("resume pc", error))?;
+    Ok(value)
+}
+
+/// Interrupt and retire a non-replayable IPC custody token taken from a
+/// terminal zone wait (`ZoneWaitResume::Terminal`), through the HVF
+/// `host_ipc::interrupt(..., IpcCause::Control)` path. Replayable
+/// `Metadata`/`PreparedEdit`/`AnonymousEdit` tokens own no IPC arena slot.
+#[allow(
+    dead_code,
+    reason = "called by soft A64 terminal zone-wait retirement (soft_a64.rs); HVF retires via Active handback"
+)]
+pub(super) fn retire_terminal_custody<E: ThreadedEngine>(
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    context: &carrick_kernel::kernel::KernelContext,
+    zone_mm: Option<u64>,
+    engine: &mut E,
+    custody: Option<carrick_sched_core::object_wait::OperationToken>,
+) -> Result<(), RuntimeError> {
+    let Some(token) = custody else {
+        return Ok(());
+    };
+    if token.kind().replays_syscall() {
+        return Ok(());
+    }
+    let ipc_token = decode_ipc_custody_token(Some(token))?;
+    let region = host_ipc::host_region().ok_or_else(|| {
+        RuntimeError::Configuration(
+            "terminal IPC custody retire without a published window".to_owned(),
+        )
+    })?;
+    let services = host_ipc::ZoneHostServices::for_dispatcher(dispatcher)
+        .map_err(|error| ipc_error("terminal IPC owner", error))?;
+    let outcome = host_ipc::interrupt(
+        context,
+        &region,
+        ipc_token,
+        IpcMmKey(zone_mm.unwrap_or(0)),
+        engine,
+        host_ipc::IpcCause::Control,
+        &services,
+    )
+    .map_err(|error| ipc_error("terminal interrupt", error))?;
+    match outcome {
+        host_ipc::IpcHostOutcome::Blocked { token, .. }
+        | host_ipc::IpcHostOutcome::OwnerMemory { token, .. } => {
+            host_ipc::finish(&region, token, &services)
+                .map_err(|error| ipc_error("terminal finish", error))?;
+        }
+        host_ipc::IpcHostOutcome::Complete { .. } | host_ipc::IpcHostOutcome::Restart(_) => {}
+    }
+    Ok(())
+}
+
+/// Drive an IPC park -> `Changed` -> `ipc_continue_operation` loop on `engine`
+/// without discarding a live mailbox continuation while retrying. Shared by
+/// HVF (`ProductionHvpatchLoopJob::ipc_park`), `resume_ipc_operation`, and
+/// `drive_ipc_route` (Soft A64 + HVF).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared IPC park loop across HVF and Soft A64"
+)]
+pub(super) fn drive_ipc_park_loop<E: ThreadedEngine>(
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    context: &carrick_kernel::kernel::KernelContext,
+    this_tid: ThreadId,
+    zone_mm: Option<u64>,
+    submission_generation: u64,
+    engine: &mut E,
+    exit: ZoneExit,
+    request: SyscallRequest,
+    mut park: IpcPark,
+    external_signals: &mut super::signal_ingress_producer::HostSignalIngressProducer,
+) -> Result<IpcParkDriveOutcome, RuntimeError> {
+    loop {
+        match ipc_park_record(
+            context,
+            zone_mm,
+            submission_generation,
+            engine,
+            exit,
+            request,
+            park,
+        )? {
+            IpcRecordParkAttempt::Parked {
+                state,
+                record,
+                seq,
+                deadline,
+            } => {
+                return Ok(IpcParkDriveOutcome::Parked {
+                    state,
+                    record,
+                    seq,
+                    deadline,
+                    request,
+                });
+            }
+            IpcRecordParkAttempt::Changed(token) => {
+                match ipc_continue_operation(
+                    dispatcher,
+                    context,
+                    this_tid,
+                    zone_mm,
+                    engine,
+                    token,
+                    external_signals,
+                )? {
+                    IpcHandbackRoute::Park(next) => park = next,
+                    IpcHandbackRoute::Complete(outcome) => {
+                        return Ok(IpcParkDriveOutcome::Complete(outcome));
+                    }
+                    IpcHandbackRoute::OwnerMemory { pending, outcome } => {
+                        return Ok(IpcParkDriveOutcome::OwnerMemory { pending, outcome });
+                    }
+                    IpcHandbackRoute::Restart => {
+                        return Err(RuntimeError::Configuration(
+                            "IPC continuation restarted after taking effect".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared IPC route + owner-memory orchestration state machine for HVF and
+/// Soft A64. Preserves `origin` (`HostTrap` vs `HostEl0`) across every
+/// supply, park, `Changed` retry, owner-memory zone wait, and physical wait,
+/// never discarding a live `HostTrap` mailbox continuation before committing
+/// an IPC zone park, and never treating owner-memory contention as fatal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared IPC orchestration loop across HVF and Soft A64"
+)]
+pub(super) fn drive_ipc_route<E: ThreadedEngine>(
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    context: &carrick_kernel::kernel::KernelContext,
+    scheduler: Option<&Arc<carrick_kernel::kernel::Scheduler>>,
+    this_tid: ThreadId,
+    zone_mm: Option<u64>,
+    submission_generation: u64,
+    engine: &mut E,
+    mut mm_executor: Option<&mut carrick_kernel::dispatch::MmExecutorParticipation>,
+    origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+    request: SyscallRequest,
+    mut route: IpcHandbackRoute,
+    external_signals: &mut super::signal_ingress_producer::HostSignalIngressProducer,
+) -> Result<IpcDriveOutcome, RuntimeError> {
+    use carrick_hal::threaded::NativeOwnerWaitOrigin;
+    loop {
+        match route {
+            IpcHandbackRoute::Complete(outcome) => {
+                return Ok(IpcDriveOutcome::Complete { outcome, origin });
+            }
+            IpcHandbackRoute::Restart => return Ok(IpcDriveOutcome::Restart),
+            IpcHandbackRoute::Park(park) => {
+                let exit = match origin {
+                    NativeOwnerWaitOrigin::HostTrap => ZoneExit::Syscall { completed: false },
+                    NativeOwnerWaitOrigin::HostEl0 => ZoneExit::El0,
+                };
+                match drive_ipc_park_loop(
+                    dispatcher,
+                    context,
+                    this_tid,
+                    zone_mm,
+                    submission_generation,
+                    engine,
+                    exit,
+                    request,
+                    park,
+                    external_signals,
+                )? {
+                    IpcParkDriveOutcome::Parked {
+                        state,
+                        record,
+                        seq,
+                        deadline,
+                        request,
+                    } => {
+                        return Ok(IpcDriveOutcome::IpcParked {
+                            state,
+                            record,
+                            seq,
+                            deadline,
+                            request,
+                            origin,
+                        });
+                    }
+                    IpcParkDriveOutcome::Complete(outcome) => {
+                        return Ok(IpcDriveOutcome::Complete { outcome, origin });
+                    }
+                    IpcParkDriveOutcome::OwnerMemory { pending, outcome } => {
+                        route = IpcHandbackRoute::OwnerMemory { pending, outcome };
+                    }
+                }
+            }
+            IpcHandbackRoute::OwnerMemory {
+                pending,
+                mut outcome,
+            } => {
+                let mut pending = Some(pending);
+                route = loop {
+                    match outcome {
+                        DispatchOutcome::OwnerMemorySupply {
+                            request: supply_req,
+                            ..
+                        } => {
+                            let executor = mm_executor.as_deref_mut().ok_or_else(|| {
+                                RuntimeError::Configuration(
+                                    "IPC owner supply lost MM executor participation".to_owned(),
+                                )
+                            })?;
+                            if let Some(wait) = supply_owner_memory_for_executor(
+                                dispatcher, context, executor, engine, supply_req,
+                            )? {
+                                outcome = match wait {
+                                    super::binding::OwnerSupplyWait::Owner(wait) => {
+                                        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 }
+                                    }
+                                    super::binding::OwnerSupplyWait::Physical(wait) => {
+                                        DispatchOutcome::OwnerPhysicalWait { wait, committed: 0 }
+                                    }
+                                };
+                                continue;
+                            }
+                            let retained = pending.take().ok_or_else(|| {
+                                RuntimeError::Configuration(
+                                    "IPC owner supply lost retained operation".to_owned(),
+                                )
+                            })?;
+                            match super::owner_wait::OwnerWait::new((), retained).settle(
+                                || {
+                                    carrick_kernel::kernel::continuation::owner_wait_cancellation(
+                                        context,
+                                    )
+                                },
+                                |()| true,
+                            ) {
+                                super::owner_wait::Settlement::Resume(retained) => {
+                                    break resume_ipc_copyout_route(
+                                        dispatcher,
+                                        context,
+                                        this_tid,
+                                        zone_mm,
+                                        engine,
+                                        retained,
+                                        external_signals,
+                                    )?;
+                                }
+                                super::owner_wait::Settlement::Cancelled(cancellation) => {
+                                    return Ok(IpcDriveOutcome::Cancelled {
+                                        cancellation,
+                                        origin,
+                                    });
+                                }
+                                super::owner_wait::Settlement::Waiting(_) => {
+                                    return Err(RuntimeError::Configuration(
+                                        "ready IPC owner supply did not settle".to_owned(),
+                                    ));
+                                }
+                            }
+                        }
+                        DispatchOutcome::OwnerMemoryWait { wait, .. } => {
+                            let exit = match origin {
+                                NativeOwnerWaitOrigin::HostTrap => {
+                                    ZoneExit::Syscall { completed: true }
+                                }
+                                NativeOwnerWaitOrigin::HostEl0 => ZoneExit::El0,
+                            };
+                            match enroll_owner_memory_zone_record(
+                                context,
+                                zone_mm,
+                                submission_generation,
+                                engine,
+                                Some(exit),
+                                wait,
+                                false,
+                            )? {
+                                OwnerZoneParkAttempt::Parked {
+                                    state: Some(state),
+                                    record,
+                                    seq,
+                                } => {
+                                    let retained = pending.take().ok_or_else(|| {
+                                        RuntimeError::Configuration(
+                                            "IPC owner zone park lost retained operation"
+                                                .to_owned(),
+                                        )
+                                    })?;
+                                    return Ok(IpcDriveOutcome::OwnerZoneParked {
+                                        state,
+                                        record,
+                                        seq,
+                                        pending: retained,
+                                        request,
+                                        origin,
+                                    });
+                                }
+                                OwnerZoneParkAttempt::Parked { state: None, .. } => {
+                                    return Err(RuntimeError::Configuration(
+                                        "IPC owner zone park lost CPU snapshot".to_owned(),
+                                    ));
+                                }
+                                OwnerZoneParkAttempt::Ready { .. } => {
+                                    let retained = pending.take().ok_or_else(|| {
+                                        RuntimeError::Configuration(
+                                            "IPC owner wait retry lost retained operation"
+                                                .to_owned(),
+                                        )
+                                    })?;
+                                    match super::owner_wait::OwnerWait::new((), retained).settle(
+                                        || {
+                                            carrick_kernel::kernel::continuation::owner_wait_cancellation(
+                                                context,
+                                            )
+                                        },
+                                        |()| true,
+                                    ) {
+                                        super::owner_wait::Settlement::Resume(retained) => {
+                                            break resume_ipc_copyout_route(
+                                                dispatcher,
+                                                context,
+                                                this_tid,
+                                                zone_mm,
+                                                engine,
+                                                retained,
+                                                external_signals,
+                                            )?;
+                                        }
+                                        super::owner_wait::Settlement::Cancelled(cancellation) => {
+                                            return Ok(IpcDriveOutcome::Cancelled {
+                                                cancellation,
+                                                origin,
+                                            });
+                                        }
+                                        super::owner_wait::Settlement::Waiting(_) => {
+                                            return Err(RuntimeError::Configuration(
+                                                "ready IPC owner wait did not settle".to_owned(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DispatchOutcome::OwnerPhysicalWait { wait, .. } => {
+                            let scheduler = scheduler.ok_or_else(|| {
+                                RuntimeError::Configuration(
+                                    "IPC physical owner wait lost scheduler".to_owned(),
+                                )
+                            })?;
+                            let retained = pending.take().ok_or_else(|| {
+                                RuntimeError::Configuration(
+                                    "IPC physical wait lost retained operation".to_owned(),
+                                )
+                            })?;
+                            let (owner_wait, ready_at_enrollment) = enroll_owner_physical_wait(
+                                context,
+                                Arc::clone(scheduler),
+                                wait,
+                                retained,
+                            );
+                            match owner_wait.settle(
+                                || {
+                                    carrick_kernel::kernel::continuation::owner_wait_cancellation(
+                                        context,
+                                    )
+                                },
+                                |(wait, _)| ready_at_enrollment || wait.0.is_ready(),
+                            ) {
+                                super::owner_wait::Settlement::Cancelled(cancellation) => {
+                                    return Ok(IpcDriveOutcome::Cancelled {
+                                        cancellation,
+                                        origin,
+                                    });
+                                }
+                                super::owner_wait::Settlement::Waiting(wait) => {
+                                    return Ok(IpcDriveOutcome::OwnerPhysicalParked {
+                                        wait,
+                                        request,
+                                        origin,
+                                    });
+                                }
+                                super::owner_wait::Settlement::Resume(retained) => {
+                                    break resume_ipc_copyout_route(
+                                        dispatcher,
+                                        context,
+                                        this_tid,
+                                        zone_mm,
+                                        engine,
+                                        retained,
+                                        external_signals,
+                                    )?;
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(RuntimeError::Configuration(format!(
+                                "unexpected IPC owner-memory outcome: {other:?}"
+                            )));
+                        }
+                    }
+                };
+                if matches!(route, IpcHandbackRoute::Restart) {
+                    return Err(RuntimeError::Configuration(
+                        "retained IPC copyout restarted its operation".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// How a resumed zone-parked IPC operation settled on either HVF or Soft A64.
@@ -2166,7 +2863,7 @@ pub(super) fn resume_ipc_operation<E: ThreadedEngine>(
             )));
         }
     };
-    let mut route = match cause {
+    let route = match cause {
         Some(cause) => {
             let snapshots = carrick_kernel::el1_zone::zone()
                 .map(|zone| host_ipc::lane_snapshots(zone, IpcObjectHandle::from_raw(op.object)));
@@ -2208,71 +2905,56 @@ pub(super) fn resume_ipc_operation<E: ThreadedEngine>(
             )?
         }
     };
-    loop {
-        match route {
-            IpcHandbackRoute::Complete(outcome) => {
-                let value = match outcome {
-                    DispatchOutcome::Errno { errno } => errno.guest_retval(),
-                    DispatchOutcome::Returned { value } => value,
-                    _ => 0,
-                };
-                let pc = engine.current_pc()?;
-                engine
-                    .set_reg(carrick_hal::Reg::X(0), value as u64)
-                    .map_err(|error| ipc_error("resume x0", error))?;
-                engine
-                    .set_reg(carrick_hal::Reg::Pc, pc.wrapping_add(4))
-                    .map_err(|error| ipc_error("resume pc", error))?;
-                return Ok(IpcResumeOutcome::Ready);
+    match route {
+        IpcHandbackRoute::Complete(outcome) => {
+            complete_ipc_el0(engine, outcome)?;
+            Ok(IpcResumeOutcome::Ready)
+        }
+        IpcHandbackRoute::OwnerMemory { pending, outcome } => Ok(IpcResumeOutcome::OwnerMemory {
+            request,
+            pending,
+            outcome,
+        }),
+        // At the SVC with the original registers: the call runs
+        // again after any handler (it took no effect).
+        IpcHandbackRoute::Restart => Ok(IpcResumeOutcome::Ready),
+        IpcHandbackRoute::Park(park) => match drive_ipc_park_loop(
+            dispatcher,
+            context,
+            this_tid,
+            zone_mm,
+            submission_generation,
+            engine,
+            ZoneExit::El0,
+            request,
+            park,
+            external_signals,
+        )? {
+            IpcParkDriveOutcome::Complete(outcome) => {
+                complete_ipc_el0(engine, outcome)?;
+                Ok(IpcResumeOutcome::Ready)
             }
-            IpcHandbackRoute::OwnerMemory { pending, outcome } => {
-                return Ok(IpcResumeOutcome::OwnerMemory {
+            IpcParkDriveOutcome::OwnerMemory { pending, outcome } => {
+                Ok(IpcResumeOutcome::OwnerMemory {
                     request,
                     pending,
                     outcome,
-                });
+                })
             }
-            // At the SVC with the original registers: the call runs
-            // again after any handler (it took no effect).
-            IpcHandbackRoute::Restart => return Ok(IpcResumeOutcome::Ready),
-            IpcHandbackRoute::Park(park) => {
-                match ipc_park_record(
-                    context,
-                    zone_mm,
-                    submission_generation,
-                    engine,
-                    ZoneExit::El0,
-                    request,
-                    park,
-                )? {
-                    IpcRecordParkAttempt::Parked {
-                        state,
-                        record,
-                        seq,
-                        deadline,
-                    } => {
-                        return Ok(IpcResumeOutcome::Parked {
-                            state,
-                            record,
-                            seq,
-                            deadline,
-                            request,
-                        });
-                    }
-                    IpcRecordParkAttempt::Changed(token) => {
-                        route = ipc_continue_operation(
-                            dispatcher,
-                            context,
-                            this_tid,
-                            zone_mm,
-                            engine,
-                            token,
-                            external_signals,
-                        )?;
-                    }
-                }
-            }
-        }
+            IpcParkDriveOutcome::Parked {
+                state,
+                record,
+                seq,
+                deadline,
+                request,
+            } => Ok(IpcResumeOutcome::Parked {
+                state,
+                record,
+                seq,
+                deadline,
+                request,
+            }),
+        },
     }
 }
 
@@ -2302,82 +2984,15 @@ where
         )
     }
 
-    /// Park this job's thread on the object wait queue of an IPC operation
-    /// the host could not finish, then settle the job into a zone wait.
-    fn ipc_park_attempt(
-        &mut self,
-        engine: &mut E,
-        control: &mut executor::HvpatchQuantumControl<'_, '_>,
-        exit: ZoneExit,
-        request: SyscallRequest,
-        park: IpcPark,
-    ) -> Result<IpcParkAttempt, ProductionHvpatchPollError> {
-        let context = self
-            .kernel
-            .dispatcher
-            .capture_kernel_context(self.state.linux_tid)
-            .map_err(|error| ipc_error("park context", error))?;
-        let generation = control
-            .current_submission_key()
-            .map(|(_, generation)| generation.raw())
-            .unwrap_or(0);
-        match ipc_park_record(
-            &context,
-            self.state.zone_mm,
-            generation,
-            engine,
-            exit,
-            request,
-            park,
-        )? {
-            IpcRecordParkAttempt::Parked {
-                state,
-                record,
-                seq,
-                deadline,
-            } => {
-                if matches!(exit, ZoneExit::Syscall { .. }) {
-                    engine.discard_terminal_syscall_continuation()?;
-                    self.state.retire_syscall()?;
-                }
-                self.settle_ipc_park(control, state, record, seq, deadline, request)
-                    .map(IpcParkAttempt::Parked)
-            }
-            IpcRecordParkAttempt::Changed(token) => Ok(IpcParkAttempt::Changed(token)),
-        }
-    }
-
-    /// Run the owned operation again on the host (no signal is pending at
-    /// this boundary), with fresh wait snapshots taken before the check.
-    fn ipc_continue(
-        &mut self,
-        engine: &mut E,
-        token: IpcOpToken,
-    ) -> Result<IpcHandbackRoute, ProductionHvpatchPollError> {
-        let context = self
-            .kernel
-            .dispatcher
-            .capture_kernel_context(self.state.linux_tid)
-            .map_err(|error| ipc_error("continuation context", error))?;
-        Ok(ipc_continue_operation(
-            &self.kernel.dispatcher,
-            &context,
-            self.state.this_tid,
-            self.state.zone_mm,
-            engine,
-            token,
-            &mut self.state.external_signals,
-        )?)
-    }
-
-    /// The handback's operation must wait: park it; a readiness change
-    /// before the park runs it again (completing the syscall if it can).
+    /// The handback's operation must wait: park it through the shared
+    /// [`drive_ipc_park_loop`]; a readiness change before the park runs it
+    /// again (completing the syscall if it can).
     pub(super) fn ipc_park(
         &mut self,
         engine: &mut E,
         control: &mut executor::HvpatchQuantumControl<'_, '_>,
         frame: carrick_hal::RawSyscall,
-        mut park: IpcPark,
+        park: IpcPark,
     ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
         let (exit, request) = match self.state.ipc_user_return.take() {
             Some(request) => (ZoneExit::El0, request),
@@ -2390,38 +3005,60 @@ where
                     .request,
             ),
         };
-        loop {
-            match self.ipc_park_attempt(engine, control, exit, request, park)? {
-                IpcParkAttempt::Parked(exit) => return Ok(exit),
-                IpcParkAttempt::Changed(token) => match self.ipc_continue(engine, token)? {
-                    IpcHandbackRoute::Park(next) => park = next,
-                    IpcHandbackRoute::Complete(outcome) => {
-                        if matches!(exit, ZoneExit::El0) {
-                            self.state.ipc_user_return = Some(request);
-                        }
-                        return self.route_outcome(engine, control, frame, outcome);
-                    }
-                    IpcHandbackRoute::OwnerMemory { pending, outcome } => {
-                        if matches!(exit, ZoneExit::El0) {
-                            self.state.ipc_user_return = Some(request);
-                        }
-                        self.state.pending_ipc_owner = Some(pending);
-                        return self.route_outcome(engine, control, frame, outcome);
-                    }
-                    IpcHandbackRoute::Restart => {
-                        return Err(RuntimeError::Configuration(
-                            "IPC continuation restarted after taking effect".to_owned(),
-                        )
-                        .into());
-                    }
-                },
+        let context = self
+            .kernel
+            .dispatcher
+            .capture_kernel_context(self.state.linux_tid)
+            .map_err(|error| ipc_error("park context", error))?;
+        let generation = control
+            .current_submission_key()
+            .map(|(_, generation)| generation.raw())
+            .unwrap_or(0);
+        match drive_ipc_park_loop(
+            &self.kernel.dispatcher,
+            &context,
+            self.state.this_tid,
+            self.state.zone_mm,
+            generation,
+            engine,
+            exit,
+            request,
+            park,
+            &mut self.state.external_signals,
+        )? {
+            IpcParkDriveOutcome::Parked {
+                state,
+                record,
+                seq,
+                deadline,
+                request,
+            } => {
+                if matches!(exit, ZoneExit::Syscall { .. }) {
+                    engine.discard_terminal_syscall_continuation()?;
+                    self.state.retire_syscall()?;
+                }
+                self.settle_ipc_park(control, state, record, seq, deadline, request)
+            }
+            IpcParkDriveOutcome::Complete(outcome) => {
+                if matches!(exit, ZoneExit::El0) {
+                    self.state.ipc_user_return = Some(request);
+                }
+                self.route_outcome(engine, control, frame, outcome)
+            }
+            IpcParkDriveOutcome::OwnerMemory { pending, outcome } => {
+                if matches!(exit, ZoneExit::El0) {
+                    self.state.ipc_user_return = Some(request);
+                }
+                self.state.pending_ipc_owner = Some(pending);
+                self.route_outcome(engine, control, frame, outcome)
             }
         }
     }
 
     /// A zone record holding an IPC operation was loaded from its record
     /// (the thread is at its SVC with the original registers): decide the
-    /// operation by how the wait ended. `Some(exit)`: it parked again.
+    /// operation by how the wait ended. `Some(exit)`: it parked again or
+    /// completed through owner-memory orchestration.
     fn resume_ipc_operation(
         &mut self,
         engine: &mut E,
@@ -2461,8 +3098,11 @@ where
                 pending,
                 outcome,
             } => {
-                self.state.ipc_user_return = Some(request);
-                self.state.pending_ipc_owner = Some(pending);
+                let scheduler = self
+                    .kernel
+                    .hvpatch_runtime
+                    .as_ref()
+                    .map(|runtime| runtime.continuation_services(context.kernel()).0);
                 let frame = carrick_hal::RawSyscall {
                     current_guest_sp: None,
                     number: request.number,
@@ -2470,8 +3110,101 @@ where
                     guest_abi: request.guest_abi,
                     native_number: request.native_number,
                 };
-                self.route_outcome(engine, control, frame, outcome)
-                    .map(Some)
+                let driven = drive_ipc_route(
+                    &self.kernel.dispatcher,
+                    &context,
+                    scheduler.as_ref(),
+                    self.state.this_tid,
+                    self.state.zone_mm,
+                    generation,
+                    engine,
+                    self.state.guest_execution.as_mut(),
+                    carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0,
+                    request,
+                    IpcHandbackRoute::OwnerMemory { pending, outcome },
+                    &mut self.state.external_signals,
+                )?;
+                match driven {
+                    IpcDriveOutcome::Complete { outcome, origin } => {
+                        if origin == carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0 {
+                            self.state.ipc_user_return = Some(request);
+                        }
+                        self.route_outcome(engine, control, frame, outcome)
+                            .map(Some)
+                    }
+                    IpcDriveOutcome::Restart => Ok(None),
+                    IpcDriveOutcome::IpcParked {
+                        state,
+                        record,
+                        seq,
+                        deadline,
+                        request,
+                        origin,
+                    } => {
+                        if origin == carrick_hal::threaded::NativeOwnerWaitOrigin::HostTrap {
+                            engine.discard_terminal_syscall_continuation()?;
+                            self.state.retire_syscall()?;
+                        }
+                        self.settle_ipc_park(control, state, record, seq, deadline, request)
+                            .map(Some)
+                    }
+                    IpcDriveOutcome::OwnerZoneParked {
+                        state,
+                        record,
+                        seq,
+                        pending,
+                        request,
+                        origin,
+                    } => {
+                        self.state.ipc_user_return = Some(request);
+                        let resume = OwnedSyscallResume::Ipc(pending);
+                        let exit = self.settle_into_zone(
+                            control,
+                            continuation::quantum::ZoneSave {
+                                base: state,
+                                record,
+                                origin: executor::residency::ZoneResumeOrigin::HostEl0,
+                            },
+                            seq,
+                            ZoneWaitPolicy::for_owner_resume(&resume),
+                            request,
+                        )?;
+                        self.phase = HvpatchProductionPhase::ResumeOwnerZone {
+                            frame,
+                            resume,
+                            origin,
+                        };
+                        Ok(Some(exit))
+                    }
+                    IpcDriveOutcome::OwnerPhysicalParked {
+                        wait,
+                        request,
+                        origin,
+                    } => {
+                        self.state.ipc_user_return = Some(request);
+                        self.phase = HvpatchProductionPhase::ResumeOwnerPhysical(
+                            super::binding::OwnerPhysicalResume::new(
+                                origin,
+                                frame,
+                                wait.map_resume(OwnedSyscallResume::Ipc),
+                            ),
+                        );
+                        Ok(Some(self.suspend(
+                            HvpatchLoopSuspension::BlockedContinuation,
+                            executor::ExecutorExit::Blocked(
+                                carrick_kernel::kernel::objects::BlockedReason::HostWait,
+                            ),
+                        )))
+                    }
+                    IpcDriveOutcome::Cancelled {
+                        cancellation,
+                        origin,
+                    } => {
+                        self.state.ipc_user_return = Some(request);
+                        self.finish_owner_cancellation(engine, control, frame, cancellation, origin)
+                            .map(Some)
+                    }
+                }
             }
             IpcResumeOutcome::Parked {
                 state,
@@ -2949,5 +3682,916 @@ mod ipc_tests {
         let (state, completed) = settle_served_state(syscall_state(226, 0x5000), None);
         assert!(!completed);
         assert_eq!(x0_x1(&state).0, 0x5000, "a forwarded call keeps its frame");
+    }
+
+    /// Build a live `HostTrap` CPU snapshot standing in the EL1 syscall vector
+    /// with a real `Aarch64SyscallContinuationV1` holding EL0's return state.
+    fn live_host_trap_state(
+        mm: u64,
+        asid: u64,
+        nr: u64,
+        orig_x0: u64,
+        resume_pc: u64,
+    ) -> GuestCpuState {
+        let GuestCpuState::Aarch64V1(cpu) =
+            crate::vcpu_loop::executor::tests::test_guest_cpu_state(0x100)
+        else {
+            unreachable!();
+        };
+        let mut cpu = (*cpu).clone();
+        cpu.ttbr0 = 0x10000;
+        cpu.asid_generation = asid;
+        cpu.mm_generation = mm;
+        // Standing in the EL1 vector (EL1h: pstate & 0xf == 5), NOT EL0.
+        cpu.pc = 0xffff_0000_0000_1200;
+        cpu.pstate = 0x5;
+        cpu.trap_pc = 0xffff_0000_0000_1200;
+        cpu.trap_pstate = 0x5;
+        cpu.elr_el1 = 0xffff_0000_0000_9990;
+        cpu.spsr_el1 = 0x5;
+        cpu.gprs[0] = orig_x0;
+        cpu.gprs[8] = nr;
+        cpu.syscall_continuation = Some(carrick_hal::threaded::Aarch64SyscallContinuationV1 {
+            sequence: 7,
+            state: 1,
+            trap_kind: 1,
+            response_action: 0,
+            flags: 0,
+            native_nr: nr,
+            args: [orig_x0, 0x71_1020, 6, 0, 0, 0],
+            x8: nr,
+            resume_pc,
+            spsr: 0x2000_0000,
+            fp: 0x8000_0000_0000_8888,
+            lr: 0x8000_0000_0000_9999,
+            sp: 0x7000,
+            esr: 0x15 << 26,
+            return_value: 0,
+            resume_x16: 0xdead_beef_0000_0016,
+            resume_x17: 0xfeed_face_0000_0017,
+        });
+        GuestCpuState::from_aarch64_v1(cpu)
+    }
+
+    fn pipe_read_operation(
+        context: &carrick_kernel::kernel::KernelContext,
+        mm: u64,
+        buf_va: u64,
+        payload: Option<&[u8]>,
+    ) -> (
+        std::sync::Arc<carrick_kernel::el1_ipc::HostIpc>,
+        IpcObjectHandle,
+        IpcOpToken,
+    ) {
+        use carrick_el1_abi::ipc::fd::{AccessMode, Description, Fd, StatusFlags};
+        use carrick_el1_abi::ipc::{
+            End, IpcBacking, IpcHandback, IpcOpKind, IpcUserVa, WriteProgress,
+        };
+        let owner = context.kernel().ipc().unwrap();
+        let object = owner.create_pipe(65536).unwrap();
+        let region = owner.region();
+        let pin = region
+            .fd(host_ipc::HostIpcWait)
+            .create_pinned(Description::new(
+                IpcBacking::Pipe {
+                    object,
+                    end: End::Reader,
+                }
+                .encode(),
+                AccessMode::ReadOnly,
+                StatusFlags::default(),
+            ))
+            .unwrap();
+        let table = owner.create_table(1024, 64).unwrap();
+        region
+            .fd(host_ipc::HostIpcWait)
+            .install_pin(table, Fd(3), &pin, false)
+            .unwrap();
+        if let Some(bytes) = payload {
+            let mut guard = region.lock(object, &host_ipc::HostIpcWait).unwrap();
+            guard.provide_ring_from_stock().unwrap();
+            assert_eq!(
+                guard.pipe().unwrap().try_write(bytes).result,
+                Ok(bytes.len())
+            );
+        }
+        let token = region
+            .begin_operation(IpcOperation {
+                kind: IpcOpKind::PipeRead,
+                pin: pin.into_raw(),
+                object: object.to_raw(),
+                mm: IpcMmKey(mm),
+                buf: IpcUserVa(buf_va),
+                progress: WriteProgress::new(6),
+                orig_x0: 3,
+                nr: 63,
+                handback: IpcHandback::Continue,
+                ..IpcOperation::EMPTY
+            })
+            .unwrap();
+        (owner, object, token)
+    }
+
+    fn dummy_supply_request(mm: u64) -> carrick_guest_mem::MemorySupplyRequest {
+        use std::num::NonZeroU64;
+        let nz = |v| NonZeroU64::new(v).unwrap();
+        carrick_guest_mem::MemorySupplyRequest::Grant(carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier: nz(712),
+                mm: carrick_el1_abi::ReservationMm::new(mm).unwrap(),
+                incarnation: nz(1),
+                sequence: nz(1),
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+            range: carrick_el1_abi::ReservationRange::new(0x71_1000, 0x71_2000).unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ_WRITE,
+            fault_page: 0x71_1000,
+            host_backing: None,
+            fork_sequence: None,
+        })
+    }
+
+    /// #3901 N1 production witness: a live `IPC_HANDBACK_NR` (`HostTrap`)
+    /// operation that hits `OwnerMemorySupply`:
+    /// 1. must NEVER discard the live mailbox continuation before supply,
+    /// 2. on `Complete`, must return `IpcDriveOutcome::Complete { origin: HostTrap }`
+    ///    without advancing `PC` in the EL1 vector, and
+    /// 3. on `Park` after supply (empty pipe), must park using
+    ///    `ZoneExit::Syscall { completed: false }` (rewinding to `resume_pc - 4`
+    ///    and preserving EL0 `sp`/`lr`/`fp`/`x16`/`x17`/`spsr`), never `ZoneExit::El0`.
+    #[test]
+    fn drive_ipc_route_host_trap_owner_memory_preserves_mailbox_continuation_and_parks_at_syscall()
+    {
+        use carrick_hal::threaded::NativeOwnerWaitOrigin;
+
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (dispatcher, context, this_tid) = dispatcher_and_context();
+        let mm = context.shared().mm().id().raw();
+        let kicker: Arc<dyn VcpuRegistry> = Arc::new(carrick_hal::GenericVcpuRegistry::new());
+        let mut mm_executor = dispatcher
+            .enter_mm_executor_for_thread(
+                Some(Arc::clone(context.thread())),
+                kicker,
+                this_tid,
+                super::test_execution_slot(),
+            )
+            .expect("mm executor participation");
+        let zone = Box::leak(zone());
+        let buf_va = 0x71_1020_u64;
+        let request = SyscallRequest::new(
+            63,
+            carrick_observability::compat::SyscallArgs([3, buf_va, 6, 0, 0, 0]),
+        );
+
+        // Subcase A: HostTrap + OwnerMemorySupply -> Complete.
+        let (owner, _object, token) = pipe_read_operation(&context, mm, buf_va, Some(b"retain"));
+        let mut engine = super::super::tests::CrashCaptureTestEngine {
+            exec_support: true,
+            snapshot_cpu: Some(live_host_trap_state(mm, 101, 63, 3, 0x4004)),
+            write_bytes_supply_once: Some(dummy_supply_request(mm)),
+            ..Default::default()
+        };
+        let mut producer = super::signal_ingress_producer::HostSignalIngressProducer::new();
+        crate::host_globals_tests::with_test_zone(zone, || {
+            let outcome = host_ipc::complete_handback(
+                &context,
+                &owner.region(),
+                token,
+                IpcMmKey(mm),
+                &mut engine,
+                None,
+                &host_ipc::ZoneHostServices::for_dispatcher(&dispatcher).unwrap(),
+            )
+            .unwrap();
+            let route = ipc_route(
+                &dispatcher,
+                &context,
+                this_tid,
+                outcome,
+                None,
+                &mut producer,
+            )
+            .unwrap();
+            assert!(
+                matches!(route, IpcHandbackRoute::OwnerMemory { .. }),
+                "first copyout into untouched page must route to OwnerMemory"
+            );
+            let driven = drive_ipc_route(
+                &dispatcher,
+                &context,
+                None,
+                this_tid,
+                Some(mm),
+                11,
+                &mut engine,
+                Some(&mut mm_executor),
+                NativeOwnerWaitOrigin::HostTrap,
+                request,
+                route,
+                &mut producer,
+            )
+            .unwrap();
+            match driven {
+                IpcDriveOutcome::Complete { outcome, origin } => {
+                    assert_eq!(origin, NativeOwnerWaitOrigin::HostTrap);
+                    assert_eq!(outcome, DispatchOutcome::Returned { value: 6 });
+                }
+                other => panic!(
+                    "expected HostTrap Complete after supply, got {:?}",
+                    std::mem::discriminant(&other)
+                ),
+            }
+            assert_eq!(
+                engine.terminal_continuation_discards, 0,
+                "HostTrap OwnerMemory completion must NEVER discard the mailbox continuation"
+            );
+            assert!(
+                !engine
+                    .written_registers
+                    .iter()
+                    .any(|(reg, _)| *reg == carrick_hal::Reg::Pc),
+                "HostTrap completion must NEVER advance PC directly in EL1: {:?}",
+                engine.written_registers
+            );
+            assert_eq!(
+                engine
+                    .supply_memory_calls
+                    .load(std::sync::atomic::Ordering::Acquire),
+                1
+            );
+            assert_eq!(
+                engine.guest_memory.get(&buf_va).map(Vec::as_slice),
+                Some(b"retain".as_slice())
+            );
+        });
+
+        // Subcase B: HostTrap + OwnerMemorySupply -> Park (pipe empty after supply).
+        // Must park using ZoneExit::Syscall { completed: false } (capturing EL0
+        // return state from the live mailbox continuation at resume_pc - 4),
+        // NEVER ZoneExit::El0 (which would save EL1's trap/vector PC).
+        let (owner_b, object_b, token_b) = pipe_read_operation(&context, mm, buf_va, None);
+        let pending_b = host_ipc::RetainedIpcOperation::new(context.kernel(), token_b).unwrap();
+        let initial_route_b = IpcHandbackRoute::OwnerMemory {
+            pending: pending_b,
+            outcome: DispatchOutcome::OwnerMemorySupply {
+                request: dummy_supply_request(mm),
+                committed: 0,
+            },
+        };
+        let mut engine_b = super::super::tests::CrashCaptureTestEngine {
+            exec_support: true,
+            snapshot_cpu: Some(live_host_trap_state(mm, 101, 63, 3, 0x4004)),
+            ..Default::default()
+        };
+        crate::host_globals_tests::with_test_zone(zone, || {
+            let driven = drive_ipc_route(
+                &dispatcher,
+                &context,
+                None,
+                this_tid,
+                Some(mm),
+                11,
+                &mut engine_b,
+                Some(&mut mm_executor),
+                NativeOwnerWaitOrigin::HostTrap,
+                request,
+                initial_route_b,
+                &mut producer,
+            )
+            .unwrap();
+            let IpcDriveOutcome::IpcParked { record, origin, .. } = driven else {
+                panic!("empty pipe after supply must park");
+            };
+            assert_eq!(origin, NativeOwnerWaitOrigin::HostTrap);
+            assert_eq!(
+                engine_b.terminal_continuation_discards, 0,
+                "drive_ipc_route preserves mailbox continuation until caller commits park"
+            );
+            let rec = zone.live(record).expect("parked record live");
+            // SAFETY: single-threaded test owns the freshly parked record.
+            let parked_ctx = unsafe { *rec.ctx_mut() };
+            assert_eq!(
+                parked_ctx.native.pc, 0x4000,
+                "HostTrap IPC park must rewind to EL0 SVC (resume_pc - 4), not EL1 vector PC"
+            );
+            assert_eq!(parked_ctx.native.sp_el0, 0x7000);
+            assert_eq!(parked_ctx.native.x[29], 0x8000_0000_0000_8888);
+            assert_eq!(parked_ctx.native.x[30], 0x8000_0000_0000_9999);
+            assert_eq!(parked_ctx.native.x[16], 0xdead_beef_0000_0016);
+            assert_eq!(parked_ctx.native.x[17], 0xfeed_face_0000_0017);
+            assert_eq!(parked_ctx.native.pstate, 0x2000_0000);
+            assert_eq!(
+                parked_ctx.saved_syscall_pc(),
+                Some(carrick_sched_core::SavedSyscallPc::AtSyscall)
+            );
+            // Clean up parked record and IPC operation.
+            let key = host_ipc::wait_key(object_b, WaitFor::Readable).unwrap();
+            let guard = zone
+                .object_wait(key, &HostLockWait, &|owned| {
+                    carrick_sched_core::LockWait::complete_object_wake(
+                        &HostLockWait,
+                        owned.zone(),
+                        owned,
+                    )
+                })
+                .unwrap();
+            let _ = guard.notify_object_host(
+                &mut |_| {},
+                &mut |_| {},
+                &carrick_sched_core::OwedPasses::new(),
+            );
+            drop(guard);
+            let taken = unsafe { rec.take_object_operation() };
+            zone.free_record(record.id);
+            let tok = decode_ipc_custody_token(taken).unwrap();
+            let _ = host_ipc::finish(
+                &owner_b.region(),
+                tok,
+                &host_ipc::ZoneHostServices::for_dispatcher(&dispatcher).unwrap(),
+            );
+        });
+    }
+
+    /// #3901 P1-1 production witness: `OwnerMemoryWait` and `OwnerPhysicalWait`
+    /// park ("not now") rather than failing with `unserved`, preserve `HostTrap`
+    /// mailbox continuations across park/resume, reject a foreign metadata receipt
+    /// serial on wake, refuse premature/spurious physical wakes, handle `Changed`
+    /// races at enrollment, and release the IPC slot & pin on cancellation.
+    #[test]
+    fn drive_ipc_route_parks_owner_memory_wait_and_physical_wait_and_enforces_cancellation_and_receipts()
+     {
+        use carrick_el1_linux::mm_portal::{
+            MmPortal,
+            test_support::{ROOT, Region, admit_notified, nodes},
+        };
+        use carrick_hal::threaded::NativeOwnerWaitOrigin;
+        use std::num::NonZeroU64;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TestPhysicalBacking {
+            ready: AtomicBool,
+            wake: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        }
+        impl std::fmt::Debug for TestPhysicalBacking {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("TestPhysicalBacking")
+            }
+        }
+        impl carrick_guest_mem::PhysicalMemoryWait for TestPhysicalBacking {
+            fn is_ready(&self) -> bool {
+                self.ready.load(Ordering::Acquire)
+            }
+            fn enroll(
+                &self,
+                wake: Arc<dyn Fn() + Send + Sync>,
+            ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
+                *self.wake.lock() = Some(wake);
+                (Box::new(()), self.is_ready())
+            }
+        }
+
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (dispatcher, context, this_tid) = dispatcher_and_context();
+        let mm_raw = context.shared().mm().id().raw();
+        let kicker: Arc<dyn VcpuRegistry> = Arc::new(carrick_hal::GenericVcpuRegistry::new());
+        let mut mm_executor = dispatcher
+            .enter_mm_executor_for_thread(
+                Some(Arc::clone(context.thread())),
+                kicker,
+                this_tid,
+                super::test_execution_slot(),
+            )
+            .expect("mm executor participation");
+        let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new(Arc::clone(
+            context.kernel(),
+        )));
+
+        let el1_region = Box::leak(Box::new(Region::new()));
+        let zone = el1_region.zone();
+        let mm = admit_notified(el1_region, mm_raw, ROOT, 1, 0);
+        let view = Box::leak(Box::new(nodes(el1_region)));
+        let portal = Box::leak(Box::new(
+            MmPortal::new(
+                NonZeroU64::new(719).unwrap(),
+                el1_region.table(),
+                &zone.spaces,
+                view,
+            )
+            .with_zone(zone)
+            .unwrap(),
+        ));
+        let handle = portal.admitted_handle(mm, 0).unwrap();
+        assert!(
+            el1_region
+                .portal_slots()
+                .bind_carrier(NonZeroU64::new(719).unwrap())
+        );
+        let _published = host_globals.publish_el1_region(el1_region.ptr.as_ptr());
+
+        let buf_va = 0x71_1020_u64;
+        let request = SyscallRequest::new(
+            63,
+            carrick_observability::compat::SyscallArgs([3, buf_va, 6, 0, 0, 0]),
+        );
+        let mut producer = super::signal_ingress_producer::HostSignalIngressProducer::new();
+
+        crate::host_globals_tests::with_test_zone(zone, || {
+            // Subcase A: OwnerMemoryWait -> OwnerZoneParked -> negative foreign-serial
+            // refusal -> release -> resume -> Complete.
+            let access = carrick_el1_linux::sched::object_wait::space_access(
+                zone,
+                carrick_sched_core::SlotId::new(1),
+            );
+            let editor = access
+                .try_begin_edit(
+                    zone.spaces.find(mm_raw).unwrap(),
+                    mm_raw,
+                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+                )
+                .unwrap();
+            let wait = portal
+                .observe_wait(handle, carrick_el1_abi::PortalWaitCause::Editor)
+                .unwrap()
+                .unwrap();
+            let (_owner_a, _obj_a, token_a) =
+                pipe_read_operation(&context, mm_raw, buf_va, Some(b"retain"));
+            let pending_a = host_ipc::RetainedIpcOperation::new(context.kernel(), token_a).unwrap();
+            let mut engine_a = super::super::tests::CrashCaptureTestEngine {
+                exec_support: true,
+                snapshot_cpu: Some(live_host_trap_state(mm_raw, 101, 63, 3, 0x4004)),
+                ..Default::default()
+            };
+            let driven = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_a,
+                Some(&mut mm_executor),
+                NativeOwnerWaitOrigin::HostTrap,
+                request,
+                IpcHandbackRoute::OwnerMemory {
+                    pending: pending_a,
+                    outcome: DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+                },
+                &mut producer,
+            )
+            .unwrap();
+            let IpcDriveOutcome::OwnerZoneParked {
+                record,
+                pending,
+                origin,
+                ..
+            } = driven
+            else {
+                panic!("OwnerMemoryWait must park as OwnerZoneParked, never unserved");
+            };
+            assert_eq!(origin, NativeOwnerWaitOrigin::HostTrap);
+            assert_eq!(
+                engine_a.terminal_continuation_discards, 0,
+                "OwnerZoneParked must keep the live HostTrap mailbox continuation"
+            );
+            // Negative witness: a record carrying a foreign serial is rejected.
+            let foreign_rec = zone
+                .alloc_record(ThreadIdentity {
+                    tid: 9,
+                    serial: 999,
+                    mm: mm_raw,
+                    file_table: 1,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            let foreign_ref = zone.record_ref(foreign_rec);
+            assert!(
+                consume_owner_zone_record(
+                    zone,
+                    foreign_ref,
+                    context.thread().key().serial.raw(),
+                    false,
+                )
+                .is_err(),
+                "consume_owner_zone_record must reject a record without the caller's metadata serial"
+            );
+            // Release editor -> record hands back -> authenticate & resume to Complete.
+            drop(editor);
+            consume_owner_zone_record(zone, record, context.thread().key().serial.raw(), false)
+                .unwrap();
+            let next_route = resume_ipc_copyout_route(
+                &dispatcher,
+                &context,
+                this_tid,
+                Some(mm_raw),
+                &mut engine_a,
+                pending,
+                &mut producer,
+            )
+            .unwrap();
+            let completed = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_a,
+                Some(&mut mm_executor),
+                origin,
+                request,
+                next_route,
+                &mut producer,
+            )
+            .unwrap();
+            assert!(matches!(
+                completed,
+                IpcDriveOutcome::Complete {
+                    outcome: DispatchOutcome::Returned { value: 6 },
+                    origin: NativeOwnerWaitOrigin::HostTrap,
+                }
+            ));
+            assert_eq!(
+                engine_a.guest_memory.get(&buf_va).map(Vec::as_slice),
+                Some(b"retain".as_slice())
+            );
+
+            // Subcase B: Changed race at OwnerMemoryWait enrollment retries immediately.
+            let editor_b = access
+                .try_begin_edit(
+                    zone.spaces.find(mm_raw).unwrap(),
+                    mm_raw,
+                    carrick_sched_core::EditorHolder::from_worker(1).unwrap(),
+                )
+                .unwrap();
+            let stale_wait = portal
+                .observe_wait(handle, carrick_el1_abi::PortalWaitCause::Editor)
+                .unwrap()
+                .unwrap();
+            drop(editor_b);
+            let (_owner_b, _obj_b, token_b) =
+                pipe_read_operation(&context, mm_raw, buf_va, Some(b"raced!"));
+            let pending_b = host_ipc::RetainedIpcOperation::new(context.kernel(), token_b).unwrap();
+            let mut engine_b = super::super::tests::CrashCaptureTestEngine {
+                exec_support: true,
+                snapshot_cpu: Some(live_host_trap_state(mm_raw, 101, 63, 3, 0x4004)),
+                ..Default::default()
+            };
+            let raced = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_b,
+                Some(&mut mm_executor),
+                NativeOwnerWaitOrigin::HostTrap,
+                request,
+                IpcHandbackRoute::OwnerMemory {
+                    pending: pending_b,
+                    outcome: DispatchOutcome::OwnerMemoryWait {
+                        wait: stale_wait,
+                        committed: 0,
+                    },
+                },
+                &mut producer,
+            )
+            .unwrap();
+            assert!(matches!(
+                raced,
+                IpcDriveOutcome::Complete {
+                    outcome: DispatchOutcome::Returned { value: 6 },
+                    origin: NativeOwnerWaitOrigin::HostTrap,
+                }
+            ));
+            assert_eq!(
+                engine_b.guest_memory.get(&buf_va).map(Vec::as_slice),
+                Some(b"raced!".as_slice())
+            );
+
+            // Subcase C: OwnerPhysicalWait parks, refuses spurious wake, then
+            // resumes and completes on physical readiness.
+            let backing = Arc::new(TestPhysicalBacking {
+                ready: AtomicBool::new(false),
+                wake: parking_lot::Mutex::new(None),
+            });
+            let phys_wait = carrick_guest_mem::OwnedMemoryWait(backing.clone());
+            let (_owner_c, _obj_c, token_c) =
+                pipe_read_operation(&context, mm_raw, buf_va, Some(b"physOK"));
+            let pending_c = host_ipc::RetainedIpcOperation::new(context.kernel(), token_c).unwrap();
+            let mut engine_c = super::super::tests::CrashCaptureTestEngine {
+                exec_support: true,
+                snapshot_cpu: Some(live_host_trap_state(mm_raw, 101, 63, 3, 0x4004)),
+                ..Default::default()
+            };
+            engine_c
+                .supply_memory_outcomes
+                .lock()
+                .unwrap()
+                .push_back(Err(carrick_guest_mem::MemoryError::Physical(phys_wait)));
+            let parked_phys = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_c,
+                Some(&mut mm_executor),
+                NativeOwnerWaitOrigin::HostTrap,
+                request,
+                IpcHandbackRoute::OwnerMemory {
+                    pending: pending_c,
+                    outcome: DispatchOutcome::OwnerMemorySupply {
+                        request: dummy_supply_request(mm_raw),
+                        committed: 0,
+                    },
+                },
+                &mut producer,
+            )
+            .unwrap();
+            let IpcDriveOutcome::OwnerPhysicalParked { wait, origin, .. } = parked_phys else {
+                panic!("OwnerPhysicalWait must park as OwnerPhysicalParked, never unserved");
+            };
+            assert_eq!(origin, NativeOwnerWaitOrigin::HostTrap);
+            assert_eq!(engine_c.terminal_continuation_discards, 0);
+            // Spurious wake while !ready must stay Waiting.
+            let super::owner_wait::Settlement::Waiting(wait) =
+                wait.settle(|| None, |(w, _)| w.0.is_ready())
+            else {
+                panic!("unready physical wait must stay Waiting on spurious wake");
+            };
+            // Release physical backing -> settle returns Resume -> completes.
+            backing.ready.store(true, Ordering::Release);
+            let super::owner_wait::Settlement::Resume(retained_c) =
+                wait.settle(|| None, |(w, _)| w.0.is_ready())
+            else {
+                panic!("ready physical wait must settle to Resume");
+            };
+            let next_route_c = resume_ipc_copyout_route(
+                &dispatcher,
+                &context,
+                this_tid,
+                Some(mm_raw),
+                &mut engine_c,
+                retained_c,
+                &mut producer,
+            )
+            .unwrap();
+            let done_c = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_c,
+                Some(&mut mm_executor),
+                origin,
+                request,
+                next_route_c,
+                &mut producer,
+            )
+            .unwrap();
+            assert!(matches!(
+                done_c,
+                IpcDriveOutcome::Complete {
+                    outcome: DispatchOutcome::Returned { value: 6 },
+                    origin: NativeOwnerWaitOrigin::HostTrap,
+                }
+            ));
+            assert_eq!(
+                engine_c.guest_memory.get(&buf_va).map(Vec::as_slice),
+                Some(b"physOK".as_slice())
+            );
+
+            // Subcase D: Cancellation drops RetainedIpcOperation and retires the
+            // IPC operation slot & pipe pin (no leak).
+            let (owner_d, _obj_d, token_d) =
+                pipe_read_operation(&context, mm_raw, buf_va, Some(b"cancel"));
+            let raw_d = token_d.into_raw();
+            let pending_d =
+                host_ipc::RetainedIpcOperation::new(context.kernel(), IpcOpToken::from_raw(raw_d))
+                    .unwrap();
+            let cancelled = super::owner_wait::OwnerWait::new((), pending_d).settle(
+                || Some(carrick_kernel::kernel::continuation::OwnerWaitCancellation::GroupExit),
+                |()| true,
+            );
+            assert!(matches!(
+                cancelled,
+                super::owner_wait::Settlement::Cancelled(
+                    carrick_kernel::kernel::continuation::OwnerWaitCancellation::GroupExit
+                )
+            ));
+            assert!(
+                owner_d
+                    .region()
+                    .operation(&IpcOpToken::from_raw(raw_d))
+                    .is_err(),
+                "cancelling a retained IPC operation must retire its arena slot and pin"
+            );
+        });
+    }
+
+    /// #3901 P1-4 production witness: `ZoneWaitResume::Terminal` returns the
+    /// record's custody token instead of dropping it, and
+    /// `retire_terminal_custody` interrupts non-replayable IPC operations
+    /// (both PipeRead and PollWait) through `host_ipc::interrupt(..., Control)`,
+    /// retiring their IPC arena slots and pins cleanly, while leaving
+    /// replayable Metadata tokens untouched.
+    #[test]
+    fn terminal_zone_wait_interrupts_ipc_custody_and_retires_operation_slot() {
+        use carrick_el1_abi::ipc::fd::{AccessMode, Description, Fd, StatusFlags};
+        use carrick_el1_abi::ipc::{End, IpcBacking, IpcHandback, IpcOpKind};
+
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (dispatcher, context, _tid) = dispatcher_and_context();
+        let mm = context.shared().mm().id().raw();
+        let zone = Box::leak(zone());
+        let mut engine = super::super::tests::CrashCaptureTestEngine::default();
+        let identity = ThreadIdentity {
+            tid: 1,
+            serial: context.thread().key().serial.raw(),
+            mm,
+            file_table: 1,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        };
+
+        // Subcase A: PipeRead custody token -> interrupted and retired.
+        let (owner, object, token) = pipe_read_operation(&context, mm, 0x71_1020, None);
+        struct ClearIpcWindow;
+        impl Drop for ClearIpcWindow {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_ipc_window_host(None);
+            }
+        }
+        // SAFETY: `owner` outlives `_ipc_window` across this test.
+        let window = unsafe {
+            carrick_el1_abi::IpcWindow::new(
+                owner.directory_ptr() as usize,
+                owner.directory_len(),
+                owner.pool_ptr() as usize,
+                owner.pool_len(),
+            )
+        };
+        carrick_el1_abi::record_ipc_window_host(window);
+        let _ipc_window = ClearIpcWindow;
+        let raw_token = token.into_raw();
+        let key = host_ipc::wait_key(object, WaitFor::Readable).unwrap();
+        let snapshot = host_ipc::lane_snapshots(zone, object)[0].unwrap();
+        let rec_id = zone.alloc_record(identity).unwrap();
+        let rec_ref = zone.record_ref(rec_id);
+        {
+            let guard = zone
+                .object_wait(key, &HostLockWait, &|owned| {
+                    carrick_sched_core::LockWait::complete_object_wake(
+                        &HostLockWait,
+                        owned.zone(),
+                        owned,
+                    )
+                })
+                .unwrap();
+            let sched_tok = host_ipc::to_sched_token(IpcOpToken::from_raw(raw_token)).unwrap();
+            guard.park(snapshot, rec_id, sched_tok).unwrap();
+            guard
+                .notify_object_host(
+                    &mut |_| {},
+                    &mut |_| {},
+                    &carrick_sched_core::OwedPasses::new(),
+                )
+                .unwrap();
+        }
+        let ending = executor::carrier::aarch64::zone_wait_ending(
+            zone,
+            rec_ref,
+            executor::carrier::aarch64::ZoneWaitResume::Terminal,
+        )
+        .unwrap();
+        let executor::carrier::aarch64::ZoneWaitEnding::TerminalRetired { custody } = ending else {
+            panic!("Terminal mode must return TerminalRetired");
+        };
+        assert!(custody.is_some(), "Terminal mode must return custody token");
+        assert!(zone.live(rec_ref).is_none(), "record must be freed");
+        assert!(
+            owner
+                .region()
+                .operation(&IpcOpToken::from_raw(raw_token))
+                .is_ok(),
+            "operation is still live before retire_terminal_custody"
+        );
+        retire_terminal_custody(&dispatcher, &context, Some(mm), &mut engine, custody).unwrap();
+        assert!(
+            owner
+                .region()
+                .operation(&IpcOpToken::from_raw(raw_token))
+                .is_err(),
+            "retire_terminal_custody must interrupt and retire the PipeRead IPC operation slot"
+        );
+
+        // Subcase B: PollWait custody token (host_ipc::interrupt(..., Control)
+        // returns Blocked for readiness waits; retire_terminal_custody must
+        // still finish the slot so nothing leaks).
+        let poll_obj = owner.create_pipe(65536).unwrap();
+        let poll_pin = owner
+            .region()
+            .fd(host_ipc::HostIpcWait)
+            .create_pinned(Description::new(
+                IpcBacking::Pipe {
+                    object: poll_obj,
+                    end: End::Reader,
+                }
+                .encode(),
+                AccessMode::ReadOnly,
+                StatusFlags::default(),
+            ))
+            .unwrap();
+        let poll_table = owner.create_table(1024, 64).unwrap();
+        owner
+            .region()
+            .fd(host_ipc::HostIpcWait)
+            .install_pin(poll_table, Fd(4), &poll_pin, false)
+            .unwrap();
+        let mut poll_value = [0u8; 8];
+        poll_value[..4].copy_from_slice(&4i32.to_ne_bytes());
+        poll_value[4..6].copy_from_slice(&(carrick_abi::LINUX_POLLIN as i16).to_ne_bytes());
+        let poll_token = owner
+            .region()
+            .begin_operation(IpcOperation {
+                kind: IpcOpKind::PollWait,
+                pin: poll_pin.into_raw(),
+                object: poll_obj.to_raw(),
+                mm: IpcMmKey(mm),
+                value: carrick_el1_abi::ipc::IpcEventValue(u64::from_ne_bytes(poll_value)),
+                orig_x0: 0x71_2000,
+                nr: 73,
+                handback: IpcHandback::Continue,
+                ..IpcOperation::EMPTY
+            })
+            .unwrap();
+        let raw_poll = poll_token.into_raw();
+        let poll_key = host_ipc::wait_key(poll_obj, WaitFor::Readable).unwrap();
+        let poll_snap = host_ipc::lane_snapshots(zone, poll_obj)[0].unwrap();
+        let poll_rec_id = zone.alloc_record(identity).unwrap();
+        let poll_rec_ref = zone.record_ref(poll_rec_id);
+        {
+            let guard = zone
+                .object_wait(poll_key, &HostLockWait, &|owned| {
+                    carrick_sched_core::LockWait::complete_object_wake(
+                        &HostLockWait,
+                        owned.zone(),
+                        owned,
+                    )
+                })
+                .unwrap();
+            let sched_tok = host_ipc::to_sched_token(IpcOpToken::from_raw(raw_poll)).unwrap();
+            guard.park(poll_snap, poll_rec_id, sched_tok).unwrap();
+            guard
+                .notify_object_host(
+                    &mut |_| {},
+                    &mut |_| {},
+                    &carrick_sched_core::OwedPasses::new(),
+                )
+                .unwrap();
+        }
+        let executor::carrier::aarch64::ZoneWaitEnding::TerminalRetired {
+            custody: poll_custody,
+        } = executor::carrier::aarch64::zone_wait_ending(
+            zone,
+            poll_rec_ref,
+            executor::carrier::aarch64::ZoneWaitResume::Terminal,
+        )
+        .unwrap()
+        else {
+            panic!("Terminal mode must return TerminalRetired for PollWait");
+        };
+        retire_terminal_custody(&dispatcher, &context, Some(mm), &mut engine, poll_custody)
+            .unwrap();
+        assert!(
+            owner
+                .region()
+                .operation(&IpcOpToken::from_raw(raw_poll))
+                .is_err(),
+            "retire_terminal_custody must retire PollWait slot even when Control returns Blocked"
+        );
+
+        // Subcase C: Replayable Metadata token -> no IPC arena touch.
+        let meta_token =
+            carrick_sched_core::object_wait::OperationToken::metadata_request(42).unwrap();
+        retire_terminal_custody(
+            &dispatcher,
+            &context,
+            Some(mm),
+            &mut engine,
+            Some(meta_token),
+        )
+        .unwrap();
     }
 }

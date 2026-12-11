@@ -62,13 +62,15 @@ struct SoftRunSummary {
     runner_refused: u64,
     /// `(aarch64 nr, name, count)` answered with a counted ENOSYS.
     counted_enosys: Vec<(u64, String, u64)>,
-    /// Nonzero `(aarch64 nr, count)` forwarded by EL1 to the host.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    forwarded_syscalls: Vec<(u64, u64)>,
+    /// Nonzero `(aarch64 nr, count)` forwarded by EL1 to the host (`None` when
+    /// EL1 counters are unavailable, `Some` array whenever counters were read).
+    forwarded_syscalls: Option<Vec<(u64, u64)>>,
     census_published: bool,
     /// Guest entries the shared executor pool's lanes made: nonzero when
     /// the root ran in the pool.
     executor_entries: u64,
+    /// Zone-wait `Custody` resumes that ran through the shared IPC resume path.
+    ipc_custody_resumes: u64,
     /// The root vCPU's soft-CPU work across the whole run; absent when the
     /// carrier failed.
     soft_cpu: Option<SoftCpuWork>,
@@ -229,13 +231,14 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         kernel_dispatched: 0,
         runner_refused: 0,
         counted_enosys: Vec::new(),
-        forwarded_syscalls: Vec::new(),
+        forwarded_syscalls: None,
         census_published: false,
         executor_entries: 0,
+        ipc_custody_resumes: 0,
         soft_cpu: None,
     };
     let status = match run_root(&config, options.stall_report) {
-        Ok((run, executor_entries)) => {
+        Ok((run, executor_entries, ipc_custody_resumes)) => {
             use std::io::Write as _;
             std::io::stdout().write_all(&run.stdout)?;
             std::io::stdout().flush()?;
@@ -249,21 +252,20 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                 .iter()
                 .map(|&(nr, name, count)| (nr, name.to_owned(), count))
                 .collect();
-            summary.forwarded_syscalls = el1_counters(&run.engine)
-                .map(|counters| {
-                    counters
-                        .forwarded
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(nr, slot)| {
-                            let count = slot.load(std::sync::atomic::Ordering::Relaxed);
-                            (count > 0).then_some((nr as u64, count))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            summary.forwarded_syscalls = el1_counters(&run.engine).map(|counters| {
+                counters
+                    .forwarded
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(nr, slot)| {
+                        let count = slot.load(std::sync::atomic::Ordering::Relaxed);
+                        (count > 0).then_some((nr as u64, count))
+                    })
+                    .collect()
+            });
             summary.census_published = publish_census(&run.engine)?;
             summary.executor_entries = executor_entries;
+            summary.ipc_custody_resumes = ipc_custody_resumes;
             summary.soft_cpu = Some(SoftCpuWork::from_vcpu(
                 run.engine.vcpu().run_work(),
                 run.engine.vcpu().memory_exit_census(),
@@ -304,10 +306,12 @@ fn run_root(
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
         u64,
+        u64,
     ),
     String,
 > {
     carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(config, stall_report)
+        .map(|(run, metrics)| (run, metrics.executor_entries, metrics.ipc_custody_resumes))
 }
 
 /// Anywhere else the soft CPU's block runner refuses the host.
@@ -318,6 +322,7 @@ fn run_root(
 ) -> Result<
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
+        u64,
         u64,
     ),
     String,

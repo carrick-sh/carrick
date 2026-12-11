@@ -96,6 +96,14 @@ fn executor_entries(record: &serde_json::Value) -> u64 {
     record["executor_entries"].as_u64().unwrap_or(0)
 }
 
+/// The `ZoneWaitEnding::Custody` IPC resumes counted in this run's record.
+fn ipc_custody_resumes(record: &serde_json::Value) -> u64 {
+    record
+        .get("ipc_custody_resumes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| panic!("summary missing ipc_custody_resumes counter: {record}"))
+}
+
 fn soft_run(rootfs: &Path, command: &str) -> std::process::Output {
     Command::cargo_bin("carrick")
         .unwrap()
@@ -346,20 +354,26 @@ fn soft_run_bounded(
 const THREAD_RUN_BOUND: Duration = Duration::from_secs(30);
 
 /// One static thread fixture through `carrick debug soft-run`: its exit
-/// status and stdout, with the run's record for the failure message.
-fn assert_thread_fixture(source: &str, name: &str, stdout: &[u8], claim: &str) {
+/// status and stdout, returning the run's summary record for further assertions.
+fn assert_thread_fixture(
+    source: &str,
+    name: &str,
+    stdout: &[u8],
+    claim: &str,
+) -> serde_json::Value {
     let rootfs = fixture_rootfs(source, name);
     let (status, out, stderr, record, stall) =
         soft_run_bounded(rootfs.path(), &format!("/{name}"), THREAD_RUN_BOUND);
     assert_eq!(
         (status, out.as_slice()),
         (Some(42), stdout),
-        "{claim} (the fixture's header names its 91..96 exits): {record}; stall: {stall:?}; stderr: {stderr}"
+        "{claim} (the fixture's header names its 91..97 exits): {record}; stall: {stall:?}; stderr: {stderr}"
     );
     assert!(
         executor_entries(&record) > 0,
         "the soft threads did not run in the shared executor pool: {record}"
     );
+    record
 }
 
 /// #3901: two live threads hand a futex word back and forth 16 times, then
@@ -407,21 +421,43 @@ fn soft_run_exit_group_ends_a_running_worker() {
 /// #3901 Runtime P0-1: two live threads block in ring `read(pipe)` while the
 /// sibling sleeps and writes, waking each side through `ZoneWaitEnding::Custody`
 /// and the shared `resume_ipc_operation` path (stdout `PIPE\n`, exit 42).
-/// Before the fix, Soft A64 destroyed the IPC token and crashed the carrier
-/// with `unserved` (exit 125).
+/// Asserts `ipc_custody_resumes > 0` so the row cannot pass without taking the
+/// Custody resume path (P1-3).
 #[test]
 fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
-    assert_thread_fixture(
+    let record = assert_thread_fixture(
         "a64_thread_pipe_wait.c",
         "thread_pipe_wait",
         b"PIPE\n",
         "two soft A64 threads did not resume blocking ring pipe reads through IPC custody",
     );
+    assert!(
+        ipc_custody_resumes(&record) > 0,
+        "pipe wait row did not take the ZoneWaitEnding::Custody resume path: {record}"
+    );
+}
+
+/// #3901 N1 / IPC convergence: a thread reads from a ring pipe into a fresh
+/// untouched anonymous `mmap` page while a sibling writes (both blocking read
+/// through `ZoneWaitEnding::Custody` and ready read across a non-inlined frame,
+/// stdout `MMAPPAGE\n`, exit 42), asserting `ipc_custody_resumes > 0`.
+#[test]
+fn soft_run_two_threads_pipe_read_into_untouched_mmap_page() {
+    let record = assert_thread_fixture(
+        "a64_thread_pipe_mmap.c",
+        "thread_pipe_mmap",
+        b"MMAPPAGE\n",
+        "two soft A64 threads did not read from ring pipes into untouched mmap pages",
+    );
+    assert!(
+        ipc_custody_resumes(&record) > 0,
+        "pipe-read-into-untouched-mmap row did not take the ZoneWaitEnding::Custody resume path: {record}"
+    );
 }
 
 /// #3901 Runtime P0-1 (Go netpoller): a static Go program whose goroutine
 /// reads an `os.Pipe()` through Go's epoll netpoller while main sleeps and
-/// writes exits 0 with stdout `pipe=netpoller\n`.
+/// writes exits 0 with stdout `pipe=netpoller\n`, asserting `ipc_custody_resumes > 0`.
 #[test]
 fn soft_run_static_go_netpoller_pipe_exits_zero() {
     let rootfs = go_fixture_rootfs("a64_go_netpoller_pipe", "go_netpoller_pipe");
@@ -435,6 +471,10 @@ fn soft_run_static_go_netpoller_pipe_exits_zero() {
     assert!(
         executor_entries(&record) > 0,
         "the Go netpoller threads did not run in the shared executor pool: {record}"
+    );
+    assert!(
+        ipc_custody_resumes(&record) > 0,
+        "Go netpoller pipe row did not take the ZoneWaitEnding::Custody resume path: {record}"
     );
 }
 
@@ -487,10 +527,18 @@ fn soft_run_static_go_goroutines_and_sleep_exit_zero() {
         executor_entries(&record) > 0,
         "the Go threads did not run in the shared executor pool: {record}"
     );
-    let forwarded_nanosleep = record["forwarded_syscalls"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let forwarded = record
+        .get("forwarded_syscalls")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| {
+            panic!("summary missing forwarded_syscalls array (el1 counters unavailable?): {record}")
+        });
+    assert!(
+        !forwarded.is_empty(),
+        "forwarded_syscalls array is unexpectedly empty for Go goroutines run: {record}"
+    );
+    let forwarded_nanosleep = forwarded
+        .iter()
         .find_map(|entry| {
             let pair = entry.as_array()?;
             (pair.first()?.as_u64() == Some(101)).then(|| pair.get(1)?.as_u64())?

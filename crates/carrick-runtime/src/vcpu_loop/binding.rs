@@ -292,13 +292,24 @@ pub(super) fn owner_copyin_route(
 pub(super) struct OwnerPhysicalResume {
     origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
     frame: carrick_hal::RawSyscall,
-    wait: super::owner_wait::OwnerWait<
-        (
-            carrick_guest_mem::OwnedMemoryWait,
-            Box<dyn std::fmt::Debug + Send + Sync>,
-        ),
-        OwnedSyscallResume,
-    >,
+    wait: super::owner_wait::OwnerWait<super::zone::OwnerPhysicalDependency, OwnedSyscallResume>,
+}
+
+impl OwnerPhysicalResume {
+    pub(super) fn new(
+        origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+        frame: carrick_hal::RawSyscall,
+        wait: super::owner_wait::OwnerWait<
+            super::zone::OwnerPhysicalDependency,
+            OwnedSyscallResume,
+        >,
+    ) -> Self {
+        Self {
+            origin,
+            frame,
+            wait,
+        }
+    }
 }
 
 pub(super) enum HvpatchProductionPhase {
@@ -3387,13 +3398,6 @@ where
         engine: &mut E,
         request: carrick_guest_mem::MemorySupplyRequest,
     ) -> Result<Option<OwnerSupplyWait>, RuntimeError> {
-        let (grant_va, grant_len) = match request {
-            carrick_guest_mem::MemorySupplyRequest::Grant(window)
-            | carrick_guest_mem::MemorySupplyRequest::Cow(window) => {
-                (window.range.start(), window.range.len())
-            }
-            carrick_guest_mem::MemorySupplyRequest::Metadata { .. } => (0, 0),
-        };
         let context = self
             .state
             .service_kernel_context
@@ -3405,66 +3409,13 @@ where
         let mut executor = self.state.guest_execution.take().ok_or_else(|| {
             RuntimeError::Configuration("owner supply lost MM executor participation".to_owned())
         })?;
-        let result = (|| {
-            let reconciled = {
-                let mutation = carrick_kernel::dispatch::mm_mutation::from_executor(&mut executor)
-                    .map_err(|error| {
-                        RuntimeError::Configuration(format!(
-                            "owner supply could not exclude an EL1 edit: {error:?}"
-                        ))
-                    })?;
-                let permit = mutation.host_alias_permit();
-                if context.shared().mm().id() != permit.mm() {
-                    return Err(RuntimeError::Configuration(
-                        "owner supply MM differs from saved syscall".to_owned(),
-                    ));
-                }
-                self.kernel
-                    .dispatcher
-                    .with_kernel_resources(&context, || {
-                        self.kernel
-                            .dispatcher
-                            .reconcile_el1_deferred_returns(&permit, engine)
-                    })
-                    .map_err(|error| {
-                        RuntimeError::Configuration(format!(
-                            "owner supply could not settle EL1 predecessor: {error:?}"
-                        ))
-                    })?
-            };
-            carrick_observability::probes::hvpatch_el1_owner_grant_supply(
-                grant_va,
-                grant_len,
-                6,
-                reconciled as u64,
-            );
-            // The grant service takes its own EL1 editor after the host
-            // predecessor settlement releases its mutation exclusion.
-            let supplied = match engine.supply_memory(request) {
-                Err(carrick_guest_mem::MemoryError::OwnerWait(wait)) => {
-                    return Ok(Some(OwnerSupplyWait::Owner(wait)));
-                }
-                Err(carrick_guest_mem::MemoryError::Physical(wait)) => {
-                    return Ok(Some(OwnerSupplyWait::Physical(wait)));
-                }
-                result => result.map_err(|error| {
-                    RuntimeError::Configuration(format!("owner supply failed: {error}"))
-                })?,
-            };
-            carrick_observability::probes::hvpatch_el1_owner_grant_supply(
-                grant_va,
-                grant_len,
-                7,
-                u64::from(supplied),
-            );
-            if !supplied {
-                return Err(RuntimeError::Configuration(
-                    "owner supply declined an exact grant after predecessor reconciliation"
-                        .to_owned(),
-                ));
-            }
-            Ok(None)
-        })();
+        let result = super::zone::supply_owner_memory_for_executor(
+            &self.kernel.dispatcher,
+            &context,
+            &mut executor,
+            engine,
+            request,
+        );
         self.state.guest_execution = Some(executor);
         result
     }
@@ -3737,48 +3688,18 @@ where
                 RuntimeError::Configuration("physical owner wait lost scheduler".to_owned())
             })?;
             let scheduler = runtime.continuation_services(context.kernel()).0;
-            let wake = registration_wake_callback(scheduler, context.thread().key(), false);
-            let mut observed = context.task().wake_generation();
-            let native_wait =
-                carrick_kernel::kernel::continuation::NativeOwnerWaitRegistration::enroll(
-                    context,
-                    carrick_kernel::kernel::continuation::NativeWaitSource::Cancellation,
-                );
-            let signal_wake = Arc::clone(&wake);
-            let signal_context = context.retain_exact();
-            let signal_callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |_| {
-                if carrick_kernel::kernel::continuation::owner_wait_cancellation(&signal_context)
-                    .is_some()
-                {
-                    signal_wake();
-                }
-            });
-            let signal_subscription = loop {
-                match context.task().subscribe_wake(observed, Arc::clone(&signal_callback)) {
-                    carrick_kernel::kernel::objects::TaskWakeEnrollment::Subscribed(subscription) => break carrick_kernel::kernel::continuation::wait_service::ProducerSubscription::Task(subscription),
-                    carrick_kernel::kernel::objects::TaskWakeEnrollment::Ready(current) => {
-                        signal_callback(current);
-                        observed = current;
-                    }
-                }
-            };
-            let (subscription, ready) = wait.0.enroll(Arc::clone(&wake));
+            let (wait, ready) = super::zone::enroll_owner_physical_wait(
+                context,
+                scheduler,
+                wait,
+                resume.unwrap_or(OwnedSyscallResume::CopyoutRedispatch),
+            );
             // Both immediate readiness and a later scheduler wake must pass
             // the same cancellation-first gate before the syscall can retry.
             return self.resume_owner_physical(
                 engine,
                 control,
-                OwnerPhysicalResume {
-                    origin: self.state.owner_wait_origin()?,
-                    frame,
-                    wait: super::owner_wait::OwnerWait::new(
-                        (
-                            wait,
-                            Box::new((subscription, signal_subscription, native_wait)),
-                        ),
-                        resume.unwrap_or(OwnedSyscallResume::CopyoutRedispatch),
-                    ),
-                },
+                OwnerPhysicalResume::new(self.state.owner_wait_origin()?, frame, wait),
                 ready,
             );
         }
