@@ -366,3 +366,184 @@ const FIRST_TOUCH_PAGES_TRANSLATION_SLACK: u64 = 8;
 /// mailbox from each served fault: hosted arm64 measured 2745.9 (#3797, run
 /// 48074956583). The bound is that measurement plus 2%.
 const FIRST_TOUCH_DISPATCH_BUDGET: u64 = 2800;
+
+/// #3897 diagnostic: find a Go toolchain on the arm64 host (PATH, the
+/// hosted runner's tool cache, or a fetched release) to build the minimal
+/// static Go rows.
+fn go_tool() -> PathBuf {
+    if let Ok(out) = std::process::Command::new("go").arg("version").output()
+        && out.status.success()
+    {
+        return PathBuf::from("go");
+    }
+    for (key, value) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GOROOT_") {
+            let go = PathBuf::from(value).join("bin/go");
+            if go.is_file() {
+                return go;
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/opt/hostedtoolcache/go") {
+        for entry in entries.flatten() {
+            let go = entry.path().join("arm64/bin/go");
+            if go.is_file() {
+                return go;
+            }
+        }
+    }
+    let dir = std::env::temp_dir().join("carrick-3897-go");
+    let go = dir.join("go/bin/go");
+    if !go.is_file() {
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("curl -sSfL https://go.dev/dl/go1.24.13.linux-arm64.tar.gz | tar -xz -C \"$1\"")
+            .arg("sh")
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fetch a Go toolchain");
+    }
+    go
+}
+
+/// Build `source` as a static arm64 Go binary at `rootfs/name`.
+fn go_fixture(rootfs: &Path, name: &str, source: &str) {
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("main.go"), source).unwrap();
+    std::fs::write(work.path().join("go.mod"), "module diag\ngo 1.21\n").unwrap();
+    let out = std::process::Command::new(go_tool())
+        .current_dir(work.path())
+        .env("CGO_ENABLED", "0")
+        .env("GOOS", "linux")
+        .env("GOARCH", "arm64")
+        .env("GOFLAGS", "-mod=mod")
+        .env("GOCACHE", std::env::temp_dir().join("carrick-3897-gocache"))
+        .args(["build", "-o"])
+        .arg(rootfs.join(name))
+        .arg(".")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go build {name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Dump the host threads of a hung `pid`: state, wchan and a gdb backtrace.
+fn hung_dump(pid: u32) -> String {
+    let mut dump = String::new();
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        for task in tasks.flatten() {
+            let path = task.path();
+            let read = |leaf: &str| {
+                std::fs::read_to_string(path.join(leaf))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            };
+            let stat = read("stat");
+            let state = stat
+                .rsplit(") ")
+                .next()
+                .unwrap_or("")
+                .split(' ')
+                .next()
+                .unwrap_or("");
+            dump.push_str(&format!(
+                "task {} comm={} state={} wchan={} syscall={}\n",
+                task.file_name().to_string_lossy(),
+                read("comm"),
+                state,
+                read("wchan"),
+                read("syscall")
+            ));
+        }
+    }
+    if let Ok(out) = std::process::Command::new("sudo")
+        .args(["-n", "gdb", "-batch", "-nx", "-p"])
+        .arg(pid.to_string())
+        .args(["-ex", "thread apply all bt 40"])
+        .output()
+    {
+        dump.push_str(&String::from_utf8_lossy(&out.stdout));
+        dump.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    dump
+}
+
+/// Run `/name` on soft A64 with `env`, bounded by `limit`: the outcome line.
+fn go_row(rootfs: &Path, name: &str, env: &[&str], limit: Duration) -> String {
+    let summary = rootfs.join(format!("{name}-summary.json"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
+    command
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs)
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary);
+    for entry in env {
+        command.args(["--env", entry]);
+    }
+    let mut child = command
+        .args(["--", &format!("/{name}")])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            return format!(
+                "{name} {env:?}: {status} after {:?}\nstdout: {}\nstderr: {}\nsummary: {}\n",
+                started.elapsed(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+                std::fs::read_to_string(&summary).unwrap_or_default()
+            );
+        }
+        if started.elapsed() > limit {
+            let dump = hung_dump(child.id());
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            return format!(
+                "{name} {env:?}: HUNG after {limit:?}\n{dump}\nstderr: {}\n",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// #3897 diagnostic: the minimal static Go rows on soft A64.
+#[test]
+fn soft_run_go_minimal_rows_diagnostic() {
+    let rootfs = tempfile::tempdir().unwrap();
+    go_fixture(rootfs.path(), "empty", "package main\nfunc main() {}\n");
+    go_fixture(
+        rootfs.path(),
+        "hello",
+        "package main\nfunc main() { println(\"go hello\") }\n",
+    );
+    go_fixture(
+        rootfs.path(),
+        "chan",
+        "package main\nimport \"time\"\nfunc main() {\n c := make(chan int)\n go func() { time.Sleep(10 * time.Millisecond); c <- 7 }()\n println(<-c)\n}\n",
+    );
+    let limit = Duration::from_secs(30);
+    let mut report = String::new();
+    report.push_str(&go_row(rootfs.path(), "empty", &[], limit));
+    report.push_str(&go_row(
+        rootfs.path(),
+        "empty",
+        &["GOMAXPROCS=1", "GODEBUG=asyncpreemptoff=1"],
+        limit,
+    ));
+    report.push_str(&go_row(rootfs.path(), "hello", &[], limit));
+    report.push_str(&go_row(rootfs.path(), "chan", &[], limit));
+    panic!("#3897 diagnostic report:\n{report}");
+}
