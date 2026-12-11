@@ -12,9 +12,9 @@ use crate::state::{
     SystemValue,
 };
 use crate::{
-    AddressBase, Barrier, BarrierKind, Branch, Decoded, ExceptionKind, GUEST_CPU_PROFILE, Gpr,
-    Hint, Instruction, LogicalOperand, MemoryAddress, MemoryIndex, MemoryOperation, MemoryRegister,
-    OperandRegister, PairMemory, RegisterBranch, ScalarMemory, decode_instruction,
+    AddressBase, Barrier, BarrierKind, Branch, Decoded, ExceptionKind, Extend, GUEST_CPU_PROFILE,
+    Gpr, Hint, Instruction, LogicalOperand, MemoryAddress, MemoryIndex, MemoryOperation,
+    MemoryRegister, OperandRegister, PairMemory, RegisterBranch, ScalarMemory, decode_instruction,
 };
 use alloc::vec::Vec;
 
@@ -313,28 +313,43 @@ enum InlineMemory {
     Pair(PairMemory),
 }
 
-// Admit ordinary unsigned-offset integer loads and stores, and integer
-// register pairs (LDP/STP, C6.2.130 and C6.2.277) at a signed offset or with
-// pre- or post-index writeback: the frame saves, restores and struct moves
-// that dominate compiled EL1 code (#3787). Keep atomics, SIMD, signed loads
-// (LDPSW), non-temporal pairs, scalar writeback, and the CONSTRAINED
-// UNPREDICTABLE pairs (a load into one register twice, or writeback into a
-// transfer register) on the handler.
+// Admit integer loads and stores (sign-extending loads included) at an
+// unsigned or unscaled immediate offset, with pre- or post-index writeback,
+// or at an extended register offset, and integer register pairs (LDP/STP,
+// C6.2.130 and C6.2.277) at a signed offset or with pre- or post-index
+// writeback: the frame saves, restores and struct moves that dominate
+// compiled code. Go's every prologue and epilogue (`str x30, [sp, #-n]!`,
+// `stur x29, [sp, #-8]`, `ldr x30, [sp], #n`) and its indexed loads were
+// handler exits, one per seven retired instructions (#3897). Keep atomics,
+// SIMD, signed pairs (LDPSW), non-temporal pairs, the unprivileged forms,
+// and the CONSTRAINED UNPREDICTABLE writebacks (a load into one register
+// twice, or writeback into a transfer register) on the handler.
 fn inline_op(i: &GuestInstruction) -> Option<InlineMemory> {
     match i.instruction {
         Instruction::ScalarMemory(
             op @ ScalarMemory {
-                operation: MemoryOperation::Load | MemoryOperation::Store,
-                register: MemoryRegister::Integer { .. },
-                address:
-                    MemoryAddress::Immediate {
-                        index: MemoryIndex::Offset,
-                        unscaled: false,
-                        ..
-                    },
+                operation:
+                    MemoryOperation::Load | MemoryOperation::Store | MemoryOperation::LoadSigned,
+                register: MemoryRegister::Integer { register: rt, .. },
+                address,
                 ..
             },
-        ) => Some(InlineMemory::Scalar(op)),
+        ) => match address {
+            MemoryAddress::Immediate {
+                index: MemoryIndex::Offset,
+                unscaled,
+                ..
+            } if !unscaled || (i.word >> 10) & 3 == 0 => Some(InlineMemory::Scalar(op)),
+            MemoryAddress::Immediate {
+                base,
+                index: MemoryIndex::Pre | MemoryIndex::Post,
+                ..
+            } if gpr_number(base).is_none() || gpr_number(base) != gpr_number(rt) => {
+                Some(InlineMemory::Scalar(op))
+            }
+            MemoryAddress::Register { .. } => Some(InlineMemory::Scalar(op)),
+            _ => None,
+        },
         Instruction::PairMemory(
             op @ PairMemory {
                 operation: MemoryOperation::Load | MemoryOperation::Store,
@@ -687,6 +702,10 @@ pub mod encode {
     pub(super) const fn sub_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
         0xd100_0000 | (imm12 << 10) | (rn << 5) | rd
     }
+    /// ADD Xd, Xn, Rm, <option> #amount (extended register, C6.2.3).
+    pub(super) const fn add_ext(rd: u32, rn: u32, rm: u32, option: u32, amount: u32) -> u32 {
+        0x8b20_0000 | (rm << 16) | (option << 13) | (amount << 10) | (rn << 5) | rd
+    }
     pub(super) const fn add_shift(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
         add(rd, rn, rm) | (shift << 10)
     }
@@ -1022,13 +1041,52 @@ impl Emitter {
     ) -> Result<(), TranslateError> {
         // Base, byte offset from it, element size, and the registers the
         // guest word names besides the base (never a scratch).
-        let (base, offset, element, span, rt2, writeback) = match op {
+        // An extended register offset is `index`: `(Rm, option, amount)`.
+        let (base, offset, element, span, rt2, writeback, index) = match op {
             InlineMemory::Scalar(op) => {
-                let MemoryAddress::Immediate { base, offset, .. } = op.address else {
-                    return Err(TranslateError::Encoding(i.word));
-                };
                 let bytes = op.size.bytes() as i64;
-                (base, offset.bytes(), bytes, bytes, None, None)
+                match op.address {
+                    MemoryAddress::Immediate {
+                        base,
+                        offset,
+                        index,
+                        ..
+                    } => {
+                        let delta = offset.bytes();
+                        let (offset, writeback) = match index {
+                            MemoryIndex::Offset => (delta, None),
+                            MemoryIndex::Pre => (delta, Some(delta)),
+                            MemoryIndex::Post => (0, Some(delta)),
+                        };
+                        (base, offset, bytes, bytes, None, writeback, None)
+                    }
+                    MemoryAddress::Register {
+                        base,
+                        offset: rm,
+                        extend,
+                        scaled,
+                    } => {
+                        let option = match extend {
+                            Extend::Uxtw => 0b010,
+                            Extend::Uxtx => 0b011,
+                            Extend::Sxtw => 0b110,
+                            Extend::Sxtx => 0b111,
+                            _ => return Err(TranslateError::Encoding(i.word)),
+                        };
+                        let amount = if scaled { bytes.trailing_zeros() } else { 0 };
+                        let rm = gpr_number(rm).unwrap_or(31);
+                        (
+                            base,
+                            0,
+                            bytes,
+                            bytes,
+                            None,
+                            None,
+                            Some((rm, option, amount)),
+                        )
+                    }
+                    MemoryAddress::Literal(_) => return Err(TranslateError::Encoding(i.word)),
+                }
             }
             InlineMemory::Pair(op) => {
                 let bytes = op.size.bytes() as i64;
@@ -1045,6 +1103,7 @@ impl Emitter {
                     2 * bytes,
                     Some((i.word >> 10) & 31),
                     writeback,
+                    None,
                 )
             }
         };
@@ -1052,7 +1111,8 @@ impl Emitter {
         let rt = i.word & 31;
         let mut scratches = [9, 10, 11, 12, 13]
             .into_iter()
-            .filter(|r| *r != rn && *r != rt && Some(*r) != rt2);
+            .filter(|r| *r != rn && *r != rt && Some(*r) != rt2)
+            .filter(|r| index.is_none_or(|(rm, _, _)| *r != rm));
         let (Some(address), Some(temp)) = (scratches.next(), scratches.next()) else {
             return Err(TranslateError::Encoding(i.word));
         };
@@ -1098,7 +1158,10 @@ impl Emitter {
         } else {
             base_reg
         };
-        w.push(step(address, base_reg, magnitude & 4095));
+        w.push(match index {
+            Some((rm, option, amount)) => encode::add_ext(address, base_reg, rm, option, amount),
+            None => step(address, base_reg, magnitude & 4095),
+        });
         // Compare the whole virtual page tag, preserving guest NZCV.
         w.push(encode::ldr(temp, SP, page_slot));
         w.push(encode::eor(temp, address, temp));
@@ -1136,6 +1199,13 @@ impl Emitter {
         // A pair's writeback forms keep their opcode in bits 24:23; the host
         // runs the signed-offset form (`0b10`) and writes the base back below.
         w.push(match op {
+            // Every scalar form becomes the immediate-zero form of its own
+            // class: an unscaled or indexed word LDUR/STUR #0, a register
+            // offset (bit 24 set) the unsigned-offset LDR/STR #0.
+            InlineMemory::Scalar(ScalarMemory {
+                address: MemoryAddress::Register { .. },
+                ..
+            }) => (i.word & !0x003f_ffe0) | (1 << 24) | (address << 5),
             InlineMemory::Scalar(_) => (i.word & !0x003f_ffe0) | (address << 5),
             InlineMemory::Pair(_) => (i.word & !0x01bf_83e0) | (0b10 << 23) | (address << 5),
         });
@@ -1486,5 +1556,101 @@ mod inline_pair_tests {
                 "{word:#010x}: a straddling pair takes the handler"
             );
         }
+    }
+
+    /// #3897: Go's prologues and epilogues and its indexed loads run
+    /// inline: unscaled, pre- and post-index and register-offset integer
+    /// loads and stores, sign-extending loads included.
+    #[test]
+    fn scalar_unscaled_indexed_and_register_offset_forms_run_inline() {
+        for (word, text) in [
+            (0xf81f_8061, "stur x1, [x3, #-8]"),
+            (0xf85f_8061, "ldur x1, [x3, #-8]"),
+            (0xf81f_0fe1, "str x1, [sp, #-16]!"),
+            (0xf841_0461, "ldr x1, [x3], #16"),
+            (0xf842_07fe, "ldr x30, [sp], #32"),
+            (0xf864_7861, "ldr x1, [x3, x4, lsl #3]"),
+            (0xb824_d861, "str w1, [x3, w4, sxtw #2]"),
+            (0x7864_6861, "ldrh w1, [x3, x4]"),
+            (0xb980_0461, "ldrsw x1, [x3, #4]"),
+            (0x38df_f061, "ldursb w1, [x3, #-1]"),
+        ] {
+            assert!(admitted(word), "{text} ({word:#010x}) must run inline");
+        }
+    }
+
+    #[test]
+    fn unpredictable_unprivileged_and_vector_scalars_stay_on_the_handler() {
+        for (word, text) in [
+            (
+                0xf840_8463,
+                "ldr x3, [x3], #8: writeback into the transfer register",
+            ),
+            (
+                0xf800_8c63,
+                "str x3, [x3, #8]!: writeback into the stored register",
+            ),
+            (0xf840_0861, "ldtr x1, [x3]: unprivileged"),
+            (0x3dc0_0060, "ldr q0, [x3]: SIMD"),
+        ] {
+            assert!(
+                !admitted(word),
+                "{text} ({word:#010x}) must stay on the handler"
+            );
+        }
+    }
+
+    /// Each scalar form runs on the host as the immediate-zero form of its
+    /// own class at the translated address: `ldur`/`stur #0` for unscaled
+    /// and indexed words, the unsigned-offset `#0` form for a register
+    /// offset, whose address is one extended-register ADD.
+    #[test]
+    fn scalar_forms_run_as_their_immediate_zero_form_at_the_translated_address() {
+        for (word, host) in [
+            // stur x1, [x3, #-8] -> stur x1, [x9]
+            (0xf81f_8061_u32, 0xf800_0121_u32),
+            // ldr x1, [x3], #16 -> ldur x1, [x9]
+            (0xf841_0461, 0xf840_0121),
+            // ldr x1, [x3, x4, lsl #3] -> ldr x1, [x9]
+            (0xf864_7861, 0xf940_0121),
+            // str w1, [x3, w4, sxtw #2] -> str w1, [x9]
+            (0xb824_d861, 0xb900_0121),
+        ] {
+            let words = emitted(word);
+            assert!(
+                words.contains(&host),
+                "{word:#010x}: host access {host:#010x} in {words:x?}"
+            );
+        }
+        // The register offset's address: x9 = x3 + (x4 << 3), and
+        // x9 = x3 + sxtw(w4) << 2.
+        assert!(emitted(0xf864_7861).contains(&encode::add_ext(9, 3, 4, 0b011, 3)));
+        assert!(emitted(0xb824_d861).contains(&encode::add_ext(9, 3, 4, 0b110, 2)));
+        // A post-index load advances its base after the access.
+        let words = emitted(0xf841_0461);
+        let access = words.iter().position(|&w| w == 0xf840_0121).unwrap();
+        assert_eq!(words[access + 1], encode::add_imm(3, 3, 16));
+        // A pre-index SP store reaches its address at SP - 16 and writes
+        // SP back through the frame after the access.
+        let words = emitted(0xf81f_0fe1);
+        let access = words.iter().position(|&w| w == 0xf800_0121).unwrap();
+        assert!(words[..access].contains(&encode::sub_imm(9, 9, 16)));
+        assert_eq!(
+            words[access + 1..access + 4],
+            [
+                encode::ldr(10, SP, frame::GUEST_SP),
+                encode::sub_imm(10, 10, 16),
+                encode::str(10, SP, frame::GUEST_SP),
+            ]
+        );
+    }
+
+    /// The register-offset index register is never a scratch: with the
+    /// guest's own x9 as the index, the address goes to x10 and x9 is read.
+    #[test]
+    fn a_register_offset_never_uses_its_index_register_as_scratch() {
+        // ldr x1, [x3, x9, lsl #3]
+        let words = emitted(0xf869_7861);
+        assert!(words.contains(&encode::add_ext(10, 3, 9, 0b011, 3)));
     }
 }
