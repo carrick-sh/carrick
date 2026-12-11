@@ -192,6 +192,116 @@ fn soft_run_pipe_wait_completes_in_one_task_in_the_executor_pool() {
     );
 }
 
+/// One static thread fixture through `carrick debug soft-run`: its exit
+/// status and stdout, with the run's record for the failure message.
+fn assert_thread_fixture(source: &str, name: &str, stdout: &[u8], claim: &str) {
+    let rootfs = fixture_rootfs(source, name);
+    let (out, record, _) = soft_run_recorded(rootfs.path(), &format!("/{name}"));
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(42), stdout),
+        "{claim} (the fixture's header names its 91..96 exits): {record}; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft threads did not run in the shared executor pool: {record}"
+    );
+}
+
+/// #3901: two live threads hand a futex word back and forth 16 times, then
+/// the worker leaves by a raw `exit` and the root joins it on its cleared
+/// tid word: stdout `P`, exit 42. On main the soft carrier is
+/// `ThreadExecutors::RootOnly`, the thread `clone` is a counted `EAGAIN`
+/// and the fixture exits 91.
+#[test]
+fn soft_run_two_threads_futex_ping_pong() {
+    assert_thread_fixture(
+        "a64_thread_ping_pong.S",
+        "ping_pong",
+        b"P\n",
+        "two soft A64 threads did not futex ping-pong to their join",
+    );
+}
+
+/// #3901: a non-last thread's raw `exit` ends that thread only. A runner
+/// keeps ticking beside it, the root joins the leaver on its cleared tid
+/// word and then sees the runner tick again: stdout `X`, exit 42. Exit 91
+/// on main (the first thread `clone` is refused).
+#[test]
+fn soft_run_non_last_thread_raw_exit_leaves_its_siblings_running() {
+    assert_thread_fixture(
+        "a64_thread_raw_exit.S",
+        "raw_exit",
+        b"X\n",
+        "a non-last soft A64 thread's raw exit did not leave its siblings running",
+    );
+}
+
+/// #3901: `exit_group` ends the process beside a worker that spins in user
+/// code and never parks: stdout `G`, exit 42. Exit 91 on main (the thread
+/// `clone` is refused).
+#[test]
+fn soft_run_exit_group_ends_a_running_worker() {
+    assert_thread_fixture(
+        "a64_exit_group_running_worker.S",
+        "exit_group_worker",
+        b"G\n",
+        "exit_group beside a running soft A64 worker did not end the process",
+    );
+}
+
+/// A rootfs holding the static Go program in fixture directory `source`,
+/// built with the host's Go toolchain (no cgo) to `/name`.
+fn go_fixture_rootfs(source: &str, name: &str) -> tempfile::TempDir {
+    let rootfs = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
+    let build = Command::new("go")
+        .timeout(Duration::from_secs(300))
+        .current_dir(&source)
+        .env("CGO_ENABLED", "0")
+        .env("GOOS", "linux")
+        .env("GOARCH", "arm64")
+        .env("GOFLAGS", "-mod=mod")
+        .env("GOCACHE", cache.path())
+        .args(["build", "-trimpath", "-o"])
+        .arg(rootfs.path().join(name))
+        .arg(".")
+        .output()
+        .expect("run go build (the hosted arm64 runner image carries Go)");
+    assert!(
+        build.status.success(),
+        "go build {}: {}; stderr: {}",
+        source.display(),
+        build.status,
+        String::from_utf8_lossy(&build.stderr)
+    );
+    rootfs
+}
+
+/// #3901 acceptance: a static Go `main` whose four goroutines `time.Sleep`
+/// and report through a channel exits 0 with their sum. On main the Go
+/// runtime's first thread `clone` is refused and it exits 2 at `newosproc`
+/// (#3897).
+#[test]
+fn soft_run_static_go_goroutines_and_sleep_exit_zero() {
+    let rootfs = go_fixture_rootfs("a64_go_goroutines", "goroutines");
+    let (out, record, _) = soft_run_recorded(rootfs.path(), "/goroutines");
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(0), b"goroutines sum=10\n".as_slice()),
+        "a static Go main with goroutines did not exit 0 on soft A64: {record}; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the Go threads did not run in the shared executor pool: {record}"
+    );
+}
+
 /// The refusal side: a command the rootfs lacks never reaches the soft CPU,
 /// and exits as a shell's lookup would (127), with no guest output.
 #[test]
