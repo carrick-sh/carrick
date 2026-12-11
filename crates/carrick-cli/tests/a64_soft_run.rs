@@ -422,203 +422,94 @@ fn soft_run_go_shaped_frames_run_inline_without_memory_exits() {
     );
 }
 
-/// #3897 diagnostic: find a Go toolchain on the arm64 host (PATH, the
-/// hosted runner's tool cache, or a fetched release) to build the minimal
-/// static Go rows.
+/// The host's Go toolchain, for the minimal static Go row (#3897): `go` on
+/// `PATH`, a `GOROOT_*` the hosted runner exports, or its tool cache. A run
+/// without one fails rather than skips.
 fn go_tool() -> PathBuf {
-    if let Ok(out) = std::process::Command::new("go").arg("version").output()
-        && out.status.success()
+    if std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|out| out.status.success())
     {
         return PathBuf::from("go");
     }
-    for (key, value) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GOROOT_") {
-            let go = PathBuf::from(value).join("bin/go");
-            if go.is_file() {
-                return go;
-            }
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir("/opt/hostedtoolcache/go") {
-        for entry in entries.flatten() {
-            let go = entry.path().join("arm64/bin/go");
-            if go.is_file() {
-                return go;
-            }
-        }
-    }
-    let dir = std::env::temp_dir().join("carrick-3897-go");
-    let go = dir.join("go/bin/go");
-    if !go.is_file() {
-        std::fs::create_dir_all(&dir).unwrap();
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("curl -sSfL https://go.dev/dl/go1.24.13.linux-arm64.tar.gz | tar -xz -C \"$1\"")
-            .arg("sh")
-            .arg(&dir)
-            .status()
-            .unwrap();
-        assert!(status.success(), "fetch a Go toolchain");
-    }
-    go
+    let exported = std::env::vars_os()
+        .filter(|(key, _)| key.to_string_lossy().starts_with("GOROOT_"))
+        .map(|(_, root)| PathBuf::from(root).join("bin/go"));
+    let cached = std::fs::read_dir("/opt/hostedtoolcache/go")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("arm64/bin/go"));
+    exported.chain(cached).find(|go| go.is_file()).expect(
+        "the minimal Go row needs a Go toolchain: go on PATH, GOROOT_*, or /opt/hostedtoolcache/go",
+    )
 }
 
-/// Build `source` as a static arm64 Go binary at `rootfs/name`.
-fn go_fixture(rootfs: &Path, name: &str, source: &str) {
+/// #3897: an empty static Go main (`package main; func main() {}`) on soft
+/// A64 reaches its first thread `clone` at a bounded soft CPU cost, and ends
+/// there as the root-only carrier's refusal makes it: Go retries the
+/// counted `EAGAIN` and exits 2 with `fatal error: newosproc`. Linux and
+/// KVM run it to exit 0; soft A64 has no sibling thread executor (#1236 M2),
+/// so no Go program passes here yet.
+///
+/// The cost is counted, not timed: on main the translator sent Go's every
+/// prologue and epilogue and its indexed loads to the memory handler, 2.2 M
+/// memory exits for 16.5 M retired instructions (one per 7.5, hosted run
+/// 48701211112); inline, 0.77 M (one per 21.6, run 48705966577).
+#[test]
+fn soft_run_empty_go_main_ends_at_its_thread_refusal_at_a_bounded_cost() {
+    let rootfs = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
-    std::fs::write(work.path().join("main.go"), source).unwrap();
-    std::fs::write(work.path().join("go.mod"), "module diag\ngo 1.21\n").unwrap();
-    let out = std::process::Command::new(go_tool())
+    std::fs::write(
+        work.path().join("main.go"),
+        "package main\n\nfunc main() {}\n",
+    )
+    .unwrap();
+    std::fs::write(work.path().join("go.mod"), "module empty\n\ngo 1.21\n").unwrap();
+    let build = std::process::Command::new(go_tool())
         .current_dir(work.path())
         .env("CGO_ENABLED", "0")
         .env("GOOS", "linux")
         .env("GOARCH", "arm64")
-        .env("GOFLAGS", "-mod=mod")
-        .env("GOCACHE", std::env::temp_dir().join("carrick-3897-gocache"))
+        .env("GOCACHE", work.path().join("gocache"))
         .args(["build", "-o"])
-        .arg(rootfs.join(name))
+        .arg(rootfs.path().join("empty"))
         .arg(".")
         .output()
-        .unwrap();
+        .expect("run go build");
     assert!(
-        out.status.success(),
-        "go build {name}: {}",
-        String::from_utf8_lossy(&out.stderr)
+        build.status.success(),
+        "go build: {}",
+        String::from_utf8_lossy(&build.stderr)
     );
-}
-
-/// Dump the host threads of a hung `pid`: state, wchan and a gdb backtrace.
-fn hung_dump(pid: u32) -> String {
-    let mut dump = String::new();
-    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-        for task in tasks.flatten() {
-            let path = task.path();
-            let read = |leaf: &str| {
-                std::fs::read_to_string(path.join(leaf))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned()
-            };
-            let stat = read("stat");
-            let state = stat
-                .rsplit(") ")
-                .next()
-                .unwrap_or("")
-                .split(' ')
-                .next()
-                .unwrap_or("");
-            dump.push_str(&format!(
-                "task {} comm={} state={} wchan={} syscall={}\n",
-                task.file_name().to_string_lossy(),
-                read("comm"),
-                state,
-                read("wchan"),
-                read("syscall")
-            ));
-        }
-    }
-    dump
-}
-
-/// Run `/name` on soft A64 with `env`, bounded by `limit`: the outcome line.
-fn go_row(rootfs: &Path, name: &str, env: &[&str], limit: Duration) -> String {
-    go_row_with(rootfs, name, env, &[], &[], limit)
-}
-
-/// [`go_row`] with host environment `host_env` and extra soft-run flags.
-fn go_row_with(
-    rootfs: &Path,
-    name: &str,
-    env: &[&str],
-    host_env: &[(&str, &str)],
-    flags: &[&str],
-    limit: Duration,
-) -> String {
-    let summary = rootfs.join(format!("{name}-summary.json"));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
-    command
-        .args(["debug", "soft-run", "--rootfs"])
-        .arg(rootfs)
-        .arg("--el1-elf")
-        .arg(el1_elf())
-        .arg("--summary-out")
-        .arg(&summary)
-        .args(flags)
-        .envs(host_env.iter().copied());
-    for entry in env {
-        command.args(["--env", entry]);
-    }
-    let mut child = command
-        .args(["--", &format!("/{name}")])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let started = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            let out = child.wait_with_output().unwrap();
-            return format!(
-                "{name} {env:?} {host_env:?} {flags:?}: {status} after {:?}\nstdout: {}\nstderr: {}\nsummary: {}\n",
-                started.elapsed(),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-                std::fs::read_to_string(&summary).unwrap_or_default()
-            );
-        }
-        if started.elapsed() > limit {
-            let dump = hung_dump(child.id());
-            let _ = child.kill();
-            let out = child.wait_with_output().unwrap();
-            return format!(
-                "{name} {env:?} {host_env:?} {flags:?}: HUNG after {limit:?}\n{dump}\nstderr: {}\n",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// #3897 diagnostic: the minimal static Go rows on soft A64.
-#[test]
-fn soft_run_go_minimal_rows_diagnostic() {
-    let rootfs = tempfile::tempdir().unwrap();
-    go_fixture(rootfs.path(), "empty", "package main\nfunc main() {}\n");
-    go_fixture(
-        rootfs.path(),
-        "hello",
-        "package main\nfunc main() { println(\"go hello\") }\n",
+    let (out, record, elapsed) = soft_run_recorded(rootfs.path(), "/empty");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "the empty Go main did not end at its refused thread clone after {elapsed:?}: \
+         {record}; stderr: {stderr}"
     );
-    go_fixture(
-        rootfs.path(),
-        "chan",
-        "package main\nimport \"time\"\nfunc main() {\n c := make(chan int)\n go func() { time.Sleep(10 * time.Millisecond); c <- 7 }()\n println(<-c)\n}\n",
-    );
-    let limit = Duration::from_secs(420);
-    let mut report = String::new();
-    report.push_str(&go_row(rootfs.path(), "empty", &[], limit));
-    // A suite-shaped row: a stdlib package's test binary.
-    let out = std::process::Command::new(go_tool())
-        .env("CGO_ENABLED", "0")
-        .env("GOARCH", "arm64")
-        .env("GOCACHE", std::env::temp_dir().join("carrick-3897-gocache"))
-        .args(["test", "-c", "-o"])
-        .arg(rootfs.path().join("unicode_utf8.test"))
-        .arg("unicode/utf8")
-        .output()
-        .unwrap();
     assert!(
-        out.status.success(),
-        "go test -c: {}",
-        String::from_utf8_lossy(&out.stderr)
+        stderr.contains("errno=11") && stderr.contains("fatal error: newosproc"),
+        "Go's exit 2 was not its newosproc EAGAIN: {stderr}"
     );
-    report.push_str(&go_row_with(
-        rootfs.path(),
-        "unicode_utf8.test",
-        &[],
-        &[],
-        &[],
-        limit,
-    ));
-    panic!("#3897 diagnostic report:\n{report}");
+    let work = &record["soft_cpu"];
+    let field = |name: &str| {
+        work[name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("summary soft_cpu.{name} in {record}"))
+    };
+    let (retired, memory_exits) = (field("retired_instructions"), field("memory_exits"));
+    assert!(
+        retired > 1_000_000,
+        "the Go runtime ran no real work before its exit: {record}"
+    );
+    assert!(
+        memory_exits * 15 < retired,
+        "the empty Go main left its blocks for the memory handler once per {:.1} retired \
+         instructions ({memory_exits} of {retired}): Go's frame accesses are not inline",
+        retired as f64 / memory_exits.max(1) as f64
+    );
 }
