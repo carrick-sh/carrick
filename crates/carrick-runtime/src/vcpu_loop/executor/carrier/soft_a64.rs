@@ -363,7 +363,9 @@ impl CarrierSeat for SoftA64Seat {
         self.holding(task, "a loaded entry")?;
         let loaded = self.loaded_thread.clone();
         let (next, exit) = {
-            let SoftSeatView { engine, zone, root } = self.view()?;
+            let SoftSeatView {
+                engine, zone, root, ..
+            } = self.view()?;
             // With a zone, the slot is in the guest for exactly the run and is
             // settled at the exit; a bare engine's exit is always the root's.
             // The zone runs the loaded task's own thread.
@@ -445,7 +447,9 @@ impl CarrierSeat for SoftA64Seat {
             let next = zone
                 .run_idle(engine, |engine| engine.next_syscall_armed(armed))
                 .map_err(TrapError::Hypervisor)?;
-            zone.settle_idle_exit().map_err(TrapError::Hypervisor)?;
+            if !matches!(next, Err(TrapError::NativeRootExit { .. })) {
+                zone.settle_idle_exit().map_err(TrapError::Hypervisor)?;
+            }
             next
         };
         let service = self.carrier()?.take_native_service()?;
@@ -945,11 +949,15 @@ impl SoftA64ExitService {
         Ok(LoadedStop::Kick)
     }
 
-    /// Finish one native-service ticket EL1 posted on slot 0 (`CarrierWork`,
-    /// `Entropy`) through the shared `finish_native_service` path. When the
-    /// request stocked thread births (`CarrierDemand::ThreadStock`), publish
-    /// the newly stocked birth controls on slot 0 so EL1's rerun sees their
-    /// guest control addresses immediately.
+    /// Finish one native-service ticket EL1 posted on slot 0 (`Fault`,
+    /// `CarrierWork`, `Entropy`, or a refused `Crossing`/`Exception`).
+    /// `ServiceOperation::Fault` resolves against the root MM through the same
+    /// host first-touch service (`resolve_host_first_touch_with_owner_wait`)
+    /// that [`serve_soft_el0_fault`] uses; every other operation goes through
+    /// the shared `finish_native_service` path. When the request stocked thread
+    /// births (`CarrierDemand::ThreadStock`), publish the newly stocked birth
+    /// controls on slot 0 so EL1's rerun sees their guest control addresses
+    /// immediately.
     fn finish_service(
         &self,
         lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
@@ -958,6 +966,12 @@ impl SoftA64ExitService {
         submission: &ExecutorSubmissionContext<'_>,
     ) -> Result<(), TrapError> {
         use carrick_aarch64::persistent::Aarch64NativeService as _;
+        if matches!(
+            service.request().operation,
+            carrick_core_abi::service::ServiceOperation::Fault(_)
+        ) {
+            return self.finish_fault_service(lane, service);
+        }
         let thread_stock = matches!(
             service.request().operation,
             carrick_core_abi::service::ServiceOperation::CarrierWork {
@@ -972,6 +986,85 @@ impl SoftA64ExitService {
         if thread_stock {
             let context = binding.fresh_context()?;
             lane.seat().publish_thread_lifecycle(context.thread())?;
+        }
+        Ok(())
+    }
+
+    /// Serve a native-owned thread's `ServiceOperation::Fault` ticket on the
+    /// soft carrier's root MM through the shared `RetainedNativeService::supply_fault`
+    /// and `resolve_host_first_touch_with_owner_wait` path. Works both from a
+    /// loaded stop (`finish_service`) and from the idle peer (`service_idle_stop`).
+    fn finish_fault_service(
+        &self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        service: SoftNativeService,
+    ) -> Result<(), TrapError> {
+        use carrick_aarch64::persistent::Aarch64NativeService as _;
+        let request_mm = service.request().identity.birth.mm.mm().raw();
+        let effects = service.supply_fault(|fault, selection| {
+            if !matches!(
+                selection,
+                carrick_core_abi::service::ServiceFaultSupply::Backing(_)
+                    | carrick_core_abi::service::ServiceFaultSupply::Prepared(_)
+            ) {
+                return Err(TrapError::Hypervisor(format!(
+                    "soft A64 native fault service does not serve {selection:?}"
+                )));
+            }
+            let access = match fault.access {
+                carrick_guest_arch::Access::Read => carrick_mmu_core::aarch64::LeafAccess::Read,
+                carrick_guest_arch::Access::Write => carrick_mmu_core::aarch64::LeafAccess::Write,
+                carrick_guest_arch::Access::Execute => {
+                    carrick_mmu_core::aarch64::LeafAccess::Execute
+                }
+            };
+            let kind = match fault.cause {
+                carrick_guest_arch::FaultCause::Translation => {
+                    carrick_mmu_core::aarch64::Stage1FaultKind::Translation
+                }
+                carrick_guest_arch::FaultCause::Permission => {
+                    carrick_mmu_core::aarch64::Stage1FaultKind::Permission
+                }
+                carrick_guest_arch::FaultCause::Declined(_) => return Ok(false),
+            };
+            let mut dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+            let seat = lane.seat_mut();
+            let wake_slot = Arc::clone(&seat.wake_slot);
+            let SoftSeatView {
+                engine,
+                zone,
+                context,
+                ..
+            } = seat.view()?;
+            let context = context.ok_or_else(|| {
+                TrapError::Hypervisor("soft A64 native fault service has no root context".into())
+            })?;
+            let root_mm = context.shared().mm().id().raw();
+            if request_mm != root_mm {
+                return Err(TrapError::Hypervisor(format!(
+                    "soft A64 native fault MM {request_mm} does not match root MM {root_mm}"
+                )));
+            }
+            let (resolved, _owner_waits) =
+                carrick_kernel::dispatch::carrier_loop::resolve_host_first_touch_with_owner_wait(
+                    engine,
+                    &mut dispatcher,
+                    zone.and_then(SoftZone::participation_mut),
+                    context,
+                    &wake_slot,
+                    fault.address.raw(),
+                    Some(access),
+                    Some(kind),
+                )
+                .map_err(TrapError::Hypervisor)?;
+            Ok(resolved)
+        })?;
+        for target in effects.sgi_slots() {
+            carrick_kernel::el1_zone::resched_slot(target);
         }
         Ok(())
     }
@@ -1725,11 +1818,42 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
 
     fn service_idle_stop(
         &mut self,
-        _lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
         stopped: SoftA64IdleStop,
     ) -> Result<IdleStop, TrapError> {
+        use carrick_aarch64::persistent::Aarch64NativeService as _;
+        if let Err(TrapError::NativeRootExit { status }) = stopped.next {
+            let _ = self.publish_native_root_exit(lane, status)?;
+            return Ok(IdleStop::Unsupported);
+        }
         if let Some(service) = stopped.service {
             let _ = stopped.next?;
+            if matches!(
+                service.request().operation,
+                carrick_core_abi::service::ServiceOperation::Fault(_)
+            ) {
+                self.finish_fault_service(lane, service)?;
+                return Ok(IdleStop::Idle);
+            }
+            if matches!(
+                service.request().operation,
+                carrick_core_abi::service::ServiceOperation::CarrierWork {
+                    demand: carrick_core_abi::service::CarrierDemand::ThreadStock,
+                    ..
+                }
+            ) {
+                let context = lane.seat().carrier()?.root_context().ok_or_else(|| {
+                    TrapError::Hypervisor(
+                        "soft A64 idle thread-stock service has no root context".into(),
+                    )
+                })?;
+                crate::vcpu_loop::executor::backend::finish_native_service(
+                    service,
+                    context.kernel(),
+                )?;
+                lane.seat().publish_thread_lifecycle(context.thread())?;
+                return Ok(IdleStop::Idle);
+            }
             return Ok(IdleStop::Service(Box::new(service)));
         }
         match stopped.next {

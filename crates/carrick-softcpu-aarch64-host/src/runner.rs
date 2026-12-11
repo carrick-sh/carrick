@@ -1469,6 +1469,7 @@ where
     pub engine: &'a mut SoftAarch64Engine<X>,
     pub zone: Option<&'a mut SoftZone>,
     pub root: Option<&'a Arc<carrick_kernel::kernel::Thread>>,
+    pub context: Option<&'a carrick_kernel::kernel::KernelContext>,
 }
 
 /// What a booted root's driver borrows from its carrier to assemble the
@@ -1525,7 +1526,13 @@ where
             engine: self.engine.as_mut()?,
             zone: self.zone.as_mut(),
             root: self.root.as_ref(),
+            context: self.context.as_ref(),
         })
+    }
+
+    /// The booted root's kernel context (`None`: a bare engine).
+    pub fn root_context(&self) -> Option<&carrick_kernel::kernel::KernelContext> {
+        self.context.as_ref()
     }
 
     /// The booted root's borrow (`None`: a bare engine).
