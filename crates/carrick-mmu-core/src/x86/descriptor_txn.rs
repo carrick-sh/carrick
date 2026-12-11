@@ -3,8 +3,8 @@ pub use crate::aarch64::descriptor_txn::{
     BackingIdentity, DescriptorJournal, DescriptorTxnId, InlineJournal, JournalEntry, PageSpan,
 };
 pub use crate::descriptor_refusal::DescriptorRefusal;
-pub use crate::live_descriptor_words::LiveDescriptorWords;
 use crate::live_descriptor_words::{DescriptorDiagnostic, DescriptorPlanRefusalSite};
+pub use crate::live_descriptor_words::{LiveDescriptorWords, TablePagePa};
 pub use crate::stage1::{LeafAccess as Access, LeafSize};
 use crate::stage1::{LeafSpan, Stage1Leaf, Stage1Walker, WalkError};
 use alloc::{collections::BTreeMap, vec::Vec};
@@ -467,6 +467,9 @@ pub fn plan_descriptor_txn<W: LiveDescriptorWords + ?Sized>(
     };
     for (i, grant) in txn.tables.iter().enumerate() {
         let pa = grant.address().raw();
+        let Some(page) = TablePagePa::new(pa) else {
+            return Err(DescriptorRefusal::BadTableGrant);
+        };
         if !valid_pa(pa) || pa == 0 || *grant == txn.root || txn.tables[..i].contains(grant) {
             return Err(DescriptorRefusal::BadTableGrant);
         }
@@ -474,7 +477,7 @@ pub fn plan_descriptor_txn<W: LiveDescriptorWords + ?Sized>(
         // plan would read: check it whole, counting its words as read.
         debug_assert!(editor.overlay.is_empty());
         editor.reads += (PAGE / 8) as usize;
-        if !words.table_page_is_zero(pa)? {
+        if !words.table_page_is_zero(page)? {
             return Err(DescriptorRefusal::BadTableGrant);
         }
     }

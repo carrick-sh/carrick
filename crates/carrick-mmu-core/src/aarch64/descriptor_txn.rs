@@ -1101,13 +1101,13 @@ impl VerifiedDescriptorReceipt {
     }
 }
 
-/// Hardware access to one live stage-1 table graph, by table physical
-/// address. EL1 implements it over the primary-table alias; tests implement
-/// it over host memory and can inject failures.
-pub use crate::live_descriptor_words::LiveDescriptorWords;
 use crate::live_descriptor_words::{
     DescriptorDiagnostic, DescriptorPlanRefusalSite, GrantRefusalTrace,
 };
+/// Hardware access to one live stage-1 table graph, by table physical
+/// address. EL1 implements it over the primary-table alias; tests implement
+/// it over host memory and can inject failures.
+pub use crate::live_descriptor_words::{LiveDescriptorWords, TablePagePa};
 
 /// One journaled live store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
