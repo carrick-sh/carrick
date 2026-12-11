@@ -18,6 +18,8 @@ std::thread_local! {
     /// default), or one with none.
     static ENTRYLESS_RETIREMENT: core::cell::Cell<EntrylessRetirement> =
         const { core::cell::Cell::new(EntrylessRetirement::HostThread) };
+    static EXEC_ADOPT_MISMATCH_ADDRESS: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -573,6 +575,16 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         if let Some(probe) = EXEC_ADOPT_PROBE.with(|probe| probe.borrow_mut().take()) {
             probe();
         }
+        #[cfg(test)]
+        let address = if EXEC_ADOPT_MISMATCH_ADDRESS.with(|flag| flag.replace(false)) {
+            AddressContext {
+                root: RootGpa::page_aligned(FrameGpa::new(address.root.address().raw() + 4096))
+                    .unwrap(),
+                ..address
+            }
+        } else {
+            address
+        };
         let words = <C as zerocopy::FromZeros>::new_zeroed().fork_child(address);
         Ok(NativeExecSuccessor {
             mm: address,
@@ -764,11 +776,22 @@ impl<'a, C: ProcessContext> NativeProcessService<'a, C> for Physical<'a, C> {
         loan: LentVforkLifecycle,
     ) -> Result<(), (NativeProcessError, LentVforkLifecycle)> {
         let mut exchange = loan.return_request();
+        // Match production `LifecycleWindow::clear`: refuse when any control
+        // slot in this lifecycle record still has a live `MemberControlCustody`
+        // reference (`GRAPH_REFERENCE > 0`).
+        let controls_clear = self
+            .controls
+            .iter()
+            .map(|control| control.reserve_reset_for_reclaim().ok())
+            .collect::<Option<Vec<_>>>();
         if VFORK_REFUSE_RETURN.with(std::cell::Cell::get) {
             assert!(exchange.refuse(carrick_el1_abi::ForkStockRefusal::Stale));
+        } else if controls_clear.is_none() {
+            assert!(exchange.refuse(carrick_el1_abi::ForkStockRefusal::Inventory));
         } else {
             assert!(exchange.accept_return());
         }
+        drop(controls_clear);
         let borrower = loan.borrower();
         loan.returned(&exchange)
             .map_err(|(_, loan)| (NativeProcessError::Stale, loan))?;
@@ -7266,6 +7289,201 @@ fn a_last_borrower_exec_retires_its_orphaned_mm_x86() {
 fn a_last_borrower_exec_retires_its_orphaned_mm_arm() {
     for case in BORROWER_EXEC_CASES {
         borrower_exec_leaves_its_mm_for::<
+            carrick_el1_abi::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_words, case);
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefusedBorrowerExecCase {
+    /// Manifest fails `manifest.open` -> `cancel_refused_exec` -> `exec_past_no_return`.
+    ManifestMismatch,
+    /// `adopt_exec_successor` fails after `prepare_exec_rebind` -> `cancel_refused_exec`
+    /// -> `exec_past_no_return` (the exact stale-TLB refusal path reproduced in #3860).
+    AdoptFailure,
+    /// `adopt_exec_successor` returns a mismatched address -> direct `exec_past_no_return`.
+    AddressMismatch,
+}
+
+#[cfg(test)]
+const REFUSED_BORROWER_EXEC_CASES: [RefusedBorrowerExecCase; 3] = [
+    RefusedBorrowerExecCase::ManifestMismatch,
+    RefusedBorrowerExecCase::AdoptFailure,
+    RefusedBorrowerExecCase::AddressMismatch,
+];
+
+#[cfg(test)]
+fn refused_borrower_exec_releases_control_custody_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+    case: RefusedBorrowerExecCase,
+) {
+    let _ = take_exec_cancellations();
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let borrower = fixture.runtime.graph.lock().root_key;
+    let lender = TaskKey {
+        serial: TaskSerial::from_registry_allocation(
+            NonZeroU64::new(0x8000_0000_0000_0081).unwrap(),
+        ),
+        ..borrower
+    };
+    let old_mm = carrick_el1_abi::ReservationMm::new(fixture.address.mm.raw().get()).unwrap();
+    let borrower_wire = carrick_el1_abi::VforkBorrower::from_wire(0x8000_0081_0000_0081).unwrap();
+    {
+        let mut graph = fixture.runtime.graph.lock();
+        graph.root_key = lender;
+        graph.vfork_loans.lend_on(lender, old_mm, borrower).unwrap();
+        let loan = LentVforkLifecycle::for_host_fixture(
+            NonZeroU64::new(0x8000_0000_0000_00a1).unwrap(),
+            borrower_wire,
+        );
+        graph
+            .owner
+            .task_mut(borrower)
+            .unwrap()
+            .native_mut()
+            .resources_mut()
+            .vfork_lifecycle = Some(Box::new(loan));
+    }
+    let mut service = fixture.service();
+    // Point `service.controls` at the borrower's actual control slot so
+    // `return_vfork_lifecycle` enforces the exact production
+    // `LifecycleWindow::clear` control-slot hygiene check (`reserve_reset_for_reclaim`).
+    service.controls = core::slice::from_ref(fixture.control);
+    {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &(fixture.make_words)(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.begin_exec_service(
+                test_exec_payload(b"/bin/static"),
+                None,
+                NativeServiceCall::new(
+                    carrick_guest_arch::NativeOrdinal::new(221),
+                    &carrick_el1_abi::Counters::new()
+                )
+            ),
+            Ok(NativeResume::Left(None))
+        ));
+        assert!(entry.take_handoff_receipt().is_some());
+    }
+    let corrupt_after_prepare = case == RefusedBorrowerExecCase::ManifestMismatch;
+    let successor_mm = publish_test_exec_reply_with(
+        &fixture,
+        fixture.control,
+        fixture.slot,
+        119,
+        0xc4_0000,
+        corrupt_after_prepare,
+    );
+    match case {
+        RefusedBorrowerExecCase::ManifestMismatch => {}
+        RefusedBorrowerExecCase::AdoptFailure => {
+            let index = fixture.zone.spaces.find(successor_mm.raw()).unwrap();
+            assert!(fixture.zone.spaces.bind_initial_root(
+                index,
+                successor_mm.raw(),
+                0xd4_0000,
+                0xd4_0000,
+            ));
+        }
+        RefusedBorrowerExecCase::AddressMismatch => {
+            EXEC_ADOPT_MISMATCH_ADDRESS.with(|flag| flag.set(true));
+        }
+    }
+    let selected = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .unwrap();
+    assert_eq!(selected, fixture.record.id);
+    // SAFETY: the prepared-service wake selected this exact record.
+    let saved = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    let _ = take_vfork_venue();
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    let resumed = entry.resume_checkpoint(|_| Ok(None));
+    let failure = entry.take_run_failure();
+    drop(entry);
+    fixture.runtime.graph.lock().root_key = borrower;
+    assert!(matches!(resumed, Ok(NativeResume::Left(None))), "{case:?}");
+    assert!(
+        failure.is_none(),
+        "{case:?}: refused borrower exec must not fail the run"
+    );
+    let venue = take_vfork_venue();
+    assert_eq!(
+        venue.returns,
+        vec![borrower_wire],
+        "{case:?}: borrower must return its lifecycle loan with zero live control references"
+    );
+    assert!(
+        fixture.runtime.graph.lock().vfork_loans.is_empty(),
+        "{case:?}: borrower's exit must end its vfork loan"
+    );
+    match case {
+        RefusedBorrowerExecCase::ManifestMismatch | RefusedBorrowerExecCase::AdoptFailure => {
+            assert_eq!(take_exec_cancellations(), vec![119], "{case:?}");
+            assert!(
+                fixture.zone.spaces.find(successor_mm.raw()).is_none(),
+                "{case:?}"
+            );
+        }
+        RefusedBorrowerExecCase::AddressMismatch => {
+            assert!(take_exec_cancellations().is_empty(), "{case:?}");
+        }
+    }
+}
+
+/// #3799 / #3860 P0-1: a borrowing vfork child whose prepared exec is refused
+/// (before or after adoption) must release its `PendingService` control-slot
+/// custody before `exec_past_no_return` runs `exit_with_signal` ->
+/// `release_exit_mm` -> `return_vfork_lifecycle`; otherwise
+/// `LifecycleWindow::clear` refuses with `Inventory` and kills the carrier with
+/// `vfork_loan_mismatch` (`0xce`) (x86).
+#[cfg(test)]
+#[test]
+fn a_refused_borrower_exec_releases_control_custody_before_exit_x86() {
+    for case in REFUSED_BORROWER_EXEC_CASES {
+        refused_borrower_exec_releases_control_custody_for::<
+            ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(words, case);
+    }
+}
+
+/// The ARM half of [`a_refused_borrower_exec_releases_control_custody_before_exit_x86`].
+#[cfg(test)]
+#[test]
+fn a_refused_borrower_exec_releases_control_custody_before_exit_arm() {
+    for case in REFUSED_BORROWER_EXEC_CASES {
+        refused_borrower_exec_releases_control_custody_for::<
             carrick_el1_abi::Aarch64ParkedContext,
             carrick_mmu_core::owner_mmu::Aarch64Mmu,
         >(arm_words, case);

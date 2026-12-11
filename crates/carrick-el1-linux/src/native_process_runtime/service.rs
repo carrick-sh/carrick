@@ -685,6 +685,58 @@ impl PendingService<'_> {
     }
 }
 
+/// The custody handles an exec adoption carries across preparation and
+/// commitment. Passing this by value into [`ExecServiceCustody::release_handles`]
+/// (the only constructor of [`ReleasedExecCustody`]) guarantees that `control`
+/// (the `MemberControlCustody` reference on the caller's control slot) and any
+/// uncommitted `exec_successor` are dropped before `exec_past_no_return` runs
+/// `exit_with_signal` -> `release_exit_mm` (#3799).
+struct ExecServiceCustody<'a> {
+    claim: carrick_core::terminal::NativeServiceClaim<&'a ThreadLifecyclePage>,
+    control: Arc<carrick_core::lifecycle::MemberControlCustody<'a, ThreadControlSlot>>,
+    exec_successor: Option<Box<dyn ExecSuccessorSlot + 'a>>,
+}
+
+/// Linear proof that an exec's `PendingService` / `MemberControlCustody`
+/// handles were dropped before entering `exec_past_no_return`.
+struct ReleasedExecCustody(());
+
+impl<'a> ExecServiceCustody<'a> {
+    fn release_handles(
+        self,
+    ) -> (
+        carrick_core::terminal::NativeServiceClaim<&'a ThreadLifecyclePage>,
+        ReleasedExecCustody,
+    ) {
+        let Self {
+            claim,
+            control,
+            exec_successor,
+        } = self;
+        drop(exec_successor);
+        drop(control);
+        (claim, ReleasedExecCustody(()))
+    }
+}
+
+impl<'a> PendingService<'a> {
+    /// Consume this boxed service state, dropping every field except the three
+    /// exec custody handles before returning.
+    fn into_exec_custody(self: Box<Self>) -> ExecServiceCustody<'a> {
+        let Self {
+            claim,
+            control,
+            exec_successor,
+            ..
+        } = *self;
+        ExecServiceCustody {
+            claim,
+            control,
+            exec_successor,
+        }
+    }
+}
+
 /// Exact immutable proof for the graph/registry/scheduler cutover.  This is
 /// boxed by the caller so validation does not add another large EL1 frame.
 struct ValidatedExecSuccessor<'a> {
@@ -4739,8 +4791,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// outcome, not a carrier failure: `execve(2)` kills the process with
     /// `ExecPastNoReturn` (`SIGSEGV`). If a concurrent `exec`, `exit_group`, or
     /// fatal `SIGKILL` already won, yield to that winner's terminal status.
+    ///
+    /// Taking [`ReleasedExecCustody`] enforces structurally that the caller
+    /// already dropped its `PendingService` / `MemberControlCustody` handles
+    /// before `exit_with_signal` runs `release_exit_mm` -> `return_vfork_lifecycle`
+    /// (#3799).
     #[inline(never)]
-    fn exec_past_no_return(&mut self) -> NativeResume {
+    fn exec_past_no_return(&mut self, _released: ReleasedExecCustody) -> NativeResume {
         let lost_race = {
             let graph = self.runtime.graph.lock();
             graph.pending.has_exit(&self.key)
@@ -4766,23 +4823,29 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
 
     #[inline(never)]
+    fn abort_adopted_exec_past_no_return(
+        &mut self,
+        custody: ExecServiceCustody<'a>,
+    ) -> NativeResume {
+        let (claim, released) = custody.release_handles();
+        let _ = self.release_service_claim(claim);
+        self.exec_past_no_return(released)
+    }
+
+    #[inline(never)]
     fn cancel_refused_exec(
         &mut self,
         receipt: carrick_core_abi::service::ExecAdoptionReceipt,
-        pending: Box<PendingService<'a>>,
+        custody: ExecServiceCustody<'a>,
     ) -> NativeResume {
-        // Drop `pending` (especially its `MemberControlCustody` handle) before
-        // `exec_past_no_return` runs `exit_with_signal`, so a borrowing vfork
-        // child's `return_vfork_lifecycle` finds zero control-slot references
-        // still held on this stack frame (#3799).
-        let PendingService { claim, .. } = *pending;
         let cancelled = self.service.cancel_exec_successor(receipt);
+        let (claim, released_custody) = custody.release_handles();
         let released = self.release_service_claim(claim);
         if let Err(failure) = cancelled.and(released) {
             let _ = self.run_failed(failure.run_failure_reason());
             return NativeResume::Left(None);
         }
-        self.exec_past_no_return()
+        self.exec_past_no_return(released_custody)
     }
 
     #[inline(never)]
@@ -4795,19 +4858,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         let manifest = match pending.reply.take() {
             Some(PendingServiceReply::Exec(manifest)) => manifest,
             _ => {
-                return Ok(self.cancel_refused_exec(receipt, pending));
+                return Ok(self.cancel_refused_exec(receipt, pending.into_exec_custody()));
             }
         };
         let Some(sealed) = manifest.open(request.identity, receipt) else {
-            return Ok(self.cancel_refused_exec(receipt, pending));
+            return Ok(self.cancel_refused_exec(receipt, pending.into_exec_custody()));
         };
         let Some(mm) = NonZeroU64::new(sealed.successor_mm.raw()) else {
-            return Ok(self.cancel_refused_exec(receipt, pending));
+            return Ok(self.cancel_refused_exec(receipt, pending.into_exec_custody()));
         };
         if pending.exec_successor.as_ref().is_none_or(|slot| {
             slot.mm() != sealed.successor_mm || slot.root_generation() != sealed.root_generation
         }) {
-            return Ok(self.cancel_refused_exec(receipt, pending));
+            return Ok(self.cancel_refused_exec(receipt, pending.into_exec_custody()));
         }
         let expected_address = AddressContext {
             root: sealed.root,
@@ -4818,9 +4881,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Ok(comm) => comm,
             Err(error) => {
                 let _ = error;
-                return Ok(self.cancel_refused_exec(receipt, pending));
+                return Ok(self.cancel_refused_exec(receipt, pending.into_exec_custody()));
             }
         };
+        // Consume `pending` into its sole three exec custody handles here so no
+        // second `Arc<MemberControlCustody>` clone exists; `service_rebind`
+        // borrows `&control.service` directly and the borrow checker prevents
+        // moving `control` into any terminal exit while `service_rebind` lives.
+        let ExecServiceCustody {
+            claim,
+            control,
+            mut exec_successor,
+        } = pending.into_exec_custody();
         // Fold any exact host-retirement receipts published by drained
         // siblings under the graph lock before validating sole membership
         // (#3435).
@@ -4831,7 +4903,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             Ok(validated) => validated,
             Err(error) => {
                 let _ = error;
-                return Ok(self.cancel_refused_exec(receipt, pending));
+                return Ok(self.cancel_refused_exec(
+                    receipt,
+                    ExecServiceCustody {
+                        claim,
+                        control,
+                        exec_successor,
+                    },
+                ));
             }
         };
         let sole_member = {
@@ -4842,7 +4921,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .is_ok_and(|row| row.native().resources().members.len() == 1)
         };
         if !sole_member {
-            return Ok(self.cancel_refused_exec(receipt, pending));
+            return Ok(self.cancel_refused_exec(
+                receipt,
+                ExecServiceCustody {
+                    claim,
+                    control,
+                    exec_successor,
+                },
+            ));
         }
         let (resources_borrowed, custody, prepared_fds) = {
             let graph = self.runtime.graph.lock();
@@ -4850,12 +4936,26 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Ok(row) => row.native().resources(),
                 Err(_) => {
                     drop(graph);
-                    return Ok(self.cancel_refused_exec(receipt, pending));
+                    return Ok(self.cancel_refused_exec(
+                        receipt,
+                        ExecServiceCustody {
+                            claim,
+                            control,
+                            exec_successor,
+                        },
+                    ));
                 }
             };
             if resources.members.len() != 1 {
                 drop(graph);
-                return Ok(self.cancel_refused_exec(receipt, pending));
+                return Ok(self.cancel_refused_exec(
+                    receipt,
+                    ExecServiceCustody {
+                        claim,
+                        control,
+                        exec_successor,
+                    },
+                ));
             }
             // #3799 step 7: read the row's loan here, under the graph lock
             // this block already holds and before the descriptor stage takes
@@ -4894,7 +4994,14 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             if result.is_err() {
                 drop(result);
                 drop(graph);
-                return Ok(self.cancel_refused_exec(receipt, pending));
+                return Ok(self.cancel_refused_exec(
+                    receipt,
+                    ExecServiceCustody {
+                        claim,
+                        control,
+                        exec_successor,
+                    },
+                ));
             }
             match result {
                 Ok(prepared) => (resources_borrowed, custody, prepared),
@@ -4905,26 +5012,45 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 }
             }
         };
-        let Some(successor_slot) = pending.exec_successor.as_ref() else {
+        let Some(successor_slot) = exec_successor.as_ref() else {
             drop(prepared_fds);
-            return Ok(self.cancel_refused_exec(receipt, pending));
+            return Ok(self.cancel_refused_exec(
+                receipt,
+                ExecServiceCustody {
+                    claim,
+                    control,
+                    exec_successor,
+                },
+            ));
         };
         let successor_service = match successor_slot.prepare_adoption() {
             Ok(handle) => handle,
             Err(error) => {
                 drop(prepared_fds);
                 let _ = error;
-                return Ok(self.cancel_refused_exec(receipt, pending));
+                return Ok(self.cancel_refused_exec(
+                    receipt,
+                    ExecServiceCustody {
+                        claim,
+                        control,
+                        exec_successor,
+                    },
+                ));
             }
         };
-        let rebind_control = pending.control.clone();
-        let Ok(service_rebind) = rebind_control
+        let Ok(service_rebind) = control
             .service
             .prepare_exec_rebind(request.identity.birth, successor_service)
         else {
             drop(prepared_fds);
-            drop(rebind_control);
-            return Ok(self.cancel_refused_exec(receipt, pending));
+            return Ok(self.cancel_refused_exec(
+                receipt,
+                ExecServiceCustody {
+                    claim,
+                    control,
+                    exec_successor,
+                },
+            ));
         };
         // Successor-clean: this adoption runs in the exec service's own
         // resume, after `consume_service_park` ended its park. A record still
@@ -4946,28 +5072,36 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Ok(successor) => successor,
                 Err(error) => {
                     drop(service_rebind);
-                    drop(rebind_control);
                     drop(prepared_fds);
                     let _ = error;
-                    return Ok(self.cancel_refused_exec(receipt, pending));
+                    return Ok(self.cancel_refused_exec(
+                        receipt,
+                        ExecServiceCustody {
+                            claim,
+                            control,
+                            exec_successor,
+                        },
+                    ));
                 }
             };
-        let Some(successor_slot) = pending.exec_successor.take() else {
+        let Some(successor_slot) = exec_successor.take() else {
             drop(service_rebind);
-            drop(rebind_control);
             drop(prepared_fds);
-            let PendingService { claim, .. } = *pending;
-            let _ = self.release_service_claim(claim);
-            return Ok(self.exec_past_no_return());
+            return Ok(self.abort_adopted_exec_past_no_return(ExecServiceCustody {
+                claim,
+                control,
+                exec_successor,
+            }));
         };
         successor_slot.commit();
         if successor.address != expected_address {
             drop(service_rebind);
-            drop(rebind_control);
             drop(prepared_fds);
-            let PendingService { claim, .. } = *pending;
-            let _ = self.release_service_claim(claim);
-            return Ok(self.exec_past_no_return());
+            return Ok(self.abort_adopted_exec_past_no_return(ExecServiceCustody {
+                claim,
+                control,
+                exec_successor,
+            }));
         }
         let successor_address = successor.address;
         let (table_custody, releases) = carrick_fd_core::exec::commit(prepared_fds);
@@ -5072,7 +5206,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .exec_deferred(table)
                     .is_err()
             {
-                return Ok(self.exec_past_no_return());
+                drop(service_rebind);
+                return Ok(self.abort_adopted_exec_past_no_return(ExecServiceCustody {
+                    claim,
+                    control,
+                    exec_successor,
+                }));
             }
             self.current.linux.mark_pending_host_work();
         }
@@ -5088,10 +5227,19 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 )
             });
         if settled.is_err() {
-            let _ = self.release_service_claim(pending.claim);
-            return Ok(self.exec_past_no_return());
+            return Ok(self.abort_adopted_exec_past_no_return(ExecServiceCustody {
+                claim,
+                control,
+                exec_successor,
+            }));
         }
-        self.release_service_claim(pending.claim)?;
+        let (claim, _) = ExecServiceCustody {
+            claim,
+            control,
+            exec_successor,
+        }
+        .release_handles();
+        self.release_service_claim(claim)?;
         // Past the point of no return the child has left its parent's
         // image: release a suspended vfork parent (clone(2): "until the
         // child ... calls execve"). A failed exec never reaches here.
