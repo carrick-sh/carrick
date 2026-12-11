@@ -38,9 +38,6 @@ _start:
     js failure
     mov %rax, %r12
 
-    movb $1, marker(%rip)
-    call write_marker
-
     mov old_map(%rip), %rdi
     mov $1048576, %esi
     mov $11, %eax
@@ -60,6 +57,9 @@ _start:
     test %rax, %rax
     js failure
     mov %rax, new_map(%rip)
+
+    movb $1, marker(%rip)
+    call write_marker
 
     mov $57, %eax
     syscall
