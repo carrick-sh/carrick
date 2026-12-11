@@ -1472,27 +1472,57 @@ where
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             RuntimeError::Configuration("EL1 zone resume without zone tables".to_owned())
         })?;
-        let rec = zone.live(record).ok_or_else(|| {
-            RuntimeError::Configuration(format!("EL1 zone resume: record {record:?} is gone"))
-        })?;
-        if rec.holds_custody() {
-            // An IPC operation parked with this thread: the thread is at its
-            // SVC with the original registers; the operation (not a wake
-            // value) decides the result.
-            let handback = rec.handback();
-            // SAFETY: the host owns this handed-back record, all of its
-            // registrations are unlinked, and this executor loaded its exact
-            // task and address space.
-            let taken = unsafe { rec.take_object_operation() };
-            zone.free_record(record.id);
-            self.state.service_kernel_context = Some(context.retain_exact());
-            if taken
-                .as_ref()
-                .is_some_and(|token| token.kind().replays_syscall())
-            {
-                // Scheduler-owned metadata and edit replays resume the saved SVC
-                // with every original register intact. They own no IPC pin,
-                // and a wake is not their return value.
+        let (x0, disposition) = match executor::carrier::aarch64::zone_wait_ending(zone, record)
+            .map_err(|error| RuntimeError::Configuration(format!("EL1 {error}")))?
+        {
+            executor::carrier::aarch64::ZoneWaitEnding::Finished { value, disposition } => {
+                (value, disposition)
+            }
+            executor::carrier::aarch64::ZoneWaitEnding::Custody(rec) => {
+                // An IPC operation parked with this thread: the thread is at its
+                // SVC with the original registers; the operation (not a wake
+                // value) decides the result.
+                let handback = rec.handback();
+                // SAFETY: the host owns this handed-back record, all of its
+                // registrations are unlinked, and this executor loaded its exact
+                // task and address space.
+                let taken = unsafe { rec.take_object_operation() };
+                zone.free_record(record.id);
+                self.state.service_kernel_context = Some(context.retain_exact());
+                if taken
+                    .as_ref()
+                    .is_some_and(|token| token.kind().replays_syscall())
+                {
+                    // Scheduler-owned metadata and edit replays resume the saved SVC
+                    // with every original register intact. They own no IPC pin,
+                    // and a wake is not their return value.
+                    let pc = engine.current_pc()?;
+                    if let Some(outcome) = service_signals_threaded(
+                        &self.kernel,
+                        &context,
+                        engine,
+                        self.state.this_tid,
+                        self.state.fatal_image_generation,
+                        None,
+                        Some(pc),
+                        None,
+                        reserved,
+                        self.traps,
+                    )? {
+                        return Ok(self.enter_terminal_with_outcome(engine, outcome));
+                    }
+                    return Ok(executor::ExecutorExit::Syscall);
+                }
+                let token = taken.and_then(host_ipc::from_sched_token).ok_or_else(|| {
+                    RuntimeError::Configuration(
+                        "EL1 zone resume: IPC operation token is not ours".to_owned(),
+                    )
+                })?;
+                if let Some(exit) =
+                    self.resume_ipc_operation(engine, control, handback, token, reserved.as_ref())?
+                {
+                    return Ok(exit);
+                }
                 let pc = engine.current_pc()?;
                 if let Some(outcome) = service_signals_threaded(
                     &self.kernel,
@@ -1510,42 +1540,7 @@ where
                 }
                 return Ok(executor::ExecutorExit::Syscall);
             }
-            let token = taken.and_then(host_ipc::from_sched_token).ok_or_else(|| {
-                RuntimeError::Configuration(
-                    "EL1 zone resume: IPC operation token is not ours".to_owned(),
-                )
-            })?;
-            if let Some(exit) =
-                self.resume_ipc_operation(engine, control, handback, token, reserved.as_ref())?
-            {
-                return Ok(exit);
-            }
-            let pc = engine.current_pc()?;
-            if let Some(outcome) = service_signals_threaded(
-                &self.kernel,
-                &context,
-                engine,
-                self.state.this_tid,
-                self.state.fatal_image_generation,
-                None,
-                Some(pc),
-                None,
-                reserved,
-                self.traps,
-            )? {
-                return Ok(self.enter_terminal_with_outcome(engine, outcome));
-            }
-            return Ok(executor::ExecutorExit::Syscall);
-        }
-        let x0: Option<i64> =
-            executor::carrier::aarch64::zone_wait_return(rec.handback(), rec.result()).map_err(
-                |handback| {
-                    RuntimeError::Configuration(format!(
-                        "EL1 zone resume of record {record:?} with handback {handback:?}"
-                    ))
-                },
-            )?;
-        let disposition = rec.resume_disposition();
+        };
         if disposition == carrick_sched_core::object_wait::ResumeDisposition::UserReturn
             && let Some(value) = x0
         {

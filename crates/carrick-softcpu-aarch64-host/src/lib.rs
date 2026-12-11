@@ -30,7 +30,7 @@ pub use runner::{
     run_single_process_with_executor_and_setup, sample_el1_counted_enosys,
     sample_el1_lifecycle_declines, sample_el1_process_entries, sample_el1_routes,
     sample_el1_served, sample_root_publication, serve_soft_el0_fault, soft_capability_refusal,
-    soft_native_signal_checkpoint, soft_root_entry_verdict,
+    soft_native_signal_checkpoint, soft_root_entry_verdict, soft_stall_census,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use runner::{

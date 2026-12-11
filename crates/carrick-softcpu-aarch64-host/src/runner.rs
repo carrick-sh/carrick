@@ -831,6 +831,90 @@ where
         .collect()
 }
 
+/// The soft carrier's census of a stalled run, read from the host's mapping
+/// of the EL1 region without stopping the vCPU: what slot 0 of the zone
+/// holds, the zone's event counters, and EL1's served and forwarded counts
+/// of the thread calls with its lifecycle declines. Every word is an
+/// atomic. The caller holds the carrier, so the region is mapped; with no
+/// region recorded the census is empty.
+pub fn soft_stall_census() -> String {
+    use std::fmt::Write as _;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let mut census = String::new();
+    if let Some(zone) = carrick_el1_abi::zone_tables() {
+        let slot = zone.slot(SOFT_ZONE_SLOT);
+        let _ = writeln!(
+            census,
+            "slot 0: current {:?}, host record {:?}, runnable head {:?}, installed space {:#x}, pending host work {}",
+            slot.current(),
+            slot.host_record(),
+            zone.runnable_head(SOFT_ZONE_SLOT),
+            zone.installed_space(SOFT_ZONE_SLOT),
+            carrick_el1_abi::peek_pending_host_work(SOFT_ZONE_SLOT),
+        );
+        let c = &zone.counters;
+        let claims: Vec<u64> = c.host_claims.iter().map(|n| n.load(Relaxed)).collect();
+        let _ = writeln!(
+            census,
+            "zone: el1_parks {} host_parks {} el1_switches {} el1_wakes {} host_wakes {} host_claims {claims:?} \
+             idle_entries {} wfi {} idle_exits {} service_exits {} host_service_placements {} \
+             host_ready_placements {} service_adoptions {} exit_adoptions {} host_handbacks {} \
+             lost_adoptions {} stale_services {} host_queue_claims {} host_executor_parks {} el1_timeouts {}",
+            c.el1_parks.load(Relaxed),
+            c.host_parks.load(Relaxed),
+            c.el1_switches.load(Relaxed),
+            c.el1_wakes.load(Relaxed),
+            c.host_wakes.load(Relaxed),
+            c.el1_idle_entries.load(Relaxed),
+            c.el1_wfi_entries.load(Relaxed),
+            c.el1_idle_exits.load(Relaxed),
+            c.el1_service_exits.load(Relaxed),
+            c.host_service_placements.load(Relaxed),
+            c.host_ready_placements.load(Relaxed),
+            c.service_adoptions.load(Relaxed),
+            c.exit_adoptions.load(Relaxed),
+            c.host_handbacks.load(Relaxed),
+            c.lost_adoptions.load(Relaxed),
+            c.stale_services.load(Relaxed),
+            c.host_queue_claims.load(Relaxed),
+            c.host_executor_parks.load(Relaxed),
+            c.el1_timeouts.load(Relaxed),
+        );
+    }
+    let region = carrick_el1_abi::get_el1_region_host_ptr();
+    if region != 0 {
+        // SAFETY: the region is mapped while its pointer is recorded and
+        // the caller holds the carrier; the counters are atomics at their
+        // fixed offset in it.
+        let counters = unsafe {
+            &*((region + carrick_el1_abi::EL1_COUNTERS_OFFSET as usize) as *const Counters)
+        };
+        // clone, futex, exit, exit_group, clock_nanosleep, nanosleep,
+        // sched_yield.
+        let calls: Vec<(usize, u64, u64)> = [220, 98, 93, 94, 115, 101, 124]
+            .into_iter()
+            .map(|nr| {
+                (
+                    nr,
+                    counters.served[nr].load(Relaxed),
+                    counters.forwarded[nr].load(Relaxed),
+                )
+            })
+            .collect();
+        let declines: Vec<u64> = counters
+            .lifecycle_declines
+            .iter()
+            .map(|n| n.load(Relaxed))
+            .collect();
+        let _ = writeln!(
+            census,
+            "EL1 (nr, served, forwarded): {calls:?}; lifecycle declines {declines:?}"
+        );
+    }
+    census
+}
+
 /// Sample the syscalls the EL1 ring completed without leaving the guest
 /// (`Counters::served`), per native ordinal.
 pub fn sample_el1_served<X>(engine: &SoftAarch64Engine<X>) -> Vec<(u64, &'static str, u64)>
