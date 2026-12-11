@@ -396,11 +396,6 @@ pub(crate) use threads::enroll_persistent_process_member;
 pub(crate) use threads::{
     PersistentProcessMemberPublication, VcpuThreadHandle, VcpuThreadRegistry,
 };
-#[allow(
-    unused_imports,
-    reason = "used by HVF (binding.rs) and soft A64 (soft_a64.rs); unused on x86-only builds"
-)]
-pub(crate) use threads::{publish_host_thread_retirement, wake_native_terminal_members};
 
 // The threaded loop owns its backend-specific fault resolution. Native Darwin
 // reuses the architecture lowering and Linux signal-frame half below.

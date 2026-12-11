@@ -1,6 +1,17 @@
-#![allow(
-    dead_code,
-    reason = "KVM persistent runtime binding follows the shared driver API"
+#![cfg_attr(
+    all(
+        not(target_os = "macos"),
+        not(all(
+            feature = "platform-linux",
+            target_os = "linux",
+            target_arch = "aarch64"
+        )),
+        not(test)
+    ),
+    expect(
+        dead_code,
+        reason = "KVM persistent runtime binding follows the shared driver API"
+    )
 )]
 
 //! Carrier-lifetime deadline delivery, independent of vCPU execution leases.

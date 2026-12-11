@@ -629,8 +629,8 @@
     {
       "family": "backend_cfg",
       "crate_name": "carrick-runtime",
-      "ceiling": 317,
-      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631)",
+      "ceiling": 318,
+      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631). 318: #3901 restores the precise cfg_attr(expect(dead_code)) in deadline_driver.rs excluding Linux arm64 platform-linux now that soft A64 runs DeadlineDriver, avoiding a weakened unconditional allow",
       "issue": 3816
     },
     {
