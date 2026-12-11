@@ -367,31 +367,58 @@ const FIRST_TOUCH_PAGES_TRANSLATION_SLACK: u64 = 8;
 /// 48074956583). The bound is that measurement plus 2%.
 const FIRST_TOUCH_DISPATCH_BUDGET: u64 = 2800;
 
-/// #3897: Go-shaped frames run inline on the soft CPU. `a64_go_frames.S`
-/// makes 10000 calls whose prologue (`str x30, [sp, #-48]!`, `stur x29,
-/// [sp, #-8]`), body (register-offset LSL and negative SXTW indexes,
-/// sign-extending loads) and epilogue (`ldur`, `ldr x30, [sp], #48`) all
-/// stay on the frame's one page, checking every loaded value. On main each
-/// of those nine accesses left the block for the memory handler (about
-/// 90000 memory exits; an empty Go main made 2.2 M of them, run
-/// 48701211112); inline, only a page change exits.
-#[test]
-fn soft_run_go_shaped_frames_run_inline_without_memory_exits() {
-    let rootfs = fixture_rootfs("a64_go_frames.S", "frames");
-    let (out, record, _) = soft_run_recorded(rootfs.path(), "/frames");
+/// Run `/frames` (with `args`) and return its memory exits.
+fn frames_memory_exits(rootfs: &Path, args: &[&str]) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("summary.json");
+    let out = Command::cargo_bin("carrick")
+        .unwrap()
+        .timeout(Duration::from_secs(120))
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs)
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .args(["--", "/frames"])
+        .args(args)
+        .output()
+        .expect("run carrick debug soft-run");
+    let record: serde_json::Value = std::fs::read(&summary)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
     assert_eq!(
         out.status.code(),
         Some(0),
-        "a Go-shaped frame access returned the wrong value: {record}; stderr: {}",
+        "/frames {args:?}: a Go-shaped frame access returned the wrong value: {record}; stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let memory_exits = record["soft_cpu"]["memory_exits"]
+    record["soft_cpu"]["memory_exits"]
         .as_u64()
-        .unwrap_or_else(|| panic!("summary soft_cpu.memory_exits in {record}"));
+        .unwrap_or_else(|| panic!("summary soft_cpu.memory_exits in {record}"))
+}
+
+/// #3897: Go-shaped frames run inline on the soft CPU. `a64_go_frames.S`
+/// makes 10000 calls (20000 with an argument) whose prologue (`str x30,
+/// [sp, #-48]!`, `stur x29, [sp, #-8]`), body (register-offset LSL and
+/// negative SXTW indexes, sign-extending loads) and epilogue (`ldur`, `ldr
+/// x30, [sp], #48`) all stay on the frame's one page, checking every loaded
+/// value. The 10000 extra calls' memory exits are the per-call cost: on
+/// main each call's nine scalar accesses left the block for the memory
+/// handler (an empty Go main made 2.2 M such exits, run 48701211112);
+/// inline, only a page change exits.
+#[test]
+fn soft_run_go_shaped_frames_run_inline_without_memory_exits() {
+    let rootfs = fixture_rootfs("a64_go_frames.S", "frames");
+    let short = frames_memory_exits(rootfs.path(), &[]);
+    let long = frames_memory_exits(rootfs.path(), &["twice"]);
+    let per_thousand_calls = long.saturating_sub(short) / 10;
     assert!(
-        memory_exits < 2_000,
-        "10000 Go-shaped frames made {memory_exits} memory exits: their accesses left the \
-         block for the handler: {record}"
+        per_thousand_calls < 100,
+        "10000 more Go-shaped calls made {} more memory exits ({short} -> {long}): their \
+         frame accesses left the block for the handler",
+        long.saturating_sub(short)
     );
 }
 
