@@ -778,10 +778,6 @@ fn os_to_trap(e: carrick_hal::OsError) -> TrapError {
     TrapError::Hypervisor(e.to_string())
 }
 
-fn needs_clock_entry_latch(native_nr: u64, esr: u64) -> bool {
-    native_nr == 113 && esr >> 26 == 0x15
-}
-
 impl Aarch64Vcpu for HvfAarch64Vcpu {
     fn el1_switchable_roots(&self) -> Option<(u64, u64)> {
         use applevisor::prelude::SysReg;
@@ -851,7 +847,10 @@ impl Aarch64Vcpu for HvfAarch64Vcpu {
         if !carrick_mem::memory::is_carrick_el1_clock_handler_va(pc)
             && !carrick_mem::memory::is_carrick_el0_clock_stub_va(pc)
         {
-            if !needs_clock_entry_latch(self.get_reg(Reg::X(8))?, self.get_esr_el1()?) {
+            if !carrick_aarch64::mailbox::needs_clock_entry_latch(
+                self.get_reg(Reg::X(8))?,
+                self.get_esr_el1()?,
+            ) {
                 return Ok(false);
             }
             return self

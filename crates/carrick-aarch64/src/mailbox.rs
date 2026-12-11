@@ -123,6 +123,13 @@ const _: () = assert!(
 
 /// Set only while the vCPU is stopped and its owned mailbox is stable.
 pub const CLOCK_FORCE_HOST_BOUNDARY: u32 = carrick_mem::memory::CLOCK_FORCE_HOST_BOUNDARY;
+
+/// Whether a kick landed at an EL0 `clock_gettime` (113) `SVC` entry before
+/// entering the EL1 clock handler and must latch `CLOCK_FORCE_HOST_BOUNDARY`.
+pub const fn needs_clock_entry_latch(native_nr: u64, esr: u64) -> bool {
+    native_nr == 113 && esr >> 26 == 0x15
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum MailboxState {
