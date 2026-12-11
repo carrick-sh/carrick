@@ -12,6 +12,32 @@ use carrick_kernel::kernel::objects::MigratableTaskState;
 use crate::hvpatch::{AsidGeneration, AsidLoad, CowInvalidationObserver, Stage1MmLease};
 use crate::vcpu_loop::executor::TaskLoadIdentity;
 
+/// How a zone wait with no object operation in custody ended, as the value
+/// its thread's call returns (`None`: the record's own completed context
+/// already holds it). One rule for every ARM carrier whose executor resumes
+/// a thread from its zone record (the HVF job and the soft A64 seat).
+///
+/// A `Service` or `Cancelled` record, or one with no handback, is never
+/// resumed from a zone wait: the refusal hands the handback back.
+pub(crate) fn zone_wait_return(
+    handback: Option<carrick_el1_abi::Handback>,
+    result: u64,
+) -> Result<Option<i64>, Option<carrick_el1_abi::Handback>> {
+    use carrick_el1_abi::Handback;
+    match handback {
+        Some(Handback::Woken) => Ok(Some(result as i64)),
+        Some(Handback::Resumed) => Ok(None),
+        Some(Handback::Timeout) => Ok(Some(carrick_abi::LINUX_ETIMEDOUT.guest_retval())),
+        Some(Handback::Signal) => Ok(Some(carrick_abi::LINUX_EINTR.guest_retval())),
+        // The host needed it runnable (an exit or exec drain, or a control
+        // action): its wait ends as a spurious wakeup.
+        Some(Handback::Control | Handback::GroupStop) => Ok(Some(0)),
+        // A service record names a thread the host made runnable; it is
+        // loaded from its own residency, never resumed from a zone wait.
+        refused @ (Some(Handback::Cancelled | Handback::Service) | None) => Err(refused),
+    }
+}
+
 /// One ARM task's load identity. Its fields are private: a lease-bound
 /// identity exists only through [`Self::with_stage1_mm`] or
 /// [`Self::exec_replacement`], which both check the lease's ASID generation.
@@ -224,5 +250,50 @@ impl Aarch64LoadIdentity {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod zone_wait_return_tests {
+    use carrick_el1_abi::Handback;
+
+    use super::zone_wait_return;
+
+    /// Each ending maps to its own value: a wake returns the record's
+    /// result (an asymmetric high-bit word survives whole), a timeout and a
+    /// signal their errnos, a control action zero.
+    #[test]
+    fn a_zone_wait_returns_what_its_handback_decided() {
+        let result = 0x8000_0000_0000_0001_u64;
+        assert_eq!(
+            zone_wait_return(Some(Handback::Woken), result),
+            Ok(Some(result as i64))
+        );
+        assert_eq!(zone_wait_return(Some(Handback::Resumed), result), Ok(None));
+        assert_eq!(
+            zone_wait_return(Some(Handback::Timeout), result),
+            Ok(Some(-110))
+        );
+        assert_eq!(
+            zone_wait_return(Some(Handback::Signal), result),
+            Ok(Some(-4))
+        );
+        assert_eq!(
+            zone_wait_return(Some(Handback::Control), result),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            zone_wait_return(Some(Handback::GroupStop), result),
+            Ok(Some(0))
+        );
+    }
+
+    /// A record the host made runnable as a service, a cancelled one and
+    /// one with no handback are refused, each naming what it held.
+    #[test]
+    fn a_zone_wait_refuses_a_record_that_is_not_a_finished_wait() {
+        for refused in [Some(Handback::Service), Some(Handback::Cancelled), None] {
+            assert_eq!(zone_wait_return(refused, 7), Err(refused));
+        }
     }
 }
