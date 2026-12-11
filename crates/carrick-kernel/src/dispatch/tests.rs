@@ -12976,3 +12976,83 @@ fn exec_image_cache_single_flights_one_key() {
     });
     assert_eq!(builds.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
+
+#[test]
+fn raw_exit_without_thread_context_returns_thread_exit_only_with_live_siblings() {
+    use crate::kernel::ClonePlan;
+    use carrick_hal::ThreadId;
+
+    let mut dispatcher = SyscallDispatcher::new();
+    let root = dispatcher
+        .capture_one_task_context()
+        .expect("root context");
+    let reporter = crate::compat::CompatReporter::default();
+    let mut memory = LinearMemory::new(0x4000, vec![0; 4096]);
+
+    // Sole live thread: raw exit(7) (nr 93) is a process exit.
+    let sole_exit = dispatcher
+        .dispatch(
+            &root,
+            SyscallRequest::new(93, SyscallArgs([7, 0, 0, 0, 0, 0])),
+            &mut memory,
+            &reporter,
+        )
+        .expect("dispatch sole raw exit");
+    assert_eq!(sole_exit, DispatchOutcome::Exit { code: 7 });
+
+    // Admit a live sibling in the same thread group.
+    let plan = ClonePlan::from_flags(carrick_abi::LinuxCloneFlags::from_bits_retain(
+        carrick_abi::LINUX_CLONE_VM
+            | carrick_abi::LINUX_CLONE_FS
+            | carrick_abi::LINUX_CLONE_FILES
+            | carrick_abi::LINUX_CLONE_SIGHAND
+            | carrick_abi::LINUX_CLONE_THREAD,
+    ))
+    .expect("thread clone plan");
+    let sibling = root
+        .kernel()
+        .reserve_thread_clone_eventually(&root, plan)
+        .expect("reserve sibling")
+        .prepare(ThreadId::synthetic_for_tests(2))
+        .expect("prepare sibling")
+        .commit()
+        .expect("commit sibling")
+        .into_context()
+        .expect("start sibling");
+
+    // Non-last thread without a legacy `cx.thread`: raw exit(7) (nr 93)
+    // returns ThreadExit while exit_group(7) (nr 94) still returns Exit.
+    let non_last_exit = dispatcher
+        .dispatch(
+            &sibling,
+            SyscallRequest::new(93, SyscallArgs([7, 0, 0, 0, 0, 0])),
+            &mut memory,
+            &reporter,
+        )
+        .expect("dispatch non-last raw exit");
+    assert_eq!(non_last_exit, DispatchOutcome::ThreadExit { code: 7 });
+
+    let group_exit = dispatcher
+        .dispatch(
+            &sibling,
+            SyscallRequest::new(94, SyscallArgs([7, 0, 0, 0, 0, 0])),
+            &mut memory,
+            &reporter,
+        )
+        .expect("dispatch exit_group with sibling");
+    assert_eq!(group_exit, DispatchOutcome::Exit { code: 7 });
+
+    // Once the sibling retires, root is sole again and raw exit(7) is Exit.
+    root.kernel()
+        .exit_thread(&sibling, None)
+        .expect("retire sibling");
+    let after_retire = dispatcher
+        .dispatch(
+            &root,
+            SyscallRequest::new(93, SyscallArgs([7, 0, 0, 0, 0, 0])),
+            &mut memory,
+            &reporter,
+        )
+        .expect("dispatch raw exit after sibling retired");
+    assert_eq!(after_retire, DispatchOutcome::Exit { code: 7 });
+}

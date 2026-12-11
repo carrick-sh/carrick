@@ -1467,11 +1467,22 @@ fn zone_seat_disarms_idle_kick_on_every_exit_path() {
 /// (`Kernel::adopt_born_thread_at_first_entry`, which the pool's zone probe
 /// calls) and the real [`CarrierThreadBirths`] factory.
 mod thread_births {
+    use std::sync::{Arc, Mutex};
+
+    use carrick_abi::LinuxGuestAbi;
+    use carrick_hal::threaded::GuestCpuState;
+    use carrick_hal::{ThreadId, TrapError};
     use carrick_kernel::kernel::FirstEntryAdoption;
+    use carrick_kernel::kernel::continuation::test_support::bootstrap;
+    use carrick_kernel::kernel::objects::{ExecutionGeneration, ExecutorId, MigratableTaskState};
+    use carrick_kernel::kernel::scheduler::CpuAffinity;
+    use carrick_kernel::kernel::{KernelContext, Scheduler};
     use zerocopy::FromZeros as _;
 
+    use super::super::super::binding::TaskLoadIdentity;
+    use super::super::super::tests::single_cpu_scheduler;
     use super::super::births::CarrierThreadBirths;
-    use super::*;
+    use super::{Log, ProbeBinding, ProbeSeat};
     use crate::vcpu_loop::executor::binding::TaskBindingDirectory;
     use crate::vcpu_loop::executor::tests::{abi_born_sibling_published, test_guest_cpu_state};
 

@@ -885,24 +885,46 @@ pub fn soft_stall_census() -> String {
         let slot = zone.slot(SOFT_ZONE_SLOT);
         let _ = writeln!(
             census,
-            "slot 0: current {:?}, host record {:?}, runnable head {:?}, installed space {:#x}, pending host work {}",
+            "slot 0: current {:?}, host record {:?}, runnable head {:?}, queued {}, timer_cval {}, queued_since {}, installed space {:#x}, pending host work {}",
             slot.current(),
             slot.host_record(),
             zone.runnable_head(SOFT_ZONE_SLOT),
+            slot.queued(),
+            slot.timer_cval(),
+            slot.queued_since(),
             zone.installed_space(SOFT_ZONE_SLOT),
             carrick_el1_abi::peek_pending_host_work(SOFT_ZONE_SLOT),
+        );
+        let records: Vec<_> = (1u32..=4)
+            .filter_map(carrick_el1_abi::RecordId::from_raw)
+            .map(|id| {
+                let rec = zone.record(id);
+                let ident = rec.identity();
+                (
+                    id.raw(),
+                    rec.claim(),
+                    ident.tid,
+                    ident.serial,
+                    rec.holds_custody(),
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            census,
+            "records 1..=4 (id, claim, tid, serial, custody): {records:?}"
         );
         let c = &zone.counters;
         let claims: Vec<u64> = c.host_claims.iter().map(|n| n.load(Relaxed)).collect();
         let _ = writeln!(
             census,
-            "zone: el1_parks {} host_parks {} el1_switches {} el1_wakes {} host_wakes {} host_claims {claims:?} \
+            "zone: el1_parks {} host_parks {} el1_switches {} el1_preemptions {} el1_wakes {} host_wakes {} host_claims {claims:?} \
              idle_entries {} wfi {} idle_exits {} service_exits {} host_service_placements {} \
              host_ready_placements {} service_adoptions {} exit_adoptions {} host_handbacks {} \
              lost_adoptions {} stale_services {} host_queue_claims {} host_executor_parks {} el1_timeouts {}",
             c.el1_parks.load(Relaxed),
             c.host_parks.load(Relaxed),
             c.el1_switches.load(Relaxed),
+            c.el1_preemptions.load(Relaxed),
             c.el1_wakes.load(Relaxed),
             c.host_wakes.load(Relaxed),
             c.el1_idle_entries.load(Relaxed),
@@ -946,9 +968,24 @@ pub fn soft_stall_census() -> String {
             .iter()
             .map(|n| n.load(Relaxed))
             .collect();
+        let irqs: Vec<(usize, u64)> = [
+            carrick_el1_abi::GIC_RESCHED_INTID as usize,
+            carrick_el1_abi::GIC_KICK_INTID as usize,
+            carrick_el1_abi::GIC_VTIMER_INTID as usize,
+        ]
+        .into_iter()
+        .map(|id| (id, counters.irq_taken[id].load(Relaxed)))
+        .collect();
+        let exits: Vec<(usize, u64)> = counters
+            .exit_reasons
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i, n.load(Relaxed)))
+            .filter(|&(_, count)| count != 0)
+            .collect();
         let _ = writeln!(
             census,
-            "EL1 (nr, served, forwarded): {calls:?}; lifecycle declines {declines:?}"
+            "EL1 (nr, served, forwarded): {calls:?}; irqs {irqs:?}; exits {exits:?}; lifecycle declines {declines:?}"
         );
     }
     census
