@@ -404,6 +404,40 @@ fn soft_run_exit_group_ends_a_running_worker() {
     );
 }
 
+/// #3901 Runtime P0-1: two live threads block in ring `read(pipe)` while the
+/// sibling sleeps and writes, waking each side through `ZoneWaitEnding::Custody`
+/// and the shared `resume_ipc_operation` path (stdout `PIPE\n`, exit 42).
+/// Before the fix, Soft A64 destroyed the IPC token and crashed the carrier
+/// with `unserved` (exit 125).
+#[test]
+fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
+    assert_thread_fixture(
+        "a64_thread_pipe_wait.c",
+        "thread_pipe_wait",
+        b"PIPE\n",
+        "two soft A64 threads did not resume blocking ring pipe reads through IPC custody",
+    );
+}
+
+/// #3901 Runtime P0-1 (Go netpoller): a static Go program whose goroutine
+/// reads an `os.Pipe()` through Go's epoll netpoller while main sleeps and
+/// writes exits 0 with stdout `pipe=netpoller\n`.
+#[test]
+fn soft_run_static_go_netpoller_pipe_exits_zero() {
+    let rootfs = go_fixture_rootfs("a64_go_netpoller_pipe", "go_netpoller_pipe");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/go_netpoller_pipe", Duration::from_secs(90));
+    assert_eq!(
+        (status, out.as_slice()),
+        (Some(0), b"pipe=netpoller\n".as_slice()),
+        "static Go netpoller pipe did not exit 0 on soft A64: {record}; stall: {stall:?}; stderr: {stderr}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the Go netpoller threads did not run in the shared executor pool: {record}"
+    );
+}
+
 /// A rootfs holding the static Go program in fixture directory `source`,
 /// built with the host's Go toolchain (no cgo) to `/name`.
 fn go_fixture_rootfs(source: &str, name: &str) -> tempfile::TempDir {
@@ -452,6 +486,19 @@ fn soft_run_static_go_goroutines_and_sleep_exit_zero() {
     assert!(
         executor_entries(&record) > 0,
         "the Go threads did not run in the shared executor pool: {record}"
+    );
+    let forwarded_nanosleep = record["forwarded_syscalls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|entry| {
+            let pair = entry.as_array()?;
+            (pair.first()?.as_u64() == Some(101)).then(|| pair.get(1)?.as_u64())?
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        forwarded_nanosleep, 0,
+        "ring-first nanosleep(101) forwarded {forwarded_nanosleep} calls to the host instead of serving in ring: {record}"
     );
 }
 
@@ -745,6 +792,12 @@ fn soft_run_empty_go_main_exits_zero_at_a_bounded_cost() {
         String::from_utf8_lossy(&build.stderr)
     );
     let (out, record, elapsed) = soft_run_recorded(rootfs.path(), "/empty");
+    if let Some(log_dir) = std::env::var_os("CARRICK_SOFT_A64_LOG_DIR") {
+        let _ = std::fs::write(
+            PathBuf::from(log_dir).join("empty-go-summary.json"),
+            serde_json::to_vec_pretty(&record).unwrap_or_default(),
+        );
+    }
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         out.status.code(),
