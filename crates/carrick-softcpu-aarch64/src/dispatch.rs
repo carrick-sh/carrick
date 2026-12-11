@@ -11,9 +11,10 @@ use crate::mmu::{self, AccessClass, PermissionMode, Stage1Error, Stage1Registers
 use crate::state::{CpuState, ExceptionLevel, ProgramCounter, VirtualAddress};
 use crate::translate::{
     BlockExit, BlockLimits, CODE_PAGE_BYTES, ExitReason, GuestInstruction, InstructionClass,
-    Terminator, TranslateError, TranslatedBlock, emit_block_for_run, split_block_for_run,
+    Terminator, TranslateError, TranslatedBlock, emit_block_for_run, is_inline_memory_op,
+    split_block_for_run,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
 use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
 use carrick_softmmu::ExtentTableId;
@@ -561,6 +562,167 @@ pub const AARCH64_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
     CodeBytes::new(64 << 20),
 );
 
+/// Why a guest memory instruction left native block execution for the Rust
+/// handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MemoryExitCause {
+    InlineReadMiss,
+    InlineWriteMiss,
+    InlineReadNoLoan,
+    InlineWriteNoLoan,
+    InlineWriteMonitorOpen,
+    InlineNoTlb,
+    AtomicTransfer,
+    AtomicAdd,
+    SimdScalarOrPair,
+    StructureMemory,
+    DataCacheZero,
+    Unprivileged,
+    Prefetch,
+    OtherScalarOrPair,
+    OtherMemory,
+}
+
+impl MemoryExitCause {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::InlineReadMiss => "inline_read_miss",
+            Self::InlineWriteMiss => "inline_write_miss",
+            Self::InlineReadNoLoan => "inline_read_no_loan",
+            Self::InlineWriteNoLoan => "inline_write_no_loan",
+            Self::InlineWriteMonitorOpen => "inline_write_monitor_open",
+            Self::InlineNoTlb => "inline_no_tlb",
+            Self::AtomicTransfer => "atomic_transfer",
+            Self::AtomicAdd => "atomic_add",
+            Self::SimdScalarOrPair => "simd_scalar_or_pair",
+            Self::StructureMemory => "structure_memory",
+            Self::DataCacheZero => "dc_zva",
+            Self::Unprivileged => "unprivileged",
+            Self::Prefetch => "prefetch",
+            Self::OtherScalarOrPair => "other_scalar_or_pair",
+            Self::OtherMemory => "other_memory",
+        }
+    }
+}
+
+/// One hot guest site that left block execution for the memory handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryExitSite {
+    pub el: u8,
+    pub pc: u64,
+    pub word: u32,
+    pub cause: MemoryExitCause,
+    pub count: u64,
+}
+
+/// Per-cause and top-PC breakdown of memory handler exits accumulated on a
+/// [`DispatchCache`].
+#[derive(Debug, Default, Clone)]
+pub struct MemoryExitCensus {
+    by_cause: BTreeMap<(u8, MemoryExitCause), u64>,
+    sites: BTreeMap<(u8, u64, u32, MemoryExitCause), u64>,
+}
+
+impl MemoryExitCensus {
+    const MAX_SITES: usize = 4096;
+
+    fn record(&mut self, el: ExceptionLevel, i: &GuestInstruction, cause: MemoryExitCause) {
+        let el = match el {
+            ExceptionLevel::El0 => 0,
+            ExceptionLevel::El1 => 1,
+        };
+        *self.by_cause.entry((el, cause)).or_insert(0) += 1;
+        let key = (el, i.pc().0, i.word(), cause);
+        if let Some(count) = self.sites.get_mut(&key) {
+            *count += 1;
+        } else if self.sites.len() < Self::MAX_SITES {
+            self.sites.insert(key, 1);
+        }
+    }
+
+    /// Counts grouped by `(el, cause)`, sorted descending by count.
+    #[must_use]
+    pub fn by_cause(&self) -> Vec<(u8, MemoryExitCause, u64)> {
+        let mut out: Vec<_> = self
+            .by_cause
+            .iter()
+            .map(|(&(el, cause), &count)| (el, cause, count))
+            .collect();
+        out.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out
+    }
+
+    /// Top `limit` guest sites by memory-exit count.
+    #[must_use]
+    pub fn top_sites(&self, limit: usize) -> Vec<MemoryExitSite> {
+        let mut out: Vec<_> = self
+            .sites
+            .iter()
+            .map(|(&(el, pc, word, cause), &count)| MemoryExitSite {
+                el,
+                pc,
+                word,
+                cause,
+                count,
+            })
+            .collect();
+        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.pc.cmp(&b.pc)));
+        out.truncate(limit);
+        out
+    }
+}
+
+fn classify_memory_exit<M>(
+    i: &GuestInstruction,
+    memory: &MeasuredMemory<'_, M>,
+    monitor: &ExclusiveMonitor,
+) -> MemoryExitCause {
+    if let Some(is_store) = is_inline_memory_op(i) {
+        if memory.tlb.is_none() {
+            return MemoryExitCause::InlineNoTlb;
+        }
+        if is_store {
+            if monitor.is_open() {
+                return MemoryExitCause::InlineWriteMonitorOpen;
+            }
+            if memory.last_write.is_none() {
+                return MemoryExitCause::InlineWriteNoLoan;
+            }
+            return MemoryExitCause::InlineWriteMiss;
+        }
+        if memory.last_read.is_none() {
+            return MemoryExitCause::InlineReadNoLoan;
+        }
+        return MemoryExitCause::InlineReadMiss;
+    }
+    match i.instruction() {
+        crate::Instruction::AtomicTransfer(_) => MemoryExitCause::AtomicTransfer,
+        crate::Instruction::AtomicAdd(_) => MemoryExitCause::AtomicAdd,
+        crate::Instruction::ScalarMemory(op)
+            if matches!(op.register, crate::MemoryRegister::Vector { .. }) =>
+        {
+            MemoryExitCause::SimdScalarOrPair
+        }
+        crate::Instruction::PairMemory(op)
+            if matches!(op.first, crate::MemoryRegister::Vector { .. }) =>
+        {
+            MemoryExitCause::SimdScalarOrPair
+        }
+        crate::Instruction::ScalarMemory(_) | crate::Instruction::PairMemory(_) => {
+            MemoryExitCause::OtherScalarOrPair
+        }
+        crate::Instruction::StructureMemory(_) => MemoryExitCause::StructureMemory,
+        crate::Instruction::DataCacheZero(_) => MemoryExitCause::DataCacheZero,
+        crate::Instruction::UnprivilegedMemory(_) => MemoryExitCause::Unprivileged,
+        crate::Instruction::Prefetch => MemoryExitCause::Prefetch,
+        _ => MemoryExitCause::OtherMemory,
+    }
+}
+
 /// Compiled code kept resident across [`run_controlled`] calls, so provider
 /// exits and quanta do not discard the hot set. It holds code only: every
 /// call starts with no stage-1 translations and no native links, and every
@@ -571,6 +733,7 @@ pub const AARCH64_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
 pub struct DispatchCache<C> {
     context: Option<CacheContext>,
     blocks: BlockCache<BlockKey, Arc<ResidentBlock<C>>>,
+    memory_exits: MemoryExitCensus,
 }
 
 impl<C> Default for DispatchCache<C> {
@@ -584,12 +747,19 @@ impl<C> DispatchCache<C> {
         Self {
             context: None,
             blocks: BlockCache::new(budget),
+            memory_exits: MemoryExitCensus::default(),
         }
     }
 
     /// Resident code now, and its high-water mark.
     pub fn census(&self) -> ResidencyCensus {
         self.blocks.census()
+    }
+
+    /// Memory-exit breakdown accumulated across runs sharing this cache.
+    #[must_use]
+    pub fn memory_exit_census(&self) -> &MemoryExitCensus {
+        &self.memory_exits
     }
 
     /// Drop all resident code.
@@ -1052,6 +1222,8 @@ fn run_inner<X: ExecuteBlock>(
                     || matches!(i.instruction(), crate::Instruction::DataCacheZero(_))
                 {
                     work.memory_exits += 1;
+                    let cause = classify_memory_exit(&i, &memory, monitor);
+                    residency.memory_exits.record(cpu.pstate.el, &i, cause);
                 }
                 cpu.pc = i.pc();
                 let outcome = handler::execute(cpu, monitor, memory, &i);

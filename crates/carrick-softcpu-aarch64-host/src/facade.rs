@@ -2364,6 +2364,15 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
         self.code.as_ref().map(DispatchCache::census)
     }
 
+    /// Memory-exit breakdown accumulated across runs of this vCPU; `None`
+    /// when the handoff cache is off.
+    #[must_use]
+    pub fn memory_exit_census(
+        &self,
+    ) -> Option<&carrick_softcpu_aarch64::dispatch::MemoryExitCensus> {
+        self.code.as_ref().map(DispatchCache::memory_exit_census)
+    }
+
     /// How many times a WFI parked this vCPU's thread.
     #[must_use]
     pub const fn idle_parks(&self) -> u64 {
