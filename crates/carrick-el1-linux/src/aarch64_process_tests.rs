@@ -4440,7 +4440,7 @@ fn host_owned_on_cpu_sibling_nanosleep_sleeps_in_ring_and_resumes_across_rehome(
         &passes,
     );
     assert!(
-        matches!(claim, carrick_sched_core::HostClaim::Claimed { .. }),
+        matches!(claim, carrick_sched_core::HostClaim::Claimed),
         "host timer expiry must claim the unhomed sleep record, got {claim:?}"
     );
     fixture.zone.free_record(host_record);

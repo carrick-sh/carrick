@@ -1222,7 +1222,7 @@ fn run_inner<X: ExecuteBlock>(
                     || matches!(i.instruction(), crate::Instruction::DataCacheZero(_))
                 {
                     work.memory_exits += 1;
-                    let cause = classify_memory_exit(&i, &memory, monitor);
+                    let cause = classify_memory_exit(&i, memory, monitor);
                     residency.memory_exits.record(cpu.pstate.el, &i, cause);
                 }
                 cpu.pc = i.pc();
