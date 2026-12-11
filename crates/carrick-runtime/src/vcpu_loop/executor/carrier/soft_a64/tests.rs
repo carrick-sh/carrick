@@ -1210,3 +1210,235 @@ fn soft_a64_busy_raw_exit_defers_clear_tid_and_continuation_until_reservation_re
         "clear_child_tid must be zeroed once retirement commits"
     );
 }
+
+/// #3901 N1 / shared IPC orchestration witness on the real Soft A64 seat:
+/// a guest thread entering `SoftA64ExitService::service_syscall` via
+/// `IPC_HANDBACK_NR` (`HostTrap`) completes through shared `drive_ipc_route` +
+/// `settle_ipc_drive_outcome` -> `complete_forward`, preserving EL0 state
+/// (`x19`/`x20`, `sp`, return PC after `svc #0`), copying the pipe payload
+/// into guest memory, and exiting 42 (`6 + 36`).
+#[test]
+fn soft_a64_ipc_handback_route_completes_via_complete_forward_and_preserves_el0_state() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use carrick_el1_abi::ipc::fd::{AccessMode, Description, Fd, StatusFlags};
+    use carrick_el1_abi::ipc::{
+        End, IpcBacking, IpcHandback, IpcMmKey, IpcOpKind, IpcOperation, IpcUserVa, WriteProgress,
+    };
+    use carrick_guest_mem::GuestMemory as _;
+    use carrick_kernel::dispatch::SyscallDispatcher;
+    use carrick_kernel::kernel::continuation::ipc::HostIpcWait;
+
+    use super::super::forward::{GuestExitStatus, GuestTerminal, SharedForwardHost};
+    use super::super::{CarrierRootPoolConfig, assemble_carrier_root_pool};
+    use crate::vcpu_loop::executor::{
+        ExecutorBoundaryAudit, ExecutorPool, ExecutorPoolConfig, PersistentTaskBinding as _,
+        TaskActivationProof,
+    };
+
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+
+    // Guest code:
+    //   svc #0              (x8 = IPC_HANDBACK_NR, x0 = packed IpcOpToken)
+    //   eor x1, x19, x20    (0 if EL0 callee-saved regs survived intact)
+    //   add x0, x0, x1      (x0 == 6 from pipe read)
+    //   add x0, x0, #36     (x0 == 42)
+    //   movz x8, #94        (SYS_exit_group)
+    //   svc #0
+    const SVC_0: u32 = 0xd400_0001;
+    const EOR_X1_X19_X20: u32 = 0xca14_0261;
+    const ADD_X0_X0_X1: u32 = 0x8b01_0000;
+    const ADD_X0_X0_36: u32 = 0x9100_9000;
+    const MOV_X8_94: u32 = 0xd280_0bc8;
+    let elf = program_elf(
+        &[
+            SVC_0,
+            EOR_X1_X19_X20,
+            ADD_X0_X0_X1,
+            ADD_X0_X0_36,
+            MOV_X8_94,
+            SVC_0,
+        ],
+        &[],
+    );
+
+    let dispatcher = SyscallDispatcher::new();
+    let root = dispatcher
+        .capture_one_task_context()
+        .expect("capture root context");
+    let mm = root.shared().mm().id();
+
+    let image = finalize_soft_root_image(loaded_program(&elf)).expect("seed root image");
+    let mut engine = SoftAarch64Vmm::bring_up(&image, None, None).expect("soft carrier bring-up");
+    engine.bind_task_snapshot_identity(mm.raw(), mm.raw());
+
+    let sp = Aarch64Vcpu::get_reg(engine.vcpu_mut(), Reg::Sp).expect("initial sp");
+    let buf_va = (sp - 64) & !0xf;
+
+    let owner = root.kernel().ipc().expect("kernel ipc");
+    struct ClearIpcWindow;
+    impl Drop for ClearIpcWindow {
+        fn drop(&mut self) {
+            carrick_el1_abi::record_ipc_window_host(None);
+        }
+    }
+    // SAFETY: `owner` outlives `_ipc_window` across this test.
+    let window = unsafe {
+        carrick_el1_abi::IpcWindow::new(
+            owner.directory_ptr() as usize,
+            owner.directory_len(),
+            owner.pool_ptr() as usize,
+            owner.pool_len(),
+        )
+    };
+    carrick_el1_abi::record_ipc_window_host(window);
+    let _ipc_window = ClearIpcWindow;
+
+    let object = owner.create_pipe(65536).expect("create pipe");
+    let region = owner.region();
+    let pin = region
+        .fd(HostIpcWait)
+        .create_pinned(Description::new(
+            IpcBacking::Pipe {
+                object,
+                end: End::Reader,
+            }
+            .encode(),
+            AccessMode::ReadOnly,
+            StatusFlags::default(),
+        ))
+        .expect("pin reader");
+    let table = owner.create_table(1024, 64).expect("create table");
+    region
+        .fd(HostIpcWait)
+        .install_pin(table, Fd(3), &pin, false)
+        .expect("install pin");
+    {
+        let mut guard = region.lock(object, &HostIpcWait).expect("lock pipe");
+        guard.provide_ring_from_stock().expect("pipe ring");
+        assert_eq!(
+            guard.pipe().expect("pipe").try_write(b"retain").result,
+            Ok(6)
+        );
+    }
+    let token = region
+        .begin_operation(IpcOperation {
+            kind: IpcOpKind::PipeRead,
+            pin: pin.into_raw(),
+            object: object.to_raw(),
+            mm: IpcMmKey(mm.raw()),
+            buf: IpcUserVa(buf_va),
+            progress: WriteProgress::new(6),
+            orig_x0: 3,
+            nr: 63,
+            handback: IpcHandback::Continue,
+            ..IpcOperation::EMPTY
+        })
+        .expect("begin ipc op");
+    let packed = token.into_raw().pack();
+
+    engine
+        .vcpu_mut()
+        .set_reg(Reg::X(0), packed)
+        .expect("set packed token");
+    engine
+        .vcpu_mut()
+        .set_reg(Reg::X(8), carrick_el1_abi::ipc::IPC_HANDBACK_NR)
+        .expect("set IPC_HANDBACK_NR");
+    engine
+        .vcpu_mut()
+        .set_reg(Reg::X(19), 0x5a5)
+        .expect("set x19 sentinel");
+    engine
+        .vcpu_mut()
+        .set_reg(Reg::X(20), 0x5a5)
+        .expect("set x20 sentinel");
+
+    let state = MigratableTaskState {
+        cpu: engine.snapshot_initial_task_state().expect("snapshot"),
+        mm,
+        asid_generation: mm.raw(),
+    };
+    let capabilities =
+        carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+    let dispatcher = Arc::new(Mutex::new(dispatcher));
+    let futex = Arc::new(carrick_thread::thread::FutexTable::new());
+    let seats = Arc::new(SoftA64SeatFactory::new(engine));
+    let pool = assemble_carrier_root_pool::<SoftA64Seat, SoftA64TaskBinding>(
+        &root,
+        CarrierRootPoolConfig {
+            seats: Arc::clone(&seats),
+            cpu_count: 1,
+            state: state.clone(),
+            max_loaded_exits: 64,
+            max_idle_exits: 64,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        },
+        {
+            let futex = Arc::clone(&futex);
+            let root_ref = &root;
+            move |state, _generation| SoftA64TaskBinding::new(root_ref, state, futex)
+        },
+        |_| {
+            Ok((
+                SharedForwardHost::new(Arc::clone(&dispatcher)),
+                capabilities,
+                Arc::default(),
+            ))
+        },
+    )
+    .expect("assemble soft A64 pool");
+
+    let executors = ExecutorPool::start(
+        ExecutorPoolConfig {
+            bound_workers: 1,
+            spare_executors: 0,
+            vcpu_ceiling: 1,
+            reserve: 0,
+        },
+        Arc::clone(&pool.scheduler),
+        Arc::clone(&pool.factory),
+        Arc::clone(&pool.directory),
+        ExecutorBoundaryAudit,
+    )
+    .expect("start soft A64 executor pool");
+
+    let start_gate = root
+        .thread()
+        .take_opened_start_gate(pool.generation)
+        .expect("root start gate");
+    let proof = TaskActivationProof::validate(
+        &root,
+        &state,
+        pool.generation,
+        pool.binding.load_identity(),
+        start_gate,
+    )
+    .expect("root activation proof");
+    pool.dormant
+        .activate(&pool.scheduler, Arc::clone(root.thread()), proof)
+        .expect("activate root");
+
+    let settled = pool
+        .completed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("run settled")
+        .expect("run succeeded");
+    assert_eq!(
+        settled,
+        GuestTerminal::Exited(GuestExitStatus::from_linux_code(42)),
+        "IPC_HANDBACK_NR must complete via complete_forward preserving EL0 state"
+    );
+    executors.shutdown().expect("shutdown executor pool");
+    let carrier = seats.take_back().expect("reclaim carrier");
+    let bytes = carrier
+        .engine()
+        .expect("reclaimed engine")
+        .read_bytes(buf_va, 6)
+        .expect("read pipe bytes");
+    assert_eq!(bytes.as_slice(), b"retain");
+}

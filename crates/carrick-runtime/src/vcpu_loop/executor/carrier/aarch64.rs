@@ -53,8 +53,12 @@ pub(crate) enum ZoneWaitEnding<'a> {
         at_syscall: bool,
     },
     /// The wait ended under `terminal_requested`: any custody token was taken
-    /// and the record was freed so the caller can retire the thread.
-    TerminalRetired,
+    /// out of the record and the record was freed so the caller can interrupt
+    /// an owned IPC operation (`zone::retire_terminal_custody`) before retiring
+    /// the thread.
+    TerminalRetired {
+        custody: Option<carrick_sched_core::object_wait::OperationToken>,
+    },
 }
 
 /// Whether the resumed thread is still running or retiring under
@@ -73,7 +77,8 @@ pub(crate) enum ZoneWaitResume {
 /// place an ARM carrier's resume looks at it (the HVF job and the soft A64
 /// seat). A record that is gone, or that is not a finished wait, is
 /// refused with what it held. Under [`ZoneWaitResume::Terminal`], a live
-/// record's custody token (if any) is discarded and the record is freed.
+/// record's custody token (if any) is returned in `TerminalRetired { custody }`
+/// and the record is freed so the caller can interrupt owned IPC custody.
 pub(crate) fn zone_wait_ending(
     zone: &carrick_el1_abi::ZoneTables,
     record: carrick_el1_abi::RecordRef,
@@ -81,19 +86,21 @@ pub(crate) fn zone_wait_ending(
 ) -> Result<ZoneWaitEnding<'_>, String> {
     let Some(parked) = zone.live(record) else {
         return match mode {
-            ZoneWaitResume::Terminal => Ok(ZoneWaitEnding::TerminalRetired),
+            ZoneWaitResume::Terminal => Ok(ZoneWaitEnding::TerminalRetired { custody: None }),
             ZoneWaitResume::Active => Err(format!("zone resume: record {record:?} is gone")),
         };
     };
     if mode == ZoneWaitResume::Terminal {
-        if parked.holds_custody() {
+        let custody = if parked.holds_custody() {
             // SAFETY: `zone.live(record)` authenticated host ownership of this
-            // handed-back record; discarding custody before freeing avoids
-            // leaving a dangling operation on a retiring thread.
-            let _ = unsafe { parked.take_object_operation() };
-        }
+            // handed-back record; hand any custody token back to the caller so
+            // an owned IPC operation is interrupted cleanly before retirement.
+            unsafe { parked.take_object_operation() }
+        } else {
+            None
+        };
         zone.free_record(record.id);
-        return Ok(ZoneWaitEnding::TerminalRetired);
+        return Ok(ZoneWaitEnding::TerminalRetired { custody });
     }
     if parked.holds_custody() {
         return Ok(ZoneWaitEnding::Custody(parked));

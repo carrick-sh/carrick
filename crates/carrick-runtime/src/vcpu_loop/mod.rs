@@ -3811,6 +3811,11 @@ pub(crate) mod tests {
         pub(crate) frame_cow_fault: Option<FrameCowFault>,
         pub(crate) in_process_fork: bool,
         pub(crate) owner_fork_wait_once: Option<carrick_el1_abi::PortalOwnerWait>,
+        pub(crate) write_bytes_supply_once: Option<carrick_guest_mem::MemorySupplyRequest>,
+        pub(crate) supply_memory_outcomes: std::sync::Mutex<
+            std::collections::VecDeque<Result<bool, carrick_guest_mem::MemoryError>>,
+        >,
+        pub(crate) supply_memory_calls: std::sync::atomic::AtomicUsize,
     }
 
     pub(crate) type FrameCowFault =
@@ -3884,6 +3889,7 @@ pub(crate) mod tests {
             if self.prepare_dependency.is_some()
                 || self.copyout_owner_probe.is_some()
                 || self.copyout_prepare.is_some()
+                || self.write_bytes_supply_once.is_some()
             {
                 carrick_guest_mem::UserMemoryVenue::Owner
             } else {
@@ -3898,6 +3904,9 @@ pub(crate) mod tests {
             carrick_guest_mem::MemoryPrepareError,
         > {
             self.prepared_attempts += 1;
+            if let Some(request) = self.write_bytes_supply_once.take() {
+                return Err(carrick_guest_mem::MemoryPrepareError::Supply(request));
+            }
             if ranges.len() == 1 && self.uncontended_payload == Some(ranges[0].address().raw()) {
                 return Ok(Box::new(TestPreparedCopyout {
                     addresses: ranges.iter().map(|range| range.address().raw()).collect(),
@@ -3992,11 +4001,27 @@ pub(crate) mod tests {
             self.read_bytes_raw(address, length)
         }
 
+        fn supply_memory(
+            &self,
+            _request: carrick_guest_mem::MemorySupplyRequest,
+        ) -> Result<bool, carrick_guest_mem::MemoryError> {
+            self.supply_memory_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.supply_memory_outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(true))
+        }
+
         fn write_bytes_raw(
             &mut self,
             address: u64,
             bytes: &[u8],
         ) -> Result<(), carrick_guest_mem::MemoryError> {
+            if let Some(request) = self.write_bytes_supply_once.take() {
+                return Err(carrick_guest_mem::MemoryError::Supply(Box::new(request)));
+            }
             if let Some(probe) = self.copyout_owner_probe
                 && let Some(wait) = probe.wait_if_busy()
             {

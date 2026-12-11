@@ -23,6 +23,13 @@ impl<D, R> OwnerWait<D, R> {
         Self { dependency, resume }
     }
 
+    pub(super) fn map_resume<R2>(self, map: impl FnOnce(R) -> R2) -> OwnerWait<D, R2> {
+        OwnerWait {
+            dependency: self.dependency,
+            resume: map(self.resume),
+        }
+    }
+
     /// The cancellation query must read the process's fatal obligation, not
     /// attempt to reserve delivery for this particular waiter. Ordinary signals
     /// and stops are absent from that query's result type.
