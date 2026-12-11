@@ -10786,7 +10786,6 @@ fn abi_born_sibling_adopting(
     parent: &KernelContext,
     adopt: Option<BirthAdoptionScript>,
 ) -> KernelContext {
-    use carrick_el1_abi::Lifecycle;
     use carrick_kernel::kernel::thread_adoption::{
         ThreadBirthAdoptionFactory, ThreadBirthAdoptionReservation,
     };
