@@ -4916,6 +4916,304 @@ mod forward_execution_tests {
         );
     }
 
+    /// Production-entry witness (#3176 P0-1): "Busy once, then success" when
+    /// `verify_absent_file_source` meets a held reservation root (`Refusal::Busy`).
+    ///
+    /// Releasing the reservation root publishes `SpaceWaitCause::Reservations`
+    /// and never `Editor`. Both `prepare_native_backing_grant` (native-service
+    /// lane) and `service_anonymous_grant` (CPU-fault lane) must handle a busy
+    /// root without hanging on an unnotified `Editor` wait and without failing
+    /// `PortalGrantSlot::complete_pool_wait`.
+    #[test]
+    fn absent_file_source_root_busy_waits_on_reservations_then_succeeds() {
+        use carrick_core_abi::PortalWaitCause;
+        use carrick_core_abi::mm::reservation::{ReservationBackingReceipt, ReservationCompletion};
+        use carrick_core_abi::wait::PortalWaitEnrollment;
+        use carrick_el1::memory::reservations::{
+            Decision, NoRootWait, X86Cpl0Reservations, X86Cpl0RootReleaseVenue,
+        };
+        use carrick_el1_abi::{
+            HostBackingIdentity, PortalGrantSlot, PortalGrantWindow, PortalOperation,
+            ReservationMm, ReservationProtection, ReservationRange,
+        };
+        use carrick_sched_core::Waker;
+        use carrick_sched_core::spaces::notification::{
+            SpaceAccess, SpaceReleaseVenue, SpaceWaitCause,
+        };
+
+        let mut fx = ForwardVenueFixture::with_pod();
+        fx.custody.0.bind_grant_portal().unwrap();
+        let context = fx.root_binding.context();
+        let root = context.root;
+        let mm_key = context.mm.raw();
+        let mm = ReservationMm::new(mm_key.get()).unwrap();
+        let carrier_id = fx.custody.0._vm.identity().nonzero();
+        let fault_va = 0x2000_0000u64;
+        let range = ReservationRange::new(fault_va, fault_va + 4096).unwrap();
+
+        let (table, zone) = {
+            let ram = &fx.custody.0.ram;
+            let table = ram
+                .host_ptr(
+                    META_GPA + carrick_core_abi::X86_CPL0_RESERVATIONS_OFFSET,
+                    size_of::<X86Cpl0Reservations>(),
+                )
+                .unwrap()
+                .cast::<X86Cpl0Reservations>();
+            let zone = ram
+                .host_ptr(
+                    META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
+                    size_of::<X86Cpl0Zone>(),
+                )
+                .unwrap()
+                .cast::<X86Cpl0Zone>();
+            // SAFETY: retained, zeroed, aligned metadata window owned by `fx`.
+            unsafe { (&*table, &*zone) }
+        };
+        let index = zone
+            .spaces
+            .publish_closed(mm.raw(), root.address().raw(), 0)
+            .unwrap();
+        let layout = initial_reservation_layout(
+            carrick_guest_arch::UserVa::new(0x0040_0000),
+            carrick_guest_arch::UserVa::new(0x7000_0000),
+            InitialReservationLimits::UNLIMITED,
+        )
+        .unwrap();
+        table.publish(index.index(), mm, layout).unwrap();
+        let deliver = |_: &X86Cpl0Zone,
+                       _: Waker,
+                       _: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_sched_core::ParkedContextWords,
+        >| {};
+        let release = SpaceReleaseVenue {
+            zone,
+            waker: Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &deliver,
+            ),
+        };
+        let missing_id =
+            HostBackingIdentity::new(NonZeroU64::new(0x7000_0002).unwrap(), NonZeroU64::MIN, 0);
+        let original_incarnation = {
+            let mut model = X86Cpl0RootReleaseVenue::new(table, release)
+                .unwrap()
+                .lock(index.index(), mm, &NoRootWait)
+                .unwrap();
+            model.finish_import().unwrap();
+            let Decision::Work(request) = model
+                .mmap_private_file(
+                    carrick_core_abi::mm::reservation::Placement::NoReplace(fault_va),
+                    4096,
+                    ReservationProtection::READ_WRITE,
+                    missing_id,
+                    carrick_core_abi::FileMapSharing::Shared,
+                )
+                .unwrap()
+            else {
+                panic!("expected mmap transaction");
+            };
+            // SAFETY: VM-free test models completed descriptor placement.
+            let receipt = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    request,
+                    ReservationBackingReceipt {
+                        receipt: request.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            model.complete(receipt).unwrap();
+            let inc = model.node(fault_va).unwrap().1;
+            let Decision::Work(unmap_req) = model.munmap(range).unwrap() else {
+                panic!("expected munmap transaction");
+            };
+            // SAFETY: VM-free test models completed descriptor retirement.
+            let unmap_receipt = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    unmap_req,
+                    ReservationBackingReceipt {
+                        receipt: unmap_req.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            model.complete(unmap_receipt).unwrap();
+            assert!(model.node(fault_va).is_none());
+            inc
+        };
+        SpaceAccess::notified(release).open(index);
+
+        let mut image = context_with_root(1, root).hardware_image();
+        image.gprs[carrick_x86::X86Reg::Rdi as usize] = fault_va;
+        let mut io = TestIo {
+            arm: carrick_hal::ArmCell::new(),
+            image,
+        };
+        let lease = StoppedCpuLease {
+            cpu: carrick_guest_arch::CpuId::new(0),
+            io: &mut io,
+        };
+        let execution = fx.custody.0.physical_execution(&lease).unwrap();
+        let window = PortalGrantWindow {
+            operation: PortalOperation {
+                carrier: carrier_id,
+                mm,
+                incarnation: context.generation.raw(),
+                sequence: NonZeroU64::MIN,
+            },
+            mapping_incarnation: original_incarnation,
+            range,
+            protection: ReservationProtection::READ_WRITE,
+            fault_page: fault_va,
+            host_backing: Some(missing_id),
+            fork_sequence: None,
+        };
+        let notifications = zone
+            .space_entry(mm_key)
+            .unwrap()
+            .notifications(context.generation.raw())
+            .unwrap();
+
+        // Part A: `prepare_native_backing_grant` while the reservation root is
+        // held (and no editor is held or released).
+        let editor_rev_before = notifications.observe(SpaceWaitCause::Editor).revision();
+        let res_rev_before = notifications
+            .observe(SpaceWaitCause::Reservations)
+            .revision();
+        let held_root = X86Cpl0RootReleaseVenue::new(table, release)
+            .unwrap()
+            .lock(index.index(), mm, &NoRootWait)
+            .unwrap();
+        let reply = PortalGrantSlot::new();
+        let supply = fx
+            .custody
+            .0
+            .file_supply_for_window(execution, window)
+            .unwrap()
+            .unwrap()
+            .read()
+            .unwrap();
+        let wait = fx
+            .custody
+            .0
+            .prepare_native_backing_grant(execution, window, false, Some(supply), &reply)
+            .unwrap()
+            .err()
+            .expect("busy reservation root must return a wait, not succeed");
+        let enrollment = PortalWaitEnrollment::for_owner(zone, wait.handle(), wait)
+            .expect("returned wait must authenticate against live MM space");
+        assert!(
+            notifications.still_at(enrollment.key(), enrollment.observed_snapshot().observed()),
+            "enrolled queue must remain unchanged while reservation root is still held"
+        );
+
+        // Release ONLY the reservation root — no editor release to rescue the waiter.
+        drop(held_root);
+        assert_eq!(
+            notifications.observe(SpaceWaitCause::Editor).revision(),
+            editor_rev_before,
+            "releasing the reservation root must not publish Editor"
+        );
+        assert!(
+            !notifications.still_at(enrollment.key(), enrollment.observed_snapshot().observed()),
+            "releasing the held reservation root (with no editor release) must wake the returned wait (got cause {:?})",
+            wait.cause()
+        );
+        assert_eq!(wait.cause(), PortalWaitCause::Reservations);
+        assert_eq!(wait.revision(), res_rev_before);
+        assert!(
+            notifications
+                .observe(SpaceWaitCause::Reservations)
+                .revision()
+                > res_rev_before,
+            "Reservations::drop must advance the Reservations queue revision"
+        );
+
+        // Retry after root release: succeeds with `Raced` ("Busy once, then success").
+        let supply = fx
+            .custody
+            .0
+            .file_supply_for_window(execution, window)
+            .unwrap()
+            .unwrap()
+            .read()
+            .unwrap();
+        let outcome = fx
+            .custody
+            .0
+            .prepare_native_backing_grant(execution, window, false, Some(supply), &reply)
+            .unwrap();
+        assert!(
+            matches!(outcome, Ok(anonymous_owner::BackingPreparation::Raced)),
+            "retry after root release must succeed with Raced"
+        );
+
+        // Part B: CPU-fault lane (`service_anonymous_grant`) while the
+        // reservation root is held must cancel the selection cleanly (never
+        // fail `complete_pool_wait`) and succeed on retry once released.
+        let grant_slot =
+            fx.custody.0.grant_portal().unwrap().grant(0).unwrap() as *const PortalGrantSlot;
+        // SAFETY: retained initialized grant portal owned by `fx`.
+        let grant_slot = unsafe { &*grant_slot };
+        assert!(grant_slot.publish_fault_selection(1, window));
+        let held_root = X86Cpl0RootReleaseVenue::new(table, release)
+            .unwrap()
+            .lock(index.index(), mm, &NoRootWait)
+            .unwrap();
+        let supply = fx
+            .custody
+            .0
+            .file_supply_for_window(execution, window)
+            .unwrap()
+            .unwrap()
+            .read()
+            .unwrap();
+        fx.custody
+            .0
+            .service_anonymous_grant(&lease, Some(supply))
+            .expect(
+                "CPU-fault lane must handle Reservations wait without failing complete_pool_wait",
+            );
+        assert!(
+            grant_slot
+                .pending_fault_selection(mm.raw(), fault_va)
+                .is_none(),
+            "busy root on CPU-fault lane must cancel the pending fault selection"
+        );
+        assert!(
+            grant_slot.take_pool_wait(mm.raw(), fault_va).is_none(),
+            "busy root on CPU-fault lane must not publish a ReservationPool wait"
+        );
+        drop(held_root);
+
+        // Retry on CPU-fault lane after root release: succeeds with Raced.
+        assert!(grant_slot.publish_fault_selection(2, window));
+        let supply = fx
+            .custody
+            .0
+            .file_supply_for_window(execution, window)
+            .unwrap()
+            .unwrap()
+            .read()
+            .unwrap();
+        fx.custody
+            .0
+            .service_anonymous_grant(&lease, Some(supply))
+            .expect("CPU-fault lane retry after root release must succeed");
+        assert!(
+            grant_slot
+                .pending_fault_selection(mm.raw(), fault_va)
+                .is_none(),
+            "raced absent-source retry on CPU-fault lane must cancel the selection"
+        );
+    }
+
     /// Production-entry witness (#3424): `service_native_notice` must fail
     /// the host run with `FaultSupplyUnselected` when a translation fault
     /// arrives without a selected supply request, while a policy-declined
