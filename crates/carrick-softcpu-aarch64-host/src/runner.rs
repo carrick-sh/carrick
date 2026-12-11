@@ -905,7 +905,7 @@ pub fn soft_stall_census() -> String {
             zone.installed_space(SOFT_ZONE_SLOT),
             carrick_el1_abi::peek_pending_host_work(SOFT_ZONE_SLOT),
         );
-        let records: Vec<_> = (1u32..=4)
+        let records: Vec<_> = (1u32..=8)
             .filter_map(carrick_el1_abi::RecordId::from_raw)
             .map(|id| {
                 let rec = zone.record(id);
@@ -941,7 +941,7 @@ pub fn soft_stall_census() -> String {
             .collect();
         let _ = writeln!(
             census,
-            "records 1..=4 (id, claim, tid, serial, custody, ctx): {records:?}"
+            "records 1..=8 (id, claim, tid, serial, custody, ctx): {records:?}"
         );
         let c = &zone.counters;
         let claims: Vec<u64> = c.host_claims.iter().map(|n| n.load(Relaxed)).collect();

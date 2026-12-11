@@ -847,6 +847,8 @@ pub(crate) struct SoftA64ExitService {
     capabilities: CarrierCapabilities,
     report: Arc<Mutex<SoftRunTally>>,
     external_signals: HostSignalIngressProducer,
+    native_terminal_wakes:
+        parking_lot::Mutex<Option<carrick_kernel::kernel::objects::ThreadLifecycleLease>>,
 }
 
 impl SoftA64ExitService {
@@ -1247,11 +1249,8 @@ impl SoftA64ExitService {
         use carrick_el1_abi::Lifecycle as _;
 
         let context = binding.fresh_context()?;
-        let siblings = !context
-            .thread()
-            .control_lease()
-            .lifecycle()
-            .live_is_sole_uncontested();
+        let lifecycle = context.thread().control_lease().lifecycle();
+        let siblings = !lifecycle.live_is_sole_uncontested() || lifecycle.exit_wait().is_some();
         if requeued && matches!(next, Ok(Some(_))) {
             lane.seat_mut()
                 .engine_mut()?
@@ -1793,6 +1792,7 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             capabilities: *capabilities,
             report: Arc::clone(report),
             external_signals: HostSignalIngressProducer::new(),
+            native_terminal_wakes: parking_lot::Mutex::new(None),
         }
     }
 
@@ -1854,6 +1854,35 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             .blocked_continuation()
             .and_then(|continuation| continuation.zone_wait())
             .map(|wait| wait.record);
+        let context = binding.fresh_context()?;
+        if context
+            .thread()
+            .control_slot()
+            .terminal_requested(&context.lifecycle_page())
+        {
+            // A sibling woken out of a host continuation or zone wait by
+            // `exit_group` Closing (`terminal_requested`) must retire here
+            // rather than re-dispatching a blocking syscall or refusing a
+            // `Handback::Cancelled` zone record.
+            let _ = super::resume_blocked_lease(submission, &context)?;
+            if let Some(record) = zone_wait
+                && let Some(zone) = carrick_kernel::el1_zone::zone()
+                && let Some(parked) = zone.live(record)
+            {
+                if parked.holds_custody() {
+                    // SAFETY: host owns this handed-back record.
+                    let _ = unsafe { parked.take_object_operation() };
+                }
+                zone.free_record(record.id);
+            }
+            let _ = binding.retained().take();
+            return Self::settle_thread_exit(
+                lane,
+                binding,
+                &context,
+                GuestExitStatus::from_linux_code(0),
+            );
+        }
         if let Some(record) = zone_wait {
             let exit = self.resume_zone_wait(lane, binding, record, submission)?;
             return self.before_next_entry(lane, binding, exit);
@@ -1907,6 +1936,17 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
         _exited: usize,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<LoadedStop, TrapError> {
+        // Mirror HVF (`binding.rs`): whenever EL1's `exit_group` has published
+        // `page.exit_wait()`, wake every host-blocked sibling with
+        // `terminal_requested` so it can run and publish its retirement receipt
+        // regardless of whether this stop is Parked, Requeued, Switched, or Root.
+        let closing_context = binding.fresh_context()?;
+        super::super::super::wake_native_terminal_members(
+            &closing_context,
+            submission.scheduler,
+            &self.native_terminal_wakes,
+        )
+        .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
         match stopped.exit {
             SoftZoneExit::Parked { own } => {
                 return self.service_parked(
