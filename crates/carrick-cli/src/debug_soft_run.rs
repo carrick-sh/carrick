@@ -39,6 +39,8 @@ pub(crate) struct SoftRunOptions<'a> {
     pub(crate) max_syscalls: usize,
     /// Write the run's summary here as JSON.
     pub(crate) summary_out: Option<&'a Path>,
+    /// Write a stall report here if the run is still going after 10 s.
+    pub(crate) stall_report: Option<&'a Path>,
     pub(crate) argv: &'a [String],
 }
 
@@ -194,7 +196,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         executor_entries: 0,
         soft_cpu: None,
     };
-    let status = match run_root(&config) {
+    let status = match run_root(&config, options.stall_report) {
         Ok((run, executor_entries)) => {
             use std::io::Write as _;
             std::io::stdout().write_all(&run.stdout)?;
@@ -243,6 +245,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
 #[cfg(target_arch = "aarch64")]
 fn run_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+    stall_report: Option<&Path>,
 ) -> Result<
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,
@@ -250,13 +253,14 @@ fn run_root(
     ),
     String,
 > {
-    carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(config)
+    carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(config, stall_report)
 }
 
 /// Anywhere else the soft CPU's block runner refuses the host.
 #[cfg(not(target_arch = "aarch64"))]
 fn run_root(
     _config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+    _stall_report: Option<&Path>,
 ) -> Result<
     (
         carrick_softcpu_aarch64_host::SoftProcessRun<carrick_softcpu_aarch64_host::HostBlockRunner>,

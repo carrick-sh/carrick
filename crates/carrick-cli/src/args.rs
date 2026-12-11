@@ -1134,6 +1134,10 @@ pub(crate) enum DebugCommand {
         /// Also write the run's summary as JSON here.
         #[arg(long)]
         summary_out: Option<PathBuf>,
+        /// Diagnostics: if the run is still going after 10 s, write where
+        /// its scheduler, zone and threads stand here, and keep going.
+        #[arg(long)]
+        stall_report: Option<PathBuf>,
         /// The guest command and its arguments.
         #[arg(last = true, required = true)]
         argv: Vec<String>,

@@ -38,6 +38,42 @@ pub(crate) fn zone_wait_return(
     }
 }
 
+/// What a resumed zone wait finds in its record.
+pub(crate) enum ZoneWaitEnding<'a> {
+    /// An object operation or a native service park is in custody with the
+    /// thread: its owner settles it, and a wake value decides nothing.
+    Custody(&'a carrick_el1_abi::ZoneRecord),
+    /// A finished plain wait: the value its call returns
+    /// ([`zone_wait_return`]) and how the record resumes.
+    Finished {
+        value: Option<i64>,
+        disposition: carrick_sched_core::object_wait::ResumeDisposition,
+    },
+}
+
+/// Read the record of a zone wait whose thread holds a CPU again: the one
+/// place an ARM carrier's resume looks at it (the HVF job and the soft A64
+/// seat). A record that is gone, or that is not a finished wait, is
+/// refused with what it held.
+pub(crate) fn zone_wait_ending(
+    zone: &carrick_el1_abi::ZoneTables,
+    record: carrick_el1_abi::RecordRef,
+) -> Result<ZoneWaitEnding<'_>, String> {
+    let parked = zone
+        .live(record)
+        .ok_or_else(|| format!("zone resume: record {record:?} is gone"))?;
+    if parked.holds_custody() {
+        return Ok(ZoneWaitEnding::Custody(parked));
+    }
+    let value = zone_wait_return(parked.handback(), parked.result()).map_err(|handback| {
+        format!("zone resume of record {record:?} with handback {handback:?}")
+    })?;
+    Ok(ZoneWaitEnding::Finished {
+        value,
+        disposition: parked.resume_disposition(),
+    })
+}
+
 /// One ARM task's load identity. Its fields are private: a lease-bound
 /// identity exists only through [`Self::with_stage1_mm`] or
 /// [`Self::exec_replacement`], which both check the lease's ASID generation.
