@@ -4101,6 +4101,110 @@ fn a_helper_push_into_a_chained_code_page_cuts_the_chain_before_the_written_bloc
     );
 }
 
+/// An inline `CALL rel32` whose return-address push lands on an active,
+/// chained code page must publish the code write and cut the chain before
+/// entering the callee (#3863). `A` and `B` form a hot chained loop. Every
+/// iteration `A` loads `RSP` from a table and runs `CALL B`: a scratch stack
+/// slot on every iteration except `PATCH_AT`, where `RSP` points past `B`'s
+/// `MOV RBX, imm64` immediate so the pushed return address overwrites it.
+/// Because `A` is already linked to `B`, following the stale chain link would
+/// keep loading the old immediate.
+#[test]
+fn a_direct_call_push_into_a_chained_code_page_cuts_the_chain_before_the_written_block() {
+    const LOOP_VA: u64 = 0xffff_8000_0005_0000;
+    const PATCHED_VA: u64 = LOOP_VA + 0x1000;
+    const TABLE_VA: u64 = LOOP_VA + 0x3000;
+    const OLD: u64 = 0x1122_3344_5566_7788;
+    const PATCH_AT: u64 = 100;
+    const ITERATIONS: u64 = 200;
+    #[rustfmt::skip]
+    let mut stable = vec![
+        // A:
+        0x49, 0xff, 0xc1,       // inc r9
+        0x49, 0x89, 0xe2,       // mov r10, rsp
+        0x4b, 0x8b, 0x24, 0xcc, // mov rsp, [r12 + r9*8]
+        0xe8,                   // call B
+    ];
+    let after_call = stable.len() as u64 + 4;
+    let return_va = LOOP_VA + after_call;
+    stable.extend_from_slice(&(PATCHED_VA.wrapping_sub(return_va) as u32).to_le_bytes());
+    assert_eq!(after_call, 15);
+
+    let mut patched = vec![0x48, 0xbb]; // B: mov rbx, OLD
+    patched.extend_from_slice(&OLD.to_le_bytes());
+    #[rustfmt::skip]
+    patched.extend_from_slice(&[
+        0x4c, 0x89, 0xd4,                         // mov rsp, r10
+        0x48, 0x01, 0xda,                         // add rdx, rbx
+        0x49, 0x81, 0xf9, 0xc8, 0x00, 0x00, 0x00, // cmp r9, ITERATIONS
+        0x0f, 0x85,                               // jne A
+    ]);
+    let after_jne = patched.len() as u64 + 4;
+    patched.extend_from_slice(&(LOOP_VA.wrapping_sub(PATCHED_VA + after_jne) as u32).to_le_bytes());
+    patched.extend_from_slice(&[0xe6, 0x80]); // out 0x80, al
+
+    let (mut machine, _, _) = setup_apic_machine(0, &SPIN);
+    let frame = machine.mem_mut().map_page(LOOP_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(frame.raw(), &stable);
+    let code_rw = Perms {
+        writable: true,
+        executable: true,
+        user: false,
+    };
+    let patched_frame = machine.mem_mut().map_page(PATCHED_VA, code_rw);
+    machine.mem_mut().write_gpa(patched_frame.raw(), &patched);
+    let table = machine.mem_mut().map_page(TABLE_VA, Perms::KERNEL_RW);
+    let entries: Vec<u8> = (0..=ITERATIONS)
+        .flat_map(|i| {
+            if i == PATCH_AT {
+                PATCHED_VA + 10
+            } else {
+                STACK_VA + 0x400
+            }
+            .to_le_bytes()
+        })
+        .collect();
+    machine.mem_mut().write_gpa(table.raw(), &entries);
+    let ctx = machine.context_mut();
+    ctx.rip = LOOP_VA;
+    ctx.gpr[reg::RDX] = 0;
+    ctx.gpr[reg::R9] = 0;
+    ctx.gpr[reg::R12] = TABLE_VA;
+    let mut blocks = 0;
+    loop {
+        let launch = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        blocks += launch.blocks;
+        match launch.exit {
+            None => assert!(blocks < 10_000, "the loop never left"),
+            Some(SoftMachineExit::IoOut { port: 0x80, .. }) => break,
+            Some(other) => panic!("unexpected exit {other:?}"),
+        }
+    }
+    assert_eq!(
+        machine.mem_mut().read_bytes(patched_frame.raw() + 2, 8),
+        return_va.to_le_bytes(),
+        "inline CALL push did not reach B"
+    );
+    assert_eq!(machine.context().gpr[reg::R9], ITERATIONS);
+    assert_eq!(machine.cpu().cflow_resolution_count(), 0);
+    let want_rdx = (PATCH_AT - 1)
+        .wrapping_mul(OLD)
+        .wrapping_add((ITERATIONS - PATCH_AT + 1).wrapping_mul(return_va));
+    assert_eq!(
+        machine.context().gpr[reg::RDX],
+        want_rdx,
+        "the inline CALL push did not cut the chain before B's stale translation"
+    );
+    assert!(
+        machine.cpu().chained_block_count() + 32 >= blocks,
+        "{} chained of {blocks}",
+        machine.cpu().chained_block_count()
+    );
+}
+
 /// CPUID-view replacement invalidates both cached blocks and the chain state
 /// that names their owned link slots. `A` leaves through a slot, then the
 /// view change drops `A`. Translating `B` may reuse that slot for `B -> C`;

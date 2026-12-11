@@ -6364,14 +6364,16 @@ fn working_set_of_4096_blocks_stays_resident_across_passes() {
 
 /// The code-arena cost contract (#3710): publishing a translated block edits
 /// no host mapping. Blocks go into large shared regions, so the mapping
-/// calls a run makes are bounded by a constant at 1,024, 4,096 and 40,000
-/// blocks (the last is past the block budget, so 23,616 evictions release
-/// their code too). One mapping per block made 1 `mmap`, 1 `mprotect` and
-/// 1 `munmap` for each.
+/// calls a run makes are bounded by a constant at 1,024, 4,096 and 1.5x the
+/// block budget (98,304 blocks under `X86_RESIDENCY`, so 32,768 evictions
+/// release their code too). One mapping per block made 1 `mmap`, 1 `mprotect`
+/// and 1 `munmap` for each.
 #[test]
 fn translating_blocks_makes_no_mapping_call_per_block() {
+    let resident = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
+    let over_budget = resident * 3 / 2;
     let mut census = Vec::new();
-    for blocks in [1024usize, 4096, 40_000] {
+    for blocks in [1024usize, 4096, over_budget] {
         let (mut cpu, mut mem, _) = setup_working_set(blocks);
         // The first block pays for the process's gateway and the first region.
         cpu.step_block(&mut mem).unwrap();
@@ -6384,10 +6386,10 @@ fn translating_blocks_makes_no_mapping_call_per_block() {
         }
         assert_eq!(cpu.translation_count(), blocks as u64);
         let evictions = cpu.code_residency().evictions;
-        assert_eq!(
-            evictions,
-            blocks.saturating_sub(carrick_softcpu_x86::X86_RESIDENCY.blocks.get()) as u64
-        );
+        assert_eq!(evictions, blocks.saturating_sub(resident) as u64);
+        if blocks == over_budget {
+            assert!(evictions > 0, "the top scale point must exercise eviction");
+        }
         census.push((blocks, carrick_host_jit::mapping_calls().since(before)));
     }
     assert!(
@@ -6452,11 +6454,11 @@ fn translated_code_is_never_mapped_writable() {
     assert_eq!(cpu.code_residency().evictions, 4096);
 }
 
-/// Eviction returns arena memory (#3710). 40,000 one-shot blocks through the
-/// 16,384-block budget: every evicted block's slot goes back, so the arena
+/// Eviction returns arena memory (#3710). 1.5x the resident block budget of
+/// one-shot blocks: every evicted block's slot goes back, so the arena
 /// holds exactly the resident blocks, `CodeBytes` counts exactly their
 /// slots, and what is mapped never passes the resident bytes by more than
-/// one region. A second 40,000-block pass reuses the freed slots: it maps
+/// one region. A second pass of the same size reuses the freed slots: it maps
 /// no further region.
 #[test]
 fn eviction_returns_code_arena_memory() {
@@ -6653,11 +6655,13 @@ fn a_link_into_an_evicted_block_never_runs_the_slot_s_new_code() {
     assert_eq!(arena.live_blocks, cpu.code_residency().blocks);
 }
 
-/// A 16-block hot loop interleaved with cold one-shot blocks well past any
-/// resident budget: the cold scan may evict only cold code.
+/// A 16-block hot loop interleaved with cold one-shot blocks well past the
+/// resident budget (4x `X86_RESIDENCY`): the cold scan may evict only cold code.
 #[test]
 fn hot_loop_survives_a_cold_scan() {
-    let (hot, chunk, chunks) = (16usize, 64usize, 1024usize);
+    let resident = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
+    let (hot, chunk, chunks) = (16usize, 64usize, resident / 16);
+    assert!(chunk * chunks >= 4 * resident);
     let (code_va, stack_va) = (0x0040_0000u64, 0x0080_0000u64);
     // Hot loop: `jmp short $+2` x 15, `jmp rax`. Cold chunk: x 63, `jmp rbx`.
     let mut code: Vec<u8> = Vec::new();
@@ -6706,6 +6710,11 @@ fn hot_loop_survives_a_cold_scan() {
     assert_eq!(
         cpu.translation_count(),
         after_first_loop + (chunk * chunks) as u64
+    );
+    assert_eq!(
+        cpu.code_residency().evictions,
+        (hot + chunk * chunks - resident) as u64,
+        "the cold scan must evict past the full resident budget"
     );
 }
 
