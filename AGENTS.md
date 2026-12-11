@@ -189,6 +189,15 @@ never copy them. Deliberate load needs `CARRICK_ALLOW_LOAD=1`; bound every
 - **Only P0s block:** a wrong guest-visible result, crash or hang, data loss,
   security hole, broken invariant, or no witness for the PR's own claim. P1s
   and P2s become linked `follow-up` issues; a P1 blocks only on evidence.
+- **Weakening a gate to pass is a P0** (owner, 2026-12-11): shrinking or
+  `cfg`-skipping a test, loosening a check or invariant, raising a budget,
+  or renaming to dodge a debt count. Change the code, not the gate; a
+  deliberate budget change is recorded in its contract with the reason.
+  Reviewers diff every test, contract and ceiling the PR touches.
+- **Mechanism fixes start from a written design.** A fix to an ordering,
+  lifecycle or ownership mechanism puts its state machine (states,
+  transitions, one owner per transition) in the PR body before code.
+  Two failed review rounds on one mechanism mean a redesign, not a patch.
 - **Follow-ups are bounded.** A review nit idle 14 days is closed with a
   note; a real defect (leak, wrong semantics, hang, pathological cost)
   becomes tracked work.
