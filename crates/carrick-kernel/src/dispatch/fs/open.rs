@@ -1641,10 +1641,12 @@ impl<'a> FsView<'a> {
             OpenSink::Task {
                 context, registry, ..
             } => (*context, *registry),
-            // A non-task mount sees only the caller's credentials and the
-            // run's reported guest ISA.
+            // A non-task mount sees only the caller's credentials, the run's
+            // reported guest ISA, and the serving carrier's CPU topology.
             OpenSink::Native(_) => {
+                let guest_cpus = Some(self.kernel_binding.read().kernel().guest_cpus());
                 let ctx = carrick_vfs::OpenContext {
+                    guest_cpus,
                     guest_arch,
                     ruid: creds.ruid,
                     euid: creds.euid,

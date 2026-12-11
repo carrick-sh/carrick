@@ -2585,7 +2585,7 @@ impl Vfs for ProcVfs {
 
     /// True when `path` depends on the caller's task, PID/UTS/net/IPC
     /// namespace, or per-process view; false when `ProcVfs::open` renders it
-    /// from kernel-wide state alone (plus `ctx.guest_arch`).
+    /// from kernel-wide state alone (plus `ctx.guest_arch` and `ctx.guest_cpus`).
     ///
     /// `OpenSink::Native` consults this so every kernel-wide `/proc` node
     /// opens and reads identically to a host task without a per-name
@@ -2597,9 +2597,10 @@ impl Vfs for ProcVfs {
             return true;
         };
         let head = rest.split('/').next().unwrap_or("");
-        // Per-task aliases and numeric `/proc/<pid>` subtrees.
-        if matches!(head, "self" | "thread-self" | "curproc" | "this")
-            || (!head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()))
+        // Trailing-slash `/proc/`, per-task aliases, and numeric `/proc/<pid>` subtrees.
+        if head.is_empty()
+            || matches!(head, "self" | "thread-self" | "curproc" | "this")
+            || head.bytes().all(|b| b.is_ascii_digit())
         {
             return true;
         }
