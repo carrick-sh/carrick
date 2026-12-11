@@ -1219,12 +1219,11 @@ impl BorrowedExecDrain {
 
 impl Drop for BorrowedExecDrain {
     fn drop(&mut self) {
-        if !self.disarmed && !std::thread::panicking() {
-            panic!(
-                "borrowed exec settlement quarantined mm {} without running its owed quarantine drain",
-                self.quarantined.raw()
-            );
-        }
+        assert!(
+            self.disarmed || std::thread::panicking(),
+            "borrowed exec settlement quarantined mm {} without running its owed quarantine drain",
+            self.quarantined.raw()
+        );
     }
 }
 
