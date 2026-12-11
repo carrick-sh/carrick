@@ -40,7 +40,7 @@ use carrick_softcpu_aarch64::dispatch::{
     run_controlled,
 };
 use carrick_softcpu_aarch64::handler::{
-    CodeGeneration, Event, ExclusiveMonitor, GuestMemory, InlineRam, MemoryFault,
+    CodeGeneration, Event, ExclusiveMonitor, GuestMemory, MemoryFault,
 };
 use carrick_softcpu_aarch64::state::{
     CpuState, ExceptionLevel, InterruptMasks, ProgramCounter, RegisterValue, SavedPstate, Sctlr,
@@ -128,10 +128,6 @@ impl GuestMemory for Pages {
 
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
         self.memory.write(address, bytes)
-    }
-
-    fn inline_ram(&mut self, read: Option<FrameGpa>, write: Option<FrameGpa>) -> InlineRam<'_> {
-        self.memory.inline_ram(read, write)
     }
 
     fn inline_ram_slots(

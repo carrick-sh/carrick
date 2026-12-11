@@ -63,7 +63,7 @@ use carrick_softcpu_aarch64::dispatch::{
 };
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
-    CodeGeneration, Event, ExclusiveMonitor, GuestMemory as SoftGuestMemory, InlineRam, MemoryFault,
+    CodeGeneration, Event, ExclusiveMonitor, GuestMemory as SoftGuestMemory, MemoryFault,
 };
 use carrick_softcpu_aarch64::state::{
     CounterSource, CpuState, ProgramCounter, Pstate, RegisterValue, SavedPstate, Sctlr,
@@ -1818,76 +1818,6 @@ impl SoftGuestMemory for SoftStage2 {
             at += chunk_len as u64;
         }
         Ok(())
-    }
-
-    fn inline_ram(&mut self, read: Option<FrameGpa>, write: Option<FrameGpa>) -> InlineRam<'_> {
-        if self.extents.is_terminal() {
-            return InlineRam::None;
-        }
-        let read_ptr = read.and_then(|frame| {
-            if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
-                return None;
-            }
-            let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
-            if !self.perms_for_frame(win, frame.raw()).read {
-                return None;
-            }
-            let off = usize::try_from(frame.raw() - win.start).ok()?;
-            // SAFETY: `window_for_range` verified a full 4 KiB page inside `win`.
-            Some((frame, unsafe {
-                win.host.as_ptr().add(off).cast::<[u8; PAGE_BYTES_USIZE]>()
-            }))
-        });
-        let write_ptr = write.and_then(|frame| {
-            if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
-                return None;
-            }
-            let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
-            if !self.perms_for_frame(win, frame.raw()).write {
-                return None;
-            }
-            let page = self.extents.authenticate_frame(frame, OWNER)?;
-            if self.extents.is_code_page(page) {
-                return None;
-            }
-            let off = usize::try_from(frame.raw() - win.start).ok()?;
-            // SAFETY: `window_for_range` verified a full 4 KiB non-code page inside `win`.
-            Some((frame, unsafe {
-                win.host.as_ptr().add(off).cast::<[u8; PAGE_BYTES_USIZE]>()
-            }))
-        });
-        match (read_ptr, write_ptr) {
-            (Some((rf, _)), Some((wf, wp))) if rf == wf => {
-                // SAFETY: `&mut self` holds exclusive access to `SoftStage2` for the
-                // block launch, and `rf == wf` creates one unique mutable reference.
-                InlineRam::Shared(unsafe { &mut *wp })
-            }
-            (Some((rf, rp)), Some((wf, wp))) if rf != wf => {
-                // SAFETY: `rf != wf` are distinct 4 KiB GPA frames in non-overlapping
-                // stage-2 windows, so `&*rp` and `&mut *wp` never alias.
-                unsafe {
-                    InlineRam::Separate {
-                        read: Some(&*rp),
-                        write: Some(&mut *wp),
-                    }
-                }
-            }
-            (None, Some((_, wp))) => {
-                // SAFETY: `&mut self` holds exclusive access to `SoftStage2`.
-                InlineRam::Separate {
-                    read: None,
-                    write: Some(unsafe { &mut *wp }),
-                }
-            }
-            (Some((_, rp)), None) => {
-                // SAFETY: `&mut self` holds exclusive access to `SoftStage2`.
-                InlineRam::Separate {
-                    read: Some(unsafe { &*rp }),
-                    write: None,
-                }
-            }
-            _ => InlineRam::None,
-        }
     }
 
     fn inline_ram_slots(
