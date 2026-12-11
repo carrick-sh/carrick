@@ -649,6 +649,13 @@
       "ceiling": 979,
       "reason": "#3799: the x86 CPL0 service implements the neutral vfork loan interface (NativeProcessService::{lend_vfork_lifecycle, return_vfork_lifecycle} and the typed NativeExecPredecessor in finish_exec_successor). The lend, return and record initialisation are the shared carrick-el1-linux fork_loan helpers; what the x86 crate adds is its fork-stock port crossing, its refusal census row and the borrowed arm of exec_successor::finish (ISA mechanics), which name the neutral types. It retires when the x86 service moves behind the #3592 lifecycle interface under the #3734 ratchets.",
       "issue": 3734
+    },
+    {
+      "family": "backend_item",
+      "crate_name": "carrick-el1",
+      "ceiling": 44,
+      "reason": "#3799: X86_COPY_WINDOW_LOCK and with_x86_copy_window_lock in carrick-el1::cow serialize concurrent x86 COW_COPY_WINDOW_BASE users (X86CowMmu::with_copy_aliases and carrick_x86_carrier::exec_build::CopyWindow::map) on a vfork-shared MM. Retires when x86 exec_build moves to a per-slot copy-window lease or predecessor editor custody (#3896).",
+      "issue": 3896
     }
   ]
 }
