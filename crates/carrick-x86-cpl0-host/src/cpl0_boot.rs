@@ -4681,6 +4681,241 @@ mod forward_execution_tests {
         }
     }
 
+    /// #3176: a file fault whose source was retired from host-backing custody
+    /// between ring selection (editor drop) and `file_supply_for_window` is
+    /// verified against the live reservation root under the MM's settled editor
+    /// pause:
+    /// - if the exact reservation node (`mapping_incarnation`) is still live
+    ///   (missing live source or forged identity), `prepare_native_backing_grant`
+    ///   fails closed with `"file fault source identity"`;
+    /// - if the node was unmapped or replaced with a new incarnation by a
+    ///   sibling, `prepare_native_backing_grant` answers `Raced`.
+    #[test]
+    fn absent_file_source_races_only_when_reservation_moved_and_fails_when_still_live() {
+        use carrick_core_abi::mm::reservation::{
+            ReservationBackingReceipt, ReservationCompletion, ReservationNodeFlags,
+        };
+        use carrick_el1::memory::reservations::{
+            Decision, NoRootWait, X86Cpl0Reservations, X86Cpl0RootReleaseVenue,
+        };
+        use carrick_el1_abi::{
+            HostBackingIdentity, PortalGrantSlot, PortalGrantWindow, PortalOperation,
+            ReservationMm, ReservationProtection, ReservationRange,
+        };
+        use carrick_sched_core::Waker;
+        use carrick_sched_core::spaces::notification::{SpaceAccess, SpaceReleaseVenue};
+
+        let mut fx = ForwardVenueFixture::with_pod();
+        fx.custody.0.bind_grant_portal().unwrap();
+        let context = fx.root_binding.context();
+        let root = context.root;
+        let mm_key = context.mm.raw();
+        let mm = ReservationMm::new(mm_key.get()).unwrap();
+        let carrier_id = fx.custody.0._vm.identity().nonzero();
+        let fault_va = 0x2000_0000u64;
+        let range = ReservationRange::new(fault_va, fault_va + 4096).unwrap();
+
+        let (table, zone) = {
+            let ram = &fx.custody.0.ram;
+            let table = ram
+                .host_ptr(
+                    META_GPA + carrick_core_abi::X86_CPL0_RESERVATIONS_OFFSET,
+                    size_of::<X86Cpl0Reservations>(),
+                )
+                .unwrap()
+                .cast::<X86Cpl0Reservations>();
+            let zone = ram
+                .host_ptr(
+                    META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
+                    size_of::<X86Cpl0Zone>(),
+                )
+                .unwrap()
+                .cast::<X86Cpl0Zone>();
+            // SAFETY: retained, zeroed, aligned metadata window owned by `fx`.
+            unsafe { (&*table, &*zone) }
+        };
+        let index = zone
+            .spaces
+            .publish_closed(mm.raw(), root.address().raw(), 0)
+            .unwrap();
+        let layout = initial_reservation_layout(
+            carrick_guest_arch::UserVa::new(0x0040_0000),
+            carrick_guest_arch::UserVa::new(0x7000_0000),
+            InitialReservationLimits::UNLIMITED,
+        )
+        .unwrap();
+        table.publish(index.index(), mm, layout).unwrap();
+        let deliver = |_: &X86Cpl0Zone,
+                       _: Waker,
+                       _: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_sched_core::ParkedContextWords,
+        >| {};
+        let release = SpaceReleaseVenue {
+            zone,
+            waker: Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &deliver,
+            ),
+        };
+        let missing_id =
+            HostBackingIdentity::new(NonZeroU64::new(0x7000_0001).unwrap(), NonZeroU64::MIN, 0);
+        let original_incarnation = {
+            let mut model = X86Cpl0RootReleaseVenue::new(table, release)
+                .unwrap()
+                .lock(index.index(), mm, &NoRootWait)
+                .unwrap();
+            model.finish_import().unwrap();
+            let Decision::Work(request) = model
+                .mmap_private_file(
+                    carrick_core_abi::mm::reservation::Placement::NoReplace(fault_va),
+                    4096,
+                    ReservationProtection::READ_WRITE,
+                    missing_id,
+                    carrick_core_abi::FileMapSharing::Shared,
+                )
+                .unwrap()
+            else {
+                panic!("expected mmap transaction");
+            };
+            // SAFETY: VM-free test models completed descriptor placement.
+            let receipt = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    request,
+                    ReservationBackingReceipt {
+                        receipt: request.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            model.complete(receipt).unwrap();
+            model.node(fault_va).unwrap().1
+        };
+        SpaceAccess::notified(release).open(index);
+
+        let mut io = TestIo {
+            arm: carrick_hal::ArmCell::new(),
+            image: context_with_root(1, root).hardware_image(),
+        };
+        let lease = StoppedCpuLease {
+            cpu: carrick_guest_arch::CpuId::new(0),
+            io: &mut io,
+        };
+        let execution = fx.custody.0.physical_execution(&lease).unwrap();
+        let window = PortalGrantWindow {
+            operation: PortalOperation {
+                carrier: carrier_id,
+                mm,
+                incarnation: context.generation.raw(),
+                sequence: NonZeroU64::MIN,
+            },
+            mapping_incarnation: original_incarnation,
+            range,
+            protection: ReservationProtection::READ_WRITE,
+            fault_page: fault_va,
+            host_backing: Some(missing_id),
+            fork_sequence: None,
+        };
+        let reply = PortalGrantSlot::new();
+
+        // 1. Negative witness: exact mapping_incarnation is still live in the
+        // reservation root while its source is missing from custody -> fatal.
+        let req = fx
+            .custody
+            .0
+            .file_supply_for_window(execution, window)
+            .unwrap()
+            .unwrap();
+        let supply = req.read().unwrap();
+        let err = fx
+            .custody
+            .0
+            .prepare_native_backing_grant(execution, window, false, Some(supply), &reply)
+            .err()
+            .expect("missing source for a still-live reservation must be fatal");
+        assert!(
+            err.to_string().contains("file fault source identity"),
+            "unexpected error for live missing source: {err}"
+        );
+
+        // 2. Positive witness (unmapped): sibling unmaps `fault_va` -> Raced.
+        {
+            let mut model = X86Cpl0RootReleaseVenue::new(table, release)
+                .unwrap()
+                .lock(index.index(), mm, &NoRootWait)
+                .unwrap();
+            let Decision::Work(request) = model.munmap(range).unwrap() else {
+                panic!("expected munmap transaction");
+            };
+            // SAFETY: VM-free test models completed descriptor retirement.
+            let receipt = unsafe {
+                ReservationCompletion::after_descriptor_and_backing_commit(
+                    request,
+                    ReservationBackingReceipt {
+                        receipt: request.sequence.raw(),
+                        granted_bytes: 0,
+                        returned_bytes: 0,
+                    },
+                )
+            }
+            .unwrap();
+            model.complete(receipt).unwrap();
+            assert!(model.node(fault_va).is_none());
+        }
+        let req = fx
+            .custody
+            .0
+            .file_supply_for_window(execution, window)
+            .unwrap()
+            .unwrap();
+        let supply = req.read().unwrap();
+        let outcome = fx
+            .custody
+            .0
+            .prepare_native_backing_grant(execution, window, false, Some(supply), &reply)
+            .unwrap();
+        assert!(
+            matches!(outcome, Ok(anonymous_owner::BackingPreparation::Raced)),
+            "unmapped reservation must answer Raced"
+        );
+
+        // 3. Positive witness (replaced): sibling maps a new node at `fault_va`
+        // with a newer mapping_incarnation -> still Raced for the old window.
+        let replacement_incarnation = {
+            let mut model = X86Cpl0RootReleaseVenue::new(table, release)
+                .unwrap()
+                .lock(index.index(), mm, &NoRootWait)
+                .unwrap();
+            model
+                .insert_opaque(
+                    range,
+                    ReservationProtection::READ_WRITE,
+                    ReservationNodeFlags::ANONYMOUS_PRIVATE,
+                )
+                .unwrap();
+            model.node(fault_va).unwrap().1
+        };
+        assert_ne!(replacement_incarnation, original_incarnation);
+        let req = fx
+            .custody
+            .0
+            .file_supply_for_window(execution, window)
+            .unwrap()
+            .unwrap();
+        let supply = req.read().unwrap();
+        let outcome = fx
+            .custody
+            .0
+            .prepare_native_backing_grant(execution, window, false, Some(supply), &reply)
+            .unwrap();
+        assert!(
+            matches!(outcome, Ok(anonymous_owner::BackingPreparation::Raced)),
+            "replaced reservation must answer Raced"
+        );
+    }
+
     /// Production-entry witness (#3424): `service_native_notice` must fail
     /// the host run with `FaultSupplyUnselected` when a translation fault
     /// arrives without a selected supply request, while a policy-declined
