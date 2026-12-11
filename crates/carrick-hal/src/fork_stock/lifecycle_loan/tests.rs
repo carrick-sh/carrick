@@ -548,24 +548,37 @@ fn a_retained_predecessor_whose_borrower_already_left_returns_at_its_exec_settle
     assert!(stock.child_owner(mm(LENDER_MM)).is_some());
     assert!(!stock.is_quarantined(mm(LENDER_MM)));
     let cleared = RefCell::new(Vec::new());
-    // Left to its holders: nothing is quarantined, nothing reclaimed.
-    stock
+    // Left to its holders: nothing is quarantined, nothing reclaimed, no drain owed.
+    let kept = stock
         .settle_borrowed_exec(commit, ExecCommitEffects::COMPLETE)
         .unwrap();
+    assert!(!kept.is_drain_owed());
+    let mut ran_kept = false;
+    kept.finish_drain::<()>(|| {
+        ran_kept = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!ran_kept);
     assert!(!stock.is_quarantined(mm(LENDER_MM)));
     assert_eq!(reclaim(&mut stock, |_| true, &cleared), 0);
     assert!(stock.child_owner(mm(LENDER_MM)).is_some());
-    // The last holder's settlement returns it.
-    stock.settle_borrowed_exec(commit, retired).unwrap();
+    // The last holder's settlement returns it and owes a quarantine drain.
+    let owed = stock.settle_borrowed_exec(commit, retired).unwrap();
+    assert!(owed.is_drain_owed());
     assert!(stock.is_quarantined(mm(LENDER_MM)));
-    assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
+    owed.finish_drain::<()>(|| {
+        assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
+        Ok(())
+    })
+    .unwrap();
     assert!(stock.child_owner(mm(LENDER_MM)).is_none());
     assert!(stock.child_owner(mm(successor)).is_some());
     // A repeated settlement finds no child: refused.
     let refusals = stock.counters().retire_refusals;
     assert_eq!(
-        stock.settle_borrowed_exec(commit, retired),
-        Err(ForkStockServiceError::StaleExecution)
+        stock.settle_borrowed_exec(commit, retired).unwrap_err(),
+        ForkStockServiceError::StaleExecution
     );
     assert_eq!(stock.counters().retire_refusals, refusals + 1);
 }
@@ -580,7 +593,7 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
     use carrick_el1_abi::ExecCommitEffects;
     use carrick_el1_abi::ExecPredecessorCustody::Retain;
     let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
-    let stale = Err(ForkStockServiceError::StaleExecution);
+    let stale = ForkStockServiceError::StaleExecution;
 
     // Still lent: the borrower holds its record and runs on the MM.
     let (mut stock, lender, borrower) = lender_stock();
@@ -600,7 +613,10 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
         panic!("a retained form owes no predecessor receipt");
     };
     let owner = stock.child_owner(mm(LENDER_MM));
-    assert_eq!(stock.settle_borrowed_exec(commit, retired), stale);
+    assert_eq!(
+        stock.settle_borrowed_exec(commit, retired).unwrap_err(),
+        stale
+    );
     assert_eq!(stock.child_owner(mm(LENDER_MM)), owner);
     assert!(!stock.is_quarantined(mm(LENDER_MM)));
     assert_eq!(stock.lent_lifecycles(), 1);
@@ -628,7 +644,10 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
     stock
         .return_lent_lifecycle(grant.id, self::borrower(), child(), |_| true)
         .unwrap();
-    assert_eq!(stock.settle_borrowed_exec(commit, retired), stale);
+    assert_eq!(
+        stock.settle_borrowed_exec(commit, retired).unwrap_err(),
+        stale
+    );
     assert!(!stock.is_quarantined(parent_mm()));
 
     // A borrowing child's exec commit on a boot root holds no stock child:
@@ -647,7 +666,10 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
         )
         .map_err(|(error, ())| error)
         .unwrap();
-    assert_eq!(stock.settle_borrowed_exec(commit, retired), stale);
+    assert_eq!(
+        stock.settle_borrowed_exec(commit, retired).unwrap_err(),
+        stale
+    );
     assert!(!stock.is_quarantined(parent_mm()));
 
     // A borrowing child's exec commit while a sibling borrower still holds a
@@ -670,7 +692,10 @@ fn a_predecessor_retired_settlement_is_refused_for_a_held_or_foreign_mm_unchange
         .map_err(|(error, ())| error)
         .unwrap();
     let owner = stock.child_owner(mm(LENDER_MM));
-    assert_eq!(stock.settle_borrowed_exec(commit, retired), stale);
+    assert_eq!(
+        stock.settle_borrowed_exec(commit, retired).unwrap_err(),
+        stale
+    );
     assert_eq!(
         stock.child_owner(mm(LENDER_MM)),
         owner,
@@ -723,10 +748,16 @@ fn a_last_borrowers_exec_settlement_retires_an_orphaned_child_mm() {
             .unwrap();
         assert!(stock.child_owner(mm(LENDER_MM)).is_some());
         assert!(!stock.is_quarantined(mm(LENDER_MM)));
-        stock.settle_borrowed_exec(commit, retired).unwrap();
+        let settlement = stock.settle_borrowed_exec(commit, retired).unwrap();
+        assert!(settlement.is_drain_owed());
         assert!(stock.is_quarantined(mm(LENDER_MM)));
         let cleared = RefCell::new(Vec::new());
-        assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
+        settlement
+            .finish_drain::<()>(|| {
+                assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
+                Ok(())
+            })
+            .unwrap();
         assert!(stock.child_owner(mm(LENDER_MM)).is_none());
         // Lender exited: lender's own lifecycle also returned to stock (+1 over
         // baseline, since baseline already held the lender child); borrower's
@@ -744,6 +775,88 @@ fn a_last_borrowers_exec_settlement_retires_an_orphaned_child_mm() {
             "lender_execed={lender_execed}"
         );
     }
+}
+
+/// #3799 / #3860 P0 (neutral drain obligation): dropping a `DrainOwed` token
+/// from `ForkStock::settle_borrowed_exec` without consuming it through
+/// `finish_drain` / `drain` must panic, so no backend can silently skip its
+/// quarantine drain.
+#[test]
+#[should_panic(expected = "without running its owed quarantine drain")]
+fn dropping_a_borrowed_exec_drain_owed_token_panics() {
+    use carrick_el1_abi::ExecCommitEffects;
+    let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let commit = stock
+        .replace_borrowed_for_exec_with_tag(
+            grant.id,
+            child(),
+            borrower,
+            admitted(0x8000_0005_0000_0561),
+            page(0xd0_0000),
+            (),
+            (),
+        )
+        .map_err(|(error, ())| error)
+        .unwrap();
+    let settlement = stock.settle_borrowed_exec(commit, retired).unwrap();
+    assert!(settlement.is_drain_owed());
+    drop(settlement);
+}
+
+/// #3799 / #3860 P0 (neutral error policy): `finish_drain` runs the venue's
+/// drain closure when `DrainOwed` and propagates its error verbatim instead of
+/// discarding it; when `Kept`, it skips the closure.
+#[test]
+fn borrowed_exec_finish_drain_propagates_venue_errors_and_skips_when_kept() {
+    use carrick_el1_abi::ExecCommitEffects;
+    let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
+    let (mut stock, lender, borrower) = lender_stock();
+    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+    let commit = stock
+        .replace_borrowed_for_exec_with_tag(
+            grant.id,
+            child(),
+            borrower,
+            admitted(0x8000_0005_0000_0571),
+            page(0xe0_0000),
+            (),
+            (),
+        )
+        .map_err(|(error, ())| error)
+        .unwrap();
+    // Kept: closure does not run.
+    let kept = stock
+        .settle_borrowed_exec(commit, ExecCommitEffects::COMPLETE)
+        .unwrap();
+    let mut ran = false;
+    assert_eq!(
+        kept.finish_drain::<&'static str>(|| {
+            ran = true;
+            Err("must not run")
+        }),
+        Ok(())
+    );
+    assert!(!ran);
+    // DrainOwed: closure runs and error propagates verbatim without drop panic.
+    let owed = stock.settle_borrowed_exec(commit, retired).unwrap();
+    match owed {
+        crate::fork_stock::BorrowedExecSettlement::DrainOwed(token) => {
+            assert_eq!(token.quarantined(), mm(LENDER_MM));
+            assert_eq!(
+                token.drain(|| {
+                    ran = true;
+                    Err("venue drain failed")
+                }),
+                Err("venue drain failed")
+            );
+        }
+        crate::fork_stock::BorrowedExecSettlement::Kept => {
+            panic!("PREDECESSOR_RETIRED must return DrainOwed");
+        }
+    }
+    assert!(ran);
 }
 
 /// The same for a run root lender: its boot-built predecessor remains outside

@@ -1148,6 +1148,86 @@ impl<T: Copy> BorrowedExecCommit<T> {
     }
 }
 
+/// Neutral verdict returned by [`ForkStock::settle_borrowed_exec`] (#3799):
+/// either the predecessor stayed open (`Kept`) or a retained stock child was
+/// quarantined and the backend owes a quarantine drain (`DrainOwed`).
+///
+/// The rule "a borrowed exec settlement that quarantines a child owes a
+/// quarantine drain, and a drain failure is never discarded" lives here once
+/// for every backend: neither backend inspects
+/// `ExecCommitEffects::PREDECESSOR_RETIRED` itself.
+///
+/// ```compile_fail,E0451
+/// let _ = carrick_hal::fork_stock::BorrowedExecDrain {
+///     quarantined: carrick_el1_abi::ReservationMm::new(1).unwrap(),
+///     disarmed: true,
+/// };
+/// ```
+#[must_use = "a borrowed exec settlement that quarantined a child owes a quarantine drain"]
+#[derive(Debug)]
+pub enum BorrowedExecSettlement {
+    /// The predecessor stayed live for its remaining holders; no drain is owed.
+    Kept,
+    /// A retained stock child was quarantined; consume this token via
+    /// [`BorrowedExecSettlement::finish_drain`] or [`BorrowedExecDrain::drain`].
+    DrainOwed(BorrowedExecDrain),
+}
+
+impl BorrowedExecSettlement {
+    /// Whether this settlement quarantined a child and owes a drain.
+    pub const fn is_drain_owed(&self) -> bool {
+        matches!(self, Self::DrainOwed(_))
+    }
+
+    /// Consume this settlement verdict under one neutral error policy:
+    /// `Kept` returns `Ok(())` without running `drain`; `DrainOwed` disarms
+    /// its token and runs `drain`, propagating any error verbatim.
+    pub fn finish_drain<E>(self, drain: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        match self {
+            Self::Kept => Ok(()),
+            Self::DrainOwed(token) => token.drain(drain),
+        }
+    }
+}
+
+/// One-shot obligation to drain the fork quarantine after
+/// [`ForkStock::settle_borrowed_exec`] quarantined a retained stock child.
+///
+/// Dropping this token without calling [`Self::drain`] (directly or via
+/// [`BorrowedExecSettlement::finish_drain`]) panics, so a backend cannot
+/// silently skip the owed drain.
+#[must_use = "consume a quarantined borrowed-exec drain token via `drain` or `finish_drain`"]
+#[derive(Debug)]
+pub struct BorrowedExecDrain {
+    quarantined: ReservationMm,
+    disarmed: bool,
+}
+
+impl BorrowedExecDrain {
+    /// The quarantined stock child MM whose retirement triggered this drain.
+    pub const fn quarantined(&self) -> ReservationMm {
+        self.quarantined
+    }
+
+    /// Run the backend's quarantine drain mechanics once, disarming this token
+    /// and propagating the drain's result without discarding errors.
+    pub fn drain<E>(mut self, run: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        self.disarmed = true;
+        run()
+    }
+}
+
+impl Drop for BorrowedExecDrain {
+    fn drop(&mut self) {
+        if !self.disarmed && !std::thread::panicking() {
+            panic!(
+                "borrowed exec settlement quarantined mm {} without running its owed quarantine drain",
+                self.quarantined.raw()
+            );
+        }
+    }
+}
+
 /// One-shot identity for settling an exec predecessor after the ring has
 /// switched translation and invalidated the old address tag.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3106,9 +3186,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         &mut self,
         commit: BorrowedExecCommit<T::Tag>,
         effects: carrick_el1_abi::ExecCommitEffects,
-    ) -> Result<(), ForkStockServiceError> {
+    ) -> Result<BorrowedExecSettlement, ForkStockServiceError> {
         if !effects.contains(carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED) {
-            return Ok(());
+            return Ok(BorrowedExecSettlement::Kept);
         }
         let key = MmKey::of(commit.lender).filter(|key| {
             commit.retained_child
@@ -3129,7 +3209,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         }
         self.quarantine.insert(key, QuarantinedChild::default());
         self.counters.quarantined_children = self.counters.quarantined_children.saturating_add(1);
-        Ok(())
+        Ok(BorrowedExecSettlement::DrainOwed(BorrowedExecDrain {
+            quarantined: commit.lender,
+            disarmed: false,
+        }))
     }
 
     /// Consume an exact exec predecessor receipt after translation switch.
