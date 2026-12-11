@@ -377,6 +377,23 @@ fn inline_op(i: &GuestInstruction) -> Option<InlineMemory> {
     }
 }
 
+/// Whether `i` is admitted to the inline-memory path, and if so whether it is
+/// a store (`Some(true)`) or a load (`Some(false)`).
+pub(crate) fn is_inline_memory_op(i: &GuestInstruction) -> Option<bool> {
+    inline_op(i).map(|op| {
+        matches!(
+            op,
+            InlineMemory::Scalar(ScalarMemory {
+                operation: MemoryOperation::Store,
+                ..
+            }) | InlineMemory::Pair(PairMemory {
+                operation: MemoryOperation::Store,
+                ..
+            })
+        )
+    })
+}
+
 /// Partition a linear code span into consecutive blocks, each starting where
 /// the previous one ended. An unaligned base yields no blocks. Used to
 /// measure real images.

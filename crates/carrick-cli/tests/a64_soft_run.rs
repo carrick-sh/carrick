@@ -766,7 +766,7 @@ fn soft_run_empty_go_main_exits_zero_at_a_bounded_cost() {
     assert!(
         memory_exits * 15 < retired,
         "the empty Go main left its blocks for the memory handler once per {:.1} retired \
-         instructions ({memory_exits} of {retired}): Go's frame accesses are not inline",
+         instructions ({memory_exits} of {retired}): Go's frame accesses are not inline; work={work}",
         retired as f64 / memory_exits.max(1) as f64
     );
 }

@@ -85,10 +85,17 @@ struct SoftCpuWork {
     memory_exits: u64,
     code_flushes: u64,
     tlb_invalidations: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    memory_exit_breakdown: Vec<(u8, String, u64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    top_memory_exits: Vec<String>,
 }
 
-impl From<carrick_softcpu_aarch64::dispatch::RunWork> for SoftCpuWork {
-    fn from(work: carrick_softcpu_aarch64::dispatch::RunWork) -> Self {
+impl SoftCpuWork {
+    fn from_vcpu(
+        work: carrick_softcpu_aarch64::dispatch::RunWork,
+        census: Option<&carrick_softcpu_aarch64::dispatch::MemoryExitCensus>,
+    ) -> Self {
         let carrick_softcpu_aarch64::dispatch::RunWork {
             retired_instructions,
             dispatches,
@@ -100,6 +107,31 @@ impl From<carrick_softcpu_aarch64::dispatch::RunWork> for SoftCpuWork {
             code_flushes,
             tlb_invalidations,
         } = work;
+        let memory_exit_breakdown = census
+            .map(|c| {
+                c.by_cause()
+                    .into_iter()
+                    .map(|(el, cause, count)| (el, cause.name().to_owned(), count))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let top_memory_exits = census
+            .map(|c| {
+                c.top_sites(12)
+                    .into_iter()
+                    .map(|site| {
+                        format!(
+                            "el{} pc={:#x} word={:#010x} {} x{}",
+                            site.el,
+                            site.pc,
+                            site.word,
+                            site.cause.name(),
+                            site.count
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             retired_instructions,
             dispatches,
@@ -110,6 +142,8 @@ impl From<carrick_softcpu_aarch64::dispatch::RunWork> for SoftCpuWork {
             memory_exits,
             code_flushes,
             tlb_invalidations,
+            memory_exit_breakdown,
+            top_memory_exits,
         }
     }
 }
@@ -213,7 +247,10 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                 .collect();
             summary.census_published = publish_census(&run.engine)?;
             summary.executor_entries = executor_entries;
-            summary.soft_cpu = Some(run.engine.vcpu().run_work().into());
+            summary.soft_cpu = Some(SoftCpuWork::from_vcpu(
+                run.engine.vcpu().run_work(),
+                run.engine.vcpu().memory_exit_census(),
+            ));
             match run.terminating_fault {
                 Some(fault) => {
                     summary.signal = Some(fault.signum);
