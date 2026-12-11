@@ -3170,9 +3170,10 @@ fn x86_socket_stage_answers_unsupported_families_and_protocols_for_root_and_chil
         LINUX_AF_ALG, LINUX_AF_BLUETOOTH, LINUX_AF_CAN, LINUX_AF_INET, LINUX_AF_INET6,
         LINUX_AF_NETLINK, LINUX_AF_PACKET, LINUX_AF_QIPCRTR, LINUX_AF_RDS, LINUX_AF_TIPC,
         LINUX_AF_UNIX, LINUX_AF_UNSPEC, LINUX_AF_VSOCK, LINUX_EAFNOSUPPORT, LINUX_EINVAL,
-        LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT, LINUX_IPPROTO_SCTP, LINUX_IPPROTO_TCP,
-        LINUX_IPPROTO_UDP, LINUX_SOCK_CLOEXEC, LINUX_SOCK_DGRAM, LINUX_SOCK_NONBLOCK,
-        LINUX_SOCK_RAW, LINUX_SOCK_RDM, LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
+        LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT, LINUX_IPPROTO_ICMP, LINUX_IPPROTO_ICMPV6,
+        LINUX_IPPROTO_SCTP, LINUX_IPPROTO_TCP, LINUX_IPPROTO_UDP, LINUX_SOCK_CLOEXEC,
+        LINUX_SOCK_DGRAM, LINUX_SOCK_NONBLOCK, LINUX_SOCK_RAW, LINUX_SOCK_RDM,
+        LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
     };
 
     const X86_SYS_SOCKET: u64 = 41;
@@ -3230,21 +3231,33 @@ fn x86_socket_stage_answers_unsupported_families_and_protocols_for_root_and_chil
             (LINUX_AF_INET, 99, 0),
             (LINUX_AF_INET, LINUX_SOCK_STREAM | 0x0100_0000, 0),
             (LINUX_AF_NETLINK, 99, 0),
+            (LINUX_AF_INET, LINUX_SOCK_STREAM, -1),
+            (LINUX_AF_INET, LINUX_SOCK_DGRAM, -1),
+            (LINUX_AF_INET, LINUX_SOCK_RDM, -1),
+            (LINUX_AF_INET, LINUX_SOCK_SEQPACKET, -1),
+            (LINUX_AF_INET, LINUX_SOCK_RAW, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_STREAM, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_DGRAM, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_RDM, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_SEQPACKET, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_RAW, -1),
         ] {
             assert_eq!(
                 stage_x86(domain, sock_type, proto),
                 Some(HostFileStage::Returned(SyscallResult::from_errno(
                     LINUX_EINVAL
                 ))),
-                "origin={origin:?} invalid type domain={domain} type={sock_type}"
+                "origin={origin:?} invalid type/proto domain={domain} type={sock_type} proto={proto}"
             );
         }
         for (domain, sock_type, proto) in [
             (LINUX_AF_INET, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
             (LINUX_AF_INET, LINUX_SOCK_DGRAM, LINUX_IPPROTO_TCP),
+            (LINUX_AF_INET, LINUX_SOCK_DGRAM, LINUX_IPPROTO_ICMPV6),
             (LINUX_AF_INET, LINUX_SOCK_RAW, 0),
             (LINUX_AF_INET6, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
             (LINUX_AF_INET6, LINUX_SOCK_DGRAM, LINUX_IPPROTO_TCP),
+            (LINUX_AF_INET6, LINUX_SOCK_DGRAM, LINUX_IPPROTO_ICMP),
             (LINUX_AF_NETLINK, LINUX_SOCK_DGRAM, 99),
             (LINUX_AF_NETLINK, LINUX_SOCK_RAW, -1),
         ] {
@@ -3262,20 +3275,27 @@ fn x86_socket_stage_answers_unsupported_families_and_protocols_for_root_and_chil
             (LINUX_AF_NETLINK, LINUX_SOCK_RDM, 0),
             (LINUX_AF_INET, LINUX_SOCK_RDM, 0),
             (LINUX_AF_INET6, LINUX_SOCK_RDM, 0),
+            (LINUX_AF_INET, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_INET6, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_INET, LINUX_SOCK_SEQPACKET, LINUX_IPPROTO_SCTP),
+            (LINUX_AF_INET6, LINUX_SOCK_SEQPACKET, LINUX_IPPROTO_SCTP),
+            (LINUX_AF_INET, LINUX_SOCK_SEQPACKET, LINUX_IPPROTO_TCP),
         ] {
             assert_eq!(
                 stage_x86(domain, sock_type, proto),
                 Some(HostFileStage::Returned(SyscallResult::from_errno(
                     LINUX_ESOCKTNOSUPPORT
                 ))),
-                "origin={origin:?} bad socktype domain={domain} type={sock_type}"
+                "origin={origin:?} bad socktype domain={domain} type={sock_type} proto={proto}"
             );
         }
         let flags = LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC;
         for (domain, sock_type, proto) in [
             (LINUX_AF_INET, LINUX_SOCK_STREAM | flags, 0),
             (LINUX_AF_INET, LINUX_SOCK_STREAM, LINUX_IPPROTO_SCTP),
+            (LINUX_AF_INET, LINUX_SOCK_DGRAM, LINUX_IPPROTO_ICMP),
             (LINUX_AF_INET6, LINUX_SOCK_DGRAM | flags, 0),
+            (LINUX_AF_INET6, LINUX_SOCK_DGRAM, LINUX_IPPROTO_ICMPV6),
             (LINUX_AF_NETLINK, LINUX_SOCK_DGRAM | flags, 0),
         ] {
             assert!(
