@@ -4264,6 +4264,281 @@ fn native_owned_root_nanosleep_sleeps_in_ring() {
     }
 }
 
+/// #3901: a host-owned thread of the root process running in-zone
+/// (`!rec.is_native_owned()`, `Claim::OnCpu`, e.g. Go's `sysmon` born
+/// sibling) must serve `nanosleep`/`clock_nanosleep` in ring rather than
+/// forwarding to the host; parking in `park_signal_wait` must publish
+/// `OwnerContinuation(Syscall)` so a host zone-wait resume + `rehome_entry`
+/// onto a fresh `RecordRef` consumes the retained `MemberWait::Signal(Sleep)`
+/// and returns 0 once past its deadline instead of sleeping a second time or
+/// quarantining.
+#[test]
+fn host_owned_on_cpu_sibling_nanosleep_sleeps_in_ring_and_resumes_across_rehome() {
+    use carrick_personality_linux::dispatch::CompletionRoute;
+
+    let fixture: &'static Fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let mut native = ThreadCtx::ZERO;
+    native.pc = 0x40_0004;
+    let parked = Aarch64ParkedContext::from_parts(native, fixture.address);
+    let words: &'static _ = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+    let reg: &'static NativeProcessRegistry<
+        'static,
+        carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+        Aarch64ParkedContext,
+    > = Box::leak(Box::new(NativeProcessRegistry::new()));
+    let runtime = Arc::new(
+        NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+            source,
+            &fixture.task,
+            fixture.page,
+            fixture.control,
+            fixture.address,
+            fixture.address,
+            parked,
+        )
+        .unwrap(),
+    );
+    reg.register_root(runtime.clone(), source, &fixture.task, fixture.address)
+        .unwrap();
+    // Rehome onto a fresh host-owned record (`!is_native_owned()`), matching
+    // a born sibling thread of the root process on ARM EL1 (HVF / Soft A64).
+    let original = fixture.zone.slot(fixture.slot).host_record().unwrap();
+    let identity = fixture.zone.record(original).identity();
+    fixture.zone.discard_unpublished(fixture.slot, original);
+    let host_record = fixture.zone.current_or_new(fixture.slot, identity).unwrap();
+    unsafe {
+        *fixture.zone.record(host_record).ctx_mut() = parked;
+    }
+    fixture
+        .control
+        .bind_zone_record(fixture.zone.record_ref(host_record));
+    reg.rehome_entry(
+        source,
+        &fixture.task,
+        fixture.address,
+        fixture.page,
+        fixture.control,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!fixture.zone.record(host_record).is_native_owned());
+    assert_eq!(
+        fixture.zone.requeue_preempted(
+            fixture.slot,
+            host_record,
+            &carrick_sched_core::OwedPasses::new(),
+        ),
+        carrick_sched_core::Requeue::Queued
+    );
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new()),
+        Some(host_record)
+    );
+    assert!(matches!(
+        fixture.zone.record(host_record).claim(),
+        carrick_sched_core::Claim::OnCpu { .. }
+    ));
+
+    let crossing: &'static _ = Box::leak(Box::new(TestStockCrossing::new(&[0x20000, 0x21000])));
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        crossing,
+    )
+    .with_words(words);
+    let counters = Box::new(carrick_el1_abi::Counters::new());
+    let cache = Box::new(carrick_el1_abi::InotifyNameCache::new());
+    fixture.zone.cpu_bind_record(
+        fixture.slot,
+        fixture.zone.record_ref(host_record),
+        carrick_sched_core::CounterTick::new(1_000),
+    );
+    let req = carrick_test_support::GuestUserBuffer::from_values(&[0_u64, 20_000]);
+
+    let first_x0;
+    {
+        let mut entry = runtime
+            .enter_registered(
+                reg,
+                source,
+                &fixture.task,
+                fixture.address,
+                &parked,
+                &mut service,
+            )
+            .unwrap();
+        let mut frame = carrick_el1_abi::TrapFrame {
+            esr: 0x15 << 26,
+            slot: fixture.slot.index() as u64,
+            elr: 0x40_0004,
+            ..Default::default()
+        };
+        frame.x[8] = carrick_abi::syscall::nr::NANOSLEEP.raw();
+        frame.x[0] = req.va().raw();
+        frame.x[1] = 0;
+        let route = super::dispatch::dispatch_syscall_with_native(
+            &mut frame,
+            &counters,
+            core::slice::from_ref(&fixture.task),
+            &[],
+            &[],
+            &[],
+            &[],
+            &cache,
+            None::<crate::dispatch::Zone<'_, crate::sched::FakeCpu, crate::sched::HardwareUserWord>>,
+            None,
+            Some(fixture),
+            Some(&mut *entry),
+            Some(source),
+            None,
+            |_| core::ptr::null_mut(),
+        );
+        first_x0 = frame.x[0] as i64;
+        assert_eq!(
+            route,
+            CompletionRoute::Suspended,
+            "host-owned OnCpu sibling nanosleep(101) must park in ring, got {route:?}"
+        );
+    }
+
+    assert!(
+        matches!(
+            fixture.zone.record(host_record).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ),
+        "nanosleep must park the host-owned record in the zone; claim={:?} x0={first_x0}",
+        fixture.zone.record(host_record).claim()
+    );
+    assert_eq!(
+        fixture.zone.record(host_record).resume_disposition(),
+        carrick_sched_core::object_wait::ResumeDisposition::OwnerContinuation(
+            carrick_sched_core::object_wait::OwnerEntry::Syscall
+        ),
+        "park_signal_wait must publish OwnerContinuation(Syscall) so host zone resume rewinds to SVC"
+    );
+
+    // Simulate host zone-wait settlement (`unhome` + host expiry -> `free_record`)
+    // followed by re-entry on a fresh record at the rewound SVC (`rehome_entry`).
+    let old_record_ref = fixture.zone.record_ref(host_record);
+    let _ = fixture.zone.unhome(fixture.slot, host_record, 1);
+    let passes = carrick_sched_core::OwedPasses::new();
+    let claim = fixture.zone.claim_for_host(
+        old_record_ref,
+        None,
+        carrick_sched_core::Handback::Timeout,
+        &carrick_sched_core::ShortLockSpin,
+        &|_| {},
+        &passes,
+    );
+    assert!(
+        matches!(claim, carrick_sched_core::HostClaim::Claimed { .. }),
+        "host timer expiry must claim the unhomed sleep record, got {claim:?}"
+    );
+    fixture.zone.free_record(host_record);
+
+    let fresh_record = fixture.zone.current_or_new(fixture.slot, identity).unwrap();
+    assert_ne!(
+        fixture.zone.record_ref(fresh_record),
+        old_record_ref,
+        "freed and reallocated record must carry a fresh RecordRef incarnation"
+    );
+    unsafe {
+        *fixture.zone.record(fresh_record).ctx_mut() = parked;
+    }
+    fixture
+        .control
+        .bind_zone_record(fixture.zone.record_ref(fresh_record));
+    reg.rehome_entry(
+        source,
+        &fixture.task,
+        fixture.address,
+        fixture.page,
+        fixture.control,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        fixture.zone.requeue_preempted(
+            fixture.slot,
+            fresh_record,
+            &carrick_sched_core::OwedPasses::new(),
+        ),
+        carrick_sched_core::Requeue::Queued
+    );
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new()),
+        Some(fresh_record)
+    );
+    // Advance virtual counter past the 20us deadline.
+    fixture.zone.cpu_bind_record(
+        fixture.slot,
+        fixture.zone.record_ref(fresh_record),
+        carrick_sched_core::CounterTick::new(100_000_000),
+    );
+    let mut entry = runtime
+        .enter_registered(
+            reg,
+            source,
+            &fixture.task,
+            fixture.address,
+            &parked,
+            &mut service,
+        )
+        .unwrap();
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x15 << 26,
+        slot: fixture.slot.index() as u64,
+        elr: 0x40_0004,
+        ..Default::default()
+    };
+    frame.x[8] = carrick_abi::syscall::nr::NANOSLEEP.raw();
+    frame.x[0] = req.va().raw();
+    frame.x[1] = 0;
+    let route = super::dispatch::dispatch_syscall_with_native(
+        &mut frame,
+        &counters,
+        core::slice::from_ref(&fixture.task),
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        None::<crate::dispatch::Zone<'_, crate::sched::FakeCpu, crate::sched::HardwareUserWord>>,
+        None,
+        Some(fixture),
+        Some(&mut *entry),
+        Some(source),
+        None,
+        |_| core::ptr::null_mut(),
+    );
+    assert!(
+        matches!(route, CompletionRoute::Served | CompletionRoute::WithWork),
+        "rehomed sleep continuation must complete in ring, got {route:?}"
+    );
+    assert_eq!(
+        frame.x[0], 0,
+        "expired rehomed sleep must return 0 instead of re-parking or quarantining"
+    );
+    assert!(
+        matches!(
+            fixture.zone.record(fresh_record).claim(),
+            carrick_sched_core::Claim::OnCpu { .. }
+        ),
+        "expired rehomed sleep must stay OnCpu, not park a second time"
+    );
+}
+
 #[test]
 fn plain_fork_owns_an_independent_fd_table() {
     let fixture = Fixture::new(0x10000, asid(1));

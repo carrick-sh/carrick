@@ -6164,14 +6164,15 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             .ok_or(NativeProcessError::Stale)?;
         row.credentials_for(calling_tid)
             .map_err(|_| NativeProcessError::Stale)?;
+        let retained = graph.pending.member(&source.zone.record_ref(record));
         let owner_continuation = graph
             .pending
             .parked_by(&key, ContinuationOwner::of(control, calling_tid))
             || graph
                 .pending
                 .exit(&key)
-                .is_some_and(|pending| core::ptr::eq(pending.caller.control(), control));
-        let retained = graph.pending.member(&source.zone.record_ref(record));
+                .is_some_and(|pending| core::ptr::eq(pending.caller.control(), control))
+            || retained.is_some_and(|state| matches!(state.wait, Some(MemberWait::Signal(_))));
         let relative_futex_pending =
             retained.is_some_and(|state| state.relative_futex_wait.is_some());
         let accepted_epoll_pending =
@@ -6359,14 +6360,15 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             .ok_or(NativeProcessError::Stale)?;
         row.credentials_for(calling_tid)
             .map_err(|_| NativeProcessError::Stale)?;
+        let retained = graph.pending.member(&record_ref);
         let owner_continuation = graph.pending.parked_by(
             &member.process,
             ContinuationOwner::of(member_control, calling_tid),
         ) || graph
             .pending
             .exit(&member.process)
-            .is_some_and(|pending| core::ptr::eq(pending.caller.control(), member_control));
-        let retained = graph.pending.member(&record_ref);
+            .is_some_and(|pending| core::ptr::eq(pending.caller.control(), member_control))
+            || retained.is_some_and(|state| matches!(state.wait, Some(MemberWait::Signal(_))));
         let relative_futex_pending =
             retained.is_some_and(|state| state.relative_futex_wait.is_some());
         let accepted_epoll_pending =
@@ -8126,7 +8128,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 NativeFailure::Exhausted
             })?;
         // SAFETY: this exact record is still authenticated OnCpu under its bucket guard.
-        unsafe { *zone.record(record).ctx_mut() = *self.words };
+        // Publish `OwnerContinuation(Syscall)` before parking (matching `park_child_wait`
+        // and `park_ipc`) so `interrupt_parked_futex` never treats this wait as a futex
+        // park and a host zone-wait resume rewinds to `SVC` so `rehome_entry` +
+        // `resume_owned_continuation` consumes the retained `MemberWait::Signal`.
+        unsafe {
+            *zone.record(record).ctx_mut() = *self.words;
+            zone.record(record)
+                .publish_owner_continuation(OwnerEntry::Syscall);
+        }
         self.runtime.graph.lock().insert_member_wait(
             self.record,
             MemberWait::Signal(PendingSignalWait {
@@ -8151,16 +8161,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             zone.cancel_timer_admission(self.record);
             if carrick_core::entry::host_requested_running(self.binding, self.source, record) {
                 // A host request on this exact running record closed park
-                // admission (#1467): contention, not a refusal. The wait stays
-                // retained, and the owner's next entry reruns its decision
-                // with the same deadline (#2306).
-                // SAFETY: no handoff was published; this entry retains the record.
-                unsafe {
-                    zone.record(record)
-                        .publish_owner_continuation(OwnerEntry::Syscall);
-                }
+                // admission (#1467): contention, not a refusal. The wait and
+                // its owner continuation stay retained, and the owner's next
+                // entry reruns its decision with the same deadline (#2306).
                 self.yield_retained_wait(record)?;
                 return Ok(SignalPark::Parked);
+            }
+            // SAFETY: no handoff was published; this entry still owns the record.
+            unsafe {
+                zone.record(record).consume_owner_continuation();
             }
             self.runtime.graph.lock().remove_signal_wait(&self.record);
             return Err(NativeFailure::Stale);
@@ -15002,15 +15011,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // A host-loaded run root keeps its host continuation (which also
         // honours a controlled ClockDomain): while its record is still
         // unpublished (`Claim::Free`), `AdmissionHome` discards it on
-        // `Forward` and the host serves the sleep. Once the record is
-        // native-owned and running in-zone (`Claim::OnCpu`), `AdmissionHome`
-        // cannot discard it and `arm_native_entry` would trap `Forward` into
-        // `ServiceOperation::Crossing`, so its sleep must be served in ring —
-        // just like any non-root member.
+        // `Forward` and the host serves the sleep. Once any thread is running
+        // in-zone (`Claim::OnCpu` / `Claim::OnCpuRequested`) — whether a
+        // native-owned root or a host-owned born sibling (e.g. Go's `sysmon`)
+        // — its sleep must be served in ring through the shared zone timer /
+        // `DeadlineDriver` path instead of forwarding to the host.
         let rec = self.source.zone.record(self.record.id);
         self.runtime.graph.lock().root_key != self.key
-            || (rec.is_native_owned()
-                && matches!(rec.claim(), carrick_sched_core::Claim::OnCpu { .. }))
+            || matches!(
+                rec.claim(),
+                carrick_sched_core::Claim::OnCpu { .. }
+                    | carrick_sched_core::Claim::OnCpuRequested { .. }
+            )
     }
     fn clock_sleep(
         &mut self,
