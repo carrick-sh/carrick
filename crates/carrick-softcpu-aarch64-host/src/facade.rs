@@ -1890,6 +1890,104 @@ impl SoftGuestMemory for SoftStage2 {
         }
     }
 
+    fn inline_ram_slots(
+        &mut self,
+        reads: [Option<FrameGpa>; 2],
+        writes: [Option<FrameGpa>; 2],
+    ) -> carrick_softcpu_aarch64::handler::InlineRamSlots<'_> {
+        use carrick_softcpu_aarch64::handler::{InlinePage, InlineRamSlots};
+        if self.extents.is_terminal() {
+            return InlineRamSlots::default();
+        }
+        let resolve_write = |slot: Option<FrameGpa>| -> Option<*mut [u8; PAGE_BYTES_USIZE]> {
+            let frame = slot?;
+            if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
+                return None;
+            }
+            let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
+            if !self.perms_for_frame(win, frame.raw()).write {
+                return None;
+            }
+            let page = self.extents.authenticate_frame(frame, OWNER)?;
+            if self.extents.is_code_page(page) {
+                return None;
+            }
+            let off = usize::try_from(frame.raw() - win.start).ok()?;
+            // SAFETY: `window_for_range` verified a full 4 KiB non-code page inside `win`.
+            Some(unsafe { win.host.as_ptr().add(off).cast::<[u8; PAGE_BYTES_USIZE]>() })
+        };
+        let resolve_read = |slot: Option<FrameGpa>| -> Option<*const [u8; PAGE_BYTES_USIZE]> {
+            let frame = slot?;
+            if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
+                return None;
+            }
+            let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
+            if !self.perms_for_frame(win, frame.raw()).read {
+                return None;
+            }
+            let off = usize::try_from(frame.raw() - win.start).ok()?;
+            // SAFETY: `window_for_range` verified a full 4 KiB page inside `win`.
+            Some(unsafe {
+                win.host
+                    .as_ptr()
+                    .add(off)
+                    .cast::<[u8; PAGE_BYTES_USIZE]>()
+                    .cast_const()
+            })
+        };
+        let mut pages: [Option<InlinePage<'_>>; 4] = [None, None, None, None];
+        let mut addrs = [0usize; 4];
+        let mut len = 0usize;
+        let mut write_idx = [None; 2];
+        for (slot_i, slot) in writes.into_iter().enumerate() {
+            let Some(ptr) = resolve_write(slot) else {
+                continue;
+            };
+            let addr = ptr as usize;
+            if let Some(existing) = addrs[..len].iter().position(|&a| a == addr) {
+                write_idx[slot_i] = u8::try_from(existing).ok();
+                continue;
+            }
+            if addrs[..len]
+                .iter()
+                .any(|&a| a.abs_diff(addr) < PAGE_BYTES_USIZE)
+            {
+                continue;
+            }
+            // SAFETY: `&mut self` grants exclusive access to the stage-2 RAM
+            // backing; deduplication above ensures no existing loan overlaps
+            // this 4 KiB non-code page.
+            pages[len] = Some(InlinePage::ReadWrite(unsafe { &mut *ptr }));
+            addrs[len] = addr;
+            write_idx[slot_i] = u8::try_from(len).ok();
+            len += 1;
+        }
+        let mut read_idx = [None; 2];
+        for (slot_i, slot) in reads.into_iter().enumerate() {
+            let Some(ptr) = resolve_read(slot) else {
+                continue;
+            };
+            let addr = ptr as usize;
+            if let Some(existing) = addrs[..len].iter().position(|&a| a == addr) {
+                read_idx[slot_i] = u8::try_from(existing).ok();
+                continue;
+            }
+            if addrs[..len]
+                .iter()
+                .any(|&a| a.abs_diff(addr) < PAGE_BYTES_USIZE)
+            {
+                continue;
+            }
+            // SAFETY: `&mut self` keeps the window live and deduplication above
+            // ensures this 4 KiB page does not overlap any existing loan.
+            pages[len] = Some(InlinePage::Read(unsafe { &*ptr }));
+            addrs[len] = addr;
+            read_idx[slot_i] = u8::try_from(len).ok();
+            len += 1;
+        }
+        InlineRamSlots::new(pages, read_idx, write_idx)
+    }
+
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
         if self
             .window_for_range(frame.raw(), PAGE_BYTES_USIZE)
@@ -5878,6 +5976,51 @@ mod tests {
             clock.until_virtual_count(u64::MAX),
             None,
             "overflowing counter deadline must return None"
+        );
+    }
+
+    #[test]
+    fn inline_ram_slots_loans_two_pages_deduplicates_alias_and_refuses_code_page() {
+        use carrick_softcpu_aarch64::handler::GuestMemory as _;
+        let (vmm, _dispatcher, _kernel, _mm) = make_test_vmm();
+        let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+        let base_host = stage2
+            .map_owned_anonymous(
+                0x4000_0000,
+                4 * GUEST_PAGE_BYTES,
+                MemPerms {
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                false,
+            )
+            .unwrap()
+            .as_ptr() as u64;
+        let page0 = FrameGpa::new(0x4000_0000);
+        let page1 = FrameGpa::new(0x4000_1000);
+        let page2 = FrameGpa::new(0x4000_2000);
+
+        // Two distinct read pages and two write pages, with page1 aliased across
+        // read[1] and write[0].
+        let mut slots =
+            stage2.inline_ram_slots([Some(page0), Some(page1)], [Some(page1), Some(page2)]);
+        let (read_ptrs, write_ptrs) = slots.ptrs();
+        assert_eq!(read_ptrs, [base_host, base_host + 0x1000]);
+        assert_eq!(write_ptrs, [base_host + 0x1000, base_host + 0x2000]);
+        drop(slots);
+
+        // Once a frame is tracked as a code page, write loans for it must be
+        // refused (yield 0) while read loans remain valid.
+        let _ = stage2.mark_code_page(page2).unwrap();
+        let mut slots =
+            stage2.inline_ram_slots([Some(page2), Some(page0)], [Some(page2), Some(page1)]);
+        let (read_ptrs, write_ptrs) = slots.ptrs();
+        assert_eq!(read_ptrs, [base_host + 0x2000, base_host]);
+        assert_eq!(
+            write_ptrs,
+            [0, base_host + 0x1000],
+            "code-tracked frame must never receive a writable inline RAM loan"
         );
     }
 }

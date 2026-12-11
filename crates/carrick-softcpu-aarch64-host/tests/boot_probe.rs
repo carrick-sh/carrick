@@ -134,6 +134,14 @@ impl GuestMemory for Pages {
         self.memory.inline_ram(read, write)
     }
 
+    fn inline_ram_slots(
+        &mut self,
+        reads: [Option<FrameGpa>; 2],
+        writes: [Option<FrameGpa>; 2],
+    ) -> carrick_softcpu_aarch64::handler::InlineRamSlots<'_> {
+        self.memory.inline_ram_slots(reads, writes)
+    }
+
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
         self.memory.invalidate_code_frame(frame)
     }

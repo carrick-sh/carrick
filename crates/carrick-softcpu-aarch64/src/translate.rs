@@ -12,9 +12,10 @@ use crate::state::{
     SystemValue,
 };
 use crate::{
-    AddressBase, Barrier, BarrierKind, Branch, Decoded, ExceptionKind, Extend, GUEST_CPU_PROFILE,
-    Gpr, Hint, Instruction, LogicalOperand, MemoryAddress, MemoryIndex, MemoryOperation,
-    MemoryRegister, OperandRegister, PairMemory, RegisterBranch, ScalarMemory, decode_instruction,
+    AddressBase, AtomicTransfer, AtomicTransferKind, Barrier, BarrierKind, Branch, Decoded,
+    ExceptionKind, Extend, GUEST_CPU_PROFILE, Gpr, Hint, Instruction, LogicalOperand,
+    MemoryAddress, MemoryIndex, MemoryOperation, MemoryRegister, OperandRegister, PairMemory,
+    RegisterBranch, ScalarMemory, decode_instruction,
 };
 use alloc::vec::Vec;
 
@@ -311,6 +312,10 @@ pub(crate) fn split_block_for_run(
 enum InlineMemory {
     Scalar(ScalarMemory),
     Pair(PairMemory),
+    /// Non-exclusive load-acquire / store-release (`LDAR`/`LDARB`/`LDARH`,
+    /// `STLR`/`STLRB`/`STLRH`): no exclusive monitor interaction, natural
+    /// alignment checked inline, emitted directly as the host ordered access.
+    AcquireRelease(AtomicTransfer),
 }
 
 // Admit integer loads and stores (sign-extending loads included) at an
@@ -373,6 +378,13 @@ fn inline_op(i: &GuestInstruction) -> Option<InlineMemory> {
         {
             Some(InlineMemory::Pair(op))
         }
+        Instruction::AtomicTransfer(
+            op @ AtomicTransfer {
+                kind: AtomicTransferKind::LoadAcquire | AtomicTransferKind::StoreRelease,
+                second: None,
+                ..
+            },
+        ) => Some(InlineMemory::AcquireRelease(op)),
         _ => None,
     }
 }
@@ -388,6 +400,9 @@ pub(crate) fn is_inline_memory_op(i: &GuestInstruction) -> Option<bool> {
                 ..
             }) | InlineMemory::Pair(PairMemory {
                 operation: MemoryOperation::Store,
+                ..
+            }) | InlineMemory::AcquireRelease(AtomicTransfer {
+                kind: AtomicTransferKind::StoreRelease,
                 ..
             })
         )
@@ -443,7 +458,11 @@ pub mod frame {
     pub const FPSR: u32 = 0x190;
     pub const HOST_FPCR: u32 = 0x198;
     pub const HOST_FPSR: u32 = 0x1a0;
-    pub const SLOTS: usize = 54;
+    pub const INLINE_READ_VA_1: u32 = 0x1a8;
+    pub const INLINE_READ_PTR_1: u32 = 0x1b0;
+    pub const INLINE_WRITE_VA_1: u32 = 0x1b8;
+    pub const INLINE_WRITE_PTR_1: u32 = 0x1c0;
+    pub const SLOTS: usize = 58;
 
     pub const CHAIN_INDEX_BITS: u32 = 6;
     pub const CHAIN_SLOTS: usize = 1 << CHAIN_INDEX_BITS;
@@ -1122,6 +1141,10 @@ impl Emitter {
                     None,
                 )
             }
+            InlineMemory::AcquireRelease(op) => {
+                let bytes = op.size.bytes() as i64;
+                (op.base, 0, bytes, bytes, None, None, None)
+            }
         };
         let rn = gpr_number(base).unwrap_or(SP);
         let rt = i.word & 31;
@@ -1140,12 +1163,25 @@ impl Emitter {
             }) | InlineMemory::Pair(PairMemory {
                 operation: MemoryOperation::Store,
                 ..
+            }) | InlineMemory::AcquireRelease(AtomicTransfer {
+                kind: AtomicTransferKind::StoreRelease,
+                ..
             })
         );
-        let (page_slot, ptr_slot) = if store {
-            (frame::INLINE_WRITE_VA, frame::INLINE_WRITE_PTR)
+        let (page_slot_0, ptr_slot_0, page_slot_1, ptr_slot_1) = if store {
+            (
+                frame::INLINE_WRITE_VA,
+                frame::INLINE_WRITE_PTR,
+                frame::INLINE_WRITE_VA_1,
+                frame::INLINE_WRITE_PTR_1,
+            )
         } else {
-            (frame::INLINE_READ_VA, frame::INLINE_READ_PTR)
+            (
+                frame::INLINE_READ_VA,
+                frame::INLINE_READ_PTR,
+                frame::INLINE_READ_VA_1,
+                frame::INLINE_READ_PTR_1,
+            )
         };
         let w = &mut self.words;
         w.push(encode::stp(address, temp, SP, frame::SCRATCH as i32));
@@ -1178,14 +1214,9 @@ impl Emitter {
             Some((rm, option, amount)) => encode::add_ext(address, base_reg, rm, option, amount),
             None => step(address, base_reg, magnitude & 4095),
         });
-        // Compare the whole virtual page tag, preserving guest NZCV.
-        w.push(encode::ldr(temp, SP, page_slot));
-        w.push(encode::eor(temp, address, temp));
-        w.push(encode::ubfx(temp, temp, 12, 52));
-        let tag_miss = w.len();
-        w.push(0);
         // Natural element alignment; for a single element it also proves the
-        // access fits in the borrowed page.
+        // access fits in the borrowed page. Checked before the 2-slot lookup
+        // so `temp` is free to carry the winning host page pointer.
         let alignment_miss = if element > 1 {
             w.push(encode::ubfx(temp, address, 0, element.trailing_zeros()));
             let site = w.len();
@@ -1205,7 +1236,27 @@ impl Emitter {
         } else {
             None
         };
-        w.push(encode::ldr(temp, SP, ptr_slot));
+        // Compare the whole virtual page tag against slot 0, then slot 1,
+        // preserving guest NZCV. Two slots keep the stack page and the hot
+        // data/zone page resident together instead of thrashing on every call.
+        w.push(encode::ldr(temp, SP, page_slot_0));
+        w.push(encode::eor(temp, address, temp));
+        w.push(encode::ubfx(temp, temp, 12, 52));
+        let hit0_branch = w.len();
+        w.push(0);
+        w.push(encode::ldr(temp, SP, page_slot_1));
+        w.push(encode::eor(temp, address, temp));
+        w.push(encode::ubfx(temp, temp, 12, 52));
+        let tag_miss = w.len();
+        w.push(0);
+        w.push(encode::ldr(temp, SP, ptr_slot_1));
+        let after_slot1 = w.len();
+        w.push(0);
+        let hit0 = w.len();
+        w[hit0_branch] = encode::cbz(temp, false, hit0 - hit0_branch);
+        w.push(encode::ldr(temp, SP, ptr_slot_0));
+        let check_ptr = w.len();
+        w[after_slot1] = encode::b(4 * (check_ptr - after_slot1) as i64);
         let ptr_miss = w.len();
         w.push(0);
         w.push(encode::ubfx(address, address, 0, 12));
@@ -1224,6 +1275,8 @@ impl Emitter {
             }) => (i.word & !0x003f_ffe0) | (1 << 24) | (address << 5),
             InlineMemory::Scalar(_) => (i.word & !0x003f_ffe0) | (address << 5),
             InlineMemory::Pair(_) => (i.word & !0x01bf_83e0) | (0b10 << 23) | (address << 5),
+            // LDAR/STLR have no immediate offset; replace only Rn (bits 9:5).
+            InlineMemory::AcquireRelease(_) => (i.word & !(0x1f << 5)) | (address << 5),
         });
         // Writeback happens only once the access completed: the base is the
         // guest's own register (never a scratch or a transfer register), or
@@ -1561,8 +1614,8 @@ mod inline_pair_tests {
             assert!(span + 3 < pair, "span check before the access");
             let tag = words
                 .iter()
-                .position(|&w| w == encode::ubfx(temp, temp, 12, 52))
-                .expect("page tag check")
+                .rposition(|&w| w == encode::ubfx(temp, temp, 12, 52))
+                .expect("second-slot page tag check")
                 + 1;
             let slow = target(&words, tag);
             assert!(slow > pair, "the slow path follows the access");
@@ -1668,5 +1721,72 @@ mod inline_pair_tests {
         // ldr x1, [x3, x9, lsl #3]
         let words = emitted(0xf869_7861);
         assert!(words.contains(&encode::add_ext(10, 3, 9, 0b011, 3)));
+    }
+
+    /// #3901: non-exclusive load-acquire and store-release (`LDAR`/`LDARB`/
+    /// `LDARH`, `STLR`/`STLRB`/`STLRH`) dominate EL1 atomic loads/stores and
+    /// run inline with their host ordered opcode at the translated base, while
+    /// exclusives (`LDXR`/`LDAXR`/`STXR`/`STLXR`/`LDAXP`/`STLXP`) stay on the
+    /// handler to own the exclusive monitor.
+    #[test]
+    fn non_exclusive_acquire_release_runs_inline_and_exclusives_stay_on_handler() {
+        for (word, host, text) in [
+            // ldar w8, [x0] -> ldar w8, [x9]
+            (0x88df_fc08_u32, 0x88df_fd28_u32, "ldar w8, [x0]"),
+            // ldar x0, [x0] -> ldar x0, [x9]
+            (0xc8df_fc00, 0xc8df_fd20, "ldar x0, [x0]"),
+            // ldarb w1, [x2] -> ldarb w1, [x9]
+            (0x08df_fc41, 0x08df_fd21, "ldarb w1, [x2]"),
+            // ldarh w1, [x2] -> ldarh w1, [x9]
+            (0x48df_fc41, 0x48df_fd21, "ldarh w1, [x2]"),
+            // stlr x1, [x2] -> stlr x1, [x9]
+            (0xc89f_fc41, 0xc89f_fd21, "stlr x1, [x2]"),
+            // stlr w1, [x2] -> stlr w1, [x9]
+            (0x889f_fc41, 0x889f_fd21, "stlr w1, [x2]"),
+            // stlrb w1, [x2] -> stlrb w1, [x9]
+            (0x089f_fc41, 0x089f_fd21, "stlrb w1, [x2]"),
+            // stlrh w1, [x2] -> stlrh w1, [x9]
+            (0x489f_fc41, 0x489f_fd21, "stlrh w1, [x2]"),
+            // ldar x0, [sp] -> ldar x0, [x9]
+            (0xc8df_ffe0, 0xc8df_fd20, "ldar x0, [sp]"),
+        ] {
+            assert!(admitted(word), "{text} ({word:#010x}) must run inline");
+            let words = emitted(word);
+            assert!(
+                words.contains(&host),
+                "{text} ({word:#010x}): expected host word {host:#010x} in {words:x?}"
+            );
+        }
+        for (word, text) in [
+            (0xc85f_7c20_u32, "ldxr x0, [x1]"),
+            (0xc85f_fc20, "ldaxr x0, [x1]"),
+            (0xc802_7c20, "stxr w2, x0, [x1]"),
+            (0xc802_fc20, "stlxr w2, x0, [x1]"),
+            (0xc87f_8420, "ldaxp x0, x1, [x2]"),
+            (0xc823_8440, "stlxp w3, x0, x1, [x2]"),
+        ] {
+            assert!(
+                !admitted(word),
+                "{text} ({word:#010x}) must stay on the handler"
+            );
+        }
+    }
+
+    /// #3901: inline loads and stores probe both MRU page slots (`VA`/`PTR`
+    /// and `VA_1`/`PTR_1`) so a stack page and a data/zone page stay resident
+    /// together without thrashing to the handler.
+    #[test]
+    fn two_slot_inline_lookup_checks_both_page_slots() {
+        let read_words = emitted(0xc8df_fc00); // ldar x0, [x0]
+        assert!(read_words.contains(&encode::ldr(10, SP, frame::INLINE_READ_VA)));
+        assert!(read_words.contains(&encode::ldr(10, SP, frame::INLINE_READ_VA_1)));
+        assert!(read_words.contains(&encode::ldr(10, SP, frame::INLINE_READ_PTR)));
+        assert!(read_words.contains(&encode::ldr(10, SP, frame::INLINE_READ_PTR_1)));
+
+        let write_words = emitted(0xc89f_fc41); // stlr x1, [x2]
+        assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_VA)));
+        assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_VA_1)));
+        assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_PTR)));
+        assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_PTR_1)));
     }
 }

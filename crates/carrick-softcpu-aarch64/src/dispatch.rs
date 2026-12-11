@@ -5,7 +5,8 @@
 //! the current execute translation and the memory owner's code generation.
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
-    self, CodeGeneration, Event, ExclusiveMonitor, GuestMemory, InlineRam, MemoryFault, Outcome,
+    self, CodeGeneration, Event, ExclusiveMonitor, GuestMemory, InlineRamSlots, MemoryFault,
+    Outcome,
 };
 use crate::mmu::{self, AccessClass, PermissionMode, Stage1Error, Stage1Registers};
 use crate::state::{CpuState, ExceptionLevel, ProgramCounter, VirtualAddress};
@@ -29,9 +30,9 @@ use core::sync::atomic::{AtomicU8, Ordering};
 /// Permission-checked virtual page tags and RAM loans, live for one launch.
 #[derive(Default)]
 pub struct BlockMemory<'a> {
-    pub read: Option<GuestVa>,
-    pub write: Option<GuestVa>,
-    pub ram: InlineRam<'a>,
+    pub read: [Option<GuestVa>; 2],
+    pub write: [Option<GuestVa>; 2],
+    pub ram: InlineRamSlots<'a>,
 }
 
 /// Checkpoint bound even for a path with no pending event or helper exit:
@@ -689,12 +690,12 @@ fn classify_memory_exit<M>(
             if monitor.is_open() {
                 return MemoryExitCause::InlineWriteMonitorOpen;
             }
-            if memory.last_write.is_none() {
+            if memory.last_write[0].is_none() {
                 return MemoryExitCause::InlineWriteNoLoan;
             }
             return MemoryExitCause::InlineWriteMiss;
         }
-        if memory.last_read.is_none() {
+        if memory.last_read[0].is_none() {
             return MemoryExitCause::InlineReadNoLoan;
         }
         return MemoryExitCause::InlineReadMiss;
@@ -774,10 +775,17 @@ struct MeasuredMemory<'a, M> {
     walks: u64,
     retain_stage1: bool,
     tlb: Option<PhysicalTlb<Stage1Registers, PermissionMode>>,
-    last_read: Option<GuestVa>,
-    last_write: Option<GuestVa>,
+    last_read: [Option<GuestVa>; 2],
+    last_write: [Option<GuestVa>; 2],
     code_writes: Option<Vec<FrameGpa>>,
     code_write_failed: bool,
+}
+
+fn record_mru_page(slots: &mut [Option<GuestVa>; 2], page: GuestVa) {
+    if slots[0] != Some(page) {
+        slots[1] = slots[0];
+        slots[0] = Some(page);
+    }
 }
 
 impl<M: GuestMemory> MeasuredMemory<'_, M> {
@@ -800,18 +808,18 @@ impl<M: GuestMemory> MeasuredMemory<'_, M> {
             )
             .map(Gpa::to_frame_gpa)
         };
-        let read = self
+        let reads = self
             .last_read
-            .and_then(|page| probe(page, LeafAccess::Read));
-        let write = self
-            .last_write
-            .filter(|_| !monitor.is_open())
-            .and_then(|page| probe(page, LeafAccess::Write))
-            .filter(|frame| *frame != code_frame);
+            .map(|p| p.and_then(|page| probe(page, LeafAccess::Read)));
+        let writes = self.last_write.map(|p| {
+            p.filter(|_| !monitor.is_open())
+                .and_then(|page| probe(page, LeafAccess::Write))
+                .filter(|frame| *frame != code_frame)
+        });
         BlockMemory {
             read: self.last_read,
             write: self.last_write,
-            ram: self.inner.inline_ram(read, write),
+            ram: self.inner.inline_ram_slots(reads, writes),
         }
     }
 }
@@ -866,10 +874,10 @@ impl<M: GuestMemory> GuestMemory for MeasuredMemory<'_, M> {
         let mode = PermissionMode::for_access(cpu, access, class);
         if self.retain_stage1 {
             if class == AccessClass::Ordinary {
-                let page = Some(GuestVa::new(va.raw() & !(CODE_PAGE_BYTES - 1)));
+                let page = GuestVa::new(va.raw() & !(CODE_PAGE_BYTES - 1));
                 match access {
-                    LeafAccess::Read => self.last_read = page,
-                    LeafAccess::Write => self.last_write = page,
+                    LeafAccess::Read => record_mru_page(&mut self.last_read, page),
+                    LeafAccess::Write => record_mru_page(&mut self.last_write, page),
                     LeafAccess::Execute => {}
                 }
             }
@@ -970,8 +978,8 @@ fn run_inner<X: ExecuteBlock>(
         inner: memory,
         walks: 0,
         tlb: None,
-        last_read: None,
-        last_write: None,
+        last_read: [None, None],
+        last_write: [None, None],
         code_writes: chaining.then(Vec::new),
         code_write_failed: false,
     };
@@ -1882,5 +1890,58 @@ mod tests {
         );
         assert_eq!(cpu.el1.elr, ProgramCounter(user_entry + 4));
         assert_eq!(cpu.el1.esr.0, (0x15 << 26) | (1 << 25));
+    }
+
+    #[test]
+    fn two_slot_mru_retains_two_pages_without_thrashing() {
+        let mut slots = [None, None];
+        let page_a = GuestVa::new(0x1000);
+        let page_b = GuestVa::new(0x2000);
+        let page_c = GuestVa::new(0x3000);
+
+        record_mru_page(&mut slots, page_a);
+        assert_eq!(slots, [Some(page_a), None]);
+
+        record_mru_page(&mut slots, page_b);
+        assert_eq!(slots, [Some(page_b), Some(page_a)]);
+
+        // Re-accessing the hot slot keeps both pages live.
+        record_mru_page(&mut slots, page_b);
+        assert_eq!(slots, [Some(page_b), Some(page_a)]);
+
+        // Alternating between page_a and page_b keeps both in slots 0 and 1.
+        record_mru_page(&mut slots, page_a);
+        assert_eq!(slots, [Some(page_a), Some(page_b)]);
+
+        // A third page evicts the older slot while keeping the most recent one.
+        record_mru_page(&mut slots, page_c);
+        assert_eq!(slots, [Some(page_c), Some(page_a)]);
+    }
+
+    #[test]
+    fn inline_ram_slots_refuses_write_pointer_for_read_only_page() {
+        use crate::handler::{InlinePage, InlineRamSlots};
+        let ro = [0x11u8; CODE_PAGE_BYTES as usize];
+        let mut rw = [0x22u8; CODE_PAGE_BYTES as usize];
+        let ro_addr = ro.as_ptr() as u64;
+        let rw_addr = rw.as_mut_ptr() as u64;
+        let mut slots = InlineRamSlots::new(
+            [
+                Some(InlinePage::Read(&ro)),
+                Some(InlinePage::ReadWrite(&mut rw)),
+                None,
+                None,
+            ],
+            [Some(0), Some(1)],
+            // Deliberately pass the read-only page index 0 as write slot 0.
+            [Some(0), Some(1)],
+        );
+        let (read_ptrs, write_ptrs) = slots.ptrs();
+        assert_eq!(read_ptrs, [ro_addr, rw_addr]);
+        assert_eq!(
+            write_ptrs,
+            [0, rw_addr],
+            "read-only InlinePage must never yield a non-zero write pointer"
+        );
     }
 }

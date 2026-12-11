@@ -47,7 +47,6 @@ use carrick_softcpu_aarch64::translate::TranslatedBlock;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use carrick_softcpu_aarch64::{
     dispatch::{BlockMemory, ChainBudget, ChainExit, ResidentBlock},
-    handler::InlineRam,
     state::ProgramCounter,
     translate::frame,
 };
@@ -422,19 +421,7 @@ impl HostBlockRunner {
     ) -> ChainExit<HostCode> {
         let top = self.region.len() - 1;
         self.region[top].load_from(cpu);
-        let (read_ptr, write_ptr) = match &mut memory.ram {
-            InlineRam::None => (0, 0),
-            InlineRam::Separate { read, write } => (
-                read.map_or(0, |page| page.as_ptr() as u64),
-                write
-                    .as_deref_mut()
-                    .map_or(0, |page| page.as_mut_ptr() as u64),
-            ),
-            InlineRam::Shared(page) => {
-                let ptr = page.as_mut_ptr() as u64;
-                (ptr, ptr)
-            }
-        };
+        let (read_ptrs, write_ptrs) = memory.ram.ptrs();
         let slots = &mut self.region[top].slots;
         let bank = &self.links[usize::from(code.simd)];
         let mut remaining = 0;
@@ -449,10 +436,14 @@ impl HostBlockRunner {
                 .map_or(0, |pending| core::ptr::from_ref(pending) as u64);
             slots[frame::CHAIN_POLL_MASK as usize / 8] = u64::from(budget.poll_mask);
         }
-        slots[frame::INLINE_READ_VA as usize / 8] = memory.read.map_or(0, |va| va.raw());
-        slots[frame::INLINE_WRITE_VA as usize / 8] = memory.write.map_or(0, |va| va.raw());
-        slots[frame::INLINE_READ_PTR as usize / 8] = read_ptr;
-        slots[frame::INLINE_WRITE_PTR as usize / 8] = write_ptr;
+        slots[frame::INLINE_READ_VA as usize / 8] = memory.read[0].map_or(0, |va| va.raw());
+        slots[frame::INLINE_READ_VA_1 as usize / 8] = memory.read[1].map_or(0, |va| va.raw());
+        slots[frame::INLINE_WRITE_VA as usize / 8] = memory.write[0].map_or(0, |va| va.raw());
+        slots[frame::INLINE_WRITE_VA_1 as usize / 8] = memory.write[1].map_or(0, |va| va.raw());
+        slots[frame::INLINE_READ_PTR as usize / 8] = read_ptrs[0];
+        slots[frame::INLINE_READ_PTR_1 as usize / 8] = read_ptrs[1];
+        slots[frame::INLINE_WRITE_PTR as usize / 8] = write_ptrs[0];
+        slots[frame::INLINE_WRITE_PTR_1 as usize / 8] = write_ptrs[1];
         // Derived from the whole region: host signal frames land below `top`.
         let slot = self.region.as_mut_ptr().wrapping_add(top);
         // SAFETY: `code.entry` is the RX start of an emitted AAPCS64
@@ -473,7 +464,9 @@ impl HostBlockRunner {
             block_fn(slot)
         };
         self.region[top].slots[frame::INLINE_READ_PTR as usize / 8] = 0;
+        self.region[top].slots[frame::INLINE_READ_PTR_1 as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_WRITE_PTR as usize / 8] = 0;
+        self.region[top].slots[frame::INLINE_WRITE_PTR_1 as usize / 8] = 0;
         self.region[top].store_to(cpu);
         let slots = &mut self.region[top].slots;
         if budget.is_some() {
