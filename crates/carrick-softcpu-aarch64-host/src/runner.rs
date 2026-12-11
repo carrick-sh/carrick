@@ -933,7 +933,6 @@ pub fn soft_stall_census() -> String {
             census,
             "records 1..=4 (id, claim, tid, serial, custody, ctx): {records:?}"
         );
-        census.push_str(&crate::facade::snapshot_last_vcpu_census());
         let c = &zone.counters;
         let claims: Vec<u64> = c.host_claims.iter().map(|n| n.load(Relaxed)).collect();
         let _ = writeln!(

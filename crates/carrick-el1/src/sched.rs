@@ -127,6 +127,54 @@ pub mod object_wait;
 #[path = "sched/entry_switch.rs"]
 pub mod entry_switch;
 
+/// Per-slot latch recording that this EL1 entry started a fresh preemption
+/// slice (via a thread switch or first runnable publication) whose hardware
+/// timer must be re-anchored at [`El1Exit::seal`] right before `eret`, after
+/// return preparation (`arm_signal_user_return`, descriptor drain, and
+/// `cpu_enter_user`), matching x86 CPL0's `arm_slice` before `iretq`.
+mod slice_start {
+    use carrick_el1_abi::SlotId;
+
+    #[cfg(target_os = "none")]
+    mod cell {
+        use carrick_el1_abi::SlotId;
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        static OWED: [AtomicBool; carrick_sched_core::ZONE_SLOTS] =
+            [const { AtomicBool::new(false) }; carrick_sched_core::ZONE_SLOTS];
+
+        pub(super) fn swap(slot: SlotId, value: bool) -> bool {
+            OWED[usize::from(slot.raw())].swap(value, Ordering::Relaxed)
+        }
+    }
+
+    #[cfg(not(target_os = "none"))]
+    mod cell {
+        use carrick_el1_abi::SlotId;
+
+        std::thread_local! {
+            static OWED: [core::cell::Cell<bool>; carrick_sched_core::ZONE_SLOTS] =
+                const { [const { core::cell::Cell::new(false) }; carrick_sched_core::ZONE_SLOTS] };
+        }
+
+        pub(super) fn swap(slot: SlotId, value: bool) -> bool {
+            OWED.with(|owed| owed[usize::from(slot.raw())].replace(value))
+        }
+    }
+
+    pub(super) fn owe(slot: SlotId) {
+        let _ = cell::swap(slot, true);
+    }
+
+    pub(super) fn take(slot: SlotId) -> bool {
+        cell::swap(slot, false)
+    }
+}
+
+fn ns_to_ticks(ns: u64, freq: u64) -> u64 {
+    (u128::from(ns) * u128::from(freq) / 1_000_000_000) as u64
+}
+
 /// The execution venue that owns an EL1 exit for the loaded slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeEntryVenue {
@@ -440,7 +488,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         Ok(record)
     }
     pub fn ticks(&self, ns: u64) -> u64 {
-        (u128::from(ns) * u128::from(self.cpu.freq()) / 1_000_000_000) as u64
+        ns_to_ticks(ns, self.cpu.freq())
     }
 
     /// Serve a futex wake in the ring. It always finishes here (#1941): a
@@ -711,6 +759,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         }
         if self.zone.slot(slot).queued_since() == 0 {
             self.zone.note_queued_since(slot, self.cpu.now());
+            slice_start::owe(slot);
         }
         self.program_timer(true);
     }
@@ -855,6 +904,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         }
         if zone.slot(slot).queued() != 0 {
             zone.slot(slot).restart_slice(self.cpu.now());
+            slice_start::owe(slot);
         }
         self.program_timer(true);
         LoadResult::Running
@@ -1078,6 +1128,7 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
             if since == 0 {
                 // Queued from another vCPU: the slice starts now.
                 zone.slot(slot).restart_slice(now);
+                slice_start::owe(slot);
                 since = now;
             }
             if now >= since.saturating_add(self.ticks(PREEMPT_SLICE_NS)) {
@@ -1328,6 +1379,10 @@ impl<C: ThreadCpu, U: UserWord> WakeMechanics for Sched<'_, C, U> {
         self.cpu.now()
     }
     fn arm_slice_timer(&mut self) {
+        let s = self.zone.slot(self.slot);
+        if s.timer_cval() == 0 && s.queued() != 0 {
+            slice_start::owe(self.slot);
+        }
         self.program_timer(true);
     }
     fn mark_pending_host_work(&mut self) {
@@ -1430,11 +1485,15 @@ impl El1Exit {
                         zone.current_record_ref(slot),
                         carrick_sched_core::CounterTick::new(cpu.now()),
                     );
+                    if slice_start::take(slot) {
+                        refresh_started_slice(zone, slot, cpu);
+                    }
                 }
                 Self::Served
             }
             Action::Forward => {
                 if let Some(slot) = slot {
+                    let _ = slice_start::take(slot);
                     zone.cpu_leave_slot(slot, carrick_sched_core::CounterTick::new(cpu.now()));
                 }
                 Self::Forward
@@ -1446,17 +1505,22 @@ impl El1Exit {
                         zone.current_record_ref(slot),
                         carrick_sched_core::CounterTick::new(cpu.now()),
                     );
+                    if slice_start::take(slot) {
+                        refresh_started_slice(zone, slot, cpu);
+                    }
                 }
                 Self::ServedWithWork
             }
             Action::HostCustody => {
                 if let Some(slot) = slot {
+                    let _ = slice_start::take(slot);
                     zone.cpu_leave_slot(slot, carrick_sched_core::CounterTick::new(cpu.now()));
                 }
                 Self::HostCustody
             }
             Action::Idle => match slot {
                 Some(slot) => {
+                    let _ = slice_start::take(slot);
                     zone.cpu_leave_slot(slot, carrick_sched_core::CounterTick::new(cpu.now()));
                     Self::Idle(leave_space(zone, slot, cpu))
                 }
@@ -1464,6 +1528,31 @@ impl El1Exit {
             },
         }
     }
+}
+
+/// Re-anchor a preemption slice started earlier in this EL1 entry at the
+/// final user-return boundary (after `arm_signal_user_return`, descriptor
+/// drains, and `cpu_enter_user`), matching x86 CPL0's `arm_slice` before
+/// `iretq`. Without this, an EL1 epilogue slower than `PREEMPT_SLICE_NS`
+/// returns to EL0 with the virtual timer already expired, preempting before
+/// a single EL0 instruction retires.
+fn refresh_started_slice(zone: &ZoneTables, slot: SlotId, cpu: &mut impl ThreadCpu) {
+    let s = zone.slot(slot);
+    if s.queued() == 0 {
+        return;
+    }
+    let now = cpu.now();
+    s.restart_slice(now);
+    let freq = cpu.freq();
+    let slice_end = now.saturating_add(ns_to_ticks(PREEMPT_SLICE_NS, freq));
+    let mut cval = zone
+        .hardware_deadline(slot)
+        .map_or(slice_end, |deadline| deadline.min(slice_end));
+    if cval <= now {
+        cval = now.saturating_add(ns_to_ticks(TIMER_RETRY_NS, freq));
+    }
+    cpu.set_timer(Some(cval));
+    s.set_timer_cval(cval);
 }
 
 /// The word `carrick_el1_syscall` returns to the vector: an encoded
