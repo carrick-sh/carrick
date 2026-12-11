@@ -740,11 +740,13 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
         }
         // A zone-parked thread's registers are in its record and the vCPU
         // holds EL1's idle frame: its save keeps the image it was loaded
-        // with, which its resume completes from the record.
+        // with (cleared of any stale syscall continuation), which its resume
+        // completes from the record.
         let parked = self.zone_parked.swap(false, Ordering::AcqRel);
         let SoftSeatView { engine, zone, .. } = seat.view()?;
         let cpu = if parked {
-            self.loaded_image()?
+            engine.discard_terminal_syscall_continuation()?;
+            clear_syscall_continuation(self.loaded_image()?)
         } else {
             engine.snapshot_task_state_from_live_executor()?
         };
@@ -758,6 +760,20 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
 
     fn commit_saved(&self, (): ()) -> Result<(), TrapError> {
         Ok(())
+    }
+}
+
+/// Strip any detached mailbox syscall continuation from a zone-parked image so
+/// loading the thread back to run `resume_zone_wait` never re-imports a retired
+/// syscall continuation into the live executor mailbox.
+fn clear_syscall_continuation(state: GuestCpuState) -> GuestCpuState {
+    match state {
+        GuestCpuState::Aarch64V1(v1) => {
+            let mut cleared = (*v1).clone();
+            cleared.syscall_continuation = None;
+            GuestCpuState::from_aarch64_v1(cleared)
+        }
+        other => other,
     }
 }
 
@@ -1437,7 +1453,7 @@ impl SoftA64ExitService {
                             };
                             engine.discard_terminal_syscall_continuation()?;
                             lane.seat_mut().idle_parked = false;
-                            *binding.image_slot()? = Some(state);
+                            *binding.image_slot()? = Some(clear_syscall_continuation(state));
                             let capture = ContinuationCapture::from_lease(
                                 &context,
                                 submission.execution_lease_mut()?,
