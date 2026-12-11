@@ -7618,6 +7618,117 @@ mod tests {
         }
     }
 
+    /// #3834 P0-1: `OpenSink::Native` passes the serving carrier's
+    /// `GuestCpuCount` (`OpenContext::guest_cpus`) to `ProcVfs::open`, so a
+    /// non-default carrier CPU topology renders identical `/proc/cpuinfo` and
+    /// `/proc/stat` for native callers and `OpenSink::Task` callers alike.
+    #[test]
+    fn native_open_proc_cpu_topology_matches_carrier_guest_cpus() {
+        let default_cpus = crate::kernel::scheduler::default_guest_cpu_count();
+        let non_default = if default_cpus == 3 { 5 } else { 3 };
+        assert_ne!(non_default, default_cpus);
+
+        for native_x86 in [false, true] {
+            let mut fixture = writable_fixture(Upper::Memory);
+            fixture.dispatcher.proc.lock().native_x86_64 = native_x86;
+            fixture
+                .dispatcher
+                .kernel_binding
+                .read()
+                .kernel()
+                .publish_guest_cpu_count(non_default);
+            let authority = authority_of(&fixture.dispatcher);
+            let files = fixture
+                .dispatcher
+                .capture_one_task_context()
+                .unwrap()
+                .resources()
+                .files();
+
+            let read_native = |fixture: &Fixture, path: &[u8]| -> Vec<u8> {
+                let fd = fixture.venue_open(&authority, path, carrick_abi::LINUX_O_RDONLY, 0);
+                let name = String::from_utf8_lossy(path);
+                assert!(fd >= 0, "native_x86={native_x86} open {name} failed: {fd}");
+                let (read, bytes) = fixture.result(
+                    None,
+                    record(
+                        fixture.table,
+                        HostFileOp::Read,
+                        fd as i32,
+                        [0; 4],
+                        &[],
+                        16384,
+                    ),
+                );
+                assert_eq!(read as usize, bytes.len(), "{name}: read length");
+                bytes
+            };
+
+            let read_host_task = |dispatcher: &mut SyscallDispatcher, path_nul: &[u8]| -> Vec<u8> {
+                let fd = root_openat(dispatcher, path_nul, carrick_abi::LINUX_O_RDONLY);
+                let name = String::from_utf8_lossy(&path_nul[..path_nul.len() - 1]);
+                assert!(fd >= 0, "host open {name} failed: {fd}");
+                let description = files
+                    .slot(FileSlotNumber::for_open_fd(fd as i32).unwrap())
+                    .unwrap()
+                    .description();
+                let mut host_bytes = Vec::new();
+                assert_eq!(
+                    description.inspect_kind(|open| {
+                        if let super::super::fd_table::OpenDescription::SyntheticFile {
+                            contents,
+                            ..
+                        } = open
+                        {
+                            host_bytes = contents.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    }),
+                    Some(true),
+                    "{name}: expected SyntheticFile description"
+                );
+                host_bytes
+            };
+
+            let native_cpuinfo = read_native(&fixture, b"/proc/cpuinfo");
+            let task_cpuinfo = read_host_task(&mut fixture.dispatcher, b"/proc/cpuinfo\0");
+            assert_eq!(
+                native_cpuinfo, task_cpuinfo,
+                "native_x86={native_x86} /proc/cpuinfo must match OpenSink::Task for non-default GuestCpuCount={non_default}"
+            );
+            let cpuinfo_text = String::from_utf8_lossy(&native_cpuinfo);
+            let processor_count = cpuinfo_text
+                .lines()
+                .filter(|line| line.starts_with("processor\t:"))
+                .count();
+            assert_eq!(
+                processor_count, non_default,
+                "native_x86={native_x86} /proc/cpuinfo must report {non_default} processors (not default {default_cpus}): {cpuinfo_text}"
+            );
+
+            let native_stat = read_native(&fixture, b"/proc/stat");
+            let task_stat = read_host_task(&mut fixture.dispatcher, b"/proc/stat\0");
+            assert_eq!(
+                native_stat, task_stat,
+                "native_x86={native_x86} /proc/stat must match OpenSink::Task for non-default GuestCpuCount={non_default}"
+            );
+            let stat_text = String::from_utf8_lossy(&native_stat);
+            let per_cpu_lines = stat_text
+                .lines()
+                .filter(|line| {
+                    line.strip_prefix("cpu")
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                })
+                .count();
+            assert_eq!(
+                per_cpu_lines, non_default,
+                "native_x86={native_x86} /proc/stat must report {non_default} cpuN lines (not default {default_cpus}): {stat_text}"
+            );
+        }
+    }
+
     /// Two live processes: the root, opening through its host task and host
     /// fd table, and a native fork child whose descriptors live in its own
     /// ring table. Each opens through its own path. The child's descriptor

@@ -3932,9 +3932,10 @@ mod staged_splice_readiness_tests {
         use carrick_abi::{
             LINUX_AF_ALG, LINUX_AF_BLUETOOTH, LINUX_AF_CAN, LINUX_AF_INET, LINUX_AF_INET6,
             LINUX_AF_NETLINK, LINUX_AF_QIPCRTR, LINUX_AF_RDS, LINUX_AF_UNSPEC, LINUX_EAFNOSUPPORT,
-            LINUX_EINVAL, LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT, LINUX_IPPROTO_TCP,
-            LINUX_IPPROTO_UDP, LINUX_SOCK_DGRAM, LINUX_SOCK_RAW, LINUX_SOCK_RDM,
-            LINUX_SOCK_SEQPACKET, LINUX_SOCK_STREAM,
+            LINUX_EINVAL, LINUX_EPROTONOSUPPORT, LINUX_ESOCKTNOSUPPORT, LINUX_IPPROTO_ICMP,
+            LINUX_IPPROTO_ICMPV6, LINUX_IPPROTO_SCTP, LINUX_IPPROTO_TCP, LINUX_IPPROTO_UDP,
+            LINUX_SOCK_DGRAM, LINUX_SOCK_RAW, LINUX_SOCK_RDM, LINUX_SOCK_SEQPACKET,
+            LINUX_SOCK_STREAM,
         };
 
         const SYS_SOCKET: u64 = 198;
@@ -3978,31 +3979,50 @@ mod staged_splice_readiness_tests {
                 "domain={domain}"
             );
         }
-        assert_eq!(
-            call(LINUX_AF_CAN, 99, 0),
-            DispatchOutcome::errno(LINUX_EINVAL)
-        );
-        assert_eq!(
-            call(LINUX_AF_NETLINK, 99, 0),
-            DispatchOutcome::errno(LINUX_EINVAL)
-        );
+        for (domain, sock_type, proto) in [
+            (LINUX_AF_CAN, 99, 0),
+            (LINUX_AF_NETLINK, 99, 0),
+            (LINUX_AF_INET, LINUX_SOCK_STREAM, -1),
+            (LINUX_AF_INET, LINUX_SOCK_DGRAM, -1),
+            (LINUX_AF_INET, LINUX_SOCK_RDM, -1),
+            (LINUX_AF_INET, LINUX_SOCK_SEQPACKET, -1),
+            (LINUX_AF_INET, LINUX_SOCK_RAW, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_STREAM, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_DGRAM, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_RDM, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_SEQPACKET, -1),
+            (LINUX_AF_INET6, LINUX_SOCK_RAW, -1),
+        ] {
+            assert_eq!(
+                call(domain, sock_type, proto),
+                DispatchOutcome::errno(LINUX_EINVAL),
+                "domain={domain} type={sock_type} proto={proto}"
+            );
+        }
         for (domain, sock_type, proto) in [
             (LINUX_AF_NETLINK, LINUX_SOCK_STREAM, 0),
             (LINUX_AF_NETLINK, LINUX_SOCK_SEQPACKET, 0),
             (LINUX_AF_NETLINK, LINUX_SOCK_RDM, 0),
             (LINUX_AF_INET, LINUX_SOCK_RDM, 0),
             (LINUX_AF_INET6, LINUX_SOCK_RDM, 0),
+            (LINUX_AF_INET, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_INET6, LINUX_SOCK_SEQPACKET, 0),
+            (LINUX_AF_INET, LINUX_SOCK_SEQPACKET, LINUX_IPPROTO_SCTP),
+            (LINUX_AF_INET6, LINUX_SOCK_SEQPACKET, LINUX_IPPROTO_SCTP),
+            (LINUX_AF_INET, LINUX_SOCK_SEQPACKET, LINUX_IPPROTO_TCP),
         ] {
             assert_eq!(
                 call(domain, sock_type, proto),
                 DispatchOutcome::errno(LINUX_ESOCKTNOSUPPORT),
-                "domain={domain} type={sock_type}"
+                "domain={domain} type={sock_type} proto={proto}"
             );
         }
         for (domain, sock_type, proto) in [
             (LINUX_AF_INET, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
             (LINUX_AF_INET, LINUX_SOCK_DGRAM, LINUX_IPPROTO_TCP),
+            (LINUX_AF_INET, LINUX_SOCK_DGRAM, LINUX_IPPROTO_ICMPV6),
             (LINUX_AF_INET6, LINUX_SOCK_STREAM, LINUX_IPPROTO_UDP),
+            (LINUX_AF_INET6, LINUX_SOCK_DGRAM, LINUX_IPPROTO_ICMP),
             (LINUX_AF_NETLINK, LINUX_SOCK_DGRAM, 99),
             (LINUX_AF_NETLINK, LINUX_SOCK_RAW, -1),
         ] {

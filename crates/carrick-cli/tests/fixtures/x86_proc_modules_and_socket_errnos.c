@@ -103,17 +103,24 @@ static void run_checks(void) {
     report_errno("sock.qipcrtr", syscall(SYS_socket, 42, SOCK_DGRAM, 0));
     report_errno("sock.unknown", syscall(SYS_socket, 999, SOCK_STREAM, 0));
 
-    // 3. Invalid socket type / flags -> EINVAL (-22) before family check.
+    // 3. Invalid socket type / flags / negative INET protocol -> EINVAL (-22).
     report_errno("sock.can_bad_type", syscall(SYS_socket, 29, 99, 0));
     report_errno("sock.inet_bad_type", syscall(SYS_socket, AF_INET, 99, 0));
     report_errno("sock.inet_bad_flags", syscall(SYS_socket, AF_INET, SOCK_STREAM | 0x01000000, 0));
     report_errno("sock.netlink_bad_type", syscall(SYS_socket, AF_NETLINK, 99, 0));
+    report_errno("sock.inet_stream_neg", syscall(SYS_socket, AF_INET, SOCK_STREAM, -1));
+    report_errno("sock.inet_dgram_neg", syscall(SYS_socket, AF_INET, SOCK_DGRAM, -1));
+    report_errno("sock.inet_rdm_neg", syscall(SYS_socket, AF_INET, SOCK_RDM, -1));
+    report_errno("sock.inet_seqpacket_neg", syscall(SYS_socket, AF_INET, SOCK_SEQPACKET, -1));
+    report_errno("sock.inet6_stream_neg", syscall(SYS_socket, AF_INET6, SOCK_STREAM, -1));
 
     // 4. Unsupported protocols within served families -> EPROTONOSUPPORT (-93).
     report_errno("sock.inet_stream_udp", syscall(SYS_socket, AF_INET, SOCK_STREAM, IPPROTO_UDP));
     report_errno("sock.inet_dgram_tcp", syscall(SYS_socket, AF_INET, SOCK_DGRAM, IPPROTO_TCP));
+    report_errno("sock.inet_dgram_icmpv6", syscall(SYS_socket, AF_INET, SOCK_DGRAM, IPPROTO_ICMPV6));
     report_errno("sock.inet_raw_zero", syscall(SYS_socket, AF_INET, SOCK_RAW, 0));
     report_errno("sock.inet6_stream_udp", syscall(SYS_socket, AF_INET6, SOCK_STREAM, IPPROTO_UDP));
+    report_errno("sock.inet6_dgram_icmp", syscall(SYS_socket, AF_INET6, SOCK_DGRAM, IPPROTO_ICMP));
     report_errno("sock.netlink_bad_proto", syscall(SYS_socket, AF_NETLINK, SOCK_DGRAM, 99));
 
     // 5. Unsupported socket types for served families -> ESOCKTNOSUPPORT (-94).
@@ -122,6 +129,10 @@ static void run_checks(void) {
     report_errno("sock.netlink_rdm", syscall(SYS_socket, AF_NETLINK, SOCK_RDM, 0));
     report_errno("sock.inet_rdm", syscall(SYS_socket, AF_INET, SOCK_RDM, 0));
     report_errno("sock.inet6_rdm", syscall(SYS_socket, AF_INET6, SOCK_RDM, 0));
+    report_errno("sock.inet_seqpacket", syscall(SYS_socket, AF_INET, SOCK_SEQPACKET, 0));
+    report_errno("sock.inet6_seqpacket", syscall(SYS_socket, AF_INET6, SOCK_SEQPACKET, 0));
+    report_errno("sock.inet_seqpacket_sctp", syscall(SYS_socket, AF_INET, SOCK_SEQPACKET, 132));
+    report_errno("sock.inet6_seqpacket_sctp", syscall(SYS_socket, AF_INET6, SOCK_SEQPACKET, 132));
 
     // 6. Supported carrier sockets -> valid fd.
     report_fd("sock.inet_sctp", syscall(SYS_socket, AF_INET, SOCK_STREAM, 132));
