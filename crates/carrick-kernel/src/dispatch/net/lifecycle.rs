@@ -2083,8 +2083,9 @@ pub(in crate::dispatch) fn create_host_socket(
     // still reports SCTP.
     //
     // Deliberately NOT extended to SOCK_SEQPACKET: that is message-oriented
-    // and multi-streamed, and TCP cannot reconstruct its boundaries. It stays
-    // EPROTONOSUPPORT rather than pretending.
+    // and multi-streamed, and TCP cannot reconstruct its boundaries.
+    // `validate_socket_tuple` rejects AF_INET/AF_INET6 SOCK_SEQPACKET with
+    // ESOCKTNOSUPPORT before host crossing rather than pretending.
     let host_protocol = if protocol == LINUX_IPPROTO_SCTP && base_type == LINUX_SOCK_STREAM
         || protocol == LINUX_IPPROTO_UDPLITE
         || cfg!(carrick_bsd)
