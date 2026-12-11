@@ -171,6 +171,37 @@ fn soft_counter_epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
 }
 
+/// Read-only handle to a soft A64 carrier's virtual counter (`CNTVCT_EL0`),
+/// safe to share with the runtime's `DeadlineDriver` independent of vCPU
+/// execution leases.
+#[derive(Clone, Copy, Debug)]
+pub struct SoftVirtualClock {
+    boot_count: u64,
+}
+
+impl SoftVirtualClock {
+    /// Current virtual counter tick (`soft_physical_count - boot_count`).
+    #[must_use]
+    pub fn now(&self) -> carrick_guest_arch::CounterTick {
+        carrick_guest_arch::CounterTick::new(soft_physical_count().saturating_sub(self.boot_count))
+    }
+
+    /// The host instant the virtual counter reaches `count`.
+    fn counter_instant(&self, count: u64) -> Option<Instant> {
+        soft_counter_epoch().checked_add(Duration::from_nanos(count.checked_add(self.boot_count)?))
+    }
+
+    /// How long until this carrier's virtual counter reaches `count` (zero
+    /// once it has); `None` when `count` is outside the counter's range.
+    #[must_use]
+    pub fn until_virtual_count(&self, count: u64) -> Option<Duration> {
+        Some(
+            self.counter_instant(count)?
+                .saturating_duration_since(Instant::now()),
+        )
+    }
+}
+
 #[cfg(target_os = "linux")]
 const MAP_NORESERVE_OPT: libc::c_int = libc::MAP_NORESERVE;
 #[cfg(not(target_os = "linux"))]
@@ -2419,8 +2450,12 @@ where
                 .gic
                 .set_pending(carrick_el1_abi::GIC_RESCHED_INTID, true);
             if self.cpu.pstate.el == carrick_softcpu_aarch64::state::ExceptionLevel::El0 {
-                self.cpu.pstate.daif.0 &= !2;
-            } else if self.cpu.el1.spsr.0 & 0xf == 0 {
+                if !carrick_mem::memory::is_carrick_el0_clock_stub_va(self.cpu.pc.0) {
+                    self.cpu.pstate.daif.0 &= !2;
+                }
+            } else if self.cpu.el1.spsr.0 & 0xf == 0
+                && !carrick_mem::memory::is_carrick_el0_clock_stub_va(self.cpu.el1.elr.0)
+            {
                 self.cpu.el1.spsr.0 &= !(1 << 7);
             }
         }
@@ -2517,7 +2552,7 @@ where
                     let deadline = self
                         .cpu
                         .virtual_timer_deadline()
-                        .and_then(|count| self.counter_instant(count));
+                        .and_then(|count| self.virtual_clock().counter_instant(count));
                     // The park gives the borrow up: a context switch, which
                     // may clear the local monitor (D1.7.2).
                     drop(stage2);
@@ -2766,18 +2801,18 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
         }
     }
 
-    /// The host instant the virtual counter reaches `count`.
-    fn counter_instant(&self, count: u64) -> Option<Instant> {
-        soft_counter_epoch().checked_add(Duration::from_nanos(count.checked_add(self.boot_count)?))
+    /// Read-only handle to this vCPU's virtual counter (`CNTVCT_EL0`).
+    #[must_use]
+    pub fn virtual_clock(&self) -> SoftVirtualClock {
+        SoftVirtualClock {
+            boot_count: self.boot_count,
+        }
     }
 
     /// How long until this vCPU's virtual counter reaches `count` (zero
     /// once it has); `None` when `count` is outside the counter's range.
     pub fn until_virtual_count(&self, count: u64) -> Option<Duration> {
-        Some(
-            self.counter_instant(count)?
-                .saturating_duration_since(Instant::now()),
-        )
+        self.virtual_clock().until_virtual_count(count)
     }
 
     fn sync_shared_overrides(&mut self) {
@@ -5798,6 +5833,42 @@ mod tests {
             vmm.take_task_continuation_for_executor_switch(&mut vcpu)
                 .expect("detach after clock normalization must succeed"),
             None
+        );
+    }
+
+    /// `SoftVirtualClock` shares the vCPU's `boot_count` epoch so the runtime's
+    /// `DeadlineDriver` reads the exact same `CNTVCT_EL0` timebase as EL1.
+    #[test]
+    fn soft_virtual_clock_matches_vcpu_counter_and_computes_remaining() {
+        let (vmm, _dispatcher, _kernel, _mm) = make_test_vmm();
+        let vcpu = SoftAarch64Vcpu::new_seated(
+            boot_cpu(0, vmm.boot_count),
+            DummyExecutor,
+            Arc::clone(&vmm.stage2),
+            Arc::clone(&vmm.seat),
+            None,
+            None,
+            vmm.boot_count,
+        );
+        let clock = vcpu.virtual_clock();
+        let now = clock.now().raw();
+        assert_eq!(
+            clock.until_virtual_count(now),
+            Some(Duration::ZERO),
+            "a deadline at or before now must report zero remaining"
+        );
+        let future = now.saturating_add(50_000_000);
+        let remaining = clock
+            .until_virtual_count(future)
+            .expect("future deadline within counter range");
+        assert!(
+            remaining > Duration::ZERO && remaining <= Duration::from_millis(50),
+            "unexpected remaining duration for +50ms deadline: {remaining:?}"
+        );
+        assert_eq!(
+            clock.until_virtual_count(u64::MAX),
+            None,
+            "overflowing counter deadline must return None"
         );
     }
 }

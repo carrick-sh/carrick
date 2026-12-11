@@ -103,6 +103,7 @@ pub(crate) struct SoftA64SeatFactory {
     carrier: Mutex<Option<SoftSeatCarrier<HostBlockRunner>>>,
     returned: Arc<Mutex<Option<SoftSeatCarrier<HostBlockRunner>>>>,
     scheduler: Mutex<Option<std::sync::Weak<Scheduler>>>,
+    deadline_notifier: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl SoftA64SeatFactory {
@@ -122,6 +123,7 @@ impl SoftA64SeatFactory {
             carrier: Mutex::new(carrier),
             returned: Arc::new(Mutex::new(None)),
             scheduler: Mutex::new(None),
+            deadline_notifier: Mutex::new(None),
         }
     }
 
@@ -132,6 +134,16 @@ impl SoftA64SeatFactory {
             .scheduler
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(scheduler));
+    }
+
+    /// Bind the shared `DeadlineDriver`'s notifier so `NativeDeadlineChanged`
+    /// handbacks wake the deadline thread when a native-owned timed park moves
+    /// to `Serving::CarrierDeadline`.
+    pub(crate) fn bind_deadline_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .deadline_notifier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(notifier);
     }
 
     /// Supply the carrier the seat claims, taking it out of `carrier`. A
@@ -192,10 +204,22 @@ impl CarrierSeatFactory for SoftA64SeatFactory {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
+            let deadline_notifier = self
+                .deadline_notifier
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             let slot_wake = Arc::clone(&wake_slot);
             carrick_kernel::el1_zone::register_handback_publisher(Arc::new(move |event| {
                 if let carrick_kernel::el1_zone::HandbackEvent::Ready(record) = event {
                     slot_wake.notify_ready(record);
+                }
+                if matches!(
+                    event,
+                    carrick_kernel::el1_zone::HandbackEvent::NativeDeadlineChanged
+                ) && let Some(notify) = deadline_notifier.as_ref()
+                {
+                    notify();
                 }
                 if let Some(scheduler) = scheduler.as_ref().and_then(std::sync::Weak::upgrade) {
                     match event {
@@ -972,6 +996,12 @@ impl SoftA64ExitService {
         ) {
             return self.finish_fault_service(lane, service);
         }
+        if matches!(
+            service.request().operation,
+            carrick_core_abi::service::ServiceOperation::HostFile { .. }
+        ) {
+            return self.finish_host_file_service(lane, service);
+        }
         let thread_stock = matches!(
             service.request().operation,
             carrick_core_abi::service::ServiceOperation::CarrierWork {
@@ -1062,6 +1092,44 @@ impl SoftA64ExitService {
                 )
                 .map_err(TrapError::Hypervisor)?;
             Ok(resolved)
+        })?;
+        for target in effects.sgi_slots() {
+            carrick_kernel::el1_zone::resched_slot(target);
+        }
+        Ok(())
+    }
+
+    /// Serve a native-owned thread's `ServiceOperation::HostFile` ticket
+    /// through the shared `serve_host_root_file` / `serve_native_host_file_for`
+    /// dispatcher path used by x86 CPL0 (`cpl0.rs:native_host_file_server`).
+    fn finish_host_file_service(
+        &self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        service: SoftNativeService,
+    ) -> Result<(), TrapError> {
+        let resources = {
+            let context = lane.seat().carrier()?.root_context().ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "soft A64 native host-file service has no root context".into(),
+                )
+            })?;
+            carrick_kernel::dispatch::resources::HostRootResources::capture(context)
+        };
+        let effects = service.supply_host_file(|request, record| {
+            let dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)?;
+            let served = match request.identity.birth.origin {
+                carrick_core_abi::service::ServiceOrigin::Initial => dispatcher
+                    .serve_host_root_file(&resources, record, Some(request.identity.birth.record)),
+                carrick_core_abi::service::ServiceOrigin::Descendant => dispatcher
+                    .serve_native_host_file_for(record, None, request.identity.birth.record),
+            };
+            served
+                .map(carrick_kernel::dispatch::native_files::NativeHostFileServed::into_reply)
+                .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)
         })?;
         for target in effects.sgi_slots() {
             carrick_kernel::el1_zone::resched_slot(target);
@@ -1837,6 +1905,13 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             }
             if matches!(
                 service.request().operation,
+                carrick_core_abi::service::ServiceOperation::HostFile { .. }
+            ) {
+                self.finish_host_file_service(lane, service)?;
+                return Ok(IdleStop::Idle);
+            }
+            if matches!(
+                service.request().operation,
                 carrick_core_abi::service::ServiceOperation::CarrierWork {
                     demand: carrick_core_abi::service::CarrierDemand::ThreadStock,
                     ..
@@ -2115,6 +2190,30 @@ fn execute_root(
     ))
 }
 
+/// Shared [`crate::deadline_driver::DeadlineDriver`] target for soft A64
+/// native-owned timed parks moved to `Serving::CarrierDeadline` when a slot
+/// leaves EL1 (`hand_back_foreign_timer`).
+struct SoftNativeDeadlineTarget {
+    clock: carrick_softcpu_aarch64_host::SoftVirtualClock,
+}
+
+impl crate::deadline_driver::DeadlineTarget for SoftNativeDeadlineTarget {
+    fn remaining(&self) -> Option<std::time::Duration> {
+        let zone = carrick_kernel::el1_zone::zone()?;
+        zone.native_timed_park().map(|park| {
+            self.clock
+                .until_virtual_count(park.deadline.raw())
+                .unwrap_or(std::time::Duration::MAX)
+        })
+    }
+
+    fn expire(&self) {
+        if let Some(zone) = carrick_kernel::el1_zone::zone() {
+            carrick_kernel::el1_zone::expire_native_timers(zone, self.clock.now());
+        }
+    }
+}
+
 /// Assemble and run the booted root's pool over `seats`, to its settlement.
 ///
 /// `carrier` is a parameter so that it outlives every local here: whatever
@@ -2175,6 +2274,7 @@ fn drive_root_pool(
         .and_then(SoftSeatCarrier::root_view)
         .ok_or_else(no_root)?;
     let mm = root.shared().mm().id();
+    let virtual_clock = engine.vcpu().virtual_clock();
     let state = MigratableTaskState {
         cpu: engine
             .snapshot_initial_task_state()
@@ -2247,7 +2347,13 @@ fn drive_root_pool(
                 .map_err(|error| format!("activate the soft root: {error:?}"))
         })?;
     let root_thread = Arc::clone(root.thread());
+    let deadline_driver =
+        crate::deadline_driver::DeadlineDriver::start(Arc::new(SoftNativeDeadlineTarget {
+            clock: virtual_clock,
+        }))
+        .map_err(|error| format!("start the soft A64 deadline driver: {error}"))?;
     seats.bind_scheduler(&scheduler);
+    seats.bind_deadline_notifier(deadline_driver.notifier());
     seats.supply(&mut carrier)?;
     root_driver_stage!(stop, Supplied);
     // Stopped and joined on every way out of here: a worker never outlives
@@ -2298,7 +2404,12 @@ fn drive_root_pool(
         },
     );
     root_driver_stage!(stop, PoolStopped);
-    let terminal = completion.and_then(|terminal| shutdown.map(|()| terminal))?;
+    let deadline_shutdown = deadline_driver
+        .shutdown()
+        .map_err(|error| format!("soft A64 deadline driver shutdown: {error}"));
+    let terminal = completion
+        .and_then(|terminal| shutdown.map(|()| terminal))
+        .and_then(|terminal| deadline_shutdown.map(|()| terminal))?;
     let executor_entries = factory.total_exits() as u64;
     drop((scheduler, binding, directory, factory, completed));
     drop(host_signals);

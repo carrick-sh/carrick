@@ -203,6 +203,13 @@ fn emit_handler(mut c: Code<'_>) -> ClockHandlerLayout {
     }
     c.emit(enc_movz_w16(ACTIVE));
     c.emit(enc_str_wt_sp(16, AARCH64_SYSCALL_MAILBOX_OFF_STATE));
+    // Mask EL0 IRQs (SPSR_EL1.I = bit 7) across the 12-instruction EL0 clock
+    // stub so a timer or reschedule IRQ cannot preempt the vCPU while
+    // `MailboxState::ClockActive` is live; `restore_frame()` restores the
+    // saved `SPSR_EL1` on both completion (`svc #0xC10C`) and synchronous retry.
+    c.emit(AARCH64_MRS_SPSR_EL1_X16_OPCODE);
+    c.emit(0xB279_0210); // orr x16, x16, #0x80
+    c.emit(0xD518_4010); // msr spsr_el1, x16
     c.imm(16, STUB_BASE);
     c.emit(0xD518_4030); // msr elr_el1, x16
     c.emit(enc_ldr_xt_sp(16, AARCH64_SYSCALL_MAILBOX_OFF_RESUME_X16));
@@ -362,6 +369,7 @@ pub(super) mod tests {
                         0xD5184030 => self.elr = self.regs[16],
                         0xD5184010 => self.spsr = self.regs[16],
                         0xD5185210 => self.esr = self.regs[16],
+                        0xB279_0210 => self.regs[16] |= 0x80,
                         0xEB11021F => self.equal = self.regs[16] == self.regs[17],
                         op if op == enc_ldaddal_x(17, 31, 16) => {
                             let address = self.regs[16];
@@ -438,6 +446,34 @@ pub(super) mod tests {
             m.read(LINUX_IDENTITY_PAGE_BASE + IDENTITY_OFF_SHIM_SYSCALLS),
             0
         );
+    }
+
+    #[test]
+    fn clock_stub_entry_masks_el0_irqs_and_restores_spsr_on_exit() {
+        const PSTATE_I: u64 = 1 << 7;
+        let mut m = Machine::new();
+        assert_eq!(
+            m.spsr & PSTATE_I,
+            0,
+            "precondition: guest EL0 starts with IRQs unmasked"
+        );
+        let original = (m.regs, m.elr, m.spsr, m.esr);
+        assert_eq!(m.run(), "eret");
+        assert_eq!(m.elr, STUB_BASE);
+        assert_eq!(
+            m.spsr & PSTATE_I,
+            PSTATE_I,
+            "entering EL0 clock stub must mask SPSR_EL1.I while MailboxState::ClockActive is live"
+        );
+        assert_eq!(
+            m.spsr & !PSTATE_I,
+            original.2 & !PSTATE_I,
+            "non-IRQ SPSR_EL1 bits must stay intact across stub entry"
+        );
+        // Completion restores the original unmasked SPSR_EL1.
+        m.exception(COMPLETION_PC, (0x15 << 26) | (1 << 25) | u64::from(MARKER));
+        assert_eq!(m.run(), "eret");
+        assert_eq!(m.spsr, original.2);
     }
 
     #[test]

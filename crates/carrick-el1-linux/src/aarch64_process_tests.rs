@@ -4083,11 +4083,13 @@ fn native_root_nanosleep_keeps_its_host_continuation() {
     }
 }
 
-/// #3901: once `register_root` marks the root thread's record `native_owned`
-/// (e.g. after `clone(CLONE_THREAD)`), `arm_native_entry` routes every
-/// forwarded syscall into `ServiceOperation::Crossing` (no host syscall
-/// continuation exists). Its `nanosleep`/`clock_nanosleep` must therefore be
-/// served in ring, while a host-loaded root keeps its host continuation above.
+/// #3901: a root thread with an unpublished `Claim::Free` record (even after
+/// `register_root` marks it `native_owned`) still keeps its host sleep
+/// continuation so `AdmissionHome` discards the unpublished record on `Forward`
+/// and the host serves `WaitOnSleep` (honouring `ClockDomain`). Once the root
+/// is running in-zone (`Claim::OnCpu`), `AdmissionHome` cannot discard it and
+/// `arm_native_entry` would trap `Forward` into `ServiceOperation::Crossing`,
+/// so `nanosleep`/`clock_nanosleep` must be served in ring.
 #[test]
 fn native_owned_root_nanosleep_sleeps_in_ring() {
     use carrick_personality_linux::dispatch::CompletionRoute;
@@ -4128,12 +4130,94 @@ fn native_owned_root_nanosleep_sleeps_in_ring() {
         &crossing,
     )
     .with_words(&words);
+    let counters = Box::new(carrick_el1_abi::Counters::new());
+    let cache = Box::new(carrick_el1_abi::InotifyNameCache::new());
+
+    // Negative witness: while the root record is still unpublished
+    // (`Claim::Free`), `sleeps_in_ring()` must stay false so a single-threaded
+    // root keeps its host continuation (`AdmissionHome` discards the record).
+    assert_eq!(
+        fixture.zone.record(root_record).claim(),
+        carrick_sched_core::Claim::Free
+    );
+    {
+        let mut entry = runtime
+            .enter(source, &fixture.task, parked, &mut service)
+            .unwrap();
+        assert!(entry.is_root_process());
+        for (number, clock_id) in [
+            (carrick_abi::syscall::nr::NANOSLEEP, 0u64),
+            (carrick_abi::syscall::nr::CLOCK_NANOSLEEP, 1u64),
+        ] {
+            let mut frame = carrick_el1_abi::TrapFrame {
+                esr: 0x15 << 26,
+                slot: fixture.slot.index() as u64,
+                ..Default::default()
+            };
+            frame.x[8] = number.raw();
+            frame.x[0] = clock_id;
+            frame.x[1] = 0;
+            frame.x[2] = 0;
+            let route = super::dispatch::dispatch_syscall_with_native(
+                &mut frame,
+                &counters,
+                core::slice::from_ref(&fixture.task),
+                &[],
+                &[],
+                &[],
+                &[],
+                &cache,
+                None::<
+                    crate::dispatch::Zone<
+                        '_,
+                        crate::sched::FakeCpu,
+                        crate::sched::HardwareUserWord,
+                    >,
+                >,
+                None,
+                Some(&fixture),
+                Some(&mut entry),
+                Some(source),
+                None,
+                |_| core::ptr::null_mut(),
+            );
+            assert_eq!(
+                route,
+                CompletionRoute::Forward,
+                "unpublished Claim::Free root {} must keep its host sleep continuation, got {route:?}",
+                number.raw()
+            );
+        }
+    }
+
+    // Positive witness: once the native-owned root is switched into the zone
+    // (`Claim::OnCpu`), `nanosleep`/`clock_nanosleep` must be served in ring.
+    assert_eq!(
+        fixture.zone.requeue_preempted(
+            fixture.slot,
+            root_record,
+            &carrick_sched_core::OwedPasses::new(),
+        ),
+        carrick_sched_core::Requeue::Queued,
+        "publish native-owned root record into slot run queue"
+    );
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new()),
+        Some(root_record)
+    );
+    assert!(
+        matches!(
+            fixture.zone.record(root_record).claim(),
+            carrick_sched_core::Claim::OnCpu { .. }
+        ),
+        "switched-in root must be Claim::OnCpu"
+    );
     let mut entry = runtime
         .enter(source, &fixture.task, parked, &mut service)
         .unwrap();
     assert!(entry.is_root_process());
-    let counters = Box::new(carrick_el1_abi::Counters::new());
-    let cache = Box::new(carrick_el1_abi::InotifyNameCache::new());
     for (number, clock_id) in [
         (carrick_abi::syscall::nr::NANOSLEEP, 0u64),
         (carrick_abi::syscall::nr::CLOCK_NANOSLEEP, 1u64),
@@ -4168,7 +4252,7 @@ fn native_owned_root_nanosleep_sleeps_in_ring() {
         );
         assert!(
             matches!(route, CompletionRoute::Served | CompletionRoute::WithWork),
-            "native-owned root {} must be served in ring, got {route:?}",
+            "native-owned OnCpu root {} must be served in ring, got {route:?}",
             number.raw()
         );
         assert_eq!(

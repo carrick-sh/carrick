@@ -412,7 +412,8 @@ pub(crate) fn unmask_el0_irqs(
     let map = |error: applevisor::error::HypervisorError| TrapError::Hypervisor(error.to_string());
     let cpsr = vcpu.get_reg(Reg::CPSR).map_err(map)?;
     if cpsr & 0xf == 0 {
-        if cpsr & PSTATE_I != 0 {
+        let pc = vcpu.get_reg(Reg::PC).map_err(map)?;
+        if cpsr & PSTATE_I != 0 && !carrick_mem::memory::is_carrick_el0_clock_stub_va(pc) {
             vcpu.set_reg(Reg::CPSR, cpsr & !PSTATE_I).map_err(map)?;
         }
         return Ok(());
@@ -420,9 +421,14 @@ pub(crate) fn unmask_el0_irqs(
     // Stopped in Carrick's EL1 code on its way back to EL0 (the mailbox
     // return after a forwarded syscall erets with the live SPSR_EL1): the
     // EL0 return state is there. A hook that reloads SPSR_EL1 afterwards
-    // unmasks on its served return anyway.
+    // unmasks on its served return anyway. Never unmask while returning to
+    // the EL0 clock stub (`MailboxState::ClockActive` requires IRQs masked).
     let spsr = vcpu.get_sys_reg(SysReg::SPSR_EL1).map_err(map)?;
-    if spsr & 0xf == 0 && spsr & PSTATE_I != 0 {
+    let elr = vcpu.get_sys_reg(SysReg::ELR_EL1).map_err(map)?;
+    if spsr & 0xf == 0
+        && spsr & PSTATE_I != 0
+        && !carrick_mem::memory::is_carrick_el0_clock_stub_va(elr)
+    {
         vcpu.set_sys_reg(SysReg::SPSR_EL1, spsr & !PSTATE_I)
             .map_err(map)?;
     }
