@@ -1043,14 +1043,27 @@ impl SoftA64ExitService {
                 .engine_mut()?
                 .discard_terminal_syscall_continuation()?;
         }
+        let is_host_owned = || {
+            carrick_kernel::el1_zone::zone().is_some_and(|zone| {
+                matches!(
+                    zone.record(own).claim(),
+                    carrick_el1_abi::Claim::Host { .. }
+                )
+            })
+        };
         if let Some(service) = service {
             // `own` parked to await this native service (e.g. `CarrierWork`
-            // thread stock or `Entropy`): finish it, waking `own` on slot 0,
-            // and re-enter the idle entry so EL1 immediately resumes `own`.
+            // thread stock or `Entropy`): finish it, waking `own`. If the
+            // wake already handed `own` back to host custody, settle into its
+            // zone wait so the scheduler resumes it immediately; otherwise
+            // re-enter EL1's idle entry so EL1 runs `own` in-zone.
             self.finish_service(lane, binding, service, submission)?;
-            return self.service_idle_exit(lane, Ok(None));
+            if !is_host_owned() {
+                return self.service_idle_exit(lane, Ok(None));
+            }
+            return self.park_in_zone_wait(lane, binding, &context, own, submission);
         }
-        if !siblings || custody {
+        if (!siblings || custody) && !is_host_owned() {
             return self.service_idle_exit(lane, if requeued { Ok(None) } else { next });
         }
         if !requeued && !matches!(next, Ok(None)) {
@@ -1215,11 +1228,11 @@ impl SoftA64ExitService {
             }
         };
         let base = binding.loaded_image()?;
-        let materialized = crate::vcpu_loop::executor::residency::materialize_zone_at(
+        let materialized = super::super::materialize_zone_at(
             zone,
             &base,
             record,
-            crate::vcpu_loop::executor::residency::ZoneResumeOrigin::GuestRecord,
+            super::super::ZoneResumeOrigin::GuestRecord,
             carrick_hal::trap::ZoneRestoreSite::MaterializeAccessor,
         )?;
         let (GuestCpuState::Aarch64V1(resumed), GuestCpuState::Aarch64V1(base)) =
