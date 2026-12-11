@@ -1932,13 +1932,38 @@ fn mounted_static_x86_shared_window_fault_survives_sibling_mprotect_upgrade() {
     );
 }
 
-/// #3153: the upgrade race on the native-service path: the first touch is
-/// a `pwrite(2)` copy-in from the read-only window page.
+/// #3153: the upgrade race with a `pwrite(2)` copy-in from the read-only
+/// window page as the first touch (a kernel user copy on the CPU lane).
 #[test]
 fn mounted_static_x86_shared_window_copy_in_survives_sibling_mprotect_upgrade() {
     shared_window_race(
         "x86-shared-window-copy-in-mprotect-upgrade-race-3000",
         &["-DSIBLING_MPROTECT_UPGRADE", "-DNATIVE_TOUCH"],
+    );
+}
+
+/// #3153: the upgrade race with a ring-served copy-in as the first touch:
+/// `nanosleep(2)` reading its zero timespec from the window page. Its grant
+/// is taken in the native service (`apply_fault_reply`), whose ring now
+/// publishes it under the MM's editor as well.
+#[test]
+fn mounted_static_x86_shared_window_ring_copy_in_survives_sibling_mprotect_upgrade() {
+    shared_window_race(
+        "x86-shared-window-ring-copy-in-mprotect-upgrade-race-3000",
+        &["-DSIBLING_MPROTECT_UPGRADE", "-DRING_COPY_IN"],
+    );
+}
+
+/// #3153: the same ring-served copy-in race in a fork child.
+#[test]
+fn mounted_static_x86_fork_child_window_ring_copy_in_survives_sibling_mprotect_upgrade() {
+    shared_window_race(
+        "x86-fork-child-window-ring-copy-in-mprotect-upgrade-race-3000",
+        &[
+            "-DSIBLING_MPROTECT_UPGRADE",
+            "-DRING_COPY_IN",
+            "-DIN_FORK_CHILD",
+        ],
     );
 }
 

@@ -6,7 +6,9 @@
 // resets the round. With -DSIBLING_MPROTECT_UPGRADE the page is mapped
 // PROT_READ (the file is open O_RDWR, so Linux allows the upgrade) and the
 // sibling's mprotect raises it to PROT_READ|PROT_WRITE; the native touch is
-// then a pwrite(2) copy-in from the page to a sink file. The touch may complete, take SIGSEGV (hardware) or
+// then a pwrite(2) copy-in from the page to a sink file. With
+// -DIN_FORK_CHILD the race runs in a fork child; with -DRING_COPY_IN the
+// touch is nanosleep(2)'s copy-in of its (zero) timespec from the page. The touch may complete, take SIGSEGV (hardware) or
 // EFAULT (pread) after the unmap or protect, but descriptor publication must
 // stay ordered with the sibling edit. Linux prints `R` and exits 7.
 //
@@ -106,7 +108,16 @@ static void toucher(void *unused) {
         while (posted < round)
             sc(24, 0, 0, 0, 0, 0, 0);
         touching = round;
-#if defined(NATIVE_TOUCH) && defined(SIBLING_MPROTECT_UPGRADE)
+#if defined(RING_COPY_IN)
+        // nanosleep(2) copies its zero timespec in from the page in ring.
+        long slept = sc(35, OLD_ADDR + 64, 0, 0, 0, 0, 0);
+        if (slept == 0)
+            touches++;
+        else if (slept == -14)
+            segvs++;
+        else
+            quit(95);
+#elif defined(NATIVE_TOUCH) && defined(SIBLING_MPROTECT_UPGRADE)
         long read = sc(18, sink_fd, OLD_ADDR, 1, 0, 0, 0);
         if (read == 1)
             touches++;
@@ -142,7 +153,26 @@ static void *shared_map(long fd, long address, long prot) {
     return (void *)map;
 }
 
+static void race(void);
+
 void start_c(void) {
+#ifdef IN_FORK_CHILD
+    // Run the race in a fork child, whose faults and user copies the
+    // native service serves (`apply_fault_reply`), and answer its status.
+    long child = sc(57, 0, 0, 0, 0, 0, 0);
+    if (child < 0)
+        quit(99);
+    if (child > 0) {
+        int status = 0;
+        if (sc(61, child, (long)&status, 0, 0, 0, 0) != child)
+            quit(99);
+        quit((status >> 8) & 0xff);
+    }
+#endif
+    race();
+}
+
+static void race(void) {
     long fd = sc(257, AT_FDCWD, (long)"window-race", O_RDWR | O_CREAT | O_TRUNC,
                  0600, 0, 0);
     if (fd < 0 || sc(77, fd, PAGE, 0, 0, 0, 0) != 0)
