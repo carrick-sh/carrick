@@ -5050,6 +5050,7 @@ mod forward_execution_tests {
         SpaceAccess::notified(release).open(index);
 
         let mut image = context_with_root(1, root).hardware_image();
+        image.gprs[carrick_x86::X86Reg::Rax as usize] = 0;
         image.gprs[carrick_x86::X86Reg::Rdi as usize] = fault_va;
         let mut io = TestIo {
             arm: carrick_hal::ArmCell::new(),
@@ -5086,6 +5087,10 @@ mod forward_execution_tests {
         let res_rev_before = notifications
             .observe(SpaceWaitCause::Reservations)
             .revision();
+        assert_ne!(
+            res_rev_before, editor_rev_before,
+            "test setup must give distinct Editor and Reservations revisions"
+        );
         let held_root = X86Cpl0RootReleaseVenue::new(table, release)
             .unwrap()
             .lock(index.index(), mm, &NoRootWait)

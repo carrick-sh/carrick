@@ -1830,17 +1830,19 @@ fn mounted_static_x86_shared_anonymous_objects_go_with_their_last_mapping() {
 /// #3176: address-space retirement releases a child-created shared window
 /// through the production lifecycle owner. KVM runs 3,000 sequential children
 /// (exceeding the carrier's 2,048-slot budget if one slot leaks per child);
-/// soft x86 runs 64 (exceeding its ~40-48 window-slot ceiling while staying
-/// inside the 120 s budget; #3894 tracks restoring 3,000 once soft x86 fork
-/// cost is fixed). Every child creates, faults, writes and reads back its own
-/// shared-anonymous object, writes to the inherited shared report page, and
-/// alternating children explicitly unmap their window before exit. No later
-/// request from that child can flush placement bookkeeping. The root's two
-/// mappings remain live and every child window is reclaimed.
+/// soft x86 runs 64 (staying inside the 120 s budget until #3894 fixes bare
+/// soft-x86 fork+exit cost), and the exact `(live_windows, reclaimed_windows)
+/// == (2, children)` assertion catches any per-child leak deterministically.
+/// Every child creates, faults, writes and reads back its own shared-anonymous
+/// object, writes to the inherited shared report page, and alternating children
+/// explicitly unmap their window before exit. No later request from that child
+/// can flush placement bookkeeping. The root's two mappings remain live and
+/// every child window is reclaimed.
 #[test]
 fn mounted_static_x86_child_created_shared_windows_retire_with_the_address_space() {
-    // Keep KVM above its 2,048-slot budget; soft x86 runs 64 (> its ~48-slot
-    // ceiling) until #3894 fixes bare soft-x86 fork+exit cost (~66 ms/child).
+    // KVM exceeds its 2,048-slot budget; soft x86 runs 64 until #3894 fixes
+    // bare soft-x86 fork+exit cost (~66 ms/child), relying on exact equality
+    // to catch any per-child leak.
     let children = if using_soft_vcpu() { 64 } else { 3_000 };
     let run_id = format!("x86-child-created-shared-anonymous-cycles-{children}");
     let Some(cycles) = shared_anonymous_child_cycles(children, &run_id) else {
