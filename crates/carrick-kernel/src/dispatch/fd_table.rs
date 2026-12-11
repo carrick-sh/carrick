@@ -1730,6 +1730,12 @@ struct HostFdOwner {
     /// copy of the fd. Fork-correctness depends on this staying a plain
     /// per-process close (`OwnedFd` drops via `libc::close`) — never anything fancier.
     fd: OwnedFd,
+    /// Private `O_RDONLY` host description opened on the same unnamed inode
+    /// before `fchmod` and `unlinkat` for `O_TMPFILE` sparse extent discovery
+    /// (`SEEK_DATA`/`SEEK_HOLE`). Kept behind a leaf mutex so concurrent
+    /// `linkat(AT_EMPTY_PATH)` calls serialize their extent probes without
+    /// ever moving `fd`'s guest-shared cursor or blocking guest I/O.
+    extent_fd: Option<parking_lot::Mutex<OwnedFd>>,
     private_file_source: carrick_guest_mem::PrivateFileSource,
     /// Conservative offset state for regular files. Freshly opened host files
     /// start at zero. Any operation that can advance the shared open-file
@@ -1747,7 +1753,12 @@ struct HostFdOwner {
 impl Drop for HostFdOwner {
     fn drop(&mut self) {
         #[cfg(test)]
-        crate::dispatch::budget_meter::record_host_close();
+        {
+            crate::dispatch::budget_meter::record_host_close();
+            if self.extent_fd.is_some() {
+                crate::dispatch::budget_meter::record_host_close();
+            }
+        }
     }
 }
 
@@ -1790,11 +1801,83 @@ impl HostFdRef {
         Self {
             owner: Arc::new(HostFdOwner {
                 fd,
+                extent_fd: None,
                 private_file_source,
                 offset_may_be_nonzero: std::sync::atomic::AtomicBool::new(false),
                 inode_identity: std::sync::OnceLock::new(),
             }),
             _ipc_subscription: None,
+        }
+    }
+
+    /// Adopt the paired host descriptors returned by
+    /// [`carrick_vfs::fs_backend::FsBackend::open_anon_fd`] for an unnamed
+    /// (`O_TMPFILE`) regular file and read its device/inode ONCE.
+    pub(crate) fn adopt_anon_with_identity(
+        fds: carrick_vfs::fs_backend::AnonHostFds,
+        private_file_source: carrick_guest_mem::PrivateFileSource,
+    ) -> (Self, Option<carrick_vfs::vfs::InodeIdentity>) {
+        let owner = Self {
+            owner: Arc::new(HostFdOwner {
+                fd: fds.fd,
+                extent_fd: Some(parking_lot::Mutex::new(fds.extent_fd)),
+                private_file_source,
+                offset_may_be_nonzero: std::sync::atomic::AtomicBool::new(false),
+                inode_identity: std::sync::OnceLock::new(),
+            }),
+            _ipc_subscription: None,
+        };
+        let identity = owner.inode_identity();
+        (owner, identity)
+    }
+
+    /// Probe the next populated `[data, hole)` extent in `[offset, size)` using
+    /// the private `O_RDONLY` extent descriptor attached to an anonymous
+    /// (`O_TMPFILE`) host file, without moving `self.owner.fd`'s guest cursor.
+    ///
+    /// Returns `None` when this descriptor has no private extent fd (caller
+    /// falls back to whole-range copy), `Some(Ok(None))` when no data remains
+    /// before `size`, `Some(Ok(Some((data, hole))))` for the next populated
+    /// extent, or `Some(Err(errno))` on host `lseek` failure.
+    pub(crate) fn next_sparse_data_extent(
+        &self,
+        offset: usize,
+        size: usize,
+    ) -> Option<Result<Option<(usize, usize)>, carrick_abi::LinuxErrno>> {
+        use carrick_vfs::errno::HostSyscallResult;
+
+        let extent_fd = self.owner.extent_fd.as_ref()?;
+        let guard = extent_fd.lock();
+        let raw = guard.as_raw_fd();
+        let seek = |at: usize, kind| -> Result<Option<usize>, carrick_abi::LinuxErrno> {
+            let at_off = libc::off_t::try_from(at).map_err(|_| carrick_abi::LINUX_EOVERFLOW)?;
+            loop {
+                let next = carrick_portable::lseek_sparse(raw, at_off, kind);
+                match next.host_syscall_errno() {
+                    Ok(next) => {
+                        let next =
+                            usize::try_from(next).map_err(|_| carrick_abi::LINUX_EOVERFLOW)?;
+                        break Ok(Some(next));
+                    }
+                    Err(errno) if errno == carrick_abi::LINUX_EINTR => continue,
+                    Err(errno) if errno == carrick_abi::LINUX_ENXIO => break Ok(None),
+                    Err(errno) => break Err(errno),
+                }
+            }
+        };
+        let data = match seek(offset, carrick_portable::SparseSeek::Data) {
+            Ok(Some(data)) if data < size => data,
+            Ok(_) => return Some(Ok(None)),
+            Err(errno) => return Some(Err(errno)),
+        };
+        let hole = match seek(data, carrick_portable::SparseSeek::Hole) {
+            Ok(hole) => hole.unwrap_or(size).min(size),
+            Err(errno) => return Some(Err(errno)),
+        };
+        if data >= hole {
+            Some(Ok(None))
+        } else {
+            Some(Ok(Some((data, hole))))
         }
     }
 

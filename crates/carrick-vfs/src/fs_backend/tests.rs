@@ -4301,3 +4301,70 @@ fn copy_up_work_dir_is_refused_at_the_backend_boundary() {
     );
     assert_eq!(std::fs::read(upper.path().join("a")).unwrap(), b"lower");
 }
+
+#[test]
+fn host_open_anon_fd_returns_independent_extent_fd_across_modes() {
+    const PAYLOAD_OFFSET: libc::off_t = 1024 * 1024 + 3;
+    const LOGICAL_SIZE: libc::off_t = 1 << 40;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let backend = HostFsBackend::from_path(scratch.path()).unwrap();
+
+    for mode in [0o640u32, 0o200u32, 0o000u32] {
+        let fds = backend
+            .open_anon_fd(mode)
+            .unwrap_or_else(|| panic!("open_anon_fd({mode:#o}) returned None"));
+        let fd = fds.fd.as_raw_fd();
+        let extent_fd = fds.extent_fd.as_raw_fd();
+        assert_ne!(fd, extent_fd);
+
+        let mut st_fd: libc::stat = unsafe { std::mem::zeroed() };
+        let mut st_ext: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(fd, &mut st_fd) }, 0);
+        assert_eq!(unsafe { libc::fstat(extent_fd, &mut st_ext) }, 0);
+        assert_eq!((st_fd.st_dev, st_fd.st_ino), (st_ext.st_dev, st_ext.st_ino));
+        assert_eq!(st_fd.st_nlink, 0, "mode {mode:#o}: anon inode still linked");
+        assert_eq!(
+            (st_fd.st_mode as u32) & 0o7777,
+            mode,
+            "mode {mode:#o}: fchmod did not preserve guest mode",
+        );
+
+        let payload = b"not zero";
+        assert_eq!(
+            unsafe { libc::pwrite(fd, payload.as_ptr().cast(), payload.len(), PAYLOAD_OFFSET,) },
+            payload.len() as isize,
+        );
+        assert_eq!(unsafe { libc::ftruncate(fd, LOGICAL_SIZE) }, 0);
+        assert_eq!(unsafe { libc::lseek(fd, 17, libc::SEEK_SET) }, 17);
+
+        let data = carrick_portable::lseek_sparse(extent_fd, 0, carrick_portable::SparseSeek::Data);
+        assert!(
+            (0..=PAYLOAD_OFFSET).contains(&data),
+            "mode {mode:#o}: unexpected SEEK_DATA={data}",
+        );
+        let hole =
+            carrick_portable::lseek_sparse(extent_fd, data, carrick_portable::SparseSeek::Hole);
+        assert!(
+            ((PAYLOAD_OFFSET + 1)..=LOGICAL_SIZE).contains(&hole),
+            "mode {mode:#o}: unexpected SEEK_HOLE={hole}",
+        );
+        assert_eq!(
+            unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) },
+            17,
+            "mode {mode:#o}: seeking extent_fd moved fd's shared cursor",
+        );
+        assert!(
+            hole < 2 * 1024 * 1024,
+            "mode {mode:#o}: expected sparse hole before 2 MiB, got {hole}",
+        );
+        let next =
+            carrick_portable::lseek_sparse(extent_fd, hole, carrick_portable::SparseSeek::Data);
+        assert_eq!(
+            next, -1,
+            "mode {mode:#o}: expected ENXIO after single populated extent, got {next}",
+        );
+        assert_eq!(carrick_portable::errno(), libc::ENXIO);
+        assert_eq!(unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) }, 17);
+    }
+}

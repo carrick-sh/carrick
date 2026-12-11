@@ -41,6 +41,20 @@ use crate::rootfs::{RootFsDirEntry, RootFsEntryKind, RootFsMetadata};
 use carrick_abi::LinuxErrno;
 use carrick_abi::{NsGid, NsUid};
 
+/// Host file descriptors for an unnamed (`O_TMPFILE`) regular file.
+///
+/// `fd` is the guest-facing read/write open file description whose offset is
+/// owned by guest syscalls (`read`/`write`/`lseek`). `extent_fd` is a separate
+/// `O_RDONLY` open file description on the same inode, opened while the
+/// temporary directory entry still has `0o600` permissions before `fchmod` and
+/// `unlinkat`, so sparse extent discovery (`SEEK_DATA`/`SEEK_HOLE`) works on
+/// every host OS and every guest mode without ever moving `fd`'s shared offset.
+#[derive(::core::fmt::Debug)]
+pub struct AnonHostFds {
+    pub fd: std::os::fd::OwnedFd,
+    pub extent_fd: std::os::fd::OwnedFd,
+}
+
 /// What an [`FsBackend`] knows about a path. `Dir` and `File` are
 /// positive entries; `Deleted` is the tombstone the upper layer uses
 /// to shadow a path that exists in the read-only rootfs underneath.
@@ -1083,20 +1097,22 @@ pub trait FsBackend: Send + Sync {
         Err(carrick_abi::LINUX_ENOSYS)
     }
 
-    /// Open a REAL host fd for an UNNAMED file (`O_TMPFILE` semantics): a
+    /// Open REAL host fds for an UNNAMED file (`O_TMPFILE` semantics): a
     /// regular file that exists nowhere in any namespace, so it's never
     /// linked, never visible to `lookup`/getdents, and is reaped when the
     /// last fd closes. A disk-backed backend creates a uniquely-named file in
-    /// its scratch dir, opens it `O_RDWR`, immediately `unlink(2)`s it (the
-    /// open fd keeps the unnamed inode alive), and `fchmod`s it to the guest
-    /// `mode` (low 0o7777). Because the result is a real kernel fd, it is
-    /// shared across `libc::fork(2)` AND inherited across `exec(2)` — so a
-    /// forked+exec'd child's writes are visible to the parent's reads, which
-    /// is what `tempfile.TemporaryFile()` + a faulthandler subprocess rely on.
-    /// Returns the raw fd (caller owns it, must close it). `MemoryBackend`
-    /// returns `None` (no kernel fd → the dispatcher keeps the in-memory
-    /// anonymous `File` model). Default: unsupported.
-    fn open_anon_fd(&self, _mode: u32) -> Option<i32> {
+    /// its scratch dir with `0o600`, opens a second independent `O_RDONLY`
+    /// description (`extent_fd`) on that name before `fchmod` and `unlinkat`,
+    /// then `fchmod`s it to the guest `mode` (low `0o7777`) and `unlinkat`s
+    /// the name. Because `fd` is a real kernel fd, it is shared across
+    /// `libc::fork(2)` AND inherited across `exec(2)` — so a forked+exec'd
+    /// child's writes are visible to the parent's reads, which is what
+    /// `tempfile.TemporaryFile()` + a faulthandler subprocess rely on.
+    /// `extent_fd` lets `linkat(AT_EMPTY_PATH)` run `SEEK_DATA`/`SEEK_HOLE`
+    /// on every host OS and guest mode without moving `fd`'s shared cursor.
+    /// `MemoryBackend` returns `None` (no kernel fd → the dispatcher keeps the
+    /// in-memory anonymous `File` model). Default: unsupported.
+    fn open_anon_fd(&self, _mode: u32) -> Option<AnonHostFds> {
         None
     }
 

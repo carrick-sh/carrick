@@ -20,8 +20,8 @@ use crate::fs_backend::path::{
     normalize_raw, open_host_watch_fd,
 };
 use crate::fs_backend::{
-    ArchiveMutationGate, BackendError, FsBackend, HostFdOpen, HostFsReexecAuthority, OverlayEntry,
-    OverlayEntryKind, ParentResolve, RealStat, host_open_refusal, io_open_refusal,
+    AnonHostFds, ArchiveMutationGate, BackendError, FsBackend, HostFdOpen, HostFsReexecAuthority,
+    OverlayEntry, OverlayEntryKind, ParentResolve, RealStat, host_open_refusal, io_open_refusal,
 };
 
 // ---------------------------------------------------------------------
@@ -6797,7 +6797,7 @@ impl FsBackend for HostFsBackend {
         Ok(fds)
     }
 
-    fn open_anon_fd(&self, mode: u32) -> Option<i32> {
+    fn open_anon_fd(&self, mode: u32) -> Option<AnonHostFds> {
         let pid = unsafe { libc::getpid() } as u64;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6819,11 +6819,37 @@ impl FsBackend for HostFsBackend {
         if raw_fd < 0 {
             return None;
         }
+        // SAFETY: `raw_fd` is a fresh host descriptor owned by this function.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        // Open a second, independent O_RDONLY description on the same name
+        // before `fchmod` (which may drop the owner read bit) and `unlinkat`,
+        // so sparse extent discovery (`SEEK_DATA`/`SEEK_HOLE`) works on every
+        // host OS and every guest mode without ever moving `fd`'s offset.
+        let extent_raw = loop {
+            let raw = unsafe {
+                host_openat!(
+                    self.root_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if raw >= 0 || carrick_portable::errno() != libc::EINTR {
+                break raw;
+            }
+        };
+        if extent_raw < 0 {
+            unsafe {
+                libc::unlinkat(self.root_fd.as_raw_fd(), c_name.as_ptr(), 0);
+            }
+            return None;
+        }
+        // SAFETY: `extent_raw` is a fresh host descriptor owned by this function.
+        let extent_fd = unsafe { OwnedFd::from_raw_fd(extent_raw) };
         unsafe {
-            libc::fchmod(raw_fd, (mode & 0o7777) as libc::mode_t);
+            libc::fchmod(fd.as_raw_fd(), (mode & 0o7777) as libc::mode_t);
             libc::unlinkat(self.root_fd.as_raw_fd(), c_name.as_ptr(), 0);
         }
-        Some(raw_fd)
+        Some(AnonHostFds { fd, extent_fd })
     }
 
     fn open_fifo_nonblock(&self, path: &str, access: u32) -> Option<i32> {

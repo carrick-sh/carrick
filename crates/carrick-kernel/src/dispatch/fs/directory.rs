@@ -573,55 +573,34 @@ impl<'a> FsView<'a> {
                     // description carries the guest's shared cursor, which
                     // sibling read/write/readv/writev/lseek use without any
                     // lock this copy could take, so the copy never seeks it:
-                    // it seeks a private description on the same inode and
-                    // reads with `pread` at explicit offsets, which moves no
-                    // offset at all. Hosts that cannot reopen an unlinked
-                    // inode (Darwin and the BSDs, or a guest file without
-                    // read permission) treat the whole file as one extent:
-                    // correct, but O(size) reads across holes.
-                    let extents = match &source {
-                        Source::Host(fd) => carrick_portable::reopen_private_read(fd.raw()),
-                        Source::Memory(_) => None,
-                    };
+                    // it queries `HostFdRef::next_sparse_data_extent` on the
+                    // private `O_RDONLY` extent descriptor opened alongside the
+                    // anonymous inode (before `fchmod`/`unlinkat`) and reads
+                    // with `pread` at explicit offsets, which moves no offset
+                    // at all. That works identically on Linux, Darwin, and BSD
+                    // hosts and for guest modes without a read bit.
                     let mut extent_end = 0;
                     while offset < size {
                         if offset >= extent_end {
-                            extent_end = match &extents {
-                                Some(private) => {
-                                    use std::os::fd::AsRawFd;
-                                    let seek = |offset: usize, kind| loop {
-                                        let next = carrick_portable::lseek_sparse(
-                                            private.as_raw_fd(),
-                                            offset as libc::off_t,
-                                            kind,
-                                        );
-                                        match next.host_syscall_errno() {
-                                            Ok(next) => break Ok(Some(next as usize)),
-                                            Err(errno) if errno == LINUX_EINTR => continue,
-                                            Err(errno) if errno == carrick_abi::LINUX_ENXIO => {
-                                                break Ok(None);
-                                            }
-                                            Err(errno) => break Err(errno),
-                                        }
-                                    };
-                                    let Some(data) =
-                                        seek(offset, carrick_portable::SparseSeek::Data)?
-                                    else {
-                                        break;
-                                    };
-                                    if data >= size {
-                                        break;
+                            let next = match &source {
+                                Source::Host(fd) => {
+                                    match fd.next_sparse_data_extent(offset, size) {
+                                        Some(Ok(Some((data, hole)))) => Some((data, hole)),
+                                        Some(Ok(None)) => None,
+                                        Some(Err(errno)) => return Err(errno),
+                                        None => Some((offset, size)),
                                     }
-                                    offset = data;
-                                    seek(offset, carrick_portable::SparseSeek::Hole)?
-                                        .unwrap_or(size)
-                                        .min(size)
                                 }
                                 // In-memory anonymous files are already capped by
                                 // MAX_IN_MEMORY_FILE_SIZE and do not retain sparse
                                 // extent metadata.
-                                None => size,
+                                Source::Memory(_) => Some((offset, size)),
                             };
+                            let Some((data, hole)) = next else {
+                                break;
+                            };
+                            offset = data;
+                            extent_end = hole;
                             if offset >= extent_end {
                                 break;
                             }
@@ -630,6 +609,8 @@ impl<'a> FsView<'a> {
                         let bytes = &mut scratch[..count];
                         let read = match &source {
                             Source::Host(fd) => loop {
+                                #[cfg(test)]
+                                crate::dispatch::budget_meter::record_host_read();
                                 let read = unsafe {
                                     libc::pread(
                                         fd.raw(),
@@ -656,7 +637,6 @@ impl<'a> FsView<'a> {
                         }
                         offset += read;
                     }
-                    drop(extents);
                     // Extend across a trailing hole without creating data blocks.
                     backend
                         .write_file_range(&temp, 0, &[], size)
@@ -676,7 +656,7 @@ impl<'a> FsView<'a> {
                     }
                 })();
                 if result.is_err() {
-                    backend.remove_entry_checked(&temp).map_err(map_error)?;
+                    let _ = backend.remove_entry_checked(&temp);
                     vfs.dentry_cache.entry_removed(&temp, None);
                 }
                 result
