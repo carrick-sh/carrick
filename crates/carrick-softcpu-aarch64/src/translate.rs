@@ -321,8 +321,8 @@ enum InlineMemory {
 // compiled code. Go's every prologue and epilogue (`str x30, [sp, #-n]!`,
 // `stur x29, [sp, #-8]`, `ldr x30, [sp], #n`) and its indexed loads were
 // handler exits, one per seven retired instructions (#3897). Keep atomics,
-// SIMD, signed pairs (LDPSW), non-temporal pairs, the unprivileged forms,
-// and the CONSTRAINED UNPREDICTABLE writebacks (a load into one register
+// SIMD, signed pairs (LDPSW), non-temporal pairs, the unprivileged forms
+// (their own `Instruction::UnprivilegedMemory`), and the CONSTRAINED UNPREDICTABLE writebacks (a load into one register
 // twice, or writeback into a transfer register) on the handler.
 fn inline_op(i: &GuestInstruction) -> Option<InlineMemory> {
     match i.instruction {
@@ -337,9 +337,8 @@ fn inline_op(i: &GuestInstruction) -> Option<InlineMemory> {
         ) => match address {
             MemoryAddress::Immediate {
                 index: MemoryIndex::Offset,
-                unscaled,
                 ..
-            } if !unscaled || (i.word >> 10) & 3 == 0 => Some(InlineMemory::Scalar(op)),
+            } => Some(InlineMemory::Scalar(op)),
             MemoryAddress::Immediate {
                 base,
                 index: MemoryIndex::Pre | MemoryIndex::Post,

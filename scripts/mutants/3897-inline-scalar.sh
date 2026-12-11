@@ -80,8 +80,13 @@ run_mutant M2 \
                 ..
             } if false && (gpr_number(base).is_none() || gpr_number(base) != gpr_number(rt)) => {'
 run_mutant M3 \
-    '} if !unscaled || (i.word >> 10) & 3 == 0 => Some(InlineMemory::Scalar(op)),' \
-    '} if !unscaled => Some(InlineMemory::Scalar(op)),'
+    'index: MemoryIndex::Offset,
+                ..
+            } => Some(InlineMemory::Scalar(op)),' \
+    'index: MemoryIndex::Offset,
+                unscaled: false,
+                ..
+            } => Some(InlineMemory::Scalar(op)),'
 run_mutant M4 \
     'MemoryOperation::Load | MemoryOperation::Store | MemoryOperation::LoadSigned,' \
     'MemoryOperation::Load | MemoryOperation::Store,'
