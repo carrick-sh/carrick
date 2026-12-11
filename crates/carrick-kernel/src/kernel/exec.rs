@@ -45,14 +45,21 @@ impl Drop for ExecReservation {
         if !self.active {
             return;
         }
-        let mut state = self.kernel.registry().settled().write();
-        if state
-            .reservations
-            .get(&self.task.id)
-            .map(TaskGraphReservation::transaction)
-            == Some(self.transaction)
-        {
-            state.reservations.remove(&self.task.id);
+        let removed = {
+            let mut state = self.kernel.registry().settled().write();
+            if state
+                .reservations
+                .get(&self.task.id)
+                .map(TaskGraphReservation::transaction)
+                == Some(self.transaction)
+            {
+                state.reservations.remove(&self.task.id).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.kernel.publish_reservation_change();
         }
     }
 }
@@ -711,6 +718,7 @@ impl Kernel {
         reservations.remove(&prepared.task.id);
         prepared.guard.commit_reservation();
         drop(state);
+        self.publish_reservation_change();
         drop(old_threads);
         // execve(2): the old image's POSIX timers are disarmed and deleted
         // (its interval timers survive). Committed exec only, outside the

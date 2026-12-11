@@ -1734,6 +1734,29 @@ pub(crate) fn publish_host_thread_retirement(context: &carrick_kernel::kernel::K
     }
 }
 
+/// Subscribe a Busy thread exit to the kernel reservation-change epoch so the
+/// scheduler wakes `context.thread()` when the holding reservation releases.
+/// Shared between HVF (`binding.rs:park_thread_exit_retry`) and Soft A64
+/// (`soft_a64.rs:settle_thread_exit`).
+///
+/// A `None` return means the epoch already moved and the callback (wake)
+/// already fired — parking is still sound because the pending wake resumes the
+/// retry immediately.
+pub(crate) fn subscribe_thread_exit_retry(
+    context: &carrick_kernel::kernel::KernelContext,
+    scheduler: Arc<carrick_kernel::kernel::Scheduler>,
+    observed_epoch: u64,
+) -> Option<carrick_kernel::kernel::ReservationChangeSubscription> {
+    let thread = context.thread().key();
+    let callback: Arc<dyn Fn() + Send + Sync + 'static> = Arc::new(move || {
+        let woke = scheduler.wake(thread);
+        tracing::info!(?thread, ?woke, "thread-exit retry wake");
+    });
+    context
+        .kernel()
+        .subscribe_reservation_change(observed_epoch, callback)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod child_tid_owner_tests {

@@ -1911,17 +1911,11 @@ where
             .unwrap_or_else(|| carrick_fatal!("vcpu_loop::service_context", "ThreadRuntimeState missing service_kernel_context during thread exit retry park"))
             .continuation_services(context.kernel())
             .0;
-        let thread = context.thread().key();
-        let callback: Arc<dyn Fn() + Send + Sync + 'static> = Arc::new(move || {
-            let woke = scheduler.wake(thread);
-            tracing::info!(?thread, ?woke, "thread-exit retry wake");
-        });
         // A `None` subscription means the epoch already moved and the
         // callback (wake) already fired — parking is still correct: the
         // pending wake resumes the retry immediately.
-        self.state.thread_exit_retry_subscription = context
-            .kernel()
-            .subscribe_reservation_change(observed_epoch, callback);
+        self.state.thread_exit_retry_subscription =
+            threads::subscribe_thread_exit_retry(context, scheduler, observed_epoch);
         tracing::info!(
             thread = ?context.thread().key(),
             observed_epoch,
