@@ -87,13 +87,56 @@ fn drain_retired_spaces(owner: &Portal, worker: u32) -> Result<(), NativeProcess
         .map_err(|refusal| refusal.error)
 }
 
+/// Notify the carrier's pool wait queue (`ObjectWaitKey::reservation_pool`)
+/// when this CPU just drained a shootdown (`service_shootdowns`,
+/// `install_maintenance_root`, or `install_address_context`), waking waiters
+/// parked on vacated-slot reuse (#3105). Uses the carrier pool queue rather
+/// than `SpaceWaitCause::Transfer` because a faulting lane's own
+/// `release_bound_selection` drop publishes `Transfer` before it can park.
+pub(crate) fn notify_drained_shootdowns(slot: carrick_sched_core::SlotId) {
+    if !is_admitted() {
+        return;
+    }
+    if carrick_el1::isa::x86::interrupt::take_shootdown_drained(slot.index()).is_none() {
+        return;
+    }
+    let layout = carrick_el1::isa::x86_kernel_layout();
+    // SAFETY: boot retains the initialized per-CPU selection portal.
+    let slots = unsafe { &*(layout.portal.raw() as *const MmPortalSlots) };
+    let Some(carrier) = slots.carrier() else {
+        return;
+    };
+    let source = carrick_x86_carrier::native_execution::source(slot);
+    let key = carrick_sched_core::object_wait::ObjectWaitKey::reservation_pool(carrier);
+    let completion = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        ParkedContextWords,
+    >| release(source.zone, carrick_sched_core::Waker::El1 { slot }, owned);
+    let Ok(queue) = source
+        .zone
+        .object_wait(key, &carrick_sched_core::ShortLockSpin, &completion)
+    else {
+        return;
+    };
+    let mut effects = carrick_sched_core::WakeEffects::default();
+    let _ = queue.notify_object(slot, &mut effects);
+    drop(queue);
+    if effects != carrick_sched_core::WakeEffects::default() {
+        carrick_el1::substrate::sched::object_wait::deliver_wake_effects(
+            source.zone,
+            slot,
+            effects,
+        );
+    }
+}
+
 /// Leave this CPU's installed space for the maintenance root and publish the
 /// slot's absence. A retiring space that left is retired here once no slot
 /// runs it ([`drain_retired_spaces`]): its last slot vacate is the event the
 /// queued retirement, and the carrier custody behind it, wait for. False
 /// when the carrier published no maintenance root.
 pub(super) fn leave_space(source: BornInZoneSource<'static, ParkedContextWords>) -> bool {
-    match carrick_x86_carrier::native_execution::leave_space(source) {
+    let left = match carrick_x86_carrier::native_execution::leave_space(source) {
         None => false,
         Some(carrick_sched_core::VacatedSpace::Retiring) => {
             if let Ok(owner) = portal() {
@@ -103,7 +146,9 @@ pub(super) fn leave_space(source: BornInZoneSource<'static, ParkedContextWords>)
             true
         }
         Some(_) => true,
-    }
+    };
+    notify_drained_shootdowns(source.slot);
+    left
 }
 
 pub(super) fn registry() -> &'static NativeProcessRegistry<'static, Mm, ParkedContextWords> {
@@ -1047,6 +1092,11 @@ impl NativeProcessService<'static, ParkedContextWords> for Service {
             core::arch::asm!("out dx, eax", in("dx") carrick_x86_carrier::entry::NATIVE_SERVICE_PORT,
                 in("eax") 0u32, options(nostack));
         }
+        // Serve any shootdown debt owed by this CPU before the caller parks on
+        // a returned `PortalOwnerWait(ReservationPool)`, preventing self- or
+        // mutual-debt deadlock on vacated-slot reuse.
+        let _ = carrick_el1::isa::x86::interrupt::service_shootdowns();
+        notify_drained_shootdowns(self.slot);
         true
     }
     fn copyout_fault(

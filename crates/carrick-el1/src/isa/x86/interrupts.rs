@@ -143,13 +143,30 @@ pub mod hardware {
     }
     /// # Safety
     /// CPL0 with an enabled xAPIC and a qualified TSC-deadline capability.
-    /// The deadline is an absolute TSC value; zero disarms the local timer.
-    pub unsafe fn arm_tsc_deadline(deadline: Option<u64>) {
+    /// Programs `LVT_TIMER` into unmasked TSC-deadline mode once (with the
+    /// architectural `mfence` before MSR writes) and disarms the timer.
+    pub unsafe fn enable_tsc_deadline() {
         unsafe {
             crate::isa::x86::interrupts::hardware::write(
                 0x320,
-                u32::from(TIMER_VECTOR) | (1 << 18) | if deadline.is_none() { 1 << 16 } else { 0 },
+                u32::from(TIMER_VECTOR) | (1 << 18),
             );
+            core::arch::asm!("mfence", options(nostack, preserves_flags));
+            core::arch::asm!(
+                "wrmsr",
+                in("ecx") 0x6e0_u32,
+                in("eax") 0u32,
+                in("edx") 0u32,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+    /// # Safety
+    /// CPL0 with an enabled xAPIC whose `LVT_TIMER` was programmed by
+    /// [`enable_tsc_deadline`]. The deadline is an absolute TSC value; zero
+    /// disarms the local timer without touching xAPIC MMIO (#3911).
+    pub unsafe fn arm_tsc_deadline(deadline: Option<u64>) {
+        unsafe {
             let value = deadline.unwrap_or(0);
             core::arch::asm!("wrmsr", in("ecx") 0x6e0_u32,
                 in("eax") value as u32, in("edx") (value >> 32) as u32,

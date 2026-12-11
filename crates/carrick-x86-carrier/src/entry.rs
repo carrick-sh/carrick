@@ -851,12 +851,6 @@ pub fn carrier_enter<P: Personality>(
 pub fn carrier_validate_return<P: Personality>(frame: &mut NativeFrame, xsave: &mut XsaveArea) {
     let mut personality = P::default();
     personality.on_user_return(frame, xsave);
-    // A return to user is the last-chance delivery point for the
-    // reschedule IPIs this CPU owes after a busy ICR (#3083): the thread
-    // may never enter the kernel again, so a still-busy ICR is waited out.
-    carrick_el1::isa::x86::interrupt::deliver_owed_resched_before_user(
-        carrick_el1::isa::x86::interrupt::UserReturn::Syscall,
-    );
     if !frame.valid_user_return() {
         doorbell(FATAL_PORT, frame);
         halt();
@@ -865,6 +859,18 @@ pub fn carrier_validate_return<P: Personality>(frame: &mut NativeFrame, xsave: &
         doorbell(FATAL_PORT, frame);
         halt();
     }
+    if let Some(binding) = carrick_el1::isa::x86::context::current_cpu_binding()
+        && let Some(slot) = carrick_sched_core::SlotId::from_index(binding.cpu_slot as usize)
+        && carrick_el1::isa::x86::interrupt::has_shootdown_drained(slot.index())
+    {
+        personality.on_shootdown_drained(slot);
+    }
+    // A return to user is the last-chance delivery point for the
+    // reschedule IPIs this CPU owes after a busy ICR (#3083): the thread
+    // may never enter the kernel again, so a still-busy ICR is waited out.
+    carrick_el1::isa::x86::interrupt::deliver_owed_resched_before_user(
+        carrick_el1::isa::x86::interrupt::UserReturn::Syscall,
+    );
     if let Some((slot, zone, now)) = current_slot_and_zone() {
         zone.cpu_enter_user(slot, zone.current_record_ref(slot), now);
     }

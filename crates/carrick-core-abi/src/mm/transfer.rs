@@ -148,6 +148,19 @@ impl PortalOwnerWait {
             revision,
         }
     }
+    /// Reconstruct a wait previously authenticated and stored into a
+    /// [`crate::PortalGrantSlot`] by the carrier.
+    pub(crate) const fn from_slot(
+        handle: El1MmHandle,
+        cause: PortalWaitCause,
+        revision: u64,
+    ) -> Self {
+        Self {
+            handle,
+            cause,
+            revision,
+        }
+    }
     pub const fn handle(self) -> El1MmHandle {
         self.handle
     }

@@ -198,14 +198,19 @@ pub(super) enum BackingPreparation {
 }
 
 /// Why preparing an owner-selected window must wait and rerun ("not now")
-/// rather than refuse or fail: the MM's EL1 editor was held under the outer
-/// exclusion (#2941), the MM's reservation root was held while verifying an
-/// absent file source (#3176), or returnable custody in `ForkStock` temporarily
-/// holds the remaining page tables (#3017).
+/// rather than refuse, fail, or allocate a fresh backing slot: the MM's EL1
+/// editor was held (`Editor`, #2941), the MM's reservation root was held while
+/// verifying an absent file source (#3176) or settling owed returns
+/// (`Reservations`, #3105), owed-return settlement met a pending fork loan
+/// (`PendingEdit`, #3105), a vacated slot still owes a cross-CPU shootdown
+/// (`Shootdown`, #3105), or returnable custody in `ForkStock` temporarily
+/// holds the remaining page tables (`TableStock`, #3017).
 #[derive(::core::fmt::Debug)]
 pub(super) enum PlanBusy {
     Editor,
     Reservations,
+    PendingEdit,
+    Shootdown,
     TableStock,
 }
 
@@ -3248,25 +3253,34 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 }
                 self.notify_transfer_waiters()?;
             }
-            // Another CPU holds this MM's editor or reservation root: cancel the
-            // selection so ring `serve_selected_window` -> `park_contended_fault`
-            // probes both (`table.lock_in`, then editor) and parks on the held
-            // resource's queue (`Reservations`, `Editor`, or `Gate`).
-            // `PortalGrantSlot::complete_pool_wait` only encodes `ReservationPool`.
-            Err(wait)
-                if matches!(
-                    wait.cause(),
-                    carrick_core_abi::PortalWaitCause::Editor
-                        | carrick_core_abi::PortalWaitCause::Reservations
-                ) =>
-            {
+            // Another CPU holds this MM's editor: cancel the selection so ring
+            // `serve_selected_window` -> `park_contended_fault` probes and
+            // parks on its release.
+            Err(wait) if wait.cause() == carrick_core_abi::PortalWaitCause::Editor => {
                 if !reply.cancel_fault_selection(window, generation) {
                     return Err(fail("contended owner fault selection changed"));
                 }
                 self.notify_transfer_waiters()?;
             }
-            Err(wait) if wait.cause() == carrick_core_abi::PortalWaitCause::ReservationPool => {
-                if !reply.complete_pool_wait(window, generation, wait) {
+            // Typed owner waits whose pre-probe revision travels directly
+            // through `PortalGrantSlot::complete_owner_wait`:
+            // - `Reservations` (#3176 absent-source root verification, #3105
+            //   owed-return settlement root busy) -> ring `park_owner_fault_wait`
+            //   enrols directly on `SpaceWaitCause::Reservations`;
+            // - `PendingEdit` (#3105 pending fork loan during owed-return
+            //   settlement) -> enrols on `SpaceWaitCause::PendingEdit`;
+            // - `ReservationPool` (#3017 `TableStock`, #3105 `Shootdown`) ->
+            //   ring drains any self-shootdown debt and enrols on
+            //   `ObjectWaitKey::reservation_pool(carrier)`.
+            Err(wait)
+                if matches!(
+                    wait.cause(),
+                    carrick_core_abi::PortalWaitCause::ReservationPool
+                        | carrick_core_abi::PortalWaitCause::Reservations
+                        | carrick_core_abi::PortalWaitCause::PendingEdit
+                ) =>
+            {
+                if !reply.complete_owner_wait(window, generation, wait) {
                     return Err(fail("contended owner fault selection changed"));
                 }
             }
@@ -3648,10 +3662,12 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let notifications = source
             .notifications(window.operation.incarnation)
             .map_err(|_| fail("native preparation source"))?;
-        let observed =
+        let observed_editor =
             notifications.observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor);
         let observed_reservations = notifications
             .observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Reservations);
+        let observed_pending_edit = notifications
+            .observe(carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit);
         let pool_key = carrick_sched_core::object_wait::ObjectWaitKey::reservation_pool(
             window.operation.carrier,
         );
@@ -3659,7 +3675,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let pool_revision = sample_carrier_pool_revision(zone, pool_key, &*sink)?;
         let stock_observed = self.fork_stock.table_release();
         // The one wait this call can return, keyed by why the plan is busy:
-        // each cause carries the revision observed from its own queue.
+        // each cause carries the revision observed from its own queue before
+        // any probe of this call ran.
         let owner_wait = |busy: PlanBusy| {
             // SAFETY: the ticket retains this exact admitted window and the
             // source above authenticates its MM incarnation.
@@ -3671,38 +3688,84 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 )
             };
             let (cause, revision) = match busy {
-                PlanBusy::Editor => (
-                    carrick_core_abi::PortalWaitCause::Editor,
-                    observed.revision(),
-                ),
-                PlanBusy::Reservations => (
-                    carrick_core_abi::PortalWaitCause::Reservations,
-                    observed_reservations.revision(),
-                ),
-                // The pool revision was sampled before the table plan, whose
-                // shortage `enrol_release` re-probes against `stock_observed`,
-                // so any return after that probe bumps `pool_key`.
-                PlanBusy::TableStock => {
+                // Both table-stock release (#3017) and vacated-slot shootdown
+                // settlement (#3105) notify `pool_key`, sampled above before
+                // either probe ran (and untouched by `release_bound_selection`).
+                // For `TableStock`, `enrol_release` re-probes against
+                // `stock_observed` so any return after that probe bumps `pool_key`.
+                PlanBusy::TableStock | PlanBusy::Shootdown => {
                     return carrick_core_abi::PortalOwnerWait::reservation_pool(
                         handle,
                         pool_revision,
                     );
                 }
+                PlanBusy::Editor => (
+                    carrick_core_abi::PortalWaitCause::Editor,
+                    observed_editor.revision(),
+                ),
+                PlanBusy::Reservations => (
+                    carrick_core_abi::PortalWaitCause::Reservations,
+                    observed_reservations.revision(),
+                ),
+                PlanBusy::PendingEdit => (
+                    carrick_core_abi::PortalWaitCause::PendingEdit,
+                    observed_pending_edit.revision(),
+                ),
             };
-            // SAFETY: both `observed` (Editor) and `observed_reservations`
-            // (Reservations) were sampled before every probe of this call
-            // (`settled_pause`, `verify_absent_file_source`'s root lock, and
-            // the table plan), so any release since then bumps its queue.
+            // SAFETY: each MM notification observation (`Editor`, `Reservations`,
+            // `PendingEdit`) preceded every probe of this call (`settled_pause`,
+            // `verify_absent_file_source`'s root lock, owed-return settlement,
+            // and the table plan), so any release since then bumps its queue.
             unsafe { carrick_core_abi::PortalOwnerWait::from_owner(handle, cause, revision) }
         };
-        let pause = match self.settled_pause(release, window.operation.mm)? {
-            Ok((pause, _)) => pause,
+        let fresh_anonymous = !is_prepared && window.host_backing.is_none() && file.is_none();
+        let reuse_len = window.range.len().next_multiple_of(4096) as usize;
+        let mm_key = execution.context.mm.raw();
+        let (mut pause, mut settlement) = match self.settled_pause(release, window.operation.mm)? {
+            Ok(pair) => pair,
             Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => {
                 wake.finish()?;
                 return Ok(Err(owner_wait(PlanBusy::Editor)));
             }
             Err(_) => return Err(fail("native preparation MM changed")),
         };
+        if fresh_anonymous {
+            // Drain remaining bounded 512-page owed-return chunks before
+            // concluding no vacated slot of `reuse_len` exists, lowering and
+            // re-raising the exclusion between chunks (`SETTLEMENT_CHUNK_PAGES`).
+            while settlement.reply == carrick_el1_abi::SettlementDoorbellReply::Settled
+                && settlement.owed_remains
+                && self._vm.vacated_private(mm_key, reuse_len).is_none()
+            {
+                drop(pause);
+                (pause, settlement) = match self.settled_pause(release, window.operation.mm)? {
+                    Ok(pair) => pair,
+                    Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => {
+                        wake.finish()?;
+                        return Ok(Err(owner_wait(PlanBusy::Editor)));
+                    }
+                    Err(_) => return Err(fail("native preparation MM changed")),
+                };
+            }
+            if self._vm.vacated_private(mm_key, reuse_len).is_none() {
+                let busy = match settlement.reply {
+                    carrick_el1_abi::SettlementDoorbellReply::Reservations => {
+                        Some(PlanBusy::Reservations)
+                    }
+                    carrick_el1_abi::SettlementDoorbellReply::ForkLoanPending => {
+                        Some(PlanBusy::PendingEdit)
+                    }
+                    _ => None,
+                };
+                if let Some(busy) = busy
+                    && retained_reservations(&ram)?.mm_has_owed_returns(window.operation.mm)
+                {
+                    drop(pause);
+                    wake.finish()?;
+                    return Ok(Err(owner_wait(busy)));
+                }
+            }
+        }
         // Keep this exclusion through allocation and the read-only table plan:
         // a contended native call waits before creating any physical journal.
         let pending = self.prepare_backing_grant(
@@ -3719,12 +3782,15 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         wake.finish()?;
         match pending {
             Ok(prepared) => Ok(Ok(prepared)),
-            // The plan's own exclusion met the editor held: the same wait as a
-            // busy outer exclusion. A release since `observed` reruns at once.
-            Err(PlanBusy::Editor) => Ok(Err(owner_wait(PlanBusy::Editor))),
-            // Verifying an absent file source met the reservation root held:
-            // `Reservations::drop` publishes `Reservations`, never `Editor`.
-            Err(PlanBusy::Reservations) => Ok(Err(owner_wait(PlanBusy::Reservations))),
+            // Editor, reservation-root verification (#3176), owed-return
+            // settlement (#3105), or shootdown contention (#3105): enrol on
+            // the pre-probe revision and rerun once that holder settles.
+            Err(
+                busy @ (PlanBusy::Editor
+                | PlanBusy::Reservations
+                | PlanBusy::PendingEdit
+                | PlanBusy::Shootdown),
+            ) => Ok(Err(owner_wait(busy))),
             // Returnable table custody holds the remaining stock: release the
             // MM editor above, enrol on the holder's release, probe once, and
             // park on the carrier's reservation-pool queue (#3017).
@@ -3886,7 +3952,6 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // must still name them live for it, at their exact GPA.
         if bytes.is_none()
             && window.host_backing.is_none()
-            && !self.reuse_owes_shootdown(execution.context)
             && let Some((handle, identity, gpa)) = self._vm.vacated_private(mm, len as usize)
             && crate::carrier_memory::inventory_window_live(
                 &*self.frame_inventory,
@@ -3896,10 +3961,19 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 len,
             )
         {
+            // An owed shootdown on this MM is "not now", never a fresh
+            // memslot: release exclusion, enrol on the carrier pool wait queue
+            // (`PortalWaitCause::ReservationPool`), and reuse this vacated slot
+            // once the indebted CPU drains.
+            if self.reuse_owes_shootdown(execution.context) {
+                return Ok(Err(PlanBusy::Shootdown));
+            }
             // SAFETY: `prepare_native_backing_grant` holds this MM's settled
             // exclusion across this call, so no guest edit of the MM runs;
             // the MM's every unlink of the slot was a guest descriptor edit
-            // whose receipt followed its cross-CPU drain.
+            // whose receipt followed its cross-CPU drain, and
+            // `reuse_owes_shootdown` above confirmed no matching member still
+            // owes a retained shootdown.
             unsafe { self._vm.reclaim_vacated(mm, handle) }
                 .map_err(|error| fail(error.to_string()))?;
             let op = WireOp::Prepare {
@@ -5890,7 +5964,7 @@ mod return_settlement;
 use return_settlement::CowPause;
 pub use return_settlement::ReturnSettlementCounters;
 #[cfg(feature = "test-support")]
-pub use return_settlement::{OwedReturnHolderHold, OwedReturnHolderRelease};
+pub use return_settlement::{OwedReturnHolderHold, OwedReturnHolderRelease, ReservationRootHold};
 
 /// What one x86 fork-stock crossing yields: the committed child to run, and
 /// the committed child's context its settlement release names.

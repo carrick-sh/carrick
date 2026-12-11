@@ -605,6 +605,16 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
             .all(|slot| slot.mm.load(Ordering::Acquire) != 0)
     }
 
+    /// Whether `mm` currently has at least one unsettled entry in the shared
+    /// owed-return table. Lock-free so a carrier that met root-lock or
+    /// fork-loan contention during settlement can decide whether an owed
+    /// return of `mm` may still vacate a backing slot.
+    pub fn mm_has_owed_returns(&self, mm: ReservationMm) -> bool {
+        self.deferred
+            .iter()
+            .any(|slot| slot.mm.load(Ordering::Acquire) == mm.raw())
+    }
+
     /// Each MM holding a slot of the shared owed-return table, once, oldest
     /// first, except `except`: the holders a full table's drain settles one
     /// at a time. An MM's age is its oldest slot's admission on the table's
@@ -4821,6 +4831,34 @@ mod tests {
         table.owed_return_holders(mms[0], &mut |mm| holders.push(mm));
         assert_eq!(holders, vec![mms[1]]);
         assert!(!table.owed_return_table_full());
+    }
+
+    #[test]
+    fn mm_has_owed_returns_tracks_only_live_mm_entries() {
+        let table = table();
+        let mms = [1590, 1591].map(|mm| ReservationMm::new(mm).unwrap());
+        for (slot, mm) in mms.into_iter().enumerate() {
+            table.publish(slot, mm, layout()).unwrap();
+            table.lock(slot, mm).unwrap().finish_import().unwrap();
+            assert!(!table.mm_has_owed_returns(mm));
+        }
+        let rw = ReservationProtection::READ_WRITE;
+        let mut root = table.lock(0, mms[0]).unwrap();
+        let mapped = root.mmap(Placement::Fixed(0x100000), 0x4000, rw).unwrap();
+        complete(&mut root, mapped);
+        retire_owed(&mut root, range(0x100000, 0x102000));
+        assert!(table.mm_has_owed_returns(mms[0]));
+        assert!(
+            !table.mm_has_owed_returns(mms[1]),
+            "another MM's owed return must not match mms[1]"
+        );
+        for chunk in settled(&root) {
+            assert_eq!(
+                root.acknowledge_chunk(chunk).unwrap(),
+                ChunkAcknowledgement::Freed
+            );
+        }
+        assert!(!table.mm_has_owed_returns(mms[0]));
     }
     /// #1482 P0-1: a full table's drain settles its oldest holder first. The
     /// oldest MM's slot 0 is freed and a younger MM's retirement reuses it,

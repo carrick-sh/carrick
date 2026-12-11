@@ -355,6 +355,11 @@ pub fn schedule(slot: SlotId) -> ! {
                         zone.cpu_enter_user(slot, Some(record), now);
                     }
                     arm_slice(zone, slot);
+                    // `resume_parked` installed this CPU's address context
+                    // (flushing CR3 and advancing `served[slot]`). Wake any
+                    // peer parked on vacated-slot shootdown settlement before
+                    // returning to user mode.
+                    native_process::notify_drained_shootdowns(slot);
                     // The return to user is the last-chance delivery point
                     // (#3083): the migration's kicks above may have owed an
                     // IPI, and a still-busy ICR is waited out here.

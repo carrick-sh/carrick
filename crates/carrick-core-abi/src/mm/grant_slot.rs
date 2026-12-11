@@ -194,6 +194,10 @@ impl PortalGrantSlot {
     /// A reservation-pool wait reply ([`Self::complete_pool_wait`]), with
     /// the pool queue's pre-probe revision carried in `fault_generation`.
     pub const POOL_WAIT_STATE: u64 = 7;
+    /// Base state code for typed owner-wait replies ([`Self::complete_owner_wait`]):
+    /// `OWNER_WAIT_STATE_BASE + cause.encode()` carries the cause while
+    /// `fault_generation` carries its pre-probe revision.
+    const OWNER_WAIT_STATE_BASE: u64 = 8;
 
     pub fn publish_prepared_fault_selection(
         &self,
@@ -651,6 +655,39 @@ impl PortalGrantSlot {
         self.state.store(0, Ordering::Release);
         true
     }
+    /// Complete a pending fault selection with a typed owner wait that travels
+    /// through the grant slot (`ReservationPool`, `Reservations`, or
+    /// `PendingEdit`), keeping the slot's window identity until the faulting
+    /// ring lane consumes it with [`Self::take_owner_wait`]. `Editor` waits
+    /// cancel the selection instead.
+    pub fn complete_owner_wait(
+        &self,
+        window: PortalGrantWindow,
+        request_generation: u64,
+        wait: crate::PortalOwnerWait,
+    ) -> bool {
+        let state = match wait.cause() {
+            crate::PortalWaitCause::ReservationPool => Self::POOL_WAIT_STATE,
+            crate::PortalWaitCause::Reservations | crate::PortalWaitCause::PendingEdit => {
+                Self::OWNER_WAIT_STATE_BASE + wait.cause().encode()
+            }
+            _ => return false,
+        };
+        let handle = wait.handle();
+        if handle.carrier() != window.operation.carrier
+            || handle.mm() != window.operation.mm
+            || handle.incarnation() != window.operation.incarnation
+            || self
+                .claim_pending_fault_selection(window, request_generation)
+                .is_none()
+        {
+            return false;
+        }
+        self.fault_generation
+            .store(wait.revision(), Ordering::Relaxed);
+        self.state.store(state, Ordering::Release);
+        true
+    }
     /// Complete a pending fault selection with a reservation-pool wait (a
     /// temporary carrier table shortage, #3017), keeping the slot's window
     /// identity until the faulting ring lane consumes it with
@@ -662,33 +699,26 @@ impl PortalGrantSlot {
         request_generation: u64,
         wait: crate::PortalOwnerWait,
     ) -> bool {
-        let handle = wait.handle();
-        if wait.cause() != crate::PortalWaitCause::ReservationPool
-            || handle.carrier() != window.operation.carrier
-            || handle.mm() != window.operation.mm
-            || handle.incarnation() != window.operation.incarnation
-            || self
-                .claim_pending_fault_selection(window, request_generation)
-                .is_none()
-        {
-            return false;
-        }
-        self.fault_generation
-            .store(wait.revision(), Ordering::Relaxed);
-        self.state.store(Self::POOL_WAIT_STATE, Ordering::Release);
-        true
+        wait.cause() == crate::PortalWaitCause::ReservationPool
+            && self.complete_owner_wait(window, request_generation, wait)
     }
-    /// Consume a reservation-pool wait published by
-    /// [`Self::complete_pool_wait`] for this exact MM and fault page, and
-    /// return this slot to idle (`0`).
-    pub fn take_pool_wait(&self, mm_key: u64, fault_va: u64) -> Option<crate::PortalOwnerWait> {
+    /// Consume a typed owner wait published by [`Self::complete_owner_wait`]
+    /// (including [`Self::complete_pool_wait`]) for this exact MM and fault
+    /// page, and return this slot to idle (`0`).
+    pub fn take_owner_wait(&self, mm_key: u64, fault_va: u64) -> Option<crate::PortalOwnerWait> {
+        let state = self.state.load(Ordering::Acquire);
+        let cause = if state == Self::POOL_WAIT_STATE {
+            crate::PortalWaitCause::ReservationPool
+        } else {
+            let encoded = state.checked_sub(Self::OWNER_WAIT_STATE_BASE)?;
+            match crate::PortalWaitCause::decode(encoded)? {
+                cause @ (crate::PortalWaitCause::Reservations
+                | crate::PortalWaitCause::PendingEdit) => cause,
+                _ => return None,
+            }
+        };
         self.state
-            .compare_exchange(
-                Self::POOL_WAIT_STATE,
-                1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(state, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
         let selected = PortalGrantWindow::decode(core::array::from_fn(|i| {
             self.window[i].load(Ordering::Relaxed)
@@ -697,11 +727,11 @@ impl PortalGrantSlot {
             window.operation.mm.raw() == mm_key && window.fault_page == fault_va & !4095
         });
         let Some(window) = selected else {
-            self.state.store(Self::POOL_WAIT_STATE, Ordering::Release);
+            self.state.store(state, Ordering::Release);
             return None;
         };
         let revision = self.fault_generation.load(Ordering::Relaxed);
-        // SAFETY: `complete_pool_wait` matched the wait's handle against
+        // SAFETY: `complete_owner_wait` matched the wait's handle against
         // `window.operation.{carrier, mm, incarnation}` before publishing it.
         let handle = unsafe {
             crate::El1MmHandle::from_admitted_owner(
@@ -711,7 +741,16 @@ impl PortalGrantSlot {
             )
         };
         self.state.store(0, Ordering::Release);
-        Some(crate::PortalOwnerWait::reservation_pool(handle, revision))
+        Some(crate::PortalOwnerWait::from_slot(handle, cause, revision))
+    }
+    /// Consume a reservation-pool wait published by
+    /// [`Self::complete_pool_wait`] for this exact MM and fault page, and
+    /// return this slot to idle (`0`).
+    pub fn take_pool_wait(&self, mm_key: u64, fault_va: u64) -> Option<crate::PortalOwnerWait> {
+        if self.state.load(Ordering::Acquire) != Self::POOL_WAIT_STATE {
+            return None;
+        }
+        self.take_owner_wait(mm_key, fault_va)
     }
     /// Mark a pending fault selection terminally refused for backing capacity
     /// so the faulting ring lane delivers `SIGSEGV` and resets the slot.
@@ -1205,6 +1244,68 @@ mod layout_manifest {
         assert!(slot.take_refused_fault_selection(77, 0x4003));
         assert!(!slot.take_refused_fault_selection(77, 0x4003));
         assert!(!slot.has_outstanding_for(77));
+    }
+
+    #[test]
+    fn owner_wait_round_trips_and_rejects_unlisted_causes() {
+        let window =
+            PortalGrantWindow::decode([1, 77, 2, 3, 4, 0x4000, 0x5000, 3, 0x4000, 0, 0, 0, 0])
+                .unwrap();
+        let slot = PortalGrantSlot::new();
+        // SAFETY: test fixture matches window.operation identity.
+        let handle = unsafe {
+            crate::El1MmHandle::from_admitted_owner(
+                window.operation.carrier,
+                window.operation.mm,
+                window.operation.incarnation,
+            )
+        };
+        assert!(slot.publish_fault_selection(7, window));
+        for rejected in [
+            crate::PortalWaitCause::Editor,
+            crate::PortalWaitCause::Gate,
+            crate::PortalWaitCause::Metadata,
+            crate::PortalWaitCause::HostReadiness,
+            crate::PortalWaitCause::Selection,
+            crate::PortalWaitCause::Transfer,
+        ] {
+            let wait = crate::PortalOwnerWait::from_slot(handle, rejected, 0x8000_0000_0000_0001);
+            assert!(
+                !slot.complete_owner_wait(window, 7, wait),
+                "unlisted cause {rejected:?} must not travel through PortalGrantSlot"
+            );
+        }
+        assert!(slot.pending_fault_selection(77, 0x4000).is_some());
+        assert!(slot.cancel_fault_selection(window, 7));
+
+        for (step, cause) in [
+            crate::PortalWaitCause::ReservationPool,
+            crate::PortalWaitCause::Reservations,
+            crate::PortalWaitCause::PendingEdit,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let generation = 10 + step as u64;
+            let revision = 0x8000_0000_cafe_0000 | (step as u64 + 1);
+            assert!(slot.publish_fault_selection(generation, window));
+            let wait = crate::PortalOwnerWait::from_slot(handle, cause, revision);
+            assert!(!slot.complete_owner_wait(window, generation + 1, wait));
+            assert!(slot.complete_owner_wait(window, generation, wait));
+            assert!(slot.has_outstanding_for(77));
+            assert!(!slot.has_outstanding_for(78));
+            assert!(slot.take_owner_wait(78, 0x4003).is_none());
+            assert!(slot.take_owner_wait(77, 0x5000).is_none());
+            if cause != crate::PortalWaitCause::ReservationPool {
+                assert!(
+                    slot.take_pool_wait(77, 0x4003).is_none(),
+                    "take_pool_wait must not consume non-pool cause {cause:?}"
+                );
+            }
+            assert_eq!(slot.take_owner_wait(77, 0x4003), Some(wait));
+            assert!(slot.take_owner_wait(77, 0x4003).is_none());
+            assert!(!slot.has_outstanding_for(77));
+        }
     }
 
     #[test]
