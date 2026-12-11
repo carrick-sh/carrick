@@ -1222,7 +1222,10 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
                 if let carrick_core_abi::service::ServiceOperation::Fault(fault) =
                     self.request().operation
                 {
-                    return resolve_unselected_fault_supply(fault, || self.refuse());
+                    return carrick_aarch64::persistent::resolve_unselected_fault_supply(
+                        fault,
+                        || self.refuse(),
+                    );
                 }
                 return self.refuse();
             }
@@ -1567,7 +1570,11 @@ pub(super) fn take(
                 // The take emptied a bound reply: give its MM's count back
                 // and release a fork the count held back (#3422).
                 if cow.is_some() {
-                    release_taken_selection(zone, ticket.request().identity.birth.mm)?;
+                    carrick_aarch64::persistent::release_taken_fault_selection(
+                        zone,
+                        ticket.request().identity.birth.mm,
+                        carrick_el1::substrate::sched::object_wait::deliver_host_completion,
+                    )?;
                 }
                 let exec_payload = match ticket.request().operation {
                     carrick_core_abi::service::ServiceOperation::Exec { payload, .. } => {
@@ -1624,42 +1631,6 @@ pub(super) fn take(
         }
     })()?;
     Ok(Some(service))
-}
-
-/// The host took a bound fault selection out of its request's reply:
-/// uncount it on the MM's space entry, then publish the MM's `Selection`
-/// edge through the host venue (#3422). An uncounted take is a broken
-/// invariant: the fork gate's count no longer covers the replies.
-fn release_taken_selection(
-    zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
-    handle: carrick_core_abi::El1MmHandle,
-) -> Result<(), TrapError> {
-    use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
-    fn deliver<'z>(
-        zone: &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
-        _: carrick_sched_core::Waker,
-        effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
-            'z,
-            carrick_el1_abi::Aarch64ParkedContext,
-        >,
-    ) {
-        carrick_el1::substrate::sched::object_wait::deliver_host_completion(zone, effects);
-    }
-    let mm = core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?;
-    zone.release_bound_selection(
-        mm,
-        SpaceReleaseVenue {
-            zone,
-            waker: carrick_sched_core::Waker::Host,
-            deliver: SpaceWakeDelivery::Function(deliver),
-        },
-    )
-    .map_err(|_| {
-        TrapError::Hypervisor(format!(
-            "native service took an uncounted fault selection of MM {}",
-            mm.get()
-        ))
-    })
 }
 
 fn retain_exec_payload(
@@ -2071,24 +2042,6 @@ pub(super) fn retain_reply<T>(
     address: carrick_guest_arch::KernelVa,
 ) -> Result<(core::ptr::NonNull<T>, Option<HostMetadataExtentPin>), TrapError> {
     retain_ring_record(custody, region, address).map_err(|_| stale())
-}
-
-fn resolve_unselected_fault_supply<T>(
-    fault: carrick_guest_arch::FaultInfo,
-    refuse: impl FnOnce() -> Result<T, TrapError>,
-) -> Result<T, TrapError> {
-    use carrick_core_abi::service::refusal::{ServiceRefusal, unselected_fault_supply_refusal};
-    match unselected_fault_supply_refusal(fault) {
-        ServiceRefusal::Broken(reason) => Err(TrapError::Hypervisor(format!(
-            "native fault supply unselected: {reason:?} at {:#x}",
-            fault.address.raw()
-        ))),
-        ServiceRefusal::Guest(_) => refuse(),
-        ServiceRefusal::NotNow(_) | ServiceRefusal::Rerun => Err(TrapError::Hypervisor(format!(
-            "unexpected unselected fault supply refusal at {:#x}",
-            fault.address.raw()
-        ))),
-    }
 }
 
 #[cfg(test)]

@@ -329,6 +329,62 @@ pub type NativeServiceWakeDelivery = for<'z> fn(
     >,
 );
 
+/// The host took a bound fault selection out of its request's reply:
+/// uncount it on the MM's space entry, then publish the MM's `Selection`
+/// edge through the host venue (#3422). An uncounted take is a broken
+/// invariant: the fork gate's count no longer covers the replies.
+pub fn release_taken_fault_selection(
+    zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+    handle: carrick_core_abi::El1MmHandle,
+    deliver: NativeServiceWakeDelivery,
+) -> Result<(), TrapError> {
+    use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+    let mm = core::num::NonZeroU64::new(handle.mm().raw())
+        .ok_or_else(|| TrapError::Hypervisor("native service fault selection MM is zero".into()))?;
+    let forward = |zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| deliver(zone, effects);
+    zone.release_bound_selection(
+        mm,
+        SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Captured(&forward),
+        },
+    )
+    .map_err(|_| {
+        TrapError::Hypervisor(format!(
+            "native service took an uncounted fault selection of MM {}",
+            mm.get()
+        ))
+    })
+}
+
+/// Classify a native guest fault that reached host fault supply without a
+/// selected supply request (`ServiceFaultSupply`): a fault that still awaits
+/// supply is a broken ring invariant, while a declined or non-supply fault
+/// declines to the guest via `refuse`.
+pub fn resolve_unselected_fault_supply<T>(
+    fault: carrick_guest_arch::FaultInfo,
+    refuse: impl FnOnce() -> Result<T, TrapError>,
+) -> Result<T, TrapError> {
+    use carrick_core_abi::service::refusal::{ServiceRefusal, unselected_fault_supply_refusal};
+    match unselected_fault_supply_refusal(fault) {
+        ServiceRefusal::Broken(reason) => Err(TrapError::Hypervisor(format!(
+            "native fault supply unselected: {reason:?} at {:#x}",
+            fault.address.raw()
+        ))),
+        ServiceRefusal::Guest(_) => refuse(),
+        ServiceRefusal::NotNow(_) | ServiceRefusal::Rerun => Err(TrapError::Hypervisor(format!(
+            "unexpected unselected fault supply refusal at {:#x}",
+            fault.address.raw()
+        ))),
+    }
+}
+
 struct RetainedServicePin<P, R> {
     cell: core::ptr::NonNull<carrick_core_abi::service::ServiceCell>,
     _pin: Option<P>,
@@ -377,6 +433,7 @@ pub struct RetainedNativeService<P: Send + 'static, R: Send + 'static> {
     region: core::ptr::NonNull<u8>,
     slot: carrick_sched_core::SlotId,
     ticket: carrick_core_abi::service::ServiceTicket<RetainedServicePin<P, R>>,
+    fault_selection: Option<carrick_core_abi::service::ServiceFaultSupply>,
     entropy_payload: Option<RetainedEntropyPayload<P>>,
     deliver: NativeServiceWakeDelivery,
 }
@@ -526,10 +583,44 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
         // queue lock above, and `pin` retains the control storage and region.
         let ticket = unsafe { ServiceCell::claim_notice(pin, selector, carrier, identity) };
         drop(queue);
-        let ticket = match ticket {
+        let mut ticket = match ticket {
             Ok(ticket) => ticket,
             Err(ServiceError::Stale) => return Err(miss("native-service cell rejected selector")),
             Err(_) => return Err(miss("native-service cell claim refused")),
+        };
+        let fault_selection = if matches!(ticket.request().operation, ServiceOperation::Fault(_)) {
+            let reply_pin = if let Some(address) = ticket.reply_address() {
+                let (pointer, pin) = resolve_range(
+                    address.raw(),
+                    core::mem::size_of::<carrick_el1_abi::PortalGrantSlot>(),
+                    core::mem::align_of::<carrick_el1_abi::PortalGrantSlot>(),
+                )?;
+                Some((pointer.cast::<carrick_el1_abi::PortalGrantSlot>(), pin))
+            } else {
+                None
+            };
+            let selection_slot = reply_pin
+                .as_ref()
+                // SAFETY: `resolve_range` pinned a complete aligned
+                // `PortalGrantSlot`, retained by `reply_pin` through
+                // `take_fault_selection`.
+                .map(|(pointer, _)| unsafe { pointer.as_ref() });
+            let selection = ticket
+                .take_fault_selection(selection_slot)
+                .map_err(|error| {
+                    TrapError::Hypervisor(format!(
+                        "retained native service fault selection refused ({error:?}) slot={} request={:?}",
+                        slot.raw(),
+                        ticket.request(),
+                    ))
+                })?;
+            drop(reply_pin);
+            if selection.is_some() {
+                release_taken_fault_selection(zone, ticket.request().identity.birth.mm, deliver)?;
+            }
+            selection
+        } else {
+            None
         };
         let entropy_payload = match ticket.request().operation {
             ServiceOperation::Entropy { payload } => {
@@ -548,9 +639,76 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
             region,
             slot,
             ticket,
+            fault_selection,
             entropy_payload,
             deliver,
         }))
+    }
+
+    /// The bound fault supply selection taken from the request's reply slot at
+    /// intake, if any.
+    pub fn fault_selection(&self) -> Option<carrick_core_abi::service::ServiceFaultSupply> {
+        self.fault_selection
+    }
+
+    fn record_venue_refusal(&self, ordinal: carrick_guest_arch::NativeOrdinal) {
+        // SAFETY: `self.ticket` retains the EL1 region guard covering
+        // `EL1_COUNTERS_OFFSET`.
+        let counters = unsafe {
+            &*self
+                .region
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_COUNTERS_OFFSET as usize)
+                .cast::<carrick_el1_abi::Counters>()
+        };
+        counters.record_refusal(
+            ordinal,
+            self.request().identity.birth.origin,
+            carrick_el1_abi::RefusalVenue::Carrier,
+        );
+    }
+
+    /// Refuse an unsupported native service to its ring owner, recording a
+    /// carrier refusal count for any syscall crossing.
+    pub fn refuse(self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        let ordinal = match self.request().operation {
+            carrick_core_abi::service::ServiceOperation::Crossing { ordinal } => Some(ordinal),
+            carrick_core_abi::service::ServiceOperation::Exec { payload, .. } => {
+                Some(payload.ordinal())
+            }
+            carrick_core_abi::service::ServiceOperation::HostFile { payload, .. } => {
+                Some(payload.ordinal())
+            }
+            _ => None,
+        };
+        if let Some(ordinal) = ordinal {
+            self.record_venue_refusal(ordinal);
+        }
+        self.finish(false)
+    }
+
+    /// Serve a `ServiceOperation::Fault` ticket through `serve` when a fault
+    /// selection was taken, or classify an unselected fault through the shared
+    /// [`resolve_unselected_fault_supply`] rule (broken invariant vs guest
+    /// refusal).
+    pub fn supply_fault(
+        self,
+        serve: impl FnOnce(
+            carrick_guest_arch::FaultInfo,
+            carrick_core_abi::service::ServiceFaultSupply,
+        ) -> Result<bool, TrapError>,
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        let carrick_core_abi::service::ServiceOperation::Fault(fault) = self.request().operation
+        else {
+            return Err(TrapError::Hypervisor(
+                "retained native service rejected supply_fault on non-Fault".into(),
+            ));
+        };
+        let Some(selection) = self.fault_selection else {
+            return resolve_unselected_fault_supply(fault, || self.refuse());
+        };
+        let supplied = serve(fault, selection)?;
+        self.finish(supplied)
     }
 
     fn finish(self, supplied: bool) -> Result<carrick_sched_core::WakeEffects, TrapError> {
@@ -664,10 +822,18 @@ impl<P: Send + 'static, R: Send + 'static> Aarch64NativeService for RetainedNati
             >,
         ),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        Err(TrapError::Hypervisor(format!(
-            "retained native service does not serve {:?}",
-            self.request().operation
-        )))
+        match self.request().operation {
+            carrick_core_abi::service::ServiceOperation::Fault(fault)
+                if self.fault_selection.is_none() =>
+            {
+                resolve_unselected_fault_supply(fault, || self.refuse())
+            }
+            carrick_core_abi::service::ServiceOperation::Crossing { .. }
+            | carrick_core_abi::service::ServiceOperation::Exception(_) => self.refuse(),
+            operation => Err(TrapError::Hypervisor(format!(
+                "retained native service does not serve {operation:?}"
+            ))),
+        }
     }
 }
 
@@ -894,5 +1060,330 @@ mod retained_native_service_tests {
             core::slice::from_raw_parts(region.as_ptr().add(payload_offset), payload_len)
         };
         assert!(written.iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn retained_native_service_refuses_crossing_with_carrier_count_and_declined_fault() {
+        use carrick_el1_abi::{Counters, EL1_COUNTERS_OFFSET};
+        use carrick_guest_arch::{Access, FaultCause, FaultInfo, NativeOrdinal, SegvCause, UserVa};
+        use core::sync::atomic::Ordering;
+
+        // 1. Unserved Crossing: counted in Counters::venue_refused and answered
+        //    ServiceResult::Refused (never an unhandled Hypervisor error).
+        let ordinal = 451usize;
+        let operation = ServiceOperation::Crossing {
+            ordinal: NativeOrdinal::new(ordinal as u64),
+        };
+        let (mut region, request, control_ptr) = setup_service_fixture(operation);
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        // SAFETY: `region` stays live across `take` and `supply`.
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap control slot must not invoke dynamic pin_range"),
+            )
+        }
+        .unwrap()
+        .expect("pending Crossing notice");
+        service
+            .supply(|_, _, owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("Crossing must be refused cleanly with a carrier count");
+        let control = unsafe { control_ptr.as_ref() };
+        assert_eq!(
+            control.service.consume(request.identity),
+            Ok(ServiceResult::Refused)
+        );
+        let counters = unsafe {
+            &*region
+                .as_ptr()
+                .add(EL1_COUNTERS_OFFSET as usize)
+                .cast::<Counters>()
+        };
+        assert_eq!(
+            counters.venue_refused[ordinal].load(Ordering::Relaxed),
+            1,
+            "refused Crossing must increment venue_refused[ordinal]"
+        );
+
+        // 2. Unselected declined Fault (policy already declined as SegvCause):
+        //    answered ServiceResult::Refused so EL1 delivers SIGSEGV.
+        let declined_fault = ServiceOperation::Fault(FaultInfo {
+            address: UserVa::new(0xdead_b000),
+            access: Access::Write,
+            cause: FaultCause::Declined(SegvCause::Unmapped),
+        });
+        let (mut region, request, control_ptr) = setup_service_fixture(declined_fault);
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        // SAFETY: `region` stays live across `take` and `supply`.
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap control slot must not invoke dynamic pin_range"),
+            )
+        }
+        .unwrap()
+        .expect("pending declined Fault notice");
+        service
+            .supply(|_, _, owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("declined unselected Fault must complete as Refused");
+        let control = unsafe { control_ptr.as_ref() };
+        assert_eq!(
+            control.service.consume(request.identity),
+            Ok(ServiceResult::Refused)
+        );
+    }
+
+    #[test]
+    fn retained_native_service_supplies_selected_fault_and_releases_selection() {
+        use carrick_core_abi::service::ServiceFaultSupply;
+        use carrick_el1_abi::{
+            PortalGrantSlot, PortalGrantWindow, PortalOperation, ReservationIncarnation,
+            ReservationMm, ReservationProtection, ReservationRange,
+        };
+        use carrick_guest_arch::{Access, FaultCause, FaultInfo, KernelVa, UserVa};
+        use carrick_sched_core::BoundedSpin;
+
+        let setup_fault = |reply_slot: Option<(u64, PortalGrantWindow)>,
+                           cause: FaultCause|
+         -> (
+            carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>,
+            carrick_core_abi::service::ServiceRequest,
+            NonNull<ThreadControlSlot>,
+            carrick_sched_core::SpaceIndex,
+        ) {
+            let mut region = carrick_test_support::TestEl1Region::zeroed();
+            let base = region.as_mut_ptr();
+            let control_offset = (EL1_BOOTSTRAP_METADATA_BASE - EL1_REGION_BASE) as usize;
+            let control_va = EL1_BOOTSTRAP_METADATA_BASE;
+            let zone = unsafe { &*(base.add(EL1_ZONE_OFFSET as usize).cast::<ZoneTables>()) };
+            let task = unsafe {
+                &*(base
+                    .add(EL1_CURRENT_TASKS_OFFSET as usize)
+                    .cast::<CurrentTask>())
+            };
+            let control_ptr =
+                NonNull::new(unsafe { base.add(control_offset).cast::<ThreadControlSlot>() })
+                    .unwrap();
+            let control = unsafe { control_ptr.as_ref() };
+
+            let space_index = zone.spaces.publish_closed(1, 0x8000, 0x8000).unwrap();
+            zone.spaces.open(space_index);
+            zone.space_entry(NonZeroU64::MIN)
+                .unwrap()
+                .admit_notifications(NonZeroU64::MIN, &BoundedSpin(0), &|effects| {
+                    let _ = effects.defer_handbacks();
+                })
+                .unwrap();
+
+            let generation = NonZeroU64::new(7).unwrap();
+            let identity = ThreadIdentity {
+                tid: 101,
+                serial: generation.get(),
+                mm: 1,
+                generation: SnapshotGeneration::INITIAL.raw(),
+                control_slot: control_va,
+                ..Default::default()
+            };
+            let record_id = zone.alloc_record(identity).unwrap();
+            let record = zone.record_ref(record_id);
+            assert!(zone.mark_native_owned(record_id));
+            let key = ObjectWaitKey::native_service(record).unwrap();
+            zone.bind_object_wait(key, &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+            unsafe {
+                zone.record(record_id)
+                    .publish_owner_continuation(OwnerEntry::Exception);
+            }
+            control.reset_for_host_birth(BlockedMask(0)).unwrap();
+            let custody = carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
+            custody.commit_registration();
+            custody.commit_native_signal_owner();
+            core::mem::forget(custody);
+            control.bind_zone_record(record);
+
+            let birth = ServiceBirth {
+                origin: ServiceOrigin::Initial,
+                process: TaskKey {
+                    id: TaskId::from_registry_allocation(NonZeroI32::new(101).unwrap()),
+                    serial: TaskSerial::from_registry_allocation(generation),
+                },
+                thread: EntryThreadGeneration::from_raw(generation.get()),
+                record,
+                mm: unsafe {
+                    El1MmHandle::from_admitted_owner(
+                        NonZeroU64::MIN,
+                        ReservationMm::new(1).unwrap(),
+                        NonZeroU64::MIN,
+                    )
+                },
+            };
+            control.service.bind(birth).unwrap();
+
+            let (fault_seq, reply_va) = if let Some((slot_va, window)) = reply_slot {
+                let slot_offset = (slot_va - EL1_REGION_BASE) as usize;
+                let grant_slot = unsafe { &*(base.add(slot_offset).cast::<PortalGrantSlot>()) };
+                assert!(
+                    grant_slot.publish_fault_selection(window.operation.sequence.get(), window)
+                );
+                assert!(zone.spaces.bind_selection(1));
+                (
+                    Some(window.operation.sequence),
+                    Some(KernelVa::new(slot_va)),
+                )
+            } else {
+                (None, None)
+            };
+            let operation = ServiceOperation::Fault(FaultInfo {
+                address: UserVa::new(0x0062_cf00_0040),
+                access: Access::Write,
+                cause,
+            });
+            let request = control
+                .service
+                .publish_with_reply(
+                    birth,
+                    SnapshotGeneration::INITIAL,
+                    operation,
+                    fault_seq,
+                    reply_va,
+                )
+                .unwrap();
+            task.service_notice
+                .publish(request.identity.into())
+                .unwrap();
+            (region, request, control_ptr, space_index)
+        };
+
+        let window = PortalGrantWindow {
+            operation: PortalOperation {
+                carrier: NonZeroU64::MIN,
+                mm: ReservationMm::new(1).unwrap(),
+                incarnation: NonZeroU64::MIN,
+                sequence: NonZeroU64::new(9).unwrap(),
+            },
+            mapping_incarnation: ReservationIncarnation::new(3).unwrap(),
+            range: ReservationRange::new(0x0062_cf00_0000, 0x0062_cf00_1000).unwrap(),
+            fault_page: 0x0062_cf00_0000,
+            protection: ReservationProtection::READ_WRITE,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let reply_slot_va = EL1_BOOTSTRAP_METADATA_BASE + 0x4000;
+
+        // 1. Selected Backing fault: `take` extracts selection and decrements
+        //    MM bound_selections (1 -> 0); `supply_fault` returning Ok(true)
+        //    marks ServiceResult::Supplied.
+        let (mut region, request, control_ptr, space_index) =
+            setup_fault(Some((reply_slot_va, window)), FaultCause::Translation);
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        let zone = unsafe {
+            &*(region
+                .as_ptr()
+                .add(EL1_ZONE_OFFSET as usize)
+                .cast::<ZoneTables>())
+        };
+        assert_eq!(zone.spaces.bound_selections(space_index), 1);
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap reply slot must not invoke dynamic pin_range"),
+            )
+        }
+        .unwrap()
+        .expect("pending Fault notice");
+        assert_eq!(
+            zone.spaces.bound_selections(space_index),
+            0,
+            "taking a bound fault selection must release the MM's selection count"
+        );
+        assert_eq!(
+            service.fault_selection(),
+            Some(ServiceFaultSupply::Backing(window))
+        );
+        service
+            .supply_fault(|fault, selection| {
+                assert_eq!(fault.address.raw(), 0x0062_cf00_0040);
+                assert_eq!(selection, ServiceFaultSupply::Backing(window));
+                Ok(true)
+            })
+            .expect("selected fault supply must succeed");
+        let control = unsafe { control_ptr.as_ref() };
+        assert_eq!(
+            control.service.consume(request.identity),
+            Ok(ServiceResult::Supplied)
+        );
+
+        // 2. Selected Backing fault where resolver declines (Ok(false)):
+        //    completes as ServiceResult::Refused.
+        let (mut region, request, control_ptr, _) =
+            setup_fault(Some((reply_slot_va, window)), FaultCause::Translation);
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap reply slot must not invoke dynamic pin_range"),
+            )
+        }
+        .unwrap()
+        .expect("pending Fault notice");
+        service
+            .supply_fault(|_, _| Ok(false))
+            .expect("declined fault supply must complete cleanly");
+        let control = unsafe { control_ptr.as_ref() };
+        assert_eq!(
+            control.service.consume(request.identity),
+            Ok(ServiceResult::Refused)
+        );
+
+        // 3. Negative path: unselected Translation fault (still awaits supply)
+        //    must fail closed as a broken ring invariant, never SIGSEGV.
+        let (mut region, request, control_ptr, _) = setup_fault(None, FaultCause::Translation);
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap control slot must not invoke dynamic pin_range"),
+            )
+        }
+        .unwrap()
+        .expect("pending unselected Translation Fault notice");
+        let err = service
+            .supply_fault(|_, _| panic!("unselected fault must not invoke resolver"))
+            .expect_err("unselected Translation fault must fail closed");
+        assert!(
+            err.to_string().contains("native fault supply unselected"),
+            "unexpected error: {err}"
+        );
+        let control = unsafe { control_ptr.as_ref() };
+        assert!(
+            control.service.consume(request.identity).is_err(),
+            "broken unselected fault must not be marked Refused"
+        );
     }
 }
