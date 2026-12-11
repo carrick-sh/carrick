@@ -45,6 +45,13 @@ use super::{
 };
 
 pub(crate) mod aarch64;
+// Used by every carrier whose guest publishes host-owned births; today
+// that is soft A64, which only builds on Linux arm64.
+#[allow(
+    dead_code,
+    reason = "the host-owned birth path has no caller on a CPL0-only build"
+)]
+pub(crate) mod births;
 pub(crate) mod forward;
 #[cfg(all(
     feature = "platform-linux",

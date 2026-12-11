@@ -2010,7 +2010,7 @@ unsafe impl carrick_hal::retained_metadata::RetainedMetadataBacking for Retained
 }
 
 #[test]
-fn soft_carrier_boot_stamps_one_root_only_capability_record() {
+fn soft_carrier_boot_stamps_one_sibling_capability_record() {
     use carrick_hal::GuestVmBackend as _;
     use carrick_hal::SyscallTrap as _;
 
@@ -2040,9 +2040,11 @@ fn soft_carrier_boot_stamps_one_root_only_capability_record() {
             CowSupply, ExecVenue, JobControl, PrivateFileVenue, ProcessFork, SignalDelivery,
             TimerDelivery,
         };
+        // Born threads are adopted by the carrier's executor pool and take
+        // turns on its one seat (#3901).
         assert_eq!(
             capabilities.executors(),
-            carrick_el1_abi::ThreadExecutors::RootOnly
+            carrick_el1_abi::ThreadExecutors::Siblings
         );
         assert!(usize::from(capabilities.cpu_count().get().get()) <= carrick_hal::MAX_GUEST_CPUS);
         assert_eq!(capabilities.vcpu_budget().get().get(), 1);

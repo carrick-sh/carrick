@@ -2659,6 +2659,15 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
         soft_counter_epoch().checked_add(Duration::from_nanos(count.checked_add(self.boot_count)?))
     }
 
+    /// How long until this vCPU's virtual counter reaches `count` (zero
+    /// once it has); `None` when `count` is outside the counter's range.
+    pub fn until_virtual_count(&self, count: u64) -> Option<Duration> {
+        Some(
+            self.counter_instant(count)?
+                .saturating_duration_since(Instant::now()),
+        )
+    }
+
     fn sync_shared_overrides(&mut self) {
         if self.tpidrro_dirty.swap(false, Ordering::AcqRel) {
             self.cpu.named.tpidrroel0 = SystemValue(self.tpidrro_pending.load(Ordering::Acquire));
@@ -4115,6 +4124,14 @@ impl<X: SpawnExecutor + Send + 'static> Aarch64Vmm for SoftAarch64Vmm<X>
 where
     X::Error: core::fmt::Debug,
 {
+    /// The soft carrier's executor pool adopts every born thread and gives
+    /// it its own task binding; the threads take turns on the one seat
+    /// (#3901). Every policy row stays at the ARM default.
+    const PROFILE: carrick_hal::carrier::CarrierProfile = carrick_hal::carrier::CarrierProfile {
+        executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
+        policies: carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies,
+    };
+
     fn carrier_counter_frequency(&self) -> Result<carrick_guest_arch::CounterFrequency, TrapError> {
         let frequency = core::num::NonZeroU64::new(DEFAULT_CNTFRQ_HZ).ok_or_else(|| {
             TrapError::Hypervisor(

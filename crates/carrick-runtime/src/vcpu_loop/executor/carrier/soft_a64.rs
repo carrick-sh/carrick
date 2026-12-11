@@ -179,6 +179,7 @@ impl CarrierSeatFactory for SoftA64SeatFactory {
             returned: Arc::clone(&self.returned),
             wake_slot,
             loaded: None,
+            loaded_thread: None,
             idle_parked: false,
         })
     }
@@ -190,9 +191,15 @@ pub(crate) struct SoftA64Seat {
     returned: Arc<Mutex<Option<SoftSeatCarrier<HostBlockRunner>>>>,
     wake_slot: Arc<SingleCarrierHandbackWait>,
     loaded: Option<SoftA64Task>,
-    /// EL1 left its idle loop with the root parked in the zone and the
-    /// seat re-entered the idle entry: the vCPU holds EL1's idle frame, not
-    /// the root's image, until the root's next own exit.
+    /// The Kernel thread of the loaded task: the zone runs and publishes
+    /// the slot under this thread, not the carrier's root.
+    loaded_thread: Option<Arc<carrick_kernel::kernel::Thread>>,
+    /// EL1 left its idle loop with the process's only thread parked in the
+    /// zone and the seat re-entered the idle entry: the vCPU holds EL1's
+    /// idle frame, not the thread's image, until the thread's next own
+    /// exit. A thread with live siblings is never kept this way: it settles
+    /// into a zone wait and releases the seat
+    /// ([`SoftA64ExitService::service_parked`]).
     idle_parked: bool,
 }
 
@@ -295,12 +302,14 @@ impl CarrierSeat for SoftA64Seat {
         armed: &ArmedKick<SoftA64Cpu>,
     ) -> Result<SoftA64Stop, TrapError> {
         self.holding(task, "a loaded entry")?;
+        let loaded = self.loaded_thread.clone();
         let SoftSeatView { engine, zone, root } = self.view()?;
         // With a zone, the slot is in the guest for exactly the run and is
         // settled at the exit; a bare engine's exit is always the root's.
-        match (zone, root) {
-            (Some(zone), Some(root)) => {
-                let next = zone.run_guest(root, || engine.next_syscall_armed(armed));
+        // The zone runs the loaded task's own thread.
+        match (zone, loaded.as_ref().or(root)) {
+            (Some(zone), Some(thread)) => {
+                let next = zone.run_guest(thread, || engine.next_syscall_armed(armed));
                 let exit = zone.settle_exit().map_err(TrapError::Hypervisor)?;
                 Ok(SoftA64Stop { next, exit })
             }
@@ -317,6 +326,7 @@ impl CarrierSeat for SoftA64Seat {
             zone.vacate_task_slot();
         }
         self.loaded = None;
+        self.loaded_thread = None;
         Ok(())
     }
 
@@ -500,14 +510,26 @@ pub(crate) struct SoftA64TaskBinding {
     exec_transferred: AtomicBool,
     kernel_binding: KernelTaskBinding,
     retained: RetainedForwardSlot<SoftA64ForwardFrame, SoftA64NoReadiness>,
+    /// The process's futex table, shared by every thread's binding: a
+    /// host-served wait of one thread is woken by another's wake.
     futex: Arc<carrick_thread::thread::FutexTable>,
+    /// The image this binding last put on the seat: the translation and
+    /// system state a zone-parked thread keeps while its EL0 registers
+    /// live in its zone record.
+    loaded_image: Mutex<Option<GuestCpuState>>,
+    /// EL1 parked the loaded thread and it settled into a zone wait: the
+    /// next save keeps `loaded_image`, since the vCPU holds EL1's idle
+    /// frame and the thread's registers are in its record.
+    zone_parked: AtomicBool,
 }
 
 impl SoftA64TaskBinding {
     /// The binding of `context`'s thread, whose published image is `state`.
+    /// `futex` is its process's futex table.
     pub(crate) fn new(
         context: &KernelContext,
         state: &MigratableTaskState,
+        futex: Arc<carrick_thread::thread::FutexTable>,
     ) -> Result<Self, TrapError> {
         let identity = TaskLoadIdentity {
             abi: carrick_abi::LinuxGuestAbi::Aarch64,
@@ -534,7 +556,22 @@ impl SoftA64TaskBinding {
             exec_transferred: AtomicBool::new(false),
             kernel_binding: context.task_binding(),
             retained: RetainedForwardSlot::default(),
-            futex: Arc::new(carrick_thread::thread::FutexTable::new()),
+            futex,
+            loaded_image: Mutex::new(None),
+            zone_parked: AtomicBool::new(false),
+        })
+    }
+
+    fn image_slot(&self) -> Result<std::sync::MutexGuard<'_, Option<GuestCpuState>>, TrapError> {
+        self.loaded_image
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 binding image poisoned".into()))
+    }
+
+    /// The image this binding last put on the seat.
+    fn loaded_image(&self) -> Result<GuestCpuState, TrapError> {
+        self.image_slot()?.clone().ok_or_else(|| {
+            TrapError::Hypervisor("the soft A64 binding has put no image on a seat".into())
         })
     }
 }
@@ -592,12 +629,18 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
             )));
         }
         self.load.validate_state(state)?;
-        let SoftSeatView { engine, zone, root } = seat.view()?;
+        // The slot is published under this binding's own thread: two
+        // threads of one address space are two tasks to EL1's scheduler.
+        let thread = Arc::clone(self.fresh_context()?.thread());
+        let SoftSeatView { engine, zone, .. } = seat.view()?;
         engine.overlay_task_state_on_live_executor(&state.cpu)?;
-        if let (Some(zone), Some(root)) = (zone, root) {
-            zone.occupy_task_slot(root).map_err(TrapError::Hypervisor)?;
+        if let Some(zone) = zone {
+            zone.occupy_task_slot(&thread)
+                .map_err(TrapError::Hypervisor)?;
         }
+        *self.image_slot()? = Some(state.cpu.clone());
         seat.loaded = Some(self.task());
+        seat.loaded_thread = Some(thread);
         Ok(())
     }
 
@@ -613,12 +656,21 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
                 self.task()
             )));
         }
+        // A zone-parked thread's registers are in its record and the vCPU
+        // holds EL1's idle frame: its save keeps the image it was loaded
+        // with, which its resume completes from the record.
+        let parked = self.zone_parked.swap(false, Ordering::AcqRel);
         let SoftSeatView { engine, zone, .. } = seat.view()?;
-        let cpu = engine.snapshot_task_state_from_live_executor()?;
+        let cpu = if parked {
+            self.loaded_image()?
+        } else {
+            engine.snapshot_task_state_from_live_executor()?
+        };
         if let Some(zone) = zone {
             zone.vacate_task_slot();
         }
         seat.loaded = None;
+        seat.loaded_thread = None;
         Ok((cpu, ()))
     }
 
@@ -793,6 +845,151 @@ impl SoftA64ExitService {
         .map_err(TrapError::Hypervisor)?;
         seat.idle_parked = true;
         Ok(LoadedStop::Kick)
+    }
+
+    /// EL1 left its idle loop with the loaded thread parked on its record
+    /// `own`. A thread with live siblings settles into a zone wait, as an
+    /// HVF executor's thread does: its record stops being the slot's home,
+    /// the lease parks on a zone continuation and the seat is released, so
+    /// a sibling (the one that will wake it) can load. The process's only
+    /// thread, and a thread parked with an object operation in custody,
+    /// keep the seat on the idle entry ([`Self::service_idle_exit`]).
+    fn service_parked(
+        &self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        own: carrick_el1_abi::RecordId,
+        next: Result<Option<RawSyscall>, TrapError>,
+        submission: &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<LoadedStop, TrapError> {
+        use carrick_el1_abi::Lifecycle as _;
+        use carrick_kernel::kernel::continuation::{
+            BlockedContinuation, ContinuationCapture, RestartClass, ZoneWait,
+        };
+
+        let context = binding.fresh_context()?;
+        let siblings = context.thread().control_lease().lifecycle().live() > 1;
+        let custody = carrick_kernel::el1_zone::zone()
+            .and_then(|zone| zone.live(zone.record_ref(own)))
+            .is_some_and(|record| record.holds_custody());
+        if !siblings || custody {
+            return self.service_idle_exit(lane, next);
+        }
+        if !matches!(next, Ok(None)) {
+            return Err(TrapError::Hypervisor(format!(
+                "EL1's idle exit with the loaded thread parked surfaced as {next:?}"
+            )));
+        }
+        let (record, seq, timeout) = {
+            let dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+            let SoftSeatView { engine, zone, .. } = lane.seat_mut().view()?;
+            let zone = zone.ok_or_else(|| {
+                TrapError::Hypervisor("a parked soft A64 thread needs the soft zone".into())
+            })?;
+            zone.settle_idle_host_work(&dispatcher);
+            zone.settle_parked(context.thread(), own, |count| {
+                engine.vcpu().until_virtual_count(count)
+            })
+            .map_err(TrapError::Hypervisor)?
+        };
+        let capture = ContinuationCapture::from_lease(
+            &context,
+            submission.execution_lease_mut()?,
+            SyscallRequest::new(98, carrick_observability::compat::SyscallArgs([0; 6])),
+            RestartClass::Never,
+        )
+        .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+        let continuation =
+            BlockedContinuation::from_zone_park(capture, ZoneWait::new(record, seq), timeout);
+        binding.zone_parked.store(true, Ordering::Release);
+        Ok(LoadedStop::Settled(ExecutorExit::BlockedContinuation {
+            continuation: Box::new(continuation),
+            vfork_activation: None,
+        }))
+    }
+
+    /// A zone-parked thread holds the seat again after its record came
+    /// back to the host: its EL0 registers are the record's, over the image
+    /// the binding kept, and the wait's ending is its return value. The
+    /// record is then freed.
+    fn resume_zone_wait(
+        &self,
+        lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        record: carrick_el1_abi::RecordRef,
+        submission: &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<ExecutorExit, TrapError> {
+        use carrick_el1_abi::Handback;
+        use carrick_sched_core::object_wait::ResumeDisposition;
+
+        use crate::vcpu_loop::executor::residency::{ZoneResumeOrigin, materialize_zone_at};
+
+        let context = binding.fresh_context()?;
+        let mut result = super::resume_blocked_lease(submission, &context)?;
+        // The reservation's drop requeues the exact signal: the boundary
+        // before the next entry takes its default action, and a caught one
+        // is delivered by EL1's checkpoint.
+        drop(result.take_reserved_signal());
+        let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
+            TrapError::Hypervisor("a soft A64 zone resume without zone tables".into())
+        })?;
+        let parked = zone.live(record).ok_or_else(|| {
+            TrapError::Hypervisor(format!("soft A64 zone resume: record {record:?} is gone"))
+        })?;
+        if parked.holds_custody() {
+            return Err(Self::unserved(
+                "a zone resume of a thread parked with an object operation",
+            ));
+        }
+        let value: Option<i64> = match parked.handback() {
+            Some(Handback::Woken) => Some(parked.result() as i64),
+            Some(Handback::Resumed) => None,
+            Some(Handback::Timeout) => Some(carrick_abi::LINUX_ETIMEDOUT.guest_retval()),
+            Some(Handback::Signal) => Some(carrick_abi::LINUX_EINTR.guest_retval()),
+            // The host needed it runnable: the wait ends as a spurious wake.
+            Some(Handback::Control | Handback::GroupStop) => Some(0),
+            handback @ (Some(Handback::Cancelled | Handback::Service) | None) => {
+                return Err(TrapError::Hypervisor(format!(
+                    "soft A64 zone resume of record {record:?} with handback {handback:?}"
+                )));
+            }
+        };
+        let disposition = parked.resume_disposition();
+        let base = binding.loaded_image()?;
+        let materialized = materialize_zone_at(
+            zone,
+            &base,
+            record,
+            ZoneResumeOrigin::GuestRecord,
+            carrick_hal::trap::ZoneRestoreSite::MaterializeAccessor,
+        )?;
+        let (GuestCpuState::Aarch64V1(resumed), GuestCpuState::Aarch64V1(base)) =
+            (&materialized, &base)
+        else {
+            return Err(TrapError::Hypervisor(
+                "a soft A64 zone resume on a non-AArch64 image".into(),
+            ));
+        };
+        let mut resumed = (**resumed).clone();
+        // The soft engine owns one stage 1 whose kernel half is not the
+        // task's user root: the image keeps the roots it was loaded with.
+        resumed.ttbr1 = base.ttbr1;
+        if disposition == ResumeDisposition::UserReturn
+            && let Some(value) = value
+        {
+            resumed.gprs[0] = value as u64;
+        }
+        let resumed = GuestCpuState::from_aarch64_v1(resumed);
+        zone.free_record(record.id);
+        lane.seat_mut()
+            .engine_mut()?
+            .overlay_task_state_on_live_executor(&resumed)?;
+        *binding.image_slot()? = Some(resumed);
+        Ok(ExecutorExit::Syscall)
     }
 
     /// End the run with `disposition`'s terminal, or complete the stopped
@@ -1023,6 +1220,15 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
         task: SoftA64Task,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
+        let zone_wait = submission
+            .execution_lease_mut()?
+            .blocked_continuation()
+            .and_then(|continuation| continuation.zone_wait())
+            .map(|wait| wait.record);
+        if let Some(record) = zone_wait {
+            let exit = self.resume_zone_wait(lane, binding, record, submission)?;
+            return self.before_next_entry(lane, binding, exit);
+        }
         let host = self.host.host();
         let exit = resume_retained_forward(
             lane,
@@ -1072,8 +1278,8 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
         _exited: usize,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<LoadedStop, TrapError> {
-        if stopped.exit == SoftZoneExit::IdleWithRootParked {
-            return self.service_idle_exit(lane, stopped.next);
+        if let SoftZoneExit::Parked { own } = stopped.exit {
+            return self.service_parked(lane, binding, own, stopped.next, submission);
         }
         lane.seat_mut().idle_parked = false;
         let raw = match stopped.next {
@@ -1442,6 +1648,7 @@ fn drive_root_pool(
         Arc::<Mutex<SoftRunTally>>::default(),
     );
     let budget = config.max_syscalls.max(1);
+    let futex = Arc::new(carrick_thread::thread::FutexTable::new());
     let pool = assemble_carrier_root_pool::<SoftA64Seat, SoftA64TaskBinding>(
         root,
         CarrierRootPoolConfig {
@@ -1455,10 +1662,23 @@ fn drive_root_pool(
             #[cfg(feature = "carrier-pool-test-control")]
             injected_death: None,
         },
-        |state, _generation| SoftA64TaskBinding::new(root, state),
+        {
+            let futex = Arc::clone(&futex);
+            move |state, _generation| SoftA64TaskBinding::new(root, state, futex)
+        },
         |_| Ok(shared.clone()),
     )
     .map_err(|error| format!("assemble the soft A64 root pool: {error}"))?;
+    // A thread the root clones is born in ring and adopted by this pool:
+    // its own binding, over the process's image and futex table.
+    super::births::CarrierThreadBirths::<SoftA64Seat, SoftA64TaskBinding>::install(
+        root,
+        state.clone(),
+        &pool.scheduler,
+        &pool.directory,
+        Box::new(move |context, state| SoftA64TaskBinding::new(context, state, Arc::clone(&futex))),
+    )
+    .map_err(|error| format!("install the soft A64 thread births: {error}"))?;
     let host_signals = SoftHostSignalScope::bind(engine);
     let super::CarrierRootPool {
         scheduler,

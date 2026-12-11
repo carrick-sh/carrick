@@ -65,14 +65,14 @@ impl<T> OwnedProcessBirthTemplate<T> {
 
 /// EL0 state comes from the born record; MM/system state belongs to its process.
 #[derive(::core::clone::Clone)]
-struct ProcessThreadCpuTemplate {
+pub(in crate::vcpu_loop) struct ProcessThreadCpuTemplate {
     owner: TaskKey,
     graph: Weak<carrick_kernel::kernel::Kernel>,
     cpu: carrick_kernel::kernel::objects::MigratableTaskState,
 }
 
 impl ProcessThreadCpuTemplate {
-    fn capture(
+    pub(in crate::vcpu_loop) fn capture(
         context: &KernelContext,
         cpu: carrick_kernel::kernel::objects::MigratableTaskState,
     ) -> Result<Self, TrapError> {
@@ -88,7 +88,7 @@ impl ProcessThreadCpuTemplate {
         })
     }
 
-    fn reserve(&self) -> ProcessThreadCpuReservation {
+    pub(in crate::vcpu_loop) fn reserve(&self) -> ProcessThreadCpuReservation {
         let mut cpu = self.cpu.clone();
         if let GuestCpuState::Aarch64V1(registers) = &mut cpu.cpu {
             *registers = Arc::new((**registers).clone());
@@ -101,14 +101,14 @@ impl ProcessThreadCpuTemplate {
     }
 }
 
-struct ProcessThreadCpuReservation {
+pub(in crate::vcpu_loop) struct ProcessThreadCpuReservation {
     owner: TaskKey,
     graph: Weak<carrick_kernel::kernel::Kernel>,
     cpu: carrick_kernel::kernel::objects::MigratableTaskState,
 }
 
 impl ProcessThreadCpuReservation {
-    fn for_born(
+    pub(in crate::vcpu_loop) fn for_born(
         mut self,
         context: &KernelContext,
         frame: &carrick_el1_abi::ThreadCtx,
