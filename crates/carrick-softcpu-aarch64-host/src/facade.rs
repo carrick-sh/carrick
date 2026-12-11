@@ -6008,7 +6008,6 @@ mod tests {
         let (read_ptrs, write_ptrs) = slots.ptrs();
         assert_eq!(read_ptrs, [base_host, base_host + 0x1000]);
         assert_eq!(write_ptrs, [base_host + 0x1000, base_host + 0x2000]);
-        drop(slots);
 
         // Once a frame is tracked as a code page, write loans for it must be
         // refused (yield 0) while read loans remain valid.
