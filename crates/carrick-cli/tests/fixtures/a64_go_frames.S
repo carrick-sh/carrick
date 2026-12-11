@@ -1,5 +1,6 @@
 // Static AArch64 Linux fixture for the soft A64 inline-memory cost witness
-// (#3897): 10000 calls to a function shaped like a Go frame. The prologue
+// (#3897): 10000 calls (20000 with an argument) to a function shaped like
+// a Go frame. The prologue
 // is a pre-index SP store and an unscaled store, the body indexes its own
 // frame through register offsets (LSL and a negative SXTW index whose upper
 // word is garbage) and sign-extending loads, the epilogue an unscaled load
@@ -8,7 +9,12 @@
 .global _start
 .text
 _start:
+    ldr x9, [sp]            // argc
     mov x19, #10000
+    cmp x9, #1
+    b.le 2f
+    mov x19, #20000
+2:
     mov x3, #1
 1:
     bl frame
