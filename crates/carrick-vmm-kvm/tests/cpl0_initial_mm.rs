@@ -10863,11 +10863,13 @@ fn kvm_x86_armed_kick_before_entry_retires_nothing() {
     );
 }
 
-/// #3623: the production anonymous grant cannot reclaim X's private memslot
-/// while a sibling that read X is stopped in the host with an unserved MM
-/// shootdown. Once that sibling has reentered and served its debt, a later
-/// same-size anonymous grant takes back a vacated slot. The two live vCPUs
-/// run real clone, mmap, munmap, fault and native-service instructions.
+/// #3623 / #3105: the production anonymous grant cannot reclaim X's private
+/// memslot while a sibling that read X is stopped in the host with an unserved
+/// MM shootdown, and must park on shootdown settlement rather than allocate a
+/// fresh memslot. Once that sibling reenters and serves its debt, its drain
+/// wakes the leader, which reuses X's vacated slot with zero fresh memslots.
+/// The two live vCPUs run real clone, mmap, munmap, fault and native-service
+/// instructions.
 #[test]
 fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served() {
     use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
@@ -10912,11 +10914,42 @@ fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served()
     }
     let retained_service = retained_service.expect("warm sibling stopped in host service");
     let before = factory.live_memslots().expect("before unmap memslots");
-    run_to_marker(&mut leader, task, 2, &factory);
-    let while_stopped = factory.live_memslots().expect("unmap and remap memslots");
+    let saw_marker_while_stopped = std::cell::Cell::new(false);
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(0),
+        || {
+            let exit = leader
+                .fixture_run_loaded(task)
+                .expect("leader unmaps and parks on shootdown settlement")
+                .exit;
+            match exit {
+                CarrierRunExit::PhysicalDoorbell { .. } => {
+                    assert!(
+                        leader
+                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .expect("leader doorbell while sibling stopped")
+                            .is_none()
+                    );
+                }
+                CarrierRunExit::SyscallTrap => {
+                    saw_marker_while_stopped.set(true);
+                }
+                CarrierRunExit::Kick => {}
+                other => panic!("unexpected leader exit while sibling stopped: {other:?}"),
+            }
+            exit
+        },
+        || saw_marker_while_stopped.get(),
+    );
     assert!(
-        while_stopped > before,
-        "a stopped sibling still owes X's drain; reuse before its reentry: {before} -> {while_stopped}"
+        !saw_marker_while_stopped.get(),
+        "leader must park on shootdown settlement instead of reaching marker 2 while sibling owes drain"
+    );
+    let while_stopped = factory.live_memslots().expect("memslots while stopped");
+    assert_eq!(
+        while_stopped, before,
+        "a stopped sibling still owes X's drain; reuse must park without allocating a fresh memslot: {before} -> {while_stopped}"
     );
 
     assert!(
@@ -10941,11 +10974,19 @@ fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served()
         },
         || false,
     );
+    run_to_marker(&mut leader, task, 2, &factory);
+    let after_first_reuse = factory.live_memslots().expect("after first reuse memslots");
+    assert_eq!(
+        after_first_reuse, before,
+        "once sibling serves shootdown, leader wakes and reuses X's vacated slot with zero fresh memslots: {before} -> {after_first_reuse}"
+    );
     run_to_marker(&mut leader, task, 3, &factory);
-    let after_drain = factory.live_memslots().expect("after drain memslots");
-    assert!(
-        after_drain <= while_stopped,
-        "a served sibling permits subsequent same-size reuse: {while_stopped} -> {after_drain}"
+    let after_drain = factory
+        .live_memslots()
+        .expect("after second reuse memslots");
+    assert_eq!(
+        after_drain, before,
+        "subsequent same-size reuse continues reusing the vacated slot: {before} -> {after_drain}"
     );
 }
 
@@ -11026,18 +11067,50 @@ fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
         .expect("stage foreign-owner shootdown overwrite");
     assert!(overwritten_gen > first_gen);
 
-    // 4. Leader maps mid_map while sibling still owes G2: reuse must stay deferred.
+    // 4. Leader maps mid_map while sibling still owes G2: reuse must park on
+    //    shootdown settlement without allocating a fresh memslot.
     let before = factory.live_memslots().expect("memslots before mid_map");
-    run_to_marker(&mut leader, task, 3, &factory);
-    let while_stopped = factory.live_memslots().expect("memslots after mid_map");
+    let saw_marker_while_stopped = std::cell::Cell::new(false);
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(0),
+        || {
+            let exit = leader
+                .fixture_run_loaded(task)
+                .expect("leader touches mid_map and parks on overwritten shootdown")
+                .exit;
+            match exit {
+                CarrierRunExit::PhysicalDoorbell { .. } => {
+                    assert!(
+                        leader
+                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .expect("leader doorbell while overwritten debt pending")
+                            .is_none()
+                    );
+                }
+                CarrierRunExit::SyscallTrap => {
+                    saw_marker_while_stopped.set(true);
+                }
+                CarrierRunExit::Kick => {}
+                other => panic!("unexpected leader exit while sibling stopped: {other:?}"),
+            }
+            exit
+        },
+        || saw_marker_while_stopped.get(),
+    );
     assert!(
-        while_stopped > before,
-        "overwritten debt must still defer reuse while sibling is stopped: {before} -> {while_stopped}"
+        !saw_marker_while_stopped.get(),
+        "leader must park on overwritten shootdown settlement instead of reaching marker 3"
+    );
+    let while_stopped = factory.live_memslots().expect("memslots while stopped");
+    assert_eq!(
+        while_stopped, before,
+        "overwritten debt must park reuse without allocating a fresh memslot: {before} -> {while_stopped}"
     );
 
     // 5. Complete write #1 so sibling reenters KVM directly through
     //    check_user_return_generation -> service_shootdowns (no context switch),
-    //    and pauses at forwarded write #2.
+    //    wakes leader on the carrier pool queue, and pauses at forwarded write #2.
     assert_eq!(
         sibling
             .fixture_idle_peer_write(&write1)
@@ -11083,14 +11156,16 @@ fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
         factory.fixture_shootdown_served(0, 1).unwrap()
     );
 
-    // 6. Leader maps reuse_map (reclaiming old_map's vacated slot and writing
-    //    0x73) and stops at marker 4.
-    run_to_marker(&mut leader, task, 4, &factory);
-    let after_drain = factory.live_memslots().expect("memslots after reuse_map");
-    assert!(
-        after_drain <= while_stopped,
-        "served sibling permits subsequent same-size slot reuse: {while_stopped} -> {after_drain}"
+    // 6. Leader was woken by sibling's shootdown settlement: it finishes
+    //    mid_map by reclaiming old_map's vacated slot (zero fresh memslots),
+    //    then maps reuse_map and stops at marker 4.
+    run_to_marker(&mut leader, task, 3, &factory);
+    let after_mid = factory.live_memslots().expect("memslots after mid_map");
+    assert_eq!(
+        after_mid, before,
+        "served sibling wakes leader to reclaim old_map's vacated slot for mid_map with zero fresh memslots: {before} -> {after_mid}"
     );
+    run_to_marker(&mut leader, task, 4, &factory);
 
     // 7. Complete write #2 so sibling executes its user-mode load of old_map.
     //    With CR3 reloaded across the overwrite, the load takes a hardware #PF
@@ -11178,6 +11253,406 @@ fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
             carrick_sched_core::process::TerminationStatus::exited(7)
         )),
         "leader must exit 7 after sibling probe; got {process_exit:?}"
+    );
+}
+
+/// #3105: when an unmapped region spans more than `SETTLEMENT_CHUNK_PAGES`
+/// (512 pages), chunk 1 of `settled_pause` settles only the first 512 pages
+/// (vacating the leading 2 MiB slot) and leaves `owed_remains = true`.
+/// Touching a fresh 1 MiB window must drain the remaining bounded 512-page
+/// chunk (lowering exclusion between chunks) until the trailing 1 MiB slot is
+/// vacated, then reclaim it with zero fresh memslots and `max_pause_pages <= 512`.
+#[test]
+fn production_multichunk_owed_return_reclaims_vacated_slot_without_fresh_memslot() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+    use carrick_vmm_kvm::cpl0_boot::PhysicalProcessExit;
+
+    let elf = native_exit_fixture("native_multichunk_reuse.S");
+    let (parts, _root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let mut leader = factory.claim(0).expect("leader executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+
+    run_to_marker(&mut leader, task, 1, &factory);
+    let before = factory
+        .live_memslots()
+        .expect("memslots before 3 MiB munmap");
+    run_to_marker(&mut leader, task, 2, &factory);
+    let after = factory.live_memslots().expect("memslots after 1 MiB reuse");
+    assert_eq!(
+        after, before,
+        "multi-chunk owed return must drain chunk 2 and reclaim the trailing 1 MiB vacated slot with zero fresh memslots: {before} -> {after}"
+    );
+    let counts = factory
+        .return_settlement_counters()
+        .expect("settlement counters");
+    assert!(
+        counts.max_pause_pages > 0 && counts.max_pause_pages <= 512,
+        "each settlement pause chunk remains bounded at <= 512 pages: {counts:?}"
+    );
+    let mut process_exit = None;
+    for _ in 0..128 {
+        let exit = leader.fixture_run_loaded(task).expect("leader exit").exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                if let Some(done) = leader
+                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .expect("leader exit doorbell")
+                {
+                    process_exit = Some(done);
+                    break;
+                }
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit: {other:?}"),
+        }
+    }
+    assert_eq!(
+        process_exit,
+        Some(PhysicalProcessExit::Exited(
+            carrick_sched_core::process::TerminationStatus::exited(0)
+        )),
+        "guest must exit 0: {process_exit:?}"
+    );
+}
+
+/// #3105: when an MM has an unsettled owed return and a concurrent fork holds
+/// a pending fork loan (`ForkLoanPending`), a sibling's first touch on a
+/// same-size fresh anonymous window must park on `SpaceWaitCause::PendingEdit`
+/// with zero fresh memslots rather than allocating a new memslot. Once the
+/// fork commits and releases `PendingEdit`, the sibling wakes, settles the
+/// owed return, and reclaims the vacated slot with zero fresh memslots.
+#[test]
+fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_fork_loan_reuse.S");
+    let (parts, root_tid, dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let sibling_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let mut leader = factory.claim(0).expect("leader executor");
+    let mut sibling = factory.claim(1).expect("sibling executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+
+    run_to_marker(&mut leader, task, 1, &factory);
+    factory
+        .fixture_pin_native_thread(sibling_tid, carrick_guest_arch::CpuId::new(1))
+        .expect("pin sibling to CPU 1");
+    let before = factory.live_memslots().expect("memslots before unmap+fork");
+
+    // Run leader through munmap(old_map), mmap(new_map), fork lend (1st
+    // FORK_STOCK_PORT), and hold at fork reserve (2nd FORK_STOCK_PORT, where
+    // the parent root is published fork-pending).
+    let mut fork_stock_seen = 0usize;
+    let mut held_reserve = None;
+    for _ in 0..128 {
+        let exit = leader.fixture_run_loaded(task).expect("leader forks").exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT =>
+            {
+                leader
+                    .service_root_fork_seed(Some(task), |record| {
+                        let root = dispatcher.capture_one_task_context().expect("root context");
+                        (
+                            carrick_kernel::dispatch::resources::HostRootResources::capture(&root)
+                                .seed_fork(record),
+                            dispatcher.root_executable_seed(),
+                        )
+                    })
+                    .expect("root fork seed");
+            }
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_el1_abi::FORK_STOCK_PORT =>
+            {
+                fork_stock_seen += 1;
+                if fork_stock_seen == 1 {
+                    assert!(
+                        leader
+                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .expect("serve fork lend")
+                            .is_none()
+                    );
+                } else {
+                    held_reserve = Some(exit);
+                    break;
+                }
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    leader
+                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .expect("leader doorbell")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit before fork reserve: {other:?}"),
+        }
+    }
+    let held_reserve = held_reserve.expect("leader reached fork reserve with fork_pending");
+
+    // While fork_pending is held, sibling touches new_map: settled_pause
+    // replies ForkLoanPending while mm_has_owed_returns is true, so sibling
+    // must park on PendingEdit with zero fresh memslots.
+    let saw_sibling_marker = std::cell::Cell::new(false);
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(1),
+        || {
+            let exit = sibling
+                .fixture_run_idle_peer()
+                .expect("sibling faults on new_map while fork pending");
+            match exit {
+                CarrierRunExit::PhysicalDoorbell { .. } => {
+                    assert!(
+                        sibling
+                            .service_idle_peer_doorbell(&exit, |_, _| {})
+                            .expect("sibling doorbell while fork pending")
+                            .is_none()
+                    );
+                }
+                CarrierRunExit::SyscallTrap => {
+                    saw_sibling_marker.set(true);
+                }
+                CarrierRunExit::Kick => {}
+                other => panic!("unexpected sibling exit while fork pending: {other:?}"),
+            }
+            exit
+        },
+        || saw_sibling_marker.get(),
+    );
+    assert!(
+        !saw_sibling_marker.get(),
+        "sibling must park on PendingEdit instead of reaching marker while fork_pending blocks owed-return settlement"
+    );
+    let while_pending = factory
+        .live_memslots()
+        .expect("memslots while fork pending");
+    assert_eq!(
+        while_pending, before,
+        "ForkLoanPending with owed returns must park reuse without allocating a fresh memslot: {before} -> {while_pending}"
+    );
+
+    // Serve leader's held fork reserve so fork commits and wakes PendingEdit.
+    assert!(
+        leader
+            .service_physical_doorbell(task, &held_reserve, |_, _| {})
+            .expect("serve held fork reserve")
+            .is_none()
+    );
+    run_to_marker(&mut leader, task, 2, &factory);
+    // Snapshot memslots after the fork commit (and leader's COW write to
+    // `marker`): the sibling's subsequent fault must reclaim `old_map`'s
+    // vacated 1 MiB slot with zero additional memslots.
+    let before_sibling_resume = factory.live_memslots().expect("memslots after fork commit");
+
+    // Sibling wakes, settles old_map's owed return, reclaims its vacated 1 MiB
+    // slot with zero fresh memslots, and reaches its write marker (0x77).
+    let mut sibling_marker = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling resumes after fork commit");
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                sibling_marker = Some(
+                    sibling
+                        .fixture_idle_peer_write(&exit)
+                        .expect("sibling write marker"),
+                );
+                break;
+            }
+            exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling doorbell after fork commit")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit after fork commit: {other:?}"),
+        }
+    }
+    assert_eq!(
+        sibling_marker,
+        Some(vec![0x77]),
+        "sibling must wake after fork commit and write marker 0x77: {sibling_marker:?}"
+    );
+    let after_reuse = factory.live_memslots().expect("memslots after reuse");
+    assert_eq!(
+        after_reuse, before_sibling_resume,
+        "after fork commit, sibling reclaims old_map's vacated slot with zero fresh memslots: {before_sibling_resume} -> {after_reuse}"
+    );
+}
+
+/// #3105: when an MM has unsettled owed returns and another holder holds its
+/// `Reservations` root lock, `prepare_native_backing_grant` receives
+/// `SettlementDoorbellReply::Reservations` and must park the faulting lane on
+/// `SpaceWaitCause::Reservations` with zero fresh memslots rather than
+/// allocating a fresh memslot. Negative check: when the MM has no owed returns
+/// (`mm_has_owed_returns == false`), holding `Reservations` across the grant
+/// crossing does not park — it serves the initial window directly.
+#[test]
+fn production_reservations_busy_parks_reuse_until_root_released() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_multichunk_reuse.S");
+    let (parts, _root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let mm = carrick_el1_abi::ReservationMm::new(root.binding().context().mm.raw().get())
+        .expect("root MM key");
+    let mut leader = factory.claim(0).expect("leader executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+
+    // Negative check: on the very first anonymous fault (zero owed returns),
+    // holding `Reservations` across `OWNER_GRANT_PORT` must NOT park on
+    // `Reservations` — it allocates the initial 2 MiB window immediately.
+    let initial_slots = factory.live_memslots().expect("initial memslots");
+    let mut first_grant = None;
+    for _ in 0..128 {
+        let exit = leader
+            .fixture_run_loaded(task)
+            .expect("leader first fault")
+            .exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT =>
+            {
+                first_grant = Some(exit);
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    leader
+                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .expect("leader doorbell before first grant")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit before first grant: {other:?}"),
+        }
+    }
+    let first_grant = first_grant.expect("leader reached initial OWNER_GRANT_PORT");
+    {
+        let hold = factory
+            .fixture_hold_root_reservations(mm)
+            .expect("hold root reservations with no owed returns");
+        assert!(
+            leader
+                .service_physical_doorbell(task, &first_grant, |_, _| {})
+                .expect("serve first grant while reservations held")
+                .is_none()
+        );
+        let after_first = factory
+            .live_memslots()
+            .expect("memslots after initial grant");
+        assert!(
+            after_first > initial_slots,
+            "with zero owed returns, held Reservations must not stall initial allocation: {initial_slots} -> {after_first}"
+        );
+        hold.release().expect("release initial root hold");
+    }
+
+    // Advance through marker 1 (3 MiB mapped and touched), then unmap 3 MiB
+    // and stop at the fresh 1 MiB window's `OWNER_GRANT_PORT`.
+    run_to_marker(&mut leader, task, 1, &factory);
+    let before = factory
+        .live_memslots()
+        .expect("memslots before 3 MiB munmap");
+    let mut reuse_grant = None;
+    for _ in 0..128 {
+        let exit = leader
+            .fixture_run_loaded(task)
+            .expect("leader reuse fault")
+            .exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT =>
+            {
+                reuse_grant = Some(exit);
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    leader
+                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .expect("leader doorbell before reuse grant")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit before reuse grant: {other:?}"),
+        }
+    }
+    let reuse_grant = reuse_grant.expect("leader reached reuse OWNER_GRANT_PORT");
+
+    // Positive check: hold `Reservations` while owed returns are live on `mm`.
+    // `prepare_native_backing_grant` must return `PortalOwnerWait(Reservations)`
+    // and the leader must park with zero fresh memslots.
+    let hold = factory
+        .fixture_hold_root_reservations(mm)
+        .expect("hold root reservations with live owed returns");
+    assert!(
+        leader
+            .service_physical_doorbell(task, &reuse_grant, |_, _| {})
+            .expect("serve reuse grant while reservations held")
+            .is_none()
+    );
+    let saw_marker_while_held = std::cell::Cell::new(false);
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(0),
+        || {
+            let exit = leader
+                .fixture_run_loaded(task)
+                .expect("leader parks on Reservations")
+                .exit;
+            match exit {
+                CarrierRunExit::PhysicalDoorbell { .. } => {
+                    assert!(
+                        leader
+                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .expect("leader doorbell while reservations held")
+                            .is_none()
+                    );
+                }
+                CarrierRunExit::SyscallTrap => {
+                    saw_marker_while_held.set(true);
+                }
+                CarrierRunExit::Kick => {}
+                other => panic!("unexpected leader exit while reservations held: {other:?}"),
+            }
+            exit
+        },
+        || saw_marker_while_held.get(),
+    );
+    assert!(
+        !saw_marker_while_held.get(),
+        "leader must park on Reservations instead of reaching marker 2 while owed returns cannot settle"
+    );
+    let while_held = factory
+        .live_memslots()
+        .expect("memslots while reservations held");
+    assert_eq!(
+        while_held, before,
+        "Reservations contention with live owed returns must park without allocating a fresh memslot: {before} -> {while_held}"
+    );
+
+    // Release the real `RootReturns` guard (publishing `SpaceWaitCause::Reservations`):
+    // leader wakes, drains the 768-page owed return across bounded chunks, and
+    // reclaims the 1 MiB vacated slot with zero fresh memslots.
+    hold.release().expect("release root reservations");
+    run_to_marker(&mut leader, task, 2, &factory);
+    let after_reuse = factory.live_memslots().expect("memslots after reuse");
+    assert_eq!(
+        after_reuse, before,
+        "after Reservations release, leader wakes and reclaims vacated 1 MiB slot with zero fresh memslots: {before} -> {after_reuse}"
     );
 }
 

@@ -3072,6 +3072,92 @@ fn shared_kernel_interrupt_leaves() {
     assert_eq!(obs_unknown.result, -1, "unknown CPU slot must be refused");
 }
 
+/// #3911: once `X86Backend::arm_timer` enables TSC-deadline mode on a vCPU,
+/// subsequent arm/disarm calls must only write `IA32_TSC_DEADLINE` (MSR 0x6e0)
+/// and never touch xAPIC MMIO `0x320` (`LVT_TIMER`). Writing `0x320` on every
+/// slice arm forced an xAPIC MMIO emulation / `pf_mmio_spte_created` exit per
+/// context switch under load, pushing `host_stage2_faults` (`pf_taken`) over
+/// `1024` on `first_touch_of_large_windows`.
+#[test]
+fn tsc_deadline_rearm_touches_no_xapic_mmio_after_init() {
+    const INTERRUPT_WITNESS: u64 = 0xffff_ffff_ffff_ff40;
+    const ROUNDS: usize = 128;
+    let mut bytes = Vec::new();
+    let emit_arm = |out: &mut Vec<u8>, deadline: u64| {
+        out.extend_from_slice(&[0x48, 0xbe]); // mov rsi, deadline
+        out.extend_from_slice(&deadline.to_le_bytes());
+        out.extend_from_slice(&[0x48, 0xbf]); // mov rdi, 1 (arm_timer)
+        out.extend_from_slice(&1_u64.to_le_bytes());
+        out.extend_from_slice(&[0x48, 0xb8]); // mov rax, INTERRUPT_WITNESS
+        out.extend_from_slice(&INTERRUPT_WITNESS.to_le_bytes());
+        out.extend_from_slice(&[0x0f, 0x05]); // syscall
+    };
+    let emit_observe = |out: &mut Vec<u8>| {
+        out.extend_from_slice(&[0x48, 0x89, 0xc7, 0x48, 0xb8]); // mov rdi, rax; mov rax, OBSERVE_NATIVE
+        out.extend_from_slice(&OBSERVE_NATIVE.to_le_bytes());
+        out.extend_from_slice(&[0x0f, 0x05]); // syscall
+    };
+    // First arm initializes APIC + programs LVT_TIMER once.
+    emit_arm(&mut bytes, 0);
+    emit_observe(&mut bytes);
+    // 128 arm/disarm pairs must emit zero xAPIC MMIO writes in TSC-deadline mode.
+    // `rbx` is callee-saved across `syscall`; count down from ROUNDS to 0.
+    bytes.extend_from_slice(&[0x48, 0xc7, 0xc3]); // mov rbx, ROUNDS (imm32)
+    bytes.extend_from_slice(&(ROUNDS as u32).to_le_bytes());
+    let loop_start = bytes.len();
+    bytes.extend_from_slice(&[0x48, 0xbe]); // mov rsi, 0x0000_7fff_0000_0000
+    bytes.extend_from_slice(&0x0000_7fff_0000_0000_u64.to_le_bytes());
+    bytes.extend_from_slice(&[0x48, 0x09, 0xde]); // or rsi, rbx (distinct deadline per round)
+    bytes.extend_from_slice(&[0x48, 0xbf]); // mov rdi, 1 (arm_timer)
+    bytes.extend_from_slice(&1_u64.to_le_bytes());
+    bytes.extend_from_slice(&[0x48, 0xb8]); // mov rax, INTERRUPT_WITNESS
+    bytes.extend_from_slice(&INTERRUPT_WITNESS.to_le_bytes());
+    bytes.extend_from_slice(&[0x0f, 0x05]); // syscall
+    emit_arm(&mut bytes, 0);
+    bytes.extend_from_slice(&[0x48, 0xff, 0xcb]); // dec rbx
+    let rel = (loop_start as isize) - ((bytes.len() + 2) as isize);
+    bytes.extend_from_slice(&[0x75, i8::try_from(rel).expect("short loop") as u8]); // jnz loop_start
+    emit_observe(&mut bytes);
+    bytes.extend_from_slice(&[0x0f, 0x0b]); // ud2
+
+    let idle = [0x0f, 0x0b];
+    let mut carrier =
+        Cpl0Carrier::boot_with_interrupts(physical_inventory(), &image(), [&bytes[..], &idle[..]])
+            .expect("real KVM + CPL0 image with interrupts");
+    let stats = carrier.kernel_stats().expect("KVM kernel stats");
+    let init = carrier.observe(0).expect("initial arm_timer observation");
+    assert_eq!(init.result, 0, "initial arm_timer succeeded");
+    if !carrier.has_tsc_deadline(0).expect("installed CPUID") {
+        return;
+    }
+    let emulations_before = stats
+        .totals()
+        .expect("stats before loop")
+        .get("insn_emulation")
+        .expect("KVM insn_emulation counter");
+    let done = carrier.observe(0).expect("loop completion observation");
+    assert_eq!(done.result, 0, "final disarm succeeded");
+    let emulations_after = stats
+        .totals()
+        .expect("stats after loop")
+        .get("insn_emulation")
+        .expect("KVM insn_emulation counter");
+    let delta = emulations_after.saturating_sub(emulations_before);
+    assert!(
+        delta < 16,
+        "{ROUNDS} TSC-deadline arm/disarm pairs must not write xAPIC MMIO 0x320 \
+         (insn_emulation delta={delta}, before={emulations_before}, after={emulations_after})"
+    );
+    assert_eq!(
+        carrier
+            .lapic_register(0, 0x320)
+            .expect("LVT_TIMER after loop")
+            & (3 << 17),
+        1 << 18,
+        "LVT_TIMER stays in TSC-deadline mode"
+    );
+}
+
 #[test]
 fn shared_kernel_frequency_uses_published_kvm_binding() {
     const INTERRUPT_WITNESS: u64 = 0xffff_ffff_ffff_ff40;

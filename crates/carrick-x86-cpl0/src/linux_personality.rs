@@ -881,6 +881,7 @@ pub fn handle_user_page_fault_prepared(
     frame: &mut PageFaultStack,
     fpstate: &XsaveArea,
 ) -> u64 {
+    native_process::notify_drained_shootdowns(prep.slot);
     if let Some((slot, zone, now)) = carrick_x86_carrier::entry::current_slot_and_zone() {
         zone.cpu_enter_ring(slot, zone.current_record_ref(slot), now);
     }
@@ -1514,7 +1515,17 @@ fn serve_selected_window(
         // The carrier prepares and submits the selected window.
         cross_owner_grant(cpu, fault.address);
         let Some(window) = grant_slot.window() else {
-            if let Some(wait) = grant_slot.take_pool_wait(mm_key, fault.address.raw()) {
+            if let Some(wait) = grant_slot.take_owner_wait(mm_key, fault.address.raw()) {
+                if wait.cause() == carrick_el1_abi::PortalWaitCause::ReservationPool {
+                    // Drain any shootdown debt owed by this CPU itself before
+                    // enrolling on the pool wait queue: if self-debt was the
+                    // only debt, `notify_drained_shootdowns` bumps the queue
+                    // and the park probe reruns immediately without blocking.
+                    let _ = carrick_el1::isa::x86::interrupt::service_shootdowns();
+                    if let Some(slot) = carrick_x86_carrier::entry::checked_scheduler_slot(cpu) {
+                        native_process::notify_drained_shootdowns(slot);
+                    }
+                }
                 return UserFaultSupply::TypedRelease(wait);
             }
             if grant_slot.take_refused_fault_selection(mm_key, fault.address.raw()) {
@@ -2368,6 +2379,10 @@ impl Personality for LinuxPersonality {
 
     fn on_timer(&mut self, slot: SlotId) {
         native_execution::expire_signal_timer(slot);
+    }
+
+    fn on_shootdown_drained(&mut self, slot: SlotId) {
+        native_process::notify_drained_shootdowns(slot);
     }
 
     fn has_pending_host_work(&mut self, task: &CurrentTask) -> bool {

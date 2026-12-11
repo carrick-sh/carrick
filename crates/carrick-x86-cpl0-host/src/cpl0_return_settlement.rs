@@ -812,3 +812,127 @@ impl<M: CarrierMemoryIo> OwedReturnHolderRelease<M> {
         Ok(held.len())
     }
 }
+
+/// Real `RootReturns` hold on an admitted MM's reservation root (#3105
+/// witness): holds the production `Reservations` root lock on a scoped worker
+/// thread without touching `Editor`, and dropping/releasing it unlocks the
+/// real root and publishes `SpaceWaitCause::Reservations` through `HostCowWake`.
+#[cfg(feature = "test-support")]
+pub struct ReservationRootHold {
+    release: Option<std::sync::mpsc::SyncSender<()>>,
+    join: Option<std::thread::JoinHandle<Result<(), TrapError>>>,
+}
+
+#[cfg(feature = "test-support")]
+impl ReservationRootHold {
+    pub(crate) fn acquire<M: CarrierMemoryIo>(
+        ram: Arc<GuestRam>,
+        vm: Arc<M>,
+        mm: carrick_el1_abi::ReservationMm,
+    ) -> Result<Self, TrapError> {
+        let (held_tx, held_rx) = std::sync::mpsc::sync_channel::<Result<(), TrapError>>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let join = std::thread::spawn(move || -> Result<(), TrapError> {
+            let zone = match retained_cow_zone(&ram) {
+                Ok(zone) => zone,
+                Err(error) => {
+                    let _ = held_tx.send(Err(error));
+                    return Ok(());
+                }
+            };
+            let table = match retained_reservations(&ram) {
+                Ok(table) => table,
+                Err(error) => {
+                    let _ = held_tx.send(Err(error));
+                    return Ok(());
+                }
+            };
+            let Some(index) = zone.spaces.find(mm.raw()) else {
+                let _ = held_tx.send(Err(fail("reservation root hold: MM not found")));
+                return Ok(());
+            };
+            let wake = match HostCowWake::new(&ram, vm) {
+                Ok(wake) => wake,
+                Err(error) => {
+                    let _ = held_tx.send(Err(error));
+                    return Ok(());
+                }
+            };
+            let delivery = |zone: &X86Cpl0Zone,
+                            waker: Waker,
+                            owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                carrick_sched_core::ParkedContextWords,
+            >| wake.deliver(zone, waker, owned);
+            let release = SpaceReleaseVenue {
+                zone,
+                waker: Waker::Host,
+                deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                    &delivery,
+                ),
+            };
+            let venue = match carrick_el1::memory::reservations::X86Cpl0RootReleaseVenue::new(
+                table, release,
+            ) {
+                Ok(venue) => venue,
+                Err(refusal) => {
+                    let _ = held_tx.send(Err(fail(format!(
+                        "reservation root hold: venue failed: {refusal:?}"
+                    ))));
+                    return Ok(());
+                }
+            };
+            let guard = match venue.lock_returns(index.index(), mm) {
+                Ok(guard) => guard,
+                Err(refusal) => {
+                    let _ = held_tx.send(Err(fail(format!(
+                        "reservation root hold: lock_returns failed: {refusal:?}"
+                    ))));
+                    return Ok(());
+                }
+            };
+            let _ = held_tx.send(Ok(()));
+            let _ = release_rx.recv();
+            drop(guard);
+            wake.finish()
+        });
+        match held_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                release: Some(release_tx),
+                join: Some(join),
+            }),
+            Ok(Err(error)) => {
+                let _ = join.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(fail("reservation root hold thread exited early"))
+            }
+        }
+    }
+
+    /// Drop the held `RootReturns` guard and deliver its `Reservations` wake.
+    pub fn release(mut self) -> Result<(), TrapError> {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            join.join()
+                .map_err(|_| fail("reservation root hold thread panicked"))??;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for ReservationRootHold {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}

@@ -733,14 +733,22 @@ impl X86AnonymousEditor {
             .sequence
             .as_ref()
             .ok_or(DescriptorRefusal::BadEncoding)?;
-        match carrick_el1::memory::edit_x86_anonymous(
+        let outcome = carrick_el1::memory::edit_x86_anonymous(
             &self.words,
             context.root,
             context.mm.raw(),
             generation,
             range,
             operation,
-        )? {
+        )?;
+        if let Some(binding) = carrick_el1::isa::x86::context::current_cpu_binding()
+            && let Some(slot) = carrick_x86_carrier::entry::checked_scheduler_slot(
+                carrick_guest_arch::CpuId::new(binding.cpu_slot),
+            )
+        {
+            crate::native_process::notify_drained_shootdowns(slot);
+        }
+        match outcome {
             DescriptorOutcome::Applied { .. } => Ok(()),
             DescriptorOutcome::Refused(reason) | DescriptorOutcome::RolledBack(reason) => {
                 Err(reason)

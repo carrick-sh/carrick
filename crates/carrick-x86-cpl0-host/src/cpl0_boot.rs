@@ -4921,9 +4921,9 @@ mod forward_execution_tests {
     ///
     /// Releasing the reservation root publishes `SpaceWaitCause::Reservations`
     /// and never `Editor`. Both `prepare_native_backing_grant` (native-service
-    /// lane) and `service_anonymous_grant` (CPU-fault lane) must handle a busy
-    /// root without hanging on an unnotified `Editor` wait and without failing
-    /// `PortalGrantSlot::complete_pool_wait`.
+    /// lane) and `service_anonymous_grant` (CPU-fault lane) must publish a
+    /// `Reservations` wait without hanging on an unnotified `Editor` wait and
+    /// without misrouting to `ReservationPool`.
     #[test]
     fn absent_file_source_root_busy_waits_on_reservations_then_succeeds() {
         use carrick_core_abi::PortalWaitCause;
@@ -5160,12 +5160,17 @@ mod forward_execution_tests {
         );
 
         // Part B: CPU-fault lane (`service_anonymous_grant`) while the
-        // reservation root is held must cancel the selection cleanly (never
-        // fail `complete_pool_wait`) and succeed on retry once released.
+        // reservation root is held must publish a typed `Reservations` owner
+        // wait via `complete_owner_wait` (never a `ReservationPool` wait),
+        // wake when ONLY the reservation root drops, and succeed on retry.
         let grant_slot =
             fx.custody.0.grant_portal().unwrap().grant(0).unwrap() as *const PortalGrantSlot;
         // SAFETY: retained initialized grant portal owned by `fx`.
         let grant_slot = unsafe { &*grant_slot };
+        let editor_rev_part_b = notifications.observe(SpaceWaitCause::Editor).revision();
+        let res_rev_part_b = notifications
+            .observe(SpaceWaitCause::Reservations)
+            .revision();
         assert!(grant_slot.publish_fault_selection(1, window));
         let held_root = X86Cpl0RootReleaseVenue::new(table, release)
             .unwrap()
@@ -5182,20 +5187,44 @@ mod forward_execution_tests {
         fx.custody
             .0
             .service_anonymous_grant(&lease, Some(supply))
-            .expect(
-                "CPU-fault lane must handle Reservations wait without failing complete_pool_wait",
-            );
+            .expect("CPU-fault lane must publish typed Reservations wait via complete_owner_wait");
         assert!(
             grant_slot
                 .pending_fault_selection(mm.raw(), fault_va)
                 .is_none(),
-            "busy root on CPU-fault lane must cancel the pending fault selection"
+            "busy root on CPU-fault lane must clear the pending fault selection state"
         );
         assert!(
             grant_slot.take_pool_wait(mm.raw(), fault_va).is_none(),
             "busy root on CPU-fault lane must not publish a ReservationPool wait"
         );
+        let cpu_wait = grant_slot
+            .take_owner_wait(mm.raw(), fault_va)
+            .expect("busy root on CPU-fault lane must publish a typed owner wait");
+        assert_eq!(cpu_wait.cause(), PortalWaitCause::Reservations);
+        assert_eq!(cpu_wait.revision(), res_rev_part_b);
+        let cpu_enrollment = PortalWaitEnrollment::for_owner(zone, cpu_wait.handle(), cpu_wait)
+            .expect("CPU-fault Reservations wait must authenticate against live MM space");
+        assert!(
+            notifications.still_at(
+                cpu_enrollment.key(),
+                cpu_enrollment.observed_snapshot().observed()
+            ),
+            "CPU-fault Reservations enrollment must remain unchanged while root is held"
+        );
         drop(held_root);
+        assert_eq!(
+            notifications.observe(SpaceWaitCause::Editor).revision(),
+            editor_rev_part_b,
+            "releasing the reservation root must not publish Editor"
+        );
+        assert!(
+            !notifications.still_at(
+                cpu_enrollment.key(),
+                cpu_enrollment.observed_snapshot().observed()
+            ),
+            "releasing only the held reservation root must wake the CPU-fault Reservations wait"
+        );
 
         // Retry on CPU-fault lane after root release: succeeds with Raced.
         assert!(grant_slot.publish_fault_selection(2, window));
@@ -5216,6 +5245,10 @@ mod forward_execution_tests {
                 .pending_fault_selection(mm.raw(), fault_va)
                 .is_none(),
             "raced absent-source retry on CPU-fault lane must cancel the selection"
+        );
+        assert!(
+            grant_slot.take_owner_wait(mm.raw(), fault_va).is_none(),
+            "raced absent-source retry on CPU-fault lane must not publish an owner wait"
         );
     }
 
@@ -8422,6 +8455,24 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         Ok(custody._vm.slot_count() as u64)
+    }
+
+    /// Hold the root process's real `Reservations` root lock (`RootReturns`)
+    /// without touching its `Editor`, returning a guard that releases the root
+    /// and delivers `SpaceWaitCause::Reservations` (#3105 witness).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_hold_root_reservations(
+        &self,
+        mm: carrick_el1_abi::ReservationMm,
+    ) -> Result<anonymous_owner::ReservationRootHold, TrapError> {
+        let (ram, vm) = {
+            let custody = self
+                .custody
+                .lock()
+                .map_err(|_| fail("physical custody poisoned"))?;
+            (Arc::clone(&custody.ram), custody._vm.clone_vm())
+        };
+        anonymous_owner::ReservationRootHold::acquire(ram, vm, mm)
     }
 
     pub fn fork_admission_refusal(

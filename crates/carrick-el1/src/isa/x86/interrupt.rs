@@ -6,7 +6,64 @@ use carrick_guest_arch::{
     InterruptAck, InterruptBackend, InterruptReason, MmGeneration, RootGpa, WakeToken,
 };
 use core::num::NonZeroU64;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
+
+/// Sentinel recorded in [`SHOOTDOWN_DRAINED_MM`] when more than one MM drained
+/// on a CPU before its safe notification boundary: notifies all live MMs.
+const DRAINED_ALL_MMS: u64 = u64::MAX;
+
+/// Per-CPU lock-free record of MM(s) whose shootdown debt this CPU just
+/// drained via `service_shootdowns`, `install_maintenance_root`, or
+/// `install_address_context`. Never locks `ZoneTables` inside `service_shootdowns`
+/// (which also runs under `masked_wait_relax`); safe CPL0 boundaries drain
+/// this cell and notify `ObjectWaitKey::reservation_pool(carrier)` to wake
+/// waiters parked on vacated-slot reuse.
+static SHOOTDOWN_DRAINED_MM: [AtomicU64; super::context::native::CPL0_MAX_CPUS] =
+    [const { AtomicU64::new(0) }; super::context::native::CPL0_MAX_CPUS];
+
+fn record_shootdown_drained(slot: usize, mm: NonZeroU64) {
+    let Some(cell) = SHOOTDOWN_DRAINED_MM.get(slot) else {
+        return;
+    };
+    let value = mm.get();
+    let mut current = cell.load(Ordering::Relaxed);
+    loop {
+        let next = if current == 0 || current == value {
+            value
+        } else {
+            DRAINED_ALL_MMS
+        };
+        if current == next {
+            return;
+        }
+        match cell.compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Fast lock-free check whether `slot` recorded a drained shootdown since its
+/// last safe notification boundary.
+pub fn has_shootdown_drained(slot: usize) -> bool {
+    SHOOTDOWN_DRAINED_MM
+        .get(slot)
+        .is_some_and(|cell| cell.load(Ordering::Relaxed) != 0)
+}
+
+/// Take the drained MM(s) recorded for `slot`: `None` if nothing drained,
+/// `Some(Some(mm))` for one exact MM, `Some(None)` if multiple MMs drained.
+pub fn take_shootdown_drained(slot: usize) -> Option<Option<NonZeroU64>> {
+    let cell = SHOOTDOWN_DRAINED_MM.get(slot)?;
+    if cell.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    match cell.swap(0, Ordering::AcqRel) {
+        0 => None,
+        DRAINED_ALL_MMS => Some(None),
+        raw => Some(NonZeroU64::new(raw)),
+    }
+}
 
 fn shootdown_table(
     binding: &super::context::native::CpuBinding,
@@ -46,19 +103,25 @@ pub(crate) fn current_address_owner(
 pub(crate) fn install_address_context(context: AddressContext<RootGpa>) -> Result<(), ArchError> {
     super::mmu::hardware_live_root()?;
     let binding = super::context::current_cpu_binding().ok_or(ArchError::Unbound)?;
+    let slot = binding.cpu_slot as usize;
     let table = shootdown_table(binding)?;
-    let member = table
-        .members
-        .get(binding.cpu_slot as usize)
-        .ok_or(ArchError::Unbound)?;
+    let member = table.members.get(slot).ok_or(ArchError::Unbound)?;
     if binding.task_address == 0 {
         return Err(ArchError::Unbound);
     }
     // SAFETY: this CPU's stopped-host binding retains the current task.
     // Update the task's active MM identity to match the installed context.
     let task = unsafe { &*(binding.task_address as *const carrick_el1_abi::CurrentTask) };
+    let old_mm = member.mm_key.load(Ordering::Relaxed);
     task.mm.key.store(context.mm.raw().get(), Ordering::Release);
     member.revision.fetch_add(1, Ordering::AcqRel);
+    // Snapshot every sender's published generation *before* MOV CR3 so only
+    // requests already visible ahead of the hardware TLB flush are marked
+    // served. Without advancing `served[slot]` here, a CPU switching back from
+    // the maintenance root would advertise `member == context` with a stale
+    // `served[slot] < generation` until its next fault or IRQ.
+    let generations: [u64; super::context::native::CPL0_MAX_CPUS] =
+        core::array::from_fn(|i| table.requests[i].generation.load(Ordering::Acquire));
     // SAFETY: the authenticated context owns a retained supervisor mapping;
     // PCID/PGE were rejected above, so MOV CR3 flushes local translations.
     unsafe {
@@ -68,16 +131,25 @@ pub(crate) fn install_address_context(context: AddressContext<RootGpa>) -> Resul
             options(nostack, preserves_flags)
         )
     };
+    let mut advanced = false;
+    for (request, generation) in table.requests.iter().zip(generations) {
+        if generation != 0 {
+            if request.served[slot].fetch_max(generation, Ordering::Release) < generation {
+                advanced = true;
+            }
+            request.ack[slot].fetch_max(generation, Ordering::Release);
+        }
+    }
     binding
         .mm_owner_generation
         .store(context.generation.raw().get(), Ordering::Release);
     let mut current_gen = 0;
-    for request in &table.requests {
+    for (request, generation) in table.requests.iter().zip(generations) {
         if request.root.load(Ordering::Acquire) == context.root.address().raw()
             && request.mm_key.load(Ordering::Acquire) == context.mm.raw().get()
             && request.owner_generation.load(Ordering::Acquire) == context.generation.raw().get()
         {
-            current_gen = current_gen.max(request.generation.load(Ordering::Acquire));
+            current_gen = current_gen.max(generation);
         }
     }
     binding
@@ -93,6 +165,26 @@ pub(crate) fn install_address_context(context: AddressContext<RootGpa>) -> Resul
         .owner_generation
         .store(context.generation.raw().get(), Ordering::Relaxed);
     member.revision.fetch_add(1, Ordering::Release);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let concurrent_request = table.requests.iter().any(|request| {
+        let generation = request.generation.load(Ordering::Acquire);
+        generation != 0 && request.served[slot].load(Ordering::Acquire) < generation
+    });
+    if advanced {
+        if let Some(prev) = NonZeroU64::new(old_mm)
+            && prev != context.mm.raw()
+        {
+            record_shootdown_drained(slot, prev);
+        }
+        record_shootdown_drained(slot, context.mm.raw());
+    } else if concurrent_request
+        && let Some(prev) = NonZeroU64::new(old_mm)
+        && prev != context.mm.raw()
+    {
+        // A shootdown arrived while `member.revision` was odd; now that this
+        // CPU has published `context.mm != prev`, it no longer owes `prev`.
+        record_shootdown_drained(slot, prev);
+    }
     Ok(())
 }
 
@@ -120,12 +212,13 @@ pub fn install_maintenance_root(maintenance: RootGpa) -> Result<(), ArchError> {
         return Err(ArchError::Unbound);
     }
     let binding = super::context::current_cpu_binding().ok_or(ArchError::Unbound)?;
+    let slot = binding.cpu_slot as usize;
     let table = shootdown_table(binding)?;
-    let member = table
-        .members
-        .get(binding.cpu_slot as usize)
-        .ok_or(ArchError::Unbound)?;
+    let member = table.members.get(slot).ok_or(ArchError::Unbound)?;
+    let old_mm = member.mm_key.load(Ordering::Relaxed);
     member.revision.fetch_add(1, Ordering::AcqRel);
+    let generations: [u64; super::context::native::CPL0_MAX_CPUS] =
+        core::array::from_fn(|i| table.requests[i].generation.load(Ordering::Acquire));
     // SAFETY: the carrier retains the maintenance root's shared supervisor
     // branches for the VM lifetime; PCID/PGE were rejected above, so MOV CR3
     // drains every local translation of the previous root.
@@ -136,11 +229,30 @@ pub fn install_maintenance_root(maintenance: RootGpa) -> Result<(), ArchError> {
             options(nostack, preserves_flags)
         )
     };
+    let mut advanced = false;
+    for (request, generation) in table.requests.iter().zip(generations) {
+        if generation != 0 {
+            if request.served[slot].fetch_max(generation, Ordering::Release) < generation {
+                advanced = true;
+            }
+            request.ack[slot].fetch_max(generation, Ordering::Release);
+        }
+    }
     // No MM is installed: no shootdown sender waits for this CPU.
     member.root.store(0, Ordering::Relaxed);
     member.mm_key.store(0, Ordering::Relaxed);
     member.owner_generation.store(0, Ordering::Relaxed);
     member.revision.fetch_add(1, Ordering::Release);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let concurrent_request = table.requests.iter().any(|request| {
+        let generation = request.generation.load(Ordering::Acquire);
+        generation != 0 && request.served[slot].load(Ordering::Acquire) < generation
+    });
+    if (advanced || concurrent_request)
+        && let Some(prev) = NonZeroU64::new(old_mm)
+    {
+        record_shootdown_drained(slot, prev);
+    }
     Ok(())
 }
 
@@ -179,6 +291,7 @@ pub fn service_shootdowns() -> Result<(), ArchError> {
     if slot >= table.requests.len() {
         return Err(ArchError::Unbound);
     }
+    let mut drained_mm: Option<NonZeroU64> = None;
     for request in &table.requests {
         let generation = request.generation.load(Ordering::Acquire);
         if generation == 0 || request.served[slot].load(Ordering::Acquire) >= generation {
@@ -207,6 +320,10 @@ pub fn service_shootdowns() -> Result<(), ArchError> {
             .fetch_max(generation, Ordering::Release);
         request.served[slot].store(generation, Ordering::Release);
         request.ack[slot].store(generation, Ordering::Release);
+        drained_mm = Some(live.mm.raw());
+    }
+    if let Some(mm) = drained_mm {
+        record_shootdown_drained(slot, mm);
     }
     Ok(())
 }
@@ -1231,6 +1348,10 @@ impl InterruptBackend for X86Backend {
             // initialized state.
             unsafe { interrupts::hardware::enable() };
             apic_state = if tsc_deadline {
+                // SAFETY: CPUID qualified IA32_TSC_DEADLINE and interrupts are
+                // masked while programming `LVT_TIMER` once for this vCPU
+                // incarnation (#3911).
+                unsafe { interrupts::hardware::enable_tsc_deadline() };
                 TSC_DEADLINE
             } else {
                 APIC_UNCALIBRATED

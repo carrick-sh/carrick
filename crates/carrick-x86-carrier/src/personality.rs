@@ -121,5 +121,9 @@ pub trait Personality: PersonalityAbi<Kernel> + 'static + Default {
 
     fn on_timer(&mut self, _slot: carrick_sched_core::SlotId) {}
 
+    /// Safe CPL0 boundary after `service_shootdowns` / root switch drained a
+    /// shootdown on `_slot`; wake any waiter enrolled on shootdown settlement.
+    fn on_shootdown_drained(&mut self, _slot: carrick_sched_core::SlotId) {}
+
     fn on_boot() {}
 }

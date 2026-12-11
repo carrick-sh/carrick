@@ -140,6 +140,14 @@ pub unsafe fn carrier_receive_irq<P: Personality>(
         }
         crate::entry::halt();
     }
+    let irq_slot = carrick_el1::isa::x86::context::current_cpu_binding()
+        .and_then(|binding| carrick_sched_core::SlotId::from_index(binding.cpu_slot as usize));
+    if let Some(slot) = irq_slot
+        && interrupt::has_shootdown_drained(slot.index())
+    {
+        let mut personality = P::default();
+        personality.on_shootdown_drained(slot);
+    }
     if frame.cs & 3 == 3
         && let Some((slot, zone, now)) = crate::entry::current_slot_and_zone()
     {
@@ -176,14 +184,6 @@ pub unsafe fn carrier_receive_irq<P: Personality>(
             crate::entry::notify_work(&crate::entry::NativeFrame::default());
         }
     }
-    // An interrupt is a delivery point for the reschedule IPIs this CPU
-    // owes after a busy ICR (#3083), including any its handler just owed;
-    // its return to user is the last-chance one, which waits out a busy ICR.
-    if frame.cs & 3 == 3 {
-        interrupt::deliver_owed_resched_before_user(interrupt::UserReturn::Interrupt);
-    } else {
-        let _ = interrupt::deliver_owed_resched(interrupt::DeliveryPoint::KernelInterrupt);
-    }
     if frame.cs & 3 == 3 && interrupt::check_user_return_generation().is_err() {
         // SAFETY: generation mismatch on user return must notify fatal doorbell and halt.
         unsafe {
@@ -195,6 +195,20 @@ pub unsafe fn carrier_receive_irq<P: Personality>(
             );
         }
         crate::entry::halt();
+    }
+    if let Some(slot) = irq_slot
+        && interrupt::has_shootdown_drained(slot.index())
+    {
+        let mut personality = P::default();
+        personality.on_shootdown_drained(slot);
+    }
+    // An interrupt is a delivery point for the reschedule IPIs this CPU
+    // owes after a busy ICR (#3083), including any its handler just owed;
+    // its return to user is the last-chance one, which waits out a busy ICR.
+    if frame.cs & 3 == 3 {
+        interrupt::deliver_owed_resched_before_user(interrupt::UserReturn::Interrupt);
+    } else {
+        let _ = interrupt::deliver_owed_resched(interrupt::DeliveryPoint::KernelInterrupt);
     }
     if frame.cs & 3 == 3
         && let Some((slot, zone, now)) = crate::entry::current_slot_and_zone()
