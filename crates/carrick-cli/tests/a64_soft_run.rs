@@ -539,29 +539,31 @@ fn soft_run_go_minimal_rows_diagnostic() {
         "chan",
         "package main\nimport \"time\"\nfunc main() {\n c := make(chan int)\n go func() { time.Sleep(10 * time.Millisecond); c <- 7 }()\n println(<-c)\n}\n",
     );
-    let limit = Duration::from_secs(240);
+    let limit = Duration::from_secs(420);
     let mut report = String::new();
-    let sleeper = fixture_rootfs("a64_usleep_loop.S", "usleep");
-    for args in [&["/usleep"][..], &["/usleep", "masked"][..]] {
-        let started = std::time::Instant::now();
-        let out = Command::cargo_bin("carrick")
-            .unwrap()
-            .timeout(Duration::from_secs(240))
-            .args(["debug", "soft-run", "--rootfs"])
-            .arg(sleeper.path())
-            .arg("--el1-elf")
-            .arg(el1_elf())
-            .arg("--")
-            .args(args)
-            .output()
-            .unwrap();
-        report.push_str(&format!(
-            "{args:?}: {} after {:?}; stderr: {}\n",
-            out.status,
-            started.elapsed(),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
     report.push_str(&go_row(rootfs.path(), "empty", &[], limit));
+    // A suite-shaped row: a stdlib package's test binary.
+    let out = std::process::Command::new(go_tool())
+        .env("CGO_ENABLED", "0")
+        .env("GOARCH", "arm64")
+        .env("GOCACHE", std::env::temp_dir().join("carrick-3897-gocache"))
+        .args(["test", "-c", "-o"])
+        .arg(rootfs.path().join("unicode_utf8.test"))
+        .arg("unicode/utf8")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go test -c: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    report.push_str(&go_row_with(
+        rootfs.path(),
+        "unicode_utf8.test",
+        &[],
+        &[],
+        &[],
+        limit,
+    ));
     panic!("#3897 diagnostic report:\n{report}");
 }
