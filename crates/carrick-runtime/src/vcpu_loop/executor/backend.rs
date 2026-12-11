@@ -883,20 +883,11 @@ impl IdleRootExit {
         binding: carrick_core_abi::ExecutionBinding,
         leave_root: impl FnOnce() -> Result<(), TrapError>,
     ) -> Result<Self, TrapError> {
-        // The crossing hands its installed space to this settlement, so only
-        // the switched record is checked here; the word is retired below.
-        let settled = SettledIdleSlot::admit_crossing(Some(slot)).map_err(|retained| {
-            TrapError::Hypervisor(format!(
-                "root exit left a switched record on its idle slot: {retained:?}"
-            ))
-        })?;
         let space = binding
             .mm
             .address_space()
             .ok_or_else(|| TrapError::Hypervisor("root exit names no address space".into()))?;
-        leave_root()?;
-        carrick_kernel::kernel::retire_exited_zone_space(slot, space)
-            .map_err(|refusal| TrapError::Hypervisor(format!("root exit: {refusal}")))?;
+        let settled = SettledIdleSlot::retire_space(slot, space, "root exit", leave_root)?;
         Ok(Self {
             status,
             binding,
@@ -961,6 +952,32 @@ impl SettledIdleSlot {
     /// no zone slot) against the live zone tables.
     pub(crate) fn admit(slot: Option<carrick_el1_abi::SlotId>) -> Result<Self, UnsettledIdleSlot> {
         Self::admit_in(carrick_kernel::el1_zone::zone(), slot)
+    }
+
+    /// Retire an EL1-installed address space `space` on an idle `slot` whose
+    /// vCPU stopped out of the guest without running EL1's `release_space`
+    /// (either an idle root-exit crossing or an idle switched-in host crossing).
+    /// Proves no switched record remains on `slot`, runs `leave_root` to switch
+    /// the vCPU to the carrier maintenance root *before* clearing the slot's
+    /// occupancy word via `retire_exited_zone_space`, and returns the admitted
+    /// [`SettledIdleSlot`] proof.
+    pub(crate) fn retire_space(
+        slot: carrick_el1_abi::SlotId,
+        space: carrick_sched_core::AddressSpaceKey,
+        context: &str,
+        leave_root: impl FnOnce() -> Result<(), TrapError>,
+    ) -> Result<Self, TrapError> {
+        // The crossing hands its installed space to this settlement, so only
+        // the switched record is checked here; the word is retired below.
+        let settled = Self::admit_crossing(Some(slot)).map_err(|retained| {
+            TrapError::Hypervisor(format!(
+                "{context} left a switched record on its idle slot: {retained:?}"
+            ))
+        })?;
+        leave_root()?;
+        carrick_kernel::kernel::retire_exited_zone_space(slot, space)
+            .map_err(|refusal| TrapError::Hypervisor(format!("{context}: {refusal}")))?;
+        Ok(settled)
     }
 
     /// A root-exit crossing on `slot`: it stopped the vCPU with the exiting
@@ -1069,6 +1086,102 @@ mod settled_idle_tests {
         assert!(SettledIdleSlot::admit_in(Some(&zone), Some(slot)).is_ok());
         assert!(SettledIdleSlot::admit_in(Some(&zone), None).is_ok());
         assert!(SettledIdleSlot::admit_in(None, Some(slot)).is_ok());
+    }
+
+    /// #3901 / #1100: when EL1 installed a space on an idle slot (e.g. a
+    /// switched-in thread exited from `run_idle` directly to the host),
+    /// `SettledIdleSlot::retire_space` switches TTBR0 (`leave_root`) *before*
+    /// clearing the slot's occupancy word, after which `SettledIdleSlot::admit`
+    /// succeeds. Refuses without running `leave_root` if a switched record
+    /// still sits on the slot, and refuses if a foreign space is installed.
+    #[test]
+    fn serial_host_retire_space_orders_root_switch_before_vacate_and_rejects_unsettled() {
+        let zone: &'static ZoneTables = Box::leak(zone());
+        let slot = SlotId::from_index(1).unwrap();
+        zone.drive(slot, 2, &carrick_sched_core::OwedPasses::new());
+        zone.publish_slot(slot, 0, None, 0, &carrick_sched_core::OwedPasses::new());
+        zone.spaces.set_idle_ttbr(0x30000);
+        let space_idx = zone.spaces.publish_closed(4, 0x10000, 0x10000).unwrap();
+        zone.spaces.open(space_idx);
+        let space_key =
+            carrick_sched_core::AddressSpaceKey::new(core::num::NonZeroU64::new(4).unwrap());
+        let foreign_key =
+            carrick_sched_core::AddressSpaceKey::new(core::num::NonZeroU64::new(9).unwrap());
+
+        crate::host_globals_tests::with_test_zone(zone, || {
+            // Install space 4 on the idle slot as EL1 does when switching in a thread.
+            assert!(zone.install_space(slot, 4).is_some());
+            assert_eq!(zone.installed_space(slot), 4);
+            assert_eq!(
+                SettledIdleSlot::admit(Some(slot)).unwrap_err(),
+                UnsettledIdleSlot::InstalledSpace { slot, space: 4 },
+                "precondition: an idle slot with an EL1-installed space is refused (#1100)"
+            );
+
+            // Negative 1: a switched record still on the slot refuses without calling leave_root.
+            let record = zone
+                .alloc_record(ThreadIdentity {
+                    tid: 17,
+                    serial: 1017,
+                    mm: 4,
+                    file_table: 5,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(record));
+            assert!(
+                zone.requeue_preempted(slot, record, &carrick_sched_core::OwedPasses::new())
+                    .is_queued()
+            );
+            assert_eq!(
+                zone.switch_in(slot, &carrick_sched_core::OwedPasses::new()),
+                Some(record)
+            );
+            let mut called = false;
+            assert!(
+                SettledIdleSlot::retire_space(slot, space_key, "idle switched exit", || {
+                    called = true;
+                    Ok(())
+                })
+                .is_err(),
+                "retire_space must refuse while a switched record remains on the slot"
+            );
+            assert!(
+                !called,
+                "leave_root must not run while a switched record remains"
+            );
+            assert_eq!(zone.installed_space(slot), 4);
+            let _ = zone.handback_current(slot, record);
+
+            // Negative 2: wrong space key refuses and leaves space 4 installed.
+            assert!(
+                SettledIdleSlot::retire_space(slot, foreign_key, "idle switched exit", || Ok(()))
+                    .is_err(),
+                "retire_space must refuse a foreign space key"
+            );
+            assert_eq!(zone.installed_space(slot), 4);
+
+            // Positive: matching space key runs leave_root *before* vacating occupancy.
+            let mut observed_during_leave = 0;
+            SettledIdleSlot::retire_space(slot, space_key, "idle switched exit", || {
+                observed_during_leave = zone.installed_space(slot);
+                Ok(())
+            })
+            .expect("retire_space should settle the EL1-installed space");
+            assert_eq!(
+                observed_during_leave, 4,
+                "leave_root must switch TTBR0 while occupancy still names space 4"
+            );
+            assert_eq!(zone.installed_space(slot), 0);
+            assert!(
+                SettledIdleSlot::admit(Some(slot)).is_ok(),
+                "SettledIdleSlot::admit must succeed after retire_space"
+            );
+        });
     }
 }
 
