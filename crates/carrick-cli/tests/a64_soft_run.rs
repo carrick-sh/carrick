@@ -104,6 +104,29 @@ fn ipc_custody_resumes(record: &serde_json::Value) -> u64 {
         .unwrap_or_else(|| panic!("summary missing ipc_custody_resumes counter: {record}"))
 }
 
+/// Forwarded-syscall count for AArch64 syscall `nr` from a `--summary-out`
+/// record, asserting that the `forwarded_syscalls` array itself is present and
+/// non-empty (so a missing EL1 counter block cannot pass vacuously).
+fn forwarded_syscall_count(record: &serde_json::Value, nr: u64) -> u64 {
+    let forwarded = record
+        .get("forwarded_syscalls")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| {
+            panic!("summary missing forwarded_syscalls array (el1 counters unavailable?): {record}")
+        });
+    assert!(
+        !forwarded.is_empty(),
+        "forwarded_syscalls array is unexpectedly empty: {record}"
+    );
+    forwarded
+        .iter()
+        .find_map(|entry| {
+            let pair = entry.as_array()?;
+            (pair.first()?.as_u64() == Some(nr)).then(|| pair.get(1)?.as_u64())?
+        })
+        .unwrap_or(0)
+}
+
 fn soft_run(rootfs: &Path, command: &str) -> std::process::Output {
     Command::cargo_bin("carrick")
         .unwrap()
@@ -418,22 +441,51 @@ fn soft_run_exit_group_ends_a_running_worker() {
     );
 }
 
-/// #3901 Runtime P0-1: two live threads block in ring `read(pipe)` while the
-/// sibling sleeps and writes, waking each side through `ZoneWaitEnding::Custody`
-/// and the shared `resume_ipc_operation` path (stdout `PIPE\n`, exit 42).
-/// Asserts `ipc_custody_resumes > 0` so the row cannot pass without taking the
-/// Custody resume path (P1-3).
+/// #3901 Runtime P0-1: zero-sleep three-thread protocol (`root` -> `worker1` ->
+/// `worker2`) where each writer forces a host crossing (`mmap`+`munmap`) while
+/// its peer is parked in blocking ring `read(pipe)`, writes the pipe, and exits
+/// via host-forwarded `SYS_exit` to vacate seat 0, deterministically resuming
+/// both the sibling (`worker1`) and `root` through `ZoneWaitEnding::Custody` ->
+/// shared `zone::resume_ipc_operation` (stdout `PIPE\n`, exit 42).
+/// Asserts `ipc_custody_resumes >= 2` so both sibling and root Custody resumes
+/// are witnessed (P1-3).
 #[test]
 fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
     let record = assert_thread_fixture(
         "a64_thread_pipe_wait.c",
         "thread_pipe_wait",
         b"PIPE\n",
-        "two soft A64 threads did not resume blocking ring pipe reads through IPC custody",
+        "soft A64 threads did not resume blocking ring pipe reads through IPC custody",
     );
     assert!(
-        ipc_custody_resumes(&record) > 0,
-        "pipe wait row did not take the ZoneWaitEnding::Custody resume path: {record}"
+        ipc_custody_resumes(&record) >= 2,
+        "pipe wait row did not take both sibling and root ZoneWaitEnding::Custody resumes: {record}"
+    );
+}
+
+/// #3901 Runtime P0-1 (`epoll_pwait` Custody): zero-sleep two-thread protocol
+/// where `root` blocks in ring `epoll_pwait(epfd, ..., -1)` on a pipe while
+/// `worker` forces a host crossing (`mmap`+`munmap`), writes the pipe, and
+/// exits via host-forwarded `SYS_exit` to vacate seat 0, deterministically
+/// resuming `root`'s `epoll_pwait` through `ZoneWaitEnding::Custody` -> shared
+/// `zone::resume_ipc_operation` (stdout `EPOLL\n`, exit 42,
+/// `ipc_custody_resumes >= 1`, zero forwarded `epoll_pwait`).
+#[test]
+fn soft_run_two_threads_epoll_pwait_resumes_ipc_custody() {
+    let record = assert_thread_fixture(
+        "a64_thread_epoll_wait.c",
+        "thread_epoll_wait",
+        b"EPOLL\n",
+        "two soft A64 threads did not resume blocking ring epoll_pwait through IPC custody",
+    );
+    assert!(
+        ipc_custody_resumes(&record) >= 1,
+        "epoll_pwait row did not take the ZoneWaitEnding::Custody resume path: {record}"
+    );
+    assert_eq!(
+        forwarded_syscall_count(&record, 22),
+        0,
+        "ring-first epoll_pwait(22) forwarded calls to the host instead of serving in ring: {record}"
     );
 }
 
@@ -455,26 +507,41 @@ fn soft_run_two_threads_pipe_read_into_untouched_mmap_page() {
     );
 }
 
-/// #3901 Runtime P0-1 (Go netpoller): a static Go program whose goroutine
-/// reads an `os.Pipe()` through Go's epoll netpoller while main sleeps and
-/// writes exits 0 with stdout `pipe=netpoller\n`, asserting `ipc_custody_resumes > 0`.
+/// #3901 (Go netpoller end-to-end): a static Go program whose goroutines
+/// round-trip bytes across two non-blocking `os.Pipe()` pairs through Go's
+/// epoll netpoller exits 0 with stdout `pipe=netpoller\n`, keeping `epoll_pwait`
+/// / `epoll_pwait2` in ring (`forwarded == 0`).
+///
+/// Note: on a single-seat vCPU (`GOMAXPROCS=1`), Go's runtime parks and wakes
+/// netpoller waiters in-guest (non-blocking `os.Pipe` reads return `EAGAIN`,
+/// `epoll_pwait` runs inside `runtime.findrunnable` with no user barrier, and
+/// `sysmon`/scheduler futex parks let EL1 switch the woken M in-guest before
+/// any host-forwarded `SYS_exit` vacates seat 0). Deterministic
+/// `ZoneWaitEnding::Custody` coverage for blocking `epoll_pwait` lives in
+/// `soft_run_two_threads_epoll_pwait_resumes_ipc_custody` above.
 #[test]
-fn soft_run_static_go_netpoller_pipe_exits_zero() {
+fn soft_run_static_go_os_pipe_netpoller_roundtrip_exits_zero() {
     let rootfs = go_fixture_rootfs("a64_go_netpoller_pipe", "go_netpoller_pipe");
     let (status, out, stderr, record, stall) =
         soft_run_bounded(rootfs.path(), "/go_netpoller_pipe", Duration::from_secs(90));
     assert_eq!(
         (status, out.as_slice()),
         (Some(0), b"pipe=netpoller\n".as_slice()),
-        "static Go netpoller pipe did not exit 0 on soft A64: {record}; stall: {stall:?}; stderr: {stderr}"
+        "static Go os.Pipe netpoller round-trip did not exit 0 on soft A64: {record}; stall: {stall:?}; stderr: {stderr}"
     );
     assert!(
         executor_entries(&record) > 0,
         "the Go netpoller threads did not run in the shared executor pool: {record}"
     );
-    assert!(
-        ipc_custody_resumes(&record) > 0,
-        "Go netpoller pipe row did not take the ZoneWaitEnding::Custody resume path: {record}"
+    assert_eq!(
+        forwarded_syscall_count(&record, 22),
+        0,
+        "ring-first epoll_pwait(22) forwarded calls to the host: {record}"
+    );
+    assert_eq!(
+        forwarded_syscall_count(&record, 441),
+        0,
+        "ring-first epoll_pwait2(441) forwarded calls to the host: {record}"
     );
 }
 
@@ -527,23 +594,7 @@ fn soft_run_static_go_goroutines_and_sleep_exit_zero() {
         executor_entries(&record) > 0,
         "the Go threads did not run in the shared executor pool: {record}"
     );
-    let forwarded = record
-        .get("forwarded_syscalls")
-        .and_then(serde_json::Value::as_array)
-        .unwrap_or_else(|| {
-            panic!("summary missing forwarded_syscalls array (el1 counters unavailable?): {record}")
-        });
-    assert!(
-        !forwarded.is_empty(),
-        "forwarded_syscalls array is unexpectedly empty for Go goroutines run: {record}"
-    );
-    let forwarded_nanosleep = forwarded
-        .iter()
-        .find_map(|entry| {
-            let pair = entry.as_array()?;
-            (pair.first()?.as_u64() == Some(101)).then(|| pair.get(1)?.as_u64())?
-        })
-        .unwrap_or(0);
+    let forwarded_nanosleep = forwarded_syscall_count(&record, 101);
     assert_eq!(
         forwarded_nanosleep, 0,
         "ring-first nanosleep(101) forwarded {forwarded_nanosleep} calls to the host instead of serving in ring: {record}"

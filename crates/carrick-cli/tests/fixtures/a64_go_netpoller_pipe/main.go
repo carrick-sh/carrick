@@ -1,16 +1,15 @@
-// A static Go main whose goroutines read os.Pipes while the peer sleeps and
-// writes (#3901 Runtime P0-1). Locking the worker goroutine to its OS thread
-// and returning without unlocking causes Go to retire that OS thread via
-// SYS_exit right after waking main's blocked read(r2), forcing the host
-// scheduler to resume main through ZoneWaitEnding::Custody
-// (`ipc_custody_resumes > 0`).
+// A static Go main whose goroutines round-trip bytes across two non-blocking
+// os.Pipe() pairs through Go's epoll netpoller (#3901). On a single-seat vCPU
+// (GOMAXPROCS=1), Go's runtime wakes epoll_pwait/futex waiters in-guest, so
+// deterministic ZoneWaitEnding::Custody coverage for epoll_pwait lives in
+// a64_thread_epoll_wait.c while this fixture witnesses end-to-end Go netpoller
+// operation on soft A64.
 package main
 
 import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"time"
 )
 
@@ -26,7 +25,6 @@ func main() {
 	started := make(chan struct{})
 	done := make(chan string, 1)
 	go func() {
-		runtime.LockOSThread()
 		close(started)
 		buf, err := io.ReadAll(r1)
 		if err != nil {
@@ -40,7 +38,6 @@ func main() {
 			os.Exit(94)
 		}
 		done <- string(buf)
-		// Deliberately leave the OS thread locked so Go exits it via SYS_exit.
 	}()
 	<-started
 	time.Sleep(25 * time.Millisecond)
