@@ -3680,15 +3680,15 @@ mod guest_descriptor_lane_tests {
         // without passing syscall entry again.
         let zone = include_str!("zone.rs");
         let resume = zone
-            .split("fn resume_ipc_operation(")
+            .split("pub(super) fn resume_ipc_operation<")
             .nth(1)
-            .and_then(|tail| tail.split("\n    fn ").next())
-            .expect("IPC resume");
+            .and_then(|tail| tail.split("\nimpl<").next())
+            .expect("shared IPC resume");
         let settle = resume
             .find("settle_guest_work_before_host_copy(")
             .expect("settlement before an IPC resumption copies");
         let interrupt = resume.find("host_ipc::interrupt(").expect("interrupt");
-        let continue_ = resume.find("self.ipc_continue(").expect("continue");
+        let continue_ = resume.find("ipc_continue_operation(").expect("continue");
         assert!(settle < interrupt && settle < continue_);
     }
 }

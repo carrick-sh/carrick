@@ -1579,11 +1579,7 @@ where
                     }
                     return Ok(executor::ExecutorExit::Syscall);
                 }
-                let token = taken.and_then(host_ipc::from_sched_token).ok_or_else(|| {
-                    RuntimeError::Configuration(
-                        "EL1 zone resume: IPC operation token is not ours".to_owned(),
-                    )
-                })?;
+                let token = decode_ipc_custody_token(taken)?;
                 if let Some(exit) =
                     self.resume_ipc_operation(engine, control, handback, token, reserved.as_ref())?
                 {
@@ -1743,7 +1739,7 @@ fn ipc_complete_for_owner(
 /// before the operation's readiness is checked, so a park cannot miss a
 /// notification in between.
 pub(super) fn ipc_handback_route<E: ThreadedEngine>(
-    kernel: &Kernel,
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
     context: &carrick_kernel::kernel::KernelContext,
     tid: ThreadId,
     engine: &mut E,
@@ -1775,19 +1771,12 @@ pub(super) fn ipc_handback_route<E: ThreadedEngine>(
         IpcMmKey(zone_mm.unwrap_or(0)),
         engine,
         None,
-        &host_ipc::ZoneHostServices::new(context.kernel())
+        &host_ipc::ZoneHostServices::for_dispatcher(dispatcher)
             .map_err(|error| ipc_error("IPC owner", error))?,
     )
     .map_err(|error| ipc_error("handback completion", error))?;
     restart_with_remaining(engine, Some(request), &outcome)?;
-    ipc_route(
-        &kernel.dispatcher,
-        context,
-        tid,
-        outcome,
-        snapshots,
-        producer,
-    )
+    ipc_route(dispatcher, context, tid, outcome, snapshots, producer)
 }
 
 /// Apply the typed replay convention. Retained ppoll completion never
@@ -1917,7 +1906,20 @@ impl<E: ThreadedEngine + 'static> ThreadRuntimeState<E> {
     }
 }
 
-/// How an attempt to park an IPC operation ended.
+/// How attempting to park an IPC operation on a zone wait queue ended.
+pub(super) enum IpcRecordParkAttempt {
+    Parked {
+        state: GuestCpuState,
+        record: RecordRef,
+        seq: u32,
+        deadline: Option<u64>,
+    },
+    /// Readiness changed between the check and the park: the operation
+    /// (token returned) runs again.
+    Changed(IpcOpToken),
+}
+
+/// How an attempt to park an IPC operation on an HVPatch job ended.
 enum IpcParkAttempt {
     Parked(executor::ExecutorExit),
     /// Readiness changed between the check and the park: the operation
@@ -1925,15 +1927,383 @@ enum IpcParkAttempt {
     Changed(IpcOpToken),
 }
 
+/// How a resumed zone-parked IPC operation settled on either HVF or Soft A64.
+pub(super) enum IpcResumeOutcome {
+    /// The operation finished (`Complete` wrote `x0` and advanced `pc += 4`)
+    /// or needs syscall restart (`Restart` kept `pc` at `SVC` with original regs).
+    Ready,
+    /// The operation's host copy needs owner memory supply or wait before continuing.
+    OwnerMemory {
+        request: SyscallRequest,
+        pending: host_ipc::RetainedIpcOperation,
+        outcome: DispatchOutcome,
+    },
+    /// The operation re-parked on the zone wait queue in `record`.
+    Parked {
+        state: GuestCpuState,
+        record: RecordRef,
+        seq: u32,
+        deadline: Option<u64>,
+        request: SyscallRequest,
+    },
+}
+
+/// Park `context`'s thread on the object wait queue of an IPC operation
+/// the host could not finish: the record holds the thread at its `SVC` with
+/// the original registers (`request`) and owns the operation token, so an
+/// in-guest wake resumes it in EL1 (the adapter takes the token before any fd
+/// lookup) and a host claim resumes it through [`resume_ipc_operation`].
+pub(super) fn ipc_park_record<E: ThreadedEngine>(
+    context: &carrick_kernel::kernel::KernelContext,
+    zone_mm: Option<u64>,
+    submission_generation: u64,
+    engine: &mut E,
+    exit: ZoneExit,
+    request: SyscallRequest,
+    park: IpcPark,
+) -> Result<IpcRecordParkAttempt, RuntimeError> {
+    let Some((zone, mm)) = zone_for(zone_mm) else {
+        return Err(RuntimeError::Configuration(
+            "IPC park without in-guest zone tables".to_owned(),
+        ));
+    };
+    let linux_tid = context.thread().key().tid;
+    let identity = ThreadIdentity {
+        tid: carrick_el1_abi::El1TaskId::from_linux_tid(linux_tid.raw()).raw(),
+        serial: context.thread().key().serial.raw(),
+        mm,
+        file_table: context.resources().files().id().raw(),
+        generation: submission_generation,
+        affinity_source: context.thread().control_slot().affinity_source(),
+        affinity: context.thread().affinity().words()[0],
+        lifecycle_page: 0,
+        control_slot: 0,
+    };
+    let state = engine.snapshot_guest_state_for_publication()?;
+    // Resume at the SVC with the original call's registers.
+    let mut ctx = zone_ctx_from_state(&state, exit)?;
+    ctx.native.x[0] = request.args.0[0];
+    ctx.native.x[8] = request.number.raw();
+    let key = host_ipc::wait_key(park.object, park.lane)
+        .ok_or_else(|| ipc_error("wait key", park.object))?;
+    let deadline = park.deadline;
+    let parked = {
+        let guard = zone
+            .object_wait(key, &HostLockWait, &|owned| {
+                carrick_sched_core::LockWait::complete_object_wake(
+                    &carrick_kernel::el1_zone::HostLockWait,
+                    owned.zone(),
+                    owned,
+                )
+            })
+            .map_err(|error| ipc_error("wait queue", error))?;
+        let record = zone
+            .alloc_record(identity)
+            .map_err(|error| ipc_error("park record", error))?;
+        // SAFETY: freshly allocated and not yet published.
+        unsafe { *zone.record(record).ctx_mut() = parked_context(&ctx, &state, identity)? };
+        let token = host_ipc::to_sched_token(park.token)
+            .map_err(|_| RuntimeError::Configuration("IPC token conversion".to_owned()))?;
+        // The park's sequence (the same one `park` publishes).
+        let seq = zone.next_seq(record);
+        match guard.park_until(park.snapshot, record, token, deadline.unwrap_or(0)) {
+            Ok(()) => Ok((record, seq)),
+            Err((error, token)) => {
+                zone.free_record(record);
+                Err((error, token))
+            }
+        }
+    };
+    match parked {
+        Ok((record, seq)) => {
+            zone.counters
+                .host_parks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(IpcRecordParkAttempt::Parked {
+                state,
+                record: zone.record_ref(record),
+                seq,
+                deadline,
+            })
+        }
+        Err((host_ipc::ObjectWaitError::Changed, token)) => {
+            let token = host_ipc::from_sched_token(token)
+                .ok_or_else(|| RuntimeError::Configuration("IPC token conversion".to_owned()))?;
+            Ok(IpcRecordParkAttempt::Changed(token))
+        }
+        Err((error, _token)) => Err(ipc_error("park refused", error)),
+    }
+}
+
+/// Run the owned IPC operation again on the host (no signal is pending at
+/// this boundary), with fresh wait snapshots taken before the check.
+pub(super) fn ipc_continue_operation<E: ThreadedEngine>(
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    context: &carrick_kernel::kernel::KernelContext,
+    this_tid: ThreadId,
+    zone_mm: Option<u64>,
+    engine: &mut E,
+    token: IpcOpToken,
+    external_signals: &mut super::signal_ingress_producer::HostSignalIngressProducer,
+) -> Result<IpcHandbackRoute, RuntimeError> {
+    let region = host_ipc::host_region().ok_or_else(|| {
+        RuntimeError::Configuration("IPC continuation without a published window".to_owned())
+    })?;
+    let op = region
+        .operation(&token)
+        .map_err(|error| ipc_error("continuation", error))?;
+    let object = IpcObjectHandle::from_raw(op.object);
+    let snapshots =
+        carrick_kernel::el1_zone::zone().map(|zone| host_ipc::lane_snapshots(zone, object));
+    let outcome = host_ipc::complete_handback(
+        context,
+        &region,
+        token,
+        IpcMmKey(zone_mm.unwrap_or(0)),
+        engine,
+        None,
+        &host_ipc::ZoneHostServices::for_dispatcher(dispatcher)
+            .map_err(|error| ipc_error("IPC owner", error))?,
+    )
+    .map_err(|error| ipc_error("continuation", error))?;
+    // Only epoll authorizes an argument rewrite; ppoll retains its operation.
+    restart_with_remaining(engine, None, &outcome)?;
+    ipc_route(
+        dispatcher,
+        context,
+        this_tid,
+        outcome,
+        snapshots,
+        external_signals,
+    )
+}
+
+/// Decode a handed-back zone record's scheduler token as an owned IPC
+/// operation token. Shared by HVF and Soft A64 `ZoneWaitEnding::Custody`.
+pub(super) fn decode_ipc_custody_token(
+    taken: Option<carrick_sched_core::object_wait::OperationToken>,
+) -> Result<IpcOpToken, RuntimeError> {
+    taken.and_then(host_ipc::from_sched_token).ok_or_else(|| {
+        RuntimeError::Configuration("EL1 zone resume: IPC operation token is not ours".to_owned())
+    })
+}
+
+/// A zone record holding an IPC operation was loaded onto `engine` (the
+/// thread is at its `SVC` with the original registers): decide the operation
+/// by how the wait ended. Shared by HVF (`ProductionHvpatchLoopJob`) and
+/// Soft A64 (`SoftA64ExitService`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared IPC custody resume across HVF and Soft A64 lanes"
+)]
+pub(super) fn resume_ipc_operation<E: ThreadedEngine>(
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    context: &carrick_kernel::kernel::KernelContext,
+    this_tid: ThreadId,
+    zone_mm: Option<u64>,
+    submission_generation: u64,
+    engine: &mut E,
+    mm_executor: &mut carrick_kernel::dispatch::MmExecutorParticipation,
+    handback: Option<Handback>,
+    token: IpcOpToken,
+    reserved: Option<&carrick_kernel::kernel::continuation::ReservedSignal>,
+    external_signals: &mut super::signal_ingress_producer::HostSignalIngressProducer,
+) -> Result<IpcResumeOutcome, RuntimeError> {
+    let region = host_ipc::host_region().ok_or_else(|| {
+        RuntimeError::Configuration("IPC resume without a published window".to_owned())
+    })?;
+    // The resumed operation copies into the guest buffer without
+    // passing syscall entry again; EL1 work this MM published while it
+    // was parked is settled first, as at syscall entry.
+    signal::settle_guest_work_before_host_copy(dispatcher, engine, mm_executor)?;
+    let mut op = region
+        .operation(&token)
+        .map_err(|error| ipc_error("resume", error))?;
+    let request = SyscallRequest::new(
+        u64::from(op.nr),
+        carrick_observability::compat::SyscallArgs([
+            op.orig_x0,
+            engine.get_reg(carrick_hal::Reg::X(1)).unwrap_or(0),
+            engine.get_reg(carrick_hal::Reg::X(2)).unwrap_or(0),
+            engine.get_reg(carrick_hal::Reg::X(3)).unwrap_or(0),
+            engine.get_reg(carrick_hal::Reg::X(4)).unwrap_or(0),
+            engine.get_reg(carrick_hal::Reg::X(5)).unwrap_or(0),
+        ]),
+    );
+    let job_control_stopped = context
+        .kernel()
+        .task_is_job_control_stopped(context.task().key().id);
+    let cause = match handback {
+        Some(kind @ (Handback::Signal | Handback::GroupStop)) => Some(match reserved {
+            // What the signal will do decides the interruption: a handler
+            // (its SA_RESTART), a default stop (man 7 signal: some calls
+            // fail with EINTR after SIGCONT, others continue), or nothing.
+            Some(signal) => {
+                let action = signal.action();
+                ipc_signal_cause(
+                    kind,
+                    carrick_kernel::kernel::evaluate_signal_delivery_action(
+                        signal.signum(),
+                        action,
+                    ),
+                    action.sa_flags & carrick_abi::LINUX_SA_RESTART != 0,
+                )
+            }
+            None if handback == Some(Handback::GroupStop) => host_ipc::IpcCause::Stop,
+            None => host_ipc::IpcCause::Signal { restart: false },
+        }),
+        // The deadline of a timed park (an epoll wait) the host kept
+        // after it settled the slot.
+        Some(Handback::Timeout) => Some(host_ipc::IpcCause::Timeout),
+        // A control quantum for a job-control stop is a stop; the rest
+        // (exec/exit drain, quiesce) never interrupt a call.
+        Some(Handback::Control) if job_control_stopped => Some(host_ipc::IpcCause::Stop),
+        Some(Handback::Control | Handback::Cancelled) => Some(host_ipc::IpcCause::Control),
+        Some(Handback::Woken | Handback::Resumed) => None,
+        Some(Handback::Service) | None => {
+            return Err(RuntimeError::Configuration(format!(
+                "IPC resume with handback {handback:?}"
+            )));
+        }
+    };
+    let mut route = match cause {
+        Some(cause) => {
+            let snapshots = carrick_kernel::el1_zone::zone()
+                .map(|zone| host_ipc::lane_snapshots(zone, IpcObjectHandle::from_raw(op.object)));
+            let outcome = host_ipc::interrupt(
+                context,
+                &region,
+                token,
+                IpcMmKey(zone_mm.unwrap_or(0)),
+                engine,
+                cause,
+                &host_ipc::ZoneHostServices::for_dispatcher(dispatcher)
+                    .map_err(|error| ipc_error("IPC owner", error))?,
+            )
+            .map_err(|error| ipc_error("interrupt", error))?;
+            restart_with_remaining(engine, None, &outcome)?;
+            ipc_route(
+                dispatcher,
+                context,
+                this_tid,
+                outcome,
+                snapshots,
+                external_signals,
+            )?
+        }
+        None => {
+            // Readiness changed: continue the owned operation here.
+            op.handback = carrick_el1_abi::ipc::IpcHandback::Continue;
+            region
+                .update_operation(&token, op)
+                .map_err(|error| ipc_error("resume", error))?;
+            ipc_continue_operation(
+                dispatcher,
+                context,
+                this_tid,
+                zone_mm,
+                engine,
+                token,
+                external_signals,
+            )?
+        }
+    };
+    loop {
+        match route {
+            IpcHandbackRoute::Complete(outcome) => {
+                let value = match outcome {
+                    DispatchOutcome::Errno { errno } => errno.guest_retval(),
+                    DispatchOutcome::Returned { value } => value,
+                    _ => 0,
+                };
+                let pc = engine.current_pc()?;
+                engine
+                    .set_reg(carrick_hal::Reg::X(0), value as u64)
+                    .map_err(|error| ipc_error("resume x0", error))?;
+                engine
+                    .set_reg(carrick_hal::Reg::Pc, pc.wrapping_add(4))
+                    .map_err(|error| ipc_error("resume pc", error))?;
+                return Ok(IpcResumeOutcome::Ready);
+            }
+            IpcHandbackRoute::OwnerMemory { pending, outcome } => {
+                return Ok(IpcResumeOutcome::OwnerMemory {
+                    request,
+                    pending,
+                    outcome,
+                });
+            }
+            // At the SVC with the original registers: the call runs
+            // again after any handler (it took no effect).
+            IpcHandbackRoute::Restart => return Ok(IpcResumeOutcome::Ready),
+            IpcHandbackRoute::Park(park) => {
+                match ipc_park_record(
+                    context,
+                    zone_mm,
+                    submission_generation,
+                    engine,
+                    ZoneExit::El0,
+                    request,
+                    park,
+                )? {
+                    IpcRecordParkAttempt::Parked {
+                        state,
+                        record,
+                        seq,
+                        deadline,
+                    } => {
+                        return Ok(IpcResumeOutcome::Parked {
+                            state,
+                            record,
+                            seq,
+                            deadline,
+                            request,
+                        });
+                    }
+                    IpcRecordParkAttempt::Changed(token) => {
+                        route = ipc_continue_operation(
+                            dispatcher,
+                            context,
+                            this_tid,
+                            zone_mm,
+                            engine,
+                            token,
+                            external_signals,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl<E: ThreadedEngine + 'static> ProductionHvpatchLoopJob<E>
 where
     E::SiblingSpec: 'static,
 {
+    fn settle_ipc_park(
+        &mut self,
+        control: &mut executor::HvpatchQuantumControl<'_, '_>,
+        state: GuestCpuState,
+        record: RecordRef,
+        seq: u32,
+        deadline: Option<u64>,
+        request: SyscallRequest,
+    ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
+        self.settle_into_zone(
+            control,
+            continuation::quantum::ZoneSave {
+                base: state,
+                record,
+                origin: executor::residency::ZoneResumeOrigin::GuestRecord,
+            },
+            seq,
+            ZoneWaitPolicy::Ordinary(deadline.map(until_deadline)),
+            request,
+        )
+    }
+
     /// Park this job's thread on the object wait queue of an IPC operation
-    /// the host could not finish: the record holds the thread at its SVC with
-    /// the original registers (`request`) and owns the operation token, so an
-    /// in-guest wake resumes it in EL1 (the adapter takes the token before
-    /// any fd lookup) and a host claim resumes it in [`Self::resume_zone`].
+    /// the host could not finish, then settle the job into a zone wait.
     fn ipc_park_attempt(
         &mut self,
         engine: &mut E,
@@ -1942,96 +2312,38 @@ where
         request: SyscallRequest,
         park: IpcPark,
     ) -> Result<IpcParkAttempt, ProductionHvpatchPollError> {
-        let Some((zone, mm)) = zone_for(self.state.zone_mm) else {
-            return Err(RuntimeError::Configuration(
-                "IPC park without in-guest zone tables".to_owned(),
-            )
-            .into());
-        };
         let context = self
             .kernel
             .dispatcher
             .capture_kernel_context(self.state.linux_tid)
             .map_err(|error| ipc_error("park context", error))?;
-        let identity = ThreadIdentity {
-            tid: carrick_el1_abi::El1TaskId::from_linux_tid(self.state.linux_tid.raw()).raw(),
-            serial: context.thread().key().serial.raw(),
-            mm,
-            file_table: context.resources().files().id().raw(),
-            generation: control
-                .current_submission_key()
-                .map(|(_, generation)| generation.raw())
-                .unwrap_or(0),
-            affinity_source: context.thread().control_slot().affinity_source(),
-            affinity: context.thread().affinity().words()[0],
-            lifecycle_page: 0,
-            control_slot: 0,
-        };
-        let state = engine.snapshot_guest_state_for_publication()?;
-        // Resume at the SVC with the original call's registers.
-        let mut ctx = zone_ctx_from_state(&state, exit)?;
-        ctx.native.x[0] = request.args.0[0];
-        ctx.native.x[8] = request.number.raw();
-        let key = host_ipc::wait_key(park.object, park.lane)
-            .ok_or_else(|| ipc_error("wait key", park.object))?;
-        let deadline = park.deadline;
-        let parked = {
-            let guard = zone
-                .object_wait(key, &HostLockWait, &|owned| {
-                    carrick_sched_core::LockWait::complete_object_wake(
-                        &carrick_kernel::el1_zone::HostLockWait,
-                        owned.zone(),
-                        owned,
-                    )
-                })
-                .map_err(|error| ipc_error("wait queue", error))?;
-            let record = zone
-                .alloc_record(identity)
-                .map_err(|error| ipc_error("park record", error))?;
-            // SAFETY: freshly allocated and not yet published.
-            unsafe { *zone.record(record).ctx_mut() = parked_context(&ctx, &state, identity)? };
-            let token = host_ipc::to_sched_token(park.token)
-                .map_err(|_| RuntimeError::Configuration("IPC token conversion".to_owned()))?;
-            // The park's sequence (the same one `park` publishes).
-            let seq = zone.next_seq(record);
-            match guard.park_until(park.snapshot, record, token, deadline.unwrap_or(0)) {
-                Ok(()) => Ok((record, seq)),
-                Err((error, token)) => {
-                    zone.free_record(record);
-                    Err((error, token))
-                }
-            }
-        };
-        match parked {
-            Ok((record, seq)) => {
-                zone.counters
-                    .host_parks
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = control
+            .current_submission_key()
+            .map(|(_, generation)| generation.raw())
+            .unwrap_or(0);
+        match ipc_park_record(
+            &context,
+            self.state.zone_mm,
+            generation,
+            engine,
+            exit,
+            request,
+            park,
+        )? {
+            IpcRecordParkAttempt::Parked {
+                state,
+                record,
+                seq,
+                deadline,
+            } => {
                 if matches!(exit, ZoneExit::Syscall { .. }) {
                     engine.discard_terminal_syscall_continuation()?;
                     self.state.retire_syscall()?;
                 }
-                let record = zone.record_ref(record);
-                self.settle_into_zone(
-                    control,
-                    continuation::quantum::ZoneSave {
-                        base: state,
-                        record,
-                        origin: executor::residency::ZoneResumeOrigin::GuestRecord,
-                    },
-                    seq,
-                    ZoneWaitPolicy::Ordinary(deadline.map(until_deadline)),
-                    request,
-                )
-                .map(IpcParkAttempt::Parked)
+                self.settle_ipc_park(control, state, record, seq, deadline, request)
+                    .map(IpcParkAttempt::Parked)
             }
-            Err((host_ipc::ObjectWaitError::Changed, token)) => {
-                let token = host_ipc::from_sched_token(token).ok_or_else(|| {
-                    RuntimeError::Configuration("IPC token conversion".to_owned())
-                })?;
-                Ok(IpcParkAttempt::Changed(token))
-            }
-            Err((error, _token)) => Err(ipc_error("park refused", error).into()),
+            IpcRecordParkAttempt::Changed(token) => Ok(IpcParkAttempt::Changed(token)),
         }
     }
 
@@ -2042,39 +2354,18 @@ where
         engine: &mut E,
         token: IpcOpToken,
     ) -> Result<IpcHandbackRoute, ProductionHvpatchPollError> {
-        let region = host_ipc::host_region().ok_or_else(|| {
-            RuntimeError::Configuration("IPC continuation without a published window".to_owned())
-        })?;
-        let op = region
-            .operation(&token)
-            .map_err(|error| ipc_error("continuation", error))?;
-        let object = IpcObjectHandle::from_raw(op.object);
-        let snapshots =
-            carrick_kernel::el1_zone::zone().map(|zone| host_ipc::lane_snapshots(zone, object));
         let context = self
             .kernel
             .dispatcher
             .capture_kernel_context(self.state.linux_tid)
             .map_err(|error| ipc_error("continuation context", error))?;
-        let outcome = host_ipc::complete_handback(
-            &context,
-            &region,
-            token,
-            IpcMmKey(self.state.zone_mm.unwrap_or(0)),
-            engine,
-            None,
-            &host_ipc::ZoneHostServices::for_dispatcher(&self.kernel.dispatcher)
-                .map_err(|error| ipc_error("IPC owner", error))?,
-        )
-        .map_err(|error| ipc_error("continuation", error))?;
-        // Only epoll authorizes an argument rewrite; ppoll retains its operation.
-        restart_with_remaining(engine, None, &outcome)?;
-        Ok(ipc_route(
+        Ok(ipc_continue_operation(
             &self.kernel.dispatcher,
             &context,
             self.state.this_tid,
-            outcome,
-            snapshots,
+            self.state.zone_mm,
+            engine,
+            token,
             &mut self.state.external_signals,
         )?)
     }
@@ -2128,19 +2419,6 @@ where
         }
     }
 
-    /// Whether this job's task is stopped by job control (a default-action
-    /// stop signal took effect and no SIGCONT followed yet).
-    fn job_control_stopped(&self) -> bool {
-        self.kernel
-            .dispatcher
-            .capture_kernel_context(self.state.linux_tid)
-            .is_ok_and(|context| {
-                context
-                    .kernel()
-                    .task_is_job_control_stopped(context.task().key().id)
-            })
-    }
-
     /// A zone record holding an IPC operation was loaded from its record
     /// (the thread is at its SVC with the original registers): decide the
     /// operation by how the wait ended. `Some(exit)`: it parked again.
@@ -2152,147 +2430,58 @@ where
         token: IpcOpToken,
         reserved: Option<&carrick_kernel::kernel::continuation::ReservedSignal>,
     ) -> Result<Option<executor::ExecutorExit>, ProductionHvpatchPollError> {
-        let region = host_ipc::host_region().ok_or_else(|| {
-            RuntimeError::Configuration("IPC resume without a published window".to_owned())
-        })?;
-        // The resumed operation copies into the guest buffer without
-        // passing syscall entry again; EL1 work this MM published while it
-        // was parked is settled first, as at syscall entry.
+        let context = self
+            .kernel
+            .dispatcher
+            .capture_kernel_context(self.state.linux_tid)
+            .map_err(|error| ipc_error("resume context", error))?;
         let mm_executor = self.state.guest_execution.as_mut().ok_or_else(|| {
             RuntimeError::Configuration("IPC resume without MM executor participation".to_owned())
         })?;
-        signal::settle_guest_work_before_host_copy(&self.kernel.dispatcher, engine, mm_executor)?;
-        let mut op = region
-            .operation(&token)
-            .map_err(|error| ipc_error("resume", error))?;
-        let request = SyscallRequest::new(
-            u64::from(op.nr),
-            carrick_observability::compat::SyscallArgs([
-                op.orig_x0,
-                engine.get_reg(carrick_hal::Reg::X(1)).unwrap_or(0),
-                engine.get_reg(carrick_hal::Reg::X(2)).unwrap_or(0),
-                engine.get_reg(carrick_hal::Reg::X(3)).unwrap_or(0),
-                engine.get_reg(carrick_hal::Reg::X(4)).unwrap_or(0),
-                engine.get_reg(carrick_hal::Reg::X(5)).unwrap_or(0),
-            ]),
-        );
-        let cause = match handback {
-            Some(kind @ (Handback::Signal | Handback::GroupStop)) => Some(match reserved {
-                // What the signal will do decides the interruption: a handler
-                // (its SA_RESTART), a default stop (man 7 signal: some calls
-                // fail with EINTR after SIGCONT, others continue), or nothing.
-                Some(signal) => {
-                    let action = signal.action();
-                    ipc_signal_cause(
-                        kind,
-                        carrick_kernel::kernel::evaluate_signal_delivery_action(
-                            signal.signum(),
-                            action,
-                        ),
-                        action.sa_flags & carrick_abi::LINUX_SA_RESTART != 0,
-                    )
-                }
-                None if handback == Some(Handback::GroupStop) => host_ipc::IpcCause::Stop,
-                None => host_ipc::IpcCause::Signal { restart: false },
-            }),
-            // The deadline of a timed park (an epoll wait) the host kept
-            // after it settled the slot.
-            Some(Handback::Timeout) => Some(host_ipc::IpcCause::Timeout),
-            // A control quantum for a job-control stop is a stop; the rest
-            // (exec/exit drain, quiesce) never interrupt a call.
-            Some(Handback::Control) if self.job_control_stopped() => Some(host_ipc::IpcCause::Stop),
-            Some(Handback::Control | Handback::Cancelled) => Some(host_ipc::IpcCause::Control),
-            Some(Handback::Woken | Handback::Resumed) => None,
-            Some(Handback::Service) | None => {
-                return Err(RuntimeError::Configuration(format!(
-                    "IPC resume with handback {handback:?}"
-                ))
-                .into());
+        let generation = control
+            .current_submission_key()
+            .map(|(_, generation)| generation.raw())
+            .unwrap_or(0);
+        match resume_ipc_operation(
+            &self.kernel.dispatcher,
+            &context,
+            self.state.this_tid,
+            self.state.zone_mm,
+            generation,
+            engine,
+            mm_executor,
+            handback,
+            token,
+            reserved,
+            &mut self.state.external_signals,
+        )? {
+            IpcResumeOutcome::Ready => Ok(None),
+            IpcResumeOutcome::OwnerMemory {
+                request,
+                pending,
+                outcome,
+            } => {
+                self.state.ipc_user_return = Some(request);
+                self.state.pending_ipc_owner = Some(pending);
+                let frame = carrick_hal::RawSyscall {
+                    current_guest_sp: None,
+                    number: request.number,
+                    args: request.args.0,
+                    guest_abi: request.guest_abi,
+                    native_number: request.native_number,
+                };
+                self.route_outcome(engine, control, frame, outcome)
+                    .map(Some)
             }
-        };
-        let mut route = match cause {
-            Some(cause) => {
-                let context = self
-                    .kernel
-                    .dispatcher
-                    .capture_kernel_context(self.state.linux_tid)
-                    .map_err(|error| ipc_error("interrupt context", error))?;
-                let snapshots = carrick_kernel::el1_zone::zone().map(|zone| {
-                    host_ipc::lane_snapshots(zone, IpcObjectHandle::from_raw(op.object))
-                });
-                let outcome = host_ipc::interrupt(
-                    &context,
-                    &region,
-                    token,
-                    IpcMmKey(self.state.zone_mm.unwrap_or(0)),
-                    engine,
-                    cause,
-                    &host_ipc::ZoneHostServices::for_dispatcher(&self.kernel.dispatcher)
-                        .map_err(|error| ipc_error("IPC owner", error))?,
-                )
-                .map_err(|error| ipc_error("interrupt", error))?;
-                restart_with_remaining(engine, None, &outcome)?;
-                ipc_route(
-                    &self.kernel.dispatcher,
-                    &context,
-                    self.state.this_tid,
-                    outcome,
-                    snapshots,
-                    &mut self.state.external_signals,
-                )?
-            }
-            None => {
-                // Readiness changed: continue the owned operation here.
-                op.handback = carrick_el1_abi::ipc::IpcHandback::Continue;
-                region
-                    .update_operation(&token, op)
-                    .map_err(|error| ipc_error("resume", error))?;
-                self.ipc_continue(engine, token)?
-            }
-        };
-        loop {
-            match route {
-                IpcHandbackRoute::Complete(outcome) => {
-                    let value = match outcome {
-                        DispatchOutcome::Errno { errno } => errno.guest_retval(),
-                        DispatchOutcome::Returned { value } => value,
-                        _ => 0,
-                    };
-                    let pc = engine.current_pc()?;
-                    engine
-                        .set_reg(carrick_hal::Reg::X(0), value as u64)
-                        .map_err(|error| ipc_error("resume x0", error))?;
-                    engine
-                        .set_reg(carrick_hal::Reg::Pc, pc.wrapping_add(4))
-                        .map_err(|error| ipc_error("resume pc", error))?;
-                    return Ok(None);
-                }
-                IpcHandbackRoute::OwnerMemory { pending, outcome } => {
-                    self.state.ipc_user_return = Some(request);
-                    self.state.pending_ipc_owner = Some(pending);
-                    let frame = carrick_hal::RawSyscall {
-                        current_guest_sp: None,
-                        number: request.number,
-                        args: request.args.0,
-                        guest_abi: request.guest_abi,
-                        native_number: request.native_number,
-                    };
-                    return self
-                        .route_outcome(engine, control, frame, outcome)
-                        .map(Some);
-                }
-                // At the SVC with the original registers: the call runs
-                // again after any handler (it took no effect).
-                IpcHandbackRoute::Restart => return Ok(None),
-                IpcHandbackRoute::Park(park) => {
-                    match self.ipc_park_attempt(engine, control, ZoneExit::El0, request, park)? {
-                        IpcParkAttempt::Parked(exit) => return Ok(Some(exit)),
-                        IpcParkAttempt::Changed(token) => {
-                            route = self.ipc_continue(engine, token)?
-                        }
-                    }
-                }
-            }
+            IpcResumeOutcome::Parked {
+                state,
+                record,
+                seq,
+                deadline,
+                request,
+            } => self
+                .settle_ipc_park(control, state, record, seq, deadline, request)
+                .map(Some),
         }
     }
 }

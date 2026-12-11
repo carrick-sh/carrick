@@ -62,6 +62,9 @@ struct SoftRunSummary {
     runner_refused: u64,
     /// `(aarch64 nr, name, count)` answered with a counted ENOSYS.
     counted_enosys: Vec<(u64, String, u64)>,
+    /// Nonzero `(aarch64 nr, count)` forwarded by EL1 to the host.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    forwarded_syscalls: Vec<(u64, u64)>,
     census_published: bool,
     /// Guest entries the shared executor pool's lanes made: nonzero when
     /// the root ran in the pool.
@@ -226,6 +229,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         kernel_dispatched: 0,
         runner_refused: 0,
         counted_enosys: Vec::new(),
+        forwarded_syscalls: Vec::new(),
         census_published: false,
         executor_entries: 0,
         soft_cpu: None,
@@ -245,6 +249,19 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                 .iter()
                 .map(|&(nr, name, count)| (nr, name.to_owned(), count))
                 .collect();
+            summary.forwarded_syscalls = el1_counters(&run.engine)
+                .map(|counters| {
+                    counters
+                        .forwarded
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(nr, slot)| {
+                            let count = slot.load(std::sync::atomic::Ordering::Relaxed);
+                            (count > 0).then_some((nr as u64, count))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             summary.census_published = publish_census(&run.engine)?;
             summary.executor_entries = executor_entries;
             summary.soft_cpu = Some(SoftCpuWork::from_vcpu(

@@ -1812,7 +1812,7 @@ where
         let mut ipc_prepared = None;
         if request.number.raw() == carrick_el1_abi::ipc::IPC_HANDBACK_NR {
             match zone::ipc_handback_route(
-                kernel,
+                &kernel.dispatcher,
                 &kernel_context,
                 self.this_tid,
                 engine,
