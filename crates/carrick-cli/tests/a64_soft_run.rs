@@ -367,6 +367,34 @@ const FIRST_TOUCH_PAGES_TRANSLATION_SLACK: u64 = 8;
 /// 48074956583). The bound is that measurement plus 2%.
 const FIRST_TOUCH_DISPATCH_BUDGET: u64 = 2800;
 
+/// #3897: Go-shaped frames run inline on the soft CPU. `a64_go_frames.S`
+/// makes 10000 calls whose prologue (`str x30, [sp, #-48]!`, `stur x29,
+/// [sp, #-8]`), body (register-offset LSL and negative SXTW indexes,
+/// sign-extending loads) and epilogue (`ldur`, `ldr x30, [sp], #48`) all
+/// stay on the frame's one page, checking every loaded value. On main each
+/// of those nine accesses left the block for the memory handler (about
+/// 90000 memory exits; an empty Go main made 2.2 M of them, run
+/// 48701211112); inline, only a page change exits.
+#[test]
+fn soft_run_go_shaped_frames_run_inline_without_memory_exits() {
+    let rootfs = fixture_rootfs("a64_go_frames.S", "frames");
+    let (out, record, _) = soft_run_recorded(rootfs.path(), "/frames");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a Go-shaped frame access returned the wrong value: {record}; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let memory_exits = record["soft_cpu"]["memory_exits"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("summary soft_cpu.memory_exits in {record}"));
+    assert!(
+        memory_exits < 2_000,
+        "10000 Go-shaped frames made {memory_exits} memory exits: their accesses left the \
+         block for the handler: {record}"
+    );
+}
+
 /// #3897 diagnostic: find a Go toolchain on the arm64 host (PATH, the
 /// hosted runner's tool cache, or a fetched release) to build the minimal
 /// static Go rows.
