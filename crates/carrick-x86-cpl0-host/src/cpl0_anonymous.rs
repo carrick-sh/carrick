@@ -198,12 +198,14 @@ pub(super) enum BackingPreparation {
 }
 
 /// Why preparing an owner-selected window must wait and rerun ("not now")
-/// rather than refuse or fail: either the MM's EL1 editor was held under the
-/// outer exclusion (#2941), or returnable custody in `ForkStock` temporarily
+/// rather than refuse or fail: the MM's EL1 editor was held under the outer
+/// exclusion (#2941), the MM's reservation root was held while verifying an
+/// absent file source (#3176), or returnable custody in `ForkStock` temporarily
 /// holds the remaining page tables (#3017).
 #[derive(::core::fmt::Debug)]
 pub(super) enum PlanBusy {
     Editor,
+    Reservations,
     TableStock,
 }
 
@@ -3246,16 +3248,30 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 }
                 self.notify_transfer_waiters()?;
             }
-            Err(wait) if wait.cause() == carrick_core_abi::PortalWaitCause::Editor => {
+            // Another CPU holds this MM's editor or reservation root: cancel the
+            // selection so ring `serve_selected_window` -> `park_contended_fault`
+            // probes both (`table.lock_in`, then editor) and parks on the held
+            // resource's queue (`Reservations`, `Editor`, or `Gate`).
+            // `PortalGrantSlot::complete_pool_wait` only encodes `ReservationPool`.
+            Err(wait)
+                if matches!(
+                    wait.cause(),
+                    carrick_core_abi::PortalWaitCause::Editor
+                        | carrick_core_abi::PortalWaitCause::Reservations
+                ) =>
+            {
                 if !reply.cancel_fault_selection(window, generation) {
                     return Err(fail("contended owner fault selection changed"));
                 }
                 self.notify_transfer_waiters()?;
             }
-            Err(wait) => {
+            Err(wait) if wait.cause() == carrick_core_abi::PortalWaitCause::ReservationPool => {
                 if !reply.complete_pool_wait(window, generation, wait) {
                     return Err(fail("contended owner fault selection changed"));
                 }
+            }
+            Err(_) => {
+                return Err(fail("unexpected owner fault wait cause"));
             }
         }
         Ok(())
@@ -3629,10 +3645,13 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     .ok_or_else(|| fail("native preparation MM"))?,
             )
             .ok_or_else(|| fail("native preparation space"))?;
-        let observed = source
+        let notifications = source
             .notifications(window.operation.incarnation)
-            .map_err(|_| fail("native preparation source"))?
-            .observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor);
+            .map_err(|_| fail("native preparation source"))?;
+        let observed =
+            notifications.observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor);
+        let observed_reservations = notifications
+            .observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Reservations);
         let pool_key = carrick_sched_core::object_wait::ObjectWaitKey::reservation_pool(
             window.operation.carrier,
         );
@@ -3651,23 +3670,30 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     window.operation.incarnation,
                 )
             };
-            match busy {
-                // SAFETY: this Editor observation preceded every probe of
-                // this call, the outer exclusion's and the table plan's.
-                PlanBusy::Editor => unsafe {
-                    carrick_core_abi::PortalOwnerWait::from_owner(
-                        handle,
-                        carrick_core_abi::PortalWaitCause::Editor,
-                        observed.revision(),
-                    )
-                },
+            let (cause, revision) = match busy {
+                PlanBusy::Editor => (
+                    carrick_core_abi::PortalWaitCause::Editor,
+                    observed.revision(),
+                ),
+                PlanBusy::Reservations => (
+                    carrick_core_abi::PortalWaitCause::Reservations,
+                    observed_reservations.revision(),
+                ),
                 // The pool revision was sampled before the table plan, whose
                 // shortage `enrol_release` re-probes against `stock_observed`,
                 // so any return after that probe bumps `pool_key`.
                 PlanBusy::TableStock => {
-                    carrick_core_abi::PortalOwnerWait::reservation_pool(handle, pool_revision)
+                    return carrick_core_abi::PortalOwnerWait::reservation_pool(
+                        handle,
+                        pool_revision,
+                    );
                 }
-            }
+            };
+            // SAFETY: both `observed` (Editor) and `observed_reservations`
+            // (Reservations) were sampled before every probe of this call
+            // (`settled_pause`, `verify_absent_file_source`'s root lock, and
+            // the table plan), so any release since then bumps its queue.
+            unsafe { carrick_core_abi::PortalOwnerWait::from_owner(handle, cause, revision) }
         };
         let pause = match self.settled_pause(release, window.operation.mm)? {
             Ok((pause, _)) => pause,
@@ -3696,6 +3722,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             // The plan's own exclusion met the editor held: the same wait as a
             // busy outer exclusion. A release since `observed` reruns at once.
             Err(PlanBusy::Editor) => Ok(Err(owner_wait(PlanBusy::Editor))),
+            // Verifying an absent file source met the reservation root held:
+            // `Reservations::drop` publishes `Reservations`, never `Editor`.
+            Err(PlanBusy::Reservations) => Ok(Err(owner_wait(PlanBusy::Reservations))),
             // Returnable table custody holds the remaining stock: release the
             // MM editor above, enrol on the holder's release, probe once, and
             // park on the carrier's reservation-pool queue (#3017).
@@ -3714,8 +3743,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
     /// unmap+flush (`BackingPreparation::Raced`) from a source missing while
     /// the selected reservation node is still live (fatal).
     ///
-    /// Called under the MM's settled editor pause (`CowPause`), preserving the
-    /// one lock order `editor -> reservation root`.
+    /// `_pause` is required as compile-time proof that the caller holds the
+    /// MM's settled editor pause (`CowPause`), enforcing the one lock order
+    /// `editor -> reservation root`; do not drop this parameter.
     fn verify_absent_file_source(
         &self,
         _pause: &CowPause<'_>,
@@ -3758,7 +3788,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             {
                 Ok(mut model) => break model.node(window.fault_page),
                 Err(Refusal::MetadataRequired) if roots.storage_generation() > resolved => {}
-                Err(Refusal::Busy) => return Ok(Err(PlanBusy::Editor)),
+                Err(Refusal::Busy) => return Ok(Err(PlanBusy::Reservations)),
                 Err(_) => return Err(fail("file fault source identity")),
             }
         };
