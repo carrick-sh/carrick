@@ -3,7 +3,10 @@
 // load (`movb`), or with -DNATIVE_TOUCH a pread(2) copy-out into the page
 // (the native-service path). The sibling edit is munmap, or with
 // -DSIBLING_MPROTECT an mprotect(PROT_READ) followed by the munmap that
-// resets the round. The touch may complete, take SIGSEGV (hardware) or
+// resets the round. With -DSIBLING_MPROTECT_UPGRADE the page is mapped
+// PROT_READ (the file is open O_RDWR, so Linux allows the upgrade) and the
+// sibling's mprotect raises it to PROT_READ|PROT_WRITE; the native touch is
+// then a pwrite(2) copy-in from the page to a sink file. The touch may complete, take SIGSEGV (hardware) or
 // EFAULT (pread) after the unmap or protect, but descriptor publication must
 // stay ordered with the sibling edit. Linux prints `R` and exits 7.
 //
@@ -76,6 +79,16 @@ static volatile long stop;
 static volatile long touches;
 static volatile long segvs;
 static long window_fd = -1;
+static long sink_fd = -1;
+
+#ifdef SIBLING_MPROTECT_UPGRADE
+#define SIBLING_MPROTECT
+#define ROUND_PROT PROT_READ
+#define SIBLING_PROT PROT_RW
+#else
+#define ROUND_PROT PROT_RW
+#define SIBLING_PROT PROT_READ
+#endif
 
 static void on_segv(int sig, void *info, void *context) {
     (void)info;
@@ -93,7 +106,15 @@ static void toucher(void *unused) {
         while (posted < round)
             sc(24, 0, 0, 0, 0, 0, 0);
         touching = round;
-#ifdef NATIVE_TOUCH
+#if defined(NATIVE_TOUCH) && defined(SIBLING_MPROTECT_UPGRADE)
+        long read = sc(18, sink_fd, OLD_ADDR, 1, 0, 0, 0);
+        if (read == 1)
+            touches++;
+        else if (read == -14)
+            segvs++;
+        else
+            quit(95);
+#elif defined(NATIVE_TOUCH)
         long read = sc(17, window_fd, OLD_ADDR, 1, 0, 0, 0);
         if (read == 1)
             touches++;
@@ -114,8 +135,8 @@ static void toucher(void *unused) {
         sc(24, 0, 0, 0, 0, 0, 0);
 }
 
-static void *shared_map(long fd, long address) {
-    long map = sc(9, address, PAGE, PROT_RW, MAP_SHARED_FIXED_NOREPLACE, fd, 0);
+static void *shared_map(long fd, long address, long prot) {
+    long map = sc(9, address, PAGE, prot, MAP_SHARED_FIXED_NOREPLACE, fd, 0);
     if (map != address)
         quit(99);
     return (void *)map;
@@ -127,10 +148,14 @@ void start_c(void) {
     if (fd < 0 || sc(77, fd, PAGE, 0, 0, 0, 0) != 0)
         quit(99);
     window_fd = fd;
+    sink_fd = sc(257, AT_FDCWD, (long)"window-sink", O_RDWR | O_CREAT | O_TRUNC, 0600, 0,
+                 0);
+    if (sink_fd < 0)
+        quit(99);
     // Keep the file source live independently of the raced reservation. This
     // isolates descriptor publication ordering from #3838's separate source-
     // retention fix while still driving the same Map/unmap interleaving.
-    volatile unsigned char *anchor = shared_map(fd, ANCHOR_ADDR);
+    volatile unsigned char *anchor = shared_map(fd, ANCHOR_ADDR, PROT_RW);
     anchor[0] = 1;
     unsigned long action[4] = {(unsigned long)on_segv,
                                0x04000004UL /* SA_RESTORER | SA_SIGINFO */,
@@ -147,14 +172,14 @@ void start_c(void) {
         quit(99);
 
     for (long round = 0; round < ROUNDS; round++) {
-        shared_map(fd, OLD_ADDR);
+        shared_map(fd, OLD_ADDR, ROUND_PROT);
         posted = round;
         while (touching < round)
             sc(24, 0, 0, 0, 0, 0, 0);
         for (long spin = 0; spin < (round & 31); spin++)
             __asm__ volatile("pause" ::: "memory");
 #ifdef SIBLING_MPROTECT
-        if (sc(10, OLD_ADDR, PAGE, PROT_READ, 0, 0, 0) != 0)
+        if (sc(10, OLD_ADDR, PAGE, SIBLING_PROT, 0, 0, 0) != 0)
             quit(98);
         while (finished < round)
             sc(24, 0, 0, 0, 0, 0, 0);
