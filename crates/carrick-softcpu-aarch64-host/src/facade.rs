@@ -2621,6 +2621,38 @@ where
                         });
                     }
                     HvcImmediateKind::CurrentElFault => {
+                        let x0 = self.read_gpr(0).unwrap_or(0);
+                        if x0 == carrick_el1_abi::PANIC_SENTINEL {
+                            let source_line = self.read_gpr(1).unwrap_or(0);
+                            let registers = carrick_el1_abi::ArmEntryFatalRegisters {
+                                reason: self.read_gpr(2).ok(),
+                                source_location: self.read_gpr(3).ok(),
+                                pc: Some(self.cpu.pc.0),
+                                lr: self.read_gpr(30).ok(),
+                                fp: self.read_gpr(29).ok(),
+                                sp_el0: Some(self.cpu.sp_el0.0),
+                                sp_el1: Some(self.cpu.sp_el1.0),
+                                esr_el1: Some(self.cpu.el1.esr.0),
+                                far_el1: Some(self.cpu.el1.far.0),
+                                elr_el1: Some(self.cpu.el1.elr.0),
+                                spsr_el1: Some(self.cpu.el1.spsr.0),
+                            };
+                            let report = if carrick_el1_abi::is_entry_binding_fatal(x0, source_line)
+                            {
+                                carrick_el1_abi::ArmEl1FatalReport::EntryUnavailable(&registers)
+                            } else {
+                                carrick_el1_abi::ArmEl1FatalReport::Panic {
+                                    sentinel: x0,
+                                    elr_el1: self.cpu.el1.elr.0,
+                                    source_line,
+                                    source_column: self.read_gpr(2).unwrap_or(0),
+                                    publication_detail: self.read_gpr(3).unwrap_or(0),
+                                }
+                            };
+                            return Err(TrapError::Hypervisor(format!(
+                                "soft A64 EL1 fatal: {report}"
+                            )));
+                        }
                         return Err(TrapError::UnexpectedException {
                             syndrome: self.cpu.el1.esr.0,
                             virtual_address: self.cpu.el1.far.0,
@@ -4825,6 +4857,52 @@ where
             "the soft carrier does not serve lazy owner file grants".to_owned(),
         ))
     }
+
+    fn task_continuation(
+        &self,
+        vcpu: &Self::Vcpu,
+    ) -> Result<Option<carrick_hal::threaded::Aarch64SyscallContinuationV1>, TrapError> {
+        let Some(mailbox) = vcpu.mailbox.as_ref() else {
+            return Ok(None);
+        };
+        mailbox.export_task_continuation().map_err(|error| {
+            TrapError::Hypervisor(format!("export syscall continuation: {error:?}"))
+        })
+    }
+
+    fn take_task_continuation_for_executor_switch(
+        &mut self,
+        vcpu: &mut Self::Vcpu,
+    ) -> Result<Option<carrick_hal::threaded::Aarch64SyscallContinuationV1>, TrapError> {
+        let Some(mailbox) = vcpu.mailbox.as_mut() else {
+            return Ok(None);
+        };
+        mailbox
+            .take_task_continuation_for_executor_switch()
+            .map_err(|error| {
+                TrapError::Hypervisor(format!("detach syscall continuation: {error:?}"))
+            })
+    }
+
+    fn install_task_continuation_for_executor_switch(
+        &mut self,
+        vcpu: &mut Self::Vcpu,
+        continuation: Option<carrick_hal::threaded::Aarch64SyscallContinuationV1>,
+    ) -> Result<(), TrapError> {
+        if let Some(continuation) = continuation {
+            let mailbox = vcpu.mailbox.as_mut().ok_or_else(|| {
+                TrapError::Hypervisor(
+                    "attach syscall continuation: soft vCPU has no syscall mailbox".to_owned(),
+                )
+            })?;
+            mailbox
+                .import_task_continuation(continuation)
+                .map_err(|error| {
+                    TrapError::Hypervisor(format!("attach syscall continuation: {error:?}"))
+                })?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -5538,5 +5616,80 @@ mod tests {
                 final_snap.frames
             );
         }
+    }
+
+    /// `SoftAarch64Vmm`'s `Aarch64Vmm` continuation hooks must export, detach,
+    /// and reattach a real `MailboxSlot` continuation across executor switches,
+    /// and refuse attaching a continuation to a vCPU with no syscall mailbox.
+    #[test]
+    fn soft_vmm_exports_detaches_and_reattaches_mailbox_task_continuation() {
+        let (mut vmm, _dispatcher, _kernel, _mm) = make_test_vmm();
+        // SAFETY: `Aarch64SyscallMailbox` is `#[repr(C)]` plain integer/atomic ABI storage.
+        let mut storage: Box<carrick_aarch64::mailbox::Aarch64SyscallMailbox> =
+            Box::new(unsafe { core::mem::zeroed() });
+        let ptr = core::ptr::NonNull::from(storage.as_mut());
+        // SAFETY: `storage` outlives `vcpu` and is exclusively owned by this test.
+        let mailbox = unsafe { MailboxSlot::new(ptr, 1) };
+        let mut vcpu = SoftAarch64Vcpu::new_seated(
+            boot_cpu(0, vmm.boot_count),
+            DummyExecutor,
+            Arc::clone(&vmm.stage2),
+            Arc::clone(&vmm.seat),
+            None,
+            Some(mailbox),
+            vmm.boot_count,
+        );
+        assert_eq!(vmm.task_continuation(&vcpu).expect("empty export"), None);
+        let continuation = carrick_hal::threaded::Aarch64SyscallContinuationV1 {
+            sequence: 7,
+            state: carrick_aarch64::mailbox::MailboxState::RequestReady.raw(),
+            trap_kind: 1,
+            response_action: 0,
+            flags: 0,
+            native_nr: 98,
+            args: [0x1000, 0x80, 1, 0, 0, 0],
+            x8: 98,
+            resume_pc: 0x0040_1234,
+            spsr: 0x2000_0000,
+            fp: 0x0000_ffff_e000_1000,
+            lr: 0x0040_1200,
+            sp: 0x0000_ffff_e000_0f80,
+            esr: 0x5600_0000,
+            return_value: 0,
+            resume_x16: 0x1600_0000_0000_0016,
+            resume_x17: 0x1700_0000_0000_0017,
+        };
+        vmm.install_task_continuation_for_executor_switch(&mut vcpu, Some(continuation))
+            .expect("attach continuation");
+        assert_eq!(
+            vmm.task_continuation(&vcpu).expect("export attached"),
+            Some(continuation)
+        );
+        let detached = vmm
+            .take_task_continuation_for_executor_switch(&mut vcpu)
+            .expect("detach continuation");
+        assert_eq!(detached, Some(continuation));
+        assert_eq!(
+            vmm.task_continuation(&vcpu).expect("empty after detach"),
+            None
+        );
+
+        // Negative witness: attaching a continuation to a vCPU without a mailbox fails loud.
+        let mut no_mailbox_vcpu = SoftAarch64Vcpu::new_seated(
+            boot_cpu(0, vmm.boot_count),
+            DummyExecutor,
+            Arc::clone(&vmm.stage2),
+            Arc::clone(&vmm.seat),
+            None,
+            None,
+            vmm.boot_count,
+        );
+        let err = vmm
+            .install_task_continuation_for_executor_switch(&mut no_mailbox_vcpu, Some(continuation))
+            .expect_err("attach without mailbox must fail");
+        assert!(
+            err.to_string().contains("no syscall mailbox"),
+            "unexpected error: {err}"
+        );
     }
 }
