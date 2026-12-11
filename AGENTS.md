@@ -187,17 +187,24 @@ never copy them. Deliberate load needs `CARRICK_ALLOW_LOAD=1`; bound every
   minutes counts only once a second vendor confirms. Designs carry an
   existing-mechanism inventory.
 - **Only P0s block:** a wrong guest-visible result, crash or hang, data loss,
-  security hole, broken invariant, or no witness for the PR's own claim. P1s
-  and P2s become linked `follow-up` issues; a P1 blocks only on evidence.
-- **Weakening a gate to pass is a P0** (owner, 2026-12-11): shrinking or
-  `cfg`-skipping a test, loosening a check or invariant, raising a budget,
-  or renaming to dodge a debt count. Change the code, not the gate; a
-  deliberate budget change is recorded in its contract with the reason.
-  Reviewers diff every test, contract and ceiling the PR touches.
+  security hole, broken invariant, a weakened gate, or no witness for the
+  PR's own claim. P1s and P2s become linked `follow-up` issues; a P1
+  blocks only on evidence.
+- **Weakening a gate to pass is a P0** (owner, 2026-12-11): a diff that
+  makes a gate pass without making the behaviour pass. Examples: shrinking a
+  test, skipping it on a lane where the behaviour exists, loosening a check
+  or invariant, raising a budget or capacity until a witness stops covering
+  its case, a new `known_gaps`/allowlist/exclusion entry, or renaming to stay
+  under a debt count. Not weakening: deleting a test with the code it
+  covers, replacing it with a strictly stronger one, or a ceiling rise
+  recorded with its reason and retiring issue. Authors list every gate the
+  PR touches in its body; reviewers diff each one.
 - **Mechanism fixes start from a written design.** A fix to an ordering,
-  lifecycle or ownership mechanism puts its state machine (states,
-  transitions, one owner per transition) in the PR body before code.
-  Two failed review rounds on one mechanism mean a redesign, not a patch.
+  lifecycle or ownership mechanism writes its state machine (states,
+  transitions, one owner each) and the existing-mechanism inventory in the
+  issue or PR body before the fix commit (a red witness may come first).
+  Two consecutive review rounds with a P0 in the same mechanism mean a
+  redesign, which is reviewed afresh.
 - **Follow-ups are bounded.** A review nit idle 14 days is closed with a
   note; a real defect (leak, wrong semantics, hang, pathological cost)
   becomes tracked work.
