@@ -1828,22 +1828,27 @@ fn mounted_static_x86_shared_anonymous_objects_go_with_their_last_mapping() {
 }
 
 /// #3176: address-space retirement releases a child-created shared window
-/// through the production lifecycle owner. 3,000 sequential children exceed
-/// the carrier's 2,048-slot budget if one slot leaks per child. Every child
-/// creates its own object; alternating children explicitly
-/// unmap it before exit. No later request from that child can flush placement
-/// bookkeeping. The root's two mappings remain live and every child window is
-/// reclaimed.
+/// through the production lifecycle owner. KVM runs 3,000 sequential children
+/// (exceeding the carrier's 2,048-slot budget if one slot leaks per child);
+/// soft x86 runs 64 (exceeding its ~40-48 window-slot ceiling while staying
+/// inside the 120 s budget; #3894 tracks restoring 3,000 once soft x86 fork
+/// cost is fixed). Every child creates, faults, writes and reads back its own
+/// shared-anonymous object, writes to the inherited shared report page, and
+/// alternating children explicitly unmap their window before exit. No later
+/// request from that child can flush placement bookkeeping. The root's two
+/// mappings remain live and every child window is reclaimed.
 #[test]
 fn mounted_static_x86_child_created_shared_windows_retire_with_the_address_space() {
-    let Some(cycles) =
-        shared_anonymous_child_cycles(3_000, "x86-child-created-shared-anonymous-cycles-3000")
-    else {
+    // Keep KVM above its 2,048-slot budget; soft x86 runs 64 (> its ~48-slot
+    // ceiling) until #3894 fixes bare soft-x86 fork+exit cost (~66 ms/child).
+    let children = if using_soft_vcpu() { 64 } else { 3_000 };
+    let run_id = format!("x86-child-created-shared-anonymous-cycles-{children}");
+    let Some(cycles) = shared_anonymous_child_cycles(children, &run_id) else {
         return;
     };
     assert_eq!(
         (cycles.live_windows, cycles.reclaimed_windows),
-        (2, 3_000),
+        (2, children),
         "every child-created window retires with its address space: {cycles:?}"
     );
     assert!(
@@ -1859,12 +1864,12 @@ fn mounted_static_x86_child_created_shared_windows_retire_with_the_address_space
 /// the unmap; the carrier must never revoke the slot under the in-flight
 /// operation. The production race runs 3,000 schedules with varying skew.
 #[test]
-fn mounted_static_x86_shared_window_fault_survives_sibling_unmap_remap() {
+fn mounted_static_x86_shared_anonymous_window_fault_survives_sibling_unmap_remap() {
     let Some(cycles) = window_cycles(
         "x86_shared_window_fault_unmap_race.c",
         &["-DROUNDS=3000".into()],
         b"R\n",
-        "x86-shared-window-fault-unmap-race-3000",
+        "x86-shared-anonymous-window-fault-unmap-race-3000",
     ) else {
         return;
     };
