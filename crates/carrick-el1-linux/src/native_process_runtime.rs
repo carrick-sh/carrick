@@ -15000,12 +15000,17 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
     fn sleeps_in_ring(&self) -> bool {
         // A host-loaded run root keeps its host continuation (which also
-        // honours a controlled ClockDomain). Once its record is native-owned
-        // (e.g. after `register_root` on thread birth) or for any non-root
-        // member, no host syscall continuation exists, so its sleep is served
-        // here or not at all.
+        // honours a controlled ClockDomain): while its record is still
+        // unpublished (`Claim::Free`), `AdmissionHome` discards it on
+        // `Forward` and the host serves the sleep. Once the record is
+        // native-owned and running in-zone (`Claim::OnCpu`), `AdmissionHome`
+        // cannot discard it and `arm_native_entry` would trap `Forward` into
+        // `ServiceOperation::Crossing`, so its sleep must be served in ring —
+        // just like any non-root member.
+        let rec = self.source.zone.record(self.record.id);
         self.runtime.graph.lock().root_key != self.key
-            || self.source.zone.record(self.record.id).is_native_owned()
+            || (rec.is_native_owned()
+                && matches!(rec.claim(), carrick_sched_core::Claim::OnCpu { .. }))
     }
     fn clock_sleep(
         &mut self,
