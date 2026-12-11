@@ -22,7 +22,6 @@ use carrick_mmu_core::x86::owner_mmu::X86Mmu;
 /// Proof that a grant settlement crossing holds its MM's editor: the
 /// crossing CPU's worker is the editor's active holder
 /// (`crossing_custody`). An applied grant publishes only with it (#3153).
-#[derive(Clone, Copy)]
 struct EditorHeldCrossing(());
 
 fn decode_fork_custody(bytes: &[u8]) -> Option<carrick_el1_abi::PortalForkCustody> {
