@@ -4539,6 +4539,173 @@ fn host_owned_on_cpu_sibling_nanosleep_sleeps_in_ring_and_resumes_across_rehome(
     );
 }
 
+/// A freshly host-loaded sibling thread of the root process enters EL1 on an
+/// unpublished `Claim::Free` record before any preemption switches it in.
+/// Its `nanosleep(101)` must still sleep in ring rather than forwarding to the
+/// host, while a sole-member `Claim::Free` root keeps its host continuation.
+#[test]
+fn host_owned_claim_free_sibling_nanosleep_sleeps_in_ring() {
+    use carrick_personality_linux::dispatch::CompletionRoute;
+
+    let fixture: &'static Fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let mut native = ThreadCtx::ZERO;
+    native.pc = 0x40_0004;
+    let parked = Aarch64ParkedContext::from_parts(native, fixture.address);
+    let words: &'static _ = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+    let reg: &'static NativeProcessRegistry<
+        'static,
+        carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+        Aarch64ParkedContext,
+    > = Box::leak(Box::new(NativeProcessRegistry::new()));
+    let runtime = Arc::new(
+        NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+            source,
+            &fixture.task,
+            fixture.page,
+            fixture.control,
+            fixture.address,
+            fixture.address,
+            parked,
+        )
+        .unwrap(),
+    );
+    reg.register_root(runtime.clone(), source, &fixture.task, fixture.address)
+        .unwrap();
+
+    // Register a host-born sibling thread of the root process on an
+    // unpublished `Claim::Free` record (just like a sibling entering EL1
+    // right after a host exit).
+    fixture.zone.clear_current(fixture.slot);
+    let sibling_control: &'static ThreadControlSlot = Box::leak(Box::new(ThreadControlSlot::new()));
+    sibling_control
+        .reset_for_host_birth(carrick_el1_abi::BlockedMask(0))
+        .unwrap();
+    assert!(sibling_control.publish_visible_tid(43));
+    sibling_control.publish_host_birth_identity(
+        carrick_core::terminal::ThreadBirthIdentity::from_parts(
+            carrick_el1_abi::EntryTaskKey::from_raw(43),
+            carrick_core_abi::entry::BirthSerial::of_task(
+                carrick_sched_core::process::TaskSerial::from_raw_u64(13).unwrap(),
+            ),
+            carrick_el1_abi::EntryThreadGeneration::from_raw(103),
+        )
+        .unwrap(),
+    );
+    let host_slot = fixture.page.reserve_host_birth().unwrap();
+    carrick_el1_abi::Lifecycle::thread_born(fixture.page).unwrap();
+    assert!(
+        fixture
+            .page
+            .publish_host_birth(host_slot, sibling_control.host_birth_identity().unwrap())
+    );
+    run_as(fixture, 43, 13, 103, sibling_control);
+    let sibling_record = fixture
+        .zone
+        .current_or_new(
+            fixture.slot,
+            ThreadIdentity {
+                tid: 43,
+                serial: 103,
+                mm: 1,
+                file_table: 5,
+                generation: 13,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: fixture.page as *const _ as u64,
+                control_slot: sibling_control as *const _ as u64,
+            },
+        )
+        .unwrap();
+    sibling_control.bind_zone_record(fixture.zone.record_ref(sibling_record));
+    // SAFETY: unpublished fixture record owned exclusively by this test.
+    unsafe {
+        *fixture.zone.record(sibling_record).ctx_mut() = parked;
+    }
+    reg.register_thread(
+        source,
+        &fixture.task,
+        fixture.address,
+        fixture.page,
+        sibling_control,
+    )
+    .unwrap();
+    assert!(matches!(
+        fixture.zone.record(sibling_record).claim(),
+        carrick_sched_core::Claim::Free
+    ));
+
+    let crossing: &'static _ = Box::leak(Box::new(TestStockCrossing::new(&[0x20000, 0x21000])));
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        crossing,
+    )
+    .with_words(words);
+    let counters = Box::new(carrick_el1_abi::Counters::new());
+    let cache = Box::new(carrick_el1_abi::InotifyNameCache::new());
+    fixture.zone.cpu_bind_record(
+        fixture.slot,
+        fixture.zone.record_ref(sibling_record),
+        carrick_sched_core::CounterTick::new(1_000),
+    );
+    let req = carrick_test_support::GuestUserBuffer::from_values(&[0_u64, 20_000]);
+    let mut entry = runtime
+        .enter_registered(
+            reg,
+            source,
+            &fixture.task,
+            fixture.address,
+            &parked,
+            &mut service,
+        )
+        .unwrap();
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x15 << 26,
+        slot: fixture.slot.index() as u64,
+        elr: 0x40_0004,
+        ..Default::default()
+    };
+    frame.x[8] = carrick_abi::syscall::nr::NANOSLEEP.raw();
+    frame.x[0] = req.va().raw();
+    frame.x[1] = 0;
+    let route = super::dispatch::dispatch_syscall_with_native(
+        &mut frame,
+        &counters,
+        core::slice::from_ref(&fixture.task),
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        None::<crate::dispatch::Zone<'_, crate::sched::FakeCpu, crate::sched::HardwareUserWord>>,
+        None,
+        Some(fixture),
+        Some(&mut *entry),
+        Some(source),
+        None,
+        |_| core::ptr::null_mut(),
+    );
+    assert_eq!(
+        route,
+        CompletionRoute::Suspended,
+        "Claim::Free sibling nanosleep(101) must sleep in ring instead of forwarding, got {route:?}"
+    );
+    assert!(
+        matches!(
+            fixture.zone.record(sibling_record).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ),
+        "Claim::Free sibling nanosleep must park the sibling record in-zone"
+    );
+}
+
 #[test]
 fn plain_fork_owns_an_independent_fd_table() {
     let fixture = Fixture::new(0x10000, asid(1));
