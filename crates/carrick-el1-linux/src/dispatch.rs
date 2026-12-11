@@ -1113,24 +1113,6 @@ pub(super) fn final_user_return(
     action
 }
 
-/// A host-served run root (`NativeThreadGroupOwner::Root`) retains its host
-/// executor and continuation for any forwarded syscall that the native owner
-/// did not stage as an in-ring service (`Exec`, `HostFile`, `Entropy`,
-/// `CarrierWork`), such as `clock_nanosleep` (`sleeps_in_ring() == false`) or
-/// shared `FUTEX_WAIT`. Capturing it as `ServiceOperation::Crossing` would
-/// refuse it with `ENOSYS` instead of delivering it to the root's host
-/// continuation; a fork child has no host task and never takes this route.
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
-pub(super) fn root_crossing_uses_host_route(
-    operation: Option<carrick_core_abi::service::ServiceOperation>,
-    owner: super::native_process_runtime::NativeThreadGroupOwner,
-) -> bool {
-    matches!(
-        operation,
-        Some(carrick_core_abi::service::ServiceOperation::Crossing { .. })
-    ) && owner == super::native_process_runtime::NativeThreadGroupOwner::Root
-}
-
 /// Capture only after the final descriptor drain has selected its boundary.
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub fn capture_native_service_exit(
@@ -2620,9 +2602,6 @@ fn arm_native_service_exit(
         NativeServiceDecision::Begin(begin) => begin,
     };
     let operation = begin.operation;
-    if root_crossing_uses_host_route(operation, arm_thread_group_owner(zone, task, page)) {
-        return None;
-    }
     // This CPU still exclusively owns its portal slot. Bind its selection
     // before park, so even a delayed first intake cannot steal a successor.
     let fault_sequence =
@@ -10041,32 +10020,6 @@ mod tests {
                 &counters,
             ),
             NativeUnstagedExit::Operation(ServiceOperation::Exception(_))
-        ));
-
-        // At the entry capture boundary (`arm_native_service_exit`), a run root's
-        // unstaged `Crossing` returns to its host continuation, whereas a fork
-        // child or non-crossing service stays on the native service path.
-        let crossing = Some(ServiceOperation::Crossing {
-            ordinal: NativeOrdinal::new(115),
-        });
-        assert!(root_crossing_uses_host_route(
-            crossing,
-            NativeThreadGroupOwner::Root
-        ));
-        assert!(!root_crossing_uses_host_route(
-            crossing,
-            NativeThreadGroupOwner::ForkChild
-        ));
-        assert!(!root_crossing_uses_host_route(
-            crossing,
-            NativeThreadGroupOwner::Unowned
-        ));
-        assert!(!root_crossing_uses_host_route(
-            Some(ServiceOperation::CarrierWork {
-                entry: carrick_sched_core::object_wait::OwnerEntry::Syscall,
-                demand: carrick_core_abi::service::CarrierDemand::ThreadStock,
-            }),
-            NativeThreadGroupOwner::Root
         ));
     }
 
