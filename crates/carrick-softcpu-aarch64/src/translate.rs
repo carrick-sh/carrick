@@ -701,7 +701,7 @@ pub mod encode {
     pub(super) const fn sub_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
         0xd100_0000 | (imm12 << 10) | (rn << 5) | rd
     }
-    /// ADD Xd, Xn, Rm, <option> #amount (extended register, C6.2.3).
+    /// `ADD Xd, Xn, Rm, <option> #amount` (extended register, C6.2.3).
     pub(super) const fn add_ext(rd: u32, rn: u32, rm: u32, option: u32, amount: u32) -> u32 {
         0x8b20_0000 | (rm << 16) | (option << 13) | (amount << 10) | (rn << 5) | rd
     }
