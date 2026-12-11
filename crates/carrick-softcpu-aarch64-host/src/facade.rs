@@ -69,6 +69,106 @@ use carrick_softcpu_aarch64::state::{
     CounterSource, CpuState, ProgramCounter, Pstate, RegisterValue, SavedPstate, Sctlr,
     StackPointer, SystemValue, VirtualAddress,
 };
+
+/// Atomic last-seen soft vCPU snapshot for read-only stall diagnostics
+/// (`soft_stall_census`), updated on quantum boundaries inside `run_seated`.
+struct LastVcpuCensus {
+    samples: AtomicU64,
+    resched_pends: AtomicU64,
+    pc: AtomicU64,
+    pstate: AtomicU64,
+    elr: AtomicU64,
+    spsr: AtomicU64,
+    esr: AtomicU64,
+    far: AtomicU64,
+    ttbr0: AtomicU64,
+    sp_el0: AtomicU64,
+    sp_el1: AtomicU64,
+    x0: AtomicU64,
+    x1: AtomicU64,
+    x8: AtomicU64,
+    cntv_ctl: AtomicU64,
+    cntv_cval: AtomicU64,
+    cntvct: AtomicU64,
+    gic_bits: AtomicU64,
+    recent_pcs: [AtomicU64; 8],
+    insn_base: AtomicU64,
+    insn_words: [AtomicU32; 12],
+}
+
+static LAST_VCPU_CENSUS: LastVcpuCensus = LastVcpuCensus {
+    samples: AtomicU64::new(0),
+    resched_pends: AtomicU64::new(0),
+    pc: AtomicU64::new(0),
+    pstate: AtomicU64::new(0),
+    elr: AtomicU64::new(0),
+    spsr: AtomicU64::new(0),
+    esr: AtomicU64::new(0),
+    far: AtomicU64::new(0),
+    ttbr0: AtomicU64::new(0),
+    sp_el0: AtomicU64::new(0),
+    sp_el1: AtomicU64::new(0),
+    x0: AtomicU64::new(0),
+    x1: AtomicU64::new(0),
+    x8: AtomicU64::new(0),
+    cntv_ctl: AtomicU64::new(0),
+    cntv_cval: AtomicU64::new(0),
+    cntvct: AtomicU64::new(0),
+    gic_bits: AtomicU64::new(0),
+    recent_pcs: [const { AtomicU64::new(0) }; 8],
+    insn_base: AtomicU64::new(0),
+    insn_words: [const { AtomicU32::new(0) }; 12],
+};
+
+/// Format the last soft vCPU quantum snapshot for `soft_stall_census`.
+pub(crate) fn snapshot_last_vcpu_census() -> String {
+    use std::fmt::Write as _;
+    let samples = LAST_VCPU_CENSUS.samples.load(Ordering::Relaxed);
+    if samples == 0 {
+        return String::new();
+    }
+    let pcs: Vec<String> = LAST_VCPU_CENSUS
+        .recent_pcs
+        .iter()
+        .map(|p| format!("{:#x}", p.load(Ordering::Relaxed)))
+        .collect();
+    let words: Vec<String> = LAST_VCPU_CENSUS
+        .insn_words
+        .iter()
+        .map(|w| format!("{:08x}", w.load(Ordering::Relaxed)))
+        .collect();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "vcpu: samples {} resched_pends {} pc {:#x} pstate {:#x} elr {:#x} spsr {:#x} esr {:#x} far {:#x} ttbr0 {:#x} sp_el0 {:#x} sp_el1 {:#x} x0 {:#x} x1 {:#x} x8 {:#x}",
+        samples,
+        LAST_VCPU_CENSUS.resched_pends.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.pc.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.pstate.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.elr.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.spsr.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.esr.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.far.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.ttbr0.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.sp_el0.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.sp_el1.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.x0.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.x1.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.x8.load(Ordering::Relaxed),
+    );
+    let _ = writeln!(
+        out,
+        "vcpu timer/gic: cntv_ctl {:#x} cntv_cval {} cntvct {} gic_bits {:#x} recent_pcs [{}] insns@{:#x}: [{}]",
+        LAST_VCPU_CENSUS.cntv_ctl.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.cntv_cval.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.cntvct.load(Ordering::Relaxed),
+        LAST_VCPU_CENSUS.gic_bits.load(Ordering::Relaxed),
+        pcs.join(", "),
+        LAST_VCPU_CENSUS.insn_base.load(Ordering::Relaxed),
+        words.join(" "),
+    );
+    out
+}
 use carrick_softcpu_aarch64::translate::BlockLimits;
 use carrick_softcpu_aarch64::{Gpr, Hint, OperandRegister};
 use carrick_softmmu::arbiter::{HandoffSeat, SeatArbiter};
@@ -2399,6 +2499,83 @@ where
         )
     }
 
+    /// Record a read-only diagnostic snapshot of this vCPU's current state and
+    /// surrounding guest instruction words for `soft_stall_census`.
+    fn record_vcpu_census(&self, stage2: &mut impl SoftGuestMemory) {
+        let gpr = |idx: u8| {
+            Gpr::new(idx)
+                .map(|r| self.cpu.read_operand(OperandRegister::Gpr(r)).0)
+                .unwrap_or(0)
+        };
+        LAST_VCPU_CENSUS.pc.store(self.cpu.pc.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .pstate
+            .store(self.cpu.pstate.save().0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .elr
+            .store(self.cpu.el1.elr.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .spsr
+            .store(self.cpu.el1.spsr.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .esr
+            .store(self.cpu.el1.esr.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .far
+            .store(self.cpu.el1.far.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .ttbr0
+            .store(self.cpu.named.ttbr0.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .sp_el0
+            .store(self.cpu.sp_el0.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .sp_el1
+            .store(self.cpu.sp_el1.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS.x0.store(gpr(0), Ordering::Relaxed);
+        LAST_VCPU_CENSUS.x1.store(gpr(1), Ordering::Relaxed);
+        LAST_VCPU_CENSUS.x8.store(gpr(8), Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .cntv_ctl
+            .store(self.cpu.named.cntvctl.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .cntv_cval
+            .store(self.cpu.named.cntvcval.0, Ordering::Relaxed);
+        LAST_VCPU_CENSUS
+            .cntvct
+            .store(self.cpu.named.cntvct.0, Ordering::Relaxed);
+        let gic_bits = u64::from(self.cpu.gic.is_latched(carrick_el1_abi::GIC_RESCHED_INTID))
+            | (u64::from(self.cpu.gic.is_latched(carrick_el1_abi::GIC_KICK_INTID)) << 1)
+            | (u64::from(self.cpu.gic.is_active(carrick_el1_abi::GIC_RESCHED_INTID)) << 2)
+            | (u64::from(self.cpu.gic.is_active(carrick_el1_abi::GIC_KICK_INTID)) << 3)
+            | (u64::from(self.cpu.gic.is_active(carrick_el1_abi::GIC_VTIMER_INTID)) << 4)
+            | (u64::from(self.cpu.irq_pending()) << 5)
+            | (u64::from(self.cpu.virtual_timer_asserted()) << 6);
+        LAST_VCPU_CENSUS.gic_bits.store(gic_bits, Ordering::Relaxed);
+        let base = (self.cpu.pc.0 & !3).saturating_sub(16);
+        LAST_VCPU_CENSUS.insn_base.store(base, Ordering::Relaxed);
+        for (idx, slot) in LAST_VCPU_CENSUS.insn_words.iter().enumerate() {
+            let va = base.wrapping_add((idx as u64) * 4);
+            let word = carrick_softcpu_aarch64::mmu::translate(
+                &self.cpu,
+                stage2,
+                va,
+                carrick_mmu_core::stage1::LeafAccess::Execute,
+                carrick_softcpu_aarch64::mmu::AccessClass::Ordinary,
+            )
+            .ok()
+            .and_then(|pa| {
+                let mut buf = [0u8; 4];
+                stage2
+                    .read(VirtualAddress(pa), &mut buf)
+                    .ok()
+                    .map(|()| u32::from_le_bytes(buf))
+            })
+            .unwrap_or(0);
+            slot.store(word, Ordering::Relaxed);
+        }
+    }
+
     /// One `run` on this seat's stage-2 borrow: [`Aarch64Vcpu::run`] clears
     /// the exclusive monitor after it returns.
     fn run_seated(&mut self) -> Result<Aarch64Exit, TrapError> {
@@ -2416,6 +2593,9 @@ where
         ) && (zone.take_resched(slot)
             || (zone.slot(slot).queued() != 0 && zone.slot(slot).timer_cval() == 0))
         {
+            LAST_VCPU_CENSUS
+                .resched_pends
+                .fetch_add(1, Ordering::Relaxed);
             self.cpu
                 .gic
                 .set_pending(carrick_el1_abi::GIC_RESCHED_INTID, true);
@@ -2460,6 +2640,12 @@ where
             self.deliver_sgis(&stage2_owner);
             match report.stop {
                 Stop::Budget => {
+                    let sample = LAST_VCPU_CENSUS.samples.fetch_add(1, Ordering::Relaxed);
+                    LAST_VCPU_CENSUS.recent_pcs[(sample as usize) & 7]
+                        .store(self.cpu.pc.0, Ordering::Relaxed);
+                    if sample & 63 == 0 {
+                        self.record_vcpu_census(&mut *stage2);
+                    }
                     quanta += 1;
                     spent = 0;
                 }
@@ -2538,6 +2724,12 @@ where
                         return Ok(Aarch64Exit::MaintenanceDone);
                     }
                     HvcImmediateKind::Kick => {
+                        let sample = LAST_VCPU_CENSUS.samples.fetch_add(1, Ordering::Relaxed);
+                        LAST_VCPU_CENSUS.recent_pcs[(sample as usize) & 7]
+                            .store(self.cpu.pc.0, Ordering::Relaxed);
+                        if sample & 63 == 0 {
+                            self.record_vcpu_census(&mut *stage2);
+                        }
                         self.take_el0_kick_boundary()?;
                         return Ok(Aarch64Exit::Kicked);
                     }
