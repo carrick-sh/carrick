@@ -589,10 +589,12 @@ impl SoftZone {
         Ok(result)
     }
 
-    /// Settle slot 0 after an idle wait ([`Self::run_idle`]): no thread may
-    /// stay switched in and no address space installed, since the idle
-    /// entry ran on the maintenance root.
-    pub fn settle_idle_exit(&self) -> Result<(), String> {
+    /// Settle slot 0 after an idle wait ([`Self::run_idle`]): returns `Ok(None)`
+    /// when the slot stayed idle with no space installed, or `Ok(Some(switched))`
+    /// when EL1 switched a runnable thread onto the idle slot and that thread
+    /// exited to the host (the caller hands it back via shared
+    /// `zone::handback_switched_current` for adoption).
+    pub fn settle_idle_exit(&self) -> Result<Option<carrick_el1_abi::RecordId>, String> {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under its idle wait".to_owned());
         };
@@ -601,8 +603,12 @@ impl SoftZone {
             ZoneExitSettlement::Released | ZoneExitSettlement::Held { current: None, .. }
                 if installed == 0 =>
             {
-                Ok(())
+                Ok(None)
             }
+            ZoneExitSettlement::Held {
+                current: Some(switched),
+                own: None,
+            } => Ok(Some(switched)),
             other => Err(format!(
                 "the soft idle slot settled into {other:?} with space {installed:#x} installed"
             )),

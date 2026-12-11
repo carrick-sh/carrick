@@ -1300,7 +1300,13 @@ fn soft_a64_ipc_handback_route_completes_via_complete_forward_and_preserves_el0_
         .expect("capture root context");
     let mm = root.shared().mm().id();
 
-    let image = finalize_soft_root_image(loaded_program(&elf)).expect("seed root image");
+    let image = loaded_program(&elf)
+        .with_el0_trampoline()
+        .and_then(|img| img.with_el1_vectors_mailbox_only(carrick_mem::memory::El1IrqMode::Gic))
+        .and_then(AddressSpace::with_identity_page)
+        .and_then(AddressSpace::with_syscall_mailbox_arena)
+        .and_then(AddressSpace::with_hvpatch_stage1_page_tables)
+        .expect("seed mailbox-only root image");
     let mut engine = SoftAarch64Vmm::bring_up(&image, None, None).expect("soft carrier bring-up");
     engine.bind_task_snapshot_identity(mm.raw(), mm.raw());
 

@@ -93,6 +93,7 @@ pub(crate) struct SoftA64Stop {
 pub(crate) struct SoftA64IdleStop {
     next: Result<Option<RawSyscall>, TrapError>,
     service: Option<SoftNativeService>,
+    switched_current: Option<carrick_el1_abi::RecordId>,
 }
 
 /// Hands the one carrier to the seat claimed for slot 0, and takes it back
@@ -468,7 +469,7 @@ impl CarrierSeat for SoftA64Seat {
         armed: &ArmedKick<SoftA64Cpu>,
     ) -> Result<SoftA64IdleStop, TrapError> {
         self.idle_peer("an idle entry")?;
-        let next = {
+        let (next, switched_current) = {
             let SoftSeatView { engine, zone, .. } = self.view()?;
             let zone = zone.ok_or_else(|| {
                 TrapError::Hypervisor("the soft A64 idle peer has no zone".into())
@@ -476,13 +477,19 @@ impl CarrierSeat for SoftA64Seat {
             let next = zone
                 .run_idle(engine, |engine| engine.next_syscall_armed(armed))
                 .map_err(TrapError::Hypervisor)?;
-            if !matches!(next, Err(TrapError::NativeRootExit { .. })) {
-                zone.settle_idle_exit().map_err(TrapError::Hypervisor)?;
-            }
-            next
+            let switched_current = if !matches!(next, Err(TrapError::NativeRootExit { .. })) {
+                zone.settle_idle_exit().map_err(TrapError::Hypervisor)?
+            } else {
+                None
+            };
+            (next, switched_current)
         };
         let service = self.carrier()?.take_native_service()?;
-        Ok(SoftA64IdleStop { next, service })
+        Ok(SoftA64IdleStop {
+            next,
+            service,
+            switched_current,
+        })
     }
 }
 
@@ -2700,8 +2707,48 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             let _ = self.publish_native_root_exit(lane, status)?;
             return Ok(IdleStop::Unsupported);
         }
+        let switched = if let Some(current) = stopped.switched_current {
+            let exit = match &stopped.next {
+                Ok(Some(_)) => crate::vcpu_loop::zone::ZoneExit::Syscall { completed: false },
+                Ok(None) | Err(TrapError::EL0Fault { .. }) => crate::vcpu_loop::zone::ZoneExit::El0,
+                Err(error) => {
+                    return Err(Self::unserved(&format!(
+                        "the idle switched-in stop {error}"
+                    )));
+                }
+            };
+            let zone_tables = carrick_kernel::el1_zone::zone().ok_or_else(|| {
+                TrapError::Hypervisor("soft A64 idle switched exit without zone tables".into())
+            })?;
+            let slot = lane.seat().zone_slot().ok_or_else(|| {
+                TrapError::Hypervisor("soft A64 idle switched exit without zone slot".into())
+            })?;
+            let dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+            let SoftSeatView { engine, zone, .. } = lane.seat_mut().view()?;
+            crate::vcpu_loop::zone::handback_switched_current(
+                engine,
+                &dispatcher,
+                zone_tables,
+                slot,
+                current,
+                exit,
+            )
+            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+            if let Some(zone) = zone {
+                zone.vacate_task_slot();
+            }
+            true
+        } else {
+            false
+        };
         if let Some(service) = stopped.service {
-            let _ = stopped.next?;
+            if !switched {
+                let _ = stopped.next?;
+            }
             if matches!(
                 service.request().operation,
                 carrick_core_abi::service::ServiceOperation::Fault(_)
@@ -2736,6 +2783,9 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                 return Ok(IdleStop::Idle);
             }
             return Ok(IdleStop::Service(Box::new(service)));
+        }
+        if switched {
+            return Ok(IdleStop::Idle);
         }
         match stopped.next {
             // EL1 left its idle loop for the host (a service record, or

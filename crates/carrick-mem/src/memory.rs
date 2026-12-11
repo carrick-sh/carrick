@@ -2099,6 +2099,12 @@ impl AddressSpace {
         }
     }
 
+    /// Install mailbox vectors without an in-guest EL1 kernel region so every
+    /// `svc #0` traps directly through the mailbox into host dispatch.
+    pub fn with_el1_vectors_mailbox_only(self, irq: El1IrqMode) -> Result<Self, AddressSpaceError> {
+        self.with_el1_vectors_from_bytes(el1_vectors_bytes_mailbox_irq(false, false, false, irq))
+    }
+
     /// Install mailbox vectors with the opt-in carrier descriptor-ceiling
     /// fstat/close guard and the control page it reads. Separate from the
     /// universal mailbox builder because minimal and non-HVF images map no
