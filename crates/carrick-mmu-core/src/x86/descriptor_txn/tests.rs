@@ -3257,3 +3257,114 @@ fn a_stable_read_sees_a_staged_leaf_as_in_flight_and_any_other_as_settled() {
         );
     }
 }
+
+/// #3105: `plan_descriptor_txn` validates each granted table page through
+/// `LiveDescriptorWords::table_page_is_zero` (both directly and through
+/// `ObservedDescriptorWords`) without issuing 512 per-word `load()` calls,
+/// preserves `plan.words_read`, and refuses any non-zero word in a grant.
+#[test]
+fn plan_descriptor_txn_validates_granted_table_pages_via_whole_page_hook() {
+    struct WholePageWords<'a> {
+        inner: &'a Words,
+        page_checks: Cell<usize>,
+    }
+    impl LiveDescriptorWords for WholePageWords<'_> {
+        fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+            self.inner.load(pa)
+        }
+        fn compare_exchange(
+            &self,
+            pa: u64,
+            current: u64,
+            new: u64,
+        ) -> Result<bool, DescriptorRefusal> {
+            self.inner.compare_exchange(pa, current, new)
+        }
+        fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+            self.inner.store_unlinked(pa, value)
+        }
+        fn publish_barrier(&self) {
+            self.inner.publish_barrier();
+        }
+        fn invalidate_range(&self, va: u64, len: u64) {
+            self.inner.invalidate_range(va, len);
+        }
+        fn table_page_is_zero(&self, page: TablePagePa) -> Result<bool, DescriptorRefusal> {
+            self.page_checks.set(self.page_checks.get() + 1);
+            let words = self.inner.words.borrow();
+            let base = page.raw();
+            for offset in (0..PAGE).step_by(8) {
+                let &word = words
+                    .get(&(base + offset))
+                    .ok_or(DescriptorRefusal::MissingTable)?;
+                if word != 0 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    let words = Words::new();
+    let tables = [root(0x2000), root(0x3000), root(0x4000)];
+    let op = map(0x4000, 0x800000, PAGE, LeafSize::Page);
+    let txn = txn(op, &tables);
+    let whole = WholePageWords {
+        inner: &words,
+        page_checks: Cell::new(0),
+    };
+    let observe = |_event: DescriptorDiagnostic| {};
+    let observed = crate::live_descriptor_words::ObservedDescriptorWords {
+        words: &whole,
+        observe: Some(&observe),
+    };
+
+    // Direct and ObservedDescriptorWords both route through table_page_is_zero once per grant.
+    for (label, use_observed) in [("direct", false), ("observed", true)] {
+        words.reads.set(0);
+        whole.page_checks.set(0);
+        let plan = if use_observed {
+            plan_descriptor_txn(&observed, &txn, root(0x1000)).unwrap()
+        } else {
+            plan_descriptor_txn(&whole, &txn, root(0x1000)).unwrap()
+        };
+        assert_eq!(
+            whole.page_checks.get(),
+            tables.len(),
+            "{label}: expected one table_page_is_zero call per granted table page"
+        );
+        let walk_loads = words.reads.get();
+        assert!(
+            walk_loads < (PAGE / 8) as usize,
+            "{label}: granted table pages must not fall back to 512 per-word load() calls (got {walk_loads})"
+        );
+        assert_eq!(
+            plan.words_read,
+            tables.len() * (PAGE / 8) as usize + walk_loads,
+            "{label}: words_read accounting must stay unchanged"
+        );
+    }
+
+    // Any non-zero word (first, second, middle, last) in a granted table page is refused.
+    for offset in [0, 8, PAGE / 2, PAGE - 8] {
+        let dirty = 0x8000_0000_0000_0001 | (offset << 32);
+        words.store_unlinked(0x4000 + offset, dirty).unwrap();
+        for (label, use_observed) in [("direct", false), ("observed", true)] {
+            words.reads.set(0);
+            whole.page_checks.set(0);
+            let result = if use_observed {
+                plan_descriptor_txn(&observed, &txn, root(0x1000))
+            } else {
+                plan_descriptor_txn(&whole, &txn, root(0x1000))
+            };
+            assert_eq!(
+                result.unwrap_err(),
+                DescriptorRefusal::BadTableGrant,
+                "{label}: non-zero word at offset {offset:#x} must refuse grant"
+            );
+            assert_eq!(whole.page_checks.get(), tables.len());
+            assert_eq!(words.reads.get(), 0);
+        }
+        words.store_unlinked(0x4000 + offset, 0).unwrap();
+    }
+}
