@@ -7590,16 +7590,27 @@ fn mounted_static_x86_proc_modules_and_socket_errnos() {
              {who}.sock.inet_bad_type -22\n\
              {who}.sock.inet_bad_flags -22\n\
              {who}.sock.netlink_bad_type -22\n\
+             {who}.sock.inet_stream_neg -22\n\
+             {who}.sock.inet_dgram_neg -22\n\
+             {who}.sock.inet_rdm_neg -22\n\
+             {who}.sock.inet_seqpacket_neg -22\n\
+             {who}.sock.inet6_stream_neg -22\n\
              {who}.sock.inet_stream_udp -93\n\
              {who}.sock.inet_dgram_tcp -93\n\
+             {who}.sock.inet_dgram_icmpv6 -93\n\
              {who}.sock.inet_raw_zero -93\n\
              {who}.sock.inet6_stream_udp -93\n\
+             {who}.sock.inet6_dgram_icmp -93\n\
              {who}.sock.netlink_bad_proto -93\n\
              {who}.sock.netlink_stream -94\n\
              {who}.sock.netlink_seqpacket -94\n\
              {who}.sock.netlink_rdm -94\n\
              {who}.sock.inet_rdm -94\n\
              {who}.sock.inet6_rdm -94\n\
+             {who}.sock.inet_seqpacket -94\n\
+             {who}.sock.inet6_seqpacket -94\n\
+             {who}.sock.inet_seqpacket_sctp -94\n\
+             {who}.sock.inet6_seqpacket_sctp -94\n\
              {who}.sock.inet_sctp fd\n\
              {who}.sock.netlink_route fd\n\
              {who}.sock.unix -38\n",

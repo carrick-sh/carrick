@@ -6532,4 +6532,42 @@ mod tests {
             "threads must NOT be evaluated"
         );
     }
+
+    #[test]
+    fn proc_open_needs_caller_task_classifies_trailing_slash_and_subtrees() {
+        let proc_vfs = ProcVfs::new();
+        for task_relative in [
+            "/proc",
+            "/proc/",
+            "/proc/self",
+            "/proc/self/status",
+            "/proc/thread-self/status",
+            "/proc/curproc/status",
+            "/proc/this/status",
+            "/proc/1/status",
+            "/proc/42/cmdline",
+            "/proc/net/tcp",
+            "/proc/sysvipc/shm",
+            "/proc/sys/kernel/hostname",
+        ] {
+            assert!(
+                proc_vfs.open_needs_caller_task(task_relative),
+                "{task_relative} must require caller task"
+            );
+        }
+        for kernel_wide in [
+            "/proc/modules",
+            "/proc/version",
+            "/proc/filesystems",
+            "/proc/cpuinfo",
+            "/proc/stat",
+            "/proc/uptime",
+            "/proc/sys/kernel/osrelease",
+        ] {
+            assert!(
+                !proc_vfs.open_needs_caller_task(kernel_wide),
+                "{kernel_wide} must not require caller task"
+            );
+        }
+    }
 }
