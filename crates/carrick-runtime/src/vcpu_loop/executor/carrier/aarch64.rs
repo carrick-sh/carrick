@@ -44,10 +44,13 @@ pub(crate) enum ZoneWaitEnding<'a> {
     /// thread: its owner settles it, and a wake value decides nothing.
     Custody(&'a carrick_el1_abi::ZoneRecord),
     /// A finished plain wait: the value its call returns
-    /// ([`zone_wait_return`]) and how the record resumes.
+    /// ([`zone_wait_return`]), how the record resumes, and whether its saved
+    /// PC sits at `SVC` (`SavedSyscallPc::AtSyscall`, re-executing with its
+    /// original arguments rather than taking a wake return value in `x0`).
     Finished {
         value: Option<i64>,
         disposition: carrick_sched_core::object_wait::ResumeDisposition,
+        at_syscall: bool,
     },
 }
 
@@ -68,9 +71,14 @@ pub(crate) fn zone_wait_ending(
     let value = zone_wait_return(parked.handback(), parked.result()).map_err(|handback| {
         format!("zone resume of record {record:?} with handback {handback:?}")
     })?;
+    // SAFETY: `parked` is host-owned here (`zone.live(record)` authenticated
+    // its host claim) and no other executor touches its saved context.
+    let at_syscall = unsafe { parked.ctx_mut() }.saved_syscall_pc()
+        == Some(carrick_sched_core::SavedSyscallPc::AtSyscall);
     Ok(ZoneWaitEnding::Finished {
         value,
         disposition: parked.resume_disposition(),
+        at_syscall,
     })
 }
 

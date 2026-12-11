@@ -117,6 +117,8 @@ pub struct MetadataAllocatorCore {
     extents: [ExtentDescriptor; MAX_EXTENTS],
     extents_admitted_count: usize,
     active_extents_count: usize,
+    pending_return_count: usize,
+    return_requested_count: usize,
     total_capacity_bytes: usize,
     allocated_bytes: usize,
     /// The most `allocated_bytes` has been (#3231 heap gauge).
@@ -161,6 +163,8 @@ impl MetadataAllocatorCore {
             extents: [ExtentDescriptor::unused(); MAX_EXTENTS],
             extents_admitted_count: 0,
             active_extents_count: 0,
+            pending_return_count: 0,
+            return_requested_count: 0,
             total_capacity_bytes: 0,
             allocated_bytes: 0,
             high_water_bytes: 0,
@@ -538,7 +542,7 @@ impl MetadataAllocatorCore {
                 && self.extents[extent_idx].live_allocations == 0
                 && (*block).size == extent_size
             {
-                self.extents[extent_idx].state = ExtentState::PendingReturn;
+                self.set_extent_state(extent_idx, ExtentState::PendingReturn);
 
                 return (
                     Some(ExtentToReturn {
@@ -554,6 +558,28 @@ impl MetadataAllocatorCore {
             self.insert_free_block(block);
             (None, metrics)
         }
+    }
+
+    fn set_extent_state(&mut self, slot_idx: usize, next: ExtentState) {
+        let prev = self.extents[slot_idx].state;
+        if prev == next {
+            return;
+        }
+        match prev {
+            ExtentState::PendingReturn => {
+                self.pending_return_count = self.pending_return_count.saturating_sub(1);
+            }
+            ExtentState::ReturnRequested => {
+                self.return_requested_count = self.return_requested_count.saturating_sub(1);
+            }
+            _ => {}
+        }
+        match next {
+            ExtentState::PendingReturn => self.pending_return_count += 1,
+            ExtentState::ReturnRequested => self.return_requested_count += 1,
+            _ => {}
+        }
+        self.extents[slot_idx].state = next;
     }
 
     /// Prepare to deallocate a block, returning dynamic extent to return if ready.
@@ -585,7 +611,7 @@ impl MetadataAllocatorCore {
         if !self.authenticates_return(receipt) {
             return false;
         }
-        self.extents[receipt.slot_idx].state = ExtentState::Returned;
+        self.set_extent_state(receipt.slot_idx, ExtentState::Returned);
         self.active_extents_count = self.active_extents_count.saturating_sub(1);
         self.total_capacity_bytes = self.total_capacity_bytes.saturating_sub(receipt.size);
         true
@@ -596,7 +622,7 @@ impl MetadataAllocatorCore {
         if !self.authenticates_return(receipt) {
             return false;
         }
-        self.extents[receipt.slot_idx].state = ExtentState::Active;
+        self.set_extent_state(receipt.slot_idx, ExtentState::Active);
         unsafe {
             let initial_block = receipt.base_va as *mut BlockHeader;
             (*initial_block).size = receipt.size;
@@ -627,7 +653,7 @@ impl MetadataAllocatorCore {
                 && matches!(extent.kind, ExtentKind::Dynamic { .. })
             {
                 self.unlink_free_block(extent.base_va as *mut BlockHeader);
-                self.extents[slot_idx].state = ExtentState::PendingReturn;
+                self.set_extent_state(slot_idx, ExtentState::PendingReturn);
             }
         }
     }
@@ -635,6 +661,9 @@ impl MetadataAllocatorCore {
     /// Select one exact return in the fixed 128-descriptor table.
     #[cfg(any(target_os = "none", test, feature = "host-test"))]
     pub fn next_pending_return(&self) -> Option<ExtentToReturn> {
+        if self.pending_return_count == 0 {
+            return None;
+        }
         let slot_idx = self.extents.iter().position(|extent| {
             matches!(extent.kind, ExtentKind::Dynamic { .. })
                 && extent.state == ExtentState::PendingReturn
@@ -654,18 +683,13 @@ impl MetadataAllocatorCore {
     #[cfg(any(target_os = "none", test, feature = "host-test"))]
     pub fn mark_return_requested(&mut self, slot_idx: usize) {
         if slot_idx < MAX_EXTENTS && self.extents[slot_idx].state == ExtentState::PendingReturn {
-            self.extents[slot_idx].state = ExtentState::ReturnRequested;
+            self.set_extent_state(slot_idx, ExtentState::ReturnRequested);
         }
     }
 
     #[cfg(any(target_os = "none", test, feature = "host-test"))]
     pub fn has_pending_return(&self) -> bool {
-        self.extents.iter().any(|extent| {
-            matches!(
-                extent.state,
-                ExtentState::PendingReturn | ExtentState::ReturnRequested
-            )
-        })
+        self.pending_return_count != 0 || self.return_requested_count != 0
     }
 
     pub fn extent(&self, index: usize) -> Option<&ExtentDescriptor> {
@@ -1392,7 +1416,9 @@ mod tests {
             .unwrap();
         let ptr = allocator.allocate(4096, 16).unwrap();
         allocator.deallocate(ptr, 16).unwrap();
-        allocator.extents[slot].state = ExtentState::ReturnRequested;
+        allocator.mark_return_requested(slot);
+        assert!(allocator.has_pending_return());
+        assert_eq!(allocator.next_pending_return(), None);
         assert_eq!(
             allocator.admit_extent(base, bytes.len() * 16, ExtentKind::Dynamic { token: 42 }),
             Err(ExtentAdmissionError::OverlapWithExisting)
@@ -1475,5 +1501,65 @@ mod tests {
             (230 * 1024..230 * 1024 + 2 * HEADER_SIZE).contains(&largest),
             "{largest}"
         );
+    }
+
+    #[test]
+    fn pending_return_counters_track_every_dynamic_extent_transition() {
+        let mut bytes_a = vec![0u128; 4096];
+        let mut bytes_b = vec![0u128; 4096];
+        let mut allocator = MetadataAllocatorCore::new();
+        assert!(!allocator.has_pending_return());
+        assert_eq!(allocator.next_pending_return(), None);
+
+        let slot_a = allocator
+            .admit_extent(
+                bytes_a.as_mut_ptr() as u64,
+                bytes_a.len() * 16,
+                ExtentKind::Dynamic { token: 11 },
+            )
+            .unwrap();
+        let slot_b = allocator
+            .admit_extent(
+                bytes_b.as_mut_ptr() as u64,
+                bytes_b.len() * 16,
+                ExtentKind::Dynamic { token: 22 },
+            )
+            .unwrap();
+        assert!(!allocator.has_pending_return());
+        assert_eq!(allocator.next_pending_return(), None);
+
+        // Quiesced unused extents move to PendingReturn.
+        allocator.prepare_unused_extent_returns();
+        assert!(allocator.has_pending_return());
+        let first = allocator.next_pending_return().unwrap();
+        assert_eq!(first.slot_idx, slot_a);
+        allocator.mark_return_requested(slot_a);
+        assert!(allocator.has_pending_return());
+        let second = allocator.next_pending_return().unwrap();
+        assert_eq!(second.slot_idx, slot_b);
+
+        // Cancelling a ReturnRequested extent drops its count cleanly; the
+        // remaining PendingReturn extent stays visible.
+        assert!(allocator.cancel_extent_return(first));
+        assert!(allocator.has_pending_return());
+        assert_eq!(allocator.next_pending_return(), Some(second));
+
+        // Completing the second clears all pending returns.
+        assert!(allocator.complete_extent_return(second));
+        assert!(!allocator.has_pending_return());
+        assert_eq!(allocator.next_pending_return(), None);
+
+        // Allocation then deallocation on the cancelled first extent moves it
+        // back to PendingReturn, then mark + complete clears it again.
+        let ptr = allocator.allocate(4096, 16).unwrap();
+        let receipt = allocator.deallocate(ptr, 16).unwrap();
+        assert!(allocator.has_pending_return());
+        assert_eq!(allocator.next_pending_return(), Some(receipt));
+        allocator.mark_return_requested(receipt.slot_idx);
+        assert!(allocator.has_pending_return());
+        assert_eq!(allocator.next_pending_return(), None);
+        assert!(allocator.complete_extent_return(receipt));
+        assert!(!allocator.has_pending_return());
+        assert_eq!(allocator.next_pending_return(), None);
     }
 }

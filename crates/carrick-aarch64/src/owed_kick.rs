@@ -234,6 +234,39 @@ fn el0_return_state<C: Aarch64Vcpu + ?Sized>(vcpu: &C) -> Result<Reg, TrapError>
     )
 }
 
+/// Decide whether a stopped ARM vCPU entering the guest owes a reschedule SGI
+/// for `slot`: either a host placement explicitly set the one-shot owed bit
+/// (`ZoneTables::take_resched`), or runnable threads wait on `slot` with no
+/// slice timer armed and no host-work bounce already pending.
+///
+/// When `pending_host_work` is already set (for example
+/// `HostSignalEntryAction::MarkPendingHostWorkAndEnter` while an unadmitted
+/// thread awaits its next syscall/park boundary), arming `GIC_RESCHED_INTID`
+/// on the `timer_cval == 0` fallback would bounce immediately through EL1's
+/// `has_pending_host_work` `Action::Forward` exit before arming `timer_cval`
+/// or retiring any EL0 instruction, spinning forever. Both HVF and soft A64
+/// call this one predicate.
+pub fn take_slot_resched_sgi(
+    zone: &carrick_el1_abi::ZoneTables,
+    slot: carrick_el1_abi::SlotId,
+) -> bool {
+    take_slot_resched_sgi_with_host_work(zone, slot, carrick_el1_abi::peek_pending_host_work(slot))
+}
+
+/// Core decision for [`take_slot_resched_sgi`] with an explicit
+/// `pending_host_work` bit so hosted tests can exercise both states without
+/// mutating global EL1 slot tables.
+pub fn take_slot_resched_sgi_with_host_work(
+    zone: &carrick_el1_abi::ZoneTables,
+    slot: carrick_el1_abi::SlotId,
+    pending_host_work: bool,
+) -> bool {
+    if zone.take_resched(slot) {
+        return true;
+    }
+    !pending_host_work && zone.slot(slot).queued() != 0 && zone.slot(slot).timer_cval() == 0
+}
+
 #[cfg(test)]
 mod tests {
     //! Contract `kernel.vcpu.kick-el0-boundary` (VM-free binding).
@@ -901,5 +934,48 @@ mod tests {
             assert_eq!(vcpu.kick_sgis_armed, 0);
             assert_eq!(vcpu.settled, None);
         }
+    }
+
+    #[test]
+    fn take_slot_resched_sgi_consumes_owed_once_and_avoids_host_work_repend_loop() {
+        use carrick_el1_abi::{
+            EL1_ZONE_OFFSET, OwedPasses, RecordId, SlotId, ThreadIdentity, ZoneTables,
+        };
+
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        // SAFETY: `TestEl1Region` owns aligned zeroed storage for the EL1 region
+        // including `EL1_ZONE_OFFSET`.
+        let zone = unsafe {
+            &*(region
+                .as_mut_ptr()
+                .add(EL1_ZONE_OFFSET as usize)
+                .cast::<ZoneTables>())
+        };
+        let slot = SlotId::from_index(0).expect("slot 0");
+        assert!(!take_slot_resched_sgi_with_host_work(zone, slot, false));
+        assert!(!take_slot_resched_sgi_with_host_work(zone, slot, true));
+
+        // Explicit owed resched is delivered once and consumed.
+        zone.owe_resched(slot);
+        assert!(take_slot_resched_sgi_with_host_work(zone, slot, true));
+        assert!(!take_slot_resched_sgi_with_host_work(zone, slot, true));
+
+        // Queue one runnable record with timer_cval == 0: arm when no host
+        // work bounce is pending, refuse to re-pend while pending_host_work is
+        // already set, and stop arming once EL1 arms timer_cval.
+        let passes = OwedPasses::new();
+        let rec: RecordId = zone
+            .current_or_new(slot, ThreadIdentity::default())
+            .expect("record");
+        assert!(zone.requeue_preempted(slot, rec, &passes).is_queued());
+        assert_eq!(zone.slot(slot).queued(), 1);
+        assert_eq!(zone.slot(slot).timer_cval(), 0);
+        assert!(
+            !take_slot_resched_sgi_with_host_work(zone, slot, true),
+            "pending_host_work must suppress timer_cval==0 resched re-pend"
+        );
+        assert!(take_slot_resched_sgi_with_host_work(zone, slot, false));
+        zone.slot(slot).set_timer_cval(1234);
+        assert!(!take_slot_resched_sgi_with_host_work(zone, slot, false));
     }
 }
