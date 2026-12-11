@@ -1,23 +1,37 @@
 /*
- * Two live threads exercising blocking ring pipe reads across zone-wait IPC
- * custody (#3901 Runtime P0-1).
+ * Live threads exercising blocking ring pipe reads across zone-wait IPC
+ * custody (#3901 Runtime P0-1) with zero timing sleeps.
  *
- * Round 1: the born worker thread blocks in `read(pipe_a[0], ...)` (EL1 parks
- * it on the pipe's wait queue with an IPC Adapter custody token; Soft A64
- * parks the record in a zone wait and releases the sole seat). The root thread
- * sleeps 25 ms in ring (`nanosleep`) and writes "PI" to `pipe_a[1]`, waking
- * the worker through `ZoneWaitEnding::Custody` -> shared `resume_ipc_operation`.
- *
- * Round 2: the root blocks in `read(pipe_b[0], ...)` while the worker sleeps
- * 25 ms and writes "PE" to `pipe_b[1]`, exercising root IPC custody wake too.
- *
- * The worker then retires via raw `exit(0)` (CLONE_CHILD_CLEARTID); the root
- * joins on `tidword`, echoes "PIPE\n" to stdout, and exits 42.
+ * Protocol (100% deterministic on a single vCPU seat; exactly one thread is
+ * runnable at every step):
+ *   1. Root creates `pipe_a` and `pipe_b`, spawns `worker1`, and immediately
+ *      blocks in `read(pipe_b[0], root_buf, 2)`.
+ *   2. `worker1` executes a host-crossing `mmap` + `munmap` pair, settling
+ *      `root` into a host `BlockedContinuation::ZoneWait` holding `pipe_b`'s
+ *      IPC custody token and adopting `worker1` (`ExitHostAdopted`) on seat 0.
+ *   3. `worker1` spawns `worker2` and immediately blocks in
+ *      `read(pipe_a[0], worker1_buf, 2)`.
+ *   4. `worker2` executes `mmap` + `munmap` (settling `worker1` into a host
+ *      `ZoneWait` holding `pipe_a`'s IPC custody token and adopting `worker2`
+ *      on seat 0), writes "PI" to `pipe_a[1]` (queuing `worker1` on slot 0
+ *      with `holds_custody() == true`), and immediately exits via raw `exit(0)`.
+ *      Because `worker2` is host-adopted (`live == 3 > 1`), `SYS_exit` forwards
+ *      to the host, retires `worker2`, and vacates seat 0 (`mm = 0`), forcing
+ *      `probe_zone_runnable` to resume sibling `worker1` through
+ *      `ZoneWaitEnding::Custody` -> shared `zone::resume_ipc_operation`
+ *      (`ipc_custody_resumes == 1`).
+ *   5. `worker1` verifies "PI", joins `worker2`, writes "PE" to `pipe_b[1]`
+ *      (queuing `root` on slot 0 with `holds_custody() == true`), and exits
+ *      via raw `exit(0)`. Because `worker1` is host-adopted (`live == 2 > 1`),
+ *      `SYS_exit` forwards to the host, retires `worker1`, and vacates seat 0,
+ *      forcing `probe_zone_runnable` to resume `root` through
+ *      `ZoneWaitEnding::Custody` (`ipc_custody_resumes == 2`).
+ *   6. `root` verifies "PE", joins `worker1`, echoes "PIPE\n" to stdout, and
+ *      exits 42.
  *
  * Failure codes:
  *   91: pipe2 failed
  *   92: clone failed
- *   93: root write to pipe_a failed
  *   94: root read from pipe_b failed or wrong bytes
  *   95: join futex wait failed or tidword not cleared
  *   96: worker reported failure
@@ -66,6 +80,21 @@ static inline i64 sys4(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     return x0;
 }
 
+static inline i64 sys6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    register u64 x8 __asm__("x8") = nr;
+    register i64 x0 __asm__("x0") = (i64)a0;
+    register u64 x1 __asm__("x1") = a1;
+    register u64 x2 __asm__("x2") = a2;
+    register u64 x3 __asm__("x3") = a3;
+    register u64 x4 __asm__("x4") = a4;
+    register u64 x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                     : "memory");
+    return x0;
+}
+
 static __attribute__((noreturn)) void exit_group(int code) {
     sys1(94, (u64)code);
     __asm__ volatile("brk #0");
@@ -78,52 +107,120 @@ static __attribute__((noreturn)) void exit_thread(int code) {
     __builtin_unreachable();
 }
 
-static int pipe_a[2];
-static int pipe_b[2];
-static volatile u32 tidword = 1;
-static volatile u32 worker_state = 0; /* 1 = worker entered, 2 = ok, 3 = err */
-static char worker_buf[4];
-static char root_buf[4];
-static unsigned char worker_stack[16384] __attribute__((aligned(16)));
-
-static void sleep_ms(i64 ms) {
-    struct timespec ts = { 0, ms * 1000000L };
-    (void)sys2(101, (u64)&ts, 0);
+static int force_host_crossing(void) {
+    /* mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) */
+    i64 addr = sys6(222, 0, 4096, 3, 0x22, (u64)-1L, 0);
+    if (addr < 0 && addr >= -4095) {
+        return -1;
+    }
+    if (sys2(215, (u64)addr, 4096) != 0) {
+        return -1;
+    }
+    return 0;
 }
 
-static __attribute__((noreturn, used)) void worker_entry(void) {
-    __atomic_store_n(&worker_state, 1, __ATOMIC_RELEASE);
-    /* Block on empty pipe_a[0] until root sleeps and writes "PI". */
-    i64 n = sys3(63, (u64)pipe_a[0], (u64)worker_buf, 2);
-    if (n != 2 || worker_buf[0] != 'P' || worker_buf[1] != 'I') {
-        __atomic_store_n(&worker_state, 3, __ATOMIC_RELEASE);
+static int join_tid(volatile u32 *tidword) {
+    struct timespec join_timeout = { 20, 0 };
+    for (;;) {
+        u32 cur = __atomic_load_n(tidword, __ATOMIC_ACQUIRE);
+        if (cur == 0) {
+            return 0;
+        }
+        i64 r = sys4(98, (u64)tidword, 0, cur, (u64)&join_timeout);
+        if (r != 0 && r != -11) {
+            return -1;
+        }
+    }
+}
+
+static int pipe_a[2];
+static int pipe_b[2];
+static volatile u32 tidword1 = 1;
+static volatile u32 tidword2 = 1;
+static volatile u32 worker1_state = 0; /* 2 = ok, 3 = err */
+static volatile u32 worker2_state = 0; /* 2 = ok, 3 = err */
+static char worker1_buf[4];
+static char root_buf[4];
+static unsigned char worker1_stack[16384] __attribute__((aligned(16)));
+static unsigned char worker2_stack[16384] __attribute__((aligned(16)));
+
+static __attribute__((noreturn, used)) void worker2_entry(void) {
+    if (force_host_crossing() != 0) {
+        __atomic_store_n(&worker2_state, 3, __ATOMIC_RELEASE);
         exit_thread(0);
     }
-    /* Let root enter its blocking read on pipe_b[0], then wake it. */
-    sleep_ms(25);
-    const char pe[2] = { 'P', 'E' };
-    i64 w = sys3(64, (u64)pipe_b[1], (u64)pe, 2);
-    if (w != 2) {
-        __atomic_store_n(&worker_state, 3, __ATOMIC_RELEASE);
+    const char pi[2] = { 'P', 'I' };
+    if (sys3(64, (u64)pipe_a[1], (u64)pi, 2) != 2) {
+        __atomic_store_n(&worker2_state, 3, __ATOMIC_RELEASE);
         exit_thread(0);
     }
-    __atomic_store_n(&worker_state, 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&worker2_state, 2, __ATOMIC_RELEASE);
     exit_thread(0);
 }
 
-static i64 spawn_worker(void) {
+static i64 spawn_worker2(void) {
     u64 flags = 0x250f00UL; /* CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID */
-    u64 stack_top = (u64)(worker_stack + sizeof(worker_stack));
+    u64 stack_top = (u64)(worker2_stack + sizeof(worker2_stack));
     register u64 x0 __asm__("x0") = flags;
     register u64 x1 __asm__("x1") = stack_top;
     register u64 x2 __asm__("x2") = 0;
     register u64 x3 __asm__("x3") = 0;
-    register u64 x4 __asm__("x4") = (u64)&tidword;
+    register u64 x4 __asm__("x4") = (u64)&tidword2;
     register u64 x8 __asm__("x8") = 220; /* clone */
     __asm__ volatile(
         "svc #0\n"
         "cbnz x0, 1f\n"
-        "bl worker_entry\n"
+        "bl worker2_entry\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+        : "memory", "x30"
+    );
+    return (i64)x0;
+}
+
+static __attribute__((noreturn, used)) void worker1_entry(void) {
+    if (force_host_crossing() != 0) {
+        __atomic_store_n(&worker1_state, 3, __ATOMIC_RELEASE);
+        exit_thread(0);
+    }
+    if (spawn_worker2() < 0) {
+        __atomic_store_n(&worker1_state, 3, __ATOMIC_RELEASE);
+        exit_thread(0);
+    }
+    /* Block on empty pipe_a[0] until worker2 wakes us and exits via SYS_exit. */
+    i64 n = sys3(63, (u64)pipe_a[0], (u64)worker1_buf, 2);
+    if (n != 2 || worker1_buf[0] != 'P' || worker1_buf[1] != 'I') {
+        __atomic_store_n(&worker1_state, 3, __ATOMIC_RELEASE);
+        exit_thread(0);
+    }
+    if (join_tid(&tidword2) != 0 ||
+        __atomic_load_n(&worker2_state, __ATOMIC_ACQUIRE) != 2) {
+        __atomic_store_n(&worker1_state, 3, __ATOMIC_RELEASE);
+        exit_thread(0);
+    }
+    const char pe[2] = { 'P', 'E' };
+    if (sys3(64, (u64)pipe_b[1], (u64)pe, 2) != 2) {
+        __atomic_store_n(&worker1_state, 3, __ATOMIC_RELEASE);
+        exit_thread(0);
+    }
+    __atomic_store_n(&worker1_state, 2, __ATOMIC_RELEASE);
+    exit_thread(0);
+}
+
+static i64 spawn_worker1(void) {
+    u64 flags = 0x250f00UL; /* CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID */
+    u64 stack_top = (u64)(worker1_stack + sizeof(worker1_stack));
+    register u64 x0 __asm__("x0") = flags;
+    register u64 x1 __asm__("x1") = stack_top;
+    register u64 x2 __asm__("x2") = 0;
+    register u64 x3 __asm__("x3") = 0;
+    register u64 x4 __asm__("x4") = (u64)&tidword1;
+    register u64 x8 __asm__("x8") = 220; /* clone */
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "bl worker1_entry\n"
         "1:\n"
         : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
@@ -133,48 +230,24 @@ static i64 spawn_worker(void) {
 }
 
 void _start(void) {
-    if (sys2(59, (u64)pipe_a, 0) != 0) {
+    if (sys2(59, (u64)pipe_a, 0) != 0 || sys2(59, (u64)pipe_b, 0) != 0) {
         exit_group(91);
     }
-    if (sys2(59, (u64)pipe_b, 0) != 0) {
-        exit_group(91);
-    }
-    if (spawn_worker() < 0) {
+    if (spawn_worker1() < 0) {
         exit_group(92);
     }
-    /* Wait until worker is running, then sleep so it parks in read(pipe_a[0]). */
-    while (__atomic_load_n(&worker_state, __ATOMIC_ACQUIRE) == 0) {
-        sleep_ms(1);
-    }
-    sleep_ms(25);
-    const char pi[2] = { 'P', 'I' };
-    if (sys3(64, (u64)pipe_a[1], (u64)pi, 2) != 2) {
-        exit_group(93);
-    }
-    /* Now root blocks in read(pipe_b[0]) until worker sleeps and writes "PE". */
+    /* Block immediately on empty pipe_b[0] until worker1 wakes us and exits. */
     i64 n = sys3(63, (u64)pipe_b[0], (u64)root_buf, 2);
     if (n != 2 || root_buf[0] != 'P' || root_buf[1] != 'E') {
         exit_group(94);
     }
-    /* Join worker on CLONE_CHILD_CLEARTID. */
-    struct timespec join_timeout = { 20, 0 };
-    for (;;) {
-        u32 cur = __atomic_load_n(&tidword, __ATOMIC_ACQUIRE);
-        if (cur == 0) {
-            break;
-        }
-        i64 r = sys4(98, (u64)&tidword, 0, cur, (u64)&join_timeout);
-        if (r != 0 && r != -11) {
-            exit_group(95);
-        }
-    }
-    if (__atomic_load_n(&tidword, __ATOMIC_ACQUIRE) != 0) {
+    if (join_tid(&tidword1) != 0) {
         exit_group(95);
     }
-    if (__atomic_load_n(&worker_state, __ATOMIC_ACQUIRE) != 2) {
+    if (__atomic_load_n(&worker1_state, __ATOMIC_ACQUIRE) != 2) {
         exit_group(96);
     }
-    char out[5] = { worker_buf[0], worker_buf[1], root_buf[0], root_buf[1], '\n' };
+    char out[5] = { worker1_buf[0], worker1_buf[1], root_buf[0], root_buf[1], '\n' };
     (void)sys3(64, 1, (u64)out, 5);
     exit_group(42);
 }
