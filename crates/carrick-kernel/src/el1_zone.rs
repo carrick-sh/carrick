@@ -537,6 +537,18 @@ pub(crate) fn complete_object_wake<C: carrick_el1_abi::EntryContext>(
     }
 }
 
+/// Host object-wait wake delivery for carriers that claim native-service
+/// tickets over a retained EL1 region.
+pub fn complete_host_object_wake(
+    zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+    owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >,
+) {
+    complete_object_wake(zone, owned);
+}
+
 impl LockWait for HostLockWait {
     fn complete_object_wake(
         &self,

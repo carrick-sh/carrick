@@ -698,6 +698,55 @@ impl SoftAperture {
         })
     }
 
+    /// Pin the live retained mapping covering guest range
+    /// `address..address + len` with the required alignment, returning the
+    /// pinned host pointer to `address` and its backing pin.
+    fn pin_range(
+        &self,
+        address: u64,
+        len: usize,
+        alignment: usize,
+    ) -> Result<(NonNull<u8>, SoftMetadataPin), MetadataResolutionError> {
+        if len == 0 || !alignment.is_power_of_two() || !address.is_multiple_of(alignment as u64) {
+            return Err(MetadataResolutionError::InvalidExtent);
+        }
+        let end = address
+            .checked_add(u64::try_from(len).map_err(|_| MetadataResolutionError::InvalidExtent)?)
+            .ok_or(MetadataResolutionError::InvalidExtent)?;
+        let core = self.lock();
+        let base_ipa = core
+            .installed_at_or_below(address)
+            .filter(|view| address >= view.extent.ipa() && end <= view.extent.end())
+            .map(|view| view.extent.ipa())
+            .ok_or(MetadataResolutionError::StaleOwner)?;
+        let view = core
+            .live_extent_at(base_ipa)
+            .filter(|view| address >= view.extent.ipa() && end <= view.extent.end())
+            .ok_or(MetadataResolutionError::StaleOwner)?;
+        let offset = usize::try_from(address - view.extent.ipa())
+            .map_err(|_| MetadataResolutionError::InvalidExtent)?;
+        let host_base: NonNull<u8> = NonNull::new(view.lease.0.host_base().as_mut_ptr())
+            .ok_or(MetadataResolutionError::InvalidExtent)?;
+        // SAFETY: `address..end` is contained in `view.extent`, which matches
+        // `view.lease.0`'s backing length.
+        let pointer = unsafe { host_base.as_ptr().add(offset) };
+        if !(pointer as usize).is_multiple_of(alignment) {
+            return Err(MetadataResolutionError::InvalidExtent);
+        }
+        let pointer = NonNull::new(pointer).ok_or(MetadataResolutionError::InvalidExtent)?;
+        let extent =
+            MetadataExtent::new(view.extent.ipa(), view.extent.len().get(), view.id.token())
+                .ok_or(MetadataResolutionError::InvalidExtent)?;
+        Ok((
+            pointer,
+            SoftMetadataPin {
+                extent,
+                host: host_base,
+                _backing: Arc::clone(&view.lease.0),
+            },
+        ))
+    }
+
     /// Release the unpinned retained mapping EL1 names by `extent`, and its
     /// aperture mapping; the caller unmaps its stage-2 window before the
     /// returned backing drops. A pinned mapping is refused and stays, as is
@@ -1940,6 +1989,17 @@ impl SoftRetainedMetadata {
                 .add(carrick_el1_abi::EL1_SIGNAL_INGRESS_OFFSET as usize)
                 as *const carrick_el1_abi::SharedSignalIngressQueue)
         }
+    }
+
+    /// Pin a retained metadata range in this carrier's dynamic metadata
+    /// aperture, for native-service intake (`RetainedNativeService::take`).
+    pub fn pin_metadata_range(
+        &self,
+        address: u64,
+        len: usize,
+        alignment: usize,
+    ) -> Result<(NonNull<u8>, SoftMetadataPin), MetadataResolutionError> {
+        self.stage2.aperture.pin_range(address, len, alignment)
     }
 }
 

@@ -145,17 +145,24 @@ fn settle_dispatched_parks_only_the_owner_on_its_own_lease() {
             carrick_abi::LINUX_EBADF
         )))
     ));
-    for terminal in [
+    let Ok(ForwardDecision::Immediate(ForwardDisposition::Exit(status))) = settle(
         DispatchOutcome::Exit { code: 0x1_2d },
+        owner,
+        60,
+        syscall_request(),
+    ) else {
+        panic!("an owner's process exit settles as Exit");
+    };
+    assert_eq!(status.code(), 0x2d);
+    let Ok(ForwardDecision::Immediate(ForwardDisposition::ThreadExit(status))) = settle(
         DispatchOutcome::ThreadExit { code: 0x1_2d },
-    ] {
-        let Ok(ForwardDecision::Immediate(ForwardDisposition::Exit(status))) =
-            settle(terminal, owner, 60, syscall_request())
-        else {
-            panic!("an owner's terminal settles as its exit");
-        };
-        assert_eq!(status.code(), 0x2d);
-    }
+        owner,
+        60,
+        syscall_request(),
+    ) else {
+        panic!("an owner's non-last thread exit settles as ThreadExit, never process Exit");
+    };
+    assert_eq!(status.code(), 0x2d);
     let Ok(ForwardDecision::Blocked(ForwardRequest::Syscall(request), outcome)) =
         settle(fd_wait(), owner, 7, syscall_request())
     else {

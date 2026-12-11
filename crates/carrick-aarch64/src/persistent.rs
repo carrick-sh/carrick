@@ -318,3 +318,355 @@ pub trait Aarch64CarrierMetadata:
         &self,
     ) -> Option<std::sync::Arc<dyn carrick_el1_abi::CowGrantSettlement>>;
 }
+
+/// Host completion callback for [`RetainedNativeService`]'s object-wait
+/// acquisitions.
+pub type NativeServiceWakeDelivery = for<'z> fn(
+    &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+    carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        'z,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >,
+);
+
+struct RetainedServicePin<P, R> {
+    cell: core::ptr::NonNull<carrick_core_abi::service::ServiceCell>,
+    _pin: Option<P>,
+    _region: R,
+}
+
+// SAFETY: `_pin` and `_region` retain the underlying storage for the lifetime
+// of the pin, and `ServiceCell` synchronizes every access atomically.
+unsafe impl<P: Send, R: Send> Send for RetainedServicePin<P, R> {}
+
+impl<P, R> core::ops::Deref for RetainedServicePin<P, R> {
+    type Target = carrick_core_abi::service::ServiceCell;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the retained mapping outlives this pin and was validated for
+        // alignment and exact member ownership before construction.
+        unsafe { self.cell.as_ref() }
+    }
+}
+
+struct RetainedEntropyPayload<P> {
+    pointer: core::ptr::NonNull<u8>,
+    len: usize,
+    _pin: Option<P>,
+}
+
+// SAFETY: `_pin` (or the parent `RetainedNativeService`'s retained EL1 region
+// for bootstrap metadata) keeps the slice valid until this value drops.
+unsafe impl<P: Send> Send for RetainedEntropyPayload<P> {}
+
+impl<P> RetainedEntropyPayload<P> {
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the ring staged this exact owned payload window and parked
+        // waiting for the service reply before reading it.
+        unsafe { core::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.len) }
+    }
+}
+
+/// A native-service ticket taken from a stopped ARM slot over a retained EL1
+/// region and a carrier metadata-range pinner (`SoftRetainedMetadata` today).
+///
+/// Implements [`Aarch64NativeService`], so the runtime's shared
+/// `finish_native_service` serves `CarrierWork` (including on-demand
+/// thread-pool stocking) and `Entropy` through one path.
+pub struct RetainedNativeService<P: Send + 'static, R: Send + 'static> {
+    region: core::ptr::NonNull<u8>,
+    slot: carrick_sched_core::SlotId,
+    ticket: carrick_core_abi::service::ServiceTicket<RetainedServicePin<P, R>>,
+    entropy_payload: Option<RetainedEntropyPayload<P>>,
+    deliver: NativeServiceWakeDelivery,
+}
+
+// SAFETY: `region` is retained by `ticket`'s `RetainedServicePin::_region`,
+// and all ABI state is synchronized atomically under the zone wait queue.
+unsafe impl<P: Send + 'static, R: Send + 'static> Send for RetainedNativeService<P, R> {}
+
+impl<P: Send + 'static, R: Send + 'static> core::fmt::Debug for RetainedNativeService<P, R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RetainedNativeService")
+            .field("slot", &self.slot)
+            .field("request", &self.ticket.request())
+            .finish()
+    }
+}
+
+impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
+    /// Take and claim a pending native-service notice from stopped `slot` in
+    /// `region`, if one is posted.
+    ///
+    /// # Safety
+    /// `region` must point to a valid, initialized `LINUX_EL1_KERNEL_SIZE`
+    /// EL1 region that remains mapped for as long as `region_guard` is alive,
+    /// and `slot`'s vCPU must be stopped on the host.
+    pub unsafe fn take(
+        region: core::ptr::NonNull<u8>,
+        region_guard: R,
+        carrier: core::num::NonZeroU64,
+        slot: carrick_sched_core::SlotId,
+        deliver: NativeServiceWakeDelivery,
+        pin_range: impl Fn(u64, usize, usize) -> Result<(core::ptr::NonNull<u8>, P), TrapError>,
+    ) -> Result<Option<Self>, TrapError> {
+        use carrick_core_abi::service::{ServiceCell, ServiceError, ServiceOperation};
+        use carrick_el1_abi::{
+            CurrentTask, EL1_BOOTSTRAP_METADATA_BASE, EL1_BOOTSTRAP_METADATA_SIZE,
+            EL1_CURRENT_TASKS_OFFSET, EL1_REGION_BASE, EL1_STACK_SLOTS, EL1_ZONE_OFFSET,
+            ThreadControlSlot, ZoneTables,
+        };
+        use carrick_sched_core::ShortLockSpin;
+        use carrick_sched_core::object_wait::ObjectWaitKey;
+
+        let slot_index = slot.index();
+        if slot_index >= EL1_STACK_SLOTS as usize {
+            return Err(TrapError::Hypervisor(format!(
+                "retained native service slot {slot_index} exceeds EL1_STACK_SLOTS"
+            )));
+        }
+        // SAFETY: caller guarantees `region` covers `LINUX_EL1_KERNEL_SIZE`
+        // with initialized ABI tables and `slot_index < EL1_STACK_SLOTS`.
+        let task = unsafe {
+            &*region
+                .as_ptr()
+                .add(EL1_CURRENT_TASKS_OFFSET as usize)
+                .cast::<CurrentTask>()
+                .add(slot_index)
+        };
+        // SAFETY: `EL1_ZONE_OFFSET` holds the initialized `ZoneTables`.
+        let zone = unsafe {
+            &*region
+                .as_ptr()
+                .add(EL1_ZONE_OFFSET as usize)
+                .cast::<ZoneTables>()
+        };
+        let Some(selector) = task
+            .service_notice
+            .take()
+            .map_err(|_| TrapError::Hypervisor("retained native service notice busy".into()))?
+        else {
+            return Ok(None);
+        };
+        let miss = |reason: &'static str| {
+            TrapError::Hypervisor(format!(
+                "retained native service intake failed for record {}:{} seq {}: {reason}",
+                selector.record.id.raw(),
+                selector.record.incarnation,
+                selector.sequence,
+            ))
+        };
+        let key = ObjectWaitKey::native_service(selector.record)
+            .ok_or_else(|| miss("invalid native-service wait key"))?;
+        let deliver_wake = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| deliver(owned.zone(), owned);
+        let queue = zone
+            .object_wait(key, &ShortLockSpin, &deliver_wake)
+            .map_err(|_| miss("native-service wait queue unavailable"))?;
+        let identity = queue
+            .native_service_member(selector.record)
+            .ok_or_else(|| miss("native-service member absent"))?;
+        if identity.generation != selector.execution.raw() {
+            return Err(miss("native-service execution generation changed"));
+        }
+        drop(queue);
+
+        let resolve_range = |address: u64,
+                             len: usize,
+                             alignment: usize|
+         -> Result<(core::ptr::NonNull<u8>, Option<P>), TrapError> {
+            let end = address
+                .checked_add(u64::try_from(len).map_err(|_| miss("metadata range overflow"))?)
+                .ok_or_else(|| miss("metadata range overflow"))?;
+            let bootstrap_end = EL1_BOOTSTRAP_METADATA_BASE + EL1_BOOTSTRAP_METADATA_SIZE;
+            if address >= EL1_BOOTSTRAP_METADATA_BASE && end <= bootstrap_end {
+                let offset = usize::try_from(address - EL1_REGION_BASE)
+                    .map_err(|_| miss("bootstrap metadata offset overflow"))?;
+                // SAFETY: `address..end` lies inside the bootstrap metadata
+                // window of `region`.
+                let ptr = unsafe { region.as_ptr().add(offset) };
+                if !(ptr as usize).is_multiple_of(alignment) {
+                    return Err(miss("bootstrap metadata alignment mismatch"));
+                }
+                let ptr = core::ptr::NonNull::new(ptr)
+                    .ok_or_else(|| miss("bootstrap metadata null pointer"))?;
+                return Ok((ptr, None));
+            }
+            let (ptr, pin) = pin_range(address, len, alignment)?;
+            Ok((ptr, Some(pin)))
+        };
+
+        let (control_ptr, control_pin) = resolve_range(
+            identity.control_slot,
+            core::mem::size_of::<ThreadControlSlot>(),
+            core::mem::align_of::<ThreadControlSlot>(),
+        )?;
+        // SAFETY: `control_ptr` is aligned and pinned for a complete
+        // `ThreadControlSlot`; its atomic fields are revalidated below under
+        // the native-service wait queue.
+        let control = unsafe { control_ptr.cast::<ThreadControlSlot>().as_ref() };
+        let queue = zone
+            .object_wait(key, &ShortLockSpin, &deliver_wake)
+            .map_err(|_| miss("native-service claim queue unavailable"))?;
+        if queue.native_service_member(selector.record) != Some(identity)
+            || control.zone_record() != Some(selector.record)
+            || !control.native_signal_owner()
+        {
+            drop(queue);
+            return Err(miss("native-service control owner changed"));
+        }
+        let pin = RetainedServicePin {
+            cell: core::ptr::NonNull::from(&control.service),
+            _pin: control_pin,
+            _region: region_guard,
+        };
+        // SAFETY: exact member and control identity were revalidated under the
+        // queue lock above, and `pin` retains the control storage and region.
+        let ticket = unsafe { ServiceCell::claim_notice(pin, selector, carrier, identity) };
+        drop(queue);
+        let ticket = match ticket {
+            Ok(ticket) => ticket,
+            Err(ServiceError::Stale) => return Err(miss("native-service cell rejected selector")),
+            Err(_) => return Err(miss("native-service cell claim refused")),
+        };
+        let entropy_payload = match ticket.request().operation {
+            ServiceOperation::Entropy { payload } => {
+                let len = usize::try_from(payload.length().raw())
+                    .map_err(|_| miss("entropy payload length overflow"))?;
+                let (pointer, pin) = resolve_range(payload.address().raw(), len, 1)?;
+                Some(RetainedEntropyPayload {
+                    pointer,
+                    len,
+                    _pin: pin,
+                })
+            }
+            _ => None,
+        };
+        Ok(Some(Self {
+            region,
+            slot,
+            ticket,
+            entropy_payload,
+            deliver,
+        }))
+    }
+
+    fn finish(self, supplied: bool) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        use carrick_el1_abi::{EL1_ZONE_OFFSET, ZoneTables};
+        use carrick_sched_core::ShortLockSpin;
+        use carrick_sched_core::object_wait::ObjectWaitKey;
+
+        // SAFETY: `self.ticket` retains the region guard for the duration of
+        // this call.
+        let zone = unsafe {
+            &*self
+                .region
+                .as_ptr()
+                .add(EL1_ZONE_OFFSET as usize)
+                .cast::<ZoneTables>()
+        };
+        let key = ObjectWaitKey::native_service(self.ticket.request().identity.birth.record)
+            .ok_or_else(|| TrapError::Hypervisor("retained native service lost wait key".into()))?;
+        let deliver = self.deliver;
+        let deliver_wake = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| deliver(owned.zone(), owned);
+        let queue = zone
+            .object_wait(key, &ShortLockSpin, &deliver_wake)
+            .map_err(|_| {
+                TrapError::Hypervisor("retained native service queue unavailable".into())
+            })?;
+        self.ticket
+            .complete(supplied)
+            .map_err(|_| TrapError::Hypervisor("retained native service ticket stale".into()))?;
+        let mut effects = carrick_sched_core::WakeEffects::default();
+        queue
+            .notify_object(self.slot, &mut effects)
+            .map_err(|_| TrapError::Hypervisor("retained native service notify refused".into()))?;
+        Ok(effects)
+    }
+}
+
+impl<P: Send + 'static, R: Send + 'static> Aarch64NativeService for RetainedNativeService<P, R> {
+    fn request(&self) -> carrick_core_abi::service::ServiceRequest {
+        self.ticket.request()
+    }
+
+    fn slot(&self) -> carrick_sched_core::SlotId {
+        self.slot
+    }
+
+    fn acknowledge_work(
+        self,
+        reply: carrick_core_abi::service::CarrierWorkReply,
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        let carrick_core_abi::service::ServiceOperation::CarrierWork { demand, .. } =
+            self.request().operation
+        else {
+            return Err(TrapError::Hypervisor(
+                "retained native service rejected acknowledge_work on non-CarrierWork".into(),
+            ));
+        };
+        let supplied = reply.supplied_for(demand).ok_or_else(|| {
+            TrapError::Hypervisor(format!(
+                "retained native service rejected reply {reply:?} for demand {demand:?}"
+            ))
+        })?;
+        self.finish(supplied)
+    }
+
+    fn prepare_exec(self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        Err(TrapError::Hypervisor(
+            "retained native service does not serve Exec".into(),
+        ))
+    }
+
+    fn serve_host_file(self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        Err(TrapError::Hypervisor(
+            "retained native service does not serve HostFile".into(),
+        ))
+    }
+
+    fn serve_entropy(
+        mut self,
+        serve: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        if !matches!(
+            self.request().operation,
+            carrick_core_abi::service::ServiceOperation::Entropy { .. }
+        ) {
+            return Err(TrapError::Hypervisor(
+                "retained native service rejected serve_entropy on non-Entropy".into(),
+            ));
+        }
+        let payload = self.entropy_payload.as_mut().ok_or_else(|| {
+            TrapError::Hypervisor("retained native service missing entropy payload".into())
+        })?;
+        if !serve(payload.bytes_mut()) {
+            return Err(TrapError::Hypervisor(
+                "retained native service entropy provider refused".into(),
+            ));
+        }
+        self.finish(true)
+    }
+
+    fn supply(
+        self,
+        _deliver: for<'z> fn(
+            &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+            carrick_sched_core::Waker,
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                'z,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ),
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        Err(TrapError::Hypervisor(format!(
+            "retained native service does not serve {:?}",
+            self.request().operation
+        )))
+    }
+}

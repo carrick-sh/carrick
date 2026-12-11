@@ -96,6 +96,9 @@ pub(crate) enum ForwardDisposition {
     Return(i64),
     Refused(carrick_abi::LinuxErrno),
     Exit(GuestExitStatus),
+    /// A non-last thread's raw `exit(2)`: retires only the calling thread,
+    /// leaving its siblings and process alive.
+    ThreadExit(GuestExitStatus),
     /// The call ended the process with a signal (a seccomp or launch-policy
     /// kill): a waiting parent sees `WIFSIGNALED`, never an exit code.
     Signaled(GuestDeathSignal),
@@ -172,8 +175,11 @@ pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, 
     let settled = match outcome {
         DispatchOutcome::Returned { value } => ForwardDisposition::Return(value),
         DispatchOutcome::Errno { errno } => ForwardDisposition::Refused(errno),
-        DispatchOutcome::Exit { code } | DispatchOutcome::ThreadExit { code } => {
+        DispatchOutcome::Exit { code } => {
             ForwardDisposition::Exit(GuestExitStatus::from_linux_code(code))
+        }
+        DispatchOutcome::ThreadExit { code } => {
+            ForwardDisposition::ThreadExit(GuestExitStatus::from_linux_code(code))
         }
         DispatchOutcome::SignalDeath { signum } => {
             ForwardDisposition::Signaled(GuestDeathSignal::from_linux(signum)?)
@@ -365,7 +371,9 @@ impl MemberCrossing {
     ) -> Result<Self, ForwardAuthorityRefusal> {
         match neutral {
             NeutralOutcome::Settled(
-                ForwardDisposition::Exit(_) | ForwardDisposition::Signaled(_),
+                ForwardDisposition::Exit(_)
+                | ForwardDisposition::ThreadExit(_)
+                | ForwardDisposition::Signaled(_),
             ) => Err(ForwardAuthorityRefusal::HostTaskContext { native }),
             NeutralOutcome::Settled(disposition) => Ok(Self::NonBlocking(disposition)),
             NeutralOutcome::Seat(_) | NeutralOutcome::Other(_) => Ok(Self::Continuation),
@@ -771,7 +779,9 @@ where
     let value = match disposition {
         ForwardDisposition::Return(value) => value,
         ForwardDisposition::Refused(errno) => errno.guest_retval(),
-        terminal @ (ForwardDisposition::Exit(_) | ForwardDisposition::Signaled(_)) => {
+        terminal @ (ForwardDisposition::Exit(_)
+        | ForwardDisposition::ThreadExit(_)
+        | ForwardDisposition::Signaled(_)) => {
             // A terminal settles on the stop that dispatched it; a resumed
             // wait that ends the process has no exit path here yet.
             return Err(TrapError::Hypervisor(format!(
