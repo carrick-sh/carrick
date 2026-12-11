@@ -2076,21 +2076,22 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             Err(ExecSettleRefusal::Unknown)
         };
         let mut root = None;
-        let mut borrowed = false;
+        let mut borrowed_commit = None;
         let known = match route {
             Ok(ExecSettlement::Child(settlement)) => {
                 // A borrowed commit owes no predecessor release: its
-                // settlement only retires the adoption row.
-                borrowed = self.settle_borrowed_exec(settlement, effects)?;
-                if !borrowed && !self.exec_predecessors.permit_release(settlement) {
+                // settlement only retires the adoption row, and its neutral
+                // quarantine-drain verdict runs once the successor is bound.
+                borrowed_commit = self.exec_predecessors.settle_borrowed(settlement);
+                if borrowed_commit.is_none() && !self.exec_predecessors.permit_release(settlement) {
                     return Err(fail("exec settlement without its predecessor custody"));
                 }
                 true
             }
             Ok(ExecSettlement::Root(settlement)) => {
                 let settled = settlement.settled();
-                borrowed = self.settle_borrowed_exec(settled, effects)?;
-                if !borrowed && !self.exec_predecessors.permit_release(settled) {
+                borrowed_commit = self.exec_predecessors.settle_borrowed(settled);
+                if borrowed_commit.is_none() && !self.exec_predecessors.permit_release(settled) {
                     return Err(fail("exec settlement without its predecessor custody"));
                 }
                 // The executor consumes the root's settlement: it commits
@@ -2116,6 +2117,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             Ok(ExecSettlement::NotHere) => false,
             Err(_) => false,
         };
+        let borrowed = borrowed_commit.is_some();
         let predecessor_context =
             NonZeroU64::new(predecessor.raw()).and_then(|mm| self._vm.root(mm));
         if borrowed && root.is_some() {
@@ -2149,15 +2151,18 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         }
         if known {
             self.settle_exec_predecessors()?;
-            // The settlement just quarantined a retained predecessor. The
-            // ring's retired-space drain ran before this crossing, so the
-            // space-retired doorbell that reclaims a quarantined child may
-            // already have passed for it: drain here, on the maintenance
-            // root, as that doorbell would (#3799).
-            if effects.contains(carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED) {
+            if let Some(commit) = borrowed_commit {
+                // The neutral stock owner decides whether this borrowed
+                // settlement quarantined a retained predecessor and owes a
+                // quarantine drain; x86 supplies only its maintenance-root
+                // drain mechanics (#3799).
                 let venue = carrick_hal::fork_stock::ReclaimExecution::maintenance_root(live, live)
                     .ok_or_else(|| fail("exec settlement off the maintenance root"))?;
-                self.drain_fork_quarantine_in(venue)?;
+                let settlement = self
+                    .fork_stock
+                    .settle_borrowed_exec(commit, effects)
+                    .map_err(|error| fail(format!("borrowed exec settlement: {error:?}")))?;
+                settlement.finish_drain(|| self.drain_fork_quarantine_in(venue))?;
             }
             record.accept();
         } else {
@@ -2180,25 +2185,6 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             return Ok(NativeExecCrossing::RootSettled(Box::new(root)));
         }
         Ok(NativeExecCrossing::Settled)
-    }
-
-    /// Spend a borrowed exec's settlement row, if `settled` names one, and
-    /// apply the ring's verdict for its predecessor through the fork stock
-    /// (#3799): a retained stock child whose last holder was the exec's
-    /// caller is quarantined for the next drain. False: no borrowed commit
-    /// was adopted under this settlement.
-    fn settle_borrowed_exec(
-        &mut self,
-        settled: SettledExec,
-        effects: carrick_el1_abi::ExecCommitEffects,
-    ) -> Result<bool, TrapError> {
-        let Some(commit) = self.exec_predecessors.settle_borrowed(settled) else {
-            return Ok(false);
-        };
-        self.fork_stock
-            .settle_borrowed_exec(commit, effects)
-            .map_err(|error| fail(format!("borrowed exec settlement: {error:?}")))?;
-        Ok(true)
     }
 
     /// Release every post-settlement exec predecessor no slot still runs: its

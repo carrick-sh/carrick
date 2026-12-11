@@ -2661,30 +2661,30 @@ fn service_native_exec_settle(
     claimed_cpu: u64,
     effects_raw: u64,
     ttbr0: u64,
-) -> [u64; 4] {
+) -> Result<[u64; 4], TrapError> {
     let denied = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
     if claimed_cpu != u64::from(cpu.raw()) || !request_has_live_vm(custody, generation) {
-        return denied;
+        return Ok(denied);
     }
     let Some(predecessor) = carrick_el1_abi::ReservationMm::new(predecessor_raw) else {
-        return denied;
+        return Ok(denied);
     };
     let Some(successor) = carrick_el1_abi::ReservationMm::new(successor_raw) else {
-        return denied;
+        return Ok(denied);
     };
     let Some(effects) = carrick_el1_abi::ExecCommitEffects::from_bits(effects_raw) else {
-        return denied;
+        return Ok(denied);
     };
     let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
-        return denied;
+        return Ok(denied);
     };
     if execution.binding.mm.raw() != successor.raw()
         || execution.context.mm.raw().get() != successor.raw()
     {
-        return denied;
+        return Ok(denied);
     }
     let Some((_, zone)) = stopped_records(region, cpu) else {
-        return denied;
+        return Ok(denied);
     };
     let receipt = {
         let receipts = custody.native_exec_predecessors.lock();
@@ -2697,55 +2697,61 @@ fn service_native_exec_settle(
         // Only the exact lender and successor its adoption recorded do.
         let mut borrowed = custody.native_borrowed_execs.lock();
         if !borrowed.owes(&(), predecessor, successor) {
-            return denied;
+            return Ok(denied);
         }
         if custody
             .route_native_exec_settlement(predecessor, successor, effects)
             .is_none()
         {
-            return denied;
+            return Ok(denied);
         }
         let spent = borrowed.settle(&(), predecessor, successor);
         // The stock is taken with the settlement ledger released. The
         // ring's verdict for a retained predecessor (#3799) is applied by
-        // the shared stock: its last holder's settlement returns it.
+        // the shared stock: its neutral `BorrowedExecSettlement` decides
+        // whether a quarantine drain is owed, and HVF supplies only its
+        // venue's drain mechanics under the same error policy as x86.
         drop(borrowed);
         if let Some(commit) = spent {
             let mut stock = custody.fork_stock.lock();
-            if stock.owner.settle_borrowed_exec(commit, effects).is_err() {
-                return denied;
-            }
-            // The settlement just quarantined a retained predecessor. The
-            // ring's retired-space drain ran before this crossing, so drain
-            // here on the successor's active MM just as x86 does (#3799).
-            if effects.contains(carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED)
-                && let Some(active) =
-                    carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
-            {
+            let Ok(settlement) = stock.owner.settle_borrowed_exec(commit, effects) else {
+                return Ok(denied);
+            };
+            settlement.finish_drain(|| {
+                let active = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
+                    .ok_or_else(|| {
+                        TrapError::Hypervisor("borrowed exec settlement without active mm".into())
+                    })?;
                 let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-                let _ = reclaim_fork_stock(
+                reclaim_fork_stock(
                     custody,
                     &mut stock,
                     &mut ledger,
                     region,
                     zone,
                     active.into(),
-                );
-            }
+                )
+                .map(|_| ())
+                .map_err(|error| {
+                    TrapError::Hypervisor(format!("borrowed exec quarantine drain: {error:?}"))
+                })
+            })?;
         }
-        return [METADATA_GRANT_SUCCESS, 0, 0, 0];
+        return Ok([METADATA_GRANT_SUCCESS, 0, 0, 0]);
     };
     if custody
         .route_native_exec_settlement(predecessor, successor, effects)
         .is_none()
     {
-        return denied;
+        return Ok(denied);
     }
-    if settle_native_exec_predecessor(custody, region, zone, receipt) {
-        [METADATA_GRANT_SUCCESS, 0, 0, 0]
-    } else {
-        denied
-    }
+    Ok(
+        if settle_native_exec_predecessor(custody, region, zone, receipt) {
+            [METADATA_GRANT_SUCCESS, 0, 0, 0]
+        } else {
+            denied
+        },
+    )
 }
 
 /// Physical process crossings use HVC #6. Metadata allocation uses its mailbox.
@@ -2885,7 +2891,7 @@ fn handle_metadata_grant_trap_with_io(
         if let Some(region) = region {
             service_native_exec_settle(
                 custody, generation, region, cpu, arg1, arg2, arg3, effects, ttbr0,
-            )
+            )?
         } else {
             [METADATA_GRANT_ERR_INVALID, 0, 0, 0]
         }
