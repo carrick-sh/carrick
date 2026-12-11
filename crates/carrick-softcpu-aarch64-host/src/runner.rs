@@ -311,11 +311,20 @@ pub struct SoftZone {
 /// Whose exit a settled soft vCPU exit is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoftZoneExit {
-    /// The root's own: a syscall, fault or kick of its thread.
+    /// The loaded thread's own: a syscall, fault or kick of its thread.
     Root,
     /// EL1's idle exit, with the loaded thread parked in the zone on its
     /// record `own`: the exit carries no call of the thread's.
     Parked { own: carrick_el1_abi::RecordId },
+    /// EL1 requeued the loaded thread on `own` (e.g. a host-work doorbell or
+    /// preemption interrupted it before or during a call).
+    Requeued { own: carrick_el1_abi::RecordId },
+    /// EL1 switched another thread `current` onto slot 0 while the loaded
+    /// thread parked on `own`, and `current` exited to the host.
+    Switched {
+        current: carrick_el1_abi::RecordId,
+        own: Option<carrick_el1_abi::RecordId>,
+    },
 }
 
 /// The soft mechanics of the stopped-slot publication: its vCPU's own SGI
@@ -463,35 +472,48 @@ impl SoftZone {
     }
 
     /// Settle slot 0 at a vCPU exit, as an HVF executor does
-    /// ([`settle_zone_exit`]). The exit is the root's to handle when nothing
-    /// of it stays switched in and its own address space is installed. EL1
-    /// may instead have left its idle loop with the root parked in the zone
-    /// (host work arrived while it waited): that exit carries no call of
-    /// the root's, and the slot must have vacated the root's space.
+    /// ([`settle_zone_exit`]).
     pub fn settle_exit(&self) -> Result<SoftZoneExit, String> {
+        self.settle_exit_for_stop(false)
+    }
+
+    /// Settle slot 0 at a vCPU exit. When `native_root_exit` is true, EL1
+    /// crossed `NativeRootExit` and abandoned its stack, so slot 0 may
+    /// already have released its installed space to `0`.
+    pub fn settle_exit_for_stop(&self, native_root_exit: bool) -> Result<SoftZoneExit, String> {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under its run".to_owned());
         };
         let installed = zone.installed_space(SOFT_ZONE_SLOT);
-        let (exit, expected) = match settle_zone_exit(zone, SOFT_ZONE_SLOT) {
+        let (exit, space_ok) = match settle_zone_exit(zone, SOFT_ZONE_SLOT) {
             ZoneExitSettlement::Released
             | ZoneExitSettlement::Held {
                 current: None,
                 own: None,
-            } => (SoftZoneExit::Root, self.mm.raw()),
+            } => (
+                SoftZoneExit::Root,
+                installed == self.mm.raw() || (native_root_exit && installed == 0),
+            ),
             ZoneExitSettlement::Held {
                 current: None,
                 own: Some(own),
-            } => (SoftZoneExit::Parked { own }, 0),
-            other => {
-                return Err(format!(
-                    "the soft root's slot settled into a state its single executor cannot own: {other:?}"
-                ));
-            }
+            } => (SoftZoneExit::Parked { own }, installed == 0),
+            ZoneExitSettlement::Requeued { own } => (
+                SoftZoneExit::Requeued { own },
+                installed == 0 || installed == self.mm.raw(),
+            ),
+            ZoneExitSettlement::Held {
+                current: Some(current),
+                own,
+            } => (
+                SoftZoneExit::Switched { current, own },
+                installed == self.mm.raw() || (native_root_exit && installed == 0),
+            ),
         };
-        if installed != expected {
+        if !space_ok {
             return Err(format!(
-                "soft zone slot 0 exited ({exit:?}) with space {installed:#x} installed, not {expected:#x}"
+                "soft zone slot 0 exited ({exit:?}) with unexpected space {installed:#x} (mm {:#x})",
+                self.mm.raw()
             ));
         }
         Ok(exit)
@@ -1453,6 +1475,138 @@ where
         Ok(())
     }
 
+    /// Publish `thread` as the task loaded on slot 0: its `CurrentTask`
+    /// identity, its thread serial on `current_task.mm.thread_generation`,
+    /// its lifecycle page and control slot (plus any newly stocked birth
+    /// controls) in the dynamic metadata aperture, its engine guest thread
+    /// id, and the stopped-zone slot occupancy. Mirrors
+    /// `HvpatchPersistentExecutor::load` so EL1 sees the loaded sibling's
+    /// exact identity rather than the root's.
+    pub fn publish_loaded_thread(
+        &mut self,
+        thread: &Arc<carrick_kernel::kernel::Thread>,
+        generation: carrick_kernel::kernel::objects::ExecutionGeneration,
+        asid_generation: u64,
+        file_table_id: u64,
+        visible_pid: u32,
+        ptrace_traced: bool,
+    ) -> Result<(), String> {
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or_else(|| "the soft A64 carrier has retired".to_owned())?;
+        let control = thread.control_lease();
+        let visible_tid = match control.visible_tid() {
+            Some(tid) => tid,
+            None => {
+                let tid = carrick_kernel::namespace::pid::ns_visible_thread_tid(thread)
+                    .ok_or_else(|| "loaded soft A64 thread has no namespace identity".to_owned())?;
+                if !control.publish_visible_tid(tid) {
+                    return Err("loaded soft A64 thread changed lifecycle identity".to_owned());
+                }
+                tid
+            }
+        };
+        engine
+            .set_guest_thread_id(((visible_pid as u64) << 32) | (visible_tid as u64))
+            .map_err(|e| format!("stamp soft guest thread id: {e}"))?;
+        if let Some(custody) = self.custody.as_ref()
+            && custody.scope.el1_host_ptr != 0
+        {
+            let root_generation = ContextGeneration::new(
+                NonZeroU64::new(asid_generation)
+                    .ok_or_else(|| "loaded soft A64 task has zero root generation".to_owned())?,
+            );
+            publish_current_task(
+                SOFT_ZONE_SLOT.index(),
+                El1TaskId::from_linux_tid(thread.key().tid.raw()),
+                SnapshotGeneration::from_raw(generation.raw()),
+                file_table_id,
+                visible_pid,
+                ptrace_traced,
+                root_generation,
+            );
+            // SAFETY: `el1_host_ptr` points to the live EL1 region owned by
+            // `custody`, and slot 0's `CurrentTask` sits at this fixed offset.
+            let current_task = unsafe {
+                &*((custody.scope.el1_host_ptr + EL1_CURRENT_TASKS_OFFSET as usize)
+                    as *const CurrentTask)
+            };
+            current_task
+                .mm
+                .thread_generation
+                .store(thread.key().serial.raw(), Ordering::Release);
+            if let Some(lifecycle) = custody.scope.lifecycle.as_ref() {
+                lifecycle
+                    .publish(SOFT_ZONE_SLOT.index(), control)
+                    .map_err(|error| format!("soft lifecycle publication failed: {error:?}"))?;
+            }
+        }
+        if let Some(zone) = self.zone.as_mut() {
+            zone.occupy_task_slot(thread)?;
+        }
+        Ok(())
+    }
+
+    /// Re-publish `thread`'s lifecycle mappings on slot 0 (mapping any newly
+    /// stocked `birth_controls()` into the dynamic metadata aperture and
+    /// binding their guest control addresses). Called right after serving
+    /// `CarrierWork { ThreadStock }` while `thread` stays loaded.
+    pub fn publish_thread_lifecycle(
+        &self,
+        thread: &carrick_kernel::kernel::Thread,
+    ) -> Result<(), String> {
+        if let Some(lifecycle) = self
+            .custody
+            .as_ref()
+            .and_then(|custody| custody.scope.lifecycle.as_ref())
+        {
+            lifecycle
+                .publish(SOFT_ZONE_SLOT.index(), thread.control_lease())
+                .map_err(|error| format!("soft lifecycle publication failed: {error:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Take and claim any pending native-service notice posted by EL1 on
+    /// stopped slot 0 (`CarrierWork`, `Entropy`), through the shared ARM
+    /// [`carrick_aarch64::persistent::RetainedNativeService`].
+    pub fn take_native_service(&self) -> Result<Option<SoftNativeService>, TrapError> {
+        use carrick_hal::retained_metadata::RetainedMetadataMapper as _;
+        if self.zone.is_none() {
+            return Ok(None);
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return Ok(None);
+        };
+        let metadata = engine.backend().retained_metadata()?;
+        let guard = engine.backend().retained_metadata()?;
+        let region = metadata.region().map_err(|error| {
+            TrapError::Hypervisor(format!("soft native service region unavailable: {error:?}"))
+        })?;
+        let carrier = engine.backend().carrier().raw();
+        // SAFETY: `region` points to this carrier's initialized EL1 region,
+        // retained by `guard`, and slot 0's vCPU is stopped on the host.
+        unsafe {
+            carrick_aarch64::persistent::RetainedNativeService::take(
+                region,
+                guard,
+                carrier,
+                SOFT_ZONE_SLOT,
+                carrick_kernel::el1_zone::complete_host_object_wake,
+                |address, len, alignment| {
+                    metadata
+                        .pin_metadata_range(address, len, alignment)
+                        .map_err(|error| {
+                            TrapError::Hypervisor(format!(
+                                "soft native service pin {address:#x}..+{len}: {error:?}"
+                            ))
+                        })
+                },
+            )
+        }
+    }
+
     /// Retire everything but the engine, in order: the zone closes (the
     /// root's space retires and its executor leaves slot 0) while the
     /// aperture is published; the root thread, its context, the dispatcher
@@ -1527,6 +1681,12 @@ where
         retire_part(self.booted, SoftRetirementStep::Engine, self.engine.take());
     }
 }
+
+/// A native-service ticket taken from a stopped soft A64 carrier slot.
+pub type SoftNativeService = carrick_aarch64::persistent::RetainedNativeService<
+    crate::facade::SoftMetadataPin,
+    SoftRetainedMetadata,
+>;
 
 /// What a soft run's exit services tallied, for its summary.
 #[derive(Clone, Debug, Default)]

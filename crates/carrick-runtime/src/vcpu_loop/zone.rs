@@ -159,7 +159,7 @@ pub(crate) fn owe_adoption(record: RecordRef) {
     ::core::cmp::Eq,
     ::core::cmp::PartialEq,
 )]
-pub(super) enum ZoneExit {
+pub(crate) enum ZoneExit {
     /// A syscall forwarded through the mailbox. `completed`: the syscall is
     /// done (served in-guest with pending host work, or a host park), so the
     /// thread resumes after the `svc`; otherwise it is rewound to re-issue it.
@@ -325,6 +325,55 @@ pub(super) fn owner_wait_interruption(
 
 /// Hand each host-owned zone thread (a host wake no vCPU could take) back
 /// to its host continuation.
+/// Take a thread EL1 switched onto `slot` off the stopped vCPU, save its live
+/// EL0 context into its zone record, hand it back, and record it for this
+/// executor's next adoption probe. Shared by HVF (`reconcile_zone_exit`) and
+/// the soft A64 seat (`SoftA64ExitService`).
+pub(crate) fn handback_switched_current<E: ThreadedEngine>(
+    engine: &mut E,
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    zone: &ZoneTables,
+    slot: SlotId,
+    current: carrick_el1_abi::RecordId,
+    exit: ZoneExit,
+) -> Result<GuestCpuState, RuntimeError> {
+    // Delivers what the served call owed (inotify, IPC).
+    let boundary =
+        carrick_kernel::el1_delegation::settle_el1_boundary_for(slot.raw().into(), dispatcher);
+    let state = engine.snapshot_guest_state_for_publication()?;
+    let (ctx_state, completed) = settle_served_state(state.clone(), boundary);
+    let ctx = zone_ctx_from_state(
+        &ctx_state,
+        match exit {
+            ZoneExit::Syscall { .. } => ZoneExit::Syscall { completed },
+            ZoneExit::El0 => ZoneExit::El0,
+        },
+    )?;
+    engine.discard_terminal_syscall_continuation()?;
+    // SAFETY: `current` is OnCpu on this slot and the vCPU is stopped: this
+    // executor is its only owner until the handback below.
+    unsafe {
+        *zone.record(current).ctx_mut() =
+            parked_context(&ctx, &ctx_state, zone.record(current).identity())?
+    };
+    let current_ref = zone.record_ref(current);
+    match zone.handback_current(slot, current) {
+        CurrentHandback::HandedBack => {
+            zone.counters
+                .exit_adoptions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            owe_adoption(current_ref);
+        }
+        CurrentHandback::Retired => {}
+        CurrentHandback::Lost => {
+            return Err(RuntimeError::Configuration(format!(
+                "EL1 zone slot {slot:?} switched-in record {current:?} was not on the slot"
+            )));
+        }
+    }
+    Ok(state)
+}
+
 pub(super) fn publish_zone_handbacks(_kernel: &Kernel, records: &[RecordRef]) {
     carrick_kernel::el1_zone::hand_back(records);
 }
@@ -478,45 +527,14 @@ where
                 // Another thread is on the vCPU. Take it off with its live
                 // state; this executor claims it next. This job's thread,
                 // which EL1 parked, settles below.
-                // Delivers what the served call owed (inotify, IPC).
-                let boundary = carrick_kernel::el1_delegation::settle_el1_boundary_for(
-                    slot.raw().into(),
+                handback_switched_current(
+                    engine,
                     &self.kernel.dispatcher,
-                );
-                let state = engine.snapshot_guest_state_for_publication()?;
-                let (ctx_state, completed) = settle_served_state(state.clone(), boundary);
-                let ctx = zone_ctx_from_state(
-                    &ctx_state,
-                    match exit {
-                        ZoneExit::Syscall { .. } => ZoneExit::Syscall { completed },
-                        ZoneExit::El0 => ZoneExit::El0,
-                    },
-                )?;
-                engine.discard_terminal_syscall_continuation()?;
-                // SAFETY: `current` is OnCpu on this slot and the vCPU is
-                // stopped: this executor is its only owner until the
-                // handback below.
-                unsafe {
-                    *zone.record(current).ctx_mut() =
-                        parked_context(&ctx, &ctx_state, zone.record(current).identity())?
-                };
-                let current_ref = zone.record_ref(current);
-                match zone.handback_current(slot, current) {
-                    CurrentHandback::HandedBack => {
-                        zone.counters
-                            .exit_adoptions
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        owe_adoption(current_ref);
-                    }
-                    CurrentHandback::Retired => {}
-                    CurrentHandback::Lost => {
-                        return Err(RuntimeError::Configuration(format!(
-                            "EL1 zone slot {slot:?} switched-in record {current:?} was not on the slot"
-                        ))
-                        .into());
-                    }
-                }
-                state
+                    zone,
+                    slot,
+                    current,
+                    exit,
+                )?
             }
             (None, Some(_)) => {
                 // The vCPU left EL1 with no thread on it (the idle exit)

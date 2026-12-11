@@ -759,7 +759,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 lane.seat_mut()
                     .complete_forward(task, token, errno.guest_retval())?
             }
-            Cpl0ForwardDecision::Immediate(ForwardDisposition::Exit(status)) => {
+            Cpl0ForwardDecision::Immediate(
+                ForwardDisposition::Exit(status) | ForwardDisposition::ThreadExit(status),
+            ) => {
                 lane.publish_exit(InitialProcessExit::Exited {
                     code: status.code(),
                     exits: exited,

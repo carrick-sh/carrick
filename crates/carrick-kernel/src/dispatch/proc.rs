@@ -3824,9 +3824,15 @@ impl<'a> ProcView<'a> {
 
         fn sys_exit(this, cx, code: u64) {
             let code = code as i32;
+            // On the shared single-lane carrier path `cx.thread` is `None`:
+            // the Kernel thread's lifecycle page is the authoritative live
+            // membership count. A non-last thread's raw `exit(2)` (nr 93)
+            // ends only that thread, never the process.
             if cx.number() == 93
-                && let Some(t) = cx.thread
-                && t.registry.live_count() > 1
+                && (cx.thread.is_some_and(|t| t.registry.live_count() > 1)
+                    || !carrick_el1_abi::Lifecycle::live_is_sole_uncontested(
+                        &*cx.kernel.thread().control_lease().lifecycle(),
+                    ))
             {
                 return Ok(DispatchOutcome::ThreadExit { code });
             }
