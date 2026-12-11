@@ -779,30 +779,65 @@ fn a_last_borrowers_exec_settlement_retires_an_orphaned_child_mm() {
 
 /// #3799 / #3860 P0 (neutral drain obligation): dropping a `DrainOwed` token
 /// from `ForkStock::settle_borrowed_exec` without consuming it through
-/// `finish_drain` / `drain` must panic, so no backend can silently skip its
-/// quarantine drain.
+/// `finish_drain` / `drain` must abort via `carrick_fatal!`, so no backend can
+/// silently skip its quarantine drain.
+#[cfg(test)]
 #[test]
-#[should_panic(expected = "without running its owed quarantine drain")]
-fn dropping_a_borrowed_exec_drain_owed_token_panics() {
-    use carrick_el1_abi::ExecCommitEffects;
-    let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
-    let (mut stock, lender, borrower) = lender_stock();
-    let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
-    let commit = stock
-        .replace_borrowed_for_exec_with_tag(
-            grant.id,
-            child(),
-            borrower,
-            admitted(0x8000_0005_0000_0561),
-            page(0xd0_0000),
-            (),
-            (),
-        )
-        .map_err(|(error, ())| error)
+fn dropping_a_borrowed_exec_drain_owed_token_is_fatal() {
+    const CHILD: &str = "CARRICK_TEST_BORROWED_EXEC_DRAIN_DROP_FATAL";
+    if std::env::var_os(CHILD).is_some() {
+        use carrick_el1_abi::ExecCommitEffects;
+        let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
+        let (mut stock, lender, borrower) = lender_stock();
+        let grant = stock.lend_lifecycle(lender, child(), |_| true).unwrap();
+        let commit = stock
+            .replace_borrowed_for_exec_with_tag(
+                grant.id,
+                child(),
+                borrower,
+                admitted(0x8000_0005_0000_0561),
+                page(0xd0_0000),
+                (),
+                (),
+            )
+            .map_err(|(error, ())| error)
+            .unwrap();
+        let settlement = stock.settle_borrowed_exec(commit, retired).unwrap();
+        assert!(settlement.is_drain_owed());
+        drop(settlement);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fork_stock::lifecycle_loan::tests::dropping_a_borrowed_exec_drain_owed_token_is_fatal",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env_remove("CARRICK_FATAL_HOLD_SECS")
+        .output()
         .unwrap();
-    let settlement = stock.settle_borrowed_exec(commit, retired).unwrap();
-    assert!(settlement.is_drain_owed());
-    drop(settlement);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGABRT),
+            "undrained BorrowedExecDrain drop must abort via carrick_fatal!: status={:?} stderr={stderr}",
+            output.status
+        );
+    }
+    #[cfg(not(unix))]
+    assert!(!output.status.success(), "stderr={stderr}");
+    let expected = format!(
+        "carrick fatal [hal::fork_stock]: borrowed exec settlement quarantined mm {} without running its owed quarantine drain",
+        mm(LENDER_MM).raw()
+    );
+    assert!(
+        stderr.contains(&expected),
+        "expected {expected:?} in stderr, got: {stderr}"
+    );
 }
 
 /// #3799 / #3860 P0 (neutral error policy): `finish_drain` runs the venue's
@@ -839,7 +874,7 @@ fn borrowed_exec_finish_drain_propagates_venue_errors_and_skips_when_kept() {
         Ok(())
     );
     assert!(!ran);
-    // DrainOwed: closure runs and error propagates verbatim without drop panic.
+    // DrainOwed: closure runs and error propagates verbatim without drop fatal.
     let owed = stock.settle_borrowed_exec(commit, retired).unwrap();
     match owed {
         crate::fork_stock::BorrowedExecSettlement::DrainOwed(token) => {

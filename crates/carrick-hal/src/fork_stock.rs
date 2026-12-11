@@ -1194,8 +1194,8 @@ impl BorrowedExecSettlement {
 /// [`ForkStock::settle_borrowed_exec`] quarantined a retained stock child.
 ///
 /// Dropping this token without calling [`Self::drain`] (directly or via
-/// [`BorrowedExecSettlement::finish_drain`]) panics, so a backend cannot
-/// silently skip the owed drain.
+/// [`BorrowedExecSettlement::finish_drain`]) is fatal (`carrick_fatal!`), so a
+/// backend cannot silently skip the owed drain.
 #[must_use = "consume a quarantined borrowed-exec drain token via `drain` or `finish_drain`"]
 #[derive(Debug)]
 pub struct BorrowedExecDrain {
@@ -1219,11 +1219,13 @@ impl BorrowedExecDrain {
 
 impl Drop for BorrowedExecDrain {
     fn drop(&mut self) {
-        assert!(
-            self.disarmed || std::thread::panicking(),
-            "borrowed exec settlement quarantined mm {} without running its owed quarantine drain",
-            self.quarantined.raw()
-        );
+        if !self.disarmed && !std::thread::panicking() {
+            carrick_fatal::carrick_fatal!(
+                "hal::fork_stock",
+                "borrowed exec settlement quarantined mm {} without running its owed quarantine drain",
+                self.quarantined.raw()
+            );
+        }
     }
 }
 
