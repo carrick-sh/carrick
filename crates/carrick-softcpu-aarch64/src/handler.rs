@@ -40,19 +40,6 @@ pub struct MemoryFault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeGeneration(pub u64);
 
-/// Direct RAM loans for one native block. The second page may be the same
-/// physical backing as the first, even when the virtual addresses differ.
-#[derive(Default)]
-pub enum InlineRam<'a> {
-    #[default]
-    None,
-    Separate {
-        read: Option<&'a [u8; PAGE as usize]>,
-        write: Option<&'a mut [u8; PAGE as usize]>,
-    },
-    Shared(&'a mut [u8; PAGE as usize]),
-}
-
 /// One distinct 4 KiB direct-access RAM page loaned for a single native block.
 pub enum InlinePage<'a> {
     Read(&'a [u8; PAGE as usize]),
@@ -82,33 +69,6 @@ impl<'a> InlineRamSlots<'a> {
         write: [Option<u8>; 2],
     ) -> Self {
         Self { pages, read, write }
-    }
-
-    /// Lift a single-slot [`InlineRam`] loan into slot 0.
-    #[must_use]
-    pub fn from_single(ram: InlineRam<'a>) -> Self {
-        match ram {
-            InlineRam::None => Self::default(),
-            InlineRam::Separate { read, write } => {
-                let has_read = read.is_some();
-                let has_write = write.is_some();
-                Self {
-                    pages: [
-                        read.map(InlinePage::Read),
-                        write.map(InlinePage::ReadWrite),
-                        None,
-                        None,
-                    ],
-                    read: [has_read.then_some(0), None],
-                    write: [has_write.then_some(1), None],
-                }
-            }
-            InlineRam::Shared(page) => Self {
-                pages: [Some(InlinePage::ReadWrite(page)), None, None, None],
-                read: [Some(0), None],
-                write: [Some(0), None],
-            },
-        }
     }
 
     /// Return `(read_ptrs, write_ptrs)` for the block frame slots.
@@ -156,21 +116,15 @@ pub trait GuestMemory {
         self.read(address, bytes)
     }
 
-    /// Borrow direct-access RAM for this block only. Writable loans must
-    /// exclude code-tracked frames and memory with provider side effects.
-    fn inline_ram(&mut self, _read: Option<FrameGpa>, _write: Option<FrameGpa>) -> InlineRam<'_> {
-        InlineRam::None
-    }
-
     /// Borrow up to two read and two write direct-access RAM pages for this
-    /// block launch (e.g., stack page + data/zone page). Defaults to borrowing
-    /// only slot 0 through [`Self::inline_ram`].
+    /// block launch (e.g., stack page + data/zone page). Writable loans must
+    /// exclude code-tracked frames and memory with provider side effects.
     fn inline_ram_slots(
         &mut self,
-        reads: [Option<FrameGpa>; 2],
-        writes: [Option<FrameGpa>; 2],
+        _reads: [Option<FrameGpa>; 2],
+        _writes: [Option<FrameGpa>; 2],
     ) -> InlineRamSlots<'_> {
-        InlineRamSlots::from_single(self.inline_ram(reads[0], writes[0]))
+        InlineRamSlots::default()
     }
 
     /// Identify the inventory whose code generations stay valid across

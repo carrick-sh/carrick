@@ -10,7 +10,7 @@ use crate::facade::SoftStage2;
 use carrick_guest_arch::FrameGpa;
 use carrick_hal::MemPerms;
 use carrick_hal::trap::TrapError;
-use carrick_softcpu_aarch64::handler::{CodeGeneration, GuestMemory, InlineRam, MemoryFault};
+use carrick_softcpu_aarch64::handler::{CodeGeneration, GuestMemory, MemoryFault};
 use carrick_softcpu_aarch64::state::VirtualAddress;
 use carrick_softmmu::{ExtentTableId, PAGE_SIZE_4K};
 
@@ -117,10 +117,6 @@ impl GuestMemory for SoftMemory {
         self.stage2.write(address, bytes)
     }
 
-    fn inline_ram(&mut self, read: Option<FrameGpa>, write: Option<FrameGpa>) -> InlineRam<'_> {
-        self.stage2.inline_ram(read, write)
-    }
-
     fn inline_ram_slots(
         &mut self,
         reads: [Option<FrameGpa>; 2],
@@ -148,7 +144,7 @@ mod tests {
     use crate::facade::{SoftStage2, Stage2AbortAccess, Stage2AbortReason};
     use carrick_guest_arch::FrameGpa;
     use carrick_hal::MemPerms;
-    use carrick_softcpu_aarch64::handler::{GuestMemory, InlineRam};
+    use carrick_softcpu_aarch64::handler::GuestMemory;
     use carrick_softcpu_aarch64::state::VirtualAddress;
     use carrick_softmmu::PAGE_SIZE_4K;
 
@@ -182,13 +178,16 @@ mod tests {
         let gen1 = memory.mark_code_page(frame).expect("mark RWX code page");
         assert_eq!(memory.code_generation(frame), Some(gen1));
         assert_eq!(memory.stage2().code_generation(frame), Some(gen1));
-        assert!(matches!(
-            memory.inline_ram(Some(frame), Some(frame)),
-            InlineRam::Separate {
-                read: Some(_),
-                write: None
-            }
-        ));
+        let (reads, writes) = memory
+            .inline_ram_slots([Some(frame), Some(frame)], [Some(frame), Some(frame)])
+            .ptrs();
+        assert_ne!(reads[0], 0, "code page remains readable in slot 0");
+        assert_ne!(reads[1], 0, "code page remains readable in slot 1");
+        assert_eq!(
+            writes,
+            [0, 0],
+            "code page must never get a write loan in either slot"
+        );
 
         memory
             .stage2_mut()
@@ -229,13 +228,16 @@ mod tests {
         let abort = memory.stage2().last_abort().expect("write abort");
         assert_eq!(abort.access, Stage2AbortAccess::Write);
         assert_eq!(abort.reason, Stage2AbortReason::PermissionDenied);
-        assert!(matches!(
-            memory.inline_ram(Some(frame), Some(frame)),
-            InlineRam::Separate {
-                read: Some(_),
-                write: None
-            }
-        ));
+        let (reads, writes) = memory
+            .inline_ram_slots([Some(frame), Some(frame)], [Some(frame), Some(frame)])
+            .ptrs();
+        assert_ne!(reads[0], 0, "stage-2 RO page remains readable in slot 0");
+        assert_ne!(reads[1], 0, "stage-2 RO page remains readable in slot 1");
+        assert_eq!(
+            writes,
+            [0, 0],
+            "stage-2 RO page must never receive a write loan in slot 0 or slot 1"
+        );
 
         memory
             .stage2_mut()
@@ -281,27 +283,74 @@ mod tests {
             .expect("2-page window");
         let f0 = FrameGpa::new(multi_base);
         let f1 = FrameGpa::new(multi_base + PAGE_SIZE_4K);
-        assert!(matches!(
-            memory.inline_ram(Some(f0), Some(f1)),
-            InlineRam::Separate {
-                read: Some(_),
-                write: Some(_)
-            }
-        ));
-        assert!(matches!(
-            memory.inline_ram(Some(FrameGpa::new(multi_base + 16)), Some(f1)),
-            InlineRam::Separate {
-                read: None,
-                write: Some(_)
-            }
-        ));
-        assert!(matches!(
-            memory.inline_ram(Some(f0), Some(FrameGpa::new(multi_base + 16))),
-            InlineRam::Separate {
-                read: Some(_),
-                write: None
-            }
-        ));
+        let misaligned = FrameGpa::new(multi_base + 16);
+        let (reads, writes) = memory
+            .inline_ram_slots([Some(f0), Some(f1)], [Some(f1), Some(f0)])
+            .ptrs();
+        assert_ne!(reads[0], 0);
+        assert_ne!(reads[1], 0);
+        assert_eq!(reads[0], writes[1]);
+        assert_eq!(reads[1], writes[0]);
+        assert_ne!(reads[0], reads[1]);
+
+        let (reads, writes) = memory
+            .inline_ram_slots([Some(misaligned), None], [None, None])
+            .ptrs();
+        assert_eq!(reads[0], 0, "misaligned read frame refused in slot 0");
+        assert_eq!(writes, [0, 0]);
+
+        let (reads, writes) = memory
+            .inline_ram_slots([None, Some(misaligned)], [None, None])
+            .ptrs();
+        assert_eq!(reads[1], 0, "misaligned read frame refused in slot 1");
+        assert_eq!(writes, [0, 0]);
+
+        let (reads, writes) = memory
+            .inline_ram_slots([None, None], [Some(misaligned), None])
+            .ptrs();
+        assert_eq!(reads, [0, 0]);
+        assert_eq!(writes[0], 0, "misaligned write frame refused in slot 0");
+
+        let (reads, writes) = memory
+            .inline_ram_slots([None, None], [None, Some(misaligned)])
+            .ptrs();
+        assert_eq!(reads, [0, 0]);
+        assert_eq!(writes[1], 0, "misaligned write frame refused in slot 1");
+
+        // Non-code data page demoted to stage-2 RO: must be refused in both
+        // write slots solely by stage-2 write permission (is_code_page is false).
+        memory
+            .stage2_mut()
+            .protect_stage2(
+                f1.raw(),
+                PAGE_SIZE_4K,
+                MemPerms {
+                    read: true,
+                    write: false,
+                    exec: false,
+                },
+            )
+            .expect("protect non-code f1 RO");
+        let (reads, writes) = memory
+            .inline_ram_slots([Some(f0), Some(f1)], [Some(f0), Some(f1)])
+            .ptrs();
+        assert_ne!(reads[0], 0);
+        assert_ne!(reads[1], 0);
+        assert_ne!(writes[0], 0, "RW f0 still writable in slot 0");
+        assert_eq!(
+            writes[1], 0,
+            "stage-2 RO non-code f1 must never receive a write loan in slot 1"
+        );
+        let (reads, writes) = memory
+            .inline_ram_slots([Some(f1), Some(f0)], [Some(f1), Some(f0)])
+            .ptrs();
+        assert_ne!(reads[0], 0);
+        assert_ne!(reads[1], 0);
+        assert_eq!(
+            writes[0], 0,
+            "stage-2 RO non-code f1 must never receive a write loan in slot 0"
+        );
+        assert_ne!(writes[1], 0, "RW f0 still writable in slot 1");
 
         memory.unmap_frame(frame).expect("unmap");
         memory.unmap_frame(frame).expect("idempotent unmap");

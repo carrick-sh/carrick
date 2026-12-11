@@ -3722,7 +3722,7 @@ fn soft_host_alias_partial_unmap_middle_hole_faults_on_load() {
 
 #[test]
 fn soft_memory_shares_stage2_extent_table_and_enforces_alignment_and_perms() {
-    use carrick_softcpu_aarch64::handler::{GuestMemory, InlineRam};
+    use carrick_softcpu_aarch64::handler::GuestMemory;
     use carrick_softcpu_aarch64_host::SoftMemory;
 
     let mut memory = SoftMemory::new().expect("allocate SoftMemory");
@@ -3750,13 +3750,14 @@ fn soft_memory_shares_stage2_extent_table_and_enforces_alignment_and_perms() {
         .expect("map 2-page RWX window");
     let code_gen = memory.mark_code_page(f0).expect("mark code page");
     assert_eq!(memory.stage2().code_generation(f0), Some(code_gen));
-    assert!(matches!(
-        memory.inline_ram(Some(FrameGpa::new(base + 8)), Some(f1)),
-        InlineRam::Separate {
-            read: None,
-            write: Some(_),
-        }
-    ));
+    let misaligned = FrameGpa::new(base + 8);
+    let (reads, writes) = memory
+        .inline_ram_slots([Some(misaligned), Some(f0)], [Some(f1), Some(misaligned)])
+        .ptrs();
+    assert_eq!(reads[0], 0);
+    assert_ne!(reads[1], 0);
+    assert_ne!(writes[0], 0);
+    assert_eq!(writes[1], 0);
     memory
         .stage2_mut()
         .protect_stage2(
@@ -3770,6 +3771,13 @@ fn soft_memory_shares_stage2_extent_table_and_enforces_alignment_and_perms() {
         )
         .expect("protect RO");
     let sentinel = [0x11, 0x22, 0x33, 0x44];
+    let (reads, writes) = memory
+        .inline_ram_slots([Some(f1), Some(f0)], [Some(f1), Some(f0)])
+        .ptrs();
+    assert_ne!(reads[0], 0);
+    assert_ne!(reads[1], 0);
+    assert_ne!(writes[0], 0);
+    assert_eq!(writes[1], 0, "stage-2 RO page refused in write slot 1");
     assert!(memory.write(VirtualAddress(base), &sentinel).is_err());
     let mut readback = [0xffu8; 4];
     memory

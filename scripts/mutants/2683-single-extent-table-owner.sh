@@ -4,7 +4,7 @@
 #   M2: SoftMemory::fetch routes to read, bypassing stage-2 execute permission.
 #   M3: SoftMemory::map_zero drops the has_mapped_frame idempotency guard.
 #   M4: memory.rs constructs a second ExtentTable::new().
-#   M5: SoftStage2::inline_ram drops read-frame page alignment check.
+#   M5: SoftStage2::inline_ram_slots drops read-frame page alignment check.
 #   M6: SoftMemory::write routes to write_gpa_bytes, bypassing stage-2 write permission.
 #   M7: facade.rs adds a type-aliased stored & populated mirror ExtentTable on SoftStage2.
 set -uo pipefail
@@ -57,10 +57,12 @@ mutate() {
             stage2: SoftStage2::new()?,
         })
     }' "$mem" ;;
-    M5) replace '        let read_ptr = read.and_then(|frame| {
+    M5) replace '        let resolve_read = |slot: Option<FrameGpa>| -> Option<*const [u8; PAGE_BYTES_USIZE]> {
+            let frame = slot?;
             if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
                 return None;
-            }' '        let read_ptr = read.and_then(|frame| {' "$fac" ;;
+            }' '        let resolve_read = |slot: Option<FrameGpa>| -> Option<*const [u8; PAGE_BYTES_USIZE]> {
+            let frame = slot?;' "$fac" ;;
     M6) replace '        self.stage2.write(address, bytes)' '        self.stage2.write_gpa_bytes(address.0, bytes).map_err(|_| MemoryFault { address })' "$mem" ;;
     M7) replace 'pub struct SoftStage2 {
     geometry: MappingGeometry,
