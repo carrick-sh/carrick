@@ -167,9 +167,9 @@ sibling. The zone-wait half of 1.6 has to move onto the carrier seat first.
    1.3. It is generic in the seat and binding, so every `CarrierExecutor`
    carrier whose births are host-owned uses it. The born thread's first
    image comes from the root's published image and the born frame through
-   the existing `ProcessThreadCpuReservation::for_born`
-   (`thread_adoption.rs:112`), which moves beside the ARM load identity in
-   `executor/carrier/aarch64.rs` (moved, not copied; HVF keeps calling it).
+   the existing `ProcessThreadCpuTemplate` / `ProcessThreadCpuReservation::for_born`
+   (`thread_adoption.rs:112`), reused in place: the HVF factory and this one
+   call the same derivation.
 2. **One seat.** `per_vm_vcpu_max` stays 1 (s3b-plan 2.4). The pool runs
    one bound worker; threads take turns on slot 0.
 3. **The profile becomes `Siblings`,** not `RingScheduled` as s3b-plan 2.4
@@ -179,14 +179,24 @@ sibling. The zone-wait half of 1.6 has to move onto the carrier seat first.
    `RingScheduled` names CPL0's native-owned ring tasks. The only reader is
    the `RootOnly` refusal, so the choice is reversible. *Alternative:*
    `RingScheduled`, if the director wants the name to follow "one seat".
-4. **The zone-wait settlement moves to a shared ARM layer.** The three
-   non-trivial arms of 1.6 are ARM EL1 logic, not HVF mechanics. They move
-   out of `ProductionHvpatchLoopJob` into `executor/carrier/aarch64.rs` as
-   functions over a small trait (snapshot the stopped vCPU, discard a
-   terminal syscall continuation, the loaded binding's save slot), and both
-   the HVF job and `SoftA64ExitService` call them. The tests of
-   `reconcile_zone_exit` move with them and run on the soft carrier in
-   hosted CI (rule 16).
+4. **The zone wait is built from the neutral pieces, and shared ARM rules
+   move to the shared ARM layer.** The arms of 1.6 are ARM EL1 logic, not
+   HVF mechanics. The soft seat's park uses the same neutral calls the HVF
+   job does (`ZoneTables::unhome`, `ContinuationCapture::from_lease`,
+   `BlockedContinuation::from_zone_park`), and its resume uses the neutral
+   `materialize_zone_at`. The rule both carriers apply at resume (how a
+   wait's handback becomes its return value) moves into
+   `executor/carrier/aarch64.rs::zone_wait_return`, and the HVF job calls
+   it. **Staged:** this PR serves the plain park (`Held{None, Some(own)}`
+   with no object operation in custody) for a thread with live siblings.
+   The process's only thread, and a park with an object operation in
+   custody (a ring pipe or socket wait), keep today's path: the seat stays
+   theirs on the idle entry. Moving the object-operation resume
+   (`resume_ipc_operation`) and the `Held{Some(current), _}` arm out of
+   `ProductionHvpatchLoopJob` is the follow-up; on one seat the second
+   cannot arise, because every parked sibling is unhomed before another
+   thread loads, so EL1 never switches a second thread in on the slot. The
+   seat refuses that settlement loudly rather than guess.
 5. **The process's threads share one futex table,** owned by the pool's
    shared service state and handed to each binding.
 
@@ -227,9 +237,10 @@ services the exit of the task it holds.
   `:2629`), each with a `[[retired]]` entry.
 - `soft_carrier_boot_stamps_one_root_only_capability_record`
   (`tests/soft_seats.rs:2013`) is rewritten to assert the new value.
-- `SoftZoneExit::IdleWithRootParked`, `SoftA64Seat::idle_parked` and
-  `SoftZone::serve_idle_exit`'s loaded-lane use: the keep-it-loaded path of
-  2.3, replaced by the zone wait.
+- `SoftZoneExit::IdleWithRootParked` becomes `Parked { own }`. The
+  keep-it-loaded path of 2.3 (`SoftA64Seat::idle_parked`,
+  `SoftZone::serve_idle_exit`) stays for the two staged cases of 3.1 item 4
+  and goes when they are served by the zone wait.
 - `build_sibling_builder` / `materialize_sibling` on the soft VMM
   (`facade.rs:4611`, `:4622`) stay refusing: nothing calls them on this
   path. They go with the legacy single-process loop (#3816's follow-up).

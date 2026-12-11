@@ -896,6 +896,9 @@ impl SoftA64ExitService {
             })
             .map_err(TrapError::Hypervisor)?
         };
+        // The seat is released whole: nothing of an earlier idle-entry
+        // stay of this thread carries over to the next task it holds.
+        lane.seat_mut().idle_parked = false;
         let capture = ContinuationCapture::from_lease(
             &context,
             submission.execution_lease_mut()?,
@@ -923,7 +926,6 @@ impl SoftA64ExitService {
         record: carrick_el1_abi::RecordRef,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
-        use carrick_el1_abi::Handback;
         use carrick_sched_core::object_wait::ResumeDisposition;
 
         use crate::vcpu_loop::executor::residency::{ZoneResumeOrigin, materialize_zone_at};
@@ -945,19 +947,13 @@ impl SoftA64ExitService {
                 "a zone resume of a thread parked with an object operation",
             ));
         }
-        let value: Option<i64> = match parked.handback() {
-            Some(Handback::Woken) => Some(parked.result() as i64),
-            Some(Handback::Resumed) => None,
-            Some(Handback::Timeout) => Some(carrick_abi::LINUX_ETIMEDOUT.guest_retval()),
-            Some(Handback::Signal) => Some(carrick_abi::LINUX_EINTR.guest_retval()),
-            // The host needed it runnable: the wait ends as a spurious wake.
-            Some(Handback::Control | Handback::GroupStop) => Some(0),
-            handback @ (Some(Handback::Cancelled | Handback::Service) | None) => {
-                return Err(TrapError::Hypervisor(format!(
+        let value = super::aarch64::zone_wait_return(parked.handback(), parked.result()).map_err(
+            |handback| {
+                TrapError::Hypervisor(format!(
                     "soft A64 zone resume of record {record:?} with handback {handback:?}"
-                )));
-            }
-        };
+                ))
+            },
+        )?;
         let disposition = parked.resume_disposition();
         let base = binding.loaded_image()?;
         let materialized = materialize_zone_at(

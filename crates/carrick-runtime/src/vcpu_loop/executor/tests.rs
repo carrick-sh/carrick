@@ -10823,6 +10823,18 @@ fn abi_born_sibling_adopting(
         .task()
         .install_thread_adoption_factory(Arc::new(BirthCapacity(parent.task().key(), adopt)))
         .unwrap();
+    abi_born_sibling_published(kernel, parent)
+}
+
+/// Publish a real EL1 birth on `parent`'s process, whose task already holds
+/// its adoption factory: the factory reserves the birth's capacity, and the
+/// ledger hands that reservation back at the first host entry.
+#[cfg(test)]
+pub(crate) fn abi_born_sibling_published(
+    kernel: &Arc<Kernel>,
+    parent: &KernelContext,
+) -> KernelContext {
+    use carrick_el1_abi::Lifecycle;
     // The first host clone replenishes executable ABI birth capacity. Hardware
     // adoption is scripted by FakeFactory; birth and graph publication are real.
     let bootstrap_sibling = sibling(kernel, parent, parent.thread().key().tid.raw() + 100);
