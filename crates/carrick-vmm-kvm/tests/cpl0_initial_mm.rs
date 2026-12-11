@@ -11340,11 +11340,40 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
     factory
         .fixture_pin_native_thread(sibling_tid, carrick_guest_arch::CpuId::new(1))
         .expect("pin sibling to CPU 1");
-    let before = factory.live_memslots().expect("memslots before unmap+fork");
+    let before = factory.live_memslots().expect("memslots before fork");
 
-    // Run leader through munmap(old_map), mmap(new_map), fork lend (1st
-    // FORK_STOCK_PORT), and hold at fork reserve (2nd FORK_STOCK_PORT, where
-    // the parent root is published fork-pending).
+    // 1. Run sibling first so it selects its fault window on `new_map` in CPL0
+    //    and stops at `OWNER_GRANT_PORT` (before `fork_pending` is set, so
+    //    CPL0 fault selection itself succeeds and reaches the host).
+    let mut sibling_grant = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling selects fault window");
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT =>
+            {
+                sibling_grant = Some(exit);
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling doorbell before grant")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit before grant: {other:?}"),
+        }
+    }
+    let sibling_grant = sibling_grant.expect("sibling reached OWNER_GRANT_PORT");
+
+    // 2. Run leader through fork lend (1st FORK_STOCK_PORT) and hold at fork
+    //    reserve (2nd FORK_STOCK_PORT, where the parent root is published
+    //    fork-pending and `fork_stock.loan_names(mm)` is true).
     let mut fork_stock_seen = 0usize;
     let mut held_reserve = None;
     for _ in 0..128 {
@@ -11394,19 +11423,31 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
     }
     let held_reserve = held_reserve.expect("leader reached fork reserve with fork_pending");
 
-    // While fork_pending is held, sibling touches new_map: settled_pause
-    // replies ForkLoanPending while mm_has_owed_returns is true, so sibling
-    // must park on PendingEdit with zero fresh memslots.
+    // 3. Service sibling's held `OWNER_GRANT_PORT` while `fork_pending` is
+    //    active: `prepare_native_backing_grant` sees `ForkLoanPending` + live
+    //    owed returns and returns `PortalOwnerWait(PendingEdit)`. Resuming the
+    //    sibling must park directly with zero extra `OWNER_GRANT_PORT`
+    //    crossings (no fresh extent allocated or withdrawn).
+    assert!(
+        sibling
+            .service_idle_peer_doorbell(&sibling_grant, |_, _| {})
+            .expect("serve sibling grant while fork pending")
+            .is_none()
+    );
     let saw_sibling_marker = std::cell::Cell::new(false);
+    let owner_grants_while_pending = std::cell::Cell::new(0usize);
     run_until_idle(
         &factory,
         carrick_guest_arch::CpuId::new(1),
         || {
             let exit = sibling
                 .fixture_run_idle_peer()
-                .expect("sibling faults on new_map while fork pending");
+                .expect("sibling parks on PendingEdit while fork pending");
             match exit {
-                CarrierRunExit::PhysicalDoorbell { .. } => {
+                CarrierRunExit::PhysicalDoorbell { port, .. } => {
+                    if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT {
+                        owner_grants_while_pending.set(owner_grants_while_pending.get() + 1);
+                    }
                     assert!(
                         sibling
                             .service_idle_peer_doorbell(&exit, |_, _| {})
@@ -11427,6 +11468,11 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
     assert!(
         !saw_sibling_marker.get(),
         "sibling must park on PendingEdit instead of reaching marker while fork_pending blocks owed-return settlement"
+    );
+    assert_eq!(
+        owner_grants_while_pending.get(),
+        0,
+        "ForkLoanPending must return PortalOwnerWait(PendingEdit) directly without preparing/withdrawing a fresh backing grant"
     );
     let while_pending = factory
         .live_memslots()
@@ -11605,6 +11651,7 @@ fn production_reservations_busy_parks_reuse_until_root_released() {
             .is_none()
     );
     let saw_marker_while_held = std::cell::Cell::new(false);
+    let owner_grants_while_held = std::cell::Cell::new(0usize);
     run_until_idle(
         &factory,
         carrick_guest_arch::CpuId::new(0),
@@ -11614,7 +11661,10 @@ fn production_reservations_busy_parks_reuse_until_root_released() {
                 .expect("leader parks on Reservations")
                 .exit;
             match exit {
-                CarrierRunExit::PhysicalDoorbell { .. } => {
+                CarrierRunExit::PhysicalDoorbell { port, .. } => {
+                    if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT {
+                        owner_grants_while_held.set(owner_grants_while_held.get() + 1);
+                    }
                     assert!(
                         leader
                             .service_physical_doorbell(task, &exit, |_, _| {})
@@ -11635,6 +11685,11 @@ fn production_reservations_busy_parks_reuse_until_root_released() {
     assert!(
         !saw_marker_while_held.get(),
         "leader must park on Reservations instead of reaching marker 2 while owed returns cannot settle"
+    );
+    assert_eq!(
+        owner_grants_while_held.get(),
+        0,
+        "Reservations contention with live owed returns must return PortalOwnerWait(Reservations) directly without preparing/withdrawing a fresh backing grant"
     );
     let while_held = factory
         .live_memslots()
