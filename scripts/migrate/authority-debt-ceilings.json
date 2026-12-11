@@ -934,6 +934,13 @@
     },
     {
       "family": "fatal_carrier_fault",
+      "operation": "fatal:hal::fork_stock",
+      "owner": "carrick_hal::fork_stock::<BorrowedExecDrain as Drop>::drop",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "fatal_carrier_fault",
       "operation": "fatal:hal::kernel_wake",
       "owner": "carrick_hal::threaded::<GenericVcpuRegistry as VcpuRegistry>::publish_kernel_wake_debt",
       "lane": "shared",

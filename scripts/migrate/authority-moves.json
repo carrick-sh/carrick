@@ -584,6 +584,10 @@
     {
       "owner": "carrick_hal::timer_owner::TimerOwner::schedule",
       "issue": 3833
+    },
+    {
+      "owner": "carrick_hal::fork_stock::<BorrowedExecDrain as Drop>::drop",
+      "issue": 3896
     }
   ],
   "terminal_custody": [
