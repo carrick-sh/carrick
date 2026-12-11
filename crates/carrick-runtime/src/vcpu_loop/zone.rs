@@ -4119,30 +4119,35 @@ mod ipc_tests {
                 engine_a.terminal_continuation_discards, 0,
                 "OwnerZoneParked must keep the live HostTrap mailbox continuation"
             );
-            // Negative witness: a record carrying a foreign serial is rejected.
-            let foreign_rec = zone
-                .alloc_record(ThreadIdentity {
-                    tid: 9,
-                    serial: 999,
-                    mm: mm_raw,
-                    file_table: 1,
-                    generation: 1,
-                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                    affinity: 1,
-                    lifecycle_page: 0,
-                    control_slot: 0,
-                })
-                .unwrap();
-            let foreign_ref = zone.record_ref(foreign_rec);
+            // Negative witness: a live parked record whose metadata receipt
+            // serial does not match the caller's expected serial is rejected.
+            let foreign_wait = owner_portal.observe_editor_wait();
+            let OwnerZoneParkAttempt::Parked {
+                record: foreign_ref,
+                ..
+            } = enroll_owner_memory_zone_record(
+                &context,
+                Some(mm_raw),
+                11,
+                &mut engine_a,
+                Some(ZoneExit::Syscall { completed: true }),
+                foreign_wait,
+                false,
+            )
+            .unwrap()
+            else {
+                panic!("foreign-serial negative witness must enroll a live parked record");
+            };
+            let foreign_err = consume_owner_zone_record(
+                zone,
+                foreign_ref,
+                context.thread().key().serial.raw().wrapping_add(77),
+                false,
+            )
+            .expect_err("consume_owner_zone_record must reject a mismatched metadata serial");
             assert!(
-                consume_owner_zone_record(
-                    zone,
-                    foreign_ref,
-                    context.thread().key().serial.raw(),
-                    false,
-                )
-                .is_err(),
-                "consume_owner_zone_record must reject a record without the caller's metadata serial"
+                foreign_err.to_string().contains("another operation"),
+                "expected foreign-serial refusal, got: {foreign_err}"
             );
             // Release editor -> record hands back -> authenticate & resume to Complete.
             drop(editor);
