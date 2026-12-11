@@ -10814,6 +10814,233 @@ fn serial_host_root_renames_lower_file_and_keeps_inode() {
     );
 }
 
+/// Build the `kernel.vfs.cow-upper` clean-room probe (#3573) as a static
+/// `x86_64-unknown-linux-musl` ELF and return `(source_sha256, elf_bytes)`.
+fn build_vfs_cow_upper_x86_probe() -> (String, Vec<u8>) {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let fixture = repo_root.join("crates/carrick-conformance-next/tests/fixtures/vfs-cow-upper");
+    let source_sha256 = carrick_xtask::provision::compute_sha256(&fixture.join("src/main.rs"))
+        .expect("hash vfs-cow-upper probe source");
+    let target_dir = repo_root.join("target/vfs-cow-upper");
+    let status = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--manifest-path",
+        ])
+        .arg(fixture.join("Cargo.toml"))
+        .args(["--target", "x86_64-unknown-linux-musl"])
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARRICK_VFS_COW_UPPER_SOURCE_SHA256", &source_sha256)
+        .env(
+            "RUSTFLAGS",
+            "-C linker=rust-lld -C linker-flavor=ld.lld -C relocation-model=static -C link-arg=--no-pie",
+        )
+        .status()
+        .expect("build vfs-cow-upper x86_64-unknown-linux-musl fixture");
+    assert!(
+        status.success(),
+        "cargo build vfs-cow-upper (x86_64-unknown-linux-musl): {status}"
+    );
+    let probe = target_dir.join("x86_64-unknown-linux-musl/release/vfs-cow-upper");
+    let elf = std::fs::read(&probe).expect("read vfs-cow-upper x86_64-musl ELF");
+    (source_sha256, elf)
+}
+
+/// Populate an immutable lower directory with the exact entries exercised by
+/// `crates/carrick-conformance-next/tests/fixtures/vfs-cow-upper/src/main.rs`
+/// (matching `python@sha256:5b5fe805…`).
+fn populate_vfs_cow_upper_lower(lower: &std::path::Path) {
+    for dir in [
+        "etc",
+        "etc/skel",
+        "usr/share/base-files",
+        "usr/share/doc/base-files",
+        "tmp",
+    ] {
+        std::fs::create_dir_all(lower.join(dir)).expect("create lower dir");
+    }
+    let profile_md5sums = vec![b'a'; 713];
+    for (rel, contents) in [
+        ("etc/debian_version", b"13.8\n".as_slice()),
+        ("etc/issue", b"Debian GNU/Linux 13 \\n \\l\n\n".as_slice()),
+        ("etc/issue.net", b"Debian GNU/Linux 13\n".as_slice()),
+        ("etc/host.conf", b"multi on\n".as_slice()),
+        (
+            "etc/passwd",
+            b"root:x:0:0:root:/root:/bin/bash\n".as_slice(),
+        ),
+        ("etc/skel/.bash_logout", b"# bash_logout\n".as_slice()),
+        ("etc/skel/.bashrc", b"# bashrc\n".as_slice()),
+        ("etc/skel/.profile", b"# profile\n".as_slice()),
+        (
+            "usr/share/base-files/dot.bashrc",
+            b"# dot.bashrc\n".as_slice(),
+        ),
+        (
+            "usr/share/base-files/dot.profile",
+            b"# dot.profile\n".as_slice(),
+        ),
+        (
+            "usr/share/base-files/dot.profile.md5sums",
+            b"0000\n".as_slice(),
+        ),
+        ("usr/share/base-files/info.dir", b"info\n".as_slice()),
+        ("usr/share/base-files/motd", b"motd\n".as_slice()),
+        ("usr/share/base-files/profile", b"profile\n".as_slice()),
+        (
+            "usr/share/base-files/profile.md5sums",
+            profile_md5sums.as_slice(),
+        ),
+        (
+            "usr/share/base-files/staff-group-for-usr-local",
+            b"Current staff-group-for-usr-local\n".as_slice(),
+        ),
+        (
+            "usr/share/doc/base-files/copyright",
+            b"Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
+                .as_slice(),
+        ),
+    ] {
+        std::fs::write(lower.join(rel), contents).expect("seed lower file");
+    }
+}
+
+/// Red-first x86 KVM witness for `kernel.vfs.cow-upper` (#3573): runs the
+/// clean-room `vfs-cow-upper` probe on the production CPL0 KVM pool with an
+/// immutable lower (`RootFs::from_immutable_host_dir`) and a sparse
+/// `HostFsBackend` upper, asserting every row against the native x86_64 Docker
+/// (`overlay2`) oracle and the 2026-12-03 director rulings.
+///
+/// Un-ignore in phase 2 once every layered-root row matches the oracle.
+#[test]
+#[ignore = "red-first (#3573): phase 2 closes layered-root COW gaps on x86 KVM"]
+fn serial_host_root_vfs_cow_upper_semantics() {
+    let (source_sha256, elf) = build_vfs_cow_upper_x86_probe();
+    let lower = tempfile::tempdir().expect("lower root");
+    populate_vfs_cow_upper_lower(lower.path());
+    let upper = tempfile::tempdir().expect("upper scratch");
+    let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path())
+        .expect("immutable image rootfs");
+    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::with_rootfs(rootfs);
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(upper.path()).expect("host upper"),
+    ));
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+    let outcome = kvm_pool_fixture::try_run_program_with_dispatcher(
+        &program,
+        8192,
+        ROOT_AFFINITY_LOADED,
+        |_| {},
+        dispatcher,
+    )
+    .expect("production vfs-cow-upper KVM run");
+    assert_eq!(
+        outcome.run.exit_code,
+        0,
+        "vfs-cow-upper exit_code={}, stderr={}",
+        outcome.run.exit_code,
+        String::from_utf8_lossy(&outcome.run.stderr),
+    );
+    assert!(!outcome.run.trap_limit_hit, "trap_limit_hit");
+    assert_eq!(outcome.run.terminating_signal, None);
+    assert!(
+        outcome.run.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&outcome.run.stderr)
+    );
+    let observed = String::from_utf8(outcome.run.stdout.clone()).expect("utf8 stdout");
+    eprintln!("VFS_COW_UPPER_X86 observed:\n{observed}");
+
+    // Immutable lower must remain completely untouched after every probe mutation.
+    assert_eq!(
+        std::fs::read(lower.path().join("etc/debian_version")).expect("lower debian_version"),
+        b"13.8\n"
+    );
+    assert_eq!(
+        std::fs::read(lower.path().join("etc/issue")).expect("lower issue"),
+        b"Debian GNU/Linux 13 \\n \\l\n\n"
+    );
+    assert!(
+        lower
+            .path()
+            .join("usr/share/doc/base-files/copyright")
+            .exists()
+    );
+
+    let oracle: serde_json::Value = serde_json::from_str(include_str!(
+        "../../carrick-conformance-next/tests/fixtures/vfs-cow-upper/oracle.json"
+    ))
+    .expect("parse vfs-cow-upper oracle.json");
+    assert_eq!(
+        oracle["source_sha256"].as_str(),
+        Some(source_sha256.as_str()),
+        "probe source_sha256 must match oracle.json"
+    );
+    let expected = oracle["stdout"].as_str().expect("oracle stdout");
+    fn parse_rows(text: &str) -> Vec<(&str, &str)> {
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .collect()
+    }
+    let observed_rows = parse_rows(&observed);
+    let expected_rows = parse_rows(expected);
+    let row_val = |key: &str| -> Option<&str> {
+        observed_rows
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+    };
+
+    let mut mismatches = Vec::new();
+    for (key, want) in &expected_rows {
+        let got = row_val(key);
+        if got != Some(*want) {
+            let line = format!("{key}: oracle={want} carrick={got:?}");
+            eprintln!("VFS_COW_UPPER_X86 DIFF {line}");
+            mismatches.push(line);
+        }
+    }
+
+    // Director rulings (2026-12-03, #3573/#3574): checked explicitly so row-level
+    // semantic divergences fail independently of the ARM64 oracle bless.
+    assert_eq!(
+        row_val("rename_lower_dir_errno"),
+        Some("18"),
+        "director ruling: lower-directory rename must return EXDEV (18); all mismatches:\n{}",
+        mismatches.join("\n")
+    );
+    assert_eq!(
+        row_val("rename_lower_dir_child_stat_errno"),
+        Some("2"),
+        "director ruling: failed lower-directory rename target child must be ENOENT (2); all mismatches:\n{}",
+        mismatches.join("\n")
+    );
+    assert_eq!(
+        row_val("rename_lower_dir_source_child_stat_errno"),
+        Some("0"),
+        "director ruling: lower-directory rename must keep source children intact; all mismatches:\n{}",
+        mismatches.join("\n")
+    );
+    assert_eq!(
+        row_val("dir_nlink_after_mkdir"),
+        Some("1"),
+        "director ruling: merged directory st_nlink must be 1; all mismatches:\n{}",
+        mismatches.join("\n")
+    );
+    assert!(
+        mismatches.is_empty(),
+        "vfs-cow-upper x86 KVM layered-root mismatches against native x86_64 Docker oracle ({} rows):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+    assert_eq!(observed, expected);
+}
+
 /// S3a (#3592) `carrick_hal::CarrierCpu` contract, KVM x86: a kick delivered
 /// after `arm_run_kick` returns makes the next guest entry return `Kick`
 /// before any guest instruction retires. Driven through the production worker
