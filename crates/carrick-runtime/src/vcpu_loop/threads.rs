@@ -1605,99 +1605,110 @@ impl KernelState {
         &self,
         context: &carrick_kernel::kernel::KernelContext,
     ) -> Result<usize, RuntimeError> {
-        let page = context.lifecycle_page();
-        if page.exit_wait().is_none() {
-            return Ok(0);
-        }
-        {
-            let mut dispatched = self.native_terminal_wakes.lock();
-            if dispatched
-                .as_ref()
-                .is_some_and(|owned| owned.page_address() == page.page_address())
-            {
-                return Ok(0);
-            }
-            *dispatched = Some(page.clone());
-        }
-        // An EL1 birth already committed before Closing may still owe its
-        // host graph publication. Resolve those exact members before waking.
-        context.kernel().settle_thread_ledger();
         let directory = self.hvpatch_runtime.as_ref().ok_or_else(|| {
             RuntimeError::Configuration("native terminal wake lost its scheduler".into())
         })?;
         let scheduler = directory.continuation_services(context.kernel()).0;
-        #[cfg(any(test, feature = "test-support"))]
-        carrick_kernel::el1_zone::first_entry_test_control::closing_entered(
-            context,
-            super::executor::backend::driven_zone_slot().map(|(slot, _)| slot),
-        );
-        let mut woken = 0;
-        for thread in context.task().threads() {
-            let control = thread.control_slot();
-            if !control.terminal_requested(&page) {
+        wake_native_terminal_members(context, &scheduler, &self.native_terminal_wakes)
+    }
+}
+
+/// Apply the native owner's exact cancellation requests at the first host
+/// boundary of Closing (`page.exit_wait().is_some()`). Shared between HVF
+/// (`KernelState::wake_native_terminal_members`) and Soft A64
+/// (`SoftA64ExitService`).
+pub(crate) fn wake_native_terminal_members(
+    context: &carrick_kernel::kernel::KernelContext,
+    scheduler: &carrick_kernel::kernel::Scheduler,
+    dispatched_guard: &parking_lot::Mutex<
+        Option<carrick_kernel::kernel::objects::ThreadLifecycleLease>,
+    >,
+) -> Result<usize, RuntimeError> {
+    let page = context.lifecycle_page();
+    if page.exit_wait().is_none() {
+        return Ok(0);
+    }
+    {
+        let mut dispatched = dispatched_guard.lock();
+        if dispatched
+            .as_ref()
+            .is_some_and(|owned| owned.page_address() == page.page_address())
+        {
+            return Ok(0);
+        }
+        *dispatched = Some(page.clone());
+    }
+    // An EL1 birth already committed before Closing may still owe its
+    // host graph publication. Resolve those exact members before waking.
+    context.kernel().settle_thread_ledger();
+    #[cfg(any(test, feature = "test-support"))]
+    carrick_kernel::el1_zone::first_entry_test_control::closing_entered(
+        context,
+        super::executor::backend::driven_zone_slot().map(|(slot, _)| slot),
+    );
+    let mut woken = 0;
+    for thread in context.task().threads() {
+        let control = thread.control_slot();
+        if !control.terminal_requested(&page) {
+            continue;
+        }
+        if thread.execution_state().generation().is_none() {
+            // A ledger-published EL1 birth has no host continuation yet.
+            // Preserve its exact record and offer it to the existing
+            // first-entry activation route. A vCPU/producer owns any
+            // deferred handback; retiring the record would lose that wake.
+            let Some(record) = control.zone_record().filter(|record| {
+                carrick_kernel::el1_zone::thread_key_of(*record) == Some(thread.key())
+            }) else {
                 continue;
-            }
-            if thread.execution_state().generation().is_none() {
-                // A ledger-published EL1 birth has no host continuation yet.
-                // Preserve its exact record and offer it to the existing
-                // first-entry activation route. A vCPU/producer owns any
-                // deferred handback; retiring the record would lose that wake.
-                let Some(record) = control.zone_record().filter(|record| {
-                    carrick_kernel::el1_zone::thread_key_of(*record) == Some(thread.key())
-                }) else {
-                    continue;
-                };
-                let claim = carrick_kernel::el1_zone::claim(
-                    record,
-                    None,
-                    carrick_el1_abi::Handback::Control,
-                );
-                #[cfg(any(test, feature = "test-support"))]
-                carrick_kernel::el1_zone::first_entry_test_control::emit(
-                    carrick_kernel::el1_zone::first_entry_test_control::Event::ClosingClaim(
-                        record, claim,
-                    ),
-                );
-                match claim {
-                    carrick_el1_abi::HostClaim::Claimed => {
-                        carrick_kernel::el1_zone::hand_back(&[record]);
-                    }
-                    carrick_el1_abi::HostClaim::AlreadyHost => {
-                        carrick_kernel::el1_zone::hand_back(&[record]);
-                    }
-                    carrick_el1_abi::HostClaim::Deferred
-                    | carrick_el1_abi::HostClaim::El1Held { .. }
-                    | carrick_el1_abi::HostClaim::Stale => {}
+            };
+            let claim =
+                carrick_kernel::el1_zone::claim(record, None, carrick_el1_abi::Handback::Control);
+            #[cfg(any(test, feature = "test-support"))]
+            carrick_kernel::el1_zone::first_entry_test_control::emit(
+                carrick_kernel::el1_zone::first_entry_test_control::Event::ClosingClaim(
+                    record, claim,
+                ),
+            );
+            match claim {
+                carrick_el1_abi::HostClaim::Claimed => {
+                    carrick_kernel::el1_zone::hand_back(&[record]);
                 }
-                woken += 1;
-                continue;
-            }
-            if native_exception_owns_terminal_wake(&thread) {
-                // begin_closing publishes exit_wait only after cancel_service
-                // has queued these exact retained owners. Leave their native
-                // checkpoint responsible for both service and member retirement.
-                continue;
-            }
-            if let Err(error) = scheduler.wake_control(thread.key())
-                && !matches!(error, carrick_kernel::kernel::SchedulerError::UnknownThread)
-                && !matches!(
-                    thread.execution_state(),
-                    carrick_kernel::kernel::objects::ThreadExecutionState::Exited { .. }
-                        | carrick_kernel::kernel::objects::ThreadExecutionState::Failed { .. }
-                )
-            {
-                return Err(RuntimeError::Configuration(format!(
-                    "wake native terminal member: {error}"
-                )));
+                carrick_el1_abi::HostClaim::AlreadyHost => {
+                    carrick_kernel::el1_zone::hand_back(&[record]);
+                }
+                carrick_el1_abi::HostClaim::Deferred
+                | carrick_el1_abi::HostClaim::El1Held { .. }
+                | carrick_el1_abi::HostClaim::Stale => {}
             }
             woken += 1;
+            continue;
         }
-        #[cfg(any(test, feature = "test-support"))]
-        carrick_kernel::el1_zone::first_entry_test_control::emit(
-            carrick_kernel::el1_zone::first_entry_test_control::Event::ClosingFinished,
-        );
-        Ok(woken)
+        if native_exception_owns_terminal_wake(&thread) {
+            // begin_closing publishes exit_wait only after cancel_service
+            // has queued these exact retained owners. Leave their native
+            // checkpoint responsible for both service and member retirement.
+            continue;
+        }
+        if let Err(error) = scheduler.wake_control(thread.key())
+            && !matches!(error, carrick_kernel::kernel::SchedulerError::UnknownThread)
+            && !matches!(
+                thread.execution_state(),
+                carrick_kernel::kernel::objects::ThreadExecutionState::Exited { .. }
+                    | carrick_kernel::kernel::objects::ThreadExecutionState::Failed { .. }
+            )
+        {
+            return Err(RuntimeError::Configuration(format!(
+                "wake native terminal member: {error}"
+            )));
+        }
+        woken += 1;
     }
+    #[cfg(any(test, feature = "test-support"))]
+    carrick_kernel::el1_zone::first_entry_test_control::emit(
+        carrick_kernel::el1_zone::first_entry_test_control::Event::ClosingFinished,
+    );
+    Ok(woken)
 }
 
 /// Publish the host-owned thread retirement receipt on the process's
