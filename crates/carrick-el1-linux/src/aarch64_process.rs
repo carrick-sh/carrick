@@ -2363,6 +2363,18 @@ impl<'a, X: ForkStockCrossing> NativeProcessService<'a, Aarch64ParkedContext>
     ) -> Result<carrick_guest_arch::CounterTick, crate::native_process_runtime::NativeFailure> {
         Ok(self.zone.latest_cpu_tick())
     }
+    #[cfg(not(target_os = "none"))]
+    fn signal_deadline(
+        &mut self,
+        nanos: u64,
+    ) -> Result<carrick_guest_arch::Deadline, crate::native_process_runtime::NativeFailure> {
+        let now = self.signal_now()?.raw();
+        let freq = self.signal_frequency()?.raw().get();
+        let ticks = (u128::from(nanos) * u128::from(freq)).div_ceil(1_000_000_000) as u64;
+        Ok(carrick_guest_arch::Deadline(
+            carrick_guest_arch::CounterTick::new(now.saturating_add(ticks)),
+        ))
+    }
     /// A hosted build has no ISA timer to program: as [`Self::signal_now`]
     /// reads the zone's tick, the deadline lives in the zone itself (the
     /// record's timer lease or the process alarm word), which the caller has
