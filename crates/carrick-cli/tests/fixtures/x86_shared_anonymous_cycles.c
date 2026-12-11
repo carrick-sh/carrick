@@ -122,18 +122,23 @@ void _start(void) {
         if (report[0] != 'c')
             quit(97);
     }
-    // Each child creates the object's only mapping. Its retirement must
-    // release that source without depending on a later map request by the
-    // child or parent. This crosses the production exit lifecycle edge.
+    // Each child creates the object's only mapping, faults and writes it, and
+    // records its round through the inherited shared `report` page. Its
+    // retirement must release the child-created source without depending on a
+    // later map request by the child or parent. This crosses the production
+    // exit lifecycle edge, including live alias and drain retirement.
     for (long round = 0; round < CHILDREN; round++) {
+        char mark = (char)((round & 0x7f) | 1);
+        report[0] = 0;
         long child = sc(57, 0, 0, 0, 0, 0, 0);
         if (child < 0)
             quit(99);
         if (child == 0) {
-            // Window-slot admission happens at mmap, before first touch. Keep
-            // this lifecycle witness on that exact leaking edge so 3,000
-            // sequential children also fit the soft-x86 runtime budget.
-            volatile char *child_page = map_untouched();
+            volatile char *child_page = map_shared();
+            child_page[0] = mark;
+            if (child_page[0] != mark)
+                quit(97);
+            report[0] = mark;
             if ((round & 1) != 0 && sc(11, (long)child_page, PAGE, 0, 0, 0, 0) != 0)
                 quit(99);
             quit(0);
@@ -143,6 +148,8 @@ void _start(void) {
             quit(99);
         if (status != 0)
             quit(status >> 8 & 0xff ? status >> 8 & 0xff : 96);
+        if (report[0] != mark)
+            quit(97);
     }
     // No map request follows the last child's exit: only its retirement
     // can release the last fork's object. `report` and `page` stay live.
