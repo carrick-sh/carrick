@@ -1473,14 +1473,23 @@ impl SoftA64ExitService {
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             TrapError::Hypervisor("a soft A64 zone resume without zone tables".into())
         })?;
-        let (value, disposition, at_syscall) = match super::aarch64::zone_wait_ending(zone, record)
-            .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?
+        let (value, disposition, at_syscall) = match super::aarch64::zone_wait_ending(
+            zone,
+            record,
+            super::aarch64::ZoneWaitResume::Active,
+        )
+        .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?
         {
             super::aarch64::ZoneWaitEnding::Finished {
                 value,
                 disposition,
                 at_syscall,
             } => (value, disposition, at_syscall),
+            super::aarch64::ZoneWaitEnding::TerminalRetired => {
+                return Err(TrapError::Hypervisor(
+                    "active soft A64 zone wait resume returned TerminalRetired".into(),
+                ));
+            }
             super::aarch64::ZoneWaitEnding::Custody(rec) => {
                 // Mirror HVF (`zone.rs`): a thread parked with a replayable
                 // metadata/edit/service operation resumes at its saved SVC
@@ -1867,13 +1876,13 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             let _ = super::resume_blocked_lease(submission, &context)?;
             if let Some(record) = zone_wait
                 && let Some(zone) = carrick_kernel::el1_zone::zone()
-                && let Some(parked) = zone.live(record)
             {
-                if parked.holds_custody() {
-                    // SAFETY: host owns this handed-back record.
-                    let _ = unsafe { parked.take_object_operation() };
-                }
-                zone.free_record(record.id);
+                let _ = super::aarch64::zone_wait_ending(
+                    zone,
+                    record,
+                    super::aarch64::ZoneWaitResume::Terminal,
+                )
+                .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?;
             }
             let _ = binding.retained().take();
             return Self::settle_thread_exit(

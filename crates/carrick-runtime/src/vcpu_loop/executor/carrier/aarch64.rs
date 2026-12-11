@@ -52,19 +52,49 @@ pub(crate) enum ZoneWaitEnding<'a> {
         disposition: carrick_sched_core::object_wait::ResumeDisposition,
         at_syscall: bool,
     },
+    /// The wait ended under `terminal_requested`: any custody token was taken
+    /// and the record was freed so the caller can retire the thread.
+    TerminalRetired,
+}
+
+/// Whether the resumed thread is still running or retiring under
+/// `terminal_requested` (`exit_group` Closing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "Terminal is used by soft A64 (soft_a64.rs); unused on HVF/x86-only builds"
+)]
+pub(crate) enum ZoneWaitResume {
+    Active,
+    Terminal,
 }
 
 /// Read the record of a zone wait whose thread holds a CPU again: the one
 /// place an ARM carrier's resume looks at it (the HVF job and the soft A64
 /// seat). A record that is gone, or that is not a finished wait, is
-/// refused with what it held.
+/// refused with what it held. Under [`ZoneWaitResume::Terminal`], a live
+/// record's custody token (if any) is discarded and the record is freed.
 pub(crate) fn zone_wait_ending(
     zone: &carrick_el1_abi::ZoneTables,
     record: carrick_el1_abi::RecordRef,
+    mode: ZoneWaitResume,
 ) -> Result<ZoneWaitEnding<'_>, String> {
-    let parked = zone
-        .live(record)
-        .ok_or_else(|| format!("zone resume: record {record:?} is gone"))?;
+    let Some(parked) = zone.live(record) else {
+        return match mode {
+            ZoneWaitResume::Terminal => Ok(ZoneWaitEnding::TerminalRetired),
+            ZoneWaitResume::Active => Err(format!("zone resume: record {record:?} is gone")),
+        };
+    };
+    if mode == ZoneWaitResume::Terminal {
+        if parked.holds_custody() {
+            // SAFETY: `zone.live(record)` authenticated host ownership of this
+            // handed-back record; discarding custody before freeing avoids
+            // leaving a dangling operation on a retiring thread.
+            let _ = unsafe { parked.take_object_operation() };
+        }
+        zone.free_record(record.id);
+        return Ok(ZoneWaitEnding::TerminalRetired);
+    }
     if parked.holds_custody() {
         return Ok(ZoneWaitEnding::Custody(parked));
     }

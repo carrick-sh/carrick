@@ -1528,12 +1528,22 @@ where
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             RuntimeError::Configuration("EL1 zone resume without zone tables".to_owned())
         })?;
-        let (x0, disposition) = match executor::carrier::aarch64::zone_wait_ending(zone, record)
-            .map_err(|error| RuntimeError::Configuration(format!("EL1 {error}")))?
+        let (x0, disposition) = match executor::carrier::aarch64::zone_wait_ending(
+            zone,
+            record,
+            executor::carrier::aarch64::ZoneWaitResume::Active,
+        )
+        .map_err(|error| RuntimeError::Configuration(format!("EL1 {error}")))?
         {
             executor::carrier::aarch64::ZoneWaitEnding::Finished {
                 value, disposition, ..
             } => (value, disposition),
+            executor::carrier::aarch64::ZoneWaitEnding::TerminalRetired => {
+                return Err(RuntimeError::Configuration(
+                    "active EL1 zone wait resume returned TerminalRetired".to_owned(),
+                )
+                .into());
+            }
             executor::carrier::aarch64::ZoneWaitEnding::Custody(rec) => {
                 // An IPC operation parked with this thread: the thread is at its
                 // SVC with the original registers; the operation (not a wake
