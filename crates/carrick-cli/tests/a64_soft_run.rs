@@ -462,25 +462,6 @@ fn hung_dump(pid: u32) -> String {
             ));
         }
     }
-    static GDB: std::sync::Once = std::sync::Once::new();
-    GDB.call_once(|| {
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("command -v gdb >/dev/null || sudo -n apt-get install -y -qq gdb >/dev/null 2>&1")
-            .status();
-    });
-    for sample in 0..2 {
-        if let Ok(out) = std::process::Command::new("sudo")
-            .args(["-n", "gdb", "-batch", "-nx", "-p"])
-            .arg(pid.to_string())
-            .args(["-ex", "thread apply all bt 30"])
-            .output()
-        {
-            dump.push_str(&format!("--- gdb sample {sample}\n"));
-            dump.push_str(&String::from_utf8_lossy(&out.stdout));
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
     dump
 }
 
@@ -558,16 +539,29 @@ fn soft_run_go_minimal_rows_diagnostic() {
         "chan",
         "package main\nimport \"time\"\nfunc main() {\n c := make(chan int)\n go func() { time.Sleep(10 * time.Millisecond); c <- 7 }()\n println(<-c)\n}\n",
     );
-    let limit = Duration::from_secs(30);
+    let limit = Duration::from_secs(240);
     let mut report = String::new();
+    let sleeper = fixture_rootfs("a64_usleep_loop.S", "usleep");
+    for args in [&["/usleep"][..], &["/usleep", "masked"][..]] {
+        let started = std::time::Instant::now();
+        let out = Command::cargo_bin("carrick")
+            .unwrap()
+            .timeout(Duration::from_secs(240))
+            .args(["debug", "soft-run", "--rootfs"])
+            .arg(sleeper.path())
+            .arg("--el1-elf")
+            .arg(el1_elf())
+            .arg("--")
+            .args(args)
+            .output()
+            .unwrap();
+        report.push_str(&format!(
+            "{args:?}: {} after {:?}; stderr: {}\n",
+            out.status,
+            started.elapsed(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
     report.push_str(&go_row(rootfs.path(), "empty", &[], limit));
-    report.push_str(&go_row(
-        rootfs.path(),
-        "empty",
-        &["GOMAXPROCS=1", "GODEBUG=asyncpreemptoff=1"],
-        limit,
-    ));
-    report.push_str(&go_row(rootfs.path(), "hello", &[], limit));
-    report.push_str(&go_row(rootfs.path(), "chan", &[], limit));
     panic!("#3897 diagnostic report:\n{report}");
 }
