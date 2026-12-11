@@ -82,20 +82,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierThreadBirths<S, B> {
         {
             return Ok(());
         }
-        if !Arc::ptr_eq(process.kernel(), scheduler.kernel()) {
-            return Err(TrapError::Hypervisor(
-                "carrier thread births rejected a scheduler of another kernel".into(),
-            ));
-        }
-        let factory = Self {
-            owner: process.task().key(),
-            task: Arc::downgrade(process.task()),
-            scheduler: Arc::downgrade(scheduler),
-            directory: Arc::downgrade(directory),
-            template: ProcessThreadCpuTemplate::capture(process, image)?,
-            bind,
-            seat: PhantomData,
-        };
+        let factory = Self::over(process, image, scheduler, directory, bind)?;
         process
             .task()
             .install_thread_adoption_factory(Arc::new(factory))
@@ -104,6 +91,46 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierThreadBirths<S, B> {
             })?;
         process.kernel().prepare_executable_thread_births(process);
         Ok(())
+    }
+
+    /// The factory of `process` over one pool, checked against the pool's
+    /// kernel and the process's own image.
+    fn over(
+        process: &KernelContext,
+        image: MigratableTaskState,
+        scheduler: &Arc<Scheduler>,
+        directory: &Arc<TaskBindingDirectory<B>>,
+        bind: Box<BindBorn<B>>,
+    ) -> Result<Self, TrapError> {
+        if !Arc::ptr_eq(process.kernel(), scheduler.kernel()) {
+            return Err(TrapError::Hypervisor(
+                "carrier thread births rejected a scheduler of another kernel".into(),
+            ));
+        }
+        Ok(Self {
+            owner: process.task().key(),
+            task: Arc::downgrade(process.task()),
+            scheduler: Arc::downgrade(scheduler),
+            directory: Arc::downgrade(directory),
+            template: ProcessThreadCpuTemplate::capture(process, image)?,
+            bind,
+            seat: PhantomData,
+        })
+    }
+
+    /// A factory over the pool that is not installed on the task, for a
+    /// witness that offers it a reservation the Kernel would never hand it.
+    #[cfg(test)]
+    pub(crate) fn detached(
+        process: &KernelContext,
+        image: MigratableTaskState,
+        scheduler: &Arc<Scheduler>,
+        directory: &Arc<TaskBindingDirectory<B>>,
+        bind: Box<BindBorn<B>>,
+    ) -> Result<Arc<dyn ThreadBirthAdoptionFactory>, TrapError> {
+        Ok(Arc::new(Self::over(
+            process, image, scheduler, directory, bind,
+        )?))
     }
 
     fn adopt(

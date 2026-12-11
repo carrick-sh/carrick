@@ -192,16 +192,164 @@ fn soft_run_pipe_wait_completes_in_one_task_in_the_executor_pool() {
     );
 }
 
+/// What each host thread of a stalled `carrick` is doing, read from
+/// `/proc`: its name, scheduler state, the syscall it is blocked in (number
+/// and first argument) and the CPU ticks it used across `window`. A vCPU
+/// thread parked in the guest's WFI shows as a futex wait with no ticks; a
+/// lane that spins shows ticks.
+fn stalled_threads(pid: u32, window: Duration) -> String {
+    let tasks = || -> Vec<(String, String, String, u64)> {
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            return Vec::new();
+        };
+        let mut rows: Vec<_> = entries
+            .flatten()
+            .map(|entry| {
+                let read = |name: &str| {
+                    std::fs::read_to_string(entry.path().join(name))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned()
+                };
+                let stat = read("stat");
+                // Fields after the parenthesised name: state is the first,
+                // utime and stime the 12th and 13th.
+                let after: Vec<&str> = stat
+                    .rsplit_once(") ")
+                    .map_or(Vec::new(), |(_, rest)| rest.split(' ').collect());
+                let ticks = [11, 12]
+                    .iter()
+                    .filter_map(|&index| after.get(index)?.parse::<u64>().ok())
+                    .sum();
+                let syscall: Vec<String> = read("syscall")
+                    .split(' ')
+                    .take(2)
+                    .map(str::to_owned)
+                    .collect();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    read("comm"),
+                    format!(
+                        "{} syscall [{}]",
+                        after.first().copied().unwrap_or("?"),
+                        syscall.join(" ")
+                    ),
+                    ticks,
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let before = tasks();
+    std::thread::sleep(window);
+    tasks()
+        .into_iter()
+        .map(|(tid, comm, state, ticks)| {
+            let used = before
+                .iter()
+                .find(|row| row.0 == tid)
+                .map_or(ticks, |row| ticks.saturating_sub(row.3));
+            format!("  tid {tid} {comm}: {state}, {used} ticks in {window:?}\n")
+        })
+        .collect()
+}
+
+/// Run `command` with a `--summary-out` record, bounded by `bound`. A run
+/// still going at the bound is a hang: it is diagnosed read-only
+/// ([`stalled_threads`]), asked to end with `SIGTERM` (a responsive carrier
+/// delivers the guest's default action and still writes its record), and
+/// killed if it does not. Returns the exit status (`None`: killed or
+/// signalled), stdout, stderr, the record and the stall's diagnosis.
+fn soft_run_bounded(
+    rootfs: &Path,
+    command: &str,
+    bound: Duration,
+) -> (
+    Option<i32>,
+    Vec<u8>,
+    String,
+    serde_json::Value,
+    Option<String>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("summary.json");
+    let (stdout, stderr) = (dir.path().join("stdout"), dir.path().join("stderr"));
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"))
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs)
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .arg("--summary-out")
+        .arg(&summary)
+        .args(["--", command])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(std::fs::File::create(&stderr).unwrap())
+        .spawn()
+        .expect("run carrick debug soft-run");
+    let wait = |child: &mut std::process::Child, bound: Duration| {
+        let started = std::time::Instant::now();
+        loop {
+            match child.try_wait().expect("wait for carrick") {
+                Some(status) => return Some(status),
+                None if started.elapsed() >= bound => return None,
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    };
+    let (status, stall) = match wait(&mut child, bound) {
+        Some(status) => (status.code(), None),
+        None => {
+            let threads = stalled_threads(child.id(), Duration::from_millis(500));
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+            let ended = wait(&mut child, Duration::from_secs(10));
+            if ended.is_none() {
+                child.kill().expect("kill the stalled carrick");
+                child.wait().expect("reap the stalled carrick");
+            }
+            (
+                None,
+                Some(format!(
+                    "still running after {bound:?}; SIGTERM {}; host threads:\n{threads}",
+                    match ended {
+                        Some(status) => format!("ended it ({status})"),
+                        None => "did not end it (killed)".to_owned(),
+                    }
+                )),
+            )
+        }
+    };
+    let record = std::fs::read(&summary)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    (
+        status,
+        std::fs::read(&stdout).unwrap_or_default(),
+        String::from_utf8_lossy(&std::fs::read(&stderr).unwrap_or_default()).into_owned(),
+        record,
+        stall,
+    )
+}
+
+/// The bound on a thread witness: each completes in well under a second, so
+/// a run still going is a hang, which fails with its diagnosis instead of
+/// holding the lane. It never decides a pass.
+const THREAD_RUN_BOUND: Duration = Duration::from_secs(30);
+
 /// One static thread fixture through `carrick debug soft-run`: its exit
 /// status and stdout, with the run's record for the failure message.
 fn assert_thread_fixture(source: &str, name: &str, stdout: &[u8], claim: &str) {
     let rootfs = fixture_rootfs(source, name);
-    let (out, record, _) = soft_run_recorded(rootfs.path(), &format!("/{name}"));
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), &format!("/{name}"), THREAD_RUN_BOUND);
     assert_eq!(
-        (out.status.code(), out.stdout.as_slice()),
+        (status, out.as_slice()),
         (Some(42), stdout),
-        "{claim} (the fixture's header names its 91..96 exits): {record}; stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "{claim} (the fixture's header names its 91..96 exits): {record}; stall: {stall:?}; stderr: {stderr}"
     );
     assert!(
         executor_entries(&record) > 0,
@@ -289,12 +437,12 @@ fn go_fixture_rootfs(source: &str, name: &str) -> tempfile::TempDir {
 #[test]
 fn soft_run_static_go_goroutines_and_sleep_exit_zero() {
     let rootfs = go_fixture_rootfs("a64_go_goroutines", "goroutines");
-    let (out, record, _) = soft_run_recorded(rootfs.path(), "/goroutines");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/goroutines", Duration::from_secs(90));
     assert_eq!(
-        (out.status.code(), out.stdout.as_slice()),
+        (status, out.as_slice()),
         (Some(0), b"goroutines sum=10\n".as_slice()),
-        "a static Go main with goroutines did not exit 0 on soft A64: {record}; stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "a static Go main with goroutines did not exit 0 on soft A64: {record}; stall: {stall:?}; stderr: {stderr}"
     );
     assert!(
         executor_entries(&record) > 0,

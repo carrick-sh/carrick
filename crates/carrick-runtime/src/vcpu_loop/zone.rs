@@ -1537,24 +1537,14 @@ where
             }
             return Ok(executor::ExecutorExit::Syscall);
         }
-        let x0: Option<i64> = match rec.handback() {
-            Some(Handback::Woken) => Some(rec.result() as i64),
-            Some(Handback::Resumed) => None,
-            Some(Handback::Timeout) => Some(crate::linux_abi::LINUX_ETIMEDOUT.guest_retval()),
-            Some(Handback::Signal) => Some(crate::linux_abi::LINUX_EINTR.guest_retval()),
-            // The host needed it runnable (an exit or exec drain, or a
-            // control action): its wait ends as a spurious wakeup.
-            Some(Handback::Control | Handback::GroupStop) => Some(0),
-            // A service record names a thread the host made runnable; it is
-            // loaded from its own residency, never resumed from a zone wait.
-            Some(Handback::Cancelled | Handback::Service) | None => {
-                return Err(RuntimeError::Configuration(format!(
-                    "EL1 zone resume of record {record:?} with handback {:?}",
-                    rec.handback()
-                ))
-                .into());
-            }
-        };
+        let x0: Option<i64> =
+            executor::carrier::aarch64::zone_wait_return(rec.handback(), rec.result()).map_err(
+                |handback| {
+                    RuntimeError::Configuration(format!(
+                        "EL1 zone resume of record {record:?} with handback {handback:?}"
+                    ))
+                },
+            )?;
         let disposition = rec.resume_disposition();
         if disposition == carrick_sched_core::object_wait::ResumeDisposition::UserReturn
             && let Some(value) = x0

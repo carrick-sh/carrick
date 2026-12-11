@@ -1461,3 +1461,214 @@ fn zone_seat_disarms_idle_kick_on_every_exit_path() {
         scheduler.unregister_executor(&registration).unwrap();
     }
 }
+
+/// Host-owned thread births on a carrier pool (#3901), through the
+/// Kernel's production first-entry adoption
+/// (`Kernel::adopt_born_thread_at_first_entry`, which the pool's zone probe
+/// calls) and the real [`CarrierThreadBirths`] factory.
+mod thread_births {
+    use carrick_kernel::kernel::FirstEntryAdoption;
+    use zerocopy::FromZeros as _;
+
+    use super::super::births::CarrierThreadBirths;
+    use super::*;
+    use crate::vcpu_loop::executor::binding::TaskBindingDirectory;
+    use crate::vcpu_loop::executor::tests::{abi_born_sibling_published, test_guest_cpu_state};
+
+    struct Pool {
+        kernel: Arc<carrick_kernel::kernel::Kernel>,
+        root: KernelContext,
+        scheduler: Arc<Scheduler>,
+        directory: Arc<TaskBindingDirectory<ProbeBinding>>,
+        image: MigratableTaskState,
+    }
+
+    /// The process's image, stamped with its MM and ASID generation as a
+    /// carrier stamps the image it publishes.
+    fn image_of(context: &KernelContext, marker: u64) -> MigratableTaskState {
+        let mm = context.shared().mm().id();
+        let GuestCpuState::Aarch64V1(cpu) = test_guest_cpu_state(marker) else {
+            unreachable!("the test image is AArch64");
+        };
+        let mut cpu = (*cpu).clone();
+        cpu.mm_generation = mm.raw();
+        cpu.asid_generation = mm.raw();
+        MigratableTaskState {
+            cpu: GuestCpuState::from_aarch64_v1(cpu),
+            mm,
+            asid_generation: mm.raw(),
+        }
+    }
+
+    fn bind_probe(
+        context: &KernelContext,
+        state: &MigratableTaskState,
+    ) -> Result<ProbeBinding, TrapError> {
+        Ok(ProbeBinding {
+            identity: TaskLoadIdentity {
+                abi: LinuxGuestAbi::Aarch64,
+                version: 1,
+                mm: state.mm,
+                asid_generation: state.asid_generation,
+            },
+            thread: context.thread().key(),
+            log: Log::default(),
+            loaded: Mutex::new(None),
+        })
+    }
+
+    /// A process whose task holds the real factory over a one-CPU pool.
+    fn pool(pid: i32) -> Pool {
+        let (kernel, root) = bootstrap(pid);
+        root.thread().set_affinity(CpuAffinity::all(1));
+        let scheduler = Arc::new(single_cpu_scheduler(kernel.clone()));
+        let directory = Arc::new(TaskBindingDirectory::<ProbeBinding>::default());
+        let image = image_of(&root, 0x7100);
+        CarrierThreadBirths::<ProbeSeat, ProbeBinding>::install(
+            &root,
+            image.clone(),
+            &scheduler,
+            &directory,
+            Box::new(bind_probe),
+        )
+        .expect("install the pool's thread births");
+        Pool {
+            kernel,
+            root,
+            scheduler,
+            directory,
+            image,
+        }
+    }
+
+    /// A born frame whose words differ from the process image's and from
+    /// each other, with high bits set: a truncated or swapped word shows.
+    fn born_frame() -> carrick_el1_abi::ThreadCtx {
+        let mut frame = carrick_el1_abi::ThreadCtx::new_zeroed();
+        frame.x = std::array::from_fn(|index| 0x8000_0000_0b00_0000 + index as u64);
+        frame.pc = 0x9000_0000_0000_1004;
+        frame.pstate = 0;
+        frame.sp_el0 = 0xa000_0000_0000_2000;
+        frame.tpidr_el0 = 0xb000_0000_0000_3000;
+        frame
+    }
+
+    /// The born thread gets the pool's three things in order: the stopped
+    /// birth retires while its binding is still dormant, then the binding
+    /// is active and the thread is runnable at its first generation with
+    /// the born frame over the process's translation state.
+    #[test]
+    fn a_born_thread_becomes_a_runnable_row_with_its_own_binding() {
+        let pool = pool(19_931);
+        let born = abi_born_sibling_published(&pool.kernel, &pool.root);
+        let key = born.thread().key();
+        let frame = born_frame();
+        let mut retired = Vec::new();
+        let adoption = pool
+            .kernel
+            .adopt_born_thread_at_first_entry(key, &frame, &mut || {
+                retired.push(
+                    pool.directory
+                        .resolve_active(key, ExecutionGeneration::INITIAL)
+                        .is_ok(),
+                );
+                Ok(())
+            });
+        assert_eq!(adoption, Ok(FirstEntryAdoption::Adopted));
+        assert_eq!(
+            retired,
+            [false],
+            "the stopped birth retires once, before its binding is active"
+        );
+        let binding = pool
+            .directory
+            .resolve_active(key, ExecutionGeneration::INITIAL)
+            .expect("the born thread's binding is active");
+        assert_eq!(binding.thread, key);
+        assert_eq!(binding.identity.mm, pool.image.mm);
+        let lease = born
+            .thread()
+            .claim_runnable(
+                ExecutorId::for_transitional_thread(ThreadId::synthetic_for_tests(43))
+                    .expect("transitional executor"),
+            )
+            .expect("the born thread is runnable at its first generation");
+        assert_eq!(lease.generation(), ExecutionGeneration::INITIAL);
+        let (GuestCpuState::Aarch64V1(cpu), GuestCpuState::Aarch64V1(process)) = (
+            &lease
+                .task_state_for_restore(
+                    LinuxGuestAbi::Aarch64,
+                    1,
+                    pool.image.mm,
+                    pool.image.asid_generation,
+                )
+                .expect("the published image")
+                .cpu,
+            &pool.image.cpu,
+        ) else {
+            panic!("the born image is AArch64");
+        };
+        assert_eq!(cpu.gprs, frame.x);
+        assert_eq!(
+            (cpu.pc, cpu.sp_el0, cpu.tpidr_el0),
+            (frame.pc, frame.sp_el0, frame.tpidr_el0)
+        );
+        assert_eq!(
+            (cpu.ttbr0, cpu.ttbr1, cpu.tcr),
+            (process.ttbr0, process.ttbr1, process.tcr),
+            "the born thread runs in its process's address space"
+        );
+    }
+
+    /// A reservation is one exact thread's: offered for the root's own
+    /// thread it is refused, nothing retires, no binding appears and the
+    /// root is not made runnable.
+    #[test]
+    fn a_birth_reserved_for_another_thread_is_refused_and_changes_nothing() {
+        let pool = pool(19_932);
+        let born = abi_born_sibling_published(&pool.kernel, &pool.root);
+        let key = born.thread().key();
+        let reservation = pool
+            .kernel
+            .take_thread_birth_adoption(pool.root.task().key(), key)
+            .expect("the born thread's reserved capacity");
+        let factory = CarrierThreadBirthsProbe::of(&pool);
+        let mut retired = 0;
+        let refused =
+            factory.adopt_first_host_entry(&pool.root, reservation, &born_frame(), &mut || {
+                retired += 1;
+                Ok(())
+            });
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.contains("another exact task or thread")),
+            "a foreign thread's reservation was not refused: {refused:?}"
+        );
+        assert_eq!(retired, 0, "a refused adoption retired the stopped birth");
+        assert!(pool.directory.bindings.lock().is_empty());
+        assert!(born.thread().execution_state().generation().is_none());
+    }
+
+    /// The factory installed on the pool's task, reached as the Kernel
+    /// reaches it.
+    struct CarrierThreadBirthsProbe;
+
+    impl CarrierThreadBirthsProbe {
+        fn of(
+            pool: &Pool,
+        ) -> Arc<dyn carrick_kernel::kernel::thread_adoption::ThreadBirthAdoptionFactory> {
+            // A second factory over the same pool: the task's own is not
+            // readable outside the Kernel, and the refusal is the factory's.
+            let directory = Arc::clone(&pool.directory);
+            CarrierThreadBirths::<ProbeSeat, ProbeBinding>::detached(
+                &pool.root,
+                pool.image.clone(),
+                &pool.scheduler,
+                &directory,
+                Box::new(bind_probe),
+            )
+            .expect("a factory over the pool")
+        }
+    }
+}
