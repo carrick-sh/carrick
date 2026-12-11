@@ -8,7 +8,9 @@ use carrick_personality_linux::sched::{
 };
 use core::cell::{Cell, RefCell};
 
-/// Whether `address` is a private anonymous mapping of the admitted MM.
+/// Whether `address` is a `MAP_PRIVATE` mapping of the admitted MM (root-owned
+/// anonymous or host-owned opaque private such as ELF `.data`/`.bss` and
+/// `[stack]`, excluding every `MAP_SHARED` class).
 ///
 /// The mapping root is acquired through the existing authenticated portal
 /// protocol: the caller supplies the MM handle it already authenticated, and
@@ -30,16 +32,18 @@ where
     B: carrick_mmu_core::owner_mmu::OwnerMmu,
     C: ProcessContext,
 {
+    use carrick_core_abi::ReservationNodeFlags;
     let mut root = portal.root_for(handle, slot).map_err(|error| match error {
         carrick_core::mm::transaction::MmError::Wait(wait) => NativeProcessError::OwnerWait(wait),
         carrick_core::mm::transaction::MmError::Busy => NativeProcessError::Busy,
         _ => NativeProcessError::Stale,
     })?;
+    let shared_flags = ReservationNodeFlags::SHARED_ANONYMOUS
+        .union(ReservationNodeFlags::SHARED_READ_ONLY)
+        .union(ReservationNodeFlags::SHARED_WINDOW);
     Ok(root.mapping(address.raw()).is_some_and(|mapping| {
-        mapping.anonymous
-            && mapping
-                .flags
-                .contains(carrick_core_abi::ReservationNodeFlags::PRIVATE)
+        mapping.flags.contains(ReservationNodeFlags::PRIVATE)
+            && !mapping.flags.intersects(shared_flags)
             && address
                 .raw()
                 .checked_add(4)

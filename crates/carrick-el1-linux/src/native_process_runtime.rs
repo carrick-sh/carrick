@@ -14999,9 +14999,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         )
     }
     fn sleeps_in_ring(&self) -> bool {
-        // The run root keeps its host continuation; every other process in
-        // this graph has none, so its sleep is served here or not at all.
+        // A host-loaded run root keeps its host continuation (which also
+        // honours a controlled ClockDomain). Once its record is native-owned
+        // (e.g. after `register_root` on thread birth) or for any non-root
+        // member, no host syscall continuation exists, so its sleep is served
+        // here or not at all.
         self.runtime.graph.lock().root_key != self.key
+            || self.source.zone.record(self.record.id).is_native_owned()
     }
     fn clock_sleep(
         &mut self,

@@ -1341,6 +1341,165 @@ fn real_mapping_root_contention_keeps_notification_x86() {
     contention_keeps_owner_notification(&portal, zone, handle, UserVa::new(VA));
 }
 
+/// #3901: shared-spelling futexes (`FUTEX_WAIT`/`FUTEX_WAKE` without
+/// `FUTEX_PRIVATE_FLAG`) on host-committed `MAP_PRIVATE` mappings (ELF
+/// `.data`/`.bss`, `[stack]`, private files) must be admitted as
+/// `SharedPrivate`, while every `MAP_SHARED` class stays unadmitted.
+fn shared_futex_opaque_private_and_shared_classification<
+    'a,
+    P: carrick_core_abi::PinnedMetadataExtent,
+    Policy: carrick_core::mm::reservation::ReservationPolicy,
+    Geometry: carrick_core::mm::reservation::ReservationGeometry,
+    Venue: carrick_core::mm::transaction::OwnerVenue<C>,
+    B: carrick_mmu_core::owner_mmu::OwnerMmu,
+    C: ProcessContext + 'static,
+>(
+    portal: &carrick_core::mm::transaction::MmPortal<'a, P, Policy, Geometry, Venue, B, C>,
+    handle: carrick_core_abi::El1MmHandle,
+    base: u64,
+) {
+    use carrick_core_abi::{ReservationNodeFlags, ReservationProtection, ReservationRange};
+    let rw = ReservationProtection::READ_WRITE;
+    let ro = ReservationProtection::READ;
+    let page = 0x1000u64;
+    let opaque_priv = base + 0x10_0000;
+    let opaque_priv_file = base + 0x11_0000;
+    let shared_anon = base + 0x12_0000;
+    let shared_file = base + 0x13_0000;
+    let shared_ro_file = base + 0x14_0000;
+    {
+        let mut root = portal.root(handle.mm(), HELD_SLOT).unwrap();
+        root.insert_opaque(
+            ReservationRange::new(opaque_priv, opaque_priv + page).unwrap(),
+            rw,
+            ReservationNodeFlags::PRIVATE,
+        )
+        .unwrap();
+        root.insert_opaque(
+            ReservationRange::new(opaque_priv_file, opaque_priv_file + page).unwrap(),
+            rw,
+            ReservationNodeFlags::PRIVATE.union(ReservationNodeFlags::FILE),
+        )
+        .unwrap();
+        root.insert_opaque(
+            ReservationRange::new(shared_anon, shared_anon + page).unwrap(),
+            rw,
+            ReservationNodeFlags::SHARED_ANONYMOUS,
+        )
+        .unwrap();
+        root.insert_opaque(
+            ReservationRange::new(shared_file, shared_file + page).unwrap(),
+            rw,
+            ReservationNodeFlags::FILE,
+        )
+        .unwrap();
+        root.insert_opaque(
+            ReservationRange::new(shared_ro_file, shared_ro_file + page).unwrap(),
+            ro,
+            ReservationNodeFlags::PRIVATE
+                .union(ReservationNodeFlags::FILE)
+                .union(ReservationNodeFlags::SHARED_READ_ONLY),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        private_anonymous_futex_mapping(portal, handle, PROBE_SLOT, UserVa::new(opaque_priv + 8)),
+        Ok(true),
+        "opaque PRIVATE (stack / .bss / demoted anon) must be admitted"
+    );
+    assert_eq!(
+        private_anonymous_futex_mapping(
+            portal,
+            handle,
+            PROBE_SLOT,
+            UserVa::new(opaque_priv_file + 8),
+        ),
+        Ok(true),
+        "opaque PRIVATE|FILE (ELF .data) must be admitted"
+    );
+    assert_eq!(
+        private_anonymous_futex_mapping(
+            portal,
+            handle,
+            PROBE_SLOT,
+            UserVa::new(opaque_priv + page - 2),
+        ),
+        Ok(false),
+        "futex word straddling end of mapping must be refused"
+    );
+    assert_eq!(
+        private_anonymous_futex_mapping(portal, handle, PROBE_SLOT, UserVa::new(shared_anon + 8)),
+        Ok(false),
+        "MAP_SHARED|MAP_ANONYMOUS must stay unadmitted"
+    );
+    assert_eq!(
+        private_anonymous_futex_mapping(portal, handle, PROBE_SLOT, UserVa::new(shared_file + 8)),
+        Ok(false),
+        "MAP_SHARED file mapping must stay unadmitted"
+    );
+    assert_eq!(
+        private_anonymous_futex_mapping(
+            portal,
+            handle,
+            PROBE_SLOT,
+            UserVa::new(shared_ro_file + 8),
+        ),
+        Ok(false),
+        "MAP_SHARED read-only file mapping must stay unadmitted"
+    );
+}
+
+#[test]
+fn shared_futex_admits_opaque_private_and_rejects_shared_mappings_aarch64() {
+    use crate::mm_portal::test_support::{ROOT, Region, VA, admit_notified, nodes};
+    let region = Region::new();
+    let zone = region.zone();
+    let mm = admit_notified(&region, 77, ROOT, 1, 0);
+    let view = nodes(&region);
+    let portal: crate::mm_portal::MmPortal<'_, crate::mm_portal::test_support::NoPin> =
+        crate::mm_portal::MmPortal::new(
+            NonZeroU64::new(1).unwrap(),
+            region.table(),
+            &zone.spaces,
+            &view,
+        )
+        .with_zone(zone)
+        .unwrap();
+    let handle = portal.admitted_handle(mm, 0).unwrap();
+    shared_futex_opaque_private_and_shared_classification(&portal, handle, VA);
+}
+
+#[test]
+fn shared_futex_admits_opaque_private_and_rejects_shared_mappings_x86() {
+    use crate::mm_portal::test_support::{
+        NoPin, ROOT, Region, VA, admit_notified_x86, x86_nodes, x86_roots, x86_zone,
+    };
+    type X86Portal<'a> = carrick_core::mm::transaction::MmPortal<
+        'a,
+        NoPin,
+        carrick_personality_linux::mm::LinuxReservationPolicy,
+        carrick_el1::memory::reservations::X86Cpl0ReservationGeometry,
+        X86Venue,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        carrick_sched_core::ParkedContextWords,
+    >;
+    let region = Region::new();
+    let zone = x86_zone(&region);
+    let mm = admit_notified_x86(&region, 77, ROOT, 1, 0);
+    let view = x86_nodes(&region);
+    let portal: X86Portal<'_> = carrick_core::mm::transaction::MmPortal::new(
+        NonZeroU64::new(1).unwrap(),
+        x86_roots(&region),
+        &zone.spaces,
+        &view,
+    )
+    .with_zone(zone)
+    .unwrap()
+    .with_mmu(carrick_mmu_core::x86::owner_mmu::X86Mmu);
+    let handle = portal.admitted_handle(mm, 0).unwrap();
+    shared_futex_opaque_private_and_shared_classification(&portal, handle, VA);
+}
+
 struct ExitStatusFrame(
     carrick_personality_linux::crossing::HostCrossingSet,
     SlotId,
