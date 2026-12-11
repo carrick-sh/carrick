@@ -2738,6 +2738,26 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                 exit,
             )
             .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+            // EL1 installed the switched thread's space onto slot 0 during
+            // `run_idle` with no host occupancy port, and the host crossing
+            // bypassed EL1's `release_space`. Switch TTBR0 back to the
+            // maintenance root and retire the EL1-installed occupancy word
+            // before returning to `SettledIdleSlot::admit` (#1100).
+            if let Some(space) = core::num::NonZeroU64::new(zone_tables.installed_space(slot))
+                .map(carrick_sched_core::AddressSpaceKey::new)
+            {
+                let maintenance_root = engine.vm().carrier_maintenance_root()?;
+                let _settled = crate::vcpu_loop::executor::backend::SettledIdleSlot::retire_space(
+                    slot,
+                    space,
+                    "soft A64 idle switched exit",
+                    || {
+                        engine
+                            .vcpu_mut()
+                            .set_sys_reg(carrick_hal::SysReg::Ttbr0, maintenance_root.raw())
+                    },
+                )?;
+            }
             if let Some(zone) = zone {
                 zone.vacate_task_slot();
             }
