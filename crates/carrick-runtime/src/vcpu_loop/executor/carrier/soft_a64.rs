@@ -102,6 +102,7 @@ pub(crate) struct SoftA64IdleStop {
 pub(crate) struct SoftA64SeatFactory {
     carrier: Mutex<Option<SoftSeatCarrier<HostBlockRunner>>>,
     returned: Arc<Mutex<Option<SoftSeatCarrier<HostBlockRunner>>>>,
+    scheduler: Mutex<Option<std::sync::Weak<Scheduler>>>,
 }
 
 impl SoftA64SeatFactory {
@@ -120,7 +121,17 @@ impl SoftA64SeatFactory {
         Self {
             carrier: Mutex::new(carrier),
             returned: Arc::new(Mutex::new(None)),
+            scheduler: Mutex::new(None),
         }
+    }
+
+    /// Bind the pool's scheduler so the seat's zone handback publisher wakes
+    /// zone-parked continuations and pokes executor control, mirroring HVF.
+    pub(crate) fn bind_scheduler(&self, scheduler: &Arc<Scheduler>) {
+        *self
+            .scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(scheduler));
     }
 
     /// Supply the carrier the seat claims, taking it out of `carrier`. A
@@ -176,7 +187,34 @@ impl CarrierSeatFactory for SoftA64SeatFactory {
         // and the zone's handback wakes it.
         let wake_slot = Arc::new(SingleCarrierHandbackWait::for_current_thread());
         if carrier.has_zone() {
-            carrick_kernel::el1_zone::register_handback_publisher(wake_slot.publisher());
+            let scheduler = self
+                .scheduler
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let slot_wake = Arc::clone(&wake_slot);
+            carrick_kernel::el1_zone::register_handback_publisher(Arc::new(move |event| {
+                if let carrick_kernel::el1_zone::HandbackEvent::Ready(record) = event {
+                    slot_wake.notify_ready(record);
+                }
+                if let Some(scheduler) = scheduler.as_ref().and_then(std::sync::Weak::upgrade) {
+                    match event {
+                        carrick_kernel::el1_zone::HandbackEvent::DeferredCaptured(records) => {
+                            let _ = scheduler
+                                .kernel()
+                                .auditors()
+                                .zone_handbacks_captured(records);
+                        }
+                        carrick_kernel::el1_zone::HandbackEvent::Ready(record) => {
+                            scheduler.publish_zone_handback(record);
+                        }
+                        carrick_kernel::el1_zone::HandbackEvent::NativeQueued
+                        | carrick_kernel::el1_zone::HandbackEvent::NativeDeadlineChanged => {
+                            scheduler.poke_executor_control();
+                        }
+                    }
+                }
+            }));
         }
         Ok(SoftA64Seat {
             carrier: Some(carrier),
@@ -1157,8 +1195,6 @@ impl SoftA64ExitService {
     ) -> Result<ExecutorExit, TrapError> {
         use carrick_sched_core::object_wait::ResumeDisposition;
 
-        use crate::vcpu_loop::executor::residency::{ZoneResumeOrigin, materialize_zone_at};
-
         let context = binding.fresh_context()?;
         let mut result = super::resume_blocked_lease(submission, &context)?;
         // The reservation's drop requeues the exact signal: the boundary
@@ -1179,11 +1215,11 @@ impl SoftA64ExitService {
             }
         };
         let base = binding.loaded_image()?;
-        let materialized = materialize_zone_at(
+        let materialized = crate::vcpu_loop::executor::residency::materialize_zone_at(
             zone,
             &base,
             record,
-            ZoneResumeOrigin::GuestRecord,
+            crate::vcpu_loop::executor::residency::ZoneResumeOrigin::GuestRecord,
             carrick_hal::trap::ZoneRestoreSite::MaterializeAccessor,
         )?;
         let (GuestCpuState::Aarch64V1(resumed), GuestCpuState::Aarch64V1(base)) =
@@ -1355,6 +1391,84 @@ impl SoftA64ExitService {
                 &self.host.stats,
             )?,
             ForwardDecision::Blocked(request, outcome) => {
+                if let carrick_kernel::dispatch::DispatchOutcome::ZoneFutexWait {
+                    queue,
+                    uaddr,
+                    value,
+                    bitset,
+                    timeout,
+                    index,
+                } = *outcome
+                {
+                    drop(dispatcher);
+                    let generation = submission.execution_lease_mut()?.generation().raw();
+                    let engine = lane.seat_mut().engine_mut()?;
+                    match crate::vcpu_loop::zone::park_zone_futex_record(
+                        engine,
+                        &context,
+                        generation,
+                        queue,
+                        uaddr.guest_address(),
+                        uaddr.scheduler_address(),
+                        value,
+                        bitset,
+                        index,
+                    )
+                    .map_err(|error| TrapError::Hypervisor(error.to_string()))?
+                    {
+                        Ok((record, seq, state)) => {
+                            use carrick_kernel::kernel::continuation::{
+                                BlockedContinuation, ContinuationCapture, RestartClass, ZoneWait,
+                            };
+                            engine.discard_terminal_syscall_continuation()?;
+                            lane.seat_mut().idle_parked = false;
+                            *binding.image_slot()? = Some(state);
+                            let capture = ContinuationCapture::from_lease(
+                                &context,
+                                submission.execution_lease_mut()?,
+                                request.syscall().unwrap_or_else(|| {
+                                    SyscallRequest::new(
+                                        98,
+                                        carrick_observability::compat::SyscallArgs([0; 6]),
+                                    )
+                                }),
+                                RestartClass::Never,
+                            )
+                            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+                            let continuation = BlockedContinuation::from_zone_park(
+                                capture,
+                                ZoneWait::new(record, seq),
+                                timeout,
+                            );
+                            binding.zone_parked.store(true, Ordering::Release);
+                            return Ok(ExecutorExit::BlockedContinuation {
+                                continuation: Box::new(continuation),
+                                vfork_activation: None,
+                            });
+                        }
+                        Err(immediate_outcome) => {
+                            let disposition = match settle_dispatched(
+                                immediate_outcome,
+                                HostContextCrossing::Owner { may_park: false },
+                                raw.native_number.0,
+                                request,
+                            )? {
+                                Ok(ForwardDecision::Immediate(disposition)) => disposition,
+                                Ok(_) => {
+                                    return Err(TrapError::Hypervisor(
+                                        "soft A64 zone futex re-check settled non-immediately"
+                                            .into(),
+                                    ));
+                                }
+                                Err(refusal) => {
+                                    self.host.stats.record_authority_refusal(refusal)?;
+                                    return Err(TrapError::Hypervisor(refusal.to_string()));
+                                }
+                            };
+                            return Self::settle_immediate(lane, binding, task, frame, disposition);
+                        }
+                    }
+                }
                 drop(dispatcher);
                 // The task parks on its own lease with the stopped call
                 // retained; the worker saves it and the seat is free.
@@ -1978,6 +2092,7 @@ fn drive_root_pool(
                 .map_err(|error| format!("activate the soft root: {error:?}"))
         })?;
     let root_thread = Arc::clone(root.thread());
+    seats.bind_scheduler(&scheduler);
     seats.supply(&mut carrier)?;
     root_driver_stage!(stop, Supplied);
     // Stopped and joined on every way out of here: a worker never outlives
@@ -1999,18 +2114,22 @@ fn drive_root_pool(
     );
     root_driver_stage!(stop, PoolRunning);
     let completion = match stall_report {
-        // A run asked to report a stall waits once on a bound: still going
-        // then, it writes where its scheduler, zone and threads stand and
-        // keeps waiting. The seats hold the carrier here, so the zone and
-        // the EL1 region the census reads are mapped.
-        Some(path) => completed
-            .recv_timeout(STALL_REPORT_AFTER)
-            .or_else(|bounded| {
-                if bounded == std::sync::mpsc::RecvTimeoutError::Timeout {
+        // A run asked to report a stall refreshes the report every
+        // `STALL_REPORT_AFTER` while waiting, so a long startup (Go) never
+        // freezes the file at an early startup snapshot. The seats hold the
+        // carrier here, so the zone and the EL1 region the census reads are
+        // mapped.
+        Some(path) => loop {
+            match completed.recv_timeout(STALL_REPORT_AFTER) {
+                Ok(settled) => break Ok(settled),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     let _ = std::fs::write(path, stalled(&scheduler, &root_thread, &directory));
                 }
-                completed.recv().map_err(|error| error.to_string())
-            }),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err("receiving on a closed channel".to_owned());
+                }
+            }
+        },
         None => completed.recv().map_err(|error| error.to_string()),
     }
     .map_err(|error| format!("the soft A64 root never settled: {error}"))

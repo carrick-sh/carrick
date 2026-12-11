@@ -567,6 +567,7 @@ impl SoftZone {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under its idle wait".to_owned());
         };
+        Self::publish_idle_slot(zone);
         let frame = carrick_el1_abi::prepare_idle_frame(SOFT_ZONE_SLOT.index())
             .ok_or("the soft idle entry has no EL1 region")?;
         engine
@@ -636,11 +637,27 @@ impl SoftZone {
         self.participation.as_mut()
     }
 
+    /// Publish slot 0 as carrying no loaded host task (`mm = 0`), mirroring
+    /// `HvpatchPersistentExecutor::wait_in_guest`: any queued host-owned record
+    /// on slot 0 is then recognized as needing its executor (`needs_executor`)
+    /// so `probe_zone_runnable` takes and adopts it instead of looping in EL1's
+    /// idle entry.
+    fn publish_idle_slot(zone: &carrick_el1_abi::ZoneTables) {
+        let passes = carrick_el1_abi::OwedPasses::new();
+        zone.publish_slot(SOFT_ZONE_SLOT, 0, None, 0, &passes);
+        passes.deliver(carrick_kernel::el1_zone::resched_slot);
+        carrick_el1_abi::publish_zone_identity(SOFT_ZONE_SLOT.index(), 0, 0);
+    }
+
     /// The shared carrier unloaded the stopped task from this seat. Keep its
-    /// MM admission, but release slot 0 before the idle peer enters.
+    /// MM admission, release slot 0's occupancy, and publish `mm = 0` so
+    /// queued host-owned siblings are adopted before the idle peer enters.
     pub fn vacate_task_slot(&mut self) {
         if let Some(participation) = self.participation.as_mut() {
             participation.vacate_slot();
+        }
+        if let Some(zone) = carrick_kernel::el1_zone::zone() {
+            Self::publish_idle_slot(zone);
         }
     }
 

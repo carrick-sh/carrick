@@ -374,6 +374,111 @@ pub(crate) fn handback_switched_current<E: ThreadedEngine>(
     Ok(state)
 }
 
+/// Park the stopped thread's live EL0 state in `queue` for a host-served
+/// `DispatchOutcome::ZoneFutexWait`: snapshot its registers, re-check the
+/// futex word under the bucket lock, allocate and enqueue a zone record, and
+/// publish the park. Shared by HVF (`ProductionHvpatchLoopJob::zone_park`)
+/// and the soft A64 seat (`SoftA64ExitService`).
+///
+/// Returns `Ok(Ok((record, seq, state)))` when parked, `Ok(Err(outcome))` when
+/// the re-check under the bucket lock settled immediately (e.g. `EAGAIN` or
+/// `EFAULT`), or `Err` on a carrier protocol failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn park_zone_futex_record<E: ThreadedEngine>(
+    engine: &mut E,
+    context: &carrick_kernel::kernel::KernelContext,
+    generation: u64,
+    queue: carrick_kernel::el1_zone::ZoneFutexQueue,
+    guest_address: carrick_guest_arch::UserVa,
+    scheduler_address: u64,
+    value: u32,
+    bitset: u32,
+    index: u32,
+) -> Result<Result<(RecordRef, u32, GuestCpuState), DispatchOutcome>, RuntimeError> {
+    let (zone, mm) = (queue.tables(), queue.key());
+    let state = engine.snapshot_guest_state_for_publication()?;
+    let ctx = zone_ctx_from_state(&state, ZoneExit::Syscall { completed: true })?;
+    let identity = ThreadIdentity {
+        tid: carrick_el1_abi::El1TaskId::from_linux_tid(context.thread().key().tid.raw()).raw(),
+        serial: context.thread().key().serial.raw(),
+        mm,
+        file_table: context.resources().files().id().raw(),
+        generation,
+        affinity_source: context.thread().control_slot().affinity_source(),
+        affinity: context.thread().affinity().words()[0],
+        lifecycle_page: 0,
+        control_slot: 0,
+    };
+    let parked = {
+        let Some(guard) = zone.lock(
+            ZoneTables::bucket_of_with_context(mm, scheduler_address),
+            &HostLockWait,
+        ) else {
+            return Err(RuntimeError::Configuration(
+                "zone park: host bucket lock gave up".to_owned(),
+            ));
+        };
+        match load_zone_futex_word(engine, guest_address.raw()) {
+            Err(error) => Err(DispatchOutcome::from_owner_memory_error(error).unwrap_or(
+                DispatchOutcome::Errno {
+                    errno: crate::linux_abi::LINUX_EFAULT,
+                },
+            )),
+            Ok((word, _)) if word != value => Err(DispatchOutcome::Errno {
+                errno: crate::linux_abi::LINUX_EAGAIN,
+            }),
+            Ok((word, observed_frame)) => match zone.alloc_record(identity) {
+                Err(_) => Err(DispatchOutcome::Errno {
+                    errno: crate::linux_abi::LINUX_EAGAIN,
+                }),
+                Ok(record) => {
+                    // SAFETY: freshly allocated and not yet published.
+                    unsafe {
+                        *zone.record(record).ctx_mut() = parked_context(&ctx, &state, identity)?
+                    };
+                    let seq = zone.next_seq(record);
+                    let enrollment = carrick_sched_core::FutexEnrollment {
+                        address: guest_address,
+                        expected: value,
+                        observed: word,
+                        frame: observed_frame,
+                    };
+                    if zone
+                        .enqueue_observed(
+                            &guard,
+                            record,
+                            seq,
+                            mm,
+                            scheduler_address,
+                            bitset,
+                            index,
+                            Some(enrollment),
+                        )
+                        .is_err()
+                    {
+                        zone.free_record(record);
+                        Err(DispatchOutcome::Errno {
+                            errno: crate::linux_abi::LINUX_EAGAIN,
+                        })
+                    } else {
+                        zone.publish_park(record, seq);
+                        Ok((record, seq))
+                    }
+                }
+            },
+        }
+    };
+    match parked {
+        Ok((record, seq)) => {
+            zone.counters
+                .host_parks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Ok((zone.record_ref(record), seq, state)))
+        }
+        Err(outcome) => Ok(Err(outcome)),
+    }
+}
+
 pub(super) fn publish_zone_handbacks(_kernel: &Kernel, records: &[RecordRef]) {
     carrick_kernel::el1_zone::hand_back(records);
 }
@@ -756,9 +861,6 @@ where
         timeout: Option<std::time::Duration>,
         index: u32,
     ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
-        let (zone, mm) = (queue.tables(), queue.key());
-        let state = engine.snapshot_guest_state_for_publication()?;
-        let ctx = zone_ctx_from_state(&state, ZoneExit::Syscall { completed: true })?;
         let request = self
             .state
             .syscall_completion
@@ -768,89 +870,26 @@ where
         let context = self.state.service_kernel_context.as_ref().ok_or_else(|| {
             RuntimeError::Configuration("zone park lost its Kernel context".to_owned())
         })?;
-        let identity = ThreadIdentity {
-            tid: carrick_el1_abi::El1TaskId::from_linux_tid(self.state.linux_tid.raw()).raw(),
-            serial: context.thread().key().serial.raw(),
-            mm,
-            file_table: context.resources().files().id().raw(),
-            generation: control
-                .current_submission_key()
-                .map(|(_, generation)| generation.raw())
-                .unwrap_or(0),
-            affinity_source: context.thread().control_slot().affinity_source(),
-            affinity: context.thread().affinity().words()[0],
-            lifecycle_page: 0,
-            control_slot: 0,
-        };
-        let parked = {
-            let Some(guard) = zone.lock(
-                ZoneTables::bucket_of_with_context(mm, uaddr.scheduler_address()),
-                &HostLockWait,
-            ) else {
-                return Err(RuntimeError::Configuration(
-                    "zone park: host bucket lock gave up".to_owned(),
-                )
-                .into());
-            };
-            match load_zone_futex_word(engine, uaddr.guest_address().raw()) {
-                Err(error) => Err(DispatchOutcome::from_owner_memory_error(error).unwrap_or(
-                    DispatchOutcome::Errno {
-                        errno: crate::linux_abi::LINUX_EFAULT,
-                    },
-                )),
-                Ok((word, _)) if word != value => Err(DispatchOutcome::Errno {
-                    errno: crate::linux_abi::LINUX_EAGAIN,
-                }),
-                Ok((word, observed_frame)) => match zone.alloc_record(identity) {
-                    Err(_) => Err(DispatchOutcome::Errno {
-                        errno: crate::linux_abi::LINUX_EAGAIN,
-                    }),
-                    Ok(record) => {
-                        // SAFETY: freshly allocated and not yet published.
-                        unsafe {
-                            *zone.record(record).ctx_mut() = parked_context(&ctx, &state, identity)?
-                        };
-                        let seq = zone.next_seq(record);
-                        let enrollment = carrick_sched_core::FutexEnrollment {
-                            address: uaddr.guest_address(),
-                            expected: value,
-                            observed: word,
-                            frame: observed_frame,
-                        };
-                        if zone
-                            .enqueue_observed(
-                                &guard,
-                                record,
-                                seq,
-                                mm,
-                                uaddr.scheduler_address(),
-                                bitset,
-                                index,
-                                Some(enrollment),
-                            )
-                            .is_err()
-                        {
-                            zone.free_record(record);
-                            Err(DispatchOutcome::Errno {
-                                errno: crate::linux_abi::LINUX_EAGAIN,
-                            })
-                        } else {
-                            zone.publish_park(record, seq);
-                            Ok((record, seq))
-                        }
-                    }
-                },
-            }
-        };
-        let (record, seq) = match parked {
+        let generation = control
+            .current_submission_key()
+            .map(|(_, generation)| generation.raw())
+            .unwrap_or(0);
+        let (record, seq, state) = match park_zone_futex_record(
+            engine,
+            context,
+            generation,
+            queue,
+            uaddr.guest_address(),
+            uaddr.scheduler_address(),
+            value,
+            bitset,
+            index,
+        )? {
             Ok(parked) => parked,
             Err(outcome) => {
                 return self.route_outcome(engine, control, frame, outcome);
             }
         };
-        zone.counters
-            .host_parks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let timeout = self
             .state
             .syscall_completion
@@ -860,7 +899,6 @@ where
             .or(timeout);
         engine.discard_terminal_syscall_continuation()?;
         self.state.retire_syscall()?;
-        let record = zone.record_ref(record);
         self.settle_into_zone(
             control,
             continuation::quantum::ZoneSave {

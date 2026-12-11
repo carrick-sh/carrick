@@ -2404,6 +2404,25 @@ where
     fn run_seated(&mut self) -> Result<Aarch64Exit, TrapError> {
         self.ran = true;
         self.sync_shared_overrides();
+        // A host placement queued a thread on this slot, or threads wait here
+        // with no slice timer armed (queued while the slot was at a host exit):
+        // pend the reschedule SGI and unmask EL0 IRQs, mirroring HVF's run loop
+        // (`carrick-vmm-hvf/src/trap.rs`) so a spinning guest thread enters
+        // EL1's scheduler IRQ boundary and starts its preemption slice.
+        if let (Some(slot), Some(zone)) = (
+            self.mailbox_slot()
+                .and_then(carrick_el1_abi::SlotId::from_index),
+            carrick_el1_abi::zone_tables(),
+        ) && (zone.take_resched(slot)
+            || (zone.slot(slot).queued() != 0 && zone.slot(slot).timer_cval() == 0))
+        {
+            self.cpu
+                .gic
+                .set_pending(carrick_el1_abi::GIC_RESCHED_INTID, true);
+            if self.cpu.pstate.el == carrick_softcpu_aarch64::state::ExceptionLevel::El0 {
+                self.cpu.pstate.daif.0 &= !2;
+            }
+        }
         let stage2_owner = Arc::clone(&self.stage2);
         let mut stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
         self.tenure.acquire();
@@ -4303,6 +4322,84 @@ where
                 address: va,
                 length: bytes.len(),
             })
+    }
+
+    fn translated_atomic_load_u32(&self, va: u64, ipa: u64) -> Result<u32, MemoryError> {
+        if va & 3 != 0 || ipa & 3 != 0 {
+            return Err(MemoryError::OutOfBounds {
+                address: va,
+                length: size_of::<u32>(),
+            });
+        }
+        let gpa = self
+            .resolve_alias_gpa(va, ipa, size_of::<u32>())
+            .unwrap_or(ipa);
+        let stage2 = self.stage2.arbiter.borrow_when_released();
+        let ptr = stage2
+            .host_ptr(gpa, size_of::<u32>())
+            .ok_or(MemoryError::OutOfBounds {
+                address: va,
+                length: size_of::<u32>(),
+            })?;
+        if (ptr as usize) & 3 != 0 {
+            return Err(MemoryError::OutOfBounds {
+                address: va,
+                length: size_of::<u32>(),
+            });
+        }
+        // SAFETY: `host_ptr` verified 4 live bytes in one mapped stage-2 window
+        // and we checked 4-byte alignment; the stage-2 borrow keeps the window
+        // mapped for the duration of this atomic load.
+        let atomic = unsafe { &*(ptr.cast::<std::sync::atomic::AtomicU32>()) };
+        Ok(atomic.load(Ordering::Acquire))
+    }
+
+    fn translated_atomic_compare_exchange_u32(
+        &mut self,
+        va: u64,
+        ipa: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<u32, MemoryError> {
+        if va & 3 != 0 || ipa & 3 != 0 {
+            return Err(MemoryError::OutOfBounds {
+                address: va,
+                length: size_of::<u32>(),
+            });
+        }
+        let gpa = self
+            .resolve_alias_gpa(va, ipa, size_of::<u32>())
+            .unwrap_or(ipa);
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        let ptr = stage2
+            .host_ptr(gpa, size_of::<u32>())
+            .ok_or(MemoryError::OutOfBounds {
+                address: va,
+                length: size_of::<u32>(),
+            })?;
+        if (ptr as usize) & 3 != 0 {
+            return Err(MemoryError::OutOfBounds {
+                address: va,
+                length: size_of::<u32>(),
+            });
+        }
+        let frame = gpa & !(GUEST_PAGE_BYTES - 1);
+        stage2
+            .extents
+            .invalidate_host_written_page(FrameGpa::new(frame), OWNER)
+            .map_err(|e| {
+                MemoryError::HostMap(format!(
+                    "soft stage-2: invalidate code frame {frame:#x}: {e:?}"
+                ))
+            })?;
+        // SAFETY: `host_ptr` verified 4 live writable bytes in one mapped
+        // stage-2 window and we checked 4-byte alignment.
+        let atomic = unsafe { &*(ptr.cast::<std::sync::atomic::AtomicU32>()) };
+        Ok(
+            match atomic.compare_exchange(expected, desired, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(prev) | Err(prev) => prev,
+            },
+        )
     }
 
     fn set_no_access(&mut self, address: u64, len: usize, no_access: bool) {
