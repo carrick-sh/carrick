@@ -2389,9 +2389,24 @@ mod overlay_dispatch_tests {
                 17,
             );
 
+            let stat_buf = h.reserve(core::mem::size_of::<crate::linux_abi::LinuxStat>());
+            assert_eq!(
+                returned(h.call(
+                    79,
+                    [carrick_abi::LINUX_AT_FDCWD, sparse_target, stat_buf, 0, 0, 0],
+                )),
+                0,
+            );
+            let stat_bytes = h
+                .memory
+                .read_bytes(stat_buf, core::mem::size_of::<crate::linux_abi::LinuxStat>())
+                .unwrap();
+            let guest_mode =
+                u32::from_le_bytes(stat_bytes[16..20].try_into().unwrap()) & 0o7777;
+            assert_eq!(guest_mode, mode as u32);
+
             let path = scratch.path().join(format!("linked-no-read-sparse-{mode:o}"));
             let meta = std::fs::metadata(&path).unwrap();
-            assert_eq!(meta.mode() & 0o7777, mode as u32);
             assert_eq!(meta.len(), LOGICAL_SIZE);
             assert!(
                 meta.blocks() * 512 < LOGICAL_SIZE,

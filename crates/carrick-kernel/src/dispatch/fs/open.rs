@@ -259,10 +259,11 @@ impl<'a> FsView<'a> {
             }
             let creds = self.cred_snapshot();
             let create_mode = (mode as u32 & 0o7777) & !(creds.umask & 0o777);
-            if let Some(host_fd) = self.fs.rootfs_vfs.overlay.open_anon_fd(create_mode) {
-                crate::dispatch::net::set_host_nonblocking(host_fd);
-                let (host_fd_ref, inode) = HostFdRef::adopt_with_identity(
-                    host_fd,
+            if let Some(anon_fds) = self.fs.rootfs_vfs.overlay.open_anon_fd(create_mode) {
+                use std::os::fd::AsRawFd;
+                crate::dispatch::net::set_host_nonblocking(anon_fds.fd.as_raw_fd());
+                let (host_fd_ref, inode) = HostFdRef::adopt_anon_with_identity(
+                    anon_fds,
                     carrick_guest_mem::PrivateFileSource::Mutable,
                 );
                 if let Some(inode) = inode {
