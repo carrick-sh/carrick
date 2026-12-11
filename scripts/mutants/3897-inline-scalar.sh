@@ -13,6 +13,9 @@
 #   M5: an SXTW register offset extends as UXTW    -> the access misses its
 #       page (or reads the wrong bytes) on every call
 #   M6: a scalar's writeback is dropped            -> wrong value or exit
+#   M7: main's admission (M1-M4 together)         -> the empty Go main's
+#       memory exits exceed one per 15 retired instructions
+#       (`soft_run_empty_go_main_ends_at_its_thread_refusal_at_a_bounded_cost`)
 #
 # A mutant counts as killed only when the witness's test result reads
 # FAILED; a build error is reported NOT RUN and fails the runner.
@@ -31,10 +34,11 @@ elf=$(find target -path '*el1-target/aarch64-unknown-none-softfloat/el1-image/ca
 [ -n "$elf" ] || { echo "production EL1 ELF not built (run just test-soft-a64-runtime first)" >&2; exit 1; }
 export CARRICK_A64_ELF="$PWD/$elf"
 test_name=soft_run_go_shaped_frames_run_inline_without_memory_exits
+go_test=soft_run_empty_go_main_ends_at_its_thread_refusal_at_a_bounded_cost
 
 witness() {
     cargo test -p carrick-cli --no-default-features --features syscall-shim,platform-linux \
-        --test a64_soft_run -- --exact "$test_name"
+        --test a64_soft_run -- --exact "${1:-$test_name}"
 }
 
 replace() {
@@ -47,15 +51,21 @@ open(path, "w").write(text.replace(old, new))
 PY
 }
 
-log="$LOG_DIR/baseline.log"
-witness > "$log" 2>&1 || { echo "BASELINE-FAILED (log: $log)" >&2; cat "$log" >&2; exit 1; }
-grep -F -q "test result: ok. 1 passed" "$log" || { echo "BASELINE-RAN-NOTHING (log: $log)" >&2; exit 1; }
-echo "PASS baseline"
+for t in "$test_name" "$go_test"; do
+    log="$LOG_DIR/baseline-$t.log"
+    witness "$t" > "$log" 2>&1 || { echo "BASELINE-FAILED $t (log: $log)" >&2; cat "$log" >&2; exit 1; }
+    grep -F -q "test result: ok. 1 passed" "$log" || { echo "BASELINE-RAN-NOTHING $t (log: $log)" >&2; exit 1; }
+    echo "PASS baseline $t"
+done
 
 run_mutant() {
-    local name="$1" old="$2" new="$3" log="$LOG_DIR/$1.log" rc=0
-    replace "$old" "$new"
-    witness > "$log" 2>&1 || rc=$?
+    local name="$1" log="$LOG_DIR/$1.log" rc=0
+    shift
+    while [ "$#" -ge 2 ]; do
+        replace "$1" "$2"
+        shift 2
+    done
+    witness "${MUTANT_TEST:-$test_name}" > "$log" 2>&1 || rc=$?
     git checkout HEAD -- "$file"
     if [ "$rc" -eq 0 ]; then
         echo "SURVIVED $name (log: $log)" >&2
@@ -98,4 +108,22 @@ run_mutant M6 \
                             MemoryIndex::Post => (0, Some(delta)),' \
     'MemoryIndex::Pre => (delta, None),
                             MemoryIndex::Post => (0, None),'
+MUTANT_TEST="$go_test" run_mutant M7 \
+    'MemoryAddress::Register { .. } => Some(InlineMemory::Scalar(op)),' \
+    'MemoryAddress::Register { .. } => None,' \
+    'index: MemoryIndex::Pre | MemoryIndex::Post,
+                ..
+            } if gpr_number(base).is_none() || gpr_number(base) != gpr_number(rt) => {' \
+    'index: MemoryIndex::Pre | MemoryIndex::Post,
+                ..
+            } if false && (gpr_number(base).is_none() || gpr_number(base) != gpr_number(rt)) => {' \
+    'index: MemoryIndex::Offset,
+                ..
+            } => Some(InlineMemory::Scalar(op)),' \
+    'index: MemoryIndex::Offset,
+                unscaled: false,
+                ..
+            } => Some(InlineMemory::Scalar(op)),' \
+    'MemoryOperation::Load | MemoryOperation::Store | MemoryOperation::LoadSigned,' \
+    'MemoryOperation::Load | MemoryOperation::Store,'
 echo "all mutants killed"
