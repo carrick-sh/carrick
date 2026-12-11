@@ -955,6 +955,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 env,
                 max_syscalls,
                 summary_out,
+                stall_report,
                 argv,
             } => crate::debug_soft_run::run(&crate::debug_soft_run::SoftRunOptions {
                 rootfs: &rootfs,
@@ -963,6 +964,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 env: &env,
                 max_syscalls,
                 summary_out: summary_out.as_deref(),
+                stall_report: stall_report.as_deref(),
                 argv: &argv,
             })?,
             DebugCommand::Zonedump {
