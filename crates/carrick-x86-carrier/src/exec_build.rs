@@ -30,7 +30,10 @@ fn fatal_window_restore() -> ! {
     }
     #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
     {
-        panic!("x86 exec copy-window restore indeterminate")
+        #[allow(clippy::panic)]
+        {
+            panic!("x86 exec copy-window restore indeterminate")
+        }
     }
 }
 
