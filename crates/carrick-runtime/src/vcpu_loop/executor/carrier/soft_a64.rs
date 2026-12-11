@@ -1217,10 +1217,14 @@ impl SoftA64ExitService {
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             TrapError::Hypervisor("a soft A64 zone resume without zone tables".into())
         })?;
-        let (value, disposition) = match super::aarch64::zone_wait_ending(zone, record)
+        let (value, disposition, at_syscall) = match super::aarch64::zone_wait_ending(zone, record)
             .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?
         {
-            super::aarch64::ZoneWaitEnding::Finished { value, disposition } => (value, disposition),
+            super::aarch64::ZoneWaitEnding::Finished {
+                value,
+                disposition,
+                at_syscall,
+            } => (value, disposition, at_syscall),
             super::aarch64::ZoneWaitEnding::Custody(_) => {
                 return Err(Self::unserved(
                     "a zone resume of a thread parked with an object operation",
@@ -1240,15 +1244,9 @@ impl SoftA64ExitService {
         // The soft engine owns one stage 1 whose kernel half is not the
         // task's user root: the image keeps the roots it was loaded with.
         resumed.ttbr1 = base.ttbr1;
-        // SAFETY: `record` is host-owned here (validated by `zone_wait_ending`
-        // and `materialize_zone_guest_record`) until `free_record` below. A
-        // record saved at `SVC` (`SavedSyscallPc::AtSyscall`) is re-executing
+        // A record saved at `SVC` (`SavedSyscallPc::AtSyscall`) is re-executing
         // the syscall with its original `x0..x5` arguments, never taking a
         // wake return value in `x0`.
-        let at_syscall = zone.live(record).is_some_and(|rec| {
-            unsafe { rec.ctx_mut() }.saved_syscall_pc()
-                == Some(carrick_sched_core::SavedSyscallPc::AtSyscall)
-        });
         if disposition == ResumeDisposition::UserReturn
             && !at_syscall
             && let Some(value) = value

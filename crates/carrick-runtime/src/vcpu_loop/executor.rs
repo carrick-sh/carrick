@@ -22,11 +22,7 @@ pub use backend::*;
 
 /// Materialize a host-owned guest zone record over a carrier's saved AArch64
 /// CPU image, using the shared zone-record restoration rules.
-#[cfg(all(
-    feature = "platform-linux",
-    target_os = "linux",
-    target_arch = "aarch64"
-))]
+#[allow(dead_code)]
 pub(crate) fn materialize_zone_guest_record(
     zone: &carrick_el1_abi::ZoneTables,
     base: &carrick_hal::threaded::GuestCpuState,

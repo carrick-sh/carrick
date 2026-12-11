@@ -2590,8 +2590,7 @@ where
             self.mailbox_slot()
                 .and_then(carrick_el1_abi::SlotId::from_index),
             carrick_el1_abi::zone_tables(),
-        ) && (zone.take_resched(slot)
-            || (zone.slot(slot).queued() != 0 && zone.slot(slot).timer_cval() == 0))
+        ) && carrick_aarch64::owed_kick::take_slot_resched_sgi(zone, slot)
         {
             LAST_VCPU_CENSUS
                 .resched_pends
@@ -2601,6 +2600,8 @@ where
                 .set_pending(carrick_el1_abi::GIC_RESCHED_INTID, true);
             if self.cpu.pstate.el == carrick_softcpu_aarch64::state::ExceptionLevel::El0 {
                 self.cpu.pstate.daif.0 &= !2;
+            } else if self.cpu.el1.spsr.0 & 0xf == 0 {
+                self.cpu.el1.spsr.0 &= !(1 << 7);
             }
         }
         let stage2_owner = Arc::clone(&self.stage2);

@@ -7809,9 +7809,7 @@ impl HvfInner {
                     .and_then(|slot| carrick_el1_abi::SlotId::from_index(usize::from(slot.raw()))),
                 carrick_el1_abi::zone_tables(),
             ) {
-                if zone.take_resched(slot)
-                    || (zone.slot(slot).queued() != 0 && zone.slot(slot).timer_cval() == 0)
-                {
+                if carrick_aarch64::owed_kick::take_slot_resched_sgi(zone, slot) {
                     crate::gic::arm_resched(vcpu)?;
                     // A host resume of EL0 carries the thread's saved PSTATE,
                     // IRQs masked as Carrick has always run EL0: only EL1's
