@@ -1918,6 +1918,30 @@ fn mounted_static_x86_shared_window_copy_out_survives_sibling_mprotect() {
     );
 }
 
+/// #3153: a first fault of a `PROT_READ` window page of an `O_RDWR`
+/// `MAP_SHARED` file raced by a sibling's legal
+/// `mprotect(PROT_READ | PROT_WRITE)` upgrade. A publication that read the
+/// leaf after the ring's editor release saw WRITE above the read-only Map's
+/// MAY_WRITE and quarantined the carrier (`entry=0x8000000228000007`, exit
+/// 125). The Map now publishes before its editor's release.
+#[test]
+fn mounted_static_x86_shared_window_fault_survives_sibling_mprotect_upgrade() {
+    shared_window_race(
+        "x86-shared-window-fault-mprotect-upgrade-race-3000",
+        &["-DSIBLING_MPROTECT_UPGRADE"],
+    );
+}
+
+/// #3153: the upgrade race on the native-service path: the first touch is
+/// a `pwrite(2)` copy-in from the read-only window page.
+#[test]
+fn mounted_static_x86_shared_window_copy_in_survives_sibling_mprotect_upgrade() {
+    shared_window_race(
+        "x86-shared-window-copy-in-mprotect-upgrade-race-3000",
+        &["-DSIBLING_MPROTECT_UPGRADE", "-DNATIVE_TOUCH"],
+    );
+}
+
 /// Run `x86_shared_file_window_fault_unmap_race.c` with `defines`, natively
 /// as the oracle and then on the carrier: both print `R` and exit 7.
 fn shared_window_race(name: &str, defines: &[&str]) {
