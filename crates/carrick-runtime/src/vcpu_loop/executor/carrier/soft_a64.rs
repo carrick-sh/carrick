@@ -24,6 +24,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use carrick_aarch64::Aarch64Vcpu as _;
 use carrick_guest_arch::CpuId;
 use carrick_guest_arch::carrier_capabilities::CarrierCapabilities;
 use carrick_hal::ThreadedEngine;
@@ -396,8 +397,12 @@ impl CarrierSeat for SoftA64Seat {
             match (zone, loaded.as_ref().or(root)) {
                 (Some(zone), Some(thread)) => {
                     let next = zone.run_guest(thread, || engine.next_syscall_armed(armed));
+                    let allow_vacated = matches!(next, Err(TrapError::NativeRootExit { .. }))
+                        || thread
+                            .control_slot()
+                            .terminal_requested(&thread.control_lease().lifecycle());
                     let exit = zone
-                        .settle_exit_for_stop(matches!(next, Err(TrapError::NativeRootExit { .. })))
+                        .settle_exit_for_stop(allow_vacated)
                         .map_err(TrapError::Hypervisor)?;
                     (next, exit)
                 }
@@ -888,6 +893,18 @@ impl SoftA64ExitService {
             return Ok(exit);
         }
         let context = binding.fresh_context()?;
+        if context
+            .thread()
+            .control_slot()
+            .terminal_requested(&context.lifecycle_page())
+        {
+            return Self::settle_thread_exit(
+                lane,
+                binding,
+                &context,
+                GuestExitStatus::from_linux_code(0),
+            );
+        }
         let end = {
             let dispatcher = self
                 .host
@@ -1079,7 +1096,26 @@ impl SoftA64ExitService {
                     "soft A64 native fault MM {request_mm} does not match root MM {root_mm}"
                 )));
             }
-            let (resolved, _owner_waits) =
+            // When EL1 parked the faulting native-owned thread and returned via
+            // the idle loop, `TTBR0_EL1` holds the maintenance root rather than
+            // the root process's stage-1 tables. Temporarily install the root's
+            // `TTBR0_EL1` (base + process ASID) so `protect_range` and its TLBI
+            // maintenance target the root MM, then restore `TTBR0_EL1`.
+            let saved_ttbr0 = match zone.as_deref().map(SoftZone::root_ttbr0) {
+                Some(target) => {
+                    let current = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
+                    if current != target {
+                        engine
+                            .vcpu_mut()
+                            .set_sys_reg(carrick_hal::SysReg::Ttbr0, target)?;
+                        Some(current)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            let resolve_result =
                 carrick_kernel::dispatch::carrier_loop::resolve_host_first_touch_with_owner_wait(
                     engine,
                     &mut dispatcher,
@@ -1089,8 +1125,13 @@ impl SoftA64ExitService {
                     fault.address.raw(),
                     Some(access),
                     Some(kind),
-                )
-                .map_err(TrapError::Hypervisor)?;
+                );
+            if let Some(saved) = saved_ttbr0 {
+                engine
+                    .vcpu_mut()
+                    .set_sys_reg(carrick_hal::SysReg::Ttbr0, saved)?;
+            }
+            let (resolved, _owner_waits) = resolve_result.map_err(TrapError::Hypervisor)?;
             Ok(resolved)
         })?;
         for target in effects.sgi_slots() {
@@ -1344,12 +1385,31 @@ impl SoftA64ExitService {
         use carrick_guest_mem::GuestMemory as _;
         use carrick_kernel::kernel::KernelOperationError;
 
+        let closing = carrick_el1_abi::Lifecycle::process_exit_custody(&*context.lifecycle_page())
+            .caller_reserved();
         let clear_tid = context.thread().control_slot().clear_child_tid();
-        if clear_tid != 0 {
-            let _ = lane
-                .seat_mut()
-                .engine_mut()?
-                .write_bytes(clear_tid, &[0u8; 4]);
+        if !closing && clear_tid != 0 {
+            let SoftSeatView { engine, zone, .. } = lane.seat_mut().view()?;
+            let saved_ttbr0 = match zone.as_deref().map(SoftZone::root_ttbr0) {
+                Some(target) => {
+                    let current = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
+                    if current != target {
+                        engine
+                            .vcpu_mut()
+                            .set_sys_reg(carrick_hal::SysReg::Ttbr0, target)?;
+                        Some(current)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            let _ = engine.write_bytes(clear_tid, &[0u8; 4]);
+            if let Some(saved) = saved_ttbr0 {
+                engine
+                    .vcpu_mut()
+                    .set_sys_reg(carrick_hal::SysReg::Ttbr0, saved)?;
+            }
             let mm = context.shared().mm().id();
             let woken = carrick_kernel::el1_zone::FutexQueueAuthority::of_mm(mm)
                 .wake_child_tid(binding.futex(), clear_tid);
@@ -1359,8 +1419,12 @@ impl SoftA64ExitService {
             .engine_mut()?
             .discard_terminal_syscall_continuation()?;
         match context.kernel().exit_thread(context, None) {
-            Ok(_) => Ok(ExecutorExit::Exited),
+            Ok(_) => {
+                crate::vcpu_loop::publish_host_thread_retirement(context);
+                Ok(ExecutorExit::Exited)
+            }
             Err(KernelOperationError::LastThreadRequiresTaskExit(_)) => {
+                crate::vcpu_loop::publish_host_thread_retirement(context);
                 lane.publish_exit(GuestTerminal::Exited(status))?;
                 Ok(ExecutorExit::Exited)
             }

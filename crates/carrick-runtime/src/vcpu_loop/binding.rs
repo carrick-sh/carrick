@@ -1885,24 +1885,7 @@ where
     }
 
     fn publish_host_thread_retirement(&self, context: &carrick_kernel::kernel::KernelContext) {
-        let receipt = carrick_kernel::kernel::host_birth_identity(
-            context.task().key(),
-            context.thread().key(),
-        );
-        let Some(receipt) = receipt else {
-            tracing::error!("retired thread lost exact identity");
-            return;
-        };
-        let page = context.lifecycle_page();
-        page.publish_exact_host_retirement(context.thread().control_slot(), receipt.retirement());
-        // An Open process can reuse a completed host-birth slot. Closing
-        // retains the address until Settled, so a concurrent ring reader
-        // never observes freed control storage.
-        if let Some((mm, address)) = page.exit_wait()
-            && let Some(address) = std::num::NonZeroU64::new(address)
-        {
-            let _ = carrick_kernel::el1_zone::wake_exit_wait_channel(mm, address);
-        }
+        threads::publish_host_thread_retirement(context);
     }
 
     /// Park a Busy thread exit as a Blocked job subscribed to the kernel
