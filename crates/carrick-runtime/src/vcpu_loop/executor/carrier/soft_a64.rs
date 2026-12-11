@@ -1228,13 +1228,7 @@ impl SoftA64ExitService {
             }
         };
         let base = binding.loaded_image()?;
-        let materialized = super::super::materialize_zone_at(
-            zone,
-            &base,
-            record,
-            super::super::ZoneResumeOrigin::GuestRecord,
-            carrick_hal::trap::ZoneRestoreSite::MaterializeAccessor,
-        )?;
+        let materialized = super::super::materialize_zone_guest_record(zone, &base, record)?;
         let (GuestCpuState::Aarch64V1(resumed), GuestCpuState::Aarch64V1(base)) =
             (&materialized, &base)
         else {
@@ -1246,7 +1240,17 @@ impl SoftA64ExitService {
         // The soft engine owns one stage 1 whose kernel half is not the
         // task's user root: the image keeps the roots it was loaded with.
         resumed.ttbr1 = base.ttbr1;
+        // SAFETY: `record` is host-owned here (validated by `zone_wait_ending`
+        // and `materialize_zone_guest_record`) until `free_record` below. A
+        // record saved at `SVC` (`SavedSyscallPc::AtSyscall`) is re-executing
+        // the syscall with its original `x0..x5` arguments, never taking a
+        // wake return value in `x0`.
+        let at_syscall = zone.live(record).is_some_and(|rec| {
+            unsafe { rec.ctx_mut() }.saved_syscall_pc()
+                == Some(carrick_sched_core::SavedSyscallPc::AtSyscall)
+        });
         if disposition == ResumeDisposition::UserReturn
+            && !at_syscall
             && let Some(value) = value
         {
             resumed.gprs[0] = value as u64;
