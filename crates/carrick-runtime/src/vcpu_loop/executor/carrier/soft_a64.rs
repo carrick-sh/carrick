@@ -24,7 +24,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use carrick_aarch64::Aarch64Vcpu as _;
+use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
 use carrick_guest_arch::CpuId;
 use carrick_guest_arch::carrier_capabilities::CarrierCapabilities;
 use carrick_hal::ThreadedEngine;
@@ -1228,13 +1228,12 @@ impl SoftA64ExitService {
     }
 
     /// EL1 left its idle loop (or requeued) with the loaded thread parked on
-    /// its record `own`. A thread with live siblings and no object/service
-    /// custody settles into a zone wait, as an HVF executor's thread does:
-    /// its record stops being the slot's home, the lease parks on a zone
-    /// continuation and the seat is released, so a sibling can load. The
-    /// process's only thread, a thread parked with an object operation in
-    /// custody, or a stop that just completed a native service for `own`
-    /// keeps the seat on the idle entry ([`Self::service_idle_exit`]).
+    /// its record `own`. Whenever the process has live siblings, settle `own`
+    /// into a zone wait so the single soft A64 seat is released and any sibling
+    /// waiting at the head of slot 0's run queue can be adopted (even when
+    /// `own` holds a replayable service/edit custody token, which
+    /// [`Self::resume_zone_wait`] replays on resume). Only the process's sole
+    /// thread keeps the seat on EL1's idle entry ([`Self::service_idle_exit`]).
     fn service_parked(
         &self,
         lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
@@ -1253,9 +1252,6 @@ impl SoftA64ExitService {
             .control_lease()
             .lifecycle()
             .live_is_sole_uncontested();
-        // `own` is the stopped slot's host record: this executor owns it.
-        let custody =
-            carrick_kernel::el1_zone::zone().is_some_and(|zone| zone.record(own).holds_custody());
         if requeued && matches!(next, Ok(Some(_))) {
             lane.seat_mut()
                 .engine_mut()?
@@ -1271,17 +1267,18 @@ impl SoftA64ExitService {
         };
         if let Some(service) = service {
             // `own` parked to await this native service (e.g. `CarrierWork`
-            // thread stock or `Entropy`): finish it, waking `own`. If the
-            // wake already handed `own` back to host custody, settle into its
-            // zone wait so the scheduler resumes it immediately; otherwise
-            // re-enter EL1's idle entry so EL1 runs `own` in-zone.
+            // thread stock, `Fault`, `HostFile` or `Entropy`): finish it,
+            // waking `own`. If `own` is the sole thread and still in-zone,
+            // re-enter EL1's idle entry; if siblings exist or `own` returned
+            // to host custody, release the seat into a zone wait so a sibling
+            // at the run-queue head can be adopted without livelocking.
             self.finish_service(lane, binding, service, submission)?;
-            if !is_host_owned() {
+            if !siblings && !is_host_owned() {
                 return self.service_idle_exit(lane, Ok(None));
             }
             return self.park_in_zone_wait(lane, binding, &context, own, submission);
         }
-        if (!siblings || custody) && !is_host_owned() {
+        if !siblings && !is_host_owned() {
             return self.service_idle_exit(lane, if requeued { Ok(None) } else { next });
         }
         if !requeued && !matches!(next, Ok(None)) {
@@ -1364,6 +1361,25 @@ impl SoftA64ExitService {
                     "soft A64 root exit status {status:?} exceeds the result domain"
                 ))
             })?;
+        // The `NativeRootExit` crossing never re-enters EL1's guest stack:
+        // switch the vCPU back to the carrier maintenance root and retire the
+        // ring-installed space word on slot 0, mirroring `IdleRootExit::settle`
+        // (`backend.rs`) so `SoftZone::close` can leave slot 0 cleanly.
+        if let Some(slot) = lane.seat().zone_slot()
+            && let Some(space) = lane.seat().carrier()?.root_context().map(|context| {
+                carrick_sched_core::AddressSpaceKey::new(context.shared().mm().id().nonzero())
+            })
+        {
+            if let Some(zone) = lane.seat_mut().view()?.zone {
+                zone.vacate_task_slot();
+            }
+            let maintenance_root = lane.seat().engine()?.vm().carrier_maintenance_root()?;
+            lane.seat_mut()
+                .engine_mut()?
+                .vcpu_mut()
+                .set_sys_reg(carrick_hal::SysReg::Ttbr0, maintenance_root.raw())?;
+            let _ = carrick_kernel::kernel::retire_exited_zone_space(slot, space);
+        }
         let terminal = match signal {
             Some(signal) => GuestTerminal::Signaled(GuestDeathSignal::from_linux(signal)?),
             None => GuestTerminal::Exited(GuestExitStatus::from_linux_code(code)),
@@ -1466,10 +1482,23 @@ impl SoftA64ExitService {
                 disposition,
                 at_syscall,
             } => (value, disposition, at_syscall),
-            super::aarch64::ZoneWaitEnding::Custody(_) => {
-                return Err(Self::unserved(
-                    "a zone resume of a thread parked with an object operation",
-                ));
+            super::aarch64::ZoneWaitEnding::Custody(rec) => {
+                // Mirror HVF (`zone.rs`): a thread parked with a replayable
+                // metadata/edit/service operation resumes at its saved SVC
+                // with every original register intact (`at_syscall = true`).
+                // SAFETY: `zone.live(record)` authenticated host ownership of
+                // this handed-back record and this executor loaded its task.
+                let taken = unsafe { rec.take_object_operation() };
+                if taken
+                    .as_ref()
+                    .is_none_or(|token| token.kind().replays_syscall())
+                {
+                    (None, ResumeDisposition::UserReturn, true)
+                } else {
+                    return Err(Self::unserved(
+                        "a zone resume of a thread parked with an IPC object operation",
+                    ));
+                }
             }
         };
         let base = binding.loaded_image()?;
