@@ -1435,11 +1435,11 @@ impl SoftA64ExitService {
             .discard_terminal_syscall_continuation()?;
         match context.kernel().exit_thread(context, None) {
             Ok(_) => {
-                crate::vcpu_loop::publish_host_thread_retirement(context);
+                crate::vcpu_loop::threads::publish_host_thread_retirement(context);
                 Ok(ExecutorExit::Exited)
             }
             Err(KernelOperationError::LastThreadRequiresTaskExit(_)) => {
-                crate::vcpu_loop::publish_host_thread_retirement(context);
+                crate::vcpu_loop::threads::publish_host_thread_retirement(context);
                 lane.publish_exit(GuestTerminal::Exited(status))?;
                 Ok(ExecutorExit::Exited)
             }
@@ -1950,7 +1950,7 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
         // `terminal_requested` so it can run and publish its retirement receipt
         // regardless of whether this stop is Parked, Requeued, Switched, or Root.
         let closing_context = binding.fresh_context()?;
-        super::super::super::wake_native_terminal_members(
+        crate::vcpu_loop::threads::wake_native_terminal_members(
             &closing_context,
             submission.scheduler,
             &self.native_terminal_wakes,
