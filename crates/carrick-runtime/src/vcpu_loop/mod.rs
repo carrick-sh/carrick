@@ -393,11 +393,10 @@ mod signal_ingress_producer;
 mod threads;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use threads::enroll_persistent_process_member;
-#[cfg(all(
-    feature = "platform-linux",
-    target_os = "linux",
-    target_arch = "aarch64"
-))]
+#[allow(
+    unused_imports,
+    reason = "used by HVF (binding.rs) and soft A64 (soft_a64.rs); unused on x86-only builds"
+)]
 pub(crate) use threads::publish_host_thread_retirement;
 pub(crate) use threads::{
     PersistentProcessMemberPublication, VcpuThreadHandle, VcpuThreadRegistry,
