@@ -5,6 +5,41 @@ use crate::descriptor_refusal::DescriptorRefusal;
 /// The bytes of one stage-1 table page on every supported ISA.
 pub const TABLE_PAGE: u64 = 4096;
 
+/// A 4 KiB-aligned stage-1 table page physical address whose byte range
+/// `[base, base + TABLE_PAGE)` does not wrap `u64`.
+///
+/// Construct via [`TablePagePa::new`]; raw construction is private so neither
+/// misalignment nor range wraparound can reach [`LiveDescriptorWords::table_page_is_zero`]:
+///
+/// ```compile_fail,E0603
+/// use carrick_mmu_core::live_descriptor_words::TablePagePa;
+/// let _ = TablePagePa(0x1008);
+/// ```
+///
+/// ```compile_fail,E0451
+/// use carrick_mmu_core::live_descriptor_words::TablePagePa;
+/// let _ = TablePagePa { 0: 0x1008 };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TablePagePa(u64);
+
+impl TablePagePa {
+    /// Validate that `pa` is aligned to [`TABLE_PAGE`] and that `[pa, pa + TABLE_PAGE)`
+    /// does not wrap `u64`.
+    pub const fn new(pa: u64) -> Option<Self> {
+        if pa.is_multiple_of(TABLE_PAGE) && pa.checked_add(TABLE_PAGE).is_some() {
+            Some(Self(pa))
+        } else {
+            None
+        }
+    }
+
+    /// Return the validated page-aligned base physical address.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// Hardware access to one live stage-1 table graph by table physical address.
 pub trait LiveDescriptorWords {
     /// Load one descriptor; reject addresses outside the admitted table arena.
@@ -18,15 +53,16 @@ pub trait LiveDescriptorWords {
     /// Invalidate this MM's translation for `[va, va + len)`.
     fn invalidate_range(&self, va: u64, len: u64);
 
-    /// Whether every descriptor of the 4 KiB table page at `pa` is zero, as
+    /// Whether every descriptor of the 4 KiB table page at `page` is zero, as
     /// a granted table page must be before a plan links it. The default
     /// loads each word; a backend that resolves an address to its storage
     /// once per page should resolve it once here (#3105: one resolution per
     /// word made a grant's 512-word check most of the carrier's window
     /// supply time).
-    fn table_page_is_zero(&self, pa: u64) -> Result<bool, DescriptorRefusal> {
+    fn table_page_is_zero(&self, page: TablePagePa) -> Result<bool, DescriptorRefusal> {
+        let base = page.raw();
         for offset in (0..TABLE_PAGE).step_by(8) {
-            if self.load(pa + offset)? != 0 {
+            if self.load(base + offset)? != 0 {
                 return Ok(false);
             }
         }
@@ -62,8 +98,8 @@ impl<W: LiveDescriptorWords + ?Sized> LiveDescriptorWords for &W {
         (**self).invalidate_range(va, len);
     }
 
-    fn table_page_is_zero(&self, pa: u64) -> Result<bool, DescriptorRefusal> {
-        (**self).table_page_is_zero(pa)
+    fn table_page_is_zero(&self, page: TablePagePa) -> Result<bool, DescriptorRefusal> {
+        (**self).table_page_is_zero(page)
     }
 
     fn observe_residency_failure(&self) -> bool {
@@ -130,6 +166,10 @@ impl<W: LiveDescriptorWords + ?Sized> LiveDescriptorWords for ObservedDescriptor
 
     fn invalidate_range(&self, va: u64, len: u64) {
         self.words.invalidate_range(va, len);
+    }
+
+    fn table_page_is_zero(&self, page: TablePagePa) -> Result<bool, DescriptorRefusal> {
+        self.words.table_page_is_zero(page)
     }
 
     fn observe_residency_failure(&self) -> bool {
@@ -224,5 +264,103 @@ impl GrantRefusalTrace {
             residency_published,
             event,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn table_page_pa_rejects_unaligned_and_wrapping_ranges() {
+        // Unaligned addresses (including 8-byte-aligned interior word offsets).
+        for bad in [
+            1u64,
+            8,
+            0x1001,
+            0x1008,
+            TABLE_PAGE - 8,
+            u64::MAX - 8,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                TablePagePa::new(bad),
+                None,
+                "unaligned address {bad:#x} must be rejected"
+            );
+        }
+        // Page-aligned address whose [pa, pa + TABLE_PAGE) range wraps u64.
+        let wrapping_aligned = u64::MAX - TABLE_PAGE + 1;
+        assert!(wrapping_aligned.is_multiple_of(TABLE_PAGE));
+        assert_eq!(
+            TablePagePa::new(wrapping_aligned),
+            None,
+            "page-aligned wrapping range at {wrapping_aligned:#x} must be rejected"
+        );
+        // Valid boundaries, including the highest non-wrapping aligned page.
+        let highest_valid = u64::MAX - 2 * TABLE_PAGE + 1;
+        for good in [0u64, TABLE_PAGE, 0x000f_ffff_ffff_f000, highest_valid] {
+            let page = TablePagePa::new(good).expect("valid aligned non-wrapping page");
+            assert_eq!(page.raw(), good);
+            assert!(page.raw().checked_add(TABLE_PAGE).is_some());
+        }
+    }
+
+    #[test]
+    fn observed_descriptor_words_forwards_table_page_is_zero() {
+        struct CountingWords {
+            loads: Cell<usize>,
+            page_checks: Cell<usize>,
+            answer: Result<bool, DescriptorRefusal>,
+        }
+        impl LiveDescriptorWords for CountingWords {
+            fn load(&self, _pa: u64) -> Result<u64, DescriptorRefusal> {
+                self.loads.set(self.loads.get() + 1);
+                Ok(0)
+            }
+            fn compare_exchange(
+                &self,
+                _pa: u64,
+                _current: u64,
+                _new: u64,
+            ) -> Result<bool, DescriptorRefusal> {
+                Ok(false)
+            }
+            fn store_unlinked(&self, _pa: u64, _value: u64) -> Result<(), DescriptorRefusal> {
+                Ok(())
+            }
+            fn publish_barrier(&self) {}
+            fn invalidate_range(&self, _va: u64, _len: u64) {}
+            fn table_page_is_zero(&self, _page: TablePagePa) -> Result<bool, DescriptorRefusal> {
+                self.page_checks.set(self.page_checks.get() + 1);
+                self.answer
+            }
+        }
+
+        let page = TablePagePa::new(0x2000).unwrap();
+        let observe = |_event: DescriptorDiagnostic| {};
+        for answer in [Ok(true), Ok(false), Err(DescriptorRefusal::MissingTable)] {
+            let inner = CountingWords {
+                loads: Cell::new(0),
+                page_checks: Cell::new(0),
+                answer,
+            };
+            let observed = ObservedDescriptorWords {
+                words: &inner,
+                observe: Some(&observe),
+            };
+            assert_eq!(observed.table_page_is_zero(page), answer);
+            assert_eq!(
+                inner.page_checks.get(),
+                1,
+                "ObservedDescriptorWords must forward table_page_is_zero"
+            );
+            assert_eq!(
+                inner.loads.get(),
+                0,
+                "ObservedDescriptorWords must not fall back to the 512-word load loop"
+            );
+        }
     }
 }

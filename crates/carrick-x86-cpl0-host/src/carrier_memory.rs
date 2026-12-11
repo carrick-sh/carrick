@@ -1443,6 +1443,11 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         slot.backing.extent.ptr(pa.raw(), len)?;
         Some(slot)
     }
+    fn locate_ptr(&self, pa: FrameGpa, len: usize) -> Option<*mut u8> {
+        let (_, index) = self.by_gpa.range(..=pa.raw()).next_back()?;
+        let slot = self.slots.get(index)?;
+        slot.backing.extent.ptr(pa.raw(), len)
+    }
     /// Initialize retained boot records before creating any vCPU.
     fn record_ptr<T>(&self, pa: FrameGpa) -> Result<*mut T, MemoryError> {
         let slot = self
@@ -2562,8 +2567,7 @@ impl<M: CarrierMemoryIo> DescriptorWords<'_, M> {
         }
         let ptr = self
             .memory
-            .locate(FrameGpa::new(pa), 8)
-            .and_then(|s| s.backing.extent.ptr(pa, 8))
+            .locate_ptr(FrameGpa::new(pa), 8)
             .ok_or(DescriptorRefusal::MissingTable)?;
         // SAFETY: page-aligned retained mapping; only the exact-MM writer and
         // hardware A/D writers use these atomic words. N1 excludes those CPUs.
@@ -2583,15 +2587,33 @@ impl<M: CarrierMemoryIo> DescriptorWords<'_, M> {
 ///
 /// # Safety
 /// `host` is the start of a live private anonymous host mapping of `len`
-/// bytes, page aligned, that nothing else reads or writes during the call.
+/// bytes, page aligned (both `host` and `len`), that nothing else reads or
+/// writes during the call.
 unsafe fn zero_vacated_extent(host: *mut u8, len: usize) -> std::io::Result<()> {
     const PAGE: usize = 4096;
+    const INLINE_PAGES: usize = 512; // 2 MiB: avoids heap allocation on common slot reuse.
     let pages = len.div_ceil(PAGE);
-    let mut resident = vec![0u8; pages];
+    let mut inline = [0u8; INLINE_PAGES];
+    let mut heap = Vec::new();
+    let resident: &mut [u8] = if pages <= INLINE_PAGES {
+        &mut inline[..pages]
+    } else {
+        heap.resize(pages, 0);
+        &mut heap
+    };
     // SAFETY: `host..host + len` is a live mapping (the caller's contract)
     // and `resident` holds one byte per page of it.
     if unsafe { libc::mincore(host.cast(), len, resident.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EAGAIN) {
+            // SAFETY: transient kernel pressure in mincore(2); discarding the
+            // whole extent preserves zero-fill semantics without killing the VM.
+            if unsafe { libc::madvise(host.cast(), len, libc::MADV_DONTNEED) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        return Err(err);
     }
     let mut page = 0;
     while page < pages {
@@ -2635,18 +2657,18 @@ impl<M: CarrierMemoryIo> LiveDescriptorWords for DescriptorWords<'_, M> {
     fn invalidate_range(&self, _va: u64, _len: u64) {} // Owner's trailing CPL0 drain before any re-entry.
 
     /// One storage resolution for the whole page, not one per word (#3105).
-    fn table_page_is_zero(&self, pa: u64) -> Result<bool, DescriptorRefusal> {
+    fn table_page_is_zero(
+        &self,
+        page: carrick_mmu_core::live_descriptor_words::TablePagePa,
+    ) -> Result<bool, DescriptorRefusal> {
         const LEN: usize = carrick_mmu_core::live_descriptor_words::TABLE_PAGE as usize;
-        if !pa.is_multiple_of(LEN as u64) {
-            return Err(DescriptorRefusal::BadRange);
-        }
         let ptr = self
             .memory
-            .locate(FrameGpa::new(pa), LEN)
-            .and_then(|s| s.backing.extent.ptr(pa, LEN))
+            .locate_ptr(FrameGpa::new(page.raw()), LEN)
             .ok_or(DescriptorRefusal::MissingTable)?;
-        // SAFETY: a page-aligned retained mapping of `LEN` bytes; its words
-        // are read atomically, as `load` reads them one at a time.
+        // SAFETY: `TablePagePa` guarantees a 4 KiB-aligned non-wrapping page
+        // and `locate_ptr` returned a retained mapping of `LEN` bytes; its
+        // words are read atomically, as `load` reads them one at a time.
         let words = unsafe { std::slice::from_raw_parts(ptr.cast::<AtomicU64>(), LEN / 8) };
         Ok(words.iter().all(|word| word.load(Ordering::Acquire) == 0))
     }

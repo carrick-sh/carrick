@@ -670,11 +670,12 @@ fn window_map_publication_is_exact() {
 }
 
 /// #3105: a granted table page's zero check resolves its storage once and
-/// answers exactly as the per-word default does: any nonzero word, first
-/// or last, refuses; a misaligned or unbacked page is refused as before.
+/// answers exactly as the per-word default does: any nonzero word, first,
+/// middle or last, returns false; an unbacked page is refused equally; and
+/// unaligned or wrapping addresses cannot construct `TablePagePa`.
 #[test]
 fn granted_table_page_zero_check_reads_every_word_of_the_live_page() {
-    use carrick_mmu_core::live_descriptor_words::LiveDescriptorWords;
+    use carrick_mmu_core::live_descriptor_words::{LiveDescriptorWords, TablePagePa};
     struct PerWord<'a, W>(&'a W);
     impl<W: LiveDescriptorWords> LiveDescriptorWords for PerWord<'_, W> {
         fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
@@ -701,17 +702,18 @@ fn granted_table_page_zero_check_reads_every_word_of_the_live_page() {
     memory.install_bootstrap(Arc::new(ram)).unwrap();
     let words = memory.words();
     let both = |pa| {
-        let whole = words.table_page_is_zero(pa);
+        let page = TablePagePa::new(pa).expect("valid aligned non-wrapping table page");
+        let whole = words.table_page_is_zero(page);
         assert_eq!(
             whole,
-            PerWord(&words).table_page_is_zero(pa),
+            PerWord(&words).table_page_is_zero(page),
             "page {pa:#x}"
         );
         whole
     };
     assert_eq!(both(0x1000), Ok(true));
     assert_eq!(both(0x2000), Ok(true));
-    for offset in [0, 8, PAGE - 8] {
+    for offset in [0, 8, PAGE / 2, PAGE - 8] {
         let word = 0x8000_0000_0000_0001 | offset << 32;
         words.store_unlinked(0x2000 + offset, word).unwrap();
         assert_eq!(both(0x2000), Ok(false), "word at {offset:#x}");
@@ -719,14 +721,95 @@ fn granted_table_page_zero_check_reads_every_word_of_the_live_page() {
         words.store_unlinked(0x2000 + offset, 0).unwrap();
         assert_eq!(both(0x2000), Ok(true));
     }
-    assert_eq!(
-        words.table_page_is_zero(0x1008),
-        Err(DescriptorRefusal::BadRange)
+    assert_eq!(TablePagePa::new(0x1008), None);
+    assert_eq!(TablePagePa::new(u64::MAX - PAGE + 1), None);
+    assert_eq!(both(0x9000), Err(DescriptorRefusal::MissingTable));
+}
+
+/// #3105: `plan_descriptor_txn` driven with `CarrierMemory::words()` (directly
+/// and through `ObservedDescriptorWords`) accepts zero granted table pages and
+/// refuses any non-zero first, second, middle or last word with `BadTableGrant`.
+#[test]
+fn plan_descriptor_txn_with_carrier_words_rejects_nonzero_granted_table_page() {
+    use carrick_mmu_core::live_descriptor_words::{LiveDescriptorWords, ObservedDescriptorWords};
+    use carrick_mmu_core::x86::descriptor_txn::{
+        BackingIdentity, DescriptorOp, DescriptorTxn, DescriptorTxnId, LeafSize, Permissions,
+        plan_descriptor_txn,
+    };
+
+    let mut memory =
+        CarrierMemory::new(test_support::MemoryTestIo::new(TestMemoryIo::default())).unwrap();
+    let mut ram = GuestRam::new();
+    ram.add_window(
+        0x1000,
+        5 * PAGE as usize,
+        crate::guest_ram::WindowKind::Private,
+    )
+    .unwrap();
+    memory.install_bootstrap(Arc::new(ram)).unwrap();
+    let words = memory.words();
+    let observed = ObservedDescriptorWords {
+        words: &words,
+        observe: None,
+    };
+
+    let root = RootGpa::page_aligned(FrameGpa::new(0x1000)).unwrap();
+    let tables = [
+        RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap(),
+        RootGpa::page_aligned(FrameGpa::new(0x3000)).unwrap(),
+        RootGpa::page_aligned(FrameGpa::new(0x4000)).unwrap(),
+    ];
+    let tag = NonZeroU64::new(1).unwrap();
+    let txn = DescriptorTxn {
+        id: DescriptorTxnId {
+            mm_key: tag,
+            generation: tag,
+        },
+        root,
+        op: DescriptorOp::Map {
+            span: PageSpan::new(0x4000, PAGE),
+            output: FrameGpa::new(0x5000),
+            size: LeafSize::Page,
+            resident: true,
+            permissions: Permissions {
+                writable: true,
+                executable: false,
+                user: true,
+            },
+            backing: BackingIdentity {
+                frame_id: tag,
+                mapping_id: tag,
+                owner_generation: tag,
+                inventory_revision: tag,
+            },
+        },
+        tables: &tables,
+    };
+
+    let direct_plan = plan_descriptor_txn(&words, &txn, root).unwrap();
+    let observed_plan = plan_descriptor_txn(&observed, &txn, root).unwrap();
+    assert!(
+        direct_plan.words_read >= tables.len() * (PAGE / 8) as usize,
+        "words_read must still account for all 512 words per granted page"
     );
-    assert_eq!(
-        words.table_page_is_zero(0x9000),
-        Err(DescriptorRefusal::MissingTable)
-    );
+    assert_eq!(observed_plan.words_read, direct_plan.words_read);
+
+    for offset in [0, 8, PAGE / 2, PAGE - 8] {
+        let word = 0x8000_0000_0000_0001 | (offset << 32);
+        words.store_unlinked(0x4000 + offset, word).unwrap();
+        assert_eq!(
+            plan_descriptor_txn(&words, &txn, root).unwrap_err(),
+            DescriptorRefusal::BadTableGrant,
+            "direct carrier words must refuse dirty grant word at {offset:#x}"
+        );
+        assert_eq!(
+            plan_descriptor_txn(&observed, &txn, root).unwrap_err(),
+            DescriptorRefusal::BadTableGrant,
+            "observed carrier words must refuse dirty grant word at {offset:#x}"
+        );
+        words.store_unlinked(0x4000 + offset, 0).unwrap();
+        assert!(plan_descriptor_txn(&words, &txn, root).is_ok());
+    }
 }
 
 /// #3105: a reused vacated slot reads zero on every page, and the pages the
