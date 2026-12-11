@@ -7160,13 +7160,29 @@ fn run_mounted_binary_within_on_cpus(
     let mut child = command
         .spawn()
         .expect("run mounted x86 Linux binary through carrick");
-    if child
+    // Drain stdout and stderr concurrently while waiting so a run whose JSON
+    // receipt exceeds the 64 KiB Linux pipe buffer cannot deadlock on write(1)
+    // until the deadline fires after the carrier has already exited.
+    let mut stdout = child.stdout.take().expect("piped mounted run stdout");
+    let mut stderr = child.stderr.take().expect("piped mounted run stderr");
+    let out = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    if let Some(status) = child
         .wait_timeout(deadline)
         .expect("wait for mounted x86 Linux binary")
-        .is_some()
     {
         return (
-            child.wait_with_output().expect("collect mounted x86 run"),
+            std::process::Output {
+                status,
+                stdout: out.join().unwrap().unwrap(),
+                stderr: err.join().unwrap().unwrap(),
+            },
             None,
         );
     }
@@ -7232,7 +7248,12 @@ fn run_mounted_binary_within_on_cpus(
     }
     // SAFETY: this test created an exclusive process group for this exact run.
     unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
-    let output = child.wait_with_output().expect("reap timed-out KVM run");
+    let status = child.wait().expect("reap timed-out KVM run");
+    let output = std::process::Output {
+        status,
+        stdout: out.join().unwrap().unwrap(),
+        stderr: err.join().unwrap().unwrap(),
+    };
     let capture = capture.expect("run KVM deadline capture");
     assert!(
         capture.status.success(),
