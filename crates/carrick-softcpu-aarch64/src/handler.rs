@@ -53,6 +53,94 @@ pub enum InlineRam<'a> {
     Shared(&'a mut [u8; PAGE as usize]),
 }
 
+/// One distinct 4 KiB direct-access RAM page loaned for a single native block.
+pub enum InlinePage<'a> {
+    Read(&'a [u8; PAGE as usize]),
+    ReadWrite(&'a mut [u8; PAGE as usize]),
+}
+
+/// Up to two read and two write direct RAM loans for one native block launch.
+///
+/// Distinct physical frames are loaned once in `pages` so separate virtual
+/// pages aliasing the same physical frame share one Rust reference without
+/// aliasing `&mut`.
+#[derive(Default)]
+pub struct InlineRamSlots<'a> {
+    pages: [Option<InlinePage<'a>>; 4],
+    read: [Option<u8>; 2],
+    write: [Option<u8>; 2],
+}
+
+impl<'a> InlineRamSlots<'a> {
+    /// Construct a multi-slot loan from distinct physical page borrows and
+    /// slot indices into `pages`. A `write` slot pointing to a read-only page
+    /// or out-of-range index yields a null pointer.
+    #[must_use]
+    pub fn new(
+        pages: [Option<InlinePage<'a>>; 4],
+        read: [Option<u8>; 2],
+        write: [Option<u8>; 2],
+    ) -> Self {
+        Self { pages, read, write }
+    }
+
+    /// Lift a single-slot [`InlineRam`] loan into slot 0.
+    #[must_use]
+    pub fn from_single(ram: InlineRam<'a>) -> Self {
+        match ram {
+            InlineRam::None => Self::default(),
+            InlineRam::Separate { read, write } => {
+                let has_read = read.is_some();
+                let has_write = write.is_some();
+                Self {
+                    pages: [
+                        read.map(InlinePage::Read),
+                        write.map(InlinePage::ReadWrite),
+                        None,
+                        None,
+                    ],
+                    read: [has_read.then_some(0), None],
+                    write: [has_write.then_some(1), None],
+                }
+            }
+            InlineRam::Shared(page) => Self {
+                pages: [Some(InlinePage::ReadWrite(page)), None, None, None],
+                read: [Some(0), None],
+                write: [Some(0), None],
+            },
+        }
+    }
+
+    /// Return `(read_ptrs, write_ptrs)` for the block frame slots.
+    #[must_use]
+    pub fn ptrs(&mut self) -> ([u64; 2], [u64; 2]) {
+        let mut raw_read = [0u64; 4];
+        let mut raw_write = [0u64; 4];
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            match page {
+                Some(InlinePage::Read(p)) => {
+                    raw_read[i] = p.as_ptr() as u64;
+                }
+                Some(InlinePage::ReadWrite(p)) => {
+                    let ptr = p.as_mut_ptr() as u64;
+                    raw_read[i] = ptr;
+                    raw_write[i] = ptr;
+                }
+                None => {}
+            }
+        }
+        let read_ptrs = self.read.map(|slot| {
+            slot.and_then(|idx| raw_read.get(usize::from(idx)).copied())
+                .unwrap_or(0)
+        });
+        let write_ptrs = self.write.map(|slot| {
+            slot.and_then(|idx| raw_write.get(usize::from(idx)).copied())
+                .unwrap_or(0)
+        });
+        (read_ptrs, write_ptrs)
+    }
+}
+
 /// Guest memory as the handlers see it. Little-endian data. Addresses are
 /// physical: with SCTLR_EL1.M clear they equal the virtual address, with M
 /// set they are the stage-1 output.
@@ -72,6 +160,17 @@ pub trait GuestMemory {
     /// exclude code-tracked frames and memory with provider side effects.
     fn inline_ram(&mut self, _read: Option<FrameGpa>, _write: Option<FrameGpa>) -> InlineRam<'_> {
         InlineRam::None
+    }
+
+    /// Borrow up to two read and two write direct-access RAM pages for this
+    /// block launch (e.g., stack page + data/zone page). Defaults to borrowing
+    /// only slot 0 through [`Self::inline_ram`].
+    fn inline_ram_slots(
+        &mut self,
+        reads: [Option<FrameGpa>; 2],
+        writes: [Option<FrameGpa>; 2],
+    ) -> InlineRamSlots<'_> {
+        InlineRamSlots::from_single(self.inline_ram(reads[0], writes[0]))
     }
 
     /// Identify the inventory whose code generations stay valid across
