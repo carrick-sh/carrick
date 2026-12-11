@@ -1946,10 +1946,19 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
     }
 
     let (kernel, root) = bootstrap(39021);
+    let mm = root.shared().mm().id();
+    let GuestCpuState::Aarch64V1(cpu) =
+        crate::vcpu_loop::executor::tests::test_guest_cpu_state(0x4000)
+    else {
+        unreachable!("the test image is AArch64");
+    };
+    let mut cpu = (*cpu).clone();
+    cpu.mm_generation = mm.raw();
+    cpu.asid_generation = mm.raw();
     let state = MigratableTaskState {
-        cpu: crate::vcpu_loop::executor::tests::test_guest_cpu_state(0x4000),
-        mm: root.shared().mm().id(),
-        asid_generation: 1,
+        cpu: GuestCpuState::from_aarch64_v1(cpu),
+        mm,
+        asid_generation: mm.raw(),
     };
     let entries = Arc::new(AtomicUsize::new(0));
     let tid_word = Arc::new(AtomicU32::new(0xdead_beef));
