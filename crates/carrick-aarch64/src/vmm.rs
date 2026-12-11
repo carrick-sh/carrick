@@ -1480,6 +1480,28 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
         Err(MemoryError::Unsupported)
     }
 
+    /// Atomic 32-bit load on a pre-translated `(va, ipa)` word for backends
+    /// that do not hold a copy of the guest stage-1 page tables (such as the
+    /// soft A64 VMM). Backends that translate inside [`Self::atomic_load_user_u32`]
+    /// leave the default `Unsupported`.
+    fn translated_atomic_load_u32(&self, va: u64, ipa: u64) -> Result<u32, MemoryError> {
+        let _ = (va, ipa);
+        Err(MemoryError::Unsupported)
+    }
+
+    /// Atomic 32-bit compare-exchange on a pre-translated `(va, ipa)` word for
+    /// backends that do not hold a copy of the guest stage-1 page tables.
+    fn translated_atomic_compare_exchange_u32(
+        &mut self,
+        va: u64,
+        ipa: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<u32, MemoryError> {
+        let _ = (va, ipa, expected, desired);
+        Err(MemoryError::Unsupported)
+    }
+
     /// Backing WRITE that bypasses the guest-visible WRITE permission (a
     /// carrick-INTERNAL frame the guest must receive even into a guest-read-only
     /// mapping: vdso vvar, the signal frame, bootstrap). The host page is writable;

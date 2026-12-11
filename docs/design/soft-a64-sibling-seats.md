@@ -179,26 +179,47 @@ sibling. The zone-wait half of 1.6 has to move onto the carrier seat first.
    `RingScheduled` names CPL0's native-owned ring tasks. The only reader is
    the `RootOnly` refusal, so the choice is reversible. *Alternative:*
    `RingScheduled`, if the director wants the name to follow "one seat".
-4. **The zone wait is built from the neutral pieces, and shared ARM rules
-   move to the shared ARM layer.** The arms of 1.6 are ARM EL1 logic, not
-   HVF mechanics. The soft seat's park uses the same neutral calls the HVF
-   job does (`ZoneTables::unhome`, `ContinuationCapture::from_lease`,
-   `BlockedContinuation::from_zone_park`), and its resume uses the neutral
-   `materialize_zone_at`. The rule both carriers apply at resume (how a
-   wait's handback becomes its return value) moves into
-   `executor/carrier/aarch64.rs::zone_wait_return`, and the HVF job calls
-   it. **Staged:** this PR serves the plain park (`Held{None, Some(own)}`
-   with no object operation in custody) for a thread with live siblings.
-   The process's only thread, and a park with an object operation in
-   custody (a ring pipe or socket wait), keep today's path: the seat stays
-   theirs on the idle entry. Moving the object-operation resume
-   (`resume_ipc_operation`) and the `Held{Some(current), _}` arm out of
-   `ProductionHvpatchLoopJob` is the follow-up; on one seat the second
-   cannot arise, because every parked sibling is unhomed before another
-   thread loads, so EL1 never switches a second thread in on the slot. The
-   seat refuses that settlement loudly rather than guess.
+4. **The zone wait and native-service boundaries are built from the shared
+   ARM pieces.** The arms of 1.6 are ARM EL1 logic, not HVF mechanics:
+   - `vcpu_loop/zone.rs::handback_switched_current` handles
+     `Held { current: Some(current), own }` for both HVF and soft A64: it
+     settles the EL1 boundary, saves `current`'s live EL0 context into its
+     zone record, hands it back, and owes its adoption before `own` parks.
+   - `vcpu_loop/zone.rs::park_zone_futex_record` handles host-served
+     `DispatchOutcome::ZoneFutexWait` (non-PRIVATE futex waits) for both HVF
+     and soft A64 over the shared `ZoneTables` futex buckets, backed by
+     `Aarch64Vmm::translated_atomic_load_u32` /
+     `translated_atomic_compare_exchange_u32` on the soft VMM.
+   - `vcpu_loop/executor/carrier/aarch64.rs::zone_wait_ending` and
+     `zone_wait_return` translate a resumed zone record's `Handback` into
+     its return value for both HVF and soft A64.
+   - `carrick-aarch64::persistent::RetainedNativeService` serves EL1
+     `ServiceOperation::CarrierWork { demand: ThreadStock }` and `Entropy`
+     notices on stopped slot 0 through the shared `finish_native_service`
+     path, and `SoftSeatCarrier::publish_thread_lifecycle` binds the newly
+     stocked birth controls into the dynamic metadata aperture.
+   - `SoftZone::vacate_task_slot` and `SoftZone::run_idle` publish `mm = 0`
+     on slot 0 (matching `HvpatchPersistentExecutor::wait_in_guest`) so
+     `probe_zone_runnable` adopts queued host-owned records instead of
+     looping in EL1's idle entry, and `SoftAarch64Vcpu::run_seated` delivers
+     owed reschedule SGIs and unmasks EL0 IRQs (matching HVF's run loop) so
+     a spinning sibling yields on its slice timer.
+   - `SoftA64SeatFactory` registers a combined `HandbackPublisher` that
+     wakes both `SingleCarrierHandbackWait` (synchronous owner-memory fault
+     waits) and `Scheduler::publish_zone_handback` / `poke_executor_control`.
+   - **Staged:** a thread parked with an object operation in custody (a ring
+     pipe or socket wait) and the process's sole thread keep the seat on the
+     idle entry (`SoftZone::serve_idle_exit`); moving `resume_ipc_operation`
+     out of `ProductionHvpatchLoopJob` is a follow-up.
 5. **The process's threads share one futex table,** owned by the pool's
    shared service state and handed to each binding.
+6. **Non-last raw `exit(2)` retires only the calling thread.** When
+   `sys_exit` runs without a legacy host `ThreadCtx` (shared carrier pool),
+   it inspects the shared `Lifecycle::live_is_sole_uncontested()` count and
+   returns `DispatchOutcome::ThreadExit` -> `ForwardDisposition::ThreadExit`,
+   which clears and futex-wakes `clear_child_tid` in the MM's
+   `FutexQueueAuthority` and calls `Kernel::exit_thread` without ending the
+   process.
 
 ### 3.2 A sibling seat's life: one owner per transition
 

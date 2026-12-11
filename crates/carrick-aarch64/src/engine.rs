@@ -3907,7 +3907,45 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 }
             })?));
         }
-        self.vm.atomic_load_user_u32(address)
+        match self.vm.atomic_load_user_u32(address) {
+            Err(MemoryError::Unsupported) => {
+                if address & 3 != 0
+                    || self
+                        .vm
+                        .protections()
+                        .is_some_and(|p| p.range_no_access(address, size_of::<u32>()))
+                    || !self.el1_private_range_permits(
+                        address,
+                        size_of::<u32>(),
+                        carrick_mmu_core::aarch64::LeafAccess::Read,
+                    )
+                {
+                    return Err(MemoryError::OutOfBounds {
+                        address,
+                        length: size_of::<u32>(),
+                    });
+                }
+                match self.syscall_buffer_chunk(address, 0, size_of::<u32>()) {
+                    Ok((va, ipa, len)) if len == size_of::<u32>() => {
+                        self.vm.translated_atomic_load_u32(va, ipa.raw())
+                    }
+                    Ok(_) => Err(MemoryError::OutOfBounds {
+                        address,
+                        length: size_of::<u32>(),
+                    }),
+                    Err(error) => {
+                        if self.fresh_zero_chunk(address, 0, size_of::<u32>())
+                            == Some(size_of::<u32>())
+                        {
+                            Ok(0)
+                        } else {
+                            Err(error)
+                        }
+                    }
+                }
+            }
+            other => other,
+        }
     }
 }
 
@@ -3957,8 +3995,36 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 })?;
             return prepared.atomic_compare_exchange_u32(expected, desired);
         }
-        self.vm
+        match self
+            .vm
             .atomic_compare_exchange_user_u32(address, expected, desired)
+        {
+            Err(MemoryError::Unsupported) => {
+                if address & 3 != 0
+                    || self.vm.protections().is_some_and(|p| {
+                        p.range_no_access(address, size_of::<u32>())
+                            || p.range_write_denied(address, size_of::<u32>())
+                    })
+                {
+                    return Err(MemoryError::OutOfBounds {
+                        address,
+                        length: size_of::<u32>(),
+                    });
+                }
+                self.commit_prepared_host_write(address, size_of::<u32>(), true)?;
+                let (va, ipa, len) = self.syscall_buffer_chunk(address, 0, size_of::<u32>())?;
+                if len != size_of::<u32>() {
+                    return Err(MemoryError::OutOfBounds {
+                        address,
+                        length: size_of::<u32>(),
+                    });
+                }
+                self.ensure_frame_cow_write(va, len, FrameCowWriteIntent::GuestVisible)?;
+                self.vm
+                    .translated_atomic_compare_exchange_u32(va, ipa.raw(), expected, desired)
+            }
+            other => other,
+        }
     }
 
     fn supply_memory(
