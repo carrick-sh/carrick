@@ -1700,6 +1700,7 @@ fn drive_root_pool(
                 .activate(&scheduler, Arc::clone(root.thread()), proof)
                 .map_err(|error| format!("activate the soft root: {error:?}"))
         })?;
+    let root_thread = Arc::clone(root.thread());
     seats.supply(&mut carrier)?;
     root_driver_stage!(stop, Supplied);
     // Stopped and joined on every way out of here: a worker never outlives
@@ -1720,10 +1721,23 @@ fn drive_root_pool(
         .map_err(|error| format!("start the soft A64 executor pool: {error}"))?,
     );
     root_driver_stage!(stop, PoolRunning);
-    let completion = completed
-        .recv()
-        .map_err(|error| format!("the soft A64 root never settled: {error}"))
-        .and_then(|settled| settled);
+    let completion = match stall_report_path() {
+        // A run asked to report a stall waits once on a bound: still going
+        // then, it writes where its scheduler, zone and threads stand and
+        // keeps waiting. The carrier is alive here, so the read is safe.
+        Some(path) => completed
+            .recv_timeout(STALL_REPORT_AFTER)
+            .or_else(|bounded| {
+                if bounded == std::sync::mpsc::RecvTimeoutError::Timeout {
+                    let _ =
+                        std::fs::write(&path, stall_report(&scheduler, &root_thread, &directory));
+                }
+                completed.recv().map_err(|error| error.to_string())
+            }),
+        None => completed.recv().map_err(|error| error.to_string()),
+    }
+    .map_err(|error| format!("the soft A64 root never settled: {error}"))
+    .and_then(|settled| settled);
     let shutdown = running.stop().map_or_else(
         || Err("the soft A64 executor pool had already stopped".to_owned()),
         |stopped| {
@@ -1748,6 +1762,125 @@ fn drive_root_pool(
         report,
         executor_entries,
     })
+}
+
+/// How long a run that asked for a stall report ([`stall_report_path`])
+/// may go before it writes one. A report never ends or fails a run.
+const STALL_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `CARRICK_SOFT_RUN_STALL_REPORT=<path>`: write a stall report there when
+/// the run is still going after [`STALL_REPORT_AFTER`]. Diagnostics only.
+fn stall_report_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("CARRICK_SOFT_RUN_STALL_REPORT")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Where a stalled soft A64 run stands, read without stopping it: the
+/// pool's scheduler and its bindings, the root thread, slot 0 of the zone
+/// and its event counters, and EL1's own counts of the thread calls.
+fn stall_report(
+    scheduler: &Scheduler,
+    root: &carrick_kernel::kernel::Thread,
+    directory: &TaskBindingDirectory<SoftA64TaskBinding>,
+) -> String {
+    use std::fmt::Write as _;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let mut report = String::new();
+    let _ = writeln!(report, "scheduler: {:?}", scheduler.scheduler_summary());
+    let _ = writeln!(
+        report,
+        "run queue: {:?}",
+        scheduler.snapshot_run_queue_rows()
+    );
+    let _ = writeln!(
+        report,
+        "root thread {:?}: {:?}",
+        root.key(),
+        root.execution_state()
+    );
+    let bindings: Vec<_> = directory
+        .bindings
+        .lock()
+        .iter()
+        .map(|(key, record)| (*key, record.active))
+        .collect();
+    let _ = writeln!(
+        report,
+        "bindings (thread, generation, active): {bindings:?}"
+    );
+    if let Some(zone) = carrick_el1_abi::zone_tables() {
+        let slot_id = carrick_el1_abi::SlotId::new(SOFT_A64_SEAT_SLOT as u8);
+        let slot = zone.slot(slot_id);
+        let _ = writeln!(
+            report,
+            "slot 0: current {:?}, host record {:?}, runnable head {:?}, installed space {:#x}, pending host work {}",
+            slot.current(),
+            slot.host_record(),
+            zone.runnable_head(slot_id),
+            zone.installed_space(slot_id),
+            carrick_el1_abi::peek_pending_host_work(slot_id),
+        );
+        let c = &zone.counters;
+        let claims: Vec<u64> = c.host_claims.iter().map(|n| n.load(Relaxed)).collect();
+        let _ = writeln!(
+            report,
+            "zone: el1_parks {} host_parks {} el1_switches {} el1_wakes {} host_wakes {} host_claims {claims:?} \
+             idle_entries {} wfi {} idle_exits {} service_exits {} host_service_placements {} \
+             host_ready_placements {} service_adoptions {} exit_adoptions {} host_handbacks {} \
+             lost_adoptions {} stale_services {} host_queue_claims {} host_executor_parks {} el1_timeouts {}",
+            c.el1_parks.load(Relaxed),
+            c.host_parks.load(Relaxed),
+            c.el1_switches.load(Relaxed),
+            c.el1_wakes.load(Relaxed),
+            c.host_wakes.load(Relaxed),
+            c.el1_idle_entries.load(Relaxed),
+            c.el1_wfi_entries.load(Relaxed),
+            c.el1_idle_exits.load(Relaxed),
+            c.el1_service_exits.load(Relaxed),
+            c.host_service_placements.load(Relaxed),
+            c.host_ready_placements.load(Relaxed),
+            c.service_adoptions.load(Relaxed),
+            c.exit_adoptions.load(Relaxed),
+            c.host_handbacks.load(Relaxed),
+            c.lost_adoptions.load(Relaxed),
+            c.stale_services.load(Relaxed),
+            c.host_queue_claims.load(Relaxed),
+            c.host_executor_parks.load(Relaxed),
+            c.el1_timeouts.load(Relaxed),
+        );
+    }
+    let region = carrick_el1_abi::get_el1_region_host_ptr();
+    if region != 0 {
+        // SAFETY: the region is mapped while its pointer is recorded and
+        // this run's driver holds the carrier; the counters are atomics at
+        // their fixed offset in it.
+        let counters = unsafe {
+            &*((region + carrick_el1_abi::EL1_COUNTERS_OFFSET as usize)
+                as *const carrick_el1_abi::Counters)
+        };
+        let calls: Vec<(usize, u64, u64)> = [220, 98, 93, 94, 115, 101, 124]
+            .into_iter()
+            .map(|nr| {
+                (
+                    nr,
+                    counters.served[nr].load(Relaxed),
+                    counters.forwarded[nr].load(Relaxed),
+                )
+            })
+            .collect();
+        let declines: Vec<u64> = counters
+            .lifecycle_declines
+            .iter()
+            .map(|n| n.load(Relaxed))
+            .collect();
+        let _ = writeln!(
+            report,
+            "EL1 (nr, served, forwarded): {calls:?}; lifecycle declines {declines:?}"
+        );
+    }
+    report
 }
 
 #[cfg(test)]
