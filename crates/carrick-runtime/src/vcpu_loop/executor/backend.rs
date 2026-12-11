@@ -35,7 +35,6 @@ use carrick_kernel::kernel::objects::{
 };
 use carrick_kernel::kernel::{Scheduler, SchedulerError};
 pub use residency::{ResidencyGeneration, TaskCpuResidency};
-pub(crate) use residency::{ZoneResumeOrigin, materialize_zone_at};
 
 /// Passive native terminal witness: never writes registers or supplies a CPU image.
 #[cfg(all(feature = "test-support", target_os = "macos", target_arch = "aarch64"))]

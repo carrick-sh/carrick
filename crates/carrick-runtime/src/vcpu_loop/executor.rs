@@ -20,6 +20,27 @@ pub use settlement::*;
 pub mod backend;
 pub use backend::*;
 
+/// Materialize a host-owned guest zone record over a carrier's saved AArch64
+/// CPU image, using the shared zone-record restoration rules.
+#[cfg(all(
+    feature = "platform-linux",
+    target_os = "linux",
+    target_arch = "aarch64"
+))]
+pub(crate) fn materialize_zone_guest_record(
+    zone: &carrick_el1_abi::ZoneTables,
+    base: &carrick_hal::threaded::GuestCpuState,
+    record: carrick_el1_abi::RecordRef,
+) -> Result<carrick_hal::threaded::GuestCpuState, TrapError> {
+    residency::materialize_zone_at(
+        zone,
+        base,
+        record,
+        residency::ZoneResumeOrigin::GuestRecord,
+        carrick_hal::trap::ZoneRestoreSite::MaterializeAccessor,
+    )
+}
+
 pub(crate) fn current_owner_thread_port() -> u32 {
     #[cfg(target_os = "macos")]
     {

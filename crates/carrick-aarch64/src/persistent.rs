@@ -670,3 +670,229 @@ impl<P: Send + 'static, R: Send + 'static> Aarch64NativeService for RetainedNati
         )))
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod retained_native_service_tests {
+    use core::num::{NonZeroI32, NonZeroU64};
+    use core::ptr::NonNull;
+
+    use carrick_core_abi::service::{
+        CarrierDemand, CarrierWorkReply, ServiceBirth, ServiceOperation, ServiceOrigin,
+        ServiceResult, entropy::EntropyPayloadDescriptor,
+    };
+    use carrick_el1_abi::{
+        BlockedMask, CurrentTask, EL1_BOOTSTRAP_METADATA_BASE, EL1_CURRENT_TASKS_OFFSET,
+        EL1_REGION_BASE, EL1_ZONE_OFFSET, El1MmHandle, EntryThreadGeneration, SnapshotGeneration,
+        ThreadControlSlot, ZoneTables,
+    };
+    use carrick_guest_arch::{GuestLen, GuestVa};
+    use carrick_sched_core::object_wait::{ObjectWaitKey, OwnerEntry};
+    use carrick_sched_core::process::{TaskId, TaskKey, TaskSerial};
+    use carrick_sched_core::{ShortLockSpin, SlotId, ThreadIdentity};
+
+    use super::{Aarch64NativeService as _, RetainedNativeService};
+
+    fn noop_deliver(
+        _zone: &ZoneTables,
+        owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ) {
+        let _ = owned.into_parts();
+    }
+
+    fn setup_service_fixture(
+        operation: ServiceOperation,
+    ) -> (
+        carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>,
+        carrick_core_abi::service::ServiceRequest,
+        NonNull<ThreadControlSlot>,
+    ) {
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let base = region.as_mut_ptr();
+        let control_offset = (EL1_BOOTSTRAP_METADATA_BASE - EL1_REGION_BASE) as usize;
+        let control_va = EL1_BOOTSTRAP_METADATA_BASE;
+        // SAFETY: `TestEl1Region` is zero-initialized and covers all EL1 ABI
+        // tables including `EL1_ZONE_OFFSET`, `EL1_CURRENT_TASKS_OFFSET`, and
+        // `EL1_BOOTSTRAP_METADATA_BASE` with aligned storage.
+        let zone = unsafe { &*(base.add(EL1_ZONE_OFFSET as usize).cast::<ZoneTables>()) };
+        let task = unsafe {
+            &*(base
+                .add(EL1_CURRENT_TASKS_OFFSET as usize)
+                .cast::<CurrentTask>())
+        };
+        let control_ptr =
+            NonNull::new(unsafe { base.add(control_offset).cast::<ThreadControlSlot>() }).unwrap();
+        let control = unsafe { control_ptr.as_ref() };
+
+        let generation = NonZeroU64::new(7).unwrap();
+        let identity = ThreadIdentity {
+            tid: 101,
+            serial: generation.get(),
+            mm: 1,
+            generation: SnapshotGeneration::INITIAL.raw(),
+            control_slot: control_va,
+            ..Default::default()
+        };
+        let record_id = zone.alloc_record(identity).unwrap();
+        let record = zone.record_ref(record_id);
+        assert!(zone.mark_native_owned(record_id));
+        let key = ObjectWaitKey::native_service(record).unwrap();
+        zone.bind_object_wait(key, &ShortLockSpin, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        // SAFETY: unpublished fixture record owned exclusively by this test.
+        unsafe {
+            zone.record(record_id)
+                .publish_owner_continuation(OwnerEntry::Syscall);
+        }
+
+        control.reset_for_host_birth(BlockedMask(0)).unwrap();
+        let custody = carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
+        custody.commit_registration();
+        custody.commit_native_signal_owner();
+        core::mem::forget(custody);
+        control.bind_zone_record(record);
+
+        let birth = ServiceBirth {
+            origin: ServiceOrigin::Initial,
+            process: TaskKey {
+                id: TaskId::from_registry_allocation(NonZeroI32::new(101).unwrap()),
+                serial: TaskSerial::from_registry_allocation(generation),
+            },
+            thread: EntryThreadGeneration::from_raw(generation.get()),
+            record,
+            // SAFETY: synthetic immutable MM identity for this local fixture.
+            mm: unsafe {
+                El1MmHandle::from_admitted_owner(
+                    NonZeroU64::MIN,
+                    carrick_core_abi::ReservationMm::new(1).unwrap(),
+                    NonZeroU64::MIN,
+                )
+            },
+        };
+        control.service.bind(birth).unwrap();
+        let request = control
+            .service
+            .publish(birth, SnapshotGeneration::INITIAL, operation, None)
+            .unwrap();
+        task.service_notice
+            .publish(request.identity.into())
+            .unwrap();
+        (region, request, control_ptr)
+    }
+
+    #[test]
+    fn retained_native_service_accepts_thread_stock_and_rejects_mismatched_reply() {
+        let operation = ServiceOperation::CarrierWork {
+            entry: OwnerEntry::Syscall,
+            demand: CarrierDemand::ThreadStock,
+        };
+
+        // Positive path: Stocked reply acknowledges ThreadStock and marks the
+        // service cell supplied.
+        let (mut region, request, control_ptr) = setup_service_fixture(operation);
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        // SAFETY: `region` stays live and unmoved across `take` and `acknowledge_work`.
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap control slot must not invoke dynamic pin_range"),
+            )
+        }
+        .unwrap()
+        .expect("pending ThreadStock notice");
+        assert_eq!(service.slot(), SlotId::new(0));
+        assert_eq!(service.request().operation, operation);
+        service
+            .acknowledge_work(CarrierWorkReply::Stocked)
+            .expect("Stocked reply must satisfy ThreadStock");
+        let control = unsafe { control_ptr.as_ref() };
+        assert_eq!(
+            control.service.consume(request.identity),
+            Ok(ServiceResult::Supplied)
+        );
+
+        // Negative path: Delivered reply for ThreadStock demand is refused and
+        // leaves the service cell unacknowledged.
+        let (mut region, request, control_ptr) = setup_service_fixture(operation);
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        // SAFETY: `region` stays live across `take` and `acknowledge_work`.
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap control slot must not invoke dynamic pin_range"),
+            )
+        }
+        .unwrap()
+        .expect("pending ThreadStock notice");
+        let err = service
+            .acknowledge_work(CarrierWorkReply::Delivered)
+            .expect_err("Delivered reply must be refused for ThreadStock demand");
+        assert!(
+            err.to_string().contains("rejected reply"),
+            "unexpected error: {err}"
+        );
+        let control = unsafe { control_ptr.as_ref() };
+        assert!(
+            control.service.consume(request.identity).is_err(),
+            "refused reply must not mark the service cell supplied"
+        );
+    }
+
+    #[test]
+    fn retained_native_service_fills_entropy_payload() {
+        let payload_va = EL1_BOOTSTRAP_METADATA_BASE + 0x2000;
+        let payload_offset = (payload_va - EL1_REGION_BASE) as usize;
+        let payload_len = 64usize;
+        let operation = ServiceOperation::Entropy {
+            payload: EntropyPayloadDescriptor::checked(
+                GuestVa::new(payload_va),
+                GuestLen::new(payload_len as u64),
+            )
+            .unwrap(),
+        };
+        let (mut region, request, control_ptr) = setup_service_fixture(operation);
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        // SAFETY: `region` stays live across `take` and `serve_entropy`.
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap entropy payload must not invoke dynamic pin_range"),
+            )
+        }
+        .unwrap()
+        .expect("pending Entropy notice");
+        service
+            .serve_entropy(|bytes| {
+                assert_eq!(bytes.len(), payload_len);
+                bytes.fill(0xa5);
+                true
+            })
+            .expect("entropy fill succeeds");
+        let control = unsafe { control_ptr.as_ref() };
+        assert_eq!(
+            control.service.consume(request.identity),
+            Ok(ServiceResult::Supplied)
+        );
+        let written = unsafe {
+            core::slice::from_raw_parts(region.as_ptr().add(payload_offset), payload_len)
+        };
+        assert!(written.iter().all(|&b| b == 0xa5));
+    }
+}

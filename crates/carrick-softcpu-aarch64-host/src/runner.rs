@@ -951,10 +951,7 @@ pub fn soft_stall_census() -> String {
         let counters = unsafe {
             &*((region + carrick_el1_abi::EL1_COUNTERS_OFFSET as usize) as *const Counters)
         };
-        // clone, futex, exit, exit_group, clock_nanosleep, nanosleep,
-        // sched_yield.
-        let calls: Vec<(usize, u64, u64)> = [220, 98, 93, 94, 115, 101, 124]
-            .into_iter()
+        let calls: Vec<(usize, u64, u64)> = (0..512)
             .map(|nr| {
                 (
                     nr,
@@ -962,6 +959,19 @@ pub fn soft_stall_census() -> String {
                     counters.forwarded[nr].load(Relaxed),
                 )
             })
+            .filter(|&(nr, s, f)| {
+                s != 0 || f != 0 || matches!(nr, 220 | 98 | 93 | 94 | 115 | 101 | 124)
+            })
+            .collect();
+        let refused: Vec<(usize, u64, u64)> = (0..513)
+            .map(|nr| {
+                (
+                    nr,
+                    counters.refused[nr].load(Relaxed),
+                    counters.venue_refused[nr].load(Relaxed),
+                )
+            })
+            .filter(|&(_, r, v)| r != 0 || v != 0)
             .collect();
         let declines: Vec<u64> = counters
             .lifecycle_declines
@@ -985,7 +995,8 @@ pub fn soft_stall_census() -> String {
             .collect();
         let _ = writeln!(
             census,
-            "EL1 (nr, served, forwarded): {calls:?}; irqs {irqs:?}; exits {exits:?}; lifecycle declines {declines:?}"
+            "EL1 (nr, served, forwarded): {calls:?}; faults {}; refused {refused:?}; irqs {irqs:?}; exits {exits:?}; lifecycle declines {declines:?}",
+            counters.fault_taken.load(Relaxed),
         );
     }
     census
