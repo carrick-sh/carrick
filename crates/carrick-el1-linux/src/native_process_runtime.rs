@@ -15008,21 +15008,31 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         )
     }
     fn sleeps_in_ring(&self) -> bool {
-        // A host-loaded run root keeps its host continuation (which also
-        // honours a controlled ClockDomain): while its record is still
-        // unpublished (`Claim::Free`), `AdmissionHome` discards it on
-        // `Forward` and the host serves the sleep. Once any thread is running
-        // in-zone (`Claim::OnCpu` / `Claim::OnCpuRequested`) — whether a
-        // native-owned root or a host-owned born sibling (e.g. Go's `sysmon`)
-        // — its sleep must be served in ring through the shared zone timer /
-        // `DeadlineDriver` path instead of forwarding to the host.
+        // A single-threaded host-loaded run root keeps its host continuation
+        // (which also honours a controlled ClockDomain): while it is the sole
+        // member on an unpublished `Claim::Free` record, `AdmissionHome`
+        // discards the record on `Forward` and the host serves the sleep.
+        // Every other caller — any non-root process, any thread running
+        // in-zone (`Claim::OnCpu` / `Claim::OnCpuRequested`), and any sibling
+        // or multi-threaded root member (even freshly host-loaded `Claim::Free`
+        // after a host exit) — sleeps in ring through the shared zone timer /
+        // `DeadlineDriver` path.
         let rec = self.source.zone.record(self.record.id);
-        self.runtime.graph.lock().root_key != self.key
-            || matches!(
-                rec.claim(),
-                carrick_sched_core::Claim::OnCpu { .. }
-                    | carrick_sched_core::Claim::OnCpuRequested { .. }
-            )
+        if matches!(
+            rec.claim(),
+            carrick_sched_core::Claim::OnCpu { .. }
+                | carrick_sched_core::Claim::OnCpuRequested { .. }
+        ) {
+            return true;
+        }
+        let graph = self.runtime.graph.lock();
+        if graph.root_key != self.key {
+            return true;
+        }
+        graph.owner.task(self.key).is_ok_and(|row| {
+            let resources = row.native().resources();
+            !core::ptr::eq(resources.control, self.control) || resources.members.len() > 1
+        })
     }
     fn clock_sleep(
         &mut self,
