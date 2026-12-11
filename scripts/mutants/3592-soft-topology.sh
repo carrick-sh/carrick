@@ -14,7 +14,7 @@
 #       scheduler (`publish_guest_cpu_count` removed from
 #       `bring_up_with_executor`). The runner's earlier call covers this on
 #       the `run_single_process` path, so its witness is the direct boot,
-#       `soft_seats.rs::soft_carrier_boot_stamps_one_root_only_capability_record`.
+#       `soft_seats.rs::soft_carrier_boot_stamps_one_sibling_capability_record`.
 #       Needs a multi-CPU host.
 #
 # The witness boots the production EL1 image on the soft CPU, so this runs on
@@ -82,7 +82,7 @@ mutate() {
     esac
 }
 
-seats_witness='cargo test -p carrick-softcpu-aarch64-host --test soft_seats -- --exact soft_carrier_boot_stamps_one_root_only_capability_record'
+seats_witness='cargo test -p carrick-softcpu-aarch64-host --test soft_seats -- --exact soft_carrier_boot_stamps_one_sibling_capability_record'
 
 status=0
 # run <log name> <witness command>

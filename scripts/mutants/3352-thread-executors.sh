@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Mutants of #3352's thread-executor capability, each with the witness that
 # must kill it. M1, M3 and M4 run on any Linux host, in this checkout (each
-# file is restored afterwards). M2's witness boots the production EL1 image
-# on the soft CPU, so it runs only on Linux arm64 with CARRICK_A64_ELF set
+# file is restored afterwards). M2's witnesses boot the production EL1 image
+# on the soft CPU, so they run only on Linux arm64 with CARRICK_A64_ELF set
 # (the soft-a64-dispatch workflow's host); elsewhere `--patch M2` prints its
 # diff, to push as a never-merged branch and dispatch.
 #
 #   M1: serve_clone ignores the capability (accepts the thread)
 #       -> carrick-el1-linux lifecycle::tests::clone_on_a_root_only_carrier_...
 #          and carrick-personality-linux x86_wave2 x5_clone_on_a_root_only_...
-#   M2: the soft carrier publishes Siblings
-#       -> soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain
+#   M2: the soft carrier publishes RootOnly again (#3901 made it Siblings)
+#       -> soft_seats soft_carrier_boot_stamps_one_sibling_capability_record
+#          and carrick-cli a64_soft_run soft_run_two_threads_futex_ping_pong
 #   M3: a fork child's page forgets its parent's executors
 #       -> carrick-kernel fork_child_page_inherits_the_parents_thread_executors
 #   M4: carrier publication never stamps the page
@@ -21,7 +22,7 @@
 set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 lifecycle=crates/carrick-personality-linux/src/lifecycle.rs
-runner=crates/carrick-softcpu-aarch64-host/src/runner.rs
+facade=crates/carrick-softcpu-aarch64-host/src/facade.rs
 control=crates/carrick-kernel/src/kernel/objects/thread_control.rs
 carrier=crates/carrick-kernel/src/dispatch/carrier_lifecycle.rs
 
@@ -40,7 +41,7 @@ replace() {
 file_of() {
     case $1 in
     M1) echo "$lifecycle" ;;
-    M2) echo "$runner" ;;
+    M2) echo "$facade" ;;
     M3) echo "$control" ;;
     M4) echo "$carrier" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
@@ -51,9 +52,8 @@ mutate() {
     case $1 in
     M1) replace 'if page.thread_executors() == ThreadExecutors::RootOnly {' \
         'if false && page.thread_executors() == ThreadExecutors::RootOnly {' "$2/$lifecycle" ;;
-    M2) replace '        carrick_el1_abi::ThreadExecutors::RootOnly,
-    );' '        carrick_el1_abi::ThreadExecutors::Siblings,
-    );' "$2/$runner" ;;
+    M2) replace 'executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,' \
+        'executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::RootOnly,' "$2/$facade" ;;
     M3) replace '        child.publish_thread_executors(self.thread_executors());
 ' '' "$2/$control" ;;
     M4) replace '            lifecycle.publish_thread_executors(self.executors);
@@ -67,7 +67,8 @@ witnesses() {
     case $1 in
     M1) echo "cargo test -p carrick-el1-linux --lib lifecycle::tests::clone_on_a_root_only_carrier_returns_counted_eagain_before_any_effect"
         echo "cargo test -p carrick-personality-linux --test x86_wave2 x5_clone_on_a_root_only_carrier_is_eagain" ;;
-    M2) echo "cargo test --release -p carrick-softcpu-aarch64-host --test boot_probe -- --ignored --exact soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain" ;;
+    M2) echo "cargo test -p carrick-softcpu-aarch64-host --test soft_seats -- --exact soft_carrier_boot_stamps_one_sibling_capability_record"
+        echo "cargo test -p carrick-cli --no-default-features --features syscall-shim,platform-linux --test a64_soft_run -- --exact soft_run_two_threads_futex_ping_pong" ;;
     M3) echo "cargo test -p carrick-kernel --lib fork_child_page_inherits_the_parents_thread_executors" ;;
     M4) echo "cargo test -p carrick-kernel --lib publication_stamps_the_carriers_thread_executors_on_the_page" ;;
     esac
