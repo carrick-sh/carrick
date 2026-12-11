@@ -3130,6 +3130,11 @@ fn tsc_deadline_rearm_touches_no_xapic_mmio_after_init() {
     if !carrier.has_tsc_deadline(0).expect("installed CPUID") {
         return;
     }
+    assert_eq!(
+        carrier.tsc_deadline_arms(),
+        0,
+        "initial arm_timer(None) disarm must not count as a TSC-deadline arm"
+    );
     let emulations_before = stats
         .totals()
         .expect("stats before loop")
@@ -3137,6 +3142,11 @@ fn tsc_deadline_rearm_touches_no_xapic_mmio_after_init() {
         .expect("KVM insn_emulation counter");
     let done = carrier.observe(0).expect("loop completion observation");
     assert_eq!(done.result, 0, "final disarm succeeded");
+    assert_eq!(
+        carrier.tsc_deadline_arms(),
+        ROUNDS as u64,
+        "each non-zero IA32_TSC_DEADLINE arm increments tsc_deadline_arms once, disarms do not"
+    );
     let emulations_after = stats
         .totals()
         .expect("stats after loop")

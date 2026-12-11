@@ -35,6 +35,36 @@ impl ApicTimerStateCell {
     }
 }
 
+/// Per-vCPU count of non-zero `IA32_TSC_DEADLINE` (MSR `0x6e0`) timer arms,
+/// with the same ABI as one atomic word. Safe callers can construct only the
+/// zero count and read it.
+///
+/// ```compile_fail,E0599
+/// use carrick_x86::cpl0_entry::CpuBinding;
+/// fn forge_arms(binding: &CpuBinding) {
+///     binding.tsc_deadline_arms.store(1, core::sync::atomic::Ordering::Release);
+/// }
+/// ```
+#[repr(transparent)]
+pub struct TscDeadlineArmCounter(AtomicU64);
+
+impl TscDeadlineArmCounter {
+    pub const fn zero() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    pub fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// # Safety
+    /// The caller must own the current vCPU binding and have just written a
+    /// non-zero deadline to `IA32_TSC_DEADLINE` (MSR `0x6e0`).
+    pub unsafe fn record_arm(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// One xAPIC destination published for an issued scheduler CPU slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PublishedApicId(pub u8);
@@ -503,10 +533,15 @@ pub struct CpuBinding {
     /// of its commands; zero for none (#3083). An ICR operation that fails
     /// having started more than the bound past it is a broken local APIC.
     pub icr_failing_since: AtomicU64,
+    /// Exact count of non-zero `IA32_TSC_DEADLINE` (MSR `0x6e0`) writes this
+    /// vCPU executed (#3915). Zero-value disarms are excluded.
+    pub tsc_deadline_arms: TscDeadlineArmCounter,
 }
 const _: () = {
     assert!(core::mem::size_of::<ApicTimerStateCell>() == 8);
     assert!(core::mem::align_of::<ApicTimerStateCell>() == 8);
+    assert!(core::mem::size_of::<TscDeadlineArmCounter>() == 8);
+    assert!(core::mem::align_of::<TscDeadlineArmCounter>() == 8);
     assert!(core::mem::offset_of!(CpuBinding, kernel_stack) == 0);
     assert!(core::mem::offset_of!(CpuBinding, user_stack) == 8);
     assert!(core::mem::offset_of!(CpuBinding, self_address) == 16);
@@ -516,6 +551,7 @@ const _: () = {
     assert!(core::mem::offset_of!(CpuBinding, fault_frame) == 144);
     assert!(core::mem::offset_of!(CpuBinding, fault_address) == 152);
     assert!(core::mem::offset_of!(CpuBinding, fault_reason) == 160);
+    assert!(core::mem::offset_of!(CpuBinding, tsc_deadline_arms) == 264);
 };
 
 carrick_core_abi::shared_layout!(ShootdownRequest {
@@ -571,6 +607,7 @@ carrick_core_abi::shared_layout!(CpuBinding {
     cr4_snapshot,
     owed_resched,
     icr_failing_since,
+    tsc_deadline_arms,
 });
 
 mod admission {

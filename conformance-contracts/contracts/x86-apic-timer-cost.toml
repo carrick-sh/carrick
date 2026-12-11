@@ -11,16 +11,24 @@ fixture = "crates/carrick-vmm-kvm/tests/fixtures/native_root_nanosleep_timer.S"
 scale_points = [16, 64, 256]
 rationale = """
 The production scheduler arms the local timer to serve each nanosleep. Its
-per-vCPU APIC enable and CPUID capability are invariant across arms. KVM's
+per-vCPU APIC enable, CPUID capability, and TSC-deadline `LVT_TIMER` mode
+are invariant across arms (#3911): once `LVT_TIMER` is programmed in
+TSC-deadline mode on a vCPU's first arm, subsequent arms write only
+`IA32_TSC_DEADLINE` (MSR `0x6e0`) and never touch xAPIC MMIO. KVM's
 in-kernel `insn_emulation` count includes xAPIC MMIO; the live three-point
-fixture reports inapplicable without KVM TSC-deadline support and budgets at most twelve
-incremental emulations and sixteen total KVM exits per sleep for timer LVT,
-EOI and scheduler wake work. Repeating APIC enable adds two MMIO writes on
-every arm; repeating CPUID adds independent exits. The fixture runs through
-real CPL0/KVM and asserts every nanosleep returns zero. The fallback xAPIC
-timer has a different MMIO budget and is outside this contract's measurement.
-At least seven emulations per sleep are required so a run that did not arm
-timers cannot satisfy the upper cost bound.
+fixture reports inapplicable without KVM TSC-deadline support and budgets at
+most three incremental emulations (~2 measured for timer IRQ ISR read and
+EOI write) and twelve total KVM exits (~9 measured) per sleep. Restoring
+per-arm `LVT_TIMER` MMIO writes or repeating APIC enable exceeds the
+emulation budget; repeating CPUID or per-arm `LVT_TIMER` writes exceeds the
+exit budget. The fixture runs through real CPL0/KVM and asserts every
+nanosleep returns zero. The fallback xAPIC timer has a different MMIO budget
+and is outside this contract's measurement. To prove every nanosleep
+actually armed the hardware timer without relying on an emulation floor
+proxy (#3915), `X86Backend::arm_timer` records each non-zero
+`IA32_TSC_DEADLINE` write in `CpuBinding::tsc_deadline_arms`, and the
+witness requires at least one live arm per nanosleep at every scale point
+and between scale points.
 """
 structural_budgets = []
 
@@ -31,6 +39,6 @@ docker = []
 
 [bindings.unresolved]
 vm_free = "A VM-free backend does not execute xAPIC MMIO or KVM instruction emulation."
-embed_structural = "crates/carrick-vmm-kvm/tests/cpl0_timer_programming.rs::serial_host_nanosleep_timer_arms_do_not_reenable_apic reads live KVM_GET_STATS_FD on three production TSC-deadline nanosleep runs; incremental emulations <= 12 and exits <= 16 per sleep."
+embed_structural = "crates/carrick-vmm-kvm/tests/cpl0_timer_programming.rs::serial_host_nanosleep_timer_arms_do_not_reenable_apic reads live KVM_GET_STATS_FD and CpuBinding::tsc_deadline_arms on three production TSC-deadline nanosleep runs; live IA32_TSC_DEADLINE arms >= 1 per sleep, incremental emulations <= 3 and exits <= 12 per sleep."
 signed = "AArch64 HVF has a different virtual timer and no xAPIC MMIO; its neutral timer semantics remain covered by scheduler preemption contracts."
 docker = "The Linux oracle supplies the nanosleep return value, while the KVM witness supplies the ISA-specific trap budget."
