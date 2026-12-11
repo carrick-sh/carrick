@@ -3149,7 +3149,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             };
             match self.settled_pause(release, pending.window.operation.mm)? {
                 Ok((pause, _)) => {
-                    self.settle_backing_grant(pending, reply, Some(pause.proof()), None)?;
+                    self.settle_backing_grant(pending, reply, Some(&pause), None)?;
                     drop(pause);
                 }
                 Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => {
@@ -3184,10 +3184,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 (true, generation, window)
             } else {
                 // No selection is published: the member asks for its MM's
-                // copy-on-write completions to be settled. A member whose
-                // applied grant an earlier exclusion already settled in edit
-                // order (#3153) also arrives here, with nothing left of its
-                // own to settle.
+                // copy-on-write completions to be settled.
                 return self.settle_cow_grants(
                     carrick_el1_abi::ReservationMm::new(mm.get())
                         .ok_or_else(|| fail("owner COW settlement MM"))?,
@@ -3302,7 +3299,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .native_backing_pending
             .remove(&address)
             .ok_or_else(|| fail("native fault retained reply absent"))?;
-        self.settle_backing_grant(pending, reply, Some(pause.proof()), None)?;
+        self.settle_backing_grant(pending, reply, Some(&pause), None)?;
         drop(pause);
         wake.finish()?;
         Ok(true)
@@ -3332,7 +3329,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         &mut self,
         mut pending: PendingPrepare,
         reply: &carrick_el1_abi::PortalGrantSlot,
-        exclusion: Option<&carrick_el1_abi::ExcludedEditor<'_>>,
+        exclusion: Option<&CowPause<'_>>,
         held: Option<EditorHeldCrossing>,
     ) -> Result<bool, TrapError> {
         use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOutcome;
@@ -3384,8 +3381,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     )
                     .map_err(|error| fail(format!("Prepare table withdrawal: {error:?}")))?;
             }
-            if let Some(excluded) = exclusion {
-                self.cancel_withdrawn_backing(pending, excluded)?;
+            if let Some(pause) = exclusion {
+                self.cancel_withdrawn_backing(pending, pause.proof())?;
             } else {
                 self.cancelled_backing_pending.push(pending);
             }
@@ -5696,6 +5693,7 @@ pub(super) mod native_service;
 
 #[path = "cpl0_return_settlement.rs"]
 mod return_settlement;
+use return_settlement::CowPause;
 pub use return_settlement::ReturnSettlementCounters;
 #[cfg(feature = "test-support")]
 pub use return_settlement::{OwedReturnHolderHold, OwedReturnHolderRelease};
