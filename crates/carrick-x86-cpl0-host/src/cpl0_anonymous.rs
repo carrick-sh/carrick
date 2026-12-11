@@ -3071,14 +3071,18 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // A shared file window's fault must reach the file's own pages; a
         // private copy here would drop every store (#1338).
         let shared = sources.is_window(identity);
-        let source = sources
-            .retain(identity, || None)
-            .ok_or_else(|| fail("file fault source identity"))?;
+        // A sibling thread can unmap the selected reservation and flush its
+        // source release between ring selection (editor drop) and this supply
+        // step. Defer the fatal decision until `prepare_backing_grant` checks
+        // the live reservation root under the MM's settled editor pause.
+        let action = match sources.retain(identity, || None) {
+            Some(source) => FileSupplyAction::Read { source, shared },
+            None => FileSupplyAction::SourceAbsent,
+        };
         Ok(Some(FileSupplyRequest {
             execution,
             window,
-            source,
-            shared,
+            action,
         }))
     }
 
@@ -3676,6 +3680,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         // Keep this exclusion through allocation and the read-only table plan:
         // a contended native call waits before creating any physical journal.
         let pending = self.prepare_backing_grant(
+            &pause,
+            release,
             execution,
             window,
             is_prepared,
@@ -3704,8 +3710,69 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         }
     }
 
-    pub(super) fn prepare_backing_grant(
+    /// Distinguish a file source legitimately retired by a concurrent sibling
+    /// unmap+flush (`BackingPreparation::Raced`) from a source missing while
+    /// the selected reservation node is still live (fatal).
+    ///
+    /// Called under the MM's settled editor pause (`CowPause`), preserving the
+    /// one lock order `editor -> reservation root`.
+    fn verify_absent_file_source(
+        &self,
+        _pause: &CowPause<'_>,
+        release: SpaceReleaseVenue<'_, carrick_sched_core::ParkedContextWords>,
+        window: PortalGrantWindow,
+    ) -> Result<Result<BackingPreparation, PlanBusy>, TrapError> {
+        use carrick_el1::memory::reservations::{
+            NoRootWait, Refusal, X86Cpl0ResolvedNodes, X86Cpl0RootReleaseVenue,
+        };
+        let roots = retained_reservations(&self.ram)?;
+        let mm = window.operation.mm;
+        let Some(index) = release.zone.spaces.find(mm.raw()) else {
+            return Err(fail("file fault source identity"));
+        };
+        if !roots.admitted(index.index(), mm) {
+            return Err(fail("file fault source identity"));
+        }
+        let bootstrap = self
+            ._vm
+            .retained_bytes_ptr(
+                FrameGpa::new(ALLOCATOR_GPA),
+                carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
+            )
+            .map_err(|error| fail(error.to_string()))?;
+        let mut nodes = X86Cpl0ResolvedNodes::default();
+        let live_node = loop {
+            // SAFETY: `ALLOCATOR_GPA` is mapped and retained for the carrier's
+            // lifetime, aliasing the bootstrap metadata arena of `roots`.
+            unsafe {
+                nodes.refresh(
+                    roots,
+                    &carrick_core_abi::mm::residency::NoDynamicResidencyResolver,
+                    bootstrap,
+                )
+            }
+            .map_err(|_| fail("file fault source identity"))?;
+            let resolved = nodes.bank_count();
+            match X86Cpl0RootReleaseVenue::new(roots, release)
+                .and_then(|venue| venue.lock_resolved(index.index(), mm, &nodes, &NoRootWait))
+            {
+                Ok(mut model) => break model.node(window.fault_page),
+                Err(Refusal::MetadataRequired) if roots.storage_generation() > resolved => {}
+                Err(Refusal::Busy) => return Ok(Err(PlanBusy::Editor)),
+                Err(_) => return Err(fail("file fault source identity")),
+            }
+        };
+        if live_node.is_some_and(|(_, incarnation)| incarnation == window.mapping_incarnation) {
+            return Err(fail("file fault source identity"));
+        }
+        Ok(Ok(BackingPreparation::Raced))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_backing_grant(
         &mut self,
+        pause: &CowPause<'_>,
+        release: SpaceReleaseVenue<'_, carrick_sched_core::ParkedContextWords>,
         execution: GrantExecution,
         window: PortalGrantWindow,
         is_prepared: bool,
@@ -3751,6 +3818,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                             reply,
                             stock_observed,
                         );
+                    }
+                    FileContents::SourceAbsent => {
+                        return self.verify_absent_file_source(pause, release, window);
                     }
                 }
             }
@@ -4694,9 +4764,18 @@ fn replied_map_source_is_window(bytes: &[u8]) -> Result<bool, TrapError> {
 pub(in crate::cpl0_boot) struct FileSupplyRequest {
     execution: GrantExecution,
     window: PortalGrantWindow,
-    source: Arc<dyn carrick_hal::fork_stock::HostBackingRetention>,
-    /// The source is a shared file window (#1338).
-    shared: bool,
+    action: FileSupplyAction,
+}
+enum FileSupplyAction {
+    Read {
+        source: Arc<dyn carrick_hal::fork_stock::HostBackingRetention>,
+        /// The source is a shared file window (#1338).
+        shared: bool,
+    },
+    /// The MM's host-backing custody no longer holds `window.host_backing`;
+    /// verified against the live reservation root under the MM's settled
+    /// editor pause before deciding `Raced` vs fatal.
+    SourceAbsent,
 }
 pub(in crate::cpl0_boot) struct FileSupply {
     execution: GrantExecution,
@@ -4710,6 +4789,9 @@ pub(in crate::cpl0_boot) enum FileContents {
     Copied(Option<Vec<u8>>),
     /// A shared file window: the fault maps the file's own pages.
     Window(WindowFile),
+    /// The source was absent from host-backing custody at supply time;
+    /// verified under the MM's settled editor pause in `prepare_backing_grant`.
+    SourceAbsent,
 }
 /// The host file behind a shared file window, read outside carrier custody.
 pub(in crate::cpl0_boot) struct WindowFile {
@@ -4727,9 +4809,18 @@ impl FileSupplyRequest {
             .window
             .host_backing
             .ok_or_else(|| fail("file source absent"))?;
-        if self.shared {
-            let metadata = self
-                .source
+        let (source, shared) = match self.action {
+            FileSupplyAction::Read { source, shared } => (source, shared),
+            FileSupplyAction::SourceAbsent => {
+                return Ok(FileSupply {
+                    execution: self.execution,
+                    window: self.window,
+                    contents: FileContents::SourceAbsent,
+                });
+            }
+        };
+        if shared {
+            let metadata = source
                 .host_file_metadata()
                 .ok_or_else(|| fail("shared file window source has no host metadata"))?;
             return Ok(FileSupply {
@@ -4739,7 +4830,7 @@ impl FileSupplyRequest {
                     device: metadata.device,
                     inode: metadata.inode,
                     len: metadata.len,
-                    source: self.source,
+                    source,
                 }),
             });
         }
@@ -4748,7 +4839,7 @@ impl FileSupplyRequest {
             self.window.range.len() as usize,
         )
         .ok_or_else(|| fail("file supply read length"))?;
-        let bytes = match self.source.read(request) {
+        let bytes = match source.read(request) {
             Ok(bytes) => Some(bytes),
             Err(
                 carrick_hal::fork_stock::HostBackingReadError::Inaccessible
