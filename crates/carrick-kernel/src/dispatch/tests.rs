@@ -1907,17 +1907,10 @@ mod overlay_dispatch_tests {
         use std::os::unix::fs::FileExt;
         use std::os::unix::fs::MetadataExt;
 
-        // Linux reopens the unlinked inode via `/proc/self/fd` so `SEEK_DATA`/
-        // `SEEK_HOLE` skips a 1 TiB sparse hole in O(data extents). Non-Linux
-        // hosts cannot reopen an unlinked vnode without sharing the guest's
-        // offset and intentionally fall back to whole-range `pread`, so test a
-        // 4 MiB sparse file there (still 4x the staging budget).
-        #[cfg(target_os = "linux")]
         const LOGICAL_SIZE: u64 = 1 << 40;
-        #[cfg(not(target_os = "linux"))]
-        const LOGICAL_SIZE: u64 = 4 * 1024 * 1024;
         const PAYLOAD_OFFSET: usize = 1024 * 1024 + 3;
         const HOST_STAGING_BUDGET: u64 = 1024 * 1024;
+        const MAX_HOST_READS: u64 = 4;
 
         let scratch = tempfile::tempdir().unwrap();
         let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
@@ -1960,7 +1953,7 @@ mod overlay_dispatch_tests {
         );
         let empty = h.put_str("");
         let target = h.put_str("/linked");
-        let (outcome, allocations) = crate::dispatch::allocation_meter::measure_stats(|| {
+        let (outcome, budget) = crate::dispatch::budget_meter::measure(|| {
             h.call(
                 37,
                 [
@@ -1978,9 +1971,14 @@ mod overlay_dispatch_tests {
             0
         );
         assert!(
-            allocations.bytes <= HOST_STAGING_BUDGET,
+            budget.allocated_bytes <= HOST_STAGING_BUDGET,
             "linkat staging allocated {} bytes for a {LOGICAL_SIZE}-byte sparse file",
-            allocations.bytes
+            budget.allocated_bytes
+        );
+        assert!(
+            budget.host_reads <= MAX_HOST_READS,
+            "linkat performed {} host reads for a single populated extent in a {LOGICAL_SIZE}-byte sparse file",
+            budget.host_reads
         );
 
         let path = scratch.path().join("linked");
@@ -2285,69 +2283,132 @@ mod overlay_dispatch_tests {
         }
     }
 
-    /// A guest `O_TMPFILE` without read permission cannot be reopened through
-    /// `/proc/self/fd` by an unprivileged host, so publication falls back to
-    /// treating the file as one extent. The copy stays byte-exact and the
-    /// guest cursor stays where the guest left it.
+    /// A guest `O_TMPFILE` created without read permission (`0o200`, `0o000`)
+    /// still skips sparse holes in O(allocated data) via the private extent
+    /// descriptor opened before `fchmod`/`unlinkat`, leaves the guest's shared
+    /// cursor untouched, and preserves the sparse layout, payload, and mode.
     #[test]
-    fn linkat_tmpfile_without_read_permission_copies_the_whole_range() {
+    fn linkat_tmpfile_without_read_permission_skips_sparse_holes() {
         use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
 
         const PAYLOAD_OFFSET: u64 = 3 * 1024 * 1024 + 5;
-        const FILE_BYTES: u64 = 4 * 1024 * 1024;
+        const MEDIUM_BYTES: u64 = 16 * 1024 * 1024;
+        const LOGICAL_SIZE: u64 = 1 << 40;
+        const HOST_STAGING_BUDGET: u64 = 1024 * 1024;
+        const MAX_HOST_READS: u64 = 4;
 
         let scratch = tempfile::tempdir().unwrap();
         let backend = carrick_vfs::fs_backend::HostFsBackend::from_path(scratch.path()).unwrap();
         let mut h = Harness::new();
         h.dispatcher.set_fs_backend(Box::new(backend));
         let dir = h.put_str(".");
-        let fd = returned(h.call(
-            56,
-            [
-                carrick_abi::LINUX_AT_FDCWD,
-                dir,
-                carrick_abi::LINUX_O_TMPFILE | carrick_abi::LINUX_O_RDWR,
-                0o200,
-                0,
-                0,
-            ],
-        )) as u64;
         let payload = h.put_bytes(b"write only");
-        assert_eq!(returned(h.call(68, [fd, payload, 10, PAYLOAD_OFFSET, 0, 0])), 10);
-        assert_eq!(returned(h.call(46, [fd, FILE_BYTES, 0, 0, 0, 0])), 0);
-        assert_eq!(
-            returned(h.call(62, [fd, 17, carrick_abi::LINUX_SEEK_SET, 0, 0, 0])),
-            17,
-        );
         let empty = h.put_str("");
-        let target = h.put_str("/linked-write-only");
-        assert_eq!(
-            returned(h.call(
-                37,
+
+        for mode in [0o200u64, 0o000u64] {
+            let fd = returned(h.call(
+                56,
                 [
-                    fd,
-                    empty,
                     carrick_abi::LINUX_AT_FDCWD,
-                    target,
-                    carrick_abi::LINUX_AT_EMPTY_PATH,
+                    dir,
+                    carrick_abi::LINUX_O_TMPFILE | carrick_abi::LINUX_O_RDWR,
+                    mode,
+                    0,
                     0,
                 ],
-            )),
-            0,
-        );
-        assert_eq!(
-            returned(h.call(62, [fd, 0, carrick_abi::LINUX_SEEK_CUR, 0, 0, 0])),
-            17,
-        );
-        let path = scratch.path().join("linked-write-only");
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        let file = std::fs::File::open(&path).unwrap();
-        assert_eq!(file.metadata().unwrap().len(), FILE_BYTES);
-        let mut bytes = [0x55; 12];
-        file.read_exact_at(&mut bytes, PAYLOAD_OFFSET - 1).unwrap();
-        assert_eq!(&bytes, b"\0write only\0");
+            )) as u64;
+            assert_eq!(
+                returned(h.call(68, [fd, payload, 10, PAYLOAD_OFFSET, 0, 0])),
+                10
+            );
+            assert_eq!(
+                returned(h.call(62, [fd, 17, carrick_abi::LINUX_SEEK_SET, 0, 0, 0])),
+                17,
+            );
+
+            // First probe at 16 MiB so a whole-range fallback mutant fails fast
+            // on the host-read count assertion rather than timing out on 1 TiB.
+            assert_eq!(returned(h.call(46, [fd, MEDIUM_BYTES, 0, 0, 0, 0])), 0);
+            let medium_target = h.put_str(&format!("/linked-no-read-medium-{mode:o}"));
+            let (outcome, medium_budget) = crate::dispatch::budget_meter::measure(|| {
+                h.call(
+                    37,
+                    [
+                        fd,
+                        empty,
+                        carrick_abi::LINUX_AT_FDCWD,
+                        medium_target,
+                        carrick_abi::LINUX_AT_EMPTY_PATH,
+                        0,
+                    ],
+                )
+            });
+            assert_eq!(returned(outcome), 0);
+            assert!(
+                medium_budget.host_reads <= MAX_HOST_READS,
+                "mode {mode:#o}: linkat performed {} host reads for a single populated extent in a {MEDIUM_BYTES}-byte sparse file",
+                medium_budget.host_reads,
+            );
+            assert_eq!(
+                returned(h.call(62, [fd, 0, carrick_abi::LINUX_SEEK_CUR, 0, 0, 0])),
+                17,
+            );
+
+            // Now extend to 1 TiB and verify O(allocated data) cost, sparse
+            // blocks, preserved guest mode, exact payload, and untouched cursor.
+            assert_eq!(returned(h.call(46, [fd, LOGICAL_SIZE, 0, 0, 0, 0])), 0);
+            let sparse_target = h.put_str(&format!("/linked-no-read-sparse-{mode:o}"));
+            let (outcome, sparse_budget) = crate::dispatch::budget_meter::measure(|| {
+                h.call(
+                    37,
+                    [
+                        fd,
+                        empty,
+                        carrick_abi::LINUX_AT_FDCWD,
+                        sparse_target,
+                        carrick_abi::LINUX_AT_EMPTY_PATH,
+                        0,
+                    ],
+                )
+            });
+            assert_eq!(returned(outcome), 0);
+            assert!(
+                sparse_budget.allocated_bytes <= HOST_STAGING_BUDGET,
+                "mode {mode:#o}: linkat staging allocated {} bytes for a {LOGICAL_SIZE}-byte sparse file",
+                sparse_budget.allocated_bytes,
+            );
+            assert!(
+                sparse_budget.host_reads <= MAX_HOST_READS,
+                "mode {mode:#o}: linkat performed {} host reads for a single populated extent in a {LOGICAL_SIZE}-byte sparse file",
+                sparse_budget.host_reads,
+            );
+            assert_eq!(
+                returned(h.call(62, [fd, 0, carrick_abi::LINUX_SEEK_CUR, 0, 0, 0])),
+                17,
+            );
+
+            let path = scratch.path().join(format!("linked-no-read-sparse-{mode:o}"));
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_eq!(meta.mode() & 0o7777, mode as u32);
+            assert_eq!(meta.len(), LOGICAL_SIZE);
+            assert!(
+                meta.blocks() * 512 < LOGICAL_SIZE,
+                "mode {mode:#o}: destination was not sparse (blocks={}, logical={LOGICAL_SIZE})",
+                meta.blocks(),
+            );
+            let mut permissions = meta.permissions();
+            permissions.set_mode(0o600);
+            std::fs::set_permissions(&path, permissions).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let mut bytes = [0x55; 12];
+            file.read_exact_at(&mut bytes, PAYLOAD_OFFSET - 1).unwrap();
+            assert_eq!(&bytes, b"\0write only\0");
+            let mut end = [0x55; 1];
+            file.read_exact_at(&mut end, LOGICAL_SIZE - 1).unwrap();
+            assert_eq!(end, [0]);
+        }
     }
 
     #[test]
