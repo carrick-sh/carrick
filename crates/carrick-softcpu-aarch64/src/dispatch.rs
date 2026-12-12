@@ -1529,8 +1529,8 @@ mod tests {
     #[test]
     fn memory_exit_census_counts_each_exit_by_cause_privilege_and_site() {
         let mut m = Flat::default();
-        // movz x1, #0; ldr x2, [x1]; hvc #2
-        m.code(ENTRY, &[0xd280_0001, 0xf940_0022, 0xd400_0042]);
+        // movz x1, #0; ldr x2, [x1]; ldadd x3, x4, [x1]; hvc #2
+        m.code(ENTRY, &[0xd280_0001, 0xf940_0022, 0xf823_0024, 0xd400_0042]);
         m.code(0, &[42, 0]);
         let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
         let mut total = 0;
@@ -1552,20 +1552,46 @@ mod tests {
             );
             total += r.work.memory_exits;
         }
-        assert_eq!(total, 3);
+        assert_eq!(total, 6);
         let census = cache.memory_exit_census();
         assert_eq!(census.total(), total);
-        let [(privilege, cause, count)] = census.by_class()[..] else {
-            panic!("one class: {:?}", census.by_class());
-        };
-        assert_eq!((privilege, count), (Privilege::Kernel, 3));
-        assert_eq!(census.count(Privilege::User, cause), 0);
-        let sites = census.top_sites(4);
-        assert_eq!(sites.len(), 1);
-        assert_eq!(
-            (sites[0].pc, sites[0].encoding, sites[0].count),
-            (ENTRY + 4, 0xf940_0022, 3)
-        );
+        // Each exit sits under its own cause: the inline load without a
+        // TLB, and the atomic add that always leaves translated code.
+        let mut classes = census.by_class();
+        classes.sort();
+        let mut expected = [
+            (Privilege::Kernel, MemoryExitCause::InlineNoTlb, 3),
+            (Privilege::Kernel, MemoryExitCause::AtomicAdd, 3),
+        ];
+        expected.sort();
+        assert_eq!(classes, expected);
+        for cause in [MemoryExitCause::InlineNoTlb, MemoryExitCause::AtomicAdd] {
+            assert_eq!(census.count(Privilege::User, cause), 0);
+        }
+        let mut sites: Vec<_> = census
+            .top_sites(4)
+            .iter()
+            .map(|s| (s.privilege, s.class, s.pc, s.encoding, s.count))
+            .collect();
+        sites.sort();
+        let mut expected = [
+            (
+                Privilege::Kernel,
+                MemoryExitCause::InlineNoTlb,
+                ENTRY + 4,
+                0xf940_0022,
+                3,
+            ),
+            (
+                Privilege::Kernel,
+                MemoryExitCause::AtomicAdd,
+                ENTRY + 8,
+                0xf823_0024,
+                3,
+            ),
+        ];
+        expected.sort();
+        assert_eq!(sites, expected);
     }
 
     #[test]
