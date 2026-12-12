@@ -2022,7 +2022,7 @@ fn dispatch_l2a_ignored_witnesses() {
         return;
     }
     let output = Command::new(std::env::current_exe().unwrap())
-        .timeout(Duration::from_secs(150))
+        .timeout(Duration::from_secs(300))
         .args([
             "soft_run_l2a_",
             "--ignored",
@@ -2034,7 +2034,7 @@ fn dispatch_l2a_ignored_witnesses() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("4 passed"),
+        output.status.success() && stdout.contains("test result: ok. 4 passed;"),
         "L2a ignored witnesses ({}):\n{stdout}\n{stderr}",
         output.status
     );

@@ -10609,22 +10609,27 @@ fn assert_l3c_ipc_handback(flags: &[&str], label: &str, syscall: &str) {
         "{label}: expected a host IPC handback in the carrier counter, got {}",
         witness["ipc_handbacks"]
     );
+    let by_syscall = &witness["ipc_handbacks_by_syscall"];
+    assert!(
+        by_syscall[syscall].as_u64().is_some_and(|count| count > 0),
+        "{label}: expected a host IPC handback for {syscall}: {by_syscall}"
+    );
 }
 
 #[test]
-#[ignore = "red until #1059 (L3c)"]
+#[ignore = "red until #3948 (L3c)"]
 fn mounted_static_x86_l3c_pipe_read_takes_host_ipc_handback() {
     assert_l3c_ipc_handback(&[], "l3c-pipe", "read");
 }
 
 #[test]
-#[ignore = "red until #1059 (L3c)"]
+#[ignore = "red until #3948 (L3c)"]
 fn mounted_static_x86_l3c_epoll_pwait_takes_host_ipc_handback() {
     assert_l3c_ipc_handback(&["-DEPOLL"], "l3c-epoll", "epoll_pwait");
 }
 
 #[test]
-#[ignore = "red until #925 (L3b)"]
+#[ignore = "red until #3948 (L3b)"]
 fn mounted_static_x86_l3b_idle_kick_settles_switched_record_before_next_load() {
     assert!(!using_soft_vcpu(), "L3b needs the KVM idle kick boundary");
     assert!(!skip_without_kvm(), "L3b needs a usable KVM device");
