@@ -81,7 +81,33 @@ pub enum DescriptionHostFd<'a> {
 
 impl<'a> DescriptionHostFd<'a> {
     /// Classify `fd` by the layer its opener recorded for it.
-    pub fn classify(
+    ///
+    /// # Safety
+    ///
+    /// `source` must be the layer the vfs opener reported for this very
+    /// descriptor (`OpenDispatchResult::HostFile::source`, the
+    /// [`RootFsVfs::dentry_fast_open`] tag), or `Mutable` for a descriptor
+    /// no rootfs opener issued. Claiming `Mutable` for an immutable-lower
+    /// descriptor would let the fd metadata setters write the shared
+    /// image-layer cache file (#3963), so safe code cannot mint the
+    /// writable authority:
+    ///
+    /// ```compile_fail,E0133
+    /// fn forge(
+    ///     vfs: &carrick_vfs::vfs::RootFsVfs,
+    /// ) -> Option<carrick_vfs::vfs::rootfs::MutableHostFd<'static>> {
+    ///     let (lower, ..) = vfs.dentry_fast_open("/etc/passwd", false).ok()?;
+    ///     let lower: &'static std::os::fd::OwnedFd = Box::leak(Box::new(lower));
+    ///     match carrick_vfs::vfs::rootfs::DescriptionHostFd::classify(
+    ///         std::os::fd::AsFd::as_fd(lower),
+    ///         carrick_guest_mem::PrivateFileSource::Mutable,
+    ///     ) {
+    ///         carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(fd) => Some(fd),
+    ///         _ => None,
+    ///     }
+    /// }
+    /// ```
+    pub unsafe fn classify(
         fd: std::os::fd::BorrowedFd<'a>,
         source: carrick_guest_mem::PrivateFileSource,
     ) -> Self {
@@ -1066,13 +1092,13 @@ impl RootFsVfs {
     }
 
     /// `futimens(2)` on an open writable-layer host descriptor (`None` is
-    /// `UTIME_OMIT`). Returns the host errno on failure.
+    /// `UTIME_OMIT`). Returns the host errno, as a Linux errno, on failure.
     pub fn fset_times(
         &self,
         fd: MutableHostFd<'_>,
         atime: Option<(i64, i64)>,
         mtime: Option<(i64, i64)>,
-    ) -> Result<(), i32> {
+    ) -> Result<(), LinuxErrno> {
         let to_ts = |t: Option<(i64, i64)>| match t {
             Some((sec, nsec)) => libc::timespec {
                 tv_sec: sec as libc::time_t,
@@ -1087,7 +1113,7 @@ impl RootFsVfs {
         // SAFETY: `fd` is a live borrowed host descriptor and `times` is a
         // two-element timespec array.
         if unsafe { libc::futimens(fd.raw(), times.as_ptr()) } < 0 {
-            return Err(carrick_portable::errno());
+            return Err(crate::host_to_linux_errno(carrick_portable::errno()));
         }
         Ok(())
     }
