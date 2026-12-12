@@ -1566,11 +1566,24 @@ fn serve_clone<'a>(
     let claimed = loop {
         match page.claim_any() {
             Ok(claimed) => break claimed,
-            Err(TransitionError::GateClosed(_)) => {
+            Err(TransitionError::GateClosed(gate)) => {
                 // A speculative claim may have been observed by an exit before
                 // the gate check backed it out. That rollback also owes a wake.
                 if native.lifecycle_admission_settled().is_err() {
                     native.fail_lifecycle(NativeRunFailureReason::BirthSettlement);
+                }
+                // Contention, not a refusal (#3931): a host fork, exec or
+                // tracer operation holds the gate (`ForkClosing`), or exec
+                // has not yet bound the successor's births
+                // (`AwaitingExecBinding`). Both reopen. A host-stocked page
+                // stays the host's while closing (as for `PoolEmpty` below):
+                // the host's clone admission is the holder's own queue, so
+                // the clone enrols on that release there and reruns, and is
+                // never answered EAGAIN. A managed (native) page's gate is
+                // never closed this way: native fork only reads it, and
+                // native exec reopens it before the guest resumes.
+                if !managed && gate.reopens() {
+                    return None;
                 }
                 return Some(returned(SyscallResult::new(-11), false));
             }

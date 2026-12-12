@@ -163,6 +163,18 @@ impl GateState {
         }
     }
 
+    /// Whether a non-`Open` gate is a temporary hold that reopens: a fork,
+    /// exec or tracer transaction settling (`ForkClosing`), or an exec
+    /// successor whose births are not bound yet (`AwaitingExecBinding`).
+    /// A birth that meets one is contention ("not now", #3931), never a
+    /// refusal. `Closed` and `HostOnly` never reopen for ring births.
+    pub const fn reopens(self) -> bool {
+        match self {
+            Self::ForkClosing | Self::AwaitingExecBinding => true,
+            Self::Open | Self::Closed | Self::HostOnly => false,
+        }
+    }
+
     /// Terminal close cancels host publication too; host-only service does not.
     pub const fn is_terminal(self) -> bool {
         match self {
