@@ -1,0 +1,250 @@
+//! The shared absent-file-source decision (#3912), driven over the real
+//! reservation owner in each ISA's production geometry: the AArch64 EL1
+//! table and zone (the HVF native-service venue) and the x86 CPL0 table and
+//! zone (the KVM/soft x86 venue), with a sibling thread racing the probe.
+use super::test_support::*;
+use carrick_core::mm::reservation::{
+    AbsentFileSource, AbsentFileSourceFault, Decision, NoRootWait, Refusal, ReservationGeometry,
+    ReservationPolicy, ResolvedReservationNodes, RootReleaseVenue, SharedReservations,
+    verify_absent_file_source,
+};
+use carrick_core_abi::{
+    HostBackingIdentity, PortalGrantWindow, PortalOperation, ReservationBackingReceipt,
+    ReservationCompletion, ReservationIncarnation, ReservationMm, ReservationNodeFlags,
+    ReservationProtection, ReservationRange,
+};
+use carrick_sched_core::spaces::notification::SpaceReleaseVenue;
+use core::num::NonZeroU64;
+use std::sync::mpsc;
+
+/// The faulting page lies inside the admitted four-page mapping at `VA`.
+const FAULT: u64 = VA + 0x2000;
+
+/// One ISA's venue: its table, its zone's release venue, its resolved node
+/// view and the bootstrap alias the decision refreshes from.
+struct Venue<'a, Policy: ReservationPolicy, Geometry: ReservationGeometry, C>
+where
+    C: Copy + Send + Sync + zerocopy::FromZeros,
+{
+    table: &'a SharedReservations<Policy, Geometry>,
+    release: SpaceReleaseVenue<'a, C>,
+    region: &'a Region,
+    mm: ReservationMm,
+}
+
+// SAFETY (Send/Sync): the fixture shares the retained region across the test
+// thread and its sibling; every record is atomic or guarded by its root lock.
+unsafe impl<Policy: ReservationPolicy, Geometry: ReservationGeometry, C> Send
+    for Venue<'_, Policy, Geometry, C>
+where
+    C: Copy + Send + Sync + zerocopy::FromZeros,
+{
+}
+unsafe impl<Policy: ReservationPolicy, Geometry: ReservationGeometry, C> Sync
+    for Venue<'_, Policy, Geometry, C>
+where
+    C: Copy + Send + Sync + zerocopy::FromZeros,
+{
+}
+
+impl<'a, Policy: ReservationPolicy, Geometry: ReservationGeometry, C> Venue<'a, Policy, Geometry, C>
+where
+    C: Copy + Send + Sync + zerocopy::FromZeros,
+{
+    fn index(&self) -> usize {
+        self.release
+            .zone
+            .spaces
+            .find(self.mm.raw())
+            .unwrap()
+            .index()
+    }
+
+    fn nodes(&self) -> ResolvedReservationNodes<NoPin, Policy, Geometry> {
+        let mut nodes = ResolvedReservationNodes::default();
+        // SAFETY: the pins authenticate this retained region's metadata banks.
+        unsafe { nodes.refresh(self.table, &self.region.resolver(), self.region.bootstrap()) }
+            .unwrap();
+        nodes
+    }
+
+    /// The live incarnation of the node holding `FAULT`.
+    fn incarnation(&self) -> Option<ReservationIncarnation> {
+        let nodes = self.nodes();
+        RootReleaseVenue::new(self.table, self.release)
+            .unwrap()
+            .lock_resolved(self.index(), self.mm, &nodes, &NoRootWait)
+            .unwrap()
+            .node(FAULT)
+            .map(|(_, incarnation)| incarnation)
+    }
+
+    fn window(&self, mapping_incarnation: ReservationIncarnation) -> PortalGrantWindow {
+        PortalGrantWindow {
+            operation: PortalOperation {
+                carrier: NonZeroU64::MIN,
+                mm: self.mm,
+                incarnation: NonZeroU64::MIN,
+                sequence: NonZeroU64::new(0x8000_0000_0000_0003).unwrap(),
+            },
+            mapping_incarnation,
+            range: ReservationRange::new(VA, VA + 0x4000).unwrap(),
+            protection: ReservationProtection::READ_WRITE,
+            fault_page: FAULT,
+            // An identity the carrier no longer retains.
+            host_backing: Some(HostBackingIdentity::new(
+                NonZeroU64::new(0x8000_0000_0000_0011).unwrap(),
+                NonZeroU64::new(0x8000_0000_0000_0013).unwrap(),
+                0,
+            )),
+            fork_sequence: None,
+        }
+    }
+
+    fn verify(&self, window: PortalGrantWindow) -> Result<AbsentFileSource, AbsentFileSourceFault> {
+        // SAFETY: the bootstrap alias and resolver belong to this retained region.
+        unsafe {
+            verify_absent_file_source(
+                self.table,
+                self.release,
+                &self.region.resolver(),
+                self.region.bootstrap(),
+                window,
+            )
+        }
+    }
+
+    /// A sibling unmap of the whole mapping, committed under the root.
+    fn unmap(root: &mut carrick_core::mm::reservation::Reservations<'_, Policy, Geometry, C>) {
+        let Decision::Work(request) = root
+            .munmap(ReservationRange::new(VA, VA + 0x4000).unwrap())
+            .unwrap()
+        else {
+            panic!("expected an unmap transaction");
+        };
+        // SAFETY: the VM-free fixture models completed descriptor retirement.
+        let receipt = unsafe {
+            ReservationCompletion::after_descriptor_and_backing_commit(
+                request,
+                ReservationBackingReceipt {
+                    receipt: request.sequence.raw(),
+                    granted_bytes: 0,
+                    returned_bytes: 0,
+                },
+            )
+        }
+        .unwrap();
+        root.complete(receipt).unwrap();
+        assert!(root.node(FAULT).is_none());
+    }
+
+    /// Every verdict, with a sibling thread holding the root and then
+    /// unmapping while the probing thread asks.
+    fn race(&self) {
+        let selected = self.incarnation().expect("admitted mapping");
+        let window = self.window(selected);
+
+        // 1. The selected incarnation is still live: a missing source is a
+        //    broken invariant, never a rerun.
+        assert_eq!(self.verify(window), Err(AbsentFileSourceFault::LiveMapping));
+        assert_eq!(
+            self.incarnation(),
+            Some(selected),
+            "the verdict changed no state"
+        );
+
+        // 2. A sibling thread holds the root, then unmaps: the first probe is
+        //    "not now", and the rerun after the holder's release is `Raced`.
+        std::thread::scope(|scope| {
+            // Both channels live inside the scope: a failed assertion drops
+            // `go_tx`, so the sibling's `recv` ends instead of hanging the join.
+            let (held_tx, held_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let sibling = scope.spawn(move || {
+                let nodes = self.nodes();
+                let mut root = RootReleaseVenue::new(self.table, self.release)
+                    .unwrap()
+                    .lock_resolved(self.index(), self.mm, &nodes, &NoRootWait)
+                    .unwrap();
+                held_tx.send(()).unwrap();
+                if go_rx.recv().is_ok() {
+                    Self::unmap(&mut root);
+                }
+            });
+            held_rx.recv().unwrap();
+            assert_eq!(self.verify(window), Ok(AbsentFileSource::Busy));
+            go_tx.send(()).unwrap();
+            sibling.join().unwrap();
+        });
+        assert_eq!(self.verify(window), Ok(AbsentFileSource::Raced));
+
+        // 3. A sibling maps a new incarnation over the page: the old
+        //    selection still raced.
+        let replacement = {
+            let nodes = self.nodes();
+            let mut root = RootReleaseVenue::new(self.table, self.release)
+                .unwrap()
+                .lock_resolved(self.index(), self.mm, &nodes, &NoRootWait)
+                .unwrap();
+            root.insert_opaque(
+                ReservationRange::new(VA, VA + 0x4000).unwrap(),
+                ReservationProtection::READ_WRITE,
+                ReservationNodeFlags::ANONYMOUS_PRIVATE,
+            )
+            .unwrap();
+            root.node(FAULT).unwrap().1
+        };
+        assert_ne!(replacement, selected);
+        assert_eq!(self.verify(window), Ok(AbsentFileSource::Raced));
+        // ...while a selection of the replacement itself is still live.
+        assert_eq!(
+            self.verify(self.window(replacement)),
+            Err(AbsentFileSourceFault::LiveMapping)
+        );
+
+        // 4. An MM the zone does not know is refused, never `Raced`.
+        let mut foreign = self.window(replacement);
+        foreign.operation.mm = ReservationMm::new(0x7fff_0000_0000_0077).unwrap();
+        assert_eq!(
+            self.verify(foreign),
+            Err(AbsentFileSourceFault::Root(Refusal::Stale))
+        );
+    }
+}
+
+/// AArch64: the EL1 table and zone HVF's native-service supply reads.
+#[test]
+fn arm_absent_file_source_races_a_sibling_unmap_and_fails_while_live() {
+    let mut region = Region::new();
+    region.add_bank();
+    let mm = admit_notified(&region, 77, ROOT, 4, 0);
+    let access =
+        crate::sched::object_wait::space_access(region.zone(), carrick_sched_core::SlotId::new(0));
+    Venue {
+        table: region.table(),
+        release: access.venue().unwrap(),
+        region: &region,
+        mm,
+    }
+    .race();
+}
+
+/// x86 CPL0: the compact table and zone KVM's native-service supply reads.
+#[test]
+fn x86_absent_file_source_races_a_sibling_unmap_and_fails_while_live() {
+    let mut region = Region::new();
+    region.add_bank();
+    let mm = admit_notified_x86(&region, 77, ROOT, 4, 0);
+    let access = carrick_core::wait::space_access(
+        x86_zone(&region),
+        carrick_sched_core::SlotId::new(0),
+        deliver_x86,
+    );
+    Venue {
+        table: x86_roots(&region),
+        release: access.venue().unwrap(),
+        region: &region,
+        mm,
+    }
+    .race();
+}

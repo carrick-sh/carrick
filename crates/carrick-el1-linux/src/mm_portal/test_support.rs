@@ -123,6 +123,12 @@ unsafe impl PinnedMetadataExtent for NoPin {
     }
 }
 pub struct NoResolver<'a>(&'a Region);
+impl Region {
+    /// The resolver of this fixture's host-installed metadata bank.
+    pub fn resolver(&self) -> NoResolver<'_> {
+        NoResolver(self)
+    }
+}
 impl MetadataExtentResolver for NoResolver<'_> {
     type Pin = NoPin;
     fn pin(&self, extent: MetadataExtent) -> Result<NoPin, MetadataResolutionError> {
@@ -335,7 +341,7 @@ pub fn admit_notified_x86(
         },
     )
 }
-fn deliver_x86(
+pub fn deliver_x86(
     _: &carrick_el1::memory::reservations::X86Cpl0Zone,
     _: carrick_sched_core::Waker,
     effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
