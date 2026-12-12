@@ -734,19 +734,14 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 );
             }
             Cpl0ForwardDecision::Immediate(disposition) => {
-                match lower_forwarded_outcome(disposition) {
+                match settle_cpl0_forward_action(lower_forwarded_outcome(disposition), &self.stats)?
+                {
                     ForwardAction::Complete(value) => {
                         lane.seat_mut().complete_forward(task, token, value)?
                     }
-                    // The ring retires every CPL0 thread, its leader too
-                    // (#3958): a host thread retirement is a typed, counted
-                    // invariant refusal, never the run's exit.
                     ForwardAction::RetireThread(_) => {
-                        self.stats.record_authority_refusal(
-                            ForwardAuthorityRefusal::HostThreadRetirement,
-                        )?;
                         return Err(TrapError::Hypervisor(
-                            ForwardAuthorityRefusal::HostThreadRetirement.to_string(),
+                            "a settled forward kept a thread retirement".into(),
                         ));
                     }
                     ForwardAction::EndProcess(GuestTerminal::Exited(status)) => {
@@ -1600,6 +1595,23 @@ impl TaskBindingResolver<Cpl0TaskBinding> for Cpl0TaskBindingDirectory {
     }
 }
 
+/// Settle a lowered CPL0 forward before the carrier acts on it. The ring
+/// retires every CPL0 thread, its leader too (#3958): a host thread
+/// retirement is a typed, counted invariant refusal that returns before
+/// any run-exit publication, never the run's exit with the thread's code.
+fn settle_cpl0_forward_action(
+    action: ForwardAction,
+    stats: &ForwardStats,
+) -> Result<ForwardAction, TrapError> {
+    if let ForwardAction::RetireThread(_) = action {
+        stats.record_authority_refusal(ForwardAuthorityRefusal::HostThreadRetirement)?;
+        return Err(TrapError::Hypervisor(
+            ForwardAuthorityRefusal::HostThreadRetirement.to_string(),
+        ));
+    }
+    Ok(action)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1753,6 +1765,44 @@ mod tests {
             census,
             "a malformed record cannot increment the run census"
         );
+    }
+
+    /// #3958 negative witness: a forward lowered to a host thread
+    /// retirement is refused, typed and counted once, and yields nothing
+    /// the carrier could publish as the run's exit; a process end beside it
+    /// passes through unchanged and uncounted.
+    #[test]
+    fn cpl0_forward_refuses_a_host_thread_retirement_before_any_run_exit() {
+        use crate::vcpu_loop::executor::carrier::forward::GuestExitStatus;
+        let stats = ForwardStats::default();
+        let refused = settle_cpl0_forward_action(
+            ForwardAction::RetireThread(GuestExitStatus::from_linux_code(5)),
+            &stats,
+        );
+        let Err(TrapError::Hypervisor(message)) = refused else {
+            panic!("a host thread retirement must be refused: {refused:?}");
+        };
+        assert_eq!(
+            message,
+            ForwardAuthorityRefusal::HostThreadRetirement.to_string()
+        );
+        let census = stats.snapshot().unwrap();
+        assert_eq!(census.1, [("invariant_host_thread_retirement", 1)].into());
+        assert_eq!(
+            stats.authority_refusals().unwrap(),
+            vec![ForwardAuthorityRefusal::HostThreadRetirement]
+        );
+
+        let ended = settle_cpl0_forward_action(
+            ForwardAction::EndProcess(GuestTerminal::Exited(GuestExitStatus::from_linux_code(7))),
+            &stats,
+        )
+        .expect("a process end is the carrier's to publish");
+        assert!(matches!(
+            ended,
+            ForwardAction::EndProcess(GuestTerminal::Exited(status)) if status.code() == 7
+        ));
+        assert_eq!(stats.snapshot().unwrap(), census, "only the refusal counts");
     }
 
     fn make_x86_state(context: &KernelContext) -> MigratableTaskState {
