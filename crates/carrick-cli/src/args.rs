@@ -1119,6 +1119,11 @@ pub(crate) enum DebugCommand {
         /// The guest's root: an extracted, immutable rootfs directory.
         #[arg(long)]
         rootfs: PathBuf,
+        /// A writable host directory layered over `--rootfs` (the layout a
+        /// cached image runs on: immutable lower, host upper). Without it
+        /// the upper is in memory.
+        #[arg(long)]
+        upper: Option<PathBuf>,
         /// The linked production EL1 ELF (default `CARRICK_A64_ELF`).
         #[arg(long)]
         el1_elf: Option<PathBuf>,
