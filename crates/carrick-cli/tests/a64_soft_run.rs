@@ -448,6 +448,80 @@ fn soft_run_exit_group_ends_a_running_worker() {
     );
 }
 
+/// One #3988 terminal-owner fixture (`a64_terminal_owner.h`) through
+/// `carrick debug soft-run`: the run's status is exactly the closing
+/// owner's, with no stdout, and it ended on its own (no stall).
+fn assert_terminal_owner(
+    source: &str,
+    name: &str,
+    expected: i32,
+    claim: &str,
+) -> serde_json::Value {
+    let rootfs = fixture_rootfs(source, name);
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), &format!("/{name}"), THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, out.as_slice(), stall.as_deref()),
+        (Some(expected), &b""[..], None),
+        "{claim} (a64_terminal_owner.h names the 91..98 failure exits): {record}; stderr: {stderr}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft threads did not run in the shared executor pool: {record}"
+    );
+    record
+}
+
+/// #3988 (a): a thread blocked in a pipe read into an untouched mmap page
+/// while its sibling calls `kill(getpid(), SIGKILL)`: the run dies by
+/// signal 9 (shell status 137), never a member's fabricated exit 0.
+#[test]
+fn soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9() {
+    assert_terminal_owner(
+        "a64_terminal_owner_sigkill.c",
+        "terminal_sigkill",
+        128 + 9,
+        "SIGKILL beside a blocked soft A64 reader did not end the run by signal 9",
+    );
+}
+
+/// #3988 (b): the same blocked reader while its sibling calls
+/// `exit_group(42)`: the run's status is the caller's 42.
+#[test]
+fn soft_run_terminal_owner_exit_group_beside_a_blocked_reader_is_its_code() {
+    assert_terminal_owner(
+        "a64_terminal_owner_exit_group.c",
+        "terminal_exit_group",
+        42,
+        "exit_group(42) beside a blocked soft A64 reader did not end the run with 42",
+    );
+}
+
+/// #3988 (c): the last live member (root left by raw `exit(5)`) calls
+/// `exit_group(77)`: the run's status is 77, not root's 5 and not 0.
+#[test]
+fn soft_run_terminal_owner_last_member_exit_group_is_its_nonzero_code() {
+    assert_terminal_owner(
+        "a64_terminal_owner_last_member.c",
+        "terminal_last_member",
+        77,
+        "the last soft A64 member's exit_group(77) did not end the run with 77",
+    );
+}
+
+/// #3988 (d): the closing owner runs from the zone while its only sibling
+/// is parked in a futex wait, so no host task of the process is loaded when
+/// the owner crosses its root exit: the run's status is the owner's 61.
+#[test]
+fn soft_run_terminal_owner_exit_group_beside_a_parked_sibling_is_its_code() {
+    assert_terminal_owner(
+        "a64_terminal_owner_idle_owner.c",
+        "terminal_idle_owner",
+        61,
+        "exit_group(61) beside a futex-parked soft A64 root did not end the run with 61",
+    );
+}
+
 /// #3901 Runtime P0-1: zero-sleep three-thread protocol (`root` -> `worker1` ->
 /// `worker2`) where each writer forces a host crossing (`mmap`+`munmap`) while
 /// its peer is parked in blocking ring `read(pipe)`, writes the pipe, and exits
