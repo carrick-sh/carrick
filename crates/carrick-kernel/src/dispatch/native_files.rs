@@ -4725,7 +4725,7 @@ mod tests {
         let rc = held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]);
         assert_eq!(
             rc,
-            -i64::from(carrick_abi::LINUX_EROFS.get()),
+            -i64::from(crate::linux_abi::LINUX_EROFS.get()),
             "x86={x86}: fchmod of a held lower file whose name now names another file"
         );
         assert_eq!(
@@ -4739,7 +4739,7 @@ mod tests {
                 [fd as u64, 0, 0, 2, 0, 0],
                 &[(1, b"user.fdmeta\0"), (2, b"v1")],
             ),
-            -i64::from(carrick_abi::LINUX_EROFS.get()),
+            -i64::from(crate::linux_abi::LINUX_EROFS.get()),
             "x86={x86}: fsetxattr of a held lower file whose name now names another file"
         );
         let mut query = b"/usr/lib/held".to_vec();
@@ -4757,7 +4757,7 @@ mod tests {
         );
         assert_eq!(
             rc,
-            -i64::from(carrick_abi::LINUX_ENODATA.get()),
+            -i64::from(crate::linux_abi::LINUX_ENODATA.get()),
             "x86={x86}: fsetxattr of the held fd set the replacement's attribute"
         );
         assert_eq!(
