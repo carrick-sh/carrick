@@ -559,7 +559,10 @@ impl<'a> FsView<'a> {
         //    A name that no longer leads to the held file is a counted,
         //    named refusal (`HeldLowerRefusal`), never a write elsewhere.
         use super::state::HeldLowerRefusal;
-        let refuse = |reason| self.fs.held_lower_refusals.refuse(reason, &path);
+        let refuse = |reason| {
+            self.fs.held_lower_refusals.record(reason, &path);
+            LINUX_EROFS
+        };
         self.fs
             .rootfs_vfs
             .copy_up_for_metadata(&path)
