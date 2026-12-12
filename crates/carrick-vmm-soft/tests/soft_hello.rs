@@ -662,7 +662,13 @@ fn production_ring_forked_child_writes_and_is_reaped() {
 /// on this fixture: 2.83 million blocks with the per-page admission, and
 /// between 5 and 6 million when every word is decided from the grant, boot
 /// root and extent spans (origin/main 9f376ca86).
-const FORK_ROUNDS_BLOCK_BUDGET: u64 = 3_200_000;
+///
+/// #3894: the fork walk, its publish verification and its stores touch a
+/// resident table page's words inline (`LiveDescriptorWords::
+/// resident_table_page`), with no out-of-line call per word or per empty
+/// entry: between 1.65 and 1.75 million blocks (2.83 million on origin/main
+/// a42db3786, where each word's call and return left translated code).
+const FORK_ROUNDS_BLOCK_BUDGET: u64 = 1_850_000;
 
 /// The cost contract for a fork's page-table work on the soft x86 carrier,
 /// through the production CPL0 image: a run past the budget stops as
