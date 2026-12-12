@@ -509,6 +509,10 @@ pub enum TrapError {
     #[error("native root exited: {status:?}")]
     NativeRootExit {
         status: carrick_sched_core::process::TerminationStatus,
+        /// The crossing's authenticated execution: the exact exiting thread
+        /// and MM. A stop with no host task loaded has no other way to name
+        /// the owner the terminal is owed to.
+        binding: carrick_core_abi::ExecutionBinding,
     },
 
     #[error("vCPU execution admission refused: host file-table access is active")]

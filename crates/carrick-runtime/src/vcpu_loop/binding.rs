@@ -5424,7 +5424,7 @@ where
         // welded loop's `continue`.
         let frame = match next {
             Ok(Some(frame)) => frame,
-            Err(TrapError::NativeRootExit { status }) => {
+            Err(TrapError::NativeRootExit { status, .. }) => {
                 return Ok(self.enter_native_root_exit(engine, status)?);
             }
             Ok(None) => {

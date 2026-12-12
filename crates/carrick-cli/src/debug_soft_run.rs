@@ -73,6 +73,10 @@ struct SoftRunSummary {
     ipc_custody_resumes: u64,
     /// `IPC_HANDBACK_NR` traps settled through the shared `drive_ipc_route` path.
     ipc_handbacks: u64,
+    /// Which owner's status became the run's terminal (#3988): `own_exit`,
+    /// `signal_death`, `loaded_root_exit` or `idle_root_exit`; absent when
+    /// the carrier failed.
+    terminal_owner: Option<&'static str>,
     /// The root vCPU's soft-CPU work across the whole run; absent when the
     /// carrier failed.
     soft_cpu: Option<SoftCpuWork>,
@@ -245,6 +249,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         executor_entries: 0,
         ipc_custody_resumes: 0,
         ipc_handbacks: 0,
+        terminal_owner: None,
         soft_cpu: None,
     };
     let status = match run_root(&config, options.stall_report) {
@@ -277,6 +282,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             summary.executor_entries = metrics.executor_entries;
             summary.ipc_custody_resumes = metrics.ipc_custody_resumes;
             summary.ipc_handbacks = metrics.ipc_handbacks;
+            summary.terminal_owner = run.terminal_owner.map(|owner| owner.name());
             summary.soft_cpu = Some(SoftCpuWork::from_vcpu(
                 run.engine.vcpu().run_work(),
                 run.engine.vcpu().memory_exit_census(),
