@@ -3249,7 +3249,7 @@ mod forward_execution_tests {
     fn refused_initial_stdio_admission_can_retry_without_stale_root_identity() {
         let (_authority, mut custody, initial, _) = ForwardVenueFixture::unbound_initial(false);
         let execution = Arc::clone(&custody.0.files.execution);
-        let held = execution.read();
+        let held = execution.gate.read();
         assert!(
             custody.bind_initial_task_identity(initial).is_err(),
             "stopped stdio custody must refuse while a reader holds it"
@@ -8836,6 +8836,11 @@ struct RetainedFileRegion {
 }
 
 /// One carrier's file-table exclusion and its writer-release publication.
+///
+/// ```compile_fail,E0624
+/// use carrick_x86_cpl0_host::cpl0_boot::FileExecution;
+/// let _ = FileExecution::new();
+/// ```
 pub struct FileExecution {
     gate: RwLock<()>,
     revision: AtomicU64,
