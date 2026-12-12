@@ -10554,3 +10554,131 @@ fn mounted_static_x86_root_select_host_descriptors_match_native() {
         "the root's select over host descriptors differed from the native oracle"
     );
 }
+
+fn assert_l3c_ipc_handback(flags: &[&str], label: &str, syscall: &str) {
+    assert!(!skip_without_kvm(), "L3c needs the requested CPL0 carrier");
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join(label);
+    compile_assembly_with_flags("x86_ipc_handback.S", &elf, flags);
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(5))
+        .output()
+        .expect("run the Linux/amd64 IPC oracle");
+    assert_eq!(
+        (native.status.code(), native.stdout.as_slice()),
+        (Some(42), &b"IPC\n"[..]),
+        "{label}: native Linux must deliver the expected byte and event"
+    );
+
+    let census_dir = dir.path().join("census");
+    let (guest, capture) = run_mounted_binary_within_on_cpus(
+        &elf,
+        label,
+        true,
+        &empty_image_archive(),
+        Some(&census_dir),
+        Duration::from_secs(if using_soft_vcpu() { 30 } else { 5 }),
+        &[],
+        Some(1),
+    );
+    let stdout = String::from_utf8_lossy(&guest.stdout);
+    let stderr = String::from_utf8_lossy(&guest.stderr);
+    assert_eq!(
+        guest.status.code(),
+        native.status.code(),
+        "{label}: guest IPC result (91..97 identify setup, wait, or data failures); stdout: {stdout}; stderr: {stderr}; capture: {capture:?}"
+    );
+    let envelope = guest
+        .stdout
+        .strip_prefix(native.stdout.as_slice())
+        .unwrap_or_else(|| {
+            panic!("{label}: guest did not match the native marker before its run report: {stdout}")
+        });
+    let report: serde_json::Value = serde_json::from_slice(envelope).expect("run report");
+    let witness = &report["report"]["execution_witness"];
+    assert_eq!(witness["backend"], expected_backend_label(), "{label}");
+    let row = census_row(&census_dir, syscall);
+    assert_eq!(
+        row["el1_forwarded"], 0,
+        "{label}: the IPC wait must not complete via host syscall forwarding: {row}"
+    );
+    assert!(
+        witness["ipc_handbacks"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{label}: expected a host IPC handback in the carrier counter, got {}",
+        witness["ipc_handbacks"]
+    );
+}
+
+#[test]
+#[ignore = "red until #1059 (L3c)"]
+fn mounted_static_x86_l3c_pipe_read_takes_host_ipc_handback() {
+    assert_l3c_ipc_handback(&[], "l3c-pipe", "read");
+}
+
+#[test]
+#[ignore = "red until #1059 (L3c)"]
+fn mounted_static_x86_l3c_epoll_pwait_takes_host_ipc_handback() {
+    assert_l3c_ipc_handback(&["-DEPOLL"], "l3c-epoll", "epoll_pwait");
+}
+
+#[test]
+#[ignore = "red until #925 (L3b)"]
+fn mounted_static_x86_l3b_idle_kick_settles_switched_record_before_next_load() {
+    assert!(!using_soft_vcpu(), "L3b needs the KVM idle kick boundary");
+    assert!(!skip_without_kvm(), "L3b needs a usable KVM device");
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("l3b-idle-kick");
+    compile_assembly("x86_idle_kick.S", &elf);
+    let ready = |stdout: &[u8]| stdout.starts_with(b"C\n");
+    let give_up = Duration::from_secs(10);
+    let (native_stdout, native_status, native_stderr) =
+        run_writing_stdin_after_lines(clean_std_command(&elf), ready, give_up, false);
+    assert_eq!(
+        (native_status.code(), native_stdout.as_slice()),
+        (Some(42), &b"C\nR\n"[..]),
+        "native root must consume the wake byte and reap the child killed by SIGKILL: {}",
+        String::from_utf8_lossy(&native_stderr)
+    );
+
+    let (mut command, scope) = mounted_run_command(
+        &elf,
+        "l3b-idle-kick",
+        true,
+        &empty_image_archive(),
+        None,
+        &[],
+        dir.path(),
+    );
+    command.env("CARRICK_EXPOSED_CPUS", "2");
+    let (stdout, status, stderr) = run_writing_stdin_after_lines(command, ready, give_up, false);
+    assert_eq!(
+        status.code(),
+        native_status.code(),
+        "root must resume after the idle kick ({scope}); stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+    let envelope = stdout
+        .strip_prefix(native_stdout.as_slice())
+        .expect("guest must publish the same wake and reap markers as Linux before its run report");
+    let report: serde_json::Value = serde_json::from_slice(envelope).expect("run report");
+    let witness = &report["report"]["execution_witness"];
+    assert_eq!(witness["backend"], "kvm-x86-cpl0");
+    let retained = witness["idle_kicks_with_switched_record"].as_u64();
+    assert!(
+        retained.is_some_and(|count| count > 0),
+        "KVM must observe an idle kick while a switched record is retained: {witness}"
+    );
+    assert_eq!(
+        witness["idle_kicks_settled_before_load"].as_u64(),
+        retained,
+        "each retained idle kick must settle the slot before the next load: {witness}"
+    );
+    assert_eq!(
+        witness["idle_owed_kicks_delivered"].as_u64(),
+        retained,
+        "each retained idle kick must be delivered at its owed boundary: {witness}"
+    );
+}
