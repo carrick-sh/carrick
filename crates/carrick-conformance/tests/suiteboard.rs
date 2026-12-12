@@ -1720,3 +1720,419 @@ carrick_flags = ["--fs", "host"]
         }
     }
 }
+
+fn split_truncated_bytes_marker(s: &str) -> Option<(&str, usize)> {
+    let without_suffix = s.strip_suffix(" bytes truncated)")?;
+    let (prefix, count_str) = without_suffix.rsplit_once("... (+")?;
+    let cut = count_str.parse::<usize>().ok()?;
+    Some((prefix, cut))
+}
+
+#[test]
+fn suiteboard_bounds_2mib_single_line_diagnostics_transcript_and_merged_jsonl() {
+    use carrick_conformance::diagnostics::{
+        MAX_DIAGNOSTIC_STRING_BYTES, MAX_TRANSCRIPT_TAIL_BYTES,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    let shard_dir = dir.path().join("shard-out");
+    let transcripts_dir = shard_dir.join("transcripts");
+    fs::create_dir_all(&shard_dir).unwrap();
+    let shard1 = shard_dir.join("shard-1.jsonl");
+    let merged = dir.path().join("merged.jsonl");
+    let failures_md = dir.path().join("failures.md");
+
+    let (lane, platform, extra_flags): (&str, &str, Vec<String>) =
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => ("soft-x86", "linux/amd64", Vec::new()),
+            ("linux", "aarch64") => {
+                let fake_elf = dir.path().join("carrick-el1");
+                fs::write(&fake_elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+                let root_dir = dir.path().join("rootfs");
+                fs::create_dir(&root_dir).unwrap();
+                let digest = "0".repeat(64);
+                let image = format!("localhost:5005/fixture@sha256:{digest}");
+                let rootfs_map = dir.path().join("rootfs-map.json");
+                fs::write(
+                    &rootfs_map,
+                    serde_json::to_vec(&serde_json::json!({
+                        &image: {
+                            "root": root_dir,
+                            "image_digest": format!("sha256:{digest}"),
+                            "env": [],
+                            "entrypoint": [],
+                            "cmd": [],
+                            "workdir": "/"
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                (
+                    "soft-a64",
+                    "linux/arm64",
+                    vec![
+                        "--el1-elf".to_string(),
+                        fake_elf.to_string_lossy().into_owned(),
+                        "--soft-rootfs-map".to_string(),
+                        rootfs_map.to_string_lossy().into_owned(),
+                    ],
+                )
+            }
+            _ => return,
+        };
+
+    // Fake carrick fixture streaming 2 MiB single-line guest output with
+    // multi-byte UTF-8 emojis straddling the MAX_DIAGNOSTIC_STRING_BYTES cut:
+    // - fixture-long-error: 2 MiB RuntimeError line on stdout -> first_error_line
+    // - fixture-long-fatal: 2 MiB carrick fatal message on stderr -> fatal.message, fatal.line, first_error_line
+    // - fixture-long-domain-fatal: 2 MiB carrick fatal domain on stderr -> fatal.domain, fatal.line, first_error_line
+    let fake_bin = dir.path().join("fake-carrick-2mib");
+    let script = r#"#!/bin/sh
+set -eu
+case "$*" in
+  *fixture-long-error*)
+    python3 -c 'import sys; sys.stdout.write("RuntimeError: " + ("a" * 979) + ("\U0001f980" * 10) + ("x" * (2 * 1024 * 1024)) + "\n")'
+    exit 1
+    ;;
+  *fixture-long-fatal*)
+    python3 -c 'import sys; sys.stderr.write("carrick fatal [hvpatch::mm]: " + ("b" * 964) + ("\U0001f980" * 10) + ("y" * (2 * 1024 * 1024)) + "\n")'
+    kill -ABRT $$
+    ;;
+  *fixture-long-domain-fatal*)
+    python3 -c 'import sys; sys.stderr.write("carrick fatal [" + ("d" * 977) + ("\U0001f980" * 10) + ("z" * (2 * 1024 * 1024)) + "]: short fatal msg\n")'
+    kill -ABRT $$
+    ;;
+esac
+exit 2
+"#;
+    fs::write(&fake_bin, script).unwrap();
+    let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_bin, perms).unwrap();
+
+    let digest = "0".repeat(64);
+    let image = format!("localhost:5005/fixture@sha256:{digest}");
+    let manifest = dir.path().join("suites.toml");
+    let cache = dir.path().join("oracle.jsonl");
+    let mut specs = String::new();
+    let mut rows = String::new();
+    for name in [
+        "fixture-long-error",
+        "fixture-long-fatal",
+        "fixture-long-domain-fatal",
+    ] {
+        specs.push_str(&format!(
+            r#"
+[[suite]]
+name = "{name}"
+ecosystem = "node"
+image = "{image}"
+cmd = ["{name}"]
+verdict = "tap"
+tier = "full"
+weight = "light"
+timeout_s = 30
+carrick_flags = ["--fs", "host"]
+"#
+        ));
+        let key = format!(
+            r#"{{"docker_platform":"{platform}","image":"{image}","cmd":["{name}"],"docker_flags":[],"entrypoint":null,"bind_mounts":[],"env":[],"workdir":null,"verdict":"tap","parser_profile":"suiteboard-v1","timeout_s":30}}"#
+        );
+        rows.push_str(
+            &serde_json::json!({
+                "name": name,
+                "key": key,
+                "elapsed_ms": 200,
+                "served_ordinals": [],
+                "result": {
+                    "result": "success",
+                    "totals": {"n": 1, "passed": 1, "failed": 0, "broken": 0, "skipped": 0},
+                    "ids": {"tap:1:passes#1": "ok"}
+                }
+            })
+            .to_string(),
+        );
+        rows.push('\n');
+    }
+    fs::write(&manifest, specs).unwrap();
+    fs::write(&cache, rows).unwrap();
+
+    let shard_out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args([
+            "--lane",
+            lane,
+            "--local-timeout-scale",
+            "2.0",
+            "--tier",
+            "full",
+            "--runs",
+            "1",
+            "--shard",
+            "1/1",
+            "--workers",
+            "1",
+            "--no-image-refresh",
+            "--require-cached-oracle",
+        ])
+        .args(&extra_flags)
+        .arg("--carrick-bin")
+        .arg(&fake_bin)
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--oracle-cache")
+        .arg(&cache)
+        .arg("--jsonl")
+        .arg(&shard1)
+        .arg("--transcript-dir")
+        .arg(&transcripts_dir)
+        .output()
+        .unwrap();
+    let shard_stderr = String::from_utf8_lossy(&shard_out.stderr);
+    assert_eq!(shard_out.status.code(), Some(1), "stderr: {shard_stderr}");
+
+    let merge_out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args(["--allow-partial-shards", "--merge-shards"])
+        .arg(&shard1)
+        .arg("--jsonl")
+        .arg(&merged)
+        .arg("--failures-md")
+        .arg(&failures_md)
+        .output()
+        .unwrap();
+    let merge_stderr = String::from_utf8_lossy(&merge_out.stderr);
+    assert_eq!(merge_out.status.code(), Some(1), "stderr: {merge_stderr}");
+
+    // Strict serialized bounds:
+    // - Each RowDiagnostics JSON object holds at most 4 bounded strings
+    //   (first_error_line, fatal.domain, fatal.message, fatal.line) plus fixed metadata.
+    // - Each merged.jsonl line is bounded well below 16 KiB (vs 2-6 MiB unbounded).
+    // - Each transcript artifact on disk holds at most two 64 KiB stream tails
+    //   plus the 4 bounded diagnostic strings and JSON framing.
+    let max_diag_json_bytes = 4 * MAX_DIAGNOSTIC_STRING_BYTES + 1024;
+    let max_merged_line_bytes = 4 * MAX_DIAGNOSTIC_STRING_BYTES + 4096;
+    let max_transcript_file_bytes =
+        2 * MAX_TRANSCRIPT_TAIL_BYTES + 4 * MAX_DIAGNOSTIC_STRING_BYTES + 8192;
+
+    let merged_text = fs::read_to_string(&merged).unwrap();
+    let raw_lines: Vec<&str> = merged_text.lines().collect();
+    assert_eq!(raw_lines.len(), 3);
+
+    let mut rows_by_name = std::collections::BTreeMap::new();
+    for raw_line in raw_lines {
+        let parsed: Value = serde_json::from_str(raw_line).unwrap();
+        let name = parsed["name"].as_str().unwrap().to_string();
+        assert!(
+            raw_line.len() <= max_merged_line_bytes,
+            "merged.jsonl entry for {name} exceeded bound: {} > {max_merged_line_bytes}",
+            raw_line.len()
+        );
+        let diag_json = serde_json::to_vec(&parsed["diagnostics"]).unwrap();
+        assert!(
+            diag_json.len() <= max_diag_json_bytes,
+            "RowDiagnostics JSON for {name} exceeded bound: {} > {max_diag_json_bytes}",
+            diag_json.len()
+        );
+        rows_by_name.insert(name, parsed);
+    }
+
+    // 1. fixture-long-error: 2 MiB RuntimeError line on stdout.
+    let expected_err_line_bytes = "RuntimeError: ".len() + 979 + 40 + 2 * 1024 * 1024;
+    let err_row = &rows_by_name["fixture-long-error"];
+    let err_first = err_row["diagnostics"]["first_error_line"]
+        .as_str()
+        .expect("first_error_line");
+    assert!(
+        err_first.len() <= MAX_DIAGNOSTIC_STRING_BYTES,
+        "first_error_line exceeded bound: {} > {MAX_DIAGNOSTIC_STRING_BYTES}",
+        err_first.len()
+    );
+    assert!(err_first.starts_with("RuntimeError: "));
+    let (err_prefix, err_cut) = split_truncated_bytes_marker(err_first)
+        .unwrap_or_else(|| panic!("missing cut-byte marker in first_error_line: {err_first:?}"));
+    assert_eq!(
+        err_prefix.len() + err_cut,
+        expected_err_line_bytes,
+        "cut-byte marker must account for exact omitted bytes in first_error_line"
+    );
+
+    let err_transcript_bytes =
+        fs::read(transcripts_dir.join("fixture-long-error.json")).expect("err transcript");
+    assert!(
+        err_transcript_bytes.len() <= max_transcript_file_bytes,
+        "fixture-long-error transcript exceeded bound: {} > {max_transcript_file_bytes}",
+        err_transcript_bytes.len()
+    );
+    let err_art: Value = serde_json::from_slice(&err_transcript_bytes).unwrap();
+    assert_eq!(err_art["first_error_line"], err_first);
+    assert_eq!(err_art["stdout"]["truncated"], true);
+    assert!(err_art["stdout"]["tail"].as_str().unwrap().len() <= MAX_TRANSCRIPT_TAIL_BYTES);
+
+    // 2. fixture-long-fatal: 2 MiB fatal message on stderr.
+    let expected_fatal_msg_bytes = 964 + 40 + 2 * 1024 * 1024;
+    let expected_fatal_line_bytes =
+        "carrick fatal [hvpatch::mm]: ".len() + expected_fatal_msg_bytes;
+    let fatal_row = &rows_by_name["fixture-long-fatal"];
+    assert_eq!(fatal_row["diagnostics"]["fatal"]["domain"], "hvpatch::mm");
+    for (field, expected_bytes) in [
+        ("message", expected_fatal_msg_bytes),
+        ("line", expected_fatal_line_bytes),
+    ] {
+        let val = fatal_row["diagnostics"]["fatal"][field]
+            .as_str()
+            .expect(field);
+        assert!(
+            val.len() <= MAX_DIAGNOSTIC_STRING_BYTES,
+            "fatal.{field} exceeded bound: {} > {MAX_DIAGNOSTIC_STRING_BYTES}",
+            val.len()
+        );
+        let (prefix, cut) = split_truncated_bytes_marker(val)
+            .unwrap_or_else(|| panic!("missing cut-byte marker in fatal.{field}: {val:?}"));
+        assert_eq!(
+            prefix.len() + cut,
+            expected_bytes,
+            "cut-byte marker must account for exact omitted bytes in fatal.{field}"
+        );
+    }
+    let fatal_first = fatal_row["diagnostics"]["first_error_line"]
+        .as_str()
+        .expect("fatal first_error_line");
+    assert!(fatal_first.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+    let (fatal_first_prefix, fatal_first_cut) = split_truncated_bytes_marker(fatal_first)
+        .unwrap_or_else(|| {
+            panic!("missing cut-byte marker in fatal first_error_line: {fatal_first:?}")
+        });
+    assert_eq!(
+        fatal_first_prefix.len() + fatal_first_cut,
+        expected_fatal_line_bytes
+    );
+
+    let fatal_transcript_bytes =
+        fs::read(transcripts_dir.join("fixture-long-fatal.json")).expect("fatal transcript");
+    assert!(
+        fatal_transcript_bytes.len() <= max_transcript_file_bytes,
+        "fixture-long-fatal transcript exceeded bound: {} > {max_transcript_file_bytes}",
+        fatal_transcript_bytes.len()
+    );
+    let fatal_art: Value = serde_json::from_slice(&fatal_transcript_bytes).unwrap();
+    assert_eq!(
+        fatal_art["fatal"]["message"],
+        fatal_row["diagnostics"]["fatal"]["message"]
+    );
+    assert_eq!(
+        fatal_art["fatal"]["line"],
+        fatal_row["diagnostics"]["fatal"]["line"]
+    );
+    assert_eq!(fatal_art["first_error_line"], fatal_first);
+    assert_eq!(fatal_art["stderr"]["truncated"], true);
+    assert!(fatal_art["stderr"]["tail"].as_str().unwrap().len() <= MAX_TRANSCRIPT_TAIL_BYTES);
+
+    // 3. fixture-long-domain-fatal: 2 MiB fatal domain on stderr.
+    let expected_domain_bytes = 977 + 40 + 2 * 1024 * 1024;
+    let expected_domain_line_bytes =
+        "carrick fatal [".len() + expected_domain_bytes + "]: short fatal msg".len();
+    let domain_row = &rows_by_name["fixture-long-domain-fatal"];
+    let domain_val = domain_row["diagnostics"]["fatal"]["domain"]
+        .as_str()
+        .expect("fatal.domain");
+    assert!(
+        domain_val.len() <= MAX_DIAGNOSTIC_STRING_BYTES,
+        "fatal.domain exceeded bound: {} > {MAX_DIAGNOSTIC_STRING_BYTES}",
+        domain_val.len()
+    );
+    let (domain_prefix, domain_cut) = split_truncated_bytes_marker(domain_val)
+        .unwrap_or_else(|| panic!("missing cut-byte marker in fatal.domain: {domain_val:?}"));
+    assert_eq!(
+        domain_prefix.len() + domain_cut,
+        expected_domain_bytes,
+        "cut-byte marker must account for exact omitted bytes in fatal.domain"
+    );
+    assert_eq!(
+        domain_row["diagnostics"]["fatal"]["message"],
+        "short fatal msg"
+    );
+    let domain_line = domain_row["diagnostics"]["fatal"]["line"]
+        .as_str()
+        .expect("fatal.line");
+    assert!(domain_line.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+    let (domain_line_prefix, domain_line_cut) = split_truncated_bytes_marker(domain_line)
+        .unwrap_or_else(|| panic!("missing cut-byte marker in fatal.line: {domain_line:?}"));
+    assert_eq!(
+        domain_line_prefix.len() + domain_line_cut,
+        expected_domain_line_bytes
+    );
+
+    let domain_transcript_bytes = fs::read(transcripts_dir.join("fixture-long-domain-fatal.json"))
+        .expect("domain transcript");
+    assert!(
+        domain_transcript_bytes.len() <= max_transcript_file_bytes,
+        "fixture-long-domain-fatal transcript exceeded bound: {} > {max_transcript_file_bytes}",
+        domain_transcript_bytes.len()
+    );
+
+    let md = fs::read_to_string(&failures_md).expect("failures.md written");
+    assert!(md.contains("fixture-long-error"), "{md}");
+    assert!(md.contains("fixture-long-fatal"), "{md}");
+    assert!(md.contains("fixture-long-domain-fatal"), "{md}");
+    assert!(
+        md.len() <= 8192,
+        "failures.md unexpectedly large: {} bytes",
+        md.len()
+    );
+
+    // Verdict invariance on 2 MiB truncated rows: plain non-sharded run
+    // produces the exact same CLI exit code and per-row verdict fields.
+    let plain_jsonl = dir.path().join("plain-2mib.jsonl");
+    let plain_out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args([
+            "--lane",
+            lane,
+            "--local-timeout-scale",
+            "2.0",
+            "--tier",
+            "full",
+            "--runs",
+            "1",
+            "--workers",
+            "1",
+            "--no-image-refresh",
+            "--require-cached-oracle",
+        ])
+        .args(&extra_flags)
+        .arg("--carrick-bin")
+        .arg(&fake_bin)
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--oracle-cache")
+        .arg(&cache)
+        .arg("--jsonl")
+        .arg(&plain_jsonl)
+        .output()
+        .unwrap();
+    assert_eq!(plain_out.status.code(), shard_out.status.code());
+    for line in fs::read_to_string(&plain_jsonl).unwrap().lines() {
+        let plain: Value = serde_json::from_str(line).unwrap();
+        let name = plain["name"].as_str().unwrap();
+        let with_diag = &rows_by_name[name];
+        for field in [
+            "name",
+            "verdict",
+            "gating",
+            "carrick",
+            "docker",
+            "pairs",
+            "new_diffs",
+            "known_diffs",
+        ] {
+            assert_eq!(
+                plain[field], with_diag[field],
+                "field `{field}` changed for 2 MiB row {name} when diagnostics were enabled"
+            );
+        }
+    }
+}
