@@ -2000,7 +2000,7 @@ where
         .without_auxv_hwcap(LinuxAarch64Hwcap::all() - GUEST_CPU_PROFILE.hwcap())
         .with_main_file_path(config.executable_path)
         .with_linux_initial_stack_execfn_page_size(
-            &argv,
+            argv.iter(),
             &config.envp,
             config.executable_path.as_bytes(),
             GUEST_PAGE_BYTES,
