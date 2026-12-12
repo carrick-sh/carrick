@@ -7,6 +7,7 @@
 //! forwarded `HVC #2` syscall through production `SyscallDispatcher` and
 //! `carrick-personality-linux` without fixture syscall replies.
 
+use std::borrow::Cow;
 use std::mem::offset_of;
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -152,6 +153,14 @@ impl<'a> SoftSingleProcessConfig<'a> {
             workdir: None,
             el1_elf_override: None,
             max_syscalls: 4096,
+        }
+    }
+
+    fn stack_argv(&self) -> Cow<'_, [Vec<u8>]> {
+        if self.argv.is_empty() {
+            Cow::Owned(vec![self.executable_path.as_bytes().to_vec()])
+        } else {
+            Cow::Borrowed(&self.argv)
         }
     }
 }
@@ -1910,6 +1919,13 @@ where
             .try_set_cwd(workdir)
             .map_err(|e| format!("set initial workdir {workdir:?}: errno {}", e.get()))?;
     }
+    let proc_argv = config
+        .stack_argv()
+        .iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    dispatcher.set_executable_identity(config.executable_path, proc_argv, config.envp.clone());
+
     boot_soft_root_with_dispatcher_and_lease(
         dispatcher,
         carrier_lease,
@@ -1925,7 +1941,9 @@ where
 
 /// Boot one soft A64 root onto an already-prepared `SyscallDispatcher`
 /// (`Runtime::prepare`'s OCI rootfs, bind mounts, credentials, seccomp,
-/// stdio sink, and container namespaces). Preserves
+/// stdio sink, container namespaces, and executable identity). The prepared
+/// dispatcher supplies cwd and filesystem state. The config describes the
+/// loaded image and stack. Preserves
 /// [`carrick_mem::memory::AddressSpaceError`] on ELF/interpreter load failure
 /// so `carrick run` classifies 126/127 identically to HVF and x86 CPL0
 /// (#3953 L8a).
@@ -1967,16 +1985,7 @@ where
     let topology = carrick_hal::carrier::carrier_topology(&crate::facade::SoftArmCarrier);
     let cpu_count = usize::from(topology.cpu_count().get().get());
 
-    let argv = if config.argv.is_empty() {
-        vec![config.executable_path.as_bytes().to_vec()]
-    } else {
-        config.argv.clone()
-    };
-    let proc_argv: Vec<String> = argv
-        .iter()
-        .map(|arg| String::from_utf8_lossy(arg).into_owned())
-        .collect();
-    dispatcher.set_executable_identity(config.executable_path, proc_argv, config.envp.clone());
+    let argv = config.stack_argv();
 
     let root_ctx = dispatcher
         .capture_one_task_context()
