@@ -240,6 +240,26 @@ fn a_wholly_admitted_page_is_resident_at_its_word_alias() {
     }
     // Resolving a page leaves it remembered for the per-word path.
     assert_eq!(remembered(&words), 0x120_2000 | AdmittedPage::VALID);
+
+    // A wholly licensed initial-extent page is resident at its extent
+    // alias, never the direct one.
+    let gpa = carrick_core_abi::X86_CPL0_INITIAL_EXTENT_GPA;
+    let va = carrick_core_abi::X86_CPL0_INITIAL_EXTENT_VA;
+    let extent = TableWordAdmission::new(
+        START..END,
+        Some([gpa + 0x1000..gpa + 0x3000, gpa + 0x5000..gpa + 0x6000]),
+    );
+    for (page, alias) in [(gpa + 0x2000, va + 0x2000), (gpa + 0x5000, va + 0x5000)] {
+        assert_eq!(extent.page_address(page), Some(alias), "{page:#x}");
+        assert_ne!(alias, DIRECT + page);
+        for index in [0u64, 1, 511] {
+            assert_eq!(extent.word_address(page + index * 8), Ok(alias + index * 8));
+        }
+        assert_eq!(
+            remembered(&extent),
+            page | AdmittedPage::VALID | AdmittedPage::EXTENT
+        );
+    }
 }
 
 /// #3894 negative: a page the window admits only in part (the grant starts
@@ -265,4 +285,21 @@ fn a_partly_admitted_or_foreign_page_is_not_resident() {
     }
     assert_eq!(words.word_address(0x120_0800), Ok(DIRECT + 0x120_0800));
     assert_eq!(words.word_address(0x120_37f8), Ok(DIRECT + 0x120_37f8));
+
+    // An initial-extent page licensed one word short at either end is not
+    // resident either, and its licensed words stay reachable one by one.
+    let gpa = carrick_core_abi::X86_CPL0_INITIAL_EXTENT_GPA;
+    let va = carrick_core_abi::X86_CPL0_INITIAL_EXTENT_VA;
+    let extent = TableWordAdmission::new(
+        START..END,
+        Some([gpa + 0x1008..gpa + 0x2000, gpa + 0x3000..gpa + 0x3ff8]),
+    );
+    assert_eq!(extent.word_address(0x120_1000), Ok(DIRECT + 0x120_1000));
+    let before = remembered(&extent);
+    for refused in [gpa + 0x1000, gpa + 0x3000, gpa + 0x2000] {
+        assert_eq!(extent.page_address(refused), None, "{refused:#x}");
+        assert_eq!(remembered(&extent), before, "{refused:#x}");
+    }
+    assert_eq!(extent.word_address(gpa + 0x1008), Ok(va + 0x1008));
+    assert_eq!(extent.word_address(gpa + 0x3ff0), Ok(va + 0x3ff0));
 }

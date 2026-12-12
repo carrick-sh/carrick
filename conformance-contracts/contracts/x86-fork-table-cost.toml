@@ -33,6 +33,6 @@ docker = []
 
 [bindings.unresolved]
 vm_free = "The block count is the soft carrier's own, on the production CPL0 image; the admission's own arithmetic is witnessed on the host in carrick-x86-carrier::table_admission::tests."
-embed_structural = "The budget is enforced by the soft carrier witness carrick-vmm-soft::soft_hello::production_ring_fork_rounds_fit_their_block_budget (host lane: `just test` / `just test-touched`): slot 0 retires at most 3,200,000 soft blocks after the initial-MM admission. WorkMetric has no soft-block unit yet, so the bound lives in the witness, not in structural_budgets."
+embed_structural = "The budget is enforced by the soft carrier witness carrick-vmm-soft::soft_hello::production_ring_fork_rounds_fit_their_block_budget (host lane: `just test` / `just test-touched`): slot 0 retires at most 1,850,000 soft blocks after the initial-MM admission. WorkMetric has no soft-block unit yet, so the bound lives in the witness, not in structural_budgets."
 signed = "The macOS HVF AArch64 lane reaches its tables through the EL1 descriptor words, which have no per-word span admission; this window is x86 CPL0 mechanics (the direct and initial-extent aliases)."
 docker = "Docker forks natively; the oracle is the soft/KVM cost ratio measured on #3644, not a per-run verdict."
