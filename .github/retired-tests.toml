@@ -899,3 +899,9 @@ test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_
 reason = "#3919 (PR #3925): the macOS-only `include_str!` source-text check over `task_only.rs` was replaced by a behavioural witness in `carrick-aarch64` driving production `attach_task_only_engine` and `detach_task_only_engine` through the same recording carrier so it runs on Linux CI as well."
 replaced_by = "carrick_aarch64::task_only::tests::task_only_attach_and_detach_transfer_the_live_runtime_projection"
 pr = 3925
+
+[[retired]]
+test = "carrick_runtime::vcpu_loop::executor::carrier::forward::tests::neutral_scheduler_yield_returns_zero_on_every_authority"
+reason = "#3951 (#3948 L1, design v2 §A.2): sched_yield is wire-in-ring on both ISAs and no host crossing allowlist admits it, so a forward that dispatched it on the host is now a typed, counted invariant refusal instead of a host thread yield returning 0; the replacement asserts the refusal on every authority and its counted family."
+replaced_by = "carrick_runtime::vcpu_loop::executor::carrier::forward::tests::neutral_scheduler_yield_is_a_typed_invariant_refusal_on_every_authority"
+pr = 3959
