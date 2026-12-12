@@ -110,8 +110,8 @@ mod walk_probe {
 #[path = "root_absent_source.rs"]
 mod absent_source;
 pub use absent_source::{
-    ABSENT_SOURCE_LIVE_MAPPING, ABSENT_SOURCE_ROOT, AbsentFileSourceRaced,
-    verify_absent_file_source,
+    ABSENT_SOURCE_LIVE_MAPPING, ABSENT_SOURCE_ROOT, AbsentFileSourceAnswer, AbsentFileSourceRaced,
+    answer_absent_file_source, verify_absent_file_source,
 };
 #[path = "root_notification.rs"]
 mod notification;

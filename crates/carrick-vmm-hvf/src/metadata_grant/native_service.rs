@@ -810,7 +810,7 @@ impl NativeService {
     /// A native child's file fault whose selected host source this carrier
     /// no longer retains. The MM's live reservation root decides, through the
     /// one shared decision every carrier asks
-    /// ([`carrick_core::mm::reservation::verify_absent_file_source`], #3912):
+    /// ([`carrick_core::mm::reservation::answer_absent_file_source`], #3912):
     /// - the node was unmapped or replaced: answer `Supplied` with an empty
     ///   reply, as for a peer-resident root transfer, so the ring reruns the
     ///   fault against live descriptors;
@@ -836,15 +836,10 @@ impl NativeService {
             >,
         ),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        use carrick_core::mm::reservation::verify_absent_file_source;
-        use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
-        use carrick_sched_core::refusal::{ContentionSource, Refusal};
+        use carrick_core::mm::reservation::{AbsentFileSourceAnswer, answer_absent_file_source};
         use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
         let custody = Arc::clone(&self.custody);
         let handle = self.request().identity.birth.mm;
-        if window.operation.mm.raw() != handle.mm().raw() {
-            return Err(stale());
-        }
         let region = retained_abi_region(&custody).ok_or_else(|| stale())?;
         let (_, zone) = stopped_records(
             region,
@@ -865,33 +860,20 @@ impl NativeService {
             waker: carrick_sched_core::Waker::Host,
             deliver: SpaceWakeDelivery::Function(deliver),
         };
-        let source = zone
-            .space_entry(core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?)
-            .ok_or_else(|| stale())?
-            .notifications(handle.incarnation())
-            .map_err(|_| stale())?;
-        // The shared verdict is already the contention vocabulary: a held
-        // root is `Contended` on `Reservations`, observed before one rerun.
-        let verdict = source.contend(|| {
-            // SAFETY: `bootstrap` aliases the retained carrier region's whole
-            // bootstrap metadata arena, mapped for this stopped service, and
-            // `resolver` pins this live carrier generation's dynamic extents.
-            unsafe { verify_absent_file_source(table, release, &resolver, bootstrap, window) }
-        });
-        match verdict {
-            Ok(_raced) => self.complete(true),
-            Err(Refusal::Contended(ticket)) => {
-                // SAFETY: stopped_records borrowed this zone from the retained
-                // custody that authenticated this service's exact carrier.
-                let authority = unsafe { PortalWaitAuthority::from_retained_zone(zone, handle) };
-                let wait = ticket.into_portal_wait(&authority).map_err(|_| stale())?;
-                self.complete_wait(wait)
-            }
-            Err(Refusal::Invariant(kind)) => Err(TrapError::Hypervisor(format!(
+        // SAFETY: `bootstrap` aliases the retained carrier region's whole
+        // bootstrap metadata arena, mapped for this stopped service;
+        // `resolver` pins this live carrier generation's dynamic extents; and
+        // `stopped_records` borrowed `zone` from the retained custody that
+        // authenticated this service's exact carrier and MM handle.
+        match unsafe {
+            answer_absent_file_source(table, release, handle, &resolver, bootstrap, window)
+        } {
+            Ok(AbsentFileSourceAnswer::Rerun(_raced)) => self.complete(true),
+            Ok(AbsentFileSourceAnswer::Wait(wait)) => self.complete_wait(wait),
+            Err(kind) => Err(TrapError::Hypervisor(format!(
                 "{} ({})",
                 kind.domain, kind.code
             ))),
-            Err(Refusal::Guest(never)) => match never {},
         }
     }
     /// Reserve delivery against cancellation before making the physical reply
