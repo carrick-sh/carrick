@@ -1649,4 +1649,74 @@ carrick_flags = ["--fs", "host"]
         !md.contains("fixture-match"),
         "Match row must not appear in failures.md: {md}"
     );
+
+    // Verdict invariance witness: running the exact same 4-row suite WITHOUT
+    // `--shard` / `--transcript-dir` / `--failures-md` must produce the same
+    // CLI exit code and identical per-row verdicts, gating flags, totals,
+    // pairs, and diffs — diagnostics never alter pass/fail verdicts.
+    let plain_jsonl = dir.path().join("plain.jsonl");
+    let plain_out = Command::new(env!("CARGO_BIN_EXE_carrick-conformance"))
+        .current_dir(&repo_root)
+        .args([
+            "--lane",
+            lane,
+            "--local-timeout-scale",
+            "2.0",
+            "--tier",
+            "full",
+            "--runs",
+            "1",
+            "--workers",
+            "1",
+            "--no-image-refresh",
+            "--require-cached-oracle",
+        ])
+        .args(&extra_flags)
+        .arg("--carrick-bin")
+        .arg(&fake_bin)
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--oracle-cache")
+        .arg(&cache)
+        .arg("--jsonl")
+        .arg(&plain_jsonl)
+        .output()
+        .unwrap();
+    let plain_stderr = String::from_utf8_lossy(&plain_out.stderr);
+    assert_eq!(
+        plain_out.status.code(),
+        shard_out.status.code(),
+        "CLI exit code must be identical with vs without transcripts/failures.md: plain={plain_stderr}"
+    );
+    assert!(
+        !dir.path().join("transcripts").exists(),
+        "non-sharded run without --transcript-dir must not write transcripts/"
+    );
+    let mut plain_rows: Vec<Value> = fs::read_to_string(&plain_jsonl)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    plain_rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let mut merged_rows = observations.clone();
+    merged_rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    assert_eq!(plain_rows.len(), merged_rows.len());
+    for (plain, with_diag) in plain_rows.iter().zip(merged_rows.iter()) {
+        for field in [
+            "name",
+            "verdict",
+            "gating",
+            "carrick",
+            "docker",
+            "pairs",
+            "new_diffs",
+            "known_diffs",
+        ] {
+            assert_eq!(
+                plain[field], with_diag[field],
+                "field `{field}` changed for row {} when diagnostics were enabled",
+                plain["name"]
+            );
+        }
+    }
 }
