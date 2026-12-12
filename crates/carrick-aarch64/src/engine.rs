@@ -5867,8 +5867,11 @@ impl<V: Aarch64Vmm> ThreadedEngine for Aarch64EngineCore<V> {
         &mut self,
         origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
     ) -> Result<(), TrapError> {
+        // The owed return is discharged only by a published cancel: a
+        // refused one (a mailbox in the wrong state) leaves it owed.
+        self.vcpu.get_mut().cancel_native_owner_wait(origin)?;
         self.pending_resume_pc = None;
-        self.vcpu.get_mut().cancel_native_owner_wait(origin)
+        Ok(())
     }
 
     fn complete_native_signal_return(
