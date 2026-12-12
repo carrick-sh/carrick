@@ -2,10 +2,11 @@
 //! Hardware fixtures and the initial production process use the same image;
 //! fixture observation ports remain separate from the production transport.
 
+use carrick_x86_cpl0_host::cpl0_boot::FileExecution;
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use kvm_bindings::{
@@ -246,7 +247,7 @@ pub(crate) fn run_member(
     slot: usize,
     vm: &VmFd,
     actual_run: Option<&carrick_x86_cpl0_host::guest_run_lane::GuestRunLane>,
-    execution: &RwLock<()>,
+    execution: &FileExecution,
 ) -> Result<VcpuExit, TrapError> {
     run_production_member(
         &mut KvmMember { cpu, vm },
@@ -268,7 +269,7 @@ pub(crate) struct ProductionRunContext {
         [carrick_x86_cpl0_host::guest_run_lane::GuestRunLane;
             carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
     >,
-    file_execution: Arc<RwLock<()>>,
+    file_execution: Arc<FileExecution>,
     slot: usize,
     pub(crate) maintenance_root: Option<RootGpa>,
     #[cfg(feature = "test-fixtures")]
@@ -2163,7 +2164,7 @@ impl Cpl0Carrier {
             table: &ShootdownTable,
             slot: usize,
             vm: &VmFd,
-            execution: &RwLock<()>,
+            execution: &FileExecution,
         ) -> Result<u64, TrapError> {
             let watchdog = Watchdog::start();
             for _ in 0..32 {
@@ -3451,7 +3452,7 @@ mod cpl0_layout_tests {
         let mut carrier = admission_fixture();
         let execution = Arc::clone(carrier.custody.file_execution());
         let poison = std::panic::catch_unwind(|| {
-            let _writer = execution.write().expect("exclusive admission");
+            let _writer = execution.fixture_try_write().expect("exclusive admission");
             panic!("injected host custody failure");
         });
         assert!(poison.is_err());
