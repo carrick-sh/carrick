@@ -2,7 +2,14 @@
 # The root registers a clear-tid word, clones a sibling, then calls exit(5).
 # The sibling can write "S\n" and call exit_group(7) only after the kernel
 # clears the root's word on retirement. No user-space store clears it.
-# Linux oracle: stdout "S\n", status 7. Exit 91: setup or futex failure.
+# Handshake: the sibling stores 1 to `ready` immediately before each
+# FUTEX_WAIT on the word; the leader sched_yields until it sees 1, then
+# nanosleeps 200 ms before its raw exit. The store proves only that the
+# sibling reached the syscall; the 200 ms is a margin for it to enrol in
+# the kernel wait, not a proof. If the sibling has not yet enrolled, the
+# word is already 0 (or FUTEX_WAIT returns EAGAIN) and it still proceeds.
+# Linux oracle: stdout "S\n", status 7. Exit 91: setup, sleep or futex
+# failure.
 .global _start
 .text
 _start:
@@ -21,6 +28,19 @@ _start:
     test %rax, %rax
     js fail
     jz sibling
+leader_wait:
+    cmpl $1, ready(%rip)       # the sibling stores 1 just before FUTEX_WAIT
+    je leader_sleep
+    mov $24, %rax              # sched_yield
+    syscall
+    jmp leader_wait
+leader_sleep:
+    lea margin(%rip), %rdi
+    xor %rsi, %rsi
+    mov $35, %rax              # nanosleep 200 ms: margin to enter the wait
+    syscall
+    test %rax, %rax
+    jnz fail
     mov $5, %rdi
     mov $60, %rax
     syscall
@@ -28,6 +48,7 @@ _start:
 sibling:
     cmpl $0, word(%rip)
     je joined
+    movl $1, ready(%rip)
     lea word(%rip), %rdi
     xor %rsi, %rsi
     mov $1, %rdx               # FUTEX_WAIT while word is 1
@@ -59,10 +80,13 @@ fail:
 .data
 .balign 8
 word: .long 1
+ready: .long 0
 .section .bss
 .balign 16
 sibling_stack: .skip 16384
 sibling_stack_end:
 .section .rodata
+.balign 8
+margin: .quad 0, 200000000
 ok: .ascii "S\n"
 .section .note.GNU-stack,"",@progbits
