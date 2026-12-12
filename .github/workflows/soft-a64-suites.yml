@@ -338,9 +338,16 @@ jobs:
             suites-prep/bin/carrick debug soft-census "$census_file" "${census_flags[@]}" \
               > "shard-out/soft-census-${SHARD}.json" 2> "shard-out/soft-census-${SHARD}.err" || census_status=$?
             cat "shard-out/soft-census-${SHARD}.json" "shard-out/soft-census-${SHARD}.err"
+            # The census gates only when slow_path_max_share is set. In
+            # report-only mode a census that cannot be ranked (rows killed at
+            # their deadline before any vCPU dropped leave an empty file) is a
+            # warning, never a shard failure.
             if [ "$census_status" -ne 0 ]; then
-              echo "shard ${SHARD}/${SHARD_COUNT}: slow-path census gate failed (exit $census_status)" >&2
-              exit "$census_status"
+              if [ -n "$SLOW_PATH_MAX_SHARE" ]; then
+                echo "shard ${SHARD}/${SHARD_COUNT}: slow-path census gate failed (exit $census_status)" >&2
+                exit "$census_status"
+              fi
+              echo "::warning title=soft-census shard ${SHARD}::report-only census not ranked (exit $census_status, $(wc -c < "$census_file" 2>/dev/null || echo 0) bytes of records)"
             fi
           fi
       - uses: actions/upload-artifact@v4
