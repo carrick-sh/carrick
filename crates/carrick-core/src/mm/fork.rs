@@ -875,10 +875,6 @@ pub fn census_table<
         let descriptor = cursor
             .load(table + index * 8)
             .map_err(|_| ForkError::Core)?;
-        // An empty word counts nothing (as `census_entry` answers for it).
-        if descriptor == 0 {
-            continue;
-        }
         census_entry::<B, P, W>(
             policy_provider,
             words,
