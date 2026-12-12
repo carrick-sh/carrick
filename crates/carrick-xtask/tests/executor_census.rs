@@ -577,7 +577,7 @@ fn ratchet_rejects_unadmitted_rises_policy_evasions_and_enforces_admissions() {
         "stderr: {err}"
     );
 
-    // Case 2: Valid fresh admission allows the rise.
+    // Case 2: Valid fresh admission (with ceiling headroom 3 for rise 1 -> 2) allows the rise.
     f.write(
         MOVES_REL,
         r#"{
@@ -586,7 +586,7 @@ fn ratchet_rejects_unadmitted_rises_policy_evasions_and_enforces_admissions() {
     {
       "family": "dispatch_outcome_match",
       "subject": "hvf",
-      "ceiling": 2,
+      "ceiling": 3,
       "reason": "temporary bridge during migration",
       "issue": 3948
     }
@@ -631,7 +631,7 @@ fn ratchet_rejects_unadmitted_rises_policy_evasions_and_enforces_admissions() {
     {
       "family": "dispatch_outcome_match",
       "subject": "hvf",
-      "ceiling": 2,
+      "ceiling": 3,
       "reason": "temporary bridge during migration",
       "issue": 3948
     },
@@ -661,7 +661,7 @@ fn ratchet_rejects_unadmitted_rises_policy_evasions_and_enforces_admissions() {
     {
       "family": "dispatch_outcome_match",
       "subject": "hvf",
-      "ceiling": 2,
+      "ceiling": 3,
       "reason": "temporary bridge during migration",
       "issue": 3948
     },
@@ -688,7 +688,7 @@ fn ratchet_rejects_unadmitted_rises_policy_evasions_and_enforces_admissions() {
     {
       "family": "dispatch_outcome_match",
       "subject": "hvf",
-      "ceiling": 2,
+      "ceiling": 3,
       "reason": "temporary bridge during migration",
       "issue": 3948
     }
