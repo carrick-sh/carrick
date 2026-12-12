@@ -929,6 +929,65 @@ mod tests {
         assert_eq!(switches(&legacy), (4, 0));
     }
 
+    fn host_mxcsr() -> u32 {
+        let mut csr = 0u32;
+        // SAFETY: STMXCSR stores four bytes to the local.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+        }
+        csr
+    }
+
+    /// The VEX leaf hands the host its own MXCSR back before it returns to
+    /// Rust (#3920): it loads the guest's (upward rounding here) for the
+    /// instruction and reloads the host's after it, and the guest's status
+    /// lands in the working image. The gateway also restores the host
+    /// MXCSR on its way out, so only the leaf itself can show this site.
+    #[test]
+    fn vex_leaf_returns_the_host_mxcsr() {
+        let instruction = Instruction::with3(
+            Code::VEX_Vaddss_xmm_xmm_xmmm32,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap();
+        let code = image(&instruction).unwrap();
+        let mut buffer = crate::cpu::JitCodeBuffer::new(code.len()).unwrap();
+        let addr = buffer.publish(&code).unwrap();
+        // SAFETY: `image` emits the Run ABI and `buffer` owns the code.
+        let leaf = unsafe { std::mem::transmute::<usize, LeafFn>(addr as usize) };
+        let mut run = Box::new(Run {
+            working: FxsaveArea([0; 512]),
+            host: FxsaveArea([0; 512]),
+            vectors: [[0; 32]; 16],
+            operand: [0; 32],
+            gpr: [0; 4],
+            flags: 0,
+            implicit_gprs: [0; 3],
+        });
+        let guest_up = 0x1f80u32 | (2 << 13);
+        run.working.0[MXCSR_OFFSET..MXCSR_OFFSET + 4].copy_from_slice(&guest_up.to_le_bytes());
+        run.vectors[1][..4].copy_from_slice(&1f32.to_bits().to_le_bytes());
+        run.vectors[2][..4].copy_from_slice(&2f32.powi(-30).to_bits().to_le_bytes());
+        let before = host_mxcsr();
+        // SAFETY: `run` is the leaf's private, aligned operand block.
+        unsafe { leaf(&mut *run) };
+        let after = host_mxcsr();
+        assert_eq!(
+            after & !0x3f,
+            before & !0x3f,
+            "the leaf returned to Rust on the guest's MXCSR: {before:#x} -> {after:#x}"
+        );
+        assert_eq!(&run.vectors[0][..4], &0x3f80_0001u32.to_le_bytes());
+        let status = u32::from_le_bytes(
+            run.working.0[MXCSR_OFFSET..MXCSR_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(status, guest_up | 0x20);
+    }
+
     #[test]
     fn native_leaf_returns_with_vzeroupper() {
         let instruction = Instruction::with3(
