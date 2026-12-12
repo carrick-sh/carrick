@@ -27,6 +27,7 @@ use carrick_hal::guest_arch_binding::{
     core_arch::{AddressContext, ExecutionGeneration as ArchExecutionGeneration, RootGpa},
 };
 use carrick_hal::threaded::{GuestCpuState, X86TaskCpuStateV1};
+use carrick_kernel::dispatch::core_publication::CoreReceipt;
 use carrick_kernel::dispatch::{PreparedDispatchMmExec, SyscallDispatcher};
 use carrick_kernel::kernel::exec::CommittedExecTransition;
 use carrick_kernel::kernel::exec_transaction::{
@@ -49,9 +50,11 @@ use crate::runtime::exec::X86RootExecLoad;
 #[cfg(feature = "carrier-pool-test-control")]
 const INJECT_FAILURE_PAST_NO_RETURN_ENV: &str = "CARRICK_TEST_ROOT_EXEC_FAIL_PAST_NO_RETURN";
 
-/// Why the Kernel's half of a settled root exec killed the process.
+/// Why the Kernel's half of a settled root exec killed the process, and the
+/// receipt of the core published for that death.
 pub(super) struct RootExecKilled {
     pub(super) cause: String,
+    pub(super) core: CoreReceipt,
 }
 
 /// Run the Kernel's half of the run root's settled exec on its loaded lane.
@@ -130,9 +133,13 @@ struct Cpl0RootExecVenue<'a, 's> {
 }
 
 impl Cpl0RootExecVenue<'_, '_> {
+    /// The venue kills the process without capturing or publishing a core:
+    /// the predecessor's image is gone and the successor never ran, and no
+    /// x86 CPL0 owner writes one. Its terminal carries no publication.
     fn killed(cause: impl Into<String>) -> ExecTerminal<RootExecKilled> {
         ExecTerminal::new(Ok(RootExecKilled {
             cause: cause.into(),
+            core: CoreReceipt::UNPUBLISHED,
         }))
     }
 }
