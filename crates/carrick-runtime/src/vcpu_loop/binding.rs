@@ -11094,8 +11094,30 @@ mod tests {
             !kernel.process_exiting(),
             "posting SIGKILL alone is not group exit"
         );
+        if native {
+            // A host-bridge signal still pending at the cancel: the shared
+            // `transfer_native_fatal` must hand it to native ingress before
+            // the engine cancel, so native custody owns it (#3918).
+            assert!(
+                carrick_el1_abi::signal_ingress_host()
+                    .expect("native owner publishes the EL1 region")
+                    .take()
+                    .is_none(),
+                "the ingress queue starts empty"
+            );
+            kernel
+                .dispatcher
+                .host_signal
+                .publish_process_signal(carrick_abi::LINUX_SIGUSR1);
+        }
         job.poll_with_engine(&mut engine, &mut control).unwrap();
         if native {
+            let event = carrick_el1_abi::signal_ingress_host()
+                .unwrap()
+                .take()
+                .expect("a NativeFatal owner cancel must publish pending host ingress");
+            assert_eq!(event.signal().number(), carrick_abi::LINUX_SIGUSR1);
+            assert_eq!(event.scope(), carrick_el1_abi::ExternalSignalScope::Process);
             assert_eq!(engine.native_owner_cancellations, 1);
             assert!(
                 carrick_el1_abi::Lifecycle::process_exit_custody(&*root.lifecycle_page())
