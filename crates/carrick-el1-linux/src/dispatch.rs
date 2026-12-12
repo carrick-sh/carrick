@@ -5377,6 +5377,39 @@ fn unpin_native_in_ring(
     })
 }
 
+/// Pin `fd` for an in-ring operation. A pin that landed on a record a
+/// concurrent close freed and reused (`PinRaced`) holds that reuse: it is
+/// released like any pin, and the slot is probed once more. The race is
+/// already over when the pin reports it (the close and the reuse both
+/// committed), so the rerun sees the fd as it is now, as a Linux `fget`
+/// racing `close` does. Never an errno, and never a leaked hold (#3931).
+#[inline(never)]
+fn pin_native_in_ring<Z: carrick_el1_abi::EntryContext>(
+    region: &carrick_el1_abi::ipc::IpcRegion<'_>,
+    table: carrick_el1_abi::ipc::fd::TableId,
+    fd: carrick_el1_abi::ipc::fd::Fd,
+    zone: Option<(&carrick_sched_core::ZoneTables<Z>, SlotId)>,
+    task: &CurrentTask,
+) -> Result<
+    (
+        carrick_el1_abi::ipc::fd::OfdPin,
+        carrick_el1_abi::ipc::fd::Description,
+    ),
+    FamilyCompletion,
+> {
+    use carrick_el1_abi::ipc::fd::{Error, OfdPin};
+    loop {
+        match region.fd(NativeFdWait).pin(table, fd) {
+            Err(Error::PinRaced(raced)) => {
+                let release =
+                    unpin_native_in_ring(region, OfdPin::from_raw(raced)).map_err(map_fd_error)?;
+                ipc::settle_native_release(region, release, zone, task).map_err(map_ipc_error)?;
+            }
+            pinned => return pinned.map_err(map_fd_error),
+        }
+    }
+}
+
 #[inline(never)]
 fn close_native_in_ring(
     region: &carrick_el1_abi::ipc::IpcRegion<'_>,
@@ -5413,9 +5446,9 @@ fn serve_ring_epoll_ctl<Z: carrick_el1_abi::EntryContext>(
     };
 
     let authority = region.fd(NativeFdWait);
-    let (epin, edesc) = match authority.pin(table, call.old) {
+    let (epin, edesc) = match pin_native_in_ring(region, table, call.old, zone, task) {
         Ok(pair) => pair,
-        Err(error) => return map_fd_error(error),
+        Err(completion) => return completion,
     };
     let result = (|| {
         let epoll = match IpcBacking::decode(edesc.backing) {
@@ -5435,9 +5468,10 @@ fn serve_ring_epoll_ctl<Z: carrick_el1_abi::EntryContext>(
         if call.member_fd == call.old {
             return FamilyCompletion::Complete(carrick_syscall_abi::LINUX_EINVAL.guest_retval());
         }
-        let (pin, description) = match authority.pin(table, call.member_fd) {
+        let (pin, description) = match pin_native_in_ring(region, table, call.member_fd, zone, task)
+        {
             Ok(pair) => pair,
-            Err(error) => return map_fd_error(error),
+            Err(completion) => return completion,
         };
         let result = (|| {
             let backing = IpcBacking::decode(description.backing);
@@ -6355,7 +6389,7 @@ impl<
         use carrick_el1_abi::ipc::fd::Error;
 
         let authority = venue.region.fd(NativeFdWait);
-        let (pin, _) = authority.pin(table, request.old).map_err(map_fd_error)?;
+        let (pin, _) = pin_native_in_ring(&venue.region, table, request.old, zone, task)?;
         let reservation =
             match run_with_table_growth(&venue.region, table, |auth| match request.target {
                 NativeDupTarget::Lowest(min) => auth.reserve_min(table, min),
@@ -6545,9 +6579,9 @@ impl<
         {
             return FamilyCompletion::Complete(LINUX_EINVAL.guest_retval());
         }
-        let (pin, description) = match authority.pin(table, fd) {
+        let (pin, description) = match pin_native_in_ring(&venue.region, table, fd, zone, task) {
             Ok(value) => value,
-            Err(error) => return map_fd_error(error),
+            Err(completion) => return completion,
         };
         let mut output = None;
         let result = (|| {
