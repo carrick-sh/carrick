@@ -190,6 +190,12 @@ pub struct Census {
     /// `AnonymousLeave` name (nonzero only; absent in older files).
     #[serde(default)]
     pub anonymous_leaves: std::collections::BTreeMap<String, u64>,
+    /// Lifecycle calls (raw `exit`, `clone`, ...) the ring declined to serve,
+    /// by `LifecycleDecline` name (nonzero only; absent in older files). A
+    /// decline that fails the run, such as a ring-owned leader's
+    /// `ExitPending` (#3981), is visible here.
+    #[serde(default)]
+    pub lifecycle_declines: std::collections::BTreeMap<String, u64>,
     /// The carrier's fork stock refusals (#3012). Absent where the carrier
     /// has no host fork stock (the soft CPU) and in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -518,6 +524,15 @@ fn snapshot_counters(
                 .filter_map(|why| {
                     let count = c.ipc_leaves[why as usize].load(Ordering::Relaxed);
                     (count != 0).then(|| (why.name().to_owned(), count))
+                })
+                .collect()
+        }),
+        lifecycle_declines: counters.map_or_else(Default::default, |c| {
+            carrick_el1_abi::LifecycleDecline::ALL
+                .into_iter()
+                .filter_map(|why| {
+                    let count = c.lifecycle_declines[why as usize].load(Ordering::Relaxed);
+                    (count != 0).then(|| (format!("{why:?}"), count))
                 })
                 .collect()
         }),

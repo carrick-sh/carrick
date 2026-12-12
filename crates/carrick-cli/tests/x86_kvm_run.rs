@@ -1371,6 +1371,59 @@ fn mounted_static_x86_fork_child_leader_raw_exit_reports_last_thread_code() {
     compare_mounted_binary_with_native(&elf, b"F\n", 7, fixture);
 }
 
+/// #3958 / #3981 diagnostic witness: a ring-owned leader that raw-exits with
+/// a blocked, thread-directed SIGUSR1 still pending is declined in ring
+/// (`ExitPending`): the ring cannot yet retarget or discard that signal, and
+/// a ring-owned leader has no host thread to take the exit instead. Linux
+/// discards the exiting thread's private signal (native: `S\n`, status 7).
+/// Until #3981 lands, Carrick's divergence must be visible, never silent:
+/// the run fails without the sibling's output, and the census counts the
+/// decline exactly once.
+#[test]
+fn mounted_static_x86_root_raw_exit_with_pending_signal_is_a_counted_visible_decline() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_root_raw_exit_pending_signal.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    let native = Command::from_std(clean_std_command(&elf))
+        .timeout(Duration::from_secs(5))
+        .output()
+        .expect("run native x86 Linux oracle");
+    assert_eq!(native.stdout, b"S\n");
+    assert_eq!(native.status.code(), Some(7));
+
+    let census = dir.path().join("census");
+    let (run, _) = run_mounted_binary_in_archive_with_census(
+        &elf,
+        fixture,
+        false,
+        &empty_image_archive(),
+        Some(&census),
+    );
+    assert!(
+        run.stdout.is_empty() && run.status.code() != Some(7),
+        "#3981 is open: the decline must fail the run visibly; status {:?}, stdout {:?}, stderr {}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let files: Vec<_> = std::fs::read_dir(&census)
+        .expect("a failed run still writes its census")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let census: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(
+        census["lifecycle_declines"]["ExitPending"], 1,
+        "{}",
+        census["lifecycle_declines"]
+    );
+}
+
 /// With #2142 serving the x86 run root's execve, mounted static self-exec
 /// replaces the image and matches the native Linux oracle (`"E\n"`, exit 7).
 /// Function name retained until `.github/retired-tests.toml` retires the old name.
