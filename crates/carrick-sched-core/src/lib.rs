@@ -106,6 +106,7 @@ pub use idle::{IdleLeave, IdlePass, IdleStop, IdleVenue, idle_pass};
 pub mod object_wait;
 pub mod occupancy;
 pub mod refusal;
+pub mod seat;
 pub mod spaces;
 mod x86_context;
 pub use aarch64_context::{AARCH64_ROOT_ADDRESS_MASK, Aarch64EntryContext, Aarch64ParkedContext};
