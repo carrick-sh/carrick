@@ -19,6 +19,7 @@ pub mod commit_trailers;
 mod compiler_cache;
 pub mod copyout_debt;
 pub mod debt_moves;
+pub mod executor_census;
 pub mod fixtures;
 pub mod guest_copy_debt;
 pub mod guest_image;

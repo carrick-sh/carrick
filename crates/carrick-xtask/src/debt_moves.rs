@@ -58,6 +58,30 @@ pub struct NeutralDebtAdmission {
     pub issue: u32,
 }
 
+/// An owner-approved rise of one executor-census structural counter or policy
+/// exemption (`executor_census`, #3950 / #3948). Uses the same admission rules
+/// as [`NeutralDebtAdmission`]: valid only in the change that adds it (spent
+/// once inherited from the base), requires a non-empty reason and a retiring
+/// issue, and fails if stale.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorCensusAdmission {
+    /// A structural family (`dispatch_outcome_match`, `isa_exit_service_impl`,
+    /// `service_loop_entry`, `carrier_bypass_entry`) or a policy-exemption
+    /// family (`shared_lowering_file`, `non_executor_crate`,
+    /// `probe_binary_file`).
+    pub family: String,
+    /// The backend name for count families, or the exact path/crate for
+    /// policy-exemption families.
+    pub subject: String,
+    /// The highest count this admission allows (1 for policy-exemption items).
+    pub ceiling: u64,
+    /// Why the shared executor cannot take this code yet.
+    pub reason: String,
+    /// The issue that retires the admitted debt.
+    pub issue: u32,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DebtMoves {
@@ -70,6 +94,8 @@ pub struct DebtMoves {
     pub terminal_custody: Vec<DebtMove>,
     #[serde(default)]
     pub neutral_debt_admissions: Vec<NeutralDebtAdmission>,
+    #[serde(default)]
+    pub executor_census_admissions: Vec<ExecutorCensusAdmission>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
