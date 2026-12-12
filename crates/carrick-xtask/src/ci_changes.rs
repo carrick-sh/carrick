@@ -42,7 +42,7 @@ pub struct CiChangesArgs {
     #[arg(long, env = "GITHUB_STEP_SUMMARY")]
     pub step_summary: Option<PathBuf>,
 
-    /// Optional JSON file path to write the classification (`{heavy, macos, el1_native, workflows, hardware}`)
+    /// Optional JSON file path to write the classification (`{heavy, macos, el1_native, x86_kvm, workflows, hardware}`)
     /// so `kernel-runtime.yml` can upload `ci-class-<sha>.json` as positive fast-path evidence.
     #[arg(long, env = "CI_CLASS_JSON")]
     pub json_out: Option<PathBuf>,
@@ -55,6 +55,8 @@ pub struct CiChangesOutputs {
     #[serde(default)]
     pub el1_native: bool,
     #[serde(default)]
+    pub x86_kvm: bool,
+    #[serde(default)]
     pub workflows: bool,
     pub hardware: bool,
     #[serde(default)]
@@ -64,10 +66,11 @@ pub struct CiChangesOutputs {
 impl CiChangesOutputs {
     pub fn format_github_output(&self) -> String {
         format!(
-            "heavy={}\nmacos={}\nel1_native={}\nworkflows={}\nhardware={}\nlower_layer={}\n",
+            "heavy={}\nmacos={}\nel1_native={}\nx86_kvm={}\nworkflows={}\nhardware={}\nlower_layer={}\n",
             self.heavy,
             self.macos,
             self.el1_native,
+            self.x86_kvm,
             self.workflows,
             self.hardware,
             self.lower_layer
@@ -588,98 +591,281 @@ pub fn classify_path(path: &str, referenced_docs: &ReferencedDocs) -> PathClass 
 
 pub const EL1_NATIVE_ROOT_PACKAGE: &str = "carrick-el1-linux";
 
-/// Workspace member directory map and transitive dependency closure of
-/// `carrick-el1-linux` (across normal, dev, and build dependencies).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct El1NativeClosure {
-    /// Repo-relative member directory (e.g. `"crates/carrick-cli"`) -> package name.
-    pub member_dirs: BTreeMap<String, String>,
-    /// Workspace packages reachable from `carrick-el1-linux`, plus `carrick-xtask`.
-    pub closure_packages: BTreeSet<String>,
+/// Which path-filtered gated CI lane a [`LaneClosure`] describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatedLane {
+    /// Linux arm64 native-process suite (`el1-native-tests`).
+    El1Native,
+    /// Hosted Linux x86_64 KVM lane (`x86-kvm-tests`, `just test-kvm`).
+    X86Kvm,
 }
 
-impl El1NativeClosure {
+/// Data-driven specification for computing a gated CI lane's workspace closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneClosureSpec {
+    /// Required root package; discovery returns `None` (fail closed) if absent.
+    pub required_root: &'static str,
+    /// Additional root packages built or tested directly by the lane.
+    pub extra_roots: &'static [&'static str],
+    /// Optional `[package.metadata.carrick.test-lanes]` lane name whose declaring packages are roots.
+    pub test_lane: Option<&'static str>,
+    /// Non-closure fixture paths explicitly compiled by the lane.
+    pub extra_paths: &'static [&'static str],
+    /// Active platform feature on crates that declare it (excludes optional deps of other platforms).
+    pub platform_feature: Option<&'static str>,
+    /// Target `cfg(...)` substrings excluded on this lane's host.
+    pub excluded_target_tokens: &'static [&'static str],
+    /// Follow dev-dependencies transitively past root packages (legacy `El1Native` behavior).
+    pub transitive_dev_deps: bool,
+}
+
+impl GatedLane {
+    pub const fn spec(self) -> LaneClosureSpec {
+        match self {
+            Self::El1Native => LaneClosureSpec {
+                required_root: EL1_NATIVE_ROOT_PACKAGE,
+                extra_roots: &[EL1_NATIVE_ROOT_PACKAGE],
+                test_lane: None,
+                extra_paths: &[],
+                platform_feature: None,
+                excluded_target_tokens: &[],
+                transitive_dev_deps: true,
+            },
+            Self::X86Kvm => LaneClosureSpec {
+                required_root: "carrick-vmm-kvm",
+                // `carrick-x86-cpl0` is compiled by `carrick-vmm-kvm/cpl0_build.rs`;
+                // the other three are tested directly by `just test-kvm`.
+                extra_roots: &[
+                    "carrick-vmm-kvm",
+                    "carrick-x86-cpl0",
+                    "carrick-x86-cpl0-host",
+                    "carrick-vmm-soft",
+                ],
+                test_lane: Some("kvm"),
+                // `just test-kvm` builds this musl fixture inside `carrick-vmm-bhyve`.
+                extra_paths: &["crates/carrick-vmm-bhyve/fixtures/hello-x86_64"],
+                platform_feature: Some("platform-linux"),
+                excluded_target_tokens: &["macos", "freebsd", "netbsd", "aarch64"],
+                transitive_dev_deps: false,
+            },
+        }
+    }
+}
+
+fn load_workspace_metadata(repo_root: &Path) -> Option<serde_json::Value> {
+    if !repo_root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let output = crate::command::locked_cargo()
+        .current_dir(repo_root)
+        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+fn extract_workspace_members(
+    repo_root: &Path,
+    metadata: &serde_json::Value,
+) -> Option<(BTreeMap<String, String>, BTreeSet<String>)> {
+    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let packages = metadata.get("packages")?.as_array()?;
+    let mut member_dirs = BTreeMap::new();
+    let mut pkg_names = BTreeSet::new();
+
+    for pkg in packages {
+        let name = pkg.get("name")?.as_str()?;
+        let manifest_path = Path::new(pkg.get("manifest_path")?.as_str()?);
+        let manifest_dir = manifest_path.parent()?;
+        let rel_dir = manifest_dir
+            .strip_prefix(&canonical_root)
+            .or_else(|_| manifest_dir.strip_prefix(repo_root))
+            .ok()?;
+        let rel_str = rel_dir
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_str.is_empty() {
+            return None;
+        }
+        member_dirs.insert(rel_str, name.to_owned());
+        pkg_names.insert(name.to_owned());
+    }
+    Some((member_dirs, pkg_names))
+}
+
+fn package_declares_lane(pkg: &serde_json::Value, lane_name: &str) -> bool {
+    let Some(lanes) = pkg
+        .get("metadata")
+        .and_then(|m| m.get("carrick"))
+        .and_then(|c| c.get("test-lanes"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    lanes.values().any(|entry| {
+        entry.as_str() == Some(lane_name)
+            || entry.get("lane").and_then(serde_json::Value::as_str) == Some(lane_name)
+    })
+}
+
+fn optional_dep_enabled(
+    pkg: &serde_json::Value,
+    dep: &serde_json::Value,
+    platform_feature: &str,
+) -> bool {
+    let Some(features) = pkg.get("features").and_then(serde_json::Value::as_object) else {
+        return true;
+    };
+    if !features.contains_key(platform_feature) {
+        return true;
+    }
+    let Some(dep_key) = dep
+        .get("rename")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| dep.get("name").and_then(serde_json::Value::as_str))
+    else {
+        return true;
+    };
+    let dep_prefixed = format!("dep:{dep_key}");
+    let slash_prefixed = format!("{dep_key}/");
+    for feat in [platform_feature, "syscall-shim"] {
+        let Some(entries) = features.get(feat).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for item in entries.iter().filter_map(serde_json::Value::as_str) {
+            if item == dep_key || item == dep_prefixed || item.starts_with(&slash_prefixed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Workspace member directory map and transitive dependency closure of one
+/// path-filtered gated CI lane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneClosure {
+    /// Repo-relative member directory (e.g. `"crates/carrick-cli"`) -> package name.
+    pub member_dirs: BTreeMap<String, String>,
+    /// Workspace packages reachable from the lane's roots, plus `carrick-xtask`.
+    pub closure_packages: BTreeSet<String>,
+    /// Additional repo-relative paths outside `closure_packages` built by the lane.
+    pub extra_paths: &'static [&'static str],
+}
+
+pub type El1NativeClosure = LaneClosure;
+
+impl LaneClosure {
     /// Resolve `carrick-el1-linux`'s workspace dependency closure via offline
     /// `cargo metadata`. Returns `None` if `Cargo.toml` is absent or metadata
     /// fails, causing `path_affects_el1_native` to fail closed.
     pub fn discover(repo_root: &Path) -> Option<Self> {
-        if !repo_root.join("Cargo.toml").is_file() {
-            return None;
-        }
-        let output = crate::command::locked_cargo()
-            .current_dir(repo_root)
-            .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-        Self::from_cargo_metadata(repo_root, &metadata)
+        Self::discover_lane(repo_root, GatedLane::El1Native)
+    }
+
+    pub fn discover_lane(repo_root: &Path, lane: GatedLane) -> Option<Self> {
+        let metadata = load_workspace_metadata(repo_root)?;
+        Self::from_cargo_metadata_for(repo_root, &metadata, lane.spec())
     }
 
     pub fn from_cargo_metadata(repo_root: &Path, metadata: &serde_json::Value) -> Option<Self> {
-        let canonical_root =
-            fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        Self::from_cargo_metadata_for(repo_root, metadata, GatedLane::El1Native.spec())
+    }
+
+    pub fn from_cargo_metadata_for(
+        repo_root: &Path,
+        metadata: &serde_json::Value,
+        spec: LaneClosureSpec,
+    ) -> Option<Self> {
+        let (member_dirs, pkg_names) = extract_workspace_members(repo_root, metadata)?;
         let packages = metadata.get("packages")?.as_array()?;
-        let mut member_dirs = BTreeMap::new();
-        let mut pkg_names = BTreeSet::new();
 
-        for pkg in packages {
-            let name = pkg.get("name")?.as_str()?;
-            let manifest_path = Path::new(pkg.get("manifest_path")?.as_str()?);
-            let manifest_dir = manifest_path.parent()?;
-            let rel_dir = manifest_dir
-                .strip_prefix(&canonical_root)
-                .or_else(|_| manifest_dir.strip_prefix(repo_root))
-                .ok()?;
-            let rel_str = rel_dir
-                .components()
-                .filter_map(|c| match c {
-                    std::path::Component::Normal(s) => s.to_str(),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            if rel_str.is_empty() {
-                return None;
-            }
-            member_dirs.insert(rel_str, name.to_owned());
-            pkg_names.insert(name.to_owned());
-        }
-
-        if !pkg_names.contains(EL1_NATIVE_ROOT_PACKAGE) {
+        if !pkg_names.contains(spec.required_root) {
             return None;
         }
 
-        let mut deps_by_pkg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut roots: BTreeSet<String> = spec
+            .extra_roots
+            .iter()
+            .filter(|name| pkg_names.contains(**name))
+            .map(|name| (*name).to_owned())
+            .collect();
+        let mut normal_deps_by_pkg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut dev_deps_by_pkg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for pkg in packages {
             let Some(name) = pkg.get("name").and_then(serde_json::Value::as_str) else {
                 continue;
             };
-            let entry = deps_by_pkg.entry(name.to_owned()).or_default();
+            if let Some(lane_name) = spec.test_lane
+                && package_declares_lane(pkg, lane_name)
+            {
+                roots.insert(name.to_owned());
+            }
+            let normal_entry = normal_deps_by_pkg.entry(name.to_owned()).or_default();
+            let dev_entry = dev_deps_by_pkg.entry(name.to_owned()).or_default();
             if let Some(deps) = pkg
                 .get("dependencies")
                 .and_then(serde_json::Value::as_array)
             {
                 for dep in deps {
-                    if let Some(dep_name) = dep.get("name").and_then(serde_json::Value::as_str)
-                        && pkg_names.contains(dep_name)
+                    let Some(dep_name) = dep.get("name").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    if !pkg_names.contains(dep_name) {
+                        continue;
+                    }
+                    if !spec.excluded_target_tokens.is_empty()
+                        && dep
+                            .get("target")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|t| {
+                                spec.excluded_target_tokens
+                                    .iter()
+                                    .any(|tok| t.contains(tok))
+                            })
                     {
-                        entry.insert(dep_name.to_owned());
+                        continue;
+                    }
+                    if let Some(platform_feature) = spec.platform_feature
+                        && dep.get("optional").and_then(serde_json::Value::as_bool) == Some(true)
+                        && !optional_dep_enabled(pkg, dep, platform_feature)
+                    {
+                        continue;
+                    }
+                    if dep.get("kind").and_then(serde_json::Value::as_str) == Some("dev") {
+                        dev_entry.insert(dep_name.to_owned());
+                    } else {
+                        normal_entry.insert(dep_name.to_owned());
                     }
                 }
             }
         }
 
         let mut closure_packages = BTreeSet::new();
-        let mut stack = vec![EL1_NATIVE_ROOT_PACKAGE.to_owned()];
+        let mut stack: Vec<String> = roots.iter().cloned().collect();
         while let Some(pkg) = stack.pop() {
             if !closure_packages.insert(pkg.clone()) {
                 continue;
             }
-            if let Some(deps) = deps_by_pkg.get(&pkg) {
+            if let Some(deps) = normal_deps_by_pkg.get(&pkg) {
+                for dep in deps {
+                    if !closure_packages.contains(dep) {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+            if (spec.transitive_dev_deps || roots.contains(&pkg))
+                && let Some(deps) = dev_deps_by_pkg.get(&pkg)
+            {
                 for dep in deps {
                     if !closure_packages.contains(dep) {
                         stack.push(dep.clone());
@@ -687,8 +873,7 @@ impl El1NativeClosure {
                 }
             }
         }
-        // carrick-xtask drives `test-isolated`, `accept --profile el1-native`,
-        // `ci-changes`, and `ci-receipt`.
+        // carrick-xtask drives test selection, worktree admission, ci-changes, and ci-receipt.
         if pkg_names.contains("carrick-xtask") {
             closure_packages.insert("carrick-xtask".to_owned());
         }
@@ -696,14 +881,15 @@ impl El1NativeClosure {
         Some(Self {
             member_dirs,
             closure_packages,
+            extra_paths: spec.extra_paths,
         })
     }
 }
 
-pub fn path_affects_el1_native(
+pub fn path_affects_lane(
     path: &str,
     referenced_docs: &ReferencedDocs,
-    closure: Option<&El1NativeClosure>,
+    closure: Option<&LaneClosure>,
 ) -> bool {
     if classify_path(path, referenced_docs) == PathClass::Prose {
         return false;
@@ -715,8 +901,8 @@ pub fn path_affects_el1_native(
     let Some(closure) = closure else {
         return true;
     };
-    // Standalone workspaces excluded from root `[workspace]` that are never
-    // compiled or executed by `carrick-el1-linux --lib`.
+    // Standalone workspaces excluded from root `[workspace]` that gated lanes
+    // never compile or execute.
     for excluded_ws in ["conformance-probes", "fuzz"] {
         if normalized == excluded_ws
             || normalized
@@ -724,6 +910,15 @@ pub fn path_affects_el1_native(
                 .is_some_and(|rest| rest.starts_with('/'))
         {
             return false;
+        }
+    }
+    for extra in closure.extra_paths {
+        if normalized == *extra
+            || normalized
+                .strip_prefix(extra)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return true;
         }
     }
     if let Some((_, pkg_name)) = closure
@@ -740,8 +935,17 @@ pub fn path_affects_el1_native(
         return closure.closure_packages.contains(pkg_name);
     }
     // Root Cargo.{toml,lock}, rust-toolchain.toml, .cargo/**, justfile,
-    // scripts/**, .github/**, referenced docs, and unknown paths fail closed.
+    // scripts/**, .github/**, conformance-contracts/**, referenced docs, and
+    // unknown paths fail closed.
     true
+}
+
+pub fn path_affects_el1_native(
+    path: &str,
+    referenced_docs: &ReferencedDocs,
+    closure: Option<&El1NativeClosure>,
+) -> bool {
+    path_affects_lane(path, referenced_docs, closure)
 }
 
 pub fn evaluate_changes(
@@ -769,6 +973,26 @@ pub fn evaluate_changes_with_closure(
     referenced_docs: &ReferencedDocs,
     el1_native_closure: Option<&El1NativeClosure>,
 ) -> CiChangesOutputs {
+    evaluate_changes_with_closures(
+        event_name,
+        pr_draft,
+        has_child_layer,
+        changed_paths,
+        referenced_docs,
+        el1_native_closure,
+        None,
+    )
+}
+
+pub fn evaluate_changes_with_closures(
+    event_name: &str,
+    pr_draft: bool,
+    has_child_layer: bool,
+    changed_paths: Option<&[String]>,
+    referenced_docs: &ReferencedDocs,
+    el1_native_closure: Option<&LaneClosure>,
+    x86_kvm_closure: Option<&LaneClosure>,
+) -> CiChangesOutputs {
     // Only pull_request events may use the docs-only fast path, crate-closure
     // skip, draft skip, or lower-layer skip. Merge groups, schedule,
     // workflow_dispatch, and push always run everything.
@@ -777,6 +1001,7 @@ pub fn evaluate_changes_with_closure(
             heavy: true,
             macos: true,
             el1_native: true,
+            x86_kvm: true,
             workflows: true,
             hardware: true,
             lower_layer: false,
@@ -788,6 +1013,7 @@ pub fn evaluate_changes_with_closure(
             heavy: true,
             macos: true,
             el1_native: true,
+            x86_kvm: true,
             workflows: true,
             hardware: true,
             lower_layer: false,
@@ -799,6 +1025,7 @@ pub fn evaluate_changes_with_closure(
             heavy: true,
             macos: true,
             el1_native: true,
+            x86_kvm: true,
             workflows: true,
             hardware: true,
             lower_layer: false,
@@ -807,6 +1034,7 @@ pub fn evaluate_changes_with_closure(
 
     let mut heavy = false;
     let mut el1_native = false;
+    let mut x86_kvm = false;
     let mut workflows = false;
 
     for path in paths {
@@ -815,12 +1043,16 @@ pub fn evaluate_changes_with_closure(
             PathClass::Workflow => {
                 heavy = true;
                 el1_native = true;
+                x86_kvm = true;
                 workflows = true;
             }
             PathClass::Full => {
                 heavy = true;
-                if path_affects_el1_native(path, referenced_docs, el1_native_closure) {
+                if path_affects_lane(path, referenced_docs, el1_native_closure) {
                     el1_native = true;
+                }
+                if path_affects_lane(path, referenced_docs, x86_kvm_closure) {
+                    x86_kvm = true;
                 }
             }
         }
@@ -834,6 +1066,7 @@ pub fn evaluate_changes_with_closure(
         heavy,
         macos: heavy,
         el1_native,
+        x86_kvm,
         workflows,
         hardware: heavy,
         lower_layer: has_child_layer,
@@ -1020,10 +1253,25 @@ pub fn run<W: Write>(
         return Err(CiChangesError::Git("CI_EVENT must be set".into()));
     }
     let referenced_docs = ReferencedDocs::discover(repo_root)?;
-    let el1_native_closure = if event == "pull_request" {
-        El1NativeClosure::discover(repo_root)
+    let (el1_native_closure, x86_kvm_closure) = if event == "pull_request" {
+        if let Some(metadata) = load_workspace_metadata(repo_root) {
+            (
+                LaneClosure::from_cargo_metadata_for(
+                    repo_root,
+                    &metadata,
+                    GatedLane::El1Native.spec(),
+                ),
+                LaneClosure::from_cargo_metadata_for(
+                    repo_root,
+                    &metadata,
+                    GatedLane::X86Kvm.spec(),
+                ),
+            )
+        } else {
+            (None, None)
+        }
     } else {
-        None
+        (None, None)
     };
     let pr_draft = args.draft.trim() == "true";
     let changed_paths =
@@ -1049,19 +1297,21 @@ pub fn run<W: Write>(
         None
     };
     let has_child_layer = child_pr.is_some();
-    let mut outputs = evaluate_changes_with_closure(
+    let mut outputs = evaluate_changes_with_closures(
         event,
         pr_draft,
         has_child_layer,
         changed_paths.as_deref(),
         &referenced_docs,
         el1_native_closure.as_ref(),
+        x86_kvm_closure.as_ref(),
     );
     if lookup_failed {
-        // Fail closed: a heavy PR also runs the macOS and el1-native suites (#650, #1303).
+        // Fail closed: a heavy PR also runs the macOS, el1-native, and x86-kvm suites (#650, #1303, #3916).
         outputs.heavy = true;
         outputs.macos = true;
         outputs.el1_native = true;
+        outputs.x86_kvm = true;
         outputs.hardware = true;
         outputs.lower_layer = false;
     }
@@ -1123,10 +1373,11 @@ pub fn run<W: Write>(
     }
     writeln!(
         writer,
-        "Run hosted checks: heavy={} macos={} el1_native={} workflows={} hardware={} lower_layer={}",
+        "Run hosted checks: heavy={} macos={} el1_native={} x86_kvm={} workflows={} hardware={} lower_layer={}",
         outputs.heavy,
         outputs.macos,
         outputs.el1_native,
+        outputs.x86_kvm,
         outputs.workflows,
         outputs.hardware,
         outputs.lower_layer

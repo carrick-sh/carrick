@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use carrick_xtask::ci_changes::{
-    CiChangesOutputs, El1NativeClosure, PathClass, ReferencedDocs, child_from_pulls,
-    child_lookup_allowed, classify_path, evaluate_changes, evaluate_changes_with_closure,
-    path_affects_el1_native, scan_script_or_workflow,
+    CiChangesOutputs, El1NativeClosure, GatedLane, LaneClosure, PathClass, ReferencedDocs,
+    child_from_pulls, child_lookup_allowed, classify_path, evaluate_changes,
+    evaluate_changes_with_closure, evaluate_changes_with_closures, path_affects_el1_native,
+    path_affects_lane, scan_script_or_workflow,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -195,11 +196,12 @@ fn referenced_docs_and_census_files_in_workspace_flip_to_heavy() {
                 heavy: true,
                 macos: true,
                 el1_native: true,
+                x86_kvm: true,
                 workflows: false,
                 hardware: true,
                 lower_layer: false,
             },
-            "PR touching `{referenced}` must set heavy=true, el1_native=true, hardware=true"
+            "PR touching `{referenced}` must set heavy=true, el1_native=true, x86_kvm=true, hardware=true"
         );
         let mg_out = evaluate_changes(
             "merge_group",
@@ -214,11 +216,12 @@ fn referenced_docs_and_census_files_in_workspace_flip_to_heavy() {
                 heavy: true,
                 macos: true,
                 el1_native: true,
+                x86_kvm: true,
                 workflows: true,
                 hardware: true,
                 lower_layer: false,
             },
-            "merge_group touching `{referenced}` must set heavy=true, macos=true, el1_native=true, workflows=true, hardware=true"
+            "merge_group touching `{referenced}` must set heavy=true, macos=true, el1_native=true, x86_kvm=true, workflows=true, hardware=true"
         );
     }
 
@@ -334,11 +337,12 @@ fn scripts_justfile_and_xtask_classify_as_full_heavy_macos_and_hardware() {
                 heavy: true,
                 macos: true,
                 el1_native: true,
+                x86_kvm: true,
                 workflows: false,
                 hardware: true,
                 lower_layer: false,
             },
-            "PR touching `{full_path}` must run heavy=true, el1_native=true, hardware=true"
+            "PR touching `{full_path}` must run heavy=true, el1_native=true, x86_kvm=true, hardware=true"
         );
         let mg_out = evaluate_changes(
             "merge_group",
@@ -353,11 +357,12 @@ fn scripts_justfile_and_xtask_classify_as_full_heavy_macos_and_hardware() {
                 heavy: true,
                 macos: true,
                 el1_native: true,
+                x86_kvm: true,
                 workflows: true,
                 hardware: true,
                 lower_layer: false,
             },
-            "merge_group touching `{full_path}` must run heavy=true, macos=true, el1_native=true, workflows=true, hardware=true"
+            "merge_group touching `{full_path}` must run heavy=true, macos=true, el1_native=true, x86_kvm=true, workflows=true, hardware=true"
         );
     }
 }
@@ -373,11 +378,11 @@ fn prose_only_pr_skips_heavy_macos_and_hardware_but_merge_group_runs_full() {
 
     assert_eq!(
         repo.run_ci_changes("pull_request", Some("false"), None),
-        "heavy=false\nmacos=false\nel1_native=false\nworkflows=false\nhardware=false\nlower_layer=false\n"
+        "heavy=false\nmacos=false\nel1_native=false\nx86_kvm=false\nworkflows=false\nhardware=false\nlower_layer=false\n"
     );
     assert_eq!(
         repo.run_ci_changes("merge_group", None, None),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
     );
 }
 
@@ -386,11 +391,11 @@ fn workflows_run_full_heavy_macos_hardware_plus_actionlint() {
     let ci_yml_repo = TempRepo::new(&[(".github/workflows/ci.yml", "name: CI\n")]);
     assert_eq!(
         ci_yml_repo.run_ci_changes("pull_request", Some("false"), None),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
     );
     assert_eq!(
         ci_yml_repo.run_ci_changes("merge_group", None, None),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
     );
 
     let kr_yml_repo = TempRepo::new(&[(
@@ -399,11 +404,11 @@ fn workflows_run_full_heavy_macos_hardware_plus_actionlint() {
     )]);
     assert_eq!(
         kr_yml_repo.run_ci_changes("pull_request", Some("false"), None),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
     );
     assert_eq!(
         kr_yml_repo.run_ci_changes("merge_group", None, None),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
     );
 }
 
@@ -412,17 +417,17 @@ fn unknown_or_rust_product_path_fails_safe_and_runs_everything() {
     let rust_repo = TempRepo::new(&[("crates/carrick-kernel/src/lib.rs", "pub fn f() {}\n")]);
     assert_eq!(
         rust_repo.run_ci_changes("pull_request", Some("false"), None),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=false\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=false\nhardware=true\nlower_layer=false\n"
     );
     assert_eq!(
         rust_repo.run_ci_changes("merge_group", None, None),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
     );
 
     let unknown_repo = TempRepo::new(&[("Cargo.lock", "# lockfile\n")]);
     assert_eq!(
         unknown_repo.run_ci_changes("merge_group", None, None),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
     );
 }
 
@@ -465,10 +470,10 @@ fn cumulative_merge_group_diff_runs_everything_when_ahead_entry_touched_code() {
         base_sha: entry1_sha,
     };
 
-    // Merge group always runs everything: heavy, macos, el1_native, workflows, and hardware are all true.
+    // Merge group always runs everything: heavy, macos, el1_native, x86_kvm, workflows, and hardware are all true.
     assert_eq!(
         repo.run_ci_changes("merge_group", None, Some(&main_sha)),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
     );
 }
 
@@ -481,14 +486,14 @@ fn draft_pr_runs_cheap_linux_checks_and_its_ci_ok_cannot_land() {
 
     assert_eq!(
         repo.run_ci_changes("pull_request", Some("true"), None),
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=false\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=false\nhardware=true\nlower_layer=false\n"
     );
 
     let draft_needs = r#"{
       "xtask-build": { "result": "success" },
       "changes": {
         "result": "success",
-        "outputs": { "heavy": "true", "macos": "false", "el1_native": "true", "workflows": "false", "hardware": "true", "lower_layer": "false" }
+        "outputs": { "heavy": "true", "macos": "false", "el1_native": "true", "x86_kvm": "true", "workflows": "false", "hardware": "true", "lower_layer": "false" }
       },
       "actionlint": { "result": "skipped" },
       "linked-issue": { "result": "success" },
@@ -502,6 +507,7 @@ fn draft_pr_runs_cheap_linux_checks_and_its_ci_ok_cannot_land() {
       "loom": { "result": "success" },
       "x86-host-tests": { "result": "success" },
       "x86-soft-tests": { "result": "success" },
+      "x86-kvm-tests": { "result": "success" },
       "linux-doc": { "result": "success" },
       "macos-authority": { "result": "skipped" },
       "macos-clippy": { "result": "skipped" },
@@ -559,6 +565,7 @@ fn draft_pr_runs_cheap_linux_checks_and_its_ci_ok_cannot_land() {
         "loom",
         "x86-host-tests",
         "x86-soft-tests",
+        "x86-kvm-tests",
         "linux-doc",
         "kernel-linux-native",
         "cross-check-freebsd",
@@ -597,6 +604,7 @@ const DRAFT_JOBS: &[&str] = &[
     "loom",
     "x86-host-tests",
     "x86-soft-tests",
+    "x86-kvm-tests",
     "linux-doc",
     "kernel-linux-native",
     "cross-check-freebsd",
@@ -623,9 +631,58 @@ const DRAFT_GATED_JOBS: &[&str] = &[
     "arm-test-list",
 ];
 
+const HOSTED_KVM_PATCH_PATH: &str = "docs/ci/patches/3916-hosted-kvm-pr-gate.patch";
+
+fn hosted_kvm_patch_already_applied(root: &Path, patch: &Path) -> bool {
+    Command::new("git")
+        .current_dir(root)
+        .args(["apply", "--reverse", "--check", patch.to_str().unwrap()])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Loads `.github/workflows/ci.yml`, applying the pending director workflow
+/// patch in an isolated temporary git tree while `HOSTED_KVM_PATCH_PATH` is
+/// still unapplied (same handoff pattern as #3705/#1648). Once the director
+/// applies (and removes) the patch file, this reads live `ci.yml`.
+fn load_ci_workflow_text_for_hosted_kvm() -> String {
+    let root = workspace_root();
+    let patch = root.join(HOSTED_KVM_PATCH_PATH);
+    if patch.exists() && !hosted_kvm_patch_already_applied(&root, &patch) {
+        let temp = tempfile::tempdir().unwrap();
+        let init = Command::new("git")
+            .current_dir(temp.path())
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init failed in tempdir");
+        let workflows_dir = temp.path().join(".github/workflows");
+        fs::create_dir_all(&workflows_dir).unwrap();
+        fs::copy(
+            root.join(".github/workflows/ci.yml"),
+            workflows_dir.join("ci.yml"),
+        )
+        .unwrap();
+        let applied = Command::new("git")
+            .current_dir(temp.path())
+            .args(["apply", patch.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            applied.status.success(),
+            "git apply {} failed: {}",
+            HOSTED_KVM_PATCH_PATH,
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        fs::read_to_string(workflows_dir.join("ci.yml")).unwrap()
+    } else {
+        fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap()
+    }
+}
+
 #[test]
 fn ci_workflow_runs_cheap_hosted_jobs_on_drafts_and_keeps_mac_jobs_off_them() {
-    let text = fs::read_to_string(workspace_root().join(".github/workflows/ci.yml")).unwrap();
+    let text = load_ci_workflow_text_for_hosted_kvm();
     let docs = yaml_rust2::YamlLoader::load_from_str(&text).unwrap();
     let jobs = docs[0]["jobs"].as_hash().unwrap();
     let job = |name: &str| {
@@ -730,6 +787,7 @@ fn stack_layer_detection_and_ci_results_gating() {
             heavy: true,
             macos: true,
             el1_native: true,
+            x86_kvm: true,
             workflows: false,
             hardware: true,
             lower_layer: true,
@@ -742,6 +800,7 @@ fn stack_layer_detection_and_ci_results_gating() {
             heavy: true,
             macos: true,
             el1_native: true,
+            x86_kvm: true,
             workflows: false,
             hardware: true,
             lower_layer: false,
@@ -755,6 +814,7 @@ fn stack_layer_detection_and_ci_results_gating() {
                 heavy: true,
                 macos: true,
                 el1_native: true,
+                x86_kvm: true,
                 workflows: true,
                 hardware: true,
                 lower_layer: false,
@@ -787,7 +847,7 @@ fn stack_layer_detection_and_ci_results_gating() {
     );
     assert_eq!(
         out_lower,
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=false\nhardware=true\nlower_layer=true\nchild_pr=610\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=false\nhardware=true\nlower_layer=true\nchild_pr=610\n"
     );
     let summary_text = fs::read_to_string(&summary_file).expect("step summary written");
     assert!(
@@ -811,14 +871,14 @@ fn stack_layer_detection_and_ci_results_gating() {
     );
     assert_eq!(
         out_top,
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=false\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=false\nhardware=true\nlower_layer=false\n"
     );
     assert!(
         !summary_file.exists(),
         "top layer should not write lower stack layer summary"
     );
 
-    // 2c. Lookup error fails closed to full suite (heavy=true, el1_native=true, lower_layer=false) even on prose-only PR
+    // 2c. Lookup error fails closed to full suite (heavy=true, el1_native=true, x86_kvm=true, lower_layer=false) even on prose-only PR
     let path_err = write_mock_gh(
         bin_dir.path(),
         "#!/usr/bin/env bash\necho 'HTTP 502 Bad Gateway' >&2\nexit 1\n",
@@ -835,7 +895,7 @@ fn stack_layer_detection_and_ci_results_gating() {
     );
     assert_eq!(
         out_err,
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=false\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=false\nhardware=true\nlower_layer=false\n"
     );
     let prose_repo = TempRepo::new(&[("docs/unreferenced-note.md", "prose only\n")]);
     let out_prose_err = prose_repo.run_ci_changes_with_env(
@@ -850,8 +910,8 @@ fn stack_layer_detection_and_ci_results_gating() {
     );
     assert_eq!(
         out_prose_err,
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=false\nhardware=true\nlower_layer=false\n",
-        "child lookup error on prose PR must fail closed to heavy=true, el1_native=true, hardware=true, lower_layer=false"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=false\nhardware=true\nlower_layer=false\n",
+        "child lookup error on prose PR must fail closed to heavy=true, el1_native=true, x86_kvm=true, hardware=true, lower_layer=false"
     );
 
     // 2d. merge_group with a child PR still runs full suite
@@ -867,7 +927,7 @@ fn stack_layer_detection_and_ci_results_gating() {
     );
     assert_eq!(
         out_mg_with_child,
-        "heavy=true\nmacos=true\nel1_native=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
+        "heavy=true\nmacos=true\nel1_native=true\nx86_kvm=true\nworkflows=true\nhardware=true\nlower_layer=false\n"
     );
 
     // 3. ci-results check: lower layer passes with skipped heavy jobs and writes reason to summary;
@@ -880,6 +940,7 @@ fn stack_layer_detection_and_ci_results_gating() {
           "heavy": "true",
           "macos": "false",
           "el1_native": "true",
+          "x86_kvm": "true",
           "workflows": "false",
           "hardware": "true",
           "lower_layer": "true",
@@ -896,6 +957,7 @@ fn stack_layer_detection_and_ci_results_gating() {
       "lint-domains": { "result": "success" },
       "portable": { "result": "skipped" },
       "loom": { "result": "skipped" },
+      "x86-kvm-tests": { "result": "skipped" },
       "linux-doc": { "result": "skipped" },
       "macos-authority": { "result": "skipped" },
       "macos-clippy": { "result": "skipped" },
@@ -959,7 +1021,7 @@ fn merge_group_runs_macos_skew_check_and_push_runs_full_macos_suite() {
       "xtask-build": { "result": "success" },
       "changes": {
         "result": "success",
-        "outputs": { "heavy": "true", "macos": "true", "el1_native": "true", "workflows": "true", "hardware": "true", "lower_layer": "false" }
+        "outputs": { "heavy": "true", "macos": "true", "el1_native": "true", "x86_kvm": "true", "workflows": "true", "hardware": "true", "lower_layer": "false" }
       },
       "actionlint": { "result": "success" },
       "linked-issue": { "result": "success" },
@@ -971,6 +1033,7 @@ fn merge_group_runs_macos_skew_check_and_push_runs_full_macos_suite() {
       "lint-domains": { "result": "success" },
       "portable": { "result": "success" },
       "loom": { "result": "success" },
+      "x86-kvm-tests": { "result": "success" },
       "linux-doc": { "result": "success" },
       "macos-authority": { "result": "skipped" },
       "macos-clippy": { "result": "success" },
@@ -1041,6 +1104,7 @@ fn merge_group_runs_macos_skew_check_and_push_runs_full_macos_suite() {
         "macos-authority",
         "el1-native-tests",
         "el1-native-gate",
+        "x86-kvm-tests",
     ] {
         let mut missing: serde_json::Value = serde_json::from_str(&mg_needs).unwrap();
         missing.as_object_mut().unwrap().remove(job);
@@ -1105,7 +1169,7 @@ fn heavy_same_repo_pr_requires_the_full_macos_suite() {
       "xtask-build": { "result": "success" },
       "changes": {
         "result": "success",
-        "outputs": { "heavy": "true", "macos": "true", "el1_native": "true", "workflows": "false", "hardware": "true", "lower_layer": "false" }
+        "outputs": { "heavy": "true", "macos": "true", "el1_native": "true", "x86_kvm": "true", "workflows": "false", "hardware": "true", "lower_layer": "false" }
       },
       "actionlint": { "result": "skipped" },
       "linked-issue": { "result": "success" },
@@ -1117,6 +1181,7 @@ fn heavy_same_repo_pr_requires_the_full_macos_suite() {
       "lint-domains": { "result": "success" },
       "portable": { "result": "success" },
       "loom": { "result": "success" },
+      "x86-kvm-tests": { "result": "success" },
       "linux-doc": { "result": "success" },
       "macos-authority": { "result": "skipped" },
       "macos-clippy": { "result": "success" },
@@ -1191,7 +1256,7 @@ fn fork_prs_never_look_up_child_layers() {
 /// anyway and turns `ci-ok` red on every lower layer, which blocks the stack.
 #[test]
 fn every_heavy_pr_job_skips_on_lower_stack_layers() {
-    let workflow = fs::read_to_string(workspace_root().join(".github/workflows/ci.yml")).unwrap();
+    let workflow = load_ci_workflow_text_for_hosted_kvm();
     let mut unguarded = Vec::new();
     let mut job: Option<String> = None;
     let mut in_jobs = false;
@@ -1469,7 +1534,7 @@ fn el1_native_closure_gates_pr_surfaces_and_refuses_new_failures_before_landing(
       "xtask-build": { "result": "success" },
       "changes": {
         "result": "success",
-        "outputs": { "heavy": "true", "macos": "true", "el1_native": "false", "workflows": "false", "hardware": "true", "lower_layer": "false" }
+        "outputs": { "heavy": "true", "macos": "true", "el1_native": "false", "x86_kvm": "true", "workflows": "false", "hardware": "true", "lower_layer": "false" }
       },
       "actionlint": { "result": "skipped" },
       "linked-issue": { "result": "success" },
@@ -1481,6 +1546,7 @@ fn el1_native_closure_gates_pr_surfaces_and_refuses_new_failures_before_landing(
       "lint-domains": { "result": "success" },
       "portable": { "result": "success" },
       "loom": { "result": "success" },
+      "x86-kvm-tests": { "result": "success" },
       "linux-doc": { "result": "success" },
       "macos-authority": { "result": "skipped" },
       "macos-clippy": { "result": "success" },
@@ -1645,7 +1711,7 @@ fn ci_results_rejects_a_needed_linux_unit_lane_job_that_is_not_green() {
       "xtask-build": { "result": "success" },
       "changes": {
         "result": "success",
-        "outputs": { "heavy": "true", "macos": "false", "el1_native": "true", "workflows": "false", "hardware": "true", "lower_layer": "false" }
+        "outputs": { "heavy": "true", "macos": "false", "el1_native": "true", "x86_kvm": "true", "workflows": "false", "hardware": "true", "lower_layer": "false" }
       },
       "actionlint": { "result": "skipped" },
       "linked-issue": { "result": "success" },
@@ -1659,6 +1725,7 @@ fn ci_results_rejects_a_needed_linux_unit_lane_job_that_is_not_green() {
       "loom": { "result": "success" },
       "x86-host-tests": { "result": "success" },
       "x86-soft-tests": { "result": "success" },
+      "x86-kvm-tests": { "result": "success" },
       "linux-doc": { "result": "success" },
       "linux-unit-arm": { "result": "success" },
       "linux-unit-x86": { "result": "success" },
@@ -1692,6 +1759,7 @@ fn ci_results_rejects_a_needed_linux_unit_lane_job_that_is_not_green() {
                     | "loom"
                     | "x86-host-tests"
                     | "x86-soft-tests"
+                    | "x86-kvm-tests"
                     | "linux-doc"
                     | "linux-unit-arm"
                     | "linux-unit-x86"
@@ -1763,6 +1831,7 @@ fn ci_results_rejects_a_needed_linux_unit_lane_job_that_is_not_green() {
     let mut prose = skip_heavy(&needs);
     prose["changes"]["outputs"]["heavy"] = "false".into();
     prose["changes"]["outputs"]["el1_native"] = "false".into();
+    prose["changes"]["outputs"]["x86_kvm"] = "false".into();
     for job in [
         "lint-clippy",
         "lint-gates",
@@ -1878,5 +1947,232 @@ fn an_owner_approved_file_needs_the_owners_approval_at_the_head() {
     assert_eq!(
         owner_approval_violations(&touches, &[review(owner, "APPROVED", &head)], &head, "").len(),
         1
+    );
+}
+
+/// #3916: hosted x86 KVM lane (`x86-kvm-tests`) runs on PRs touching the KVM
+/// crate closure and on every merge group, wired into `ci-ok` via `ci-results`.
+#[test]
+fn x86_kvm_closure_gates_pr_surfaces_and_ci_ok_refuses_failures() {
+    let root = workspace_root();
+    let refs = ReferencedDocs::discover(&root).expect("discover referenced docs");
+    let closure = LaneClosure::discover_lane(&root, GatedLane::X86Kvm)
+        .expect("discover just test-kvm Linux x86_64 closure");
+
+    for in_closure in [
+        "carrick-vmm-kvm",
+        "carrick-x86-cpl0",
+        "carrick-x86-cpl0-host",
+        "carrick-vmm-soft",
+        "carrick-el1",
+        "carrick-kernel",
+        "carrick-core",
+        "carrick-mmu-core",
+        "carrick-personality-linux",
+        "carrick-runtime",
+        "carrick-cli",
+        "carrick-xtask",
+    ] {
+        assert!(
+            closure.closure_packages.contains(in_closure),
+            "expected `{in_closure}` in x86 KVM closure"
+        );
+    }
+    for out_of_closure in [
+        "carrick-vmm-hvf",
+        "carrick-vmm-bhyve",
+        "carrick-vmm-nvmm",
+        "carrick-host-bsd",
+        "carrick-conformance-next",
+        "carrick-investigation",
+        "carrick-kernel-example",
+        "carrick-model",
+    ] {
+        assert!(
+            !closure.closure_packages.contains(out_of_closure),
+            "`{out_of_closure}` is outside Linux x86_64 KVM closure"
+        );
+    }
+
+    for affecting_path in [
+        "crates/carrick-el1/src/isa/x86/interrupt.rs",
+        "crates/carrick-vmm-kvm/tests/cpl0_timer_programming.rs",
+        "crates/carrick-x86-cpl0/src/main.rs",
+        "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs",
+        "crates/carrick-kernel/src/lib.rs",
+        "crates/carrick-vmm-bhyve/fixtures/hello-x86_64/src/main.rs",
+        "conformance-contracts/contracts/x86-apic-timer-cost.toml",
+        "justfile",
+        "scripts/ci/setup-hosted-kvm.sh",
+        ".github/workflows/ci.yml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+    ] {
+        assert!(
+            path_affects_lane(affecting_path, &refs, Some(&closure)),
+            "`{affecting_path}` must trigger x86_kvm"
+        );
+        let pr_out = evaluate_changes_with_closures(
+            "pull_request",
+            false,
+            false,
+            Some(&[affecting_path.to_string()]),
+            &refs,
+            None,
+            Some(&closure),
+        );
+        assert!(pr_out.heavy && pr_out.x86_kvm, "{affecting_path}");
+    }
+
+    for unrelated_heavy_path in [
+        "crates/carrick-vmm-hvf/src/lib.rs",
+        "crates/carrick-vmm-bhyve/src/lib.rs",
+        "crates/carrick-vmm-nvmm/src/lib.rs",
+        "crates/carrick-host-bsd/src/lib.rs",
+        "crates/carrick-conformance-next/src/lib.rs",
+        "conformance-probes/src/main.rs",
+        "fuzz/Cargo.toml",
+    ] {
+        assert!(
+            !path_affects_lane(unrelated_heavy_path, &refs, Some(&closure)),
+            "`{unrelated_heavy_path}` is outside Linux x86_64 KVM closure"
+        );
+        let pr_out = evaluate_changes_with_closures(
+            "pull_request",
+            false,
+            false,
+            Some(&[unrelated_heavy_path.to_string()]),
+            &refs,
+            None,
+            Some(&closure),
+        );
+        assert!(
+            pr_out.heavy && !pr_out.x86_kvm,
+            "PR touching only `{unrelated_heavy_path}` runs heavy jobs without x86-kvm-tests"
+        );
+        let mg_out = evaluate_changes_with_closures(
+            "merge_group",
+            false,
+            false,
+            Some(&[unrelated_heavy_path.to_string()]),
+            &refs,
+            None,
+            Some(&closure),
+        );
+        assert!(
+            mg_out.heavy && mg_out.x86_kvm,
+            "merge_group always runs x86-kvm-tests regardless of path"
+        );
+    }
+
+    // Workflow wiring witness: changes exports x86_kvm, x86-kvm-tests runs
+    // `just test-kvm` on hosted ubuntu-24.04, and ci-ok depends on it.
+    let ci_text = load_ci_workflow_text_for_hosted_kvm();
+    let docs = yaml_rust2::YamlLoader::load_from_str(&ci_text).unwrap();
+    let jobs = &docs[0]["jobs"];
+    assert_eq!(
+        jobs["changes"]["outputs"]["x86_kvm"].as_str(),
+        Some("${{ steps.filter.outputs.x86_kvm }}")
+    );
+    let kvm_job = &jobs["x86-kvm-tests"];
+    assert_eq!(kvm_job["runs-on"].as_str(), Some("ubuntu-24.04"));
+    let kvm_if = kvm_job["if"].as_str().unwrap_or("");
+    assert!(kvm_if.contains("needs.changes.outputs.lower_layer != 'true'"));
+    assert!(kvm_if.contains("needs.changes.outputs.heavy == 'true'"));
+    assert!(kvm_if.contains("needs.changes.outputs.x86_kvm == 'true'"));
+    let kvm_steps = kvm_job["steps"].as_vec().unwrap();
+    assert!(
+        kvm_steps.iter().any(|s| {
+            s["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("scripts/ci/setup-hosted-kvm.sh"))
+        }),
+        "x86-kvm-tests must prepare the hosted KVM environment"
+    );
+    assert!(
+        kvm_steps.iter().any(|s| {
+            s["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("just test-kvm"))
+        }),
+        "x86-kvm-tests must invoke `just test-kvm`"
+    );
+    let ci_ok_needs = jobs["ci-ok"]["needs"].as_vec().unwrap();
+    assert!(
+        ci_ok_needs
+            .iter()
+            .any(|n| n.as_str() == Some("x86-kvm-tests")),
+        "ci-ok must depend on x86-kvm-tests"
+    );
+
+    // ci-results positive and negative witnesses for x86-kvm-tests.
+    let non_kvm_pr_needs = r#"{
+      "xtask-build": { "result": "success" },
+      "changes": {
+        "result": "success",
+        "outputs": { "heavy": "true", "macos": "true", "el1_native": "true", "x86_kvm": "false", "workflows": "false", "hardware": "true", "lower_layer": "false" }
+      },
+      "actionlint": { "result": "skipped" },
+      "linked-issue": { "result": "success" },
+      "commit-trailers": { "result": "success" },
+      "trusted-steps": { "result": "success" },
+      "lint-clippy": { "result": "success" },
+      "lint-gates": { "result": "success" },
+      "xtask-tests-build": { "result": "success" },
+      "lint-domains": { "result": "success" },
+      "portable": { "result": "success" },
+      "loom": { "result": "success" },
+      "x86-host-tests": { "result": "success" },
+      "x86-soft-tests": { "result": "success" },
+      "x86-kvm-tests": { "result": "skipped" },
+      "linux-doc": { "result": "success" },
+      "macos-authority": { "result": "skipped" },
+      "macos-clippy": { "result": "success" },
+      "macos-build": { "result": "success" },
+      "macos-unit-a": { "result": "success" },
+      "macos-unit-b": { "result": "success" },
+      "macos-integration": { "result": "success" },
+      "cross-check-linux": { "result": "success" },
+      "cross-check-freebsd": { "result": "success" },
+      "cross-check-netbsd": { "result": "success" },
+      "cross-check-macos": { "result": "success" },
+      "kernel-linux-native": { "result": "success" },
+      "el1-native-tests": { "result": "success" },
+      "el1-native-gate": { "result": "success" }
+    }"#;
+    assert!(
+        run_ci_results("pull_request", Some("false"), non_kvm_pr_needs),
+        "PR outside x86 KVM closure with skipped x86-kvm-tests must pass ci-results"
+    );
+    let non_kvm_failed = non_kvm_pr_needs.replace(
+        r#""x86-kvm-tests": { "result": "skipped" }"#,
+        r#""x86-kvm-tests": { "result": "failure" }"#,
+    );
+    assert!(
+        !run_ci_results("pull_request", Some("false"), &non_kvm_failed),
+        "PR with x86_kvm=false and failing x86-kvm-tests must fail ci-results"
+    );
+    let kvm_pr_skipped = non_kvm_pr_needs.replace(r#""x86_kvm": "false""#, r#""x86_kvm": "true""#);
+    assert!(
+        !run_ci_results("pull_request", Some("false"), &kvm_pr_skipped),
+        "PR with x86_kvm=true and skipped x86-kvm-tests must fail ci-results"
+    );
+    for verdict in ["failure", "cancelled"] {
+        let kvm_pr_bad = kvm_pr_skipped.replace(
+            r#""x86-kvm-tests": { "result": "skipped" }"#,
+            &format!(r#""x86-kvm-tests": {{ "result": "{verdict}" }}"#),
+        );
+        assert!(
+            !run_ci_results("pull_request", Some("false"), &kvm_pr_bad),
+            "PR with x86_kvm=true and x86-kvm-tests={verdict} must fail ci-results"
+        );
+    }
+    let kvm_pr_green = kvm_pr_skipped.replace(
+        r#""x86-kvm-tests": { "result": "skipped" }"#,
+        r#""x86-kvm-tests": { "result": "success" }"#,
+    );
+    assert!(
+        run_ci_results("pull_request", Some("false"), &kvm_pr_green),
+        "PR with x86_kvm=true and green x86-kvm-tests must pass ci-results"
     );
 }
