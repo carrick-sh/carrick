@@ -964,3 +964,91 @@ fn soft_run_empty_go_main_exits_zero_at_a_bounded_cost() {
         retired as f64 / memory_exits.max(1) as f64
     );
 }
+
+/// #3935: a production soft AArch64 vCPU dropped at the end of `carrick
+/// debug soft-run` appends its memory-exit census to the file
+/// `CARRICK_SOFT_CENSUS` names (the `Drop for SoftAarch64Vcpu` sink), with
+/// the user LDADD under its cause and exact site, beside the run's work
+/// counters, and `carrick debug soft-census` ranks that file.
+#[test]
+fn soft_run_dropped_vcpu_writes_its_slow_path_census() {
+    let rootfs = fixture_rootfs("a64_soft_census.S", "census");
+    let elf = rootfs.path().join("census");
+    let nm = Command::new("nm")
+        .timeout(Duration::from_secs(10))
+        .arg(&elf)
+        .output()
+        .expect("run nm");
+    let ldadd = String::from_utf8_lossy(&nm.stdout)
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let address = fields.next()?;
+            (fields.nth(1)? == "census_ldadd").then(|| u64::from_str_radix(address, 16).ok())?
+        })
+        .expect("census_ldadd in the fixture");
+
+    let dir = tempfile::tempdir().unwrap();
+    let census = dir.path().join("census.records");
+    let out = Command::cargo_bin("carrick")
+        .unwrap()
+        .timeout(Duration::from_secs(120))
+        .env("CARRICK_SOFT_CENSUS", &census)
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs.path())
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .args(["--", "/census"])
+        .output()
+        .expect("run carrick debug soft-run");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let text = std::fs::read_to_string(&census).expect("the dropped vCPU wrote its census");
+    let lines: Vec<_> = text.lines().collect();
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.starts_with("SOFTCENSUS1|isa=a64|vcpu=")),
+        "{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("|work|retired_instructions|") && !l.ends_with("|0")),
+        "no retired instructions counted: {text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.ends_with("|class|user|atomic_add|3")),
+        "the three user LDADDs under their cause: {text}"
+    );
+    let site = format!("|site|user|atomic_add|{ldadd:#x}|");
+    let sites: Vec<_> = lines.iter().filter(|l| l.contains(&site)).collect();
+    assert_eq!(sites.len(), 1, "one LDADD site at {ldadd:#x}: {text}");
+    assert!(sites[0].ends_with("|3"), "{text}");
+
+    let ranked = Command::cargo_bin("carrick")
+        .unwrap()
+        .timeout(Duration::from_secs(10))
+        .args(["debug", "soft-census"])
+        .arg(&census)
+        .output()
+        .expect("run carrick debug soft-census");
+    assert!(
+        ranked.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ranked.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&ranked.stdout).expect("census JSON");
+    assert_eq!(report["isas"][0]["isa"], "a64", "{report}");
+    assert_eq!(
+        report["isas"][0]["denominator"], "retired_instructions",
+        "{report}"
+    );
+}

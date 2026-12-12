@@ -1216,7 +1216,7 @@ pub(crate) enum DebugCommand {
         #[arg(long)]
         baseline: Option<PathBuf>,
         /// Fail when any class passes this percent of its ISA's work.
-        #[arg(long = "max-class-share")]
+        #[arg(long = "max-class-share", value_parser = crate::debug_soft_census::parse_class_share)]
         max_class_share: Option<f64>,
     },
     /// Parse a complete `CARRICK_EXEC_STAMPS` v2 export, validate every

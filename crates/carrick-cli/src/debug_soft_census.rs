@@ -211,14 +211,35 @@ fn over_budget(by_isa: &BTreeMap<String, IsaCensus>, max_pct: f64) -> Vec<String
     for (isa, census) in by_isa {
         let of = census.denominator();
         for ((privilege, class), &count) in &census.classes {
-            if let Some(pct) = share(count, of)
-                && pct > max_pct
-            {
-                out.push(format!("{isa}/{}/{class}={pct:.3}%", privilege.name()));
+            match share(count, of) {
+                Some(pct) if pct > max_pct => {
+                    out.push(format!("{isa}/{}/{class}={pct:.3}%", privilege.name()));
+                }
+                Some(_) => {}
+                // Slow paths with no work left to share them against (a
+                // baseline that outran the run) cannot be shown in budget.
+                None if count != 0 => {
+                    out.push(format!(
+                        "{isa}/{}/{class}={count} without work",
+                        privilege.name()
+                    ));
+                }
+                None => {}
             }
         }
     }
     out
+}
+
+/// Parse `--max-class-share`: a finite percent in `0..=100`. `NaN` would
+/// compare below every share and pass any census.
+pub(crate) fn parse_class_share(text: &str) -> std::result::Result<f64, String> {
+    let pct: f64 = text.parse().map_err(|e| format!("not a number: {e}"))?;
+    if pct.is_finite() && (0.0..=100.0).contains(&pct) {
+        Ok(pct)
+    } else {
+        Err(format!("{text} is not a percent in 0..=100"))
+    }
 }
 
 /// Run `carrick debug soft-census`.
@@ -350,5 +371,26 @@ SOFTCENSUS1|isa=a64|vcpu=0|site|user|inline_read_miss|0x4000|0xf9400022|50
         )
         .unwrap_err();
         assert!(err.to_string().contains("f:1: malformed"), "{err}");
+    }
+
+    #[test]
+    fn slow_paths_without_work_fail_the_gate() {
+        let by_isa = parsed(
+            "SOFTCENSUS1|isa=x86|vcpu=0|work|blocks|0\n\
+             SOFTCENSUS1|isa=x86|vcpu=0|class|user|divide|4\n",
+        );
+        assert_eq!(
+            over_budget(&by_isa, 50.0),
+            ["x86/user/divide=4 without work"]
+        );
+    }
+
+    #[test]
+    fn max_class_share_must_be_a_finite_percent() {
+        assert_eq!(parse_class_share("2.5"), Ok(2.5));
+        assert_eq!(parse_class_share("0"), Ok(0.0));
+        for bad in ["NaN", "-1", "inf", "101", "x"] {
+            assert!(parse_class_share(bad).is_err(), "{bad}");
+        }
     }
 }
