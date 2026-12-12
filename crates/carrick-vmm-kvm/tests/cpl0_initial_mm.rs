@@ -12088,8 +12088,8 @@ fn loaded_pool_preserves_run_on_file_admission_busy() {
 
 #[test]
 fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
+    use carrick_hal::TrapError;
     use carrick_runtime::prepare::try_run_prepared_kvm_pool;
-    use carrick_vmm_kvm::cpl0_boot::AdmissionFixtureEvent::{BeforeEntry, Busy};
     use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Once, mpsc};
@@ -12135,8 +12135,8 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
         let held = Mutex::new(held);
         let dropped = Mutex::new(dropped);
         let peer_ready = Mutex::new(peer_ready);
-        carrier.fixture_observe_worker_admission(move |event| match event {
-            BeforeEntry(0) => first_root.call_once(|| {
+        carrier.fixture_observe_worker_admission(move |slot, error| match (slot, error) {
+            (0, None) => first_root.call_once(|| {
                 // In the red path the idle worker fails. Unblock root so the
                 // pool can finish reporting that verdict and join.
                 let _ = peer_ready
@@ -12144,7 +12144,7 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
                     .unwrap()
                     .recv_timeout(Duration::from_secs(8));
             }),
-            BeforeEntry(1) => match entered.fetch_add(1, Ordering::AcqRel) {
+            (1, None) => match entered.fetch_add(1, Ordering::AcqRel) {
                 0 => {
                     request.send(()).expect("arrange idle admission contention");
                     held.lock().unwrap().recv().expect("admission is held");
@@ -12154,7 +12154,7 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
                 }
                 _ => {}
             },
-            Busy(1) => {
+            (1, Some(TrapError::ExecutionAdmissionBusy)) => {
                 refused.fetch_add(1, Ordering::Release);
                 release.send(()).expect("release before pool enrollment");
                 dropped.lock().unwrap().recv().expect("admission released");
