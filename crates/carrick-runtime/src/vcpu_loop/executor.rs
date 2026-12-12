@@ -740,9 +740,23 @@ where
                 authority: ExecutionLeaseAuthoritySlot::from(Some(lease)),
                 exec_replacement: None,
             };
-            let attempted = catch_unwind(AssertUnwindSafe(|| {
-                backend.run_until_boundary(&kick.need_resched, &mut submission)
-            }));
+            let attempted =
+                catch_unwind(AssertUnwindSafe(|| -> Result<ExecutorExit, TrapError> {
+                    match backend.run_until_boundary(&kick.need_resched, &mut submission)? {
+                        ExecutorExit::DeferEntry(wait) => {
+                            let wake = kick.publish_entry_wait(pool::EntryWaitVenue::Loaded);
+                            if !kick.is_shutdown_interrupted() {
+                                let capacity = submission.begin_host_wait()?;
+                                if !wait.enroll(&wake.notify) && !kick.is_shutdown_interrupted() {
+                                    wake.wait();
+                                }
+                                drop(capacity);
+                            }
+                            Ok(ExecutorExit::ResumeEl1)
+                        }
+                        exit => Ok(exit),
+                    }
+                }));
             let exec_replacement = submission.exec_replacement.take();
             let authority = match submission.take_execution_authority() {
                 Ok(authority) => authority,
@@ -1618,7 +1632,10 @@ where
                     }
                     settled
                 }
-                ExecutorExit::Syscall | ExecutorExit::ResumeEl1 | ExecutorExit::InvalidState => {
+                ExecutorExit::Syscall
+                | ExecutorExit::ResumeEl1
+                | ExecutorExit::DeferEntry(_)
+                | ExecutorExit::InvalidState => {
                     unreachable!()
                 }
             },
@@ -1851,6 +1868,14 @@ fn next_runnable<F: PersistentExecutor>(
             backend.disarm_guest_idle();
             drop(idle_wait);
             match waited.map_err(NextError::from_idle_error)? {
+                GuestIdleExit::DeferEntry(wait) => {
+                    return wait_for_idle_admission(wait, kick, || {
+                        Ok(match scheduler.try_take(registration)? {
+                            Some(running) => ZoneProbe::Consumed(Some(running)),
+                            None => ZoneProbe::Empty,
+                        })
+                    });
+                }
                 GuestIdleExit::Idle(_settled) => return Ok(None),
                 GuestIdleExit::Service(service) => {
                     service
@@ -1907,6 +1932,9 @@ fn next_runnable<F: PersistentExecutor>(
     backend.disarm_guest_idle();
     drop(idle_wait);
     match waited.map_err(NextError::from_idle_error)? {
+        GuestIdleExit::DeferEntry(wait) => wait_for_idle_admission(wait, kick, || {
+            probe_zone_runnable(scheduler, zone, slot, registration)
+        }),
         GuestIdleExit::Idle(_settled) => Ok(None),
         GuestIdleExit::Service(service) => {
             service
@@ -1920,6 +1948,22 @@ fn next_runnable<F: PersistentExecutor>(
         }
         GuestIdleExit::Unsupported => Ok(Some(scheduler.take(registration)?)),
     }
+}
+
+fn wait_for_idle_admission(
+    wait: carrier::EntryWait,
+    kick: &WorkerKick,
+    probe: impl FnOnce() -> Result<ZoneProbe, NextError>,
+) -> Result<Option<carrick_kernel::kernel::RunnableThread>, NextError> {
+    let wake = kick.publish_entry_wait(pool::EntryWaitVenue::Idle);
+    let released = wait.enroll(&wake.notify);
+    if let ZoneProbe::Consumed(taken) = probe()? {
+        return Ok(taken);
+    }
+    if !released && !kick.is_shutdown_interrupted() {
+        wake.wait();
+    }
+    Ok(None)
 }
 
 /// An idle executor received the in-ring owner's root exit: it has no task

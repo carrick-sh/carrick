@@ -318,6 +318,33 @@ impl Drop for GuestIdleWait<'_> {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum EntryWaitVenue {
+    Loaded,
+    Idle,
+}
+
+/// Host-side wake route while a physical entry is refused. It is separate
+/// from the vCPU arm, which must be disarmed before the worker can wait.
+pub(super) struct EntryWake<'a> {
+    worker: &'a WorkerKick,
+    pub(super) notify: Arc<mpsc::SyncSender<()>>,
+    receive: mpsc::Receiver<()>,
+}
+
+impl EntryWake<'_> {
+    pub(super) fn wait(&self) {
+        // The worker retains the sender until this guard is dropped.
+        let _ = self.receive.recv();
+    }
+}
+
+impl Drop for EntryWake<'_> {
+    fn drop(&mut self) {
+        *self.worker.entry_wait.lock() = None;
+    }
+}
+
 pub(crate) struct WorkerKick {
     pub(crate) binding: Mutex<Option<ExecutorBinding>>,
     pub(crate) hardware: Mutex<Option<ExactHardwareKick>>,
@@ -326,6 +353,7 @@ pub(crate) struct WorkerKick {
     /// The executor waits for work in the guest's scheduler (EL1 plan 1d):
     /// a scheduler wake reaches it by forcing its vCPU out.
     guest_idle: Mutex<Option<GuestIdleTarget>>,
+    entry_wait: Mutex<Option<(EntryWaitVenue, mpsc::SyncSender<()>)>>,
     receipts: Arc<ReceiptLog>,
     #[cfg(test)]
     delivery_validation_gate: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -358,6 +386,7 @@ impl WorkerKick {
             need_resched: AtomicBool::new(false),
             run_state: Arc::new(carrick_hal::vcpu_run::VcpuRunState::default()),
             guest_idle: Mutex::new(None),
+            entry_wait: Mutex::new(None),
             receipts,
             #[cfg(test)]
             delivery_validation_gate: Mutex::new(None),
@@ -430,6 +459,7 @@ impl WorkerKick {
             }
         });
         drop(guest_idle);
+        self.wake_entry_wait(true);
     }
 
     /// Make a pending host signal observable to this worker (#3258). A
@@ -451,6 +481,24 @@ impl WorkerKick {
             hardware.handle.kick();
         }
         drop(guest_idle);
+    }
+
+    pub(super) fn publish_entry_wait(&self, venue: EntryWaitVenue) -> EntryWake<'_> {
+        let (send, receive) = mpsc::sync_channel(1);
+        *self.entry_wait.lock() = Some((venue, send.clone()));
+        EntryWake {
+            worker: self,
+            notify: Arc::new(send),
+            receive,
+        }
+    }
+
+    fn wake_entry_wait(&self, shutdown: bool) {
+        if let Some((venue, send)) = &*self.entry_wait.lock()
+            && (shutdown || *venue == EntryWaitVenue::Idle)
+        {
+            let _ = send.try_send(());
+        }
     }
 
     pub(crate) fn is_shutdown_interrupted(&self) -> bool {
@@ -579,6 +627,7 @@ impl ExecutorKick for WorkerKick {
     }
 
     fn wake_from_guest_idle(&self) {
+        self.wake_entry_wait(false);
         // Keep the wait's ownership through delivery: its mailbox cannot be
         // retired or replaced while a wake still targets it. Zone kicks mark
         // durable work on the current mailbox before the physical interrupt,
