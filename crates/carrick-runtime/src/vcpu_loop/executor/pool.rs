@@ -318,7 +318,6 @@ impl Drop for GuestIdleWait<'_> {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum EntryWaitVenue {
     Loaded,
     Idle,
@@ -495,7 +494,7 @@ impl WorkerKick {
 
     fn wake_entry_wait(&self, shutdown: bool) {
         if let Some((venue, send)) = &*self.entry_wait.lock()
-            && (shutdown || *venue == EntryWaitVenue::Idle)
+            && (shutdown || matches!(venue, EntryWaitVenue::Idle))
         {
             let _ = send.try_send(());
         }
