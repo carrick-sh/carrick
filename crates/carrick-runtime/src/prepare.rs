@@ -3136,6 +3136,7 @@ mod tests {
     ))]
     #[test]
     fn soft_a64_execute_on_retires_carrier_across_success_and_boot_failure() {
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let _carrier_guard = ProcessCarrierTestGuard::acquire(
             "soft_a64_execute_on_retires_carrier_across_success_and_boot_failure",
         );
