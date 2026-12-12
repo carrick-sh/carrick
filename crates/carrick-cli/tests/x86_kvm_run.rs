@@ -91,6 +91,90 @@ fn clean_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::from_std(clean_std_command(program))
 }
 
+/// Whether `set` includes every logical CPU in `0..count`.
+fn affinity_mask_allows_contiguous_cpus(set: &libc::cpu_set_t, count: usize) -> bool {
+    if count == 0 || count > libc::CPU_SETSIZE as usize {
+        return false;
+    }
+    // SAFETY: `cpu < count <= CPU_SETSIZE`, so `CPU_ISSET` stays within `set`.
+    (0..count).all(|cpu| unsafe { libc::CPU_ISSET(cpu, set) })
+}
+
+/// Whether the current thread's Linux affinity mask includes every logical CPU
+/// in `0..count`.
+///
+/// Linux `sched_setaffinity(2)` (and `taskset -c 0-<count-1>`) intersects the
+/// requested mask with the host's online/cpuset-allowed CPUs and exits 0
+/// whenever the intersection is non-empty, so `taskset`'s exit status cannot
+/// decide whether a host can run a native oracle requiring all `count` CPUs.
+fn host_affinity_allows_contiguous_cpus(count: usize) -> bool {
+    if count == 0 || count > libc::CPU_SETSIZE as usize {
+        return false;
+    }
+    // SAFETY: `cpu_set_t` is a plain bitset initialized by `sched_getaffinity`.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let rc =
+        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+    rc == 0 && affinity_mask_allows_contiguous_cpus(&set, count)
+}
+
+/// Whether `apic_ids` maps every logical CPU `cpu` to initial APIC ID `cpu`.
+fn apic_ids_are_identity(apic_ids: &[usize]) -> bool {
+    apic_ids
+        .iter()
+        .enumerate()
+        .all(|(cpu, &apic_id)| apic_id == cpu)
+}
+
+/// Query `CPUID.(EAX=1):EBX[31:24]` (initial APIC ID) on each host logical
+/// CPU `0..count` in a short-lived probe thread so the caller's affinity mask
+/// is untouched. Returns `None` if `0..count` are not all in the caller's
+/// affinity mask or pinning the probe thread to any CPU fails.
+fn probe_host_initial_apic_ids(count: usize) -> Option<Vec<usize>> {
+    if !host_affinity_allows_contiguous_cpus(count) {
+        return None;
+    }
+    std::thread::spawn(move || {
+        let mut apic_ids = Vec::with_capacity(count);
+        for cpu in 0..count {
+            // SAFETY: `cpu < count <= CPU_SETSIZE`; `sched_setaffinity(0, ...)`
+            // migrates this probe thread onto `cpu` before returning on Linux.
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::CPU_ZERO(&mut set);
+                libc::CPU_SET(cpu, &mut set);
+            }
+            if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) }
+                != 0
+            {
+                return None;
+            }
+            let apic_id = (std::arch::x86_64::__cpuid(1).ebx >> 24) as usize;
+            apic_ids.push(apic_id);
+        }
+        Some(apic_ids)
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+/// Whether the host exposes contiguous logical CPUs `0..count` in the current
+/// affinity mask AND each logical CPU `cpu` has `CPUID.(EAX=1):EBX[31:24] == cpu`.
+///
+/// `x86_root_host_wait_pinned_park.c` reads `CPUID.(EAX=1):EBX[31:24]` as a
+/// zero-syscall CPU index (it cannot use `getcpu(2)` because Carrick's `getcpu`
+/// filters by task affinity, and `-DMOVE` cannot probe the idle third CPU
+/// beforehand). Carrick vCPUs always expose `apic_id == cpu`, whereas native
+/// Linux hosts (such as 4-vCPU Hyper-V/Azure hosted runners where logical CPU 1
+/// has initial APIC ID 2) do not guarantee identity APIC IDs. When this
+/// precondition does not hold on the host, the native oracle cannot run the
+/// `apic_id()` fixture on that host while Carrick is still checked against the
+/// expected Linux answer.
+fn host_cpus_have_identity_apic_ids(count: usize) -> bool {
+    probe_host_initial_apic_ids(count).is_some_and(|ids| apic_ids_are_identity(&ids))
+}
+
 fn append_tar(builder: &mut tar::Builder<&mut Vec<u8>>, name: &str, bytes: &[u8]) {
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);
@@ -3025,15 +3109,17 @@ fn boot_slot_timer_expires_while_root_waits_on_host(
     let give_up = Duration::from_secs(if using_soft_vcpu() { 60 } else { 10 });
     let mut expected = b"S\n".repeat(sleepers);
     expected.extend_from_slice(b"R1\n");
-    let mut native = clean_std_command("taskset");
-    native.args(["-c", "0-1"]).arg(&elf);
-    let (native_stdout, native_status, _) =
-        run_writing_stdin_after_timer_lines(native, sleepers, give_up);
-    assert_eq!(
-        (native_status.code(), native_stdout.as_slice()),
-        (Some(7), expected.as_slice()),
-        "native oracle"
-    );
+    if host_affinity_allows_contiguous_cpus(2) {
+        let mut native = clean_std_command("taskset");
+        native.args(["-c", "0-1"]).arg(&elf);
+        let (native_stdout, native_status, _) =
+            run_writing_stdin_after_timer_lines(native, sleepers, give_up);
+        assert_eq!(
+            (native_status.code(), native_stdout.as_slice()),
+            (Some(7), expected.as_slice()),
+            "native oracle"
+        );
+    }
     let run_dir = dir.path().join("run");
     std::fs::create_dir_all(&run_dir).unwrap();
     let (mut command, _scope) = mounted_run_command(
@@ -3048,13 +3134,11 @@ fn boot_slot_timer_expires_while_root_waits_on_host(
     command.env("CARRICK_EXPOSED_CPUS", "2");
     let (stdout, status, stderr) = run_writing_stdin_after_timer_lines(command, sleepers, give_up);
     assert_eq!(
-        (status.code(), String::from_utf8_lossy(&stdout)),
-        (
-            native_status.code(),
-            String::from_utf8_lossy(&native_stdout)
-        ),
+        (status.code(), stdout.as_slice()),
+        (Some(7), expected.as_slice()),
         "`R0` before an `S`: a sleeper's park on slot 0 expired only after the \
-         root's host read ended. stderr: {}",
+         root's host read ended. stdout: {:?} stderr: {}",
+        String::from_utf8_lossy(&stdout),
         String::from_utf8_lossy(&stderr)
     );
 }
@@ -3081,12 +3165,14 @@ fn mounted_static_x86_boot_slot_timer_expires_on_a_busy_peer_while_root_waits_on
 /// One side's exit status and stdout lines in a pinned-park run.
 type PinnedParkSide = (Option<i32>, Vec<String>);
 
-/// Run the pinned-park fixture natively (`taskset -c 0-<cpus-1>`) and on the
-/// mounted carrier with `cpus` exposed CPUs; the harness writes stdin once a
-/// `P` line came, or at `give_up` writes it anyway (`write_on_give_up`) or
-/// closes it. Returns each side's status and its stdout lines, sorted when
-/// `sort` (the order of the root's and the sleeper's lines is then not the
-/// claim).
+/// Run the pinned-park fixture natively (`taskset -c 0-<cpus-1>`) when the
+/// host satisfies its precondition (`host_cpus_have_identity_apic_ids(cpus)`)
+/// and unconditionally on the mounted carrier with `cpus` exposed CPUs; the
+/// harness writes stdin once a `P` line came, or at `give_up` writes it anyway
+/// (`write_on_give_up`) or closes it. Returns the optional native side's status
+/// and stdout lines, the carrier side's status and stdout lines (sorted when
+/// `sort`, so the order of the root's and sleeper's lines is then not the
+/// claim), and the carrier stderr.
 fn pinned_park_lines(
     defines: &[&str],
     cpus: usize,
@@ -3094,7 +3180,7 @@ fn pinned_park_lines(
     give_up: Duration,
     write_on_give_up: bool,
     sort: bool,
-) -> (PinnedParkSide, PinnedParkSide, String) {
+) -> (Option<PinnedParkSide>, PinnedParkSide, String) {
     let dir = tempfile::tempdir().unwrap();
     let elf = dir.path().join(label);
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3117,10 +3203,20 @@ fn pinned_park_lines(
         }
         lines
     };
-    let mut native = clean_std_command("taskset");
-    native.args(["-c", &format!("0-{}", cpus - 1)]).arg(&elf);
-    let (native_stdout, native_status, _) =
-        run_writing_stdin_after_lines(native, p_line, give_up, write_on_give_up);
+    // Precondition for the native oracle: the fixture uses
+    // `CPUID.(EAX=1):EBX[31:24]` as the logical CPU index (`apic_id(cpu) == cpu`
+    // for every `cpu in 0..cpus`), which holds on Carrick's vCPUs and on hosts
+    // with identity APIC IDs, but not on hosts (e.g. Hyper-V/Azure runners)
+    // where logical CPU 1 has initial APIC ID 2.
+    let native = if host_cpus_have_identity_apic_ids(cpus) {
+        let mut native = clean_std_command("taskset");
+        native.args(["-c", &format!("0-{}", cpus - 1)]).arg(&elf);
+        let (native_stdout, native_status, _) =
+            run_writing_stdin_after_lines(native, p_line, give_up, write_on_give_up);
+        Some((native_status.code(), sorted(&native_stdout)))
+    } else {
+        None
+    };
     let run_dir = dir.path().join("run");
     std::fs::create_dir_all(&run_dir).unwrap();
     let (mut command, _scope) = mounted_run_command(
@@ -3136,7 +3232,7 @@ fn pinned_park_lines(
     let (stdout, status, stderr) =
         run_writing_stdin_after_lines(command, p_line, give_up, write_on_give_up);
     (
-        (native_status.code(), sorted(&native_stdout)),
+        native,
         (status.code(), sorted(&stdout)),
         String::from_utf8_lossy(&stderr).into_owned(),
     )
@@ -3155,15 +3251,14 @@ fn mounted_static_x86_lent_park_of_a_pinned_thread_stays_on_its_cpu() {
         return;
     }
     let give_up = Duration::from_secs(if using_soft_vcpu() { 6 } else { 3 });
+    let expected = (Some(7), vec!["P0".to_owned(), "R1".to_owned()]);
     let (native, carrick, stderr) =
         pinned_park_lines(&[], 2, "root-host-wait-pinned-park", give_up, true, true);
+    if let Some(native) = native {
+        assert_eq!(native, expected, "native oracle");
+    }
     assert_eq!(
-        native,
-        (Some(7), vec!["P0".to_owned(), "R1".to_owned()]),
-        "native oracle"
-    );
-    assert_eq!(
-        carrick, native,
+        carrick, expected,
         "`P1`: a peer adopted the park of a thread pinned to CPU 0. stderr: {stderr}"
     );
 }
@@ -3181,6 +3276,7 @@ fn mounted_static_x86_affinity_change_rehomes_a_lent_park() {
         return;
     }
     let give_up = Duration::from_secs(if using_soft_vcpu() { 30 } else { 10 });
+    let expected = (Some(7), vec!["PT".to_owned(), "R1".to_owned()]);
     let (native, carrick, stderr) = pinned_park_lines(
         &["-DMOVE"],
         3,
@@ -3189,13 +3285,11 @@ fn mounted_static_x86_affinity_change_rehomes_a_lent_park() {
         false,
         false,
     );
+    if let Some(native) = native {
+        assert_eq!(native, expected, "native oracle");
+    }
     assert_eq!(
-        native,
-        (Some(7), vec!["PT".to_owned(), "R1".to_owned()]),
-        "native oracle"
-    );
-    assert_eq!(
-        carrick, native,
+        carrick, expected,
         "no `PT` line while the root waited: the moved park was stranded. stderr: {stderr}"
     );
 }
@@ -4114,16 +4208,24 @@ fn mounted_static_x86_live_thread_per_cpu_on_three_or_more_cpus() {
     x86_process_entry::compile_static_fixture(&source, &elf, &["-O2", "-pthread"]);
     for count in [3u32, 4, 8] {
         let expected = format!("cpus={count}\n");
-        let native = Command::new("taskset")
-            .arg("-c")
-            .arg(format!("0-{}", count - 1))
-            .arg(&elf)
-            .timeout(Duration::from_secs(10))
-            .output()
-            .expect("run native topology oracle");
-        // A host with fewer CPUs cannot pin the oracle; the expected line
-        // is the exposure itself.
-        if native.status.success() {
+        // Run the native oracle only when the host's online/affinity CPU set
+        // includes every CPU `0..count`. `taskset -c 0-<count-1>` intersects
+        // with the allowed set and exits 0 on fewer-CPU hosts, printing the
+        // host's smaller CPU count instead of failing.
+        if host_affinity_allows_contiguous_cpus(count as usize) {
+            let native = clean_command("taskset")
+                .arg("-c")
+                .arg(format!("0-{}", count - 1))
+                .arg(&elf)
+                .timeout(Duration::from_secs(10))
+                .output()
+                .expect("run native topology oracle");
+            assert!(
+                native.status.success(),
+                "native oracle failed on cpus={count}: status={:?} stderr={}",
+                native.status.code(),
+                String::from_utf8_lossy(&native.stderr),
+            );
             assert_eq!(native.stdout, expected.as_bytes(), "native oracle");
         }
         let run_dir = dir.path().join(format!("run-{count}"));
@@ -4147,6 +4249,78 @@ fn mounted_static_x86_live_thread_per_cpu_on_three_or_more_cpus() {
             (Some(0), expected.as_str().into()),
             "cpus={count}: stderr={}",
             String::from_utf8_lossy(&guest.stderr),
+        );
+    }
+}
+
+/// #3916: native oracle applicability checks reflect the host's real
+/// `sched_getaffinity` mask and CPUID leaf-1 initial APIC IDs rather than
+/// `taskset`'s exit status or assuming identity APIC IDs on every runner.
+#[test]
+fn native_oracle_host_cpu_preconditions_reject_short_sparse_and_non_identity_apic_hosts() {
+    let make_mask = |cpus: &[usize]| {
+        // SAFETY: `cpu_set_t` is a plain bitset.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::CPU_ZERO(&mut set);
+            for &cpu in cpus {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        set
+    };
+    let four_cpu = make_mask(&[0, 1, 2, 3]);
+    assert!(affinity_mask_allows_contiguous_cpus(&four_cpu, 3));
+    assert!(affinity_mask_allows_contiguous_cpus(&four_cpu, 4));
+    assert!(!affinity_mask_allows_contiguous_cpus(&four_cpu, 8));
+    assert!(!affinity_mask_allows_contiguous_cpus(&four_cpu, 0));
+
+    let sparse = make_mask(&[0, 2, 3, 4]);
+    assert!(affinity_mask_allows_contiguous_cpus(&sparse, 1));
+    assert!(!affinity_mask_allows_contiguous_cpus(&sparse, 2));
+    assert!(!affinity_mask_allows_contiguous_cpus(&sparse, 4));
+
+    assert!(apic_ids_are_identity(&[0, 1, 2]));
+    assert!(!apic_ids_are_identity(&[0, 2, 4]));
+    assert!(!apic_ids_are_identity(&[0, 2, 1]));
+    assert!(!apic_ids_are_identity(&[1, 2, 3]));
+
+    // Live `sched_getaffinity` check on a thread pinned to CPUs 0..4 (the
+    // 4-CPU hosted runner shape): 3 and 4 are allowed, 8 is refused.
+    if host_affinity_allows_contiguous_cpus(4) {
+        let (allow_4, allow_8) = std::thread::spawn(move || {
+            // SAFETY: CPUs 0..4 are verified in the caller's affinity mask.
+            assert_eq!(
+                unsafe {
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &four_cpu)
+                },
+                0
+            );
+            (
+                host_affinity_allows_contiguous_cpus(4),
+                host_affinity_allows_contiguous_cpus(8),
+            )
+        })
+        .join()
+        .unwrap();
+        assert!(allow_4, "4-CPU affinity mask must allow 4 contiguous CPUs");
+        assert!(
+            !allow_8,
+            "4-CPU affinity mask must refuse 8 contiguous CPUs"
+        );
+    }
+
+    // Live CPUID probe returns one distinct initial APIC ID per probed CPU.
+    if host_affinity_allows_contiguous_cpus(3) {
+        let mut apic_ids =
+            probe_host_initial_apic_ids(3).expect("probe initial APIC IDs on CPUs 0..3");
+        assert_eq!(apic_ids.len(), 3);
+        apic_ids.sort_unstable();
+        apic_ids.dedup();
+        assert_eq!(
+            apic_ids.len(),
+            3,
+            "distinct logical CPUs have distinct APIC IDs"
         );
     }
 }
