@@ -1771,13 +1771,6 @@ impl Drop for HostFdOwner {
 pub struct HostFdRef {
     owner: Arc<HostFdOwner>,
     _ipc_subscription: Option<Arc<crate::el1_ipc::HostSubscription>>,
-    /// The immutable-lower descriptor this one replaced after a metadata
-    /// copy-up (#3963), held until the last reference to the replacement
-    /// drops. Closing it mid-life made a later path `stat` of the copied-up
-    /// file report the upper's host inode instead of the lower's `st_ino`
-    /// (witnessed by `fd_metadata_on_a_lower_descriptor_copies_up_*`); the
-    /// exact consumer of the freed descriptor is tracked as a follow-up.
-    _retired_lower: Option<Arc<HostFdOwner>>,
 }
 
 impl std::os::fd::AsFd for HostFdRef {
@@ -1814,7 +1807,6 @@ impl HostFdRef {
                 inode_identity: std::sync::OnceLock::new(),
             }),
             _ipc_subscription: None,
-            _retired_lower: None,
         }
     }
 
@@ -1834,7 +1826,6 @@ impl HostFdRef {
                 inode_identity: std::sync::OnceLock::new(),
             }),
             _ipc_subscription: None,
-            _retired_lower: None,
         };
         let identity = owner.inode_identity();
         (owner, identity)
@@ -1954,11 +1945,10 @@ impl HostFdRef {
                 )
             };
         }
-        let (mut next, _) = Self::adopt_with_identity(
+        let (next, _) = Self::adopt_with_identity(
             upper.into_raw_fd(),
             carrick_guest_mem::PrivateFileSource::Mutable,
         );
-        next._retired_lower = Some(Arc::clone(&self.owner));
         if offset != 0 {
             next.record_sequential_io();
         }
