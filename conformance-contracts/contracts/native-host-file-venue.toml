@@ -211,6 +211,8 @@ embed = [
   "KVM production: carrick-vmm-kvm::cpl0_entry::serial_host_fork_child_legacy_metadata_syscalls_match_linux",
   "KVM CLI root + fork child: carrick-cli::x86_kvm_run::mounted_static_x86_proc_modules_and_socket_errnos (#3834: root and fork child open and read /proc/modules, /proc/version, /proc/filesystems, and x86 /proc/cpuinfo with zero openat refusals while /proc/self/status stays refused ENOSYS on KVM x86 and soft-x86)",
   "KVM CLI and soft x86: carrick-cli::x86_kvm_run::mounted_static_x86_host_file_map_refusal_reaches_guest_and_census (#3951: a private mmap of implicit stdin crosses CPL0 once, returns the host refusal as ENOSYS, and increments host_file_venue once)",
+  "KVM production: carrick-vmm-kvm::cpl0_initial_mm::serial_host_root_fd_metadata_on_lower_copies_up_and_keeps_lower (#3963: descriptor metadata and cursor survive copy-up while the image lower stays unchanged)",
+  "Soft A64 production: carrick-cli::a64_soft_run::soft_run_fd_metadata_on_a_lower_file_copies_up_and_keeps_the_lower (#3963: live guest descriptor metadata over a layered root with host-side lower assertions)",
 ]
 
 [bindings.unresolved]
