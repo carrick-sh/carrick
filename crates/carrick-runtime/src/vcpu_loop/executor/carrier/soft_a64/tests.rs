@@ -588,6 +588,15 @@ type PoolCompletion = Result<super::super::forward::GuestTerminal, String>;
 /// (the seat still holds the failed task), and that second report must not
 /// hide the first.
 fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelContext) {
+    run_root_pool_after(elf, |_| {})
+}
+
+/// [`run_root_pool`], with `before_activation` run on the root's context
+/// after the pool is assembled and before the root is activated.
+fn run_root_pool_after(
+    elf: &[u8],
+    before_activation: impl FnOnce(&KernelContext),
+) -> (PoolCompletion, Result<(), String>, KernelContext) {
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -670,6 +679,7 @@ fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelConte
         start_gate,
     )
     .expect("the root's activation proof");
+    before_activation(&context);
     pool.dormant
         .activate(&pool.scheduler, Arc::clone(context.thread()), proof)
         .expect("activate the root");
@@ -709,6 +719,48 @@ fn soft_a64_root_sleep_parks_and_resumes_through_the_shared_executor() {
     assert!(
         started.elapsed() >= std::time::Duration::from_millis(6),
         "the root exited before its two 3 ms sleeps elapsed: a sleep never parked"
+    );
+}
+
+/// #3988 negative witness: a member that a closing group cancelled
+/// (`terminal_requested`) and that turns out to be the group's last thread
+/// holds no process status. The production pool refuses the retirement with
+/// a carrier error and leaves the thread in the graph, unretired; it never
+/// publishes a Linux status of its own. Before #3988 this run settled as
+/// `Ok(Exited(0))`: the member's literal 0 became the process status.
+///
+/// The closing request is the published host-exit word EL1's closing owner
+/// writes; here no owner holds the process's exit custody, so the kernel
+/// answers `LastThreadRequiresTaskExit` at the member's next entry boundary
+/// (`before_next_entry`, after its forwarded `getpid`).
+#[test]
+fn soft_a64_terminal_owner_refuses_a_cancelled_last_member_status() {
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let elf = program_elf(
+        &[
+            0xd280_1588, // movz x8, #172 (getpid)
+            0xd400_0001, // svc #0
+            0x1400_0000, // b .
+        ],
+        &[],
+    );
+    let (completion, _shutdown, context) = run_root_pool_after(&elf, |context| {
+        context.thread().control_slot().request_host_exit();
+    });
+    let error = completion.expect_err(
+        "a cancelled last member published a process status; only the closing owner may",
+    );
+    assert!(
+        error.contains("only the closing owner's root exit carries the process status"),
+        "the run failed for another reason: {error}"
+    );
+    assert!(
+        context.exact_thread_is_live(),
+        "the refused member was retired from the kernel graph"
+    );
+    assert!(
+        context.thread().control_slot().host_retirement().is_none(),
+        "the refused member published a host retirement receipt"
     );
 }
 

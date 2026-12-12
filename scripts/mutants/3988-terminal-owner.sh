@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mutants for #3988 (L2a of #3948): each reverts one production site of the
-# soft A64 terminal-owner change, runs the `soft_run_terminal_owner` rows on a
+# soft A64 terminal-owner change, runs the `terminal_owner` rows on a
 # Linux arm64 host, and restores the tree.
 # Usage: scripts/mutants/3988-terminal-owner.sh [mutant...]
 # Prints `<mutant>: KILLED (...)` or `<mutant>: SURVIVED`; exits nonzero when
@@ -88,11 +88,17 @@ for one in ${@:-M-bypass-idle-settle M-no-owner-take M-merge-native-fatal M-lite
     git checkout -- "$F"
     mutate "$one" || { echo "$one: MUTATION FAILED"; status=1; continue; }
     log="$LOG_DIR/mutant-$one.log"
-    CARRICK_SOFT_A64_TESTS=a64_soft_run CARRICK_SOFT_A64_LOG_DIR="$LOG_DIR/$one" \
-        just test-soft-a64-runtime soft_run_terminal_owner > "$log" 2>&1
+    # The cancelled-last-member refusal is witnessed by the runtime lib row
+    # (no guest row reaches that arm); every other site by the CLI rows.
+    case "$one" in
+        M-literal-zero) targets=lib ;;
+        *) targets=a64_soft_run ;;
+    esac
+    CARRICK_SOFT_A64_TESTS=$targets CARRICK_SOFT_A64_LOG_DIR="$LOG_DIR/$one" \
+        just test-soft-a64-runtime terminal_owner > "$log" 2>&1
     rc=$?
     if [ $rc -ne 0 ]; then
-        echo "$one: KILLED (exit $rc) $(grep -E '^test soft_run_terminal_owner.*FAILED|^error(\[|:)' "$log" | tr '\n' ' ')"
+        echo "$one: KILLED (exit $rc) $(grep -E '^test .*terminal_owner.*FAILED|^error(\[|:)' "$log" | tr '\n' ' ')"
     else
         echo "$one: SURVIVED"
         status=1
