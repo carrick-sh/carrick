@@ -334,6 +334,10 @@
   ],
   "authority_debt_admissions": [
     {
+      "owner": "carrick_kernel::dispatch::fs::attr::FsView<'a>::with_held_lower_copied_up",
+      "issue": 3606
+    },
+    {
       "owner": "carrick_softcpu_aarch64_host::facade::soft_stamped_slot",
       "issue": 3592
     },

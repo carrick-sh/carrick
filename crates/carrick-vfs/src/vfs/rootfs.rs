@@ -64,6 +64,122 @@ use super::{
 /// dispatcher's existing fs syscalls each touch one or both of these
 /// state pieces directly, and rewriting them all at once is the
 /// follow-up step.
+/// The host descriptor behind an open description, classified by the layer
+/// it was opened on (#3963). An immutable-lower descriptor names the shared,
+/// digest-keyed image-layer cache file itself, so the fd metadata setters
+/// ([`RootFsVfs::fset_mode`], [`RootFsVfs::fset_owner`],
+/// [`RootFsVfs::fset_times`]) accept only a [`MutableHostFd`]; a metadata
+/// change through a lower description copies the path up instead
+/// ([`RootFsVfs::copy_up_for_metadata`]).
+#[derive(Clone, Copy, Debug)]
+pub enum DescriptionHostFd<'a> {
+    /// A writable-layer (upper or plain host) descriptor.
+    Mutable(MutableHostFd<'a>),
+    /// A descriptor of the immutable cached lower: read-only by type.
+    ImmutableLower(ImmutableLowerFd<'a>),
+}
+
+impl<'a> DescriptionHostFd<'a> {
+    /// Classify `fd` by the layer its opener recorded for it.
+    ///
+    /// # Safety
+    ///
+    /// `source` must be the layer the vfs opener reported for this very
+    /// descriptor (`OpenDispatchResult::HostFile::source`, the
+    /// [`RootFsVfs::dentry_fast_open`] tag), or `Mutable` for a descriptor
+    /// no rootfs opener issued. Claiming `Mutable` for an immutable-lower
+    /// descriptor would let the fd metadata setters write the shared
+    /// image-layer cache file (#3963), so safe code cannot mint the
+    /// writable authority:
+    ///
+    /// ```compile_fail,E0133
+    /// fn forge(
+    ///     vfs: &carrick_vfs::vfs::RootFsVfs,
+    /// ) -> Option<carrick_vfs::vfs::rootfs::MutableHostFd<'static>> {
+    ///     let (lower, ..) = vfs.dentry_fast_open("/etc/passwd", false).ok()?;
+    ///     let lower: &'static std::os::fd::OwnedFd = Box::leak(Box::new(lower));
+    ///     match carrick_vfs::vfs::rootfs::DescriptionHostFd::classify(
+    ///         std::os::fd::AsFd::as_fd(lower),
+    ///         carrick_guest_mem::PrivateFileSource::Mutable,
+    ///     ) {
+    ///         carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(fd) => Some(fd),
+    ///         _ => None,
+    ///     }
+    /// }
+    /// ```
+    pub unsafe fn classify(
+        fd: std::os::fd::BorrowedFd<'a>,
+        source: carrick_guest_mem::PrivateFileSource,
+    ) -> Self {
+        match source {
+            carrick_guest_mem::PrivateFileSource::Mutable => Self::Mutable(MutableHostFd(fd)),
+            carrick_guest_mem::PrivateFileSource::ImmutableLower => {
+                Self::ImmutableLower(ImmutableLowerFd(fd))
+            }
+        }
+    }
+}
+
+/// A writable-layer host descriptor: the only kind the fd metadata setters
+/// accept. Minted only by [`DescriptionHostFd::classify`] (or, in tests, by
+/// the crate itself).
+#[derive(Clone, Copy, Debug)]
+pub struct MutableHostFd<'a>(std::os::fd::BorrowedFd<'a>);
+
+impl MutableHostFd<'_> {
+    /// The raw host descriptor.
+    pub fn raw(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.0)
+    }
+}
+
+/// A descriptor of the immutable cached lower. It has no path to the fd
+/// metadata setters:
+///
+/// ```compile_fail,E0308
+/// fn chmod_lower(
+///     vfs: &carrick_vfs::vfs::RootFsVfs,
+///     lower: carrick_vfs::vfs::rootfs::ImmutableLowerFd<'_>,
+/// ) {
+///     vfs.fset_mode(lower, 0o600);
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// fn chown_lower(
+///     vfs: &carrick_vfs::vfs::RootFsVfs,
+///     lower: carrick_vfs::vfs::rootfs::ImmutableLowerFd<'_>,
+/// ) {
+///     vfs.fset_owner(lower, None, None);
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// fn touch_lower(
+///     vfs: &carrick_vfs::vfs::RootFsVfs,
+///     lower: carrick_vfs::vfs::rootfs::ImmutableLowerFd<'_>,
+/// ) {
+///     let _ = vfs.fset_times(lower, None, None);
+/// }
+/// ```
+///
+/// Nor can it be minted as a writable one outside this module:
+///
+/// ```compile_fail,E0423
+/// fn forge(fd: std::os::fd::BorrowedFd<'_>) -> carrick_vfs::vfs::rootfs::MutableHostFd<'_> {
+///     carrick_vfs::vfs::rootfs::MutableHostFd(fd)
+/// }
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct ImmutableLowerFd<'a>(std::os::fd::BorrowedFd<'a>);
+
+impl ImmutableLowerFd<'_> {
+    /// The raw host descriptor, for reads (fstat, pread, xattr reads) only.
+    pub fn raw(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.0)
+    }
+}
+
 pub struct RootFsVfs {
     pub rootfs: Option<RootFs>,
     pub overlay: Box<dyn FsBackend>,
@@ -141,6 +257,10 @@ pub enum OpenDispatchResult {
         /// guest inode even after `unlink` or rename-over drops the origin map
         /// entry.
         guest_ino: Option<u64>,
+        /// The layer `host_fd` was opened on (#3963): `ImmutableLower` names
+        /// the shared image-layer cache file itself, which the dispatcher
+        /// must never hand to an fd metadata setter.
+        source: carrick_guest_mem::PrivateFileSource,
     },
     /// An existing directory. The listing is NOT taken here: the dispatcher
     /// lists a directory when the guest first reads it (`getdents64`), which
@@ -904,6 +1024,8 @@ impl RootFsVfs {
 
     /// Set mode on path and update dentry cache.
     pub fn set_mode(&self, path: &str, mode: u32) -> Result<(), BackendError> {
+        self.copy_up_for_metadata(path)
+            .map_err(BackendError::Namespace)?;
         let inode = self.path_inode_identity(path);
         let res = self.overlay.set_mode(path, mode);
         match &res {
@@ -922,6 +1044,8 @@ impl RootFsVfs {
         uid: Option<carrick_abi::NsUid>,
         gid: Option<carrick_abi::NsGid>,
     ) -> Result<(), BackendError> {
+        self.copy_up_for_metadata(path)
+            .map_err(BackendError::Namespace)?;
         let inode = self.path_inode_identity(path);
         let res = self.overlay.set_owner(path, uid, gid);
         match &res {
@@ -934,7 +1058,8 @@ impl RootFsVfs {
     }
 
     /// Set mode on an open host file descriptor and update dentry cache.
-    pub fn fset_mode(&self, raw_fd: std::os::fd::RawFd, mode: u32) {
+    pub fn fset_mode(&self, fd: MutableHostFd<'_>, mode: u32) {
+        let raw_fd = fd.raw();
         crate::fs_backend::fset_mode(Some(&self.dentry_cache.coherence), raw_fd, mode);
         self.overlay.note_meta_xattr_written();
         self.invalidate_host_fd(raw_fd);
@@ -956,13 +1081,69 @@ impl RootFsVfs {
 
     pub fn fset_owner(
         &self,
-        raw_fd: std::os::fd::RawFd,
+        fd: MutableHostFd<'_>,
         uid: Option<carrick_abi::NsUid>,
         gid: Option<carrick_abi::NsGid>,
     ) {
+        let raw_fd = fd.raw();
         crate::fs_backend::fset_owner_xattr(Some(&self.dentry_cache.coherence), raw_fd, uid, gid);
         self.overlay.note_meta_xattr_written();
         self.invalidate_host_fd(raw_fd);
+    }
+
+    /// `futimens(2)` on an open writable-layer host descriptor (`None` is
+    /// `UTIME_OMIT`). Returns the host errno, as a Linux errno, on failure.
+    pub fn fset_times(
+        &self,
+        fd: MutableHostFd<'_>,
+        atime: Option<(i64, i64)>,
+        mtime: Option<(i64, i64)>,
+    ) -> Result<(), LinuxErrno> {
+        let to_ts = |t: Option<(i64, i64)>| match t {
+            Some((sec, nsec)) => libc::timespec {
+                tv_sec: sec as libc::time_t,
+                tv_nsec: nsec as libc::c_long,
+            },
+            None => libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+        };
+        let times = [to_ts(atime), to_ts(mtime)];
+        // SAFETY: `fd` is a live borrowed host descriptor and `times` is a
+        // two-element timespec array.
+        if unsafe { libc::futimens(fd.raw(), times.as_ptr()) } < 0 {
+            return Err(crate::host_to_linux_errno(carrick_portable::errno()));
+        }
+        Ok(())
+    }
+
+    /// Copy `path` up from the immutable cached lower before a metadata
+    /// change (mode, owner, times, xattrs) lands on it (#3963), through the
+    /// shared #3615 staging (`copy_up_lower_entry`). The lower is the
+    /// shared image-layer cache: a metadata write must never reach it.
+    ///
+    /// A no-op when the writable layer already holds `path` (or a whiteout
+    /// for it), when the root has no immutable host lower, or when `path`
+    /// names a lower DIRECTORY (directories are not copied up; their
+    /// metadata keeps today's behaviour) or nothing at all (the setter then
+    /// reports its own errno).
+    pub fn copy_up_for_metadata(&self, path: &str) -> Result<(), LinuxErrno> {
+        // A root without a lower pays nothing; a writable-layer entry needs
+        // no copy.
+        let Some(rootfs) = self.rootfs.as_ref() else {
+            return Ok(());
+        };
+        if self.overlay.lookup_kind(path).is_some() {
+            return Ok(());
+        }
+        let Some(lower) = rootfs.immutable_real_stat(path, false) else {
+            return Ok(());
+        };
+        if matches!(lower.kind, RootFsEntryKind::Directory) {
+            return Ok(());
+        }
+        self.copy_up_lower_entry(path).map(|_| ())
     }
 
     /// Set times on path and update dentry cache.
@@ -973,6 +1154,8 @@ impl RootFsVfs {
         mtime: Option<(i64, i64)>,
         nofollow: bool,
     ) -> Result<(), BackendError> {
+        self.copy_up_for_metadata(path)
+            .map_err(BackendError::Namespace)?;
         let inode = self.path_inode_identity(path);
         let res = self.overlay.set_times(path, atime, mtime, nofollow);
         match &res {
@@ -1098,6 +1281,7 @@ impl RootFsVfs {
         if !is_guest_xattr_namespace(name) || is_internal_carrick_xattr(name) {
             return Err(carrick_abi::LINUX_ENODATA);
         }
+        self.copy_up_for_metadata(path)?;
         let inode = self.path_inode_identity(path);
         let overlay_res = self.overlay.remove_xattr(path, name, follow);
         if overlay_res.is_ok() {
@@ -1131,9 +1315,50 @@ impl RootFsVfs {
         flags: i32,
         follow: bool,
     ) -> Result<(), LinuxErrno> {
+        self.copy_up_for_metadata(path)?;
         let inode = self.path_inode_identity(path);
         self.overlay.set_xattr(path, name, value, flags, follow)?;
         self.dentry_cache.inode_changed(path, inode);
+        Ok(())
+    }
+
+    /// `fsetxattr(2)` on an open writable-layer host descriptor: the
+    /// descriptor form of [`Self::set_xattr`], so a held lower file's
+    /// attribute lands on its verified copy, never on the name (#3963).
+    pub fn fset_xattr(
+        &self,
+        fd: MutableHostFd<'_>,
+        name: &str,
+        value: &[u8],
+        flags: i32,
+    ) -> Result<(), LinuxErrno> {
+        use crate::fs_backend::{is_guest_xattr_namespace, is_internal_carrick_xattr};
+        use crate::vfs::errno::HostSyscallResult as _;
+        if !is_guest_xattr_namespace(name) || is_internal_carrick_xattr(name) {
+            return Err(carrick_abi::LINUX_ENOTSUP);
+        }
+        let cname = std::ffi::CString::new(name).map_err(|_| carrick_abi::LINUX_EINVAL)?;
+        let mut opts: libc::c_int = 0;
+        let xflags = carrick_abi::LinuxXattrFlags::from_bits_truncate(flags);
+        if xflags.contains(carrick_abi::LinuxXattrFlags::CREATE) {
+            opts |= carrick_portable::XATTR_CREATE;
+        }
+        if xflags.contains(carrick_abi::LinuxXattrFlags::REPLACE) {
+            opts |= carrick_portable::XATTR_REPLACE;
+        }
+        // SAFETY: `fd` is a live borrowed descriptor, `cname` is
+        // NUL-terminated and `value` is a live buffer of its length.
+        let rc = unsafe {
+            carrick_portable::fsetxattr(
+                fd.raw(),
+                cname.as_ptr(),
+                value.as_ptr() as *const libc::c_void,
+                value.len() as libc::size_t,
+                opts,
+            )
+        };
+        rc.host_syscall_errno()?;
+        self.invalidate_host_fd(fd.raw());
         Ok(())
     }
 
@@ -1476,6 +1701,7 @@ impl RootFsVfs {
                         metadata,
                         writable: writable_request,
                         guest_ino: None,
+                        source: carrick_guest_mem::PrivateFileSource::Mutable,
                     });
                 }
                 let backend_md = self.overlay.metadata(path);
@@ -1503,6 +1729,7 @@ impl RootFsVfs {
                         metadata,
                         writable: writable_request,
                         guest_ino: None,
+                        source: carrick_guest_mem::PrivateFileSource::Mutable,
                     });
                 }
                 if let Some(contents) = self.overlay.shared_file_contents(path) {
@@ -1625,6 +1852,7 @@ impl RootFsVfs {
                             metadata: md,
                             writable: writable_request,
                             guest_ino: None,
+                            source: carrick_guest_mem::PrivateFileSource::Mutable,
                         });
                     }
                     // INVARIANT: reaching this branch required reading metadata
@@ -1644,6 +1872,7 @@ impl RootFsVfs {
                             metadata,
                             writable: false,
                             guest_ino: None,
+                            source: carrick_guest_mem::PrivateFileSource::ImmutableLower,
                         });
                     }
                     if writable_request || want_trunc {
@@ -1658,6 +1887,7 @@ impl RootFsVfs {
                                 metadata: host_metadata,
                                 writable: writable_request,
                                 guest_ino: None,
+                                source: carrick_guest_mem::PrivateFileSource::Mutable,
                             });
                         }
                         if want_trunc {
@@ -2106,11 +2336,19 @@ impl RootFsVfs {
                         .read_shared(path)
                         .map_err(crate::vfs::errno::rootfs_errno)?
                 };
+                // The lower's guest-visible xattrs travel with the copy
+                // (#3963): a metadata change must never drop them.
+                let xattrs = self.lower_guest_xattrs(rootfs, path)?;
                 self.overlay
                     .create_file_from_rootfs(
                         path,
                         Arc::clone(&data),
-                        crate::fs_backend::CopyUpMetadata { mode, owner, times },
+                        crate::fs_backend::CopyUpMetadata {
+                            mode,
+                            owner,
+                            times,
+                            xattrs,
+                        },
                     )
                     .map_err(map_backend_err)?;
                 Some(data)
@@ -2124,6 +2362,33 @@ impl RootFsVfs {
         }
         self.dentry_cache.inode_changed(path, upper_inode);
         Ok(CopyUpResult { contents })
+    }
+
+    /// The guest-visible extended attributes (`user.*`, never Carrick's
+    /// own) of the immutable-lower entry at `path`, for a copy-up.
+    fn lower_guest_xattrs(
+        &self,
+        rootfs: &RootFs,
+        path: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, VfsError> {
+        let Some(lower) = rootfs.immutable_backend() else {
+            return Ok(Vec::new());
+        };
+        let names = match lower.list_xattr(path, false) {
+            Ok(names) => names,
+            Err(errno) if errno == carrick_abi::LINUX_EOPNOTSUPP => return Ok(Vec::new()),
+            Err(errno) => return Err(errno),
+        };
+        let mut xattrs = Vec::with_capacity(names.len());
+        for name in names {
+            match lower.get_xattr(path, &name, false) {
+                Ok(value) => xattrs.push((name, value)),
+                // Removed between the list and the read: nothing to carry.
+                Err(errno) if errno == carrick_abi::LINUX_ENODATA => {}
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok(xattrs)
     }
 
     /// Atomically EXCHANGE the two entries `a` and `b` (`renameat2(2)`
@@ -4712,7 +4977,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_rootfs_vfs_fset_owner_and_fset_mode() {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::AsFd;
         let scratch = tempfile::tempdir().unwrap();
         let mut vfs = RootFsVfs::new();
         vfs.set_overlay(Box::new(HostFsBackend::from_path(scratch.path()).unwrap()));
@@ -4726,13 +4991,13 @@ mod tests {
         assert_eq!(st.gid, carrick_abi::NsGid::ROOT);
 
         // Mutate mode via fset_mode
-        vfs.fset_mode(fd.as_raw_fd(), 0o755);
+        vfs.fset_mode(MutableHostFd(fd.as_fd()), 0o755);
         let st2 = vfs.dentry_stat("/testfile", false).unwrap();
         assert_eq!(st2.mode & 0o777, 0o755);
 
         // Mutate owner via fset_owner
         vfs.fset_owner(
-            fd.as_raw_fd(),
+            MutableHostFd(fd.as_fd()),
             Some(carrick_abi::NsUid::new(1001)),
             Some(carrick_abi::NsGid::new(1002)),
         );
@@ -4804,6 +5069,152 @@ mod tests {
             vfs.dentry_readlink("/etc/lower_sym.moved").unwrap(),
             "exec.sh"
         );
+    }
+
+    /// #3963: each metadata setter, alone on its own lower-only file, copies
+    /// it up first and applies there; the immutable lower's mode, owner,
+    /// times and xattrs stay as they were.
+    #[test]
+    fn metadata_setters_copy_a_lower_file_up_and_keep_the_lower() {
+        use std::os::unix::fs::MetadataExt as _;
+        const FILES: [&str; 5] = ["mode", "owner", "times", "xattr", "rmxattr"];
+        let lower = tempfile::tempdir().unwrap();
+        let upper = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(lower.path().join("etc")).unwrap();
+        let mut before = Vec::new();
+        for name in FILES {
+            let file = lower.path().join("etc").join(name);
+            std::fs::write(&file, b"lower\n").unwrap();
+            let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+            // Every lower file carries an unrelated attribute the copy-up
+            // must carry; `rmxattr` also carries the one removed below.
+            let mut seeded: Vec<(&std::ffi::CStr, &[u8])> = vec![(c"user.prior", b"prior-\x80")];
+            if name == "rmxattr" {
+                seeded.push((c"user.keep", b"kept"));
+            }
+            for (attr, value) in seeded {
+                // SAFETY: NUL-terminated path and name, and a live value.
+                let set = unsafe {
+                    carrick_portable::setxattr(
+                        c.as_ptr(),
+                        attr.as_ptr(),
+                        value.as_ptr().cast(),
+                        value.len(),
+                        0,
+                    )
+                };
+                assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+            }
+            let meta = std::fs::metadata(&file).unwrap();
+            before.push((
+                file.clone(),
+                (meta.mode(), meta.mtime(), meta.mtime_nsec()),
+                xattr_names(&file),
+            ));
+        }
+        let mut vfs =
+            RootFsVfs::with_rootfs(RootFs::from_immutable_host_dir(lower.path()).unwrap());
+        vfs.set_overlay(Box::new(HostFsBackend::from_path(upper.path()).unwrap()));
+        let (_fd, lower_st, _, source) = vfs.dentry_fast_open("/etc/mode", false).unwrap();
+        assert_eq!(source, carrick_guest_mem::PrivateFileSource::ImmutableLower);
+        let upper_stat = |path: &str| {
+            let (_fd, st, _, source) = vfs.dentry_fast_open(path, false).unwrap();
+            assert_eq!(
+                source,
+                carrick_guest_mem::PrivateFileSource::Mutable,
+                "{path} was not copied up"
+            );
+            st
+        };
+
+        let path_before = vfs.dentry_stat("/etc/mode", true).unwrap();
+        assert_eq!(path_before.ino, lower_st.ino);
+        vfs.set_mode("/etc/mode", 0o600).unwrap();
+        assert_eq!(
+            vfs.dentry_stat("/etc/mode", true).unwrap().ino,
+            lower_st.ino,
+            "a path stat after the copy-up must keep the lower st_ino"
+        );
+        let st = upper_stat("/etc/mode");
+        assert_eq!(st.ino, lower_st.ino);
+        assert_eq!(st.mode & 0o7777, 0o600);
+
+        vfs.set_owner(
+            "/etc/owner",
+            Some(carrick_abi::NsUid::new(0x8001_2345)),
+            Some(carrick_abi::NsGid::new(0x4003_6789)),
+        )
+        .unwrap();
+        let st = upper_stat("/etc/owner");
+        assert_eq!(
+            (st.uid, st.gid),
+            (
+                carrick_abi::NsUid::new(0x8001_2345),
+                carrick_abi::NsGid::new(0x4003_6789)
+            )
+        );
+
+        vfs.set_times("/etc/times", None, Some((1_100_000_000, 7)), false)
+            .unwrap();
+        assert_eq!(upper_stat("/etc/times").mtime, (1_100_000_000, 7));
+
+        vfs.set_xattr("/etc/xattr", "user.fdmeta", b"v1", 0, true)
+            .unwrap();
+        upper_stat("/etc/xattr");
+        assert_eq!(
+            vfs.get_xattr("/etc/xattr", "user.fdmeta", true).unwrap(),
+            b"v1"
+        );
+
+        // remove_xattr's dentry-cache fallback opens whatever the path
+        // resolves to: without the copy-up that is the lower file itself.
+        assert_eq!(vfs.remove_xattr("/etc/rmxattr", "user.keep", true), Ok(()));
+        upper_stat("/etc/rmxattr");
+        assert_eq!(
+            vfs.get_xattr("/etc/rmxattr", "user.keep", true),
+            Err(carrick_abi::LINUX_ENODATA)
+        );
+        // Each metadata-triggered copy-up carried the lower's unrelated
+        // attribute onto the writable copy (#3963 review P0 6).
+        for name in FILES {
+            assert_eq!(
+                vfs.get_xattr(&format!("/etc/{name}"), "user.prior", true)
+                    .as_deref(),
+                Ok(&b"prior-\x80"[..]),
+                "/etc/{name}: copy-up dropped the lower's xattr"
+            );
+        }
+
+        for (file, (mode, mtime, mtime_nsec), xattrs) in before {
+            let meta = std::fs::metadata(&file).unwrap();
+            assert_eq!(
+                (meta.mode(), meta.mtime(), meta.mtime_nsec()),
+                (mode, mtime, mtime_nsec),
+                "{file:?}: the immutable lower's mode or mtime changed"
+            );
+            assert_eq!(
+                xattr_names(&file),
+                xattrs,
+                "{file:?}: the lower's xattrs changed"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"lower\n");
+        }
+    }
+
+    fn xattr_names(path: &std::path::Path) -> Vec<String> {
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let mut names = vec![0u8; 4096];
+        // SAFETY: `c` is NUL-terminated; `names` is writable for its length.
+        let len = unsafe {
+            carrick_portable::llistxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len())
+        };
+        assert!(len >= 0);
+        names.truncate(len as usize);
+        names
+            .split(|&b| b == 0)
+            .filter(|n| !n.is_empty())
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .collect()
     }
 
     #[test]

@@ -1048,3 +1048,83 @@ fn soft_run_dropped_vcpu_writes_its_slow_path_census() {
     assert_eq!(report["isas"][0]["isa"], "a64", "{report}");
     assert_eq!(report["isas"][0]["slow_path_total"], exits, "{report}");
 }
+
+/// Host-side identity of one lower file: mode, uid, gid, mtime and its
+/// sorted xattr names. The shared image-layer cache must never change.
+type LowerFileIdentity = (u32, u32, u32, i64, i64, Vec<String>);
+
+fn lower_file_identity(path: &Path) -> LowerFileIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let mut names = vec![0u8; 4096];
+    // SAFETY: `c` is NUL-terminated; `names` is writable for its length.
+    let len = unsafe { libc::llistxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    assert!(len >= 0, "llistxattr: {}", std::io::Error::last_os_error());
+    names.truncate(len as usize);
+    let mut list: Vec<String> = names
+        .split(|&b| b == 0)
+        .filter(|n| !n.is_empty())
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect();
+    list.sort();
+    (
+        meta.mode(),
+        meta.uid(),
+        meta.gid(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        list,
+    )
+}
+
+/// #3963, soft A64 over a layered root (immutable host lower, writable
+/// host upper, as a cached image runs): `fchmod`, `fchown`, `futimens` and
+/// `fsetxattr` through an `O_RDONLY` descriptor of a lower file answer 0
+/// and land as Docker's overlay2 copy-up does (`a64_lower_fd_meta.S` checks
+/// `fstat(fd)`, `stat(path)`, `fgetxattr(fd)` and the fd's nonzero file
+/// position), while the lower file's host mode, owner, mtime, xattr list
+/// and bytes stay exactly as they were.
+#[test]
+fn soft_run_fd_metadata_on_a_lower_file_copies_up_and_keeps_the_lower() {
+    const PASSWD: &[u8] = b"root:x:0:0:root:/root:/bin/sh\n";
+    let lower = fixture_rootfs("a64_lower_fd_meta.S", "fdmeta");
+    std::fs::create_dir_all(lower.path().join("etc")).unwrap();
+    let passwd = lower.path().join("etc/passwd");
+    std::fs::write(&passwd, PASSWD).unwrap();
+    std::fs::set_permissions(&passwd, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    let before = lower_file_identity(&passwd);
+    let upper = tempfile::tempdir().unwrap();
+    let out = Command::cargo_bin("carrick")
+        .unwrap()
+        .timeout(Duration::from_secs(120))
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(lower.path())
+        .arg("--upper")
+        .arg(upper.path())
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .args(["--", "/fdmeta"])
+        .output()
+        .expect("run carrick debug soft-run");
+    // The shared lower first: a guest row can pass only by rewriting it.
+    assert_eq!(
+        lower_file_identity(&passwd),
+        before,
+        "the immutable lower's mode, owner, mtime or xattrs changed"
+    );
+    assert_eq!(std::fs::read(&passwd).unwrap(), PASSWD);
+    // A failed step exits with its number after writing its 8-byte result
+    // first on stderr (the run's summary line follows).
+    let failed = out
+        .stderr
+        .get(..8)
+        .map(|raw| i64::from_le_bytes(raw.try_into().unwrap()));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "failed step (exit status) with result {failed:?}; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

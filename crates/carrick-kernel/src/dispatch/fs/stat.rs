@@ -184,6 +184,8 @@ impl<'a> FsView<'a> {
                 fallback,
             } => {
                 let mut host_st: libc::stat = unsafe { std::mem::zeroed() };
+                #[cfg(test)]
+                host_fstat_pause::pause();
                 // SAFETY: host_fd is a live host fd; &host_st is a valid out-param.
                 if unsafe { libc::fstat(host_fd.get(), &mut host_st) } == 0 {
                     let inode_rec = self
@@ -1366,4 +1368,36 @@ pub(in crate::dispatch) fn implicit_stdio_stat_record(
 ) -> StatRecord {
     let (label, mode) = implicit_stdio_label_mode(pty_table, fd);
     StatRecord::synthetic(&label, 0, mode).with_fs_identity(carrick_vfs::FsIdentity::Pipe)
+}
+
+/// A test-only pause between `description_stat_record` taking its raw view
+/// of a `HostFile` descriptor and the host `fstat` of that number, armed for
+/// one thread: the window a concurrent re-target of the description must not
+/// close the borrowed fd in (#3963).
+#[cfg(test)]
+pub(in crate::dispatch) mod host_fstat_pause {
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOK: std::sync::Mutex<Option<(std::thread::ThreadId, Hook)>> =
+        std::sync::Mutex::new(None);
+
+    /// Run `hook` once, inside the next host-file `fstat` window of the
+    /// calling thread.
+    pub(in crate::dispatch) fn arm(hook: Hook) {
+        *HOOK.lock().unwrap() = Some((std::thread::current().id(), hook));
+    }
+
+    pub(super) fn pause() {
+        let hook = {
+            let mut armed = HOOK.lock().unwrap();
+            match armed.as_ref() {
+                Some((thread, _)) if *thread == std::thread::current().id() => {
+                    armed.take().map(|(_, hook)| hook)
+                }
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }

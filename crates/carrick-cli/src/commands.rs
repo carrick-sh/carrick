@@ -955,6 +955,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
             #[cfg(target_os = "linux")]
             DebugCommand::SoftRun {
                 rootfs,
+                upper,
                 el1_elf,
                 workdir,
                 env,
@@ -964,6 +965,7 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 argv,
             } => crate::debug_soft_run::run(&crate::debug_soft_run::SoftRunOptions {
                 rootfs: &rootfs,
+                upper: upper.as_deref(),
                 el1_elf: el1_elf.as_deref(),
                 workdir: workdir.as_deref(),
                 env: &env,

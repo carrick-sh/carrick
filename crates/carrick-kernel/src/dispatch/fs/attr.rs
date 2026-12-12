@@ -77,26 +77,42 @@ impl<'a> FsView<'a> {
             OpenDescription::HostFile {
                 host_fd, metadata, ..
             } => {
-                let to_ts = |t: Option<(i64, i64)>| match t {
-                    Some((sec, nsec)) => libc::timespec {
-                        tv_sec: sec as libc::time_t,
-                        tv_nsec: nsec as libc::c_long,
-                    },
-                    None => libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: libc::UTIME_OMIT,
-                    },
+                let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) =
+                    host_fd.layer_fd()
+                else {
+                    // A descriptor of the immutable cached lower (#3963):
+                    // copy the HELD file up and set the times on the
+                    // verified upper, never on the shared image-layer cache
+                    // file this fd names.
+                    let path = metadata.path.to_string_lossy().into_owned();
+                    drop(open);
+                    let result = self
+                        .with_held_lower_copied_up(description, |upper| {
+                            self.fs.rootfs_vfs.fset_times(upper, atime, mtime)
+                        })
+                        .and_then(|bound| match bound {
+                            Some(()) => Ok(()),
+                            None => self
+                                .fs
+                                .rootfs_vfs
+                                .set_times(&path, atime, mtime, false)
+                                .or_else(backend_errno),
+                        });
+                    return match result {
+                        Ok(()) => {
+                            self.fs.rootfs_vfs.notify_inode_changed(&path, None);
+                            DispatchOutcome::Returned { value: 0 }
+                        }
+                        Err(errno) => DispatchOutcome::errno(errno),
+                    };
                 };
-                let times = [to_ts(atime), to_ts(mtime)];
-                let rc = unsafe { libc::futimens(host_fd.raw(), times.as_ptr()) };
-                if rc < 0 {
+                if let Err(errno) = self.fs.rootfs_vfs.fset_times(writable, atime, mtime) {
                     // Best-effort: don't abort the caller on a failed
                     // timestamp set (see the path-branch rationale).
-                    let e = std::io::Error::last_os_error();
                     crate::probes::fs_op(
                         "set_fd_times:futimens_err_besteffort",
-                        &format!("fd={} {e}", fd.0),
-                        e.raw_os_error().unwrap_or(0),
+                        &format!("fd={} errno={}", fd.0, errno.get()),
+                        errno.get(),
                     );
                 } else {
                     let p = metadata.path.to_string_lossy();
@@ -395,13 +411,13 @@ impl<'a> FsView<'a> {
         uid: Option<carrick_abi::NsUid>,
         gid: Option<carrick_abi::NsGid>,
     ) -> DispatchOutcome {
-        let (path, raw_host_fd) =
+        let (path, host_file) =
             match crate::kernel::FileDescription::inspect(description).as_deref() {
                 Some(OpenDescription::HostFile {
                     metadata, host_fd, ..
                 }) => (
                     Some(metadata.path.to_string_lossy().into_owned()),
-                    Some(host_fd.raw()),
+                    Some(host_fd.clone()),
                 ),
                 Some(
                     OpenDescription::File { metadata, .. }
@@ -409,44 +425,192 @@ impl<'a> FsView<'a> {
                 ) => (Some(metadata.path.to_string_lossy().into_owned()), None),
                 _ => (None, None),
             };
-        if let Some(path) = path {
-            if self.mutation_path_needs_task(context, &path) {
+        if let Some(path) = path.as_deref() {
+            if self.mutation_path_needs_task(context, path) {
                 return DispatchOutcome::errno(carrick_abi::LINUX_ENOSYS);
             }
-            let mount = self.fs.vfs_mounts.resolve(&path);
-            let owner = match (&mount, raw_host_fd) {
+            let mount = self.fs.vfs_mounts.resolve(path);
+            let owner = match (&mount, &host_file) {
                 (Some(m), _) => m.vfs.lookup(&m.full_path).ok().map(|md| {
                     (
                         carrick_abi::NsUid::new(md.uid),
                         carrick_abi::NsGid::new(md.gid),
                     )
                 }),
-                (None, Some(raw_fd)) => Some(self.fs.rootfs_vfs.fget_owner(raw_fd)),
-                (None, None) => self.fs.rootfs_vfs.overlay.get_owner(&path),
+                (None, Some(host_fd)) => Some(self.fs.rootfs_vfs.fget_owner(host_fd.raw())),
+                (None, None) => self.fs.rootfs_vfs.overlay.get_owner(path),
             };
             if let Some(errno) = self.chown_permission_errno(owner, uid, gid) {
                 return DispatchOutcome::errno(errno);
+            }
+            if mount.is_none()
+                && host_file
+                    .as_ref()
+                    .is_some_and(HostFdRef::is_immutable_lower)
+            {
+                // A description of the immutable cached lower (#3963): the
+                // owner lands on the verified copy of the HELD file, never
+                // on the name (which may now be another file) or on the
+                // shared image-layer cache file this fd names.
+                let result = self
+                    .with_held_lower_copied_up(description, |upper| {
+                        self.fs.rootfs_vfs.fset_owner(upper, uid, gid);
+                        Ok(())
+                    })
+                    .and_then(|bound| match bound {
+                        Some(()) => Ok(()),
+                        None => self
+                            .fs
+                            .rootfs_vfs
+                            .set_owner(path, uid, gid)
+                            .or_else(backend_errno),
+                    });
+                if let Err(errno) = result {
+                    return DispatchOutcome::errno(errno);
+                }
+                self.clear_setid_on_chown(path);
+                if let Some(context) = context {
+                    self.dnotify_attrib(context, path);
+                }
+                return DispatchOutcome::Returned { value: 0 };
             }
             if let Some(m) = mount {
                 if let Err(errno) = m.vfs.chown(&m.full_path, uid, gid, false) {
                     return DispatchOutcome::errno(errno);
                 }
             } else if let Err(carrick_vfs::fs_backend::BackendError::Host(errno)) =
-                self.fs.rootfs_vfs.set_owner(&path, uid, gid)
+                self.fs.rootfs_vfs.set_owner(path, uid, gid)
             {
                 // The host refused the owner write (#3748): its errno, never
                 // a success with the owner lost.
                 return DispatchOutcome::errno(errno);
             }
-            self.clear_setid_on_chown(&path);
+            self.clear_setid_on_chown(path);
             if let Some(context) = context {
-                self.dnotify_attrib(context, &path);
+                self.dnotify_attrib(context, path);
             }
         }
-        if let Some(raw_fd) = raw_host_fd {
-            self.fs.rootfs_vfs.fset_owner(raw_fd, uid, gid);
+        if let Some(host_fd) = host_file
+            && let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) =
+                host_fd.layer_fd()
+        {
+            self.fs.rootfs_vfs.fset_owner(writable, uid, gid);
         }
         DispatchOutcome::Returned { value: 0 }
+    }
+
+    /// Run the metadata setter `apply` on the writable copy of the file a
+    /// description's immutable-lower host descriptor HOLDS, then move the
+    /// description onto that copy (#3963). Linux overlayfs keeps one inode
+    /// across copy-up, so `fstat(fd)` and later fd metadata calls see the
+    /// change.
+    ///
+    /// The operation is bound to the held inode, never to the name: the
+    /// name is copied up (the #3615 staging), the copy is opened, and the
+    /// opened descriptor must be the copy-up of the held file (its recorded
+    /// origin is the held guest inode, the rule the verified `/proc/self/fd`
+    /// reopen uses). A name that now resolves to another file (renamed
+    /// over, unlinked and replaced) refuses with `EROFS` and changes
+    /// nothing. `apply` writes through the verified descriptor, so a rename
+    /// after the check cannot redirect it. Copy-up and setter errors return
+    /// before anything is published. `Ok(None)`: the upper holds no host
+    /// files, so the caller applies the change by path instead.
+    ///
+    /// Publication pins the held guest inode on the description (as the
+    /// copied-up open path does), carries the file position, and keeps the
+    /// lower descriptor open inside the new owner, so a reader that borrowed
+    /// the lower fd number before the swap never sees it closed or reused.
+    pub(in crate::dispatch) fn with_held_lower_copied_up<R>(
+        &self,
+        description: &Arc<crate::kernel::FileDescription>,
+        apply: impl FnOnce(carrick_vfs::vfs::rootfs::MutableHostFd<'_>) -> Result<R, LinuxErrno>,
+    ) -> Result<Option<R>, LinuxErrno> {
+        // An upper with no host files (a memory upper over a host lower:
+        // `carrick debug soft-run`, tests) has no descriptor to bind to or
+        // re-target onto: the caller copies the name up and applies by path
+        // (`None`). The lower is never written either way.
+        if !self.fs.rootfs_vfs.overlay.serves_dentry_cache() {
+            return Ok(None);
+        }
+        // 1. Snapshot the held file: an owner clone keeps the lower fd open
+        //    for the whole operation.
+        let (path, held, held_guest_ino) =
+            match crate::kernel::FileDescription::inspect(description).as_deref() {
+                Some(OpenDescription::HostFile {
+                    host_fd,
+                    metadata,
+                    base,
+                    ..
+                }) if host_fd.is_immutable_lower() => {
+                    let held_host = host_fd.inode_identity().ok_or(LINUX_EBADF)?;
+                    (
+                        metadata.path.to_string_lossy().into_owned(),
+                        host_fd.clone(),
+                        base.guest_ino().unwrap_or(held_host.ino),
+                    )
+                }
+                _ => return Err(LINUX_EBADF),
+            };
+        // 2. Copy the name up, open the copy and verify it is the held file.
+        self.fs
+            .rootfs_vfs
+            .copy_up_for_metadata(&path)
+            .map_err(|errno| {
+                if errno == LINUX_ENOENT {
+                    LINUX_EROFS
+                } else {
+                    errno
+                }
+            })?;
+        let (upper, _, _, source) = self
+            .fs
+            .rootfs_vfs
+            .dentry_fast_open(&path, false)
+            .map_err(|_| LINUX_EROFS)?;
+        if source != carrick_guest_mem::PrivateFileSource::Mutable {
+            return Err(LINUX_EROFS);
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `upper` is a live owned descriptor; `st` a valid out-param.
+        if unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&upper), &mut st) } != 0 {
+            return Err(LINUX_EROFS);
+        }
+        let upper_identity = carrick_vfs::InodeIdentity::new(st.st_dev as u64, st.st_ino as u64);
+        if self
+            .fs
+            .rootfs_vfs
+            .guest_ino_for_host(upper_identity.dev, upper_identity.ino)
+            != Some(held_guest_ino)
+        {
+            return Err(LINUX_EROFS);
+        }
+        // 3. Mutate the verified inode through its descriptor.
+        // SAFETY: `dentry_fast_open` reported `upper` as a writable-layer
+        // descriptor (checked above).
+        let writable = unsafe {
+            carrick_vfs::vfs::rootfs::DescriptionHostFd::classify(
+                std::os::fd::AsFd::as_fd(&upper),
+                carrick_guest_mem::PrivateFileSource::Mutable,
+            )
+        };
+        let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) = writable else {
+            return Err(LINUX_EROFS);
+        };
+        let result = apply(writable)?;
+        // 4. Publish onto the description, unless another call already did.
+        if let Some(mut open) = crate::kernel::FileDescription::write_for_io(description)
+            && let OpenDescription::HostFile { host_fd, base, .. } = &mut *open
+            && host_fd.same_owner(&held)
+        {
+            // Invalidate the lower inode's cached record while its
+            // descriptor is still the description's: the invalidation
+            // identifies the inode by fstat-ing it.
+            self.invalidate_dentry_host_fd(host_fd.raw());
+            *host_fd = host_fd.retarget_to_upper(upper, upper_identity);
+            base.set_inode(upper_identity);
+            base.set_guest_ino(held_guest_ino);
+        }
+        Ok(Some(result))
     }
 
     /// `chmod` of an open description: the `fchmod` body, shared by the
@@ -484,7 +648,31 @@ impl<'a> FsView<'a> {
             return DispatchOutcome::errno(errno);
         }
         let mode = self.maybe_clear_setgid(&path, mode);
-        if let Some(m) = self.fs.vfs_mounts.resolve(&path) {
+        let held_lower = matches!(
+            crate::kernel::FileDescription::inspect(description).as_deref(),
+            Some(OpenDescription::HostFile { host_fd, .. }) if host_fd.is_immutable_lower()
+        );
+        if held_lower && self.fs.vfs_mounts.resolve(&path).is_none() {
+            // A description of the immutable cached lower (#3963): the mode
+            // lands on the verified copy of the HELD file, never on the
+            // name or on the shared image-layer cache file this fd names.
+            let result = self
+                .with_held_lower_copied_up(description, |upper| {
+                    self.fs.rootfs_vfs.fset_mode(upper, mode);
+                    Ok(())
+                })
+                .and_then(|bound| match bound {
+                    Some(()) => Ok(()),
+                    None => self
+                        .fs
+                        .rootfs_vfs
+                        .set_mode(&path, mode)
+                        .or_else(backend_errno),
+                });
+            if let Err(errno) = result {
+                return DispatchOutcome::errno(errno);
+            }
+        } else if let Some(m) = self.fs.vfs_mounts.resolve(&path) {
             if let Err(errno) = m.vfs.chmod(&m.full_path, mode) {
                 return DispatchOutcome::errno(errno);
             }
@@ -510,7 +698,14 @@ impl<'a> FsView<'a> {
                     host_fd, metadata, ..
                 } => {
                     metadata.mode = mode;
-                    self.fs.rootfs_vfs.fset_mode(host_fd.raw(), mode);
+                    // A held lower's mode already landed on its verified
+                    // copy above (#3963).
+                    if !held_lower
+                        && let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) =
+                            host_fd.layer_fd()
+                    {
+                        self.fs.rootfs_vfs.fset_mode(writable, mode);
+                    }
                 }
                 _ => {}
             }
@@ -865,5 +1060,17 @@ impl<'a> FsView<'a> {
                 Ok(DispatchOutcome::Returned { value: 0 })
             }
         }
+    }
+}
+
+/// What a path metadata setter's backend error answers: its own errno, success
+/// for a backend that keeps no such metadata (`Unsupported`, as the path
+/// calls answer), or `EROFS`.
+fn backend_errno(err: carrick_vfs::fs_backend::BackendError) -> Result<(), LinuxErrno> {
+    match err {
+        carrick_vfs::fs_backend::BackendError::Unsupported => Ok(()),
+        carrick_vfs::fs_backend::BackendError::Host(errno)
+        | carrick_vfs::fs_backend::BackendError::Namespace(errno) => Err(errno),
+        _ => Err(LINUX_EROFS),
     }
 }

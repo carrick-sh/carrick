@@ -2482,12 +2482,12 @@ impl<'a> FsView<'a> {
                 metadata,
                 writable,
                 guest_ino,
+                source,
             } => {
                 debug_assert!(crate::dispatch::net::host_fd_is_nonblocking(host_fd));
-                let (host_fd_ref, inode) = HostFdRef::adopt_with_identity(
-                    host_fd,
-                    carrick_guest_mem::PrivateFileSource::Mutable,
-                );
+                // The opener's layer travels with the descriptor (#3963): an
+                // immutable-lower fd stays read-only by type.
+                let (host_fd_ref, inode) = HostFdRef::adopt_with_identity(host_fd, source);
                 if want_trunc && let Some(inode) = inode {
                     self.fs.reset_host_sparse_extents_for_inode(inode, 0);
                     self.fs.rootfs_vfs.invalidate_host_inode(inode);

@@ -34983,6 +34983,13 @@
     {
       "family": "k1_inspect_misc",
       "operation": "write_for_io",
+      "owner": "carrick_kernel::dispatch::fs::attr::FsView<'a>::with_held_lower_copied_up",
+      "lane": "shared",
+      "ceiling": 1
+    },
+    {
+      "family": "k1_inspect_misc",
+      "operation": "write_for_io",
       "owner": "carrick_kernel::dispatch::fs::locks::FsView<'a>::fcntl",
       "lane": "shared",
       "ceiling": 2

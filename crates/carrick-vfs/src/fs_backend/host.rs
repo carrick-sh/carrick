@@ -8700,6 +8700,23 @@ impl CopyUpStage {
                 return Err(host_metadata_error(carrick_portable::errno()));
             }
         }
+        for (name, value) in &metadata.xattrs {
+            let Ok(cname) = std::ffi::CString::new(name.as_str()) else {
+                return Err(BackendError::Invalid);
+            };
+            // SAFETY: `fd` is open, `cname` is NUL-terminated and `value`
+            // is a live buffer of `value.len()` bytes.
+            let rc = unsafe {
+                carrick_portable::fsetxattr(
+                    fd,
+                    cname.as_ptr(),
+                    value.as_ptr() as *const libc::c_void,
+                    value.len() as libc::size_t,
+                    0,
+                )
+            };
+            rc.host_syscall_errno().map_err(BackendError::Host)?;
+        }
         Ok(())
     }
 

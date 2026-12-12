@@ -259,13 +259,7 @@ pub struct HostFsReexecAuthority {
 
 /// The lower's metadata a regular-file copy-up publishes together with its
 /// bytes (#3615): see [`FsBackend::create_file_from_rootfs`].
-#[derive(
-    ::core::fmt::Debug,
-    ::core::clone::Clone,
-    ::core::marker::Copy,
-    ::core::cmp::PartialEq,
-    ::core::cmp::Eq,
-)]
+#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq, ::core::cmp::Eq)]
 pub struct CopyUpMetadata {
     /// Permission bits (low 0o7777).
     pub mode: u32,
@@ -274,6 +268,10 @@ pub struct CopyUpMetadata {
     /// The lower's access and modification times; `None` for a truncating
     /// copy-up, whose truncation sets fresh times.
     pub times: Option<CopyUpTimes>,
+    /// The lower's guest-visible extended attributes (`user.*`, never
+    /// Carrick's own), set on the staged copy before its name is bound, so
+    /// a metadata-triggered copy-up never loses an attribute (#3963).
+    pub xattrs: Vec<(String, Vec<u8>)>,
 }
 
 /// A copy-up's lower access and modification times, each `(sec, nsec)`.

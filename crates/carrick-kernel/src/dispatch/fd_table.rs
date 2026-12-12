@@ -622,9 +622,14 @@ impl OpenDescriptionBase {
         self
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_inode(&mut self, inode: carrick_vfs::InodeIdentity) {
         self.inode = Some(inode);
+    }
+
+    /// Pin the guest `st_ino` this description reports (a re-targeted
+    /// immutable-lower description keeps its lower inode number, #3963).
+    pub(crate) fn set_guest_ino(&mut self, guest_ino: u64) {
+        self.guest_ino = Some(guest_ino);
     }
 
     pub(super) fn fs_identity(&self) -> Option<carrick_vfs::FsIdentity> {
@@ -1748,6 +1753,12 @@ struct HostFdOwner {
     /// Device/inode identity cannot change while this owned descriptor lives.
     /// Mutable attributes must still be invalidated after every mutation.
     inode_identity: std::sync::OnceLock<carrick_vfs::vfs::InodeIdentity>,
+    /// The immutable-lower descriptor this upper one replaced when a
+    /// metadata change copied the held file up (#3963). Kept open for the
+    /// description's remaining life so a reader that took a raw fd view
+    /// before the swap (e.g. `description_stat_record`'s host `fstat`) still
+    /// names the lower file, never a closed or reused fd number.
+    _retired_lower: Option<HostFdRef>,
 }
 
 impl Drop for HostFdOwner {
@@ -1805,6 +1816,7 @@ impl HostFdRef {
                 private_file_source,
                 offset_may_be_nonzero: std::sync::atomic::AtomicBool::new(false),
                 inode_identity: std::sync::OnceLock::new(),
+                _retired_lower: None,
             }),
             _ipc_subscription: None,
         }
@@ -1824,6 +1836,7 @@ impl HostFdRef {
                 private_file_source,
                 offset_may_be_nonzero: std::sync::atomic::AtomicBool::new(false),
                 inode_identity: std::sync::OnceLock::new(),
+                _retired_lower: None,
             }),
             _ipc_subscription: None,
         };
@@ -1914,6 +1927,72 @@ impl HostFdRef {
 
     pub(super) fn private_file_source(&self) -> carrick_guest_mem::PrivateFileSource {
         self.owner.private_file_source
+    }
+
+    /// This descriptor classified by the layer it was opened on (#3963): an
+    /// immutable-lower descriptor is the shared image-layer cache file and
+    /// the fd metadata setters refuse it by type.
+    pub(crate) fn layer_fd(&self) -> carrick_vfs::vfs::rootfs::DescriptionHostFd<'_> {
+        // SAFETY: `private_file_source` is the layer the vfs opener reported
+        // for this very descriptor (`OpenDispatchResult::HostFile::source`,
+        // `dentry_fast_open`), recorded when it was adopted; every other
+        // constructor adopts a writable-layer or non-rootfs descriptor.
+        unsafe {
+            carrick_vfs::vfs::rootfs::DescriptionHostFd::classify(
+                std::os::fd::AsFd::as_fd(&self.owner.fd),
+                self.owner.private_file_source,
+            )
+        }
+    }
+
+    /// `true` for a descriptor of the immutable cached lower (#3963).
+    pub(crate) fn is_immutable_lower(&self) -> bool {
+        self.owner.private_file_source == carrick_guest_mem::PrivateFileSource::ImmutableLower
+    }
+
+    /// `true` when `self` and `other` are clones of one owned host
+    /// descriptor (not merely equal fd numbers).
+    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+    }
+
+    /// The writable-layer descriptor that replaces this immutable-lower one
+    /// once the held file has been copied up (#3963). `upper` adopts this
+    /// descriptor's host file position, so the description's next read
+    /// continues where the lower left off, and keeps this lower descriptor
+    /// open for its own life (see `HostFdOwner::_retired_lower`). The caller
+    /// holds the description's write guard, so no read moves the position
+    /// between the two seeks.
+    pub(crate) fn retarget_to_upper(
+        &self,
+        upper: OwnedFd,
+        upper_identity: carrick_vfs::vfs::InodeIdentity,
+    ) -> Self {
+        // SAFETY: both are live host descriptors owned by this call's
+        // receiver and argument.
+        let offset = unsafe { libc::lseek(self.raw(), 0, libc::SEEK_CUR) };
+        if offset > 0 {
+            // SAFETY: as above.
+            unsafe {
+                libc::lseek(
+                    std::os::fd::AsRawFd::as_raw_fd(&upper),
+                    offset,
+                    libc::SEEK_SET,
+                )
+            };
+        }
+        let owner = Arc::new(HostFdOwner {
+            fd: upper,
+            extent_fd: None,
+            private_file_source: carrick_guest_mem::PrivateFileSource::Mutable,
+            offset_may_be_nonzero: std::sync::atomic::AtomicBool::new(offset != 0),
+            inode_identity: std::sync::OnceLock::from(upper_identity),
+            _retired_lower: Some(self.clone()),
+        });
+        Self {
+            owner,
+            _ipc_subscription: self._ipc_subscription.clone(),
+        }
     }
 
     pub(crate) fn inode_identity(&self) -> Option<carrick_vfs::vfs::InodeIdentity> {

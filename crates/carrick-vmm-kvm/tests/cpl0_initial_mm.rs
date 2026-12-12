@@ -10814,6 +10814,94 @@ fn serial_host_root_renames_lower_file_and_keeps_inode() {
     );
 }
 
+/// Host-side identity of one lower file: mode, uid, gid, mtime (seconds and
+/// nanoseconds) and its sorted xattr name list. The layered root must never
+/// change any of these (#3963): the lower is the shared image-layer cache.
+fn lower_file_identity(path: &std::path::Path) -> (u32, u32, u32, i64, i64, Vec<String>) {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).expect("lower metadata");
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("lower path");
+    let mut names = vec![0u8; 4096];
+    // SAFETY: `c` is NUL-terminated and `names` is a writable buffer of the
+    // length passed.
+    let len = unsafe { libc::llistxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    assert!(len >= 0, "llistxattr: {}", std::io::Error::last_os_error());
+    names.truncate(len as usize);
+    let mut list: Vec<String> = names
+        .split(|&b| b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    list.sort();
+    (
+        meta.mode(),
+        meta.uid(),
+        meta.gid(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        list,
+    )
+}
+
+/// #3963: production x86_64 CPL0 root over a layered host root (immutable
+/// lower under writable host upper). `fchmod`, `fchown`, `futimens` and
+/// `fsetxattr` through an `O_RDONLY` descriptor of a lower file answer 0 and
+/// land on the file as Docker's overlay2 copy-up does (`fstat(fd)` and
+/// `stat(path)` report the new mode, owner and mtime with `st_ino`
+/// unchanged; `fgetxattr` reads the value back; the fd's nonzero file
+/// position survives the copy-up and the next read continues there), while
+/// the lower file's host mode, owner, mtime, xattr list and contents stay
+/// exactly as they were.
+#[test]
+fn serial_host_root_fd_metadata_on_lower_copies_up_and_keeps_lower() {
+    let lower = tempfile::tempdir().expect("lower root");
+    std::fs::create_dir_all(lower.path().join("etc")).expect("lower /etc");
+    let passwd = lower.path().join("etc/passwd");
+    std::fs::write(&passwd, b"root:x:0:0:root:/root:/bin/sh\n").expect("lower passwd");
+    std::fs::set_permissions(&passwd, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .expect("lower passwd mode");
+    let before = lower_file_identity(&passwd);
+    let upper = tempfile::tempdir().expect("upper scratch");
+    let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path())
+        .expect("immutable image rootfs");
+    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::with_rootfs(rootfs);
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(upper.path()).expect("host upper"),
+    ));
+    let elf = native_exit_fixture_with_flags("native_lower_fd_meta.S", &[]);
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+    let outcome = kvm_pool_fixture::try_run_program_with_dispatcher(
+        &program,
+        128,
+        ROOT_AFFINITY_LOADED,
+        |_| {},
+        dispatcher,
+    )
+    .expect("production lower fd-metadata runtime");
+    let failed = outcome
+        .run
+        .stderr
+        .get(..8)
+        .map(|raw| i64::from_le_bytes(raw.try_into().expect("8 bytes")));
+    assert!(!outcome.run.trap_limit_hit);
+    // The shared lower first: a guest row can pass only by rewriting it.
+    assert_eq!(
+        lower_file_identity(&passwd),
+        before,
+        "the immutable lower's mode, owner, mtime or xattrs changed"
+    );
+    assert_eq!(
+        std::fs::read(&passwd).expect("lower passwd"),
+        b"root:x:0:0:root:/root:/bin/sh\n"
+    );
+    assert_eq!(
+        (outcome.run.exit_code, failed),
+        (0, None),
+        "failed step and result: {:?}",
+        outcome.run
+    );
+}
+
 /// S3a (#3592) `carrick_hal::CarrierCpu` contract, KVM x86: a kick delivered
 /// after `arm_run_kick` returns makes the next guest entry return `Kick`
 /// before any guest instruction retires. Driven through the production worker

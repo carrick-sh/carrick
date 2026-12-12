@@ -3986,10 +3986,11 @@ fn copy_up_work_sweep_at_attach_keeps_live_mounts() {
         mode: 0o644,
         owner: None,
         times: None,
+        xattrs: Vec::new(),
     };
     let upper = tempfile::tempdir().unwrap();
     let live = HostFsBackend::attach(upper.path(), std::sync::Arc::default()).unwrap();
-    live.create_file_from_rootfs("/a", std::sync::Arc::from(&b"abc"[..]), meta)
+    live.create_file_from_rootfs("/a", std::sync::Arc::from(&b"abc"[..]), meta.clone())
         .unwrap();
     let work = upper.path().join(host::COPY_UP_WORK_DIR);
     let mounts = || -> Vec<String> {
@@ -4105,6 +4106,7 @@ fn unstampable_root_keeps_guest_metadata_writes_and_their_read_back() {
         mode: 0o644,
         owner: None,
         times: None,
+        xattrs: Vec::new(),
     };
     backend
         .create_file_from_rootfs("/d/warm", std::sync::Arc::from(&b"w"[..]), plain)
@@ -4119,6 +4121,7 @@ fn unstampable_root_keeps_guest_metadata_writes_and_their_read_back() {
         mode: 0o440,
         owner: Some((NsUid::new(0x8000_0101), NsGid::new(0x4000_0202))),
         times: None,
+        xattrs: Vec::new(),
     };
     assert_eq!(
         backend.create_file_from_rootfs("/d/c", std::sync::Arc::from(&b"abc"[..]), owned),
@@ -4201,6 +4204,7 @@ fn copy_up_work_dir_is_refused_at_the_backend_boundary() {
         mode: 0o644,
         owner: None,
         times: None,
+        xattrs: Vec::new(),
     };
     backend
         .create_file_from_rootfs("/a", std::sync::Arc::from(&b"lower"[..]), meta)

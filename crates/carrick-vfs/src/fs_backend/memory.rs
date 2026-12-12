@@ -765,6 +765,7 @@ mod retained_object_tests {
                     mode: 0o755,
                     owner: None,
                     times: None,
+                    xattrs: Vec::new(),
                 },
             )
             .unwrap();
