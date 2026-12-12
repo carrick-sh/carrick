@@ -4458,7 +4458,7 @@ mod tests {
                     FDCWD,
                     [0; 4],
                     path,
-                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                    core::mem::size_of::<carrick_abi::LinuxStat>(),
                 ),
             );
             assert_eq!(rc, 0, "x86={x86}: stat");
@@ -4473,7 +4473,7 @@ mod tests {
                     fd as i32,
                     [0; 4],
                     b"",
-                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                    core::mem::size_of::<carrick_abi::LinuxStat>(),
                 ),
             );
             assert_eq!(rc, 0, "x86={x86}: fstat");
