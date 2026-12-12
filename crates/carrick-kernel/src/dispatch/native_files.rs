@@ -4380,7 +4380,10 @@ mod tests {
 
     /// Host-side identity of one lower file: mode, uid, gid, mtime and its
     /// sorted xattr names. The shared image-layer cache must never change.
-    fn lower_host_identity(path: &std::path::Path) -> (u32, u32, u32, i64, i64, Vec<String>) {
+    /// Mode, uid, gid, mtime, mtime_nsec and sorted xattr names.
+    type LowerHostIdentity = (u32, u32, u32, i64, i64, Vec<String>);
+
+    fn lower_host_identity(path: &std::path::Path) -> LowerHostIdentity {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::symlink_metadata(path).unwrap();
         let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
@@ -4605,7 +4608,7 @@ mod tests {
     struct HeldLower {
         fixture: Fixture,
         authority: CallerAccess,
-        lower: Vec<(std::path::PathBuf, (u32, u32, u32, i64, i64, Vec<String>))>,
+        lower: Vec<(std::path::PathBuf, LowerHostIdentity)>,
         x86: bool,
     }
 
