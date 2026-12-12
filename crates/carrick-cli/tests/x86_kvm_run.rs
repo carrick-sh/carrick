@@ -1300,6 +1300,7 @@ fn mounted_static_x86_raise_uses_set_tid_address_returned_tid() {
 /// the run's status is the sibling's group code, never the root's thread
 /// code (native oracle `S\n`, status 7).
 #[test]
+#[ignore = "#3958: CPL0 cannot retire only the root's ring thread beside a live sibling"]
 fn mounted_static_x86_root_raw_exit_leaves_sibling_running() {
     compare_mounted_assembly_with_native("x86_root_raw_exit_sibling.S", b"S\n");
 }

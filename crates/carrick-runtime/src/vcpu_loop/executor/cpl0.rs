@@ -53,10 +53,11 @@ use carrick_kernel::kernel::objects::{
 use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, SubmissionAuthority};
 
 use super::carrier::forward::{
-    ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding, ForwardClass, ForwardDecision,
-    ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats, HostAliasForward,
-    HostContextCrossing, RetainedForwardSlot, RootBinding, SeatForwardHost, SeatForwardKind,
-    SeatServed, StoppedSubject, block_bound_forward, resume_retained_forward, serve_seat_forward,
+    ForwardAction, ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding, ForwardClass,
+    ForwardDecision, ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats,
+    GuestTerminal, HostAliasForward, HostContextCrossing, RetainedForwardSlot, RootBinding,
+    SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject, block_bound_forward,
+    lower_forwarded_outcome, refuse_host_file, resume_retained_forward, serve_seat_forward,
     settle_dispatched,
 };
 use super::carrier::{
@@ -696,13 +697,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     match served {
                         Ok(served) => served.retained_source,
                         Err(_) => {
-                            carrick_core_abi::host_file::HostFileRequestView::parse(&mut record)
-                                .and_then(|view| {
-                                    view.reply(carrick_abi::LINUX_ENOSYS.guest_retval(), &[])
-                                })
-                                .map_err(|_| {
-                                    TrapError::Hypervisor("host file refusal reply".into())
-                                })?;
+                            refuse_host_file(&mut record, &self.stats)?;
                             None
                         }
                     }
@@ -752,25 +747,31 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     Some(token),
                 );
             }
-            Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(value)) => {
-                lane.seat_mut().complete_forward(task, token, value)?
-            }
-            Cpl0ForwardDecision::Immediate(ForwardDisposition::Refused(errno)) => {
-                lane.seat_mut()
-                    .complete_forward(task, token, errno.guest_retval())?
-            }
-            Cpl0ForwardDecision::Immediate(
-                ForwardDisposition::Exit(status) | ForwardDisposition::ThreadExit(status),
-            ) => {
-                lane.publish_exit(InitialProcessExit::Exited {
-                    code: status.code(),
-                    exits: exited,
-                })?;
-                return Ok(ExecutorExit::Exited);
-            }
-            Cpl0ForwardDecision::Immediate(ForwardDisposition::Signaled(signal)) => {
-                lane.publish_exit(InitialProcessExit::signaled(signal.signum(), false, exited))?;
-                return Ok(ExecutorExit::Exited);
+            Cpl0ForwardDecision::Immediate(disposition) => {
+                match lower_forwarded_outcome(disposition) {
+                    ForwardAction::Complete(value) => {
+                        lane.seat_mut().complete_forward(task, token, value)?
+                    }
+                    // CPL0 cannot yet retire only the root's ring thread
+                    // beside a live sibling: the run ends with the thread's
+                    // code, as before #3951 (#3958 owns the retirement).
+                    ForwardAction::RetireThread(status)
+                    | ForwardAction::EndProcess(GuestTerminal::Exited(status)) => {
+                        lane.publish_exit(InitialProcessExit::Exited {
+                            code: status.code(),
+                            exits: exited,
+                        })?;
+                        return Ok(ExecutorExit::Exited);
+                    }
+                    ForwardAction::EndProcess(GuestTerminal::Signaled(signal)) => {
+                        lane.publish_exit(InitialProcessExit::signaled(
+                            signal.signum(),
+                            false,
+                            exited,
+                        ))?;
+                        return Ok(ExecutorExit::Exited);
+                    }
+                }
             }
         }
         // A physical peer parked after HLT may have acquired an
