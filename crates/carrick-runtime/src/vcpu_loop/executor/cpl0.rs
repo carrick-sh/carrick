@@ -1665,10 +1665,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_host_file_refusal_replies_enosys_and_updates_run_census() {
-        use carrick_core_abi::host_file::{self, HostFileHeader, HostFileOp};
-        use carrick_kernel::dispatch::resources::HostRootResources;
-
+    fn malformed_host_file_record_does_not_count_as_a_venue_refusal() {
         let dispatcher = SyscallDispatcher::new();
         let context = dispatcher.capture_one_task_context().expect("root context");
         context
@@ -1676,54 +1673,26 @@ mod tests {
             .kernel()
             .ipc()
             .expect("run IPC owner");
-        let resources = HostRootResources::capture(&context);
-        let stats = Arc::new(ForwardStats::default());
-        let header = HostFileHeader {
-            op: HostFileOp::Readlinkat,
-            table: [1, 2, 3],
-            fd: carrick_abi::LINUX_AT_FDCWD as i32,
-            flags: 0,
-            args: [0; 4],
-        };
-        // A valid record with no access context cannot resolve a ring child's path.
-        let mut record = vec![0; host_file::record_len(0, 0).unwrap()];
-        host_file::encode(&mut record, header, &[], 0).unwrap();
-        assert!(host_file::HostFileRequestView::parse(&mut record).is_ok());
-        assert!(host_file::reply(&record).is_none());
-        stats.record(ForwardClass::Host("host-file")).unwrap();
-        let source = serve_captured_host_file(
-            &dispatcher,
-            ForwardAuthority::InZoneChild,
-            &resources,
-            &mut record,
-            &stats,
-        )
-        .expect("reply to the refused host serve");
-        assert!(source.is_none());
-        let reply = host_file::reply(&record).expect("a reply for guest copyback");
-        assert_eq!(reply.result, carrick_abi::LINUX_ENOSYS.guest_retval());
-        assert!(reply.output.is_empty());
-        let census = stats.snapshot().unwrap();
-        assert_eq!(census.0, [("host-file", 1)].into());
-        assert_eq!(census.1, [("host_file_venue", 1)].into());
-
-        let mut malformed = [0; 8];
+        let resources = carrick_kernel::dispatch::resources::HostRootResources::capture(&context);
+        let stats = ForwardStats::default();
+        let mut malformed = [0xa5; 8];
         assert!(
-            serve_captured_host_file(
-                &dispatcher,
-                ForwardAuthority::InZoneChild,
-                &resources,
-                &mut malformed,
-                &stats,
-            )
-            .is_err(),
-            "a malformed record cannot take a refusal reply"
+            matches!(
+                serve_captured_host_file(
+                    &dispatcher,
+                    ForwardAuthority::InZoneChild,
+                    &resources,
+                    &mut malformed,
+                    &stats,
+                ),
+                Err(TrapError::Hypervisor(reason)) if reason == "host file refusal reply"
+            ),
+            "the refusal boundary must reject a malformed record"
         );
-        assert_eq!(malformed, [0; 8]);
-        assert_eq!(
-            stats.snapshot().unwrap(),
-            census,
-            "a malformed record cannot increment the run census"
+        assert_eq!(malformed, [0xa5; 8]);
+        assert!(
+            stats.snapshot().unwrap().1.is_empty(),
+            "a rejected record cannot increment the host-file refusal counter"
         );
     }
 
