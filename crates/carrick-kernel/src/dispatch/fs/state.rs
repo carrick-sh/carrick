@@ -216,6 +216,11 @@ pub(crate) struct FsState {
     /// cannot describe the sparse layout Linux callers created. Key by host
     /// object identity so dup/open/fork aliases observe one layout.
     pub(crate) host_sparse_extents: HostSparseExtentsRegistry,
+
+    /// Counts of fd metadata calls on a held immutable-lower file that were
+    /// refused with `EROFS` because the file's name no longer leads to it
+    /// (#3963 interim). Shared across guest fork: one container, one count.
+    pub(in crate::dispatch) held_lower_refusals: HeldLowerRefusals,
 }
 
 #[derive(
@@ -959,6 +964,7 @@ impl FsState {
             hvpatch_exec_cache: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
             classic_record_locks: std::sync::Arc::new(super::LogicalRecordLocks::default()),
             host_sparse_extents: HostSparseExtentsRegistry::new(),
+            held_lower_refusals: HeldLowerRefusals::default(),
         }
     }
 
@@ -986,6 +992,7 @@ impl FsState {
             hvpatch_exec_cache: std::sync::Arc::clone(&self.hvpatch_exec_cache),
             classic_record_locks: std::sync::Arc::clone(&self.classic_record_locks),
             host_sparse_extents: self.host_sparse_extents.clone(),
+            held_lower_refusals: self.held_lower_refusals.clone(),
         }
     }
 
@@ -1026,6 +1033,81 @@ impl FsState {
 
     pub(crate) fn host_sparse_extents_registry(&self) -> &HostSparseExtentsRegistry {
         &self.host_sparse_extents
+    }
+}
+
+/// Why an fd metadata call (`fchmod`, `fchown`, `futimens`, `fsetxattr`,
+/// `fremovexattr`) on a description holding an immutable-lower file was
+/// refused with `EROFS` (#3963).
+///
+/// Linux overlayfs copies such a file up even after its name is gone or
+/// names another file. Carrick copies up by name, so when the name no longer
+/// leads to the held file it refuses rather than write the shared image-layer
+/// cache or the replacement. This is a named, counted divergence; anonymous
+/// (`O_TMPFILE`-style) copy-up of the held file retires it (#3992).
+#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, PartialEq, Eq)]
+pub(in crate::dispatch) enum HeldLowerRefusal {
+    /// The held file's name is gone (unlinked): there is nothing to copy up.
+    NameGone,
+    /// The name's copy-up did not open on the writable layer.
+    NotWritable,
+    /// The name's copy is not the held file (renamed over, or unlinked and
+    /// replaced), or its identity could not be read.
+    NameReplaced,
+}
+
+impl HeldLowerRefusal {
+    const COUNT: usize = 3;
+
+    fn index(self) -> usize {
+        match self {
+            Self::NameGone => 0,
+            Self::NotWritable => 1,
+            Self::NameReplaced => 2,
+        }
+    }
+
+    pub(in crate::dispatch) fn name(self) -> &'static str {
+        match self {
+            Self::NameGone => "held_lower_name_gone",
+            Self::NotWritable => "held_lower_not_writable",
+            Self::NameReplaced => "held_lower_name_replaced",
+        }
+    }
+}
+
+/// Per-reason counts of [`HeldLowerRefusal`]s, shared by every dispatcher
+/// of one container.
+#[derive(::core::clone::Clone, ::core::default::Default, ::core::fmt::Debug)]
+pub(in crate::dispatch) struct HeldLowerRefusals {
+    counts: std::sync::Arc<[std::sync::atomic::AtomicU64; HeldLowerRefusal::COUNT]>,
+}
+
+impl HeldLowerRefusals {
+    /// Count `reason`, report it to the `carrick::copy_up` diagnostics
+    /// target, and answer the guest's `EROFS`.
+    pub(in crate::dispatch) fn refuse(
+        &self,
+        reason: HeldLowerRefusal,
+        path: &str,
+    ) -> crate::linux_abi::LinuxErrno {
+        let count =
+            self.counts[reason.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::warn!(
+            target: "carrick::copy_up",
+            reason = reason.name(),
+            path,
+            count,
+            "fd metadata on a held immutable-lower file refused with EROFS: its name no longer leads to it (#3963)"
+        );
+        crate::linux_abi::LINUX_EROFS
+    }
+
+    /// How many calls were refused for `reason` (the running total each
+    /// `carrick::copy_up` report also carries).
+    #[cfg(test)]
+    pub(in crate::dispatch) fn count(&self, reason: HeldLowerRefusal) -> u64 {
+        self.counts[reason.index()].load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
