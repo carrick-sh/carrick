@@ -1971,7 +1971,7 @@ fn prepare_host_backend(
         record_detached_scratch(id, scratch);
     }
 
-    let mut dispatcher = if plan.page.backend.is_x86_cpl0() {
+    let mut dispatcher = if plan.page.backend.uses_prepared_launch() {
         SyscallDispatcher::with_prepared_launch(
             Arc::clone(&plan.network),
             plan.host_resolver.as_ref(),
@@ -2025,7 +2025,7 @@ fn prepare_memory_backend(
 ) -> Result<(SyscallDispatcher, carrick_vfs::rootfs::RootFs), RuntimeError> {
     let rootfs = carrick_vfs::rootfs::RootFs::from_layer_paths(&layer_paths(spec))
         .map_err(|e| RuntimeError::FsBackend(anyhow::anyhow!("failed to compose rootfs: {e}")))?;
-    let mut dispatcher = if plan.page.backend.is_x86_cpl0() {
+    let mut dispatcher = if plan.page.backend.uses_prepared_launch() {
         let mut dispatcher = SyscallDispatcher::with_prepared_launch(
             Arc::clone(&plan.network),
             plan.host_resolver.as_ref(),
@@ -2491,7 +2491,9 @@ impl PreparedRun {
                                 kvm_debug,
                             )
                         }
-                        ExecutionBackend::HvfAarch64 => unreachable!("guarded by is_x86_cpl0()"),
+                        ExecutionBackend::HvfAarch64 | ExecutionBackend::SoftAarch64 => {
+                            unreachable!("guarded by is_x86_cpl0()")
+                        }
                     }
                 })(),
                 "failed to run x86 image",
@@ -2506,23 +2508,54 @@ impl PreparedRun {
             feature = "platform-linux",
             target_arch = "aarch64"
         ))]
-        let run = {
-            let _ = (
-                arm_ring_first,
-                backend,
-                executable,
-                argv,
-                env,
-                max_traps,
-                debug_state_path,
-                root,
-                dispatcher,
-                carrier,
-                carrier_lease,
-            );
-            Err(RuntimeError::Unsupported(
-                "Linux/AArch64 shared carrier is not yet bound".to_owned(),
-            ))
+        let run = if backend == ExecutionBackend::SoftAarch64 {
+            classify_run_outcome(
+                (|| {
+                    let _ = (
+                        &arm_ring_first,
+                        &debug_state_path,
+                        &root,
+                        &carrier,
+                        &carrier_lease,
+                    );
+                    let root_context = dispatcher.capture_one_task_context().map_err(|error| {
+                        RuntimeError::CarrierFailed(format!(
+                            "capture aarch64 root identity: {error}"
+                        ))
+                    })?;
+                    let crate::execute::InitialEntrypoint {
+                        path: resolved_path,
+                        bytes,
+                        argv,
+                    } = crate::execute::prepare_initial_entrypoint(
+                        &dispatcher,
+                        &root_context,
+                        &executable,
+                        argv,
+                        &env,
+                    )?;
+                    drop(root_context);
+                    let envp: Vec<Vec<u8>> = env.into_iter().map(String::into_bytes).collect();
+                    let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+                        elf_bytes: &bytes,
+                        executable_path: &resolved_path,
+                        argv,
+                        envp,
+                        rootfs_dir: None,
+                        workdir: None,
+                        el1_elf_override: None,
+                        max_syscalls: max_traps,
+                    };
+                    crate::vcpu_loop::executor::carrier::soft_a64::run_prepared_soft_a64_root(
+                        dispatcher, &config,
+                    )
+                })(),
+                "failed to run aarch64 image",
+            )
+        } else {
+            Err(RuntimeError::Unsupported(format!(
+                "Linux/AArch64 execution backend {backend:?} is not available"
+            )))
         };
         #[cfg(any(
             all(target_os = "freebsd", feature = "platform-freebsd"),
@@ -3094,6 +3127,203 @@ mod tests {
         }
         crate::carrier::shutdown().expect("carrier shutdown without a VM is a no-op");
         assert!(crate::vm_lifecycle::process_snapshot().terminal.is_none());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "platform-linux",
+        target_arch = "aarch64"
+    ))]
+    #[test]
+    fn soft_a64_execute_on_retires_carrier_across_success_and_boot_failure() {
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _carrier_guard = ProcessCarrierTestGuard::acquire(
+            "soft_a64_execute_on_retires_carrier_across_success_and_boot_failure",
+        );
+
+        // Minimal static AArch64 ELF: asserts getpid() == 1 (private PID ns
+        // via `with_prepared_launch`, exiting 91 otherwise), writes "ok\n"
+        // (3 bytes) to fd 1, and calls exit_group(42). Built in-memory with a
+        // configurable load address so we can produce both a valid image and
+        // one whose PT_LOAD overlaps the EL1 region (triggering a boot failure
+        // after CarrierLease + HostFsBackend + SoftCarrierLease acquisition).
+        let build_elf = |code_va: u64| -> Vec<u8> {
+            const DATA_OFFSET: usize = 0x800;
+            // Assembled with aarch64-linux-gnu-as: adr x1, .+0x7e8 at +0x18 -> +0x800.
+            let code: [u32; 15] = [
+                0xd280_1588, // mov x8, #172 (getpid)
+                0xd400_0001, // svc #0
+                0xf100_041f, // cmp x0, #1
+                0x5400_0101, // b.ne +0x20 (fail)
+                0xd280_0808, // mov x8, #64 (write)
+                0xd280_0020, // mov x0, #1
+                0x1000_3f41, // adr x1, .+0x7e8
+                0xd280_0062, // mov x2, #3
+                0xd400_0001, // svc #0
+                0xd280_0540, // mov x0, #42
+                0x1400_0002, // b +0x8 (exit)
+                0xd280_0b60, // fail: mov x0, #91
+                0xd280_0bc8, // exit: mov x8, #94 (exit_group)
+                0xd400_0001, // svc #0
+                0xd420_0000, // brk #0
+            ];
+            let mut elf = vec![0u8; 0x2000];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2; // ELFCLASS64
+            elf[5] = 1; // ELFDATA2LSB
+            elf[6] = 1; // EV_CURRENT
+            elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+            elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            elf[24..32].copy_from_slice(&code_va.to_le_bytes());
+            elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+            elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+            elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+            let phdr = 64;
+            elf[phdr..phdr + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            elf[phdr + 4..phdr + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+            elf[phdr + 8..phdr + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+            elf[phdr + 16..phdr + 24].copy_from_slice(&code_va.to_le_bytes());
+            elf[phdr + 24..phdr + 32].copy_from_slice(&code_va.to_le_bytes());
+            elf[phdr + 32..phdr + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+            elf[phdr + 40..phdr + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+            elf[phdr + 48..phdr + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            for (index, word) in code.iter().enumerate() {
+                let at = 0x1000 + index * 4;
+                elf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let data_at = 0x1000 + DATA_OFFSET;
+            elf[data_at..data_at + 3].copy_from_slice(b"ok\n");
+            elf
+        };
+
+        let valid_elf = build_elf(0x0040_0000);
+        let overlap_elf = build_elf(carrick_el1_abi::EL1_REGION_BASE);
+        let scratch = tempfile::tempdir().expect("scratch");
+        let layer = scratch.path().join("soft-a64-layer.tar.gz");
+        std::fs::write(
+            &layer,
+            carrick_test_support::gzip_tar_with_modes([
+                ("ok", valid_elf.as_slice(), 0o755),
+                ("overlap", overlap_elf.as_slice(), 0o755),
+                ("not-an-elf", b"not an elf\n".as_slice(), 0o755),
+            ]),
+        )
+        .expect("write OCI layer");
+
+        let spec_for = |executable: &str, vcpu: carrick_spec::VcpuBackendRequest| -> RunSpec {
+            let mut spec = hvpatch_run_spec();
+            spec.platform = Platform::Aarch64;
+            spec.vcpu = vcpu;
+            spec.process.pid = PidMode::Private;
+            spec.process.stdio = StdioMode::Captured;
+            spec.process.executable = executable.to_owned();
+            spec.process.argv = vec![executable.to_owned()];
+            spec.resources.max_traps = carrick_kernel::run_state::DEFAULT_MAX_TRAPS;
+            spec.mounts.rootfs_layers = vec![Utf8PathBuf::from_path_buf(layer.clone()).unwrap()];
+            spec
+        };
+
+        let carrier = crate::carrier::CarrierRuntime::new_explicit().expect("explicit carrier");
+
+        // 1. Valid soft A64 run succeeds and retires carrier custody.
+        let first = Runtime::execute_on(
+            &carrier,
+            &spec_for("/ok", carrick_spec::VcpuBackendRequest::Soft),
+            test_launch(),
+        )
+        .expect("valid soft A64 run must succeed");
+        assert_eq!(first.exit_code, 42);
+        assert_eq!(first.terminating_signal, None);
+        assert_eq!(first.stdout, b"ok\n");
+        assert_eq!(
+            first
+                .report
+                .execution_witness
+                .as_ref()
+                .map(|w| w.backend.as_str()),
+            Some("soft-a64")
+        );
+        let snap = carrier.snapshot().expect("snapshot after first run");
+        assert_eq!(snap.registered_containers, 0);
+        assert_eq!(snap.live_containers, 0);
+
+        #[cfg(feature = "fs-memory")]
+        {
+            let mut spec = spec_for("/ok", carrick_spec::VcpuBackendRequest::Soft);
+            spec.mounts.fs_backend = FsBackendKind::Memory;
+            let memory = Runtime::execute_on(&carrier, &spec, test_launch())
+                .expect("memory-backed soft A64 run must succeed");
+            assert_eq!(
+                (memory.exit_code, memory.stdout.as_slice()),
+                (42, b"ok\n".as_slice()),
+                "memory-backed soft A64 root must run as PID 1 (guest exit 91 otherwise)"
+            );
+        }
+
+        // 2. Malformed ELF classifies as 126 and releases carrier custody.
+        let bad_elf = Runtime::execute_on(
+            &carrier,
+            &spec_for("/not-an-elf", carrick_spec::VcpuBackendRequest::Soft),
+            test_launch(),
+        )
+        .expect("malformed ELF must classify as 126");
+        assert_eq!(bad_elf.exit_code, 126);
+        assert_eq!(
+            carrier
+                .snapshot()
+                .expect("snapshot after 126")
+                .registered_containers,
+            0
+        );
+
+        // 3. Missing entrypoint classifies as 127 and releases carrier custody.
+        let missing = Runtime::execute_on(
+            &carrier,
+            &spec_for("/missing", carrick_spec::VcpuBackendRequest::Soft),
+            test_launch(),
+        )
+        .expect("missing entrypoint must classify as 127");
+        assert_eq!(missing.exit_code, 127);
+        assert_eq!(
+            carrier
+                .snapshot()
+                .expect("snapshot after 127")
+                .registered_containers,
+            0
+        );
+
+        // 4. Genuine boot failure (PT_LOAD overlaps EL1 region) returns Err and
+        // releases both CarrierLease and SoftCarrierLease.
+        let boot_err = Runtime::execute_on(
+            &carrier,
+            &spec_for("/overlap", carrick_spec::VcpuBackendRequest::Soft),
+            test_launch(),
+        )
+        .expect_err("EL1-overlapping ELF must fail boot");
+        assert!(
+            matches!(boot_err, RuntimeError::FsBackend(_)),
+            "unexpected boot failure variant: {boot_err}"
+        );
+        let snap = carrier.snapshot().expect("snapshot after boot failure");
+        assert_eq!(snap.registered_containers, 0);
+        assert_eq!(snap.live_containers, 0);
+
+        // 5. Subsequent valid run on the SAME CarrierRuntime succeeds (proving
+        // SoftCarrierLease, EL1 aperture, IPC window and CarrierRuntime retired).
+        let second = Runtime::execute_on(
+            &carrier,
+            &spec_for("/ok", carrick_spec::VcpuBackendRequest::Soft),
+            test_launch(),
+        )
+        .expect("second valid run after boot failure must succeed");
+        assert_eq!(second.exit_code, 42);
+        assert_eq!(second.stdout, b"ok\n");
+
+        carrier
+            .shutdown_wait()
+            .expect("explicit carrier shutdown must succeed after soft A64 runs");
     }
 
     #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]

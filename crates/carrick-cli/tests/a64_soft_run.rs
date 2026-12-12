@@ -964,3 +964,686 @@ fn soft_run_empty_go_main_exits_zero_at_a_bounded_cost() {
         retired as f64 / memory_exits.max(1) as f64
     );
 }
+
+fn append_tar_entry(builder: &mut tar::Builder<&mut Vec<u8>>, name: &str, bytes: &[u8], mode: u32) {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(bytes.len() as u64);
+    header.set_mode(mode);
+    header.set_cksum();
+    builder.append_data(&mut header, name, bytes).unwrap();
+}
+
+/// Build a pinned local Docker-archive tar (`architecture: "arm64"`,
+/// `os: "linux"`) with `files` baked directly into its OCI layer.
+fn a64_image_archive(tag: &str, cmd: &[&str], files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut layer = Vec::new();
+    {
+        let mut tar = tar::Builder::new(&mut layer);
+        append_tar_entry(&mut tar, ".keep", b"", 0o644);
+        for &(name, bytes, mode) in files {
+            append_tar_entry(&mut tar, name, bytes, mode);
+        }
+        tar.finish().unwrap();
+    }
+    let config = serde_json::json!({
+        "architecture": "arm64",
+        "os": "linux",
+        "config": {
+            "Cmd": cmd,
+        },
+    });
+    let manifest = serde_json::json!([{
+        "Config": "config.json",
+        "RepoTags": [tag],
+        "Layers": ["layer.tar"],
+    }]);
+    let config_bytes = serde_json::to_vec(&config).unwrap();
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let mut archive = Vec::new();
+    {
+        let mut tar = tar::Builder::new(&mut archive);
+        append_tar_entry(&mut tar, "manifest.json", &manifest_bytes, 0o644);
+        append_tar_entry(&mut tar, "config.json", &config_bytes, 0o644);
+        append_tar_entry(&mut tar, "layer.tar", &layer, 0o644);
+        tar.finish().unwrap();
+    }
+    archive
+}
+
+fn compile_a64_fixture(source: &str, elf: &Path, extra_flags: &[&str]) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
+    let compile = Command::new("cc")
+        .timeout(Duration::from_secs(30))
+        .args(["-nostdlib", "-static", "-no-pie"])
+        .args(extra_flags)
+        .arg("-o")
+        .arg(elf)
+        .arg(&source)
+        .output()
+        .expect("compile aarch64 fixture");
+    assert!(
+        compile.status.success(),
+        "compile {}: {}; stderr: {}",
+        source.display(),
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+}
+
+fn load_local_a64_image(home: &Path, archive: &Path) {
+    let load = Command::cargo_bin("carrick")
+        .unwrap()
+        .timeout(Duration::from_secs(15))
+        .env("CARRICK_HOME", home)
+        .args(["load", "--platform", "linux/arm64", "--input"])
+        .arg(archive)
+        .output()
+        .expect("carrick load local arm64 image");
+    assert!(
+        load.status.success(),
+        "carrick load failed: status {:?}; stderr: {}",
+        load.status,
+        String::from_utf8_lossy(&load.stderr)
+    );
+}
+
+/// Any per-run tree or trash payload left inside `<CARRICK_HOME>/scratch`.
+/// `HostFsBackend` keeps persistent scratch-root housekeeping entries
+/// (`.carrick.sweep.lock`, `.carrick.lock`, content-addressed
+/// `.carrick-layer-cache`, and an empty `.carrick-trash` directory); every
+/// per-run scratch directory and every entry inside `.carrick-trash` must be
+/// reclaimed before `carrick run` exits.
+fn leftover_scratch_entries(home: &Path) -> Vec<PathBuf> {
+    let scratch = home.join("scratch");
+    let Ok(entries) = std::fs::read_dir(&scratch) else {
+        return Vec::new();
+    };
+    let mut leaked = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match path.file_name().and_then(|n| n.to_str()) {
+            Some(".carrick.lock" | ".carrick.sweep.lock" | ".carrick-layer-cache") => {}
+            Some(".carrick-trash") => {
+                if let Ok(children) = std::fs::read_dir(&path) {
+                    for child in children.flatten() {
+                        leaked.push(child.path());
+                    }
+                }
+            }
+            _ => leaked.push(path),
+        }
+    }
+    leaked
+}
+
+fn run_launch_identity_image(
+    dir: &Path,
+    cmd: &[&str],
+    files: &[(&str, &[u8], u32)],
+) -> std::process::Output {
+    let tag = "a64-launch-identity:latest";
+    let archive = dir.join("launch-identity.tar");
+    std::fs::write(&archive, a64_image_archive(tag, cmd, files)).unwrap();
+    let home = dir.join("home");
+    load_local_a64_image(&home, &archive);
+
+    Command::cargo_bin("carrick")
+        .unwrap()
+        .current_dir(dir)
+        .timeout(Duration::from_secs(60))
+        .env_remove("CARRICK_A64_ELF")
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "a64-launch-identity-test")
+        .args([
+            "run",
+            "--platform",
+            "linux/arm64",
+            "--vcpu",
+            "soft",
+            "--fs",
+            "host",
+            "--pull",
+            "never",
+            tag,
+        ])
+        .output()
+        .expect("carrick run launch identity image")
+}
+
+#[test]
+fn carrick_run_soft_a64_opens_proc_exe_after_unlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("launch-identity");
+    compile_a64_fixture("a64_proc_launch_identity.S", &elf, &["-DUNLINK_EXEC"]);
+    let bytes = std::fs::read(elf).unwrap();
+    let out = run_launch_identity_image(
+        dir.path(),
+        &["/launch-identity"],
+        &[("launch-identity", &bytes, 0o755)],
+    );
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(0), b"\x7fELF".as_slice()),
+        "expected the retained /proc/self/exe after unlink (91: unlink, 92: proc open, 93: read/write); stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn carrick_run_soft_a64_preserves_prepared_shebang_cmdline() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("show-cmdline");
+    compile_a64_fixture("a64_proc_launch_identity.S", &elf, &[]);
+    let bytes = std::fs::read(elf).unwrap();
+    let out = run_launch_identity_image(
+        dir.path(),
+        &["/script", "two words", ""],
+        &[
+            ("show-cmdline", &bytes, 0o755),
+            ("script", b"#!/show-cmdline interpreter-option\n", 0o755),
+        ],
+    );
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(0), b"/script\0two words\0\0".as_slice()),
+        "expected prepared shebang cmdline with original argv; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn soft_run_initializes_fresh_dispatcher_cmdline() {
+    let rootfs = fixture_rootfs("a64_proc_launch_identity.S", "show-cmdline");
+    let out = soft_run(rootfs.path(), "/show-cmdline");
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(0), b"/show-cmdline\0".as_slice()),
+        "expected debug soft-run to install the fresh dispatcher cmdline; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #3953 (L8a): `carrick run` selects soft A64 on Linux arm64 — both
+/// explicitly (`--vcpu soft`) and automatically (when `/dev/kvm` is absent),
+/// never silently falling back after a hardware error or under `--vcpu hardware`,
+/// matches the native arm64 oracle on a pinned local OCI image (both layer
+/// rootfs and `--volume`), emits a `soft-a64` JSON receipt, and cleans up
+/// `<CARRICK_HOME>/scratch` after every run.
+#[test]
+fn carrick_run_soft_a64_explicit_and_auto_selection_match_oracle_and_clean_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("hello");
+    compile_a64_fixture("a64_hello.S", &elf, &[]);
+    let elf_bytes = std::fs::read(&elf).unwrap();
+
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native arm64 oracle");
+    assert_eq!(native.stdout, b"soft a64 hello\n");
+    assert!(native.stderr.is_empty());
+    assert_eq!(native.status.code(), Some(42));
+
+    let archive = dir.path().join("a64-hello.tar");
+    std::fs::write(
+        &archive,
+        a64_image_archive(
+            "a64-soft-hello:latest",
+            &["/hello"],
+            &[("hello", &elf_bytes, 0o755)],
+        ),
+    )
+    .unwrap();
+    let home = dir.path().join("home");
+    load_local_a64_image(&home, &archive);
+
+    // 1. Explicit `--vcpu soft` with JSON receipt, no `CARRICK_A64_ELF` or
+    // `CARRICK_VCPU` needed (embedded EL1 image).
+    let explicit = Command::cargo_bin("carrick")
+        .unwrap()
+        .current_dir(dir.path())
+        .timeout(Duration::from_secs(60))
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env_remove("CARRICK_VCPU")
+        .env_remove("CARRICK_A64_ELF")
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "a64-soft-run-explicit-test")
+        .args([
+            "run",
+            "--json",
+            "--platform",
+            "linux/arm64",
+            "--vcpu",
+            "soft",
+            "--pull",
+            "never",
+            "a64-soft-hello:latest",
+        ])
+        .output()
+        .expect("carrick run --vcpu soft");
+    assert_eq!(
+        explicit.status.code(),
+        native.status.code(),
+        "explicit --vcpu soft failed; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&explicit.stdout),
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    assert!(
+        explicit.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let envelope = explicit
+        .stdout
+        .strip_prefix(b"soft a64 hello\n")
+        .unwrap_or_else(|| {
+            panic!(
+                "missing guest stdout prefix before JSON receipt; stdout: {}",
+                String::from_utf8_lossy(&explicit.stdout)
+            )
+        });
+    let json: serde_json::Value = serde_json::from_slice(envelope).expect("run JSON receipt");
+    let witness = &json["report"]["execution_witness"];
+    assert_eq!(witness["backend"], "soft-a64", "report: {json}");
+    assert!(
+        witness["guest_entries"].as_u64().is_some_and(|n| n >= 1),
+        "soft A64 run must record guest entries: {json}"
+    );
+    assert!(
+        witness["host_forwards"].as_u64().is_some_and(|n| n >= 1),
+        "write syscall must cross host dispatch: {json}"
+    );
+    assert!(
+        leftover_scratch_entries(&home).is_empty(),
+        "scratch dir leaked after explicit soft run: {:?}",
+        leftover_scratch_entries(&home)
+    );
+
+    // 2. Bind-mount (`--volume`) rootfs contract through `carrick run`.
+    let mounted = Command::cargo_bin("carrick")
+        .unwrap()
+        .current_dir(dir.path())
+        .timeout(Duration::from_secs(60))
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env_remove("CARRICK_VCPU")
+        .env_remove("CARRICK_A64_ELF")
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "a64-soft-run-volume-test")
+        .args([
+            "run",
+            "--platform",
+            "linux/arm64",
+            "--vcpu",
+            "soft",
+            "--pull",
+            "never",
+            "--volume",
+            &format!("{}:/mounted-hello:ro", elf.display()),
+            "a64-soft-hello:latest",
+            "/mounted-hello",
+        ])
+        .output()
+        .expect("carrick run --vcpu soft --volume");
+    assert_eq!(
+        (mounted.status.code(), mounted.stdout.as_slice()),
+        (native.status.code(), native.stdout.as_slice()),
+        "bind-mounted entrypoint failed; stderr: {}",
+        String::from_utf8_lossy(&mounted.stderr)
+    );
+    assert!(
+        mounted.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&mounted.stderr)
+    );
+    assert!(
+        leftover_scratch_entries(&home).is_empty(),
+        "scratch dir leaked after volume run: {:?}",
+        leftover_scratch_entries(&home)
+    );
+
+    // 3. Automatic selection (`--vcpu` omitted and `CARRICK_VCPU` unset).
+    let kvm_absent = matches!(
+        std::fs::metadata("/dev/kvm"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    let auto_run = Command::cargo_bin("carrick")
+        .unwrap()
+        .current_dir(dir.path())
+        .timeout(Duration::from_secs(60))
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env_remove("CARRICK_VCPU")
+        .env_remove("CARRICK_A64_ELF")
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "a64-soft-run-auto-test")
+        .args([
+            "run",
+            "--json",
+            "--platform",
+            "linux/arm64",
+            "--pull",
+            "never",
+            "a64-soft-hello:latest",
+        ])
+        .output()
+        .expect("carrick run auto");
+    if kvm_absent {
+        assert_eq!(
+            auto_run.status.code(),
+            native.status.code(),
+            "auto selection without /dev/kvm failed; stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&auto_run.stdout),
+            String::from_utf8_lossy(&auto_run.stderr)
+        );
+        assert!(
+            auto_run.stderr.is_empty(),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&auto_run.stderr)
+        );
+        let auto_envelope = auto_run
+            .stdout
+            .strip_prefix(b"soft a64 hello\n")
+            .expect("guest stdout prefix before JSON receipt on auto run");
+        let auto_json: serde_json::Value =
+            serde_json::from_slice(auto_envelope).expect("auto run JSON receipt");
+        assert_eq!(
+            auto_json["report"]["execution_witness"]["backend"], "soft-a64",
+            "auto report: {auto_json}"
+        );
+        assert!(
+            auto_json["report"]["execution_witness"]["guest_entries"]
+                .as_u64()
+                .is_some_and(|n| n >= 1),
+            "auto soft A64 run must record guest entries: {auto_json}"
+        );
+    } else {
+        assert_eq!(
+            auto_run.status.code(),
+            Some(125),
+            "auto must refuse silent fallback when /dev/kvm is present or errored; stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&auto_run.stdout),
+            String::from_utf8_lossy(&auto_run.stderr)
+        );
+    }
+    assert!(
+        leftover_scratch_entries(&home).is_empty(),
+        "scratch dir leaked after auto run: {:?}",
+        leftover_scratch_entries(&home)
+    );
+
+    // 4. Explicit `--vcpu hardware` must refuse cleanly (never fall back to soft).
+    let hardware = Command::cargo_bin("carrick")
+        .unwrap()
+        .current_dir(dir.path())
+        .timeout(Duration::from_secs(30))
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env_remove("CARRICK_VCPU")
+        .env_remove("CARRICK_A64_ELF")
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "a64-soft-run-hardware-refusal-test")
+        .args([
+            "run",
+            "--platform",
+            "linux/arm64",
+            "--vcpu",
+            "hardware",
+            "--pull",
+            "never",
+            "a64-soft-hello:latest",
+        ])
+        .output()
+        .expect("carrick run --vcpu hardware");
+    assert_eq!(
+        hardware.status.code(),
+        Some(125),
+        "explicit --vcpu hardware must refuse on Linux/AArch64; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&hardware.stdout),
+        String::from_utf8_lossy(&hardware.stderr)
+    );
+    assert!(hardware.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&hardware.stderr)
+            .to_lowercase()
+            .contains("unsupported"),
+        "expected unsupported error on stderr: {}",
+        String::from_utf8_lossy(&hardware.stderr)
+    );
+    assert!(
+        leftover_scratch_entries(&home).is_empty(),
+        "scratch dir leaked after hardware refusal: {:?}",
+        leftover_scratch_entries(&home)
+    );
+}
+
+/// #3953 (L8a): boot failures through `carrick run --vcpu soft` (malformed ELF
+/// -> 126, missing entrypoint -> 127, and EL1-region-overlapping ELF failing
+/// image finalization -> 125) leave `<CARRICK_HOME>/scratch` clean and allow a
+/// subsequent valid run to succeed.
+#[test]
+fn carrick_run_soft_a64_boot_failure_cleans_up_scratch_and_subsequent_run_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let hello = dir.path().join("hello");
+    compile_a64_fixture("a64_hello.S", &hello, &[]);
+    let hello_bytes = std::fs::read(&hello).unwrap();
+
+    // Link a valid AArch64 ELF directly at `EL1_REGION_BASE` so ELF parsing
+    // succeeds and soft-root boot fails during image finalization (exit 125).
+    let overlap = dir.path().join("overlap");
+    let ttext = format!("-Wl,-Ttext={:#x}", carrick_el1_abi::EL1_REGION_BASE);
+    compile_a64_fixture("a64_hello.S", &overlap, &[&ttext]);
+    let overlap_bytes = std::fs::read(&overlap).unwrap();
+
+    let archive = dir.path().join("a64-bootfail.tar");
+    std::fs::write(
+        &archive,
+        a64_image_archive(
+            "a64-soft-bootfail:latest",
+            &["/hello"],
+            &[
+                ("hello", &hello_bytes, 0o755),
+                ("not-an-elf", b"not an elf\n", 0o755),
+                ("el1-overlap", &overlap_bytes, 0o755),
+            ],
+        ),
+    )
+    .unwrap();
+    let home = dir.path().join("home");
+    load_local_a64_image(&home, &archive);
+
+    let run_cmd = |cmd: &str, run_id: &str| {
+        Command::cargo_bin("carrick")
+            .unwrap()
+            .current_dir(dir.path())
+            .timeout(Duration::from_secs(60))
+            .env_remove("CARRICK_EL1_CENSUS")
+            .env_remove("CARRICK_VCPU")
+            .env_remove("CARRICK_A64_ELF")
+            .env("CARRICK_HOME", &home)
+            .env("CARRICK_RUN_ID", run_id)
+            .args([
+                "run",
+                "--platform",
+                "linux/arm64",
+                "--vcpu",
+                "soft",
+                "--pull",
+                "never",
+                "a64-soft-bootfail:latest",
+                cmd,
+            ])
+            .output()
+            .expect("carrick run")
+    };
+
+    // 1. Non-ELF entrypoint -> 126 (runc/shell convention) + clean scratch.
+    let bad_elf = run_cmd("/not-an-elf", "a64-soft-bootfail-not-elf");
+    assert_eq!(
+        bad_elf.status.code(),
+        Some(126),
+        "malformed ELF must exit 126; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&bad_elf.stdout),
+        String::from_utf8_lossy(&bad_elf.stderr)
+    );
+    assert!(
+        leftover_scratch_entries(&home).is_empty(),
+        "scratch dir leaked after 126 failure: {:?}",
+        leftover_scratch_entries(&home)
+    );
+
+    // 2. Missing entrypoint -> 127 + clean scratch.
+    let missing = run_cmd("/no-such-binary", "a64-soft-bootfail-missing");
+    assert_eq!(
+        missing.status.code(),
+        Some(127),
+        "missing entrypoint must exit 127; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&missing.stdout),
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert!(
+        leftover_scratch_entries(&home).is_empty(),
+        "scratch dir leaked after 127 failure: {:?}",
+        leftover_scratch_entries(&home)
+    );
+
+    // 3. Boot-time image finalization failure -> 125 + clean scratch.
+    let overlap_run = run_cmd("/el1-overlap", "a64-soft-bootfail-overlap");
+    assert_eq!(
+        overlap_run.status.code(),
+        Some(125),
+        "EL1-overlapping ELF must fail boot with 125; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&overlap_run.stdout),
+        String::from_utf8_lossy(&overlap_run.stderr)
+    );
+    assert!(
+        leftover_scratch_entries(&home).is_empty(),
+        "scratch dir leaked after 125 boot failure: {:?}",
+        leftover_scratch_entries(&home)
+    );
+
+    // 4. Subsequent valid run in the same CARRICK_HOME succeeds cleanly.
+    let recovered = run_cmd("/hello", "a64-soft-bootfail-recovered");
+    assert_eq!(
+        (recovered.status.code(), recovered.stdout.as_slice()),
+        (Some(42), b"soft a64 hello\n".as_slice()),
+        "subsequent valid run after boot failure failed; stderr: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(
+        leftover_scratch_entries(&home).is_empty(),
+        "scratch dir leaked after recovery run: {:?}",
+        leftover_scratch_entries(&home)
+    );
+}
+
+/// #3953 (L8a): signal-ingress contract through `carrick run --vcpu soft`.
+/// Under `--pid host`, a host `SIGTERM` sent after the guest prints `"R\n"`
+/// must be caught by the carrier signal pump, delivered into the soft A64
+/// guest (default action -> exit 143 with a JSON receipt naming `soft-a64`),
+/// and leave `<CARRICK_HOME>/scratch` clean — never killing the carrier with
+/// raw host signal 15.
+#[test]
+fn carrick_run_soft_a64_forwards_host_sigterm_and_cleans_up() {
+    use std::io::Read as _;
+    use wait_timeout::ChildExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("sigwait");
+    compile_a64_fixture("a64_sigterm_wait.S", &elf, &[]);
+    let elf_bytes = std::fs::read(&elf).unwrap();
+
+    let archive = dir.path().join("a64-sigwait.tar");
+    std::fs::write(
+        &archive,
+        a64_image_archive(
+            "a64-soft-sigwait:latest",
+            &["/sigwait"],
+            &[("sigwait", &elf_bytes, 0o755)],
+        ),
+    )
+    .unwrap();
+    let home = dir.path().join("home");
+    load_local_a64_image(&home, &archive);
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"))
+        .current_dir(dir.path())
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env_remove("CARRICK_VCPU")
+        .env_remove("CARRICK_A64_ELF")
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "a64-soft-run-sigterm-test")
+        .args([
+            "run",
+            "--json",
+            "--platform",
+            "linux/arm64",
+            "--vcpu",
+            "soft",
+            "--pid",
+            "host",
+            "--pull",
+            "never",
+            "a64-soft-sigwait:latest",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn carrick run --vcpu soft");
+
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+
+    // Synchronize on the guest's ready marker "R\n" (no sleep).
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut ready = [0u8; 2];
+        let ready_res = stdout.read_exact(&mut ready);
+        let _ = ready_tx.send(ready_res.map(|()| ready));
+        let mut rest = Vec::new();
+        let _ = stdout.read_to_end(&mut rest);
+        rest
+    });
+
+    let ready = ready_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("timed out waiting for guest ready marker R\\n")
+        .expect("guest exited before writing R\\n");
+    assert_eq!(&ready, b"R\n");
+
+    // SAFETY: `child.id()` is our live child process; send SIGTERM.
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "kill(SIGTERM) failed");
+
+    let status = child
+        .wait_timeout(Duration::from_secs(30))
+        .expect("wait_timeout")
+        .unwrap_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("carrick run did not exit after host SIGTERM");
+        });
+    let rest_stdout = reader.join().expect("join stdout reader");
+    let mut stderr_bytes = Vec::new();
+    let _ = stderr.read_to_end(&mut stderr_bytes);
+
+    assert_eq!(
+        status.code(),
+        Some(143),
+        "host SIGTERM must be delivered to guest (exit 143, not host signal death); status={status:?}; stdout={}; stderr={}",
+        String::from_utf8_lossy(&rest_stdout),
+        String::from_utf8_lossy(&stderr_bytes)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&rest_stdout).expect("JSON receipt after guest SIGTERM");
+    assert_eq!(json["exit_code"], 143, "report: {json}");
+    assert_eq!(
+        json["report"]["execution_witness"]["backend"], "soft-a64",
+        "report: {json}"
+    );
+    assert!(
+        leftover_scratch_entries(&home).is_empty(),
+        "scratch dir leaked after SIGTERM exit: {:?}",
+        leftover_scratch_entries(&home)
+    );
+}

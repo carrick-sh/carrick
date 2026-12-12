@@ -7,6 +7,7 @@
 //! forwarded `HVC #2` syscall through production `SyscallDispatcher` and
 //! `carrick-personality-linux` without fixture syscall replies.
 
+use std::borrow::Cow;
 use std::mem::offset_of;
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -152,6 +153,14 @@ impl<'a> SoftSingleProcessConfig<'a> {
             workdir: None,
             el1_elf_override: None,
             max_syscalls: 4096,
+        }
+    }
+
+    fn stack_argv(&self) -> Cow<'_, [Vec<u8>]> {
+        if self.argv.is_empty() {
+            Cow::Owned(vec![self.executable_path.as_bytes().to_vec()])
+        } else {
+            Cow::Borrowed(&self.argv)
         }
     }
 }
@@ -1880,9 +1889,10 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
+    // Acquire the process-global soft carrier lease BEFORE creating any
+    // container or PID namespace, so a concurrent soft carrier is refused
+    // immediately with `SoftCarrierActiveError`.
     let carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
-    let topology = carrick_hal::carrier::carrier_topology(&crate::facade::SoftArmCarrier);
-    let cpu_count = usize::from(topology.cpu_count().get().get());
     // The root boots in its own PID namespace, as a `carrick run` root does
     // by default (`PidMode::Private`), so it is PID 1 there (#3339).
     let container = Arc::new(carrick_kernel::kernel::Container::new(
@@ -1909,39 +1919,96 @@ where
             .try_set_cwd(workdir)
             .map_err(|e| format!("set initial workdir {workdir:?}: errno {}", e.get()))?;
     }
-
-    let argv = if config.argv.is_empty() {
-        vec![config.executable_path.as_bytes().to_vec()]
-    } else {
-        config.argv.clone()
-    };
-    let proc_argv: Vec<String> = argv
+    let proc_argv = config
+        .stack_argv()
         .iter()
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect();
     dispatcher.set_executable_identity(config.executable_path, proc_argv, config.envp.clone());
 
-    let mut image = AddressSpace::load_elf_bytes_with_reader(config.elf_bytes, &|interp_path| {
-        dispatcher.read_exec_file(interp_path)
-    })
-    .map_err(|e| format!("load ELF {}: {e}", config.executable_path))?
-    .with_vdso_auxv(false)
-    .without_auxv_hwcap(LinuxAarch64Hwcap::all() - GUEST_CPU_PROFILE.hwcap())
-    .with_main_file_path(config.executable_path)
-    .with_linux_initial_stack_execfn_page_size(
-        &argv,
-        &config.envp,
-        config.executable_path.as_bytes(),
-        GUEST_PAGE_BYTES,
+    boot_soft_root_with_dispatcher_and_lease(
+        dispatcher,
+        carrier_lease,
+        config,
+        executor,
+        task_state,
     )
-    .map_err(|e| format!("build initial stack: {e}"))?;
+    .map_err(|error| match error {
+        carrick_kernel::run_result::RuntimeError::CarrierFailed(message) => message,
+        other => other.to_string(),
+    })
+}
 
-    let auxv_bytes = patch_stack_auxv_hwcap2(&mut image)?;
-    let image = finalize_soft_root_image(image)?;
+/// Boot one soft A64 root onto an already-prepared `SyscallDispatcher`
+/// (`Runtime::prepare`'s OCI rootfs, bind mounts, credentials, seccomp,
+/// stdio sink, container namespaces, and executable identity). The prepared
+/// dispatcher supplies cwd and filesystem state. The config describes the
+/// loaded image and stack. Preserves
+/// [`carrick_mem::memory::AddressSpaceError`] on ELF/interpreter load failure
+/// so `carrick run` classifies 126/127 identically to HVF and x86 CPL0
+/// (#3953 L8a).
+pub fn boot_soft_root_with_dispatcher<X>(
+    dispatcher: SyscallDispatcher,
+    config: &SoftSingleProcessConfig<'_>,
+    executor: X,
+    task_state: SoftRootTaskState,
+) -> Result<SoftRootBoot<X>, carrick_kernel::run_result::RuntimeError>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    let carrier_lease = SoftCarrierLease::try_acquire()
+        .map_err(|e| carrick_kernel::run_result::RuntimeError::CarrierFailed(e.to_string()))?;
+    boot_soft_root_with_dispatcher_and_lease(
+        dispatcher,
+        carrier_lease,
+        config,
+        executor,
+        task_state,
+    )
+}
+
+fn boot_soft_root_with_dispatcher_and_lease<X>(
+    mut dispatcher: SyscallDispatcher,
+    carrier_lease: SoftCarrierLease,
+    config: &SoftSingleProcessConfig<'_>,
+    executor: X,
+    task_state: SoftRootTaskState,
+) -> Result<SoftRootBoot<X>, carrick_kernel::run_result::RuntimeError>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    use carrick_kernel::run_result::RuntimeError;
+    let carrier_failed = |msg: String| RuntimeError::CarrierFailed(msg);
+
+    let topology = carrick_hal::carrier::carrier_topology(&crate::facade::SoftArmCarrier);
+    let cpu_count = usize::from(topology.cpu_count().get().get());
+
+    let argv = config.stack_argv();
 
     let root_ctx = dispatcher
         .capture_one_task_context()
-        .map_err(|e| format!("capture root KernelContext: {e}"))?;
+        .map_err(|e| carrier_failed(format!("capture root KernelContext: {e}")))?;
+    let mut image = dispatcher
+        .with_kernel_credentials(&root_ctx, || {
+            AddressSpace::load_elf_bytes_with_reader(config.elf_bytes, &|interp_path| {
+                dispatcher.read_exec_file(interp_path)
+            })
+        })?
+        .with_vdso_auxv(false)
+        .without_auxv_hwcap(LinuxAarch64Hwcap::all() - GUEST_CPU_PROFILE.hwcap())
+        .with_main_file_path(config.executable_path)
+        .with_linux_initial_stack_execfn_page_size(
+            argv.iter(),
+            &config.envp,
+            config.executable_path.as_bytes(),
+            GUEST_PAGE_BYTES,
+        )?;
+
+    let auxv_bytes = patch_stack_auxv_hwcap2(&mut image).map_err(carrier_failed)?;
+    let image = finalize_soft_root_image(image).map_err(carrier_failed)?;
+
     // Bind the carrier kernel's shared per-process timer delivery to the soft
     // root's dispatcher, so POSIX and interval timers armed through it fire
     // from the carrier's one `TimerOwner` onto `root_ctx.task()` (#3833).
@@ -1965,7 +2032,7 @@ where
             core_file_mappings_from_address_space(&image),
             boot_private_file_backings(&image),
         )
-        .map_err(|e| format!("publish initial image state: {e}"))?;
+        .map_err(|e| carrier_failed(format!("publish initial image state: {e}")))?;
 
     let ipc = host_window_backing(&dispatcher);
     let mut engine = SoftAarch64Vmm::bring_up_with_executor_and_topology(
@@ -1975,13 +2042,13 @@ where
         executor,
         &topology,
     )
-    .map_err(|e| format!("SoftAarch64Vmm bring-up: {e}"))?;
+    .map_err(|e| carrier_failed(format!("SoftAarch64Vmm bring-up: {e}")))?;
     engine
         .vm_mut()
         .set_frame_cow_authority(dispatcher.single_carrier_first_touch_authority());
 
     stamp_identity_page(&mut engine, &dispatcher, &root_ctx)
-        .map_err(|e| format!("stamp identity page: {e}"))?;
+        .map_err(|e| carrier_failed(format!("stamp identity page: {e}")))?;
     // The engine names the root's own MM, as an HVF initial runner binds it
     // (`admit_bound_mm`), before its first load: the MM ids come from one
     // process-wide source, so a second soft run's root is not MM 1, and the
@@ -1990,9 +2057,13 @@ where
     // MM's, as on HVF without a process context.
     let root_mm = root_ctx.shared().mm().id().raw();
     engine.bind_task_snapshot_identity(root_mm, root_mm);
+    let visible_pid = carrick_kernel::namespace::pid::ns_visible_task_pid(root_ctx.task())
+        .ok_or_else(|| carrier_failed("soft root task has no namespace identity".to_owned()))?;
+    let visible_tid = carrick_kernel::namespace::pid::ns_visible_thread_tid(root_ctx.thread())
+        .ok_or_else(|| carrier_failed("soft root thread has no namespace identity".to_owned()))?;
     engine
-        .set_guest_thread_id((1u64 << 32) | 1u64)
-        .map_err(|e| format!("stamp guest thread id: {e}"))?;
+        .set_guest_thread_id(((visible_pid as u64) << 32) | (visible_tid as u64))
+        .map_err(|e| carrier_failed(format!("stamp guest thread id: {e}")))?;
 
     let mut aperture_scope = El1ApertureScope {
         el1_host_ptr: 0,
@@ -2033,10 +2104,6 @@ where
         }
         let tid = root_ctx.thread().key().tid.raw();
         let file_table_id = root_ctx.resources().files().id().raw();
-        // The root's PID as its own namespace sees it: EL1 admits the root
-        // under this PID, and its control slot's TID must agree with it.
-        let visible_pid = carrick_kernel::namespace::pid::ns_visible_task_pid(root_ctx.task())
-            .ok_or_else(|| "soft root task has no namespace identity".to_owned())?;
         let root_generation = if let Some(existing) =
             root_ctx.thread().execution_state().generation()
         {
@@ -2052,13 +2119,15 @@ where
             let generation = root_ctx
                 .thread()
                 .publish_initial_task_state(carrick_kernel::kernel::objects::MigratableTaskState {
-                    cpu: engine
-                        .snapshot_initial_task_state()
-                        .map_err(|e| format!("snapshot soft root CPU state: {e}"))?,
+                    cpu: engine.snapshot_initial_task_state().map_err(|e| {
+                        carrier_failed(format!("snapshot soft root CPU state: {e}"))
+                    })?,
                     mm: root_ctx.shared().mm().id(),
                     asid_generation: root_mm,
                 })
-                .map_err(|e| format!("publish soft root initial execution state: {e}"))?;
+                .map_err(|e| {
+                    carrier_failed(format!("publish soft root initial execution state: {e}"))
+                })?;
             SnapshotGeneration::from_raw(generation.raw())
         };
         if let Some(one) = NonZeroU64::new(1) {
@@ -2093,44 +2162,52 @@ where
             // Owner-memory waits authenticate against this binding: it is the
             // carrier's one identity, the one its stage-2 core was minted with.
             if !portal.bind_carrier(engine.backend().carrier().raw()) {
-                return Err("soft carrier MM portal is already bound".to_owned());
+                return Err(carrier_failed(
+                    "soft carrier MM portal is already bound".to_owned(),
+                ));
             }
             // The soft engine has no owner-transfer custody, so the root's
             // MM opens on the legacy venue and only the owner could write a
             // signal frame there: EL1 accepts a caught handler only for an
             // owner-admitted MM (#2814 retires this).
             if !portal.publish_signal_frame_custody(SignalFrameCustody::AdmittedOwner) {
-                return Err("soft carrier signal-frame custody is already published".to_owned());
+                return Err(carrier_failed(
+                    "soft carrier signal-frame custody is already published".to_owned(),
+                ));
             }
         }
-        aperture_scope.lifecycle = Some(publish_root_lifecycle(&engine, &root_ctx)?);
+        aperture_scope.lifecycle =
+            Some(publish_root_lifecycle(&engine, &root_ctx).map_err(carrier_failed)?);
         // The first load's `Bind` admission imports the root's reservation
         // root through this carrier's provider, as an HVF binding installs
         // it: without one, EL1 never admits the root and refuses its BIND.
         dispatcher
             .install_reservation_provider(Arc::new(CarrierReservations::new(
-                engine
-                    .backend()
-                    .retained_metadata()
-                    .map_err(|e| format!("retain the soft carrier's EL1 region: {e:?}"))?,
+                engine.backend().retained_metadata().map_err(|e| {
+                    carrier_failed(format!("retain the soft carrier's EL1 region: {e:?}"))
+                })?,
             )))
-            .map_err(|e| format!("install the soft carrier's reservation provider: {e:?}"))?;
+            .map_err(|e| {
+                carrier_failed(format!(
+                    "install the soft carrier's reservation provider: {e:?}"
+                ))
+            })?;
         // EL1 admits the root against the zone's own PID namespace and
         // issuers: hand the kernel's births to them before the first entry,
         // as the HVF and x86 carriers bind theirs.
         let births = engine
             .vm()
             .birth_serial_source()
-            .map_err(|e| format!("soft carrier birth source: {e}"))?;
+            .map_err(|e| carrier_failed(format!("soft carrier birth source: {e}")))?;
         root_ctx
             .kernel()
             .bind_initial_birth_source(births)
-            .map_err(|e| format!("bind the soft carrier birth source: {e}"))?;
+            .map_err(|e| carrier_failed(format!("bind the soft carrier birth source: {e}")))?;
     }
 
     dispatcher
         .activate_file_authority(root_ctx.resources().files())
-        .map_err(|e| format!("activate file authority: {e:?}"))?;
+        .map_err(|e| carrier_failed(format!("activate file authority: {e:?}")))?;
     let wake_slot = Arc::new(SingleCarrierHandbackWait::for_current_thread());
     if aperture_scope.el1_host_ptr != 0 {
         register_handback_publisher(wake_slot.publisher());

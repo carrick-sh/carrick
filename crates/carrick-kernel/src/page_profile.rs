@@ -21,6 +21,7 @@ pub struct ExecutionPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionBackend {
     HvfAarch64,
+    SoftAarch64,
     KvmX86Cpl0,
     SoftX86Cpl0,
 }
@@ -28,6 +29,16 @@ pub enum ExecutionBackend {
 impl ExecutionBackend {
     pub const fn is_x86_cpl0(self) -> bool {
         matches!(self, Self::KvmX86Cpl0 | Self::SoftX86Cpl0)
+    }
+
+    /// Backends whose `Runtime::prepare` constructs the dispatcher directly
+    /// inside the prepared launch `Container`
+    /// (`SyscallDispatcher::with_prepared_launch`).
+    pub const fn uses_prepared_launch(self) -> bool {
+        matches!(
+            self,
+            Self::KvmX86Cpl0 | Self::SoftX86Cpl0 | Self::SoftAarch64
+        )
     }
 }
 
@@ -80,17 +91,17 @@ fn resolve_execution_plan_for_host(
 /// Auto chooses soft ONLY for absent hypervisor capability (`ENOENT` on
 /// `/dev/kvm`), never after a permission, busy, or other hardware error
 /// (#1486, `docs/design/soft-x86-cpl0-bringup.md`).
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(test, target_os = "linux"))]
 fn kvm_device_present_from_metadata<T>(metadata: std::io::Result<T>) -> bool {
     !matches!(metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn host_kvm_device_present() -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     {
         kvm_device_present_from_metadata(std::fs::metadata("/dev/kvm"))
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(target_os = "linux"))]
     {
         false
     }
@@ -119,6 +130,38 @@ fn resolve_execution_plan_for_request_for_host(
                         } else {
                             ExecutionBackend::SoftX86Cpl0
                         }
+                    }
+                };
+                return Ok(ExecutionPlan {
+                    backend,
+                    page_geometry: PageGeometry {
+                        host_page_size: DEFAULT_LINUX_PAGE_SIZE,
+                        linux_page_size: DEFAULT_LINUX_PAGE_SIZE,
+                        native_profile: None,
+                    },
+                    diagnostics: Vec::new(),
+                });
+            }
+            if host_caps.host_os == HostOs::Linux
+                && host_caps.host_isa == Platform::Aarch64
+                && platform == Platform::Aarch64
+            {
+                let backend = match vcpu {
+                    VcpuBackendRequest::Soft => ExecutionBackend::SoftAarch64,
+                    VcpuBackendRequest::Hardware => {
+                        return Err(RuntimeError::Unsupported(
+                            "hardware vCPU (KVM) is not wired to production Linux/AArch64 runs yet; pass --vcpu soft"
+                                .into(),
+                        ));
+                    }
+                    VcpuBackendRequest::Auto => {
+                        if kvm_device_present {
+                            return Err(RuntimeError::Unsupported(
+                                "hardware hypervisor (/dev/kvm) is present or errored on Linux/AArch64, and KVM is not wired to production Linux/AArch64 runs yet; auto does not silently fall back to soft (pass --vcpu soft)"
+                                    .into(),
+                            ));
+                        }
+                        ExecutionBackend::SoftAarch64
                     }
                 };
                 return Ok(ExecutionPlan {
@@ -339,9 +382,89 @@ mod tests {
     }
 
     #[test]
+    fn linux_aarch64_vcpu_selection_respects_hardware_soft_and_auto() {
+        let linux_aarch64 = caps(HostOs::Linux, Platform::Aarch64);
+        // Explicit soft selects soft A64 even when /dev/kvm is present.
+        let soft = resolve_execution_plan_for_host(
+            &spec_with_platform_and_vcpu(
+                Platform::Aarch64,
+                ExecBackendRequest::HvPatch,
+                VcpuBackendRequest::Soft,
+            ),
+            linux_aarch64,
+            true,
+            DEFAULT_LINUX_PAGE_SIZE,
+        )
+        .expect("soft vCPU plan on Linux/AArch64");
+        assert_eq!(soft.page_geometry.host_page_size, DEFAULT_LINUX_PAGE_SIZE);
+        assert_eq!(soft.page_geometry.linux_page_size, DEFAULT_LINUX_PAGE_SIZE);
+        assert_eq!(soft.page_geometry.native_profile, None);
+        assert_eq!(soft.backend, ExecutionBackend::SoftAarch64);
+        assert!(!soft.backend.is_x86_cpl0());
+        assert!(soft.backend.uses_prepared_launch());
+
+        // Auto selects soft ONLY when /dev/kvm is absent (ENOENT).
+        let auto_absent = resolve_execution_plan_for_host(
+            &spec_with_platform_and_vcpu(
+                Platform::Aarch64,
+                ExecBackendRequest::HvPatch,
+                VcpuBackendRequest::Auto,
+            ),
+            linux_aarch64,
+            kvm_device_present_from_metadata::<()>(Err(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            ))),
+            DEFAULT_LINUX_PAGE_SIZE,
+        )
+        .expect("auto without /dev/kvm selects soft on Linux/AArch64");
+        assert_eq!(auto_absent.backend, ExecutionBackend::SoftAarch64);
+
+        // Explicit hardware refuses on Linux/AArch64 (KVM not wired yet).
+        for present in [false, true] {
+            let err = resolve_execution_plan_for_host(
+                &spec_with_platform_and_vcpu(
+                    Platform::Aarch64,
+                    ExecBackendRequest::HvPatch,
+                    VcpuBackendRequest::Hardware,
+                ),
+                linux_aarch64,
+                present,
+                DEFAULT_LINUX_PAGE_SIZE,
+            )
+            .expect_err("hardware vCPU must refuse on Linux/AArch64");
+            assert!(matches!(err, RuntimeError::Unsupported(_)), "{err}");
+        }
+
+        // Auto NEVER falls back to soft when /dev/kvm exists or returns a
+        // non-ENOENT error (permission denied, busy, other).
+        for meta in [
+            Ok(()),
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            Err(std::io::Error::from(std::io::ErrorKind::ResourceBusy)),
+            Err(std::io::Error::from(std::io::ErrorKind::Other)),
+        ] {
+            let err = resolve_execution_plan_for_host(
+                &spec_with_platform_and_vcpu(
+                    Platform::Aarch64,
+                    ExecBackendRequest::HvPatch,
+                    VcpuBackendRequest::Auto,
+                ),
+                linux_aarch64,
+                kvm_device_present_from_metadata(meta),
+                DEFAULT_LINUX_PAGE_SIZE,
+            )
+            .expect_err(
+                "auto must not silently fall back to soft when /dev/kvm is present or errored",
+            );
+            assert!(matches!(err, RuntimeError::Unsupported(_)), "{err}");
+        }
+    }
+
+    #[test]
     fn hvpatch_request_rejects_non_hvf_hosts_and_cross_isa_guests() {
         for (host_os, host_isa, guest) in [
-            (HostOs::Linux, Platform::Aarch64, Platform::Aarch64),
+            (HostOs::Linux, Platform::Aarch64, Platform::Amd64),
+            (HostOs::Linux, Platform::Amd64, Platform::Aarch64),
             (HostOs::Macos, Platform::Amd64, Platform::Amd64),
             (HostOs::Macos, Platform::Aarch64, Platform::Amd64),
         ] {
