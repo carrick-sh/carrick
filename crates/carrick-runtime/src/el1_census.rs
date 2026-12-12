@@ -1181,6 +1181,7 @@ mod tests {
             wall_ns: 30_000,
             ipc_leaves: Default::default(),
             anonymous_leaves: Default::default(),
+            lifecycle_declines: Default::default(),
             fork_refusals: None,
             capacity: Default::default(),
             rows,
@@ -1585,6 +1586,31 @@ mod tests {
         let aggregate = aggregate(&[a, b]).unwrap();
         assert_eq!(aggregate.anonymous_leaves["root_unavailable_busy"], 18);
         assert!(render_table(&aggregate, 10).contains("root_unavailable_busy: 18"));
+    }
+
+    /// #3958 / #3981: lifecycle declines are published by name, nonzero
+    /// only, and older files without the field still load.
+    #[test]
+    fn census_json_names_each_nonzero_lifecycle_decline() {
+        use carrick_el1_abi::LifecycleDecline;
+        let counters = carrick_el1_abi::Counters::new();
+        counters.record_lifecycle_decline(LifecycleDecline::ExitPending);
+        counters.record_lifecycle_decline(LifecycleDecline::ExitPending);
+        counters.record_lifecycle_decline(LifecycleDecline::ExitHome);
+        let census = snapshot_counters(
+            None,
+            Some(&counters),
+            carrick_spec::syscall_census::CensusIsa::X86_64,
+        );
+        let encoded = serde_json::to_value(&census).unwrap();
+        assert_eq!(
+            encoded["lifecycle_declines"],
+            serde_json::json!({"ExitHome": 1, "ExitPending": 2})
+        );
+        let mut legacy = encoded;
+        legacy.as_object_mut().unwrap().remove("lifecycle_declines");
+        let legacy: Census = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.lifecycle_declines.is_empty());
     }
 
     /// #3231: the carrier's fork stock census carries its residency
