@@ -534,23 +534,25 @@ impl<'a> FsView<'a> {
         }
         // 1. Snapshot the held file: an owner clone keeps the lower fd open
         //    for the whole operation.
-        let (path, held, held_guest_ino) =
-            match crate::kernel::FileDescription::inspect(description).as_deref() {
-                Some(OpenDescription::HostFile {
+        let (path, held, held_guest_ino) = description
+            .inspect_kind(|open| match open {
+                OpenDescription::HostFile {
                     host_fd,
                     metadata,
                     base,
                     ..
-                }) if host_fd.is_immutable_lower() => {
-                    let held_host = host_fd.inode_identity().ok_or(LINUX_EBADF)?;
-                    (
+                } if host_fd.is_immutable_lower() => {
+                    let held_host = host_fd.inode_identity()?;
+                    Some((
                         metadata.path.to_string_lossy().into_owned(),
                         host_fd.clone(),
                         base.guest_ino().unwrap_or(held_host.ino),
-                    )
+                    ))
                 }
-                _ => return Err(LINUX_EBADF),
-            };
+                _ => None,
+            })
+            .flatten()
+            .ok_or(LINUX_EBADF)?;
         // 2. Copy the name up, open the copy and verify it is the held file.
         self.fs
             .rootfs_vfs
@@ -633,14 +635,20 @@ impl<'a> FsView<'a> {
         // which could be the forced-owner-accessible value. Previously this
         // called libc::fchmod directly, so fstat kept reporting the stale
         // creation-time mode.
-        let path = match crate::kernel::FileDescription::inspect(description).as_deref() {
-            Some(
-                OpenDescription::HostFile { metadata, .. }
-                | OpenDescription::File { metadata, .. }
-                | OpenDescription::Directory { metadata, .. },
-            ) => metadata.path.to_string_lossy().into_owned(),
-            _ => return DispatchOutcome::Returned { value: 0 },
-        };
+        let (path, held_lower) =
+            match crate::kernel::FileDescription::inspect(description).as_deref() {
+                Some(OpenDescription::HostFile {
+                    metadata, host_fd, ..
+                }) => (
+                    metadata.path.to_string_lossy().into_owned(),
+                    host_fd.is_immutable_lower(),
+                ),
+                Some(
+                    OpenDescription::File { metadata, .. }
+                    | OpenDescription::Directory { metadata, .. },
+                ) => (metadata.path.to_string_lossy().into_owned(), false),
+                _ => return DispatchOutcome::Returned { value: 0 },
+            };
         if self.mutation_path_needs_task(context, &path) {
             return DispatchOutcome::errno(carrick_abi::LINUX_ENOSYS);
         }
@@ -648,10 +656,6 @@ impl<'a> FsView<'a> {
             return DispatchOutcome::errno(errno);
         }
         let mode = self.maybe_clear_setgid(&path, mode);
-        let held_lower = matches!(
-            crate::kernel::FileDescription::inspect(description).as_deref(),
-            Some(OpenDescription::HostFile { host_fd, .. }) if host_fd.is_immutable_lower()
-        );
         if held_lower && self.fs.vfs_mounts.resolve(&path).is_none() {
             // A description of the immutable cached lower (#3963): the mode
             // lands on the verified copy of the HELD file, never on the
