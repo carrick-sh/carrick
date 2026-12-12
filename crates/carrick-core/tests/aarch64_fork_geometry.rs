@@ -940,8 +940,10 @@ impl LiveDescriptorWords for PagedMemory {
     fn resident_table_page(
         &self,
         page: carrick_mmu_core::live_descriptor_words::TablePagePa,
-    ) -> Option<&[core::sync::atomic::AtomicU64; 512]> {
-        self.resident.then(|| self.page(page.raw()))
+    ) -> Option<carrick_mmu_core::live_descriptor_words::ResidentTablePage<'_>> {
+        self.resident.then(|| {
+            carrick_mmu_core::live_descriptor_words::ResidentTablePage::new(self.page(page.raw()))
+        })
     }
 }
 
