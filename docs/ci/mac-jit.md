@@ -311,7 +311,7 @@ and publishes through a short-held ledger mutex, preserving both lifecycle
 transitions and authenticated assignment decisions. Refusal history retains
 at most 4096 job keys; eviction never bypasses vetting.
 
-Baseline selection, owner seeding, and `.github/retired-tests.toml` rules now
+Baseline selection, owner seeding, and `.github/retired-tests/` rules now
 live in [`mac-hvf-runner.md#seeding-baselines`](mac-hvf-runner.md#seeding-baselines).
 
 ## Lifecycle and recovery

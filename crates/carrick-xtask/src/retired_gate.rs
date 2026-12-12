@@ -1,20 +1,21 @@
 //! PR-time check for gated tests dropped or renamed without a declaration.
 //!
 //! The receipt gate (`ci_receipt`) reads a test that vanished from the
-//! candidate as `missing:` unless `.github/retired-tests.toml` declares it.
+//! candidate as `missing:` unless `.github/retired-tests/` declares it.
 //! That fires after landing, on main. This check runs the same source scanner
 //! and lane metadata over the merge base and the head instead, so the PR that
-//! drops the test fails its own CI and is told which entry to add.
+//! drops the test fails its own CI and is told which entry file to add.
 //!
 //! Presence is by `(test binary, module path::fn name)`, the identity a
-//! receipt records and `[[retired]]` declares. The binary is the cargo target
+//! receipt records and each `.github/retired-tests/<name>.toml` file declares. The binary is the cargo target
 //! whose `mod` tree holds the test, not a directory name. A test moved to
 //! another module of its binary therefore reads as dropped, as the receipt
 //! gate reads it.
 
 use crate::ci_receipt::{
-    CrateTestInventory, RETIRED_TESTS_PATH, ReceiptError, RetiredTest, is_receipt_graded_lane,
-    load_retired_tests, tree_has_macro_tests, tree_test_inventory,
+    CrateTestInventory, LEGACY_RETIRED_TESTS_PATH, RETIRED_TESTS_DIR, ReceiptError, RetiredTest,
+    is_receipt_graded_lane, load_retired_tests, retired_test_filename, tree_has_macro_tests,
+    tree_test_inventory,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -41,15 +42,19 @@ pub struct UndeclaredRetirement {
 }
 
 impl UndeclaredRetirement {
+    fn filename(&self) -> String {
+        retired_test_filename(&format!("{}::{}", self.bin, self.test))
+    }
+
     fn entry(&self) -> String {
         format!(
-            "[[retired]]\ntest = \"{}::{}\"\nreason = \"<why it was renamed or removed>\"\npr = <this PR number>\n# replaced_by = \"{}::<new name>\"   # when renamed",
+            "test = \"{}::{}\"\nreason = \"<why it was renamed or removed>\"\npr = <this PR number>\n# replaced_by = \"{}::<new name>\"   # when renamed",
             self.bin, self.test, self.bin
         )
     }
 }
 
-/// A `[[retired]]` entry identified by its declared test path and PR number.
+/// A retired-test declaration identified by its declared test path and PR number.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DeclaredRetirement {
     pub test: String,
@@ -57,16 +62,16 @@ pub struct DeclaredRetirement {
 }
 
 /// Result of comparing base and head test inventories against head's
-/// `.github/retired-tests.toml` declarations.
+/// `.github/retired-tests/` declarations.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RetiredGateReport {
     /// Receipt-graded tests present in base and absent in head without a
-    /// `[[retired]]` declaration (blocking failure).
+    /// declaration under `.github/retired-tests/` (blocking failure).
     pub undeclared: Vec<UndeclaredRetirement>,
-    /// `[[retired]]` entries whose test still exists in head source (blocking
+    /// Declarations whose test still exists in head source (blocking
     /// failure, matching `ci_receipt::diff_with_retired`).
     pub still_present: Vec<DeclaredRetirement>,
-    /// `[[retired]]` entries whose test is absent in both base and head source
+    /// Declarations whose test is absent in both base and head source
     /// (non-blocking warning, matching `ci_receipt::diff_with_retired`; hosted
     /// CI cannot cheaply determine the newest receipted `main` ancestor per
     /// lane, so a declaration may still be needed against an older receipted
@@ -200,7 +205,8 @@ fn extract(root: &Path, rev: &str, dest: &Path) -> Result<(), ReceiptError> {
         "conformance-probes",
         "tests",
         "src",
-        RETIRED_TESTS_PATH,
+        RETIRED_TESTS_DIR,
+        LEGACY_RETIRED_TESTS_PATH,
     ];
     let mut paths = Vec::new();
     for path in wanted {
@@ -311,16 +317,15 @@ pub fn run(root: &Path, args: &RetiredTestsArgs) -> Result<(), ReceiptError> {
     let mut sections = Vec::new();
     if !report.undeclared.is_empty() {
         let mut message = format!(
-            "{} gated test(s) exist at base {} but not at head {} and have no [[retired]] entry in {RETIRED_TESTS_PATH}; main's receipt gate would read them as `missing:`.\nAdd, per test:\n",
+            "{} gated test(s) exist at base {} but not at head {} and have no entry under {RETIRED_TESTS_DIR}/; main's receipt gate would read them as `missing:`.\nAdd one file per test:\n",
             report.undeclared.len(),
             &base[..12],
             &head[..12]
         );
         for m in &report.undeclared {
             message.push_str(&format!(
-                "\n  {}::{} (lane {})\n{}\n",
-                m.bin,
-                m.test,
+                "\n  {RETIRED_TESTS_DIR}/{} (lane {})\n{}\n",
+                m.filename(),
                 m.lane,
                 m.entry()
                     .lines()
@@ -333,7 +338,7 @@ pub fn run(root: &Path, args: &RetiredTestsArgs) -> Result<(), ReceiptError> {
     }
     if !report.still_present.is_empty() {
         let mut message = format!(
-            "{} [[retired]] declaration(s) in {RETIRED_TESTS_PATH} still exist in head {} source:\n",
+            "{} retired-test declaration(s) under {RETIRED_TESTS_DIR}/ still exist in head {} source:\n",
             report.still_present.len(),
             &head[..12]
         );

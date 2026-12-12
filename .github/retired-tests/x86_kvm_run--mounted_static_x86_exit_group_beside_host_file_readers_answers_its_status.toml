@@ -1,0 +1,4 @@
+test = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status"
+reason = "#3759 (PR #3776): renamed the KVM exit_group-beside-readers row with an `_on_kvm` suffix so its name is not a prefix of its `_on_soft_x86` twin and `just test-soft-x86` can `--skip` it without `--exact`; renamed again so the retired name is not a substring (#3802)."
+replaced_by = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_reports_its_status_on_kvm"
+pr = 3776

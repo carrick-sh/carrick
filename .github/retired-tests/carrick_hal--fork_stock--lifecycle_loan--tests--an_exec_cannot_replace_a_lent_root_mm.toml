@@ -1,0 +1,4 @@
+test = "carrick_hal::fork_stock::lifecycle_loan::tests::an_exec_cannot_replace_a_lent_root_mm"
+reason = "#3799 (PR #3860): the run-root half of the same change. The renamed test witnesses the retained root form and keeps the refusal of a replacing form for a lent root, the stock unchanged."
+replaced_by = "carrick_hal::fork_stock::lifecycle_loan::tests::a_lent_root_lender_execs_without_reclaiming_its_old_mm"
+pr = 3860

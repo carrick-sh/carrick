@@ -1,0 +1,4 @@
+test = "carrick_vmm_hvf::trap::code_content::tests::native_code_content_invalidation_contract"
+reason = "#1236 M1: `code_content` moved unchanged from carrick-vmm-hvf (macOS only, signed-hvf lane); the test is unchanged at carrick_aarch64::code_content::tests::native_code_content_invalidation_contract, where it runs on the Linux host unit lanes."
+replaced_by = "carrick_aarch64::code_content::tests::native_code_content_invalidation_contract"
+pr = 2916

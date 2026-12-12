@@ -1,0 +1,4 @@
+test = "carrick_personality_linux::abi::entry::host_work_tests::terminal_source_survives_signal_and_ordinary_work_until_consumed"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::entry` down into `carrick_el1_abi::entry_state` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::entry_state::host_work_tests::terminal_source_survives_signal_and_ordinary_work_until_consumed"
+pr = 3798

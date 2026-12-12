@@ -1,0 +1,4 @@
+test = "carrick_runtime::vcpu_loop::code_content_test::tests::owned_content_drain_enroll_then_probe_covers_both_leave_orders"
+reason = "#1236 M1: `code_content` was a second test build of the same file through #[path] in carrick-runtime; runtime now uses the crate; the test is unchanged at carrick_aarch64::code_content::tests::owned_content_drain_enroll_then_probe_covers_both_leave_orders, where it runs on the Linux host unit lanes."
+replaced_by = "carrick_aarch64::code_content::tests::owned_content_drain_enroll_then_probe_covers_both_leave_orders"
+pr = 2916

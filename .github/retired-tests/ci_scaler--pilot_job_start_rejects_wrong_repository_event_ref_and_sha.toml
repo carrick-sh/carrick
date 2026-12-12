@@ -1,0 +1,3 @@
+test = "ci_scaler::pilot_job_start_rejects_wrong_repository_event_ref_and_sha"
+reason = "#3016: the dead one-job Willow pilot workflow and admission were retired, so its pilot authorization test was removed."
+pr = 3016

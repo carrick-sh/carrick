@@ -1,0 +1,4 @@
+test = "carrick_runtime::vcpu_loop::executor::cpl0::tests::in_zone_child_host_fd_write_predicate_refuses_root_task_context"
+reason = "#3631 (PR #3761): the forward-settlement core moved out of the x86 CPL0 executor into the neutral carrier forward core (`executor::carrier::forward`), and this unit test moved with it unchanged so it runs on every host."
+replaced_by = "carrick_runtime::vcpu_loop::executor::carrier::forward::tests::in_zone_child_host_fd_write_predicate_refuses_root_task_context"
+pr = 3761

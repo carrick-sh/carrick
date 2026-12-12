@@ -1,0 +1,4 @@
+test = "carrick_x86_cpl0_host::cpl0_private_witness::tests::an_owner_grant_a_fork_armed_before_settlement_is_witnessed"
+reason = "#3153 (PR #3875): an owner grant settles while its ring holds the MM's editor, so a sibling fork cannot arm its leaves before settlement; the witness's released-editor COW-armed acceptance is deleted and an armed leaf is a mismatch (`an_armed_leaf_under_a_held_editor_is_still_a_mismatch`)."
+replaced_by = "carrick_x86_cpl0_host::cpl0_private_witness::tests::an_armed_leaf_under_a_held_editor_is_still_a_mismatch"
+pr = 3875

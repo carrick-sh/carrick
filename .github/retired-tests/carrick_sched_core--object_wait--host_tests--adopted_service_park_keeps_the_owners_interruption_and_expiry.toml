@@ -1,0 +1,4 @@
+test = "carrick_sched_core::object_wait::host_tests::adopted_service_park_keeps_the_owners_interruption_and_expiry"
+reason = "#3368 P1: a native service no longer adopts its owner's operation into a custody; it parks by its link alone, so the adopted custody this witnessed is deleted. The witness that the owner's interruption and expiry survive the service is now the link-park test."
+replaced_by = "carrick_sched_core::object_wait::host_tests::service_link_park_keeps_the_owners_operation_and_wake_state"
+pr = 3404

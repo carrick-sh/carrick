@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::native_process_runtime::host_test_support::native_exec_contended_owed_fork_abort_reruns_and_adopts_successor"
+reason = "#3708 (PR #3768): a bare Busy at the exec's owed-fork-abort settle is no longer a yield-and-rerun. Every contended abort now names its holder's release (the parent's or the closed child's editor, gate or root), so a bare Busy there is the typed quarantine. The test was rewritten to witness that verdict instead of the retired yield."
+replaced_by = "carrick_el1_linux::native_process_runtime::host_test_support::native_exec_owed_fork_abort_bare_busy_is_a_broken_invariant_not_a_yield"
+pr = 3768

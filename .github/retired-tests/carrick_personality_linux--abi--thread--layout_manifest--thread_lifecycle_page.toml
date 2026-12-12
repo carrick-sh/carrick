@@ -1,0 +1,4 @@
+test = "carrick_personality_linux::abi::thread::layout_manifest::thread_lifecycle_page"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::layout_manifest::thread_lifecycle_page"
+pr = 3798

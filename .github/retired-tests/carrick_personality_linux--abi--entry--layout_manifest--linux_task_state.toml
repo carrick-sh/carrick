@@ -1,0 +1,4 @@
+test = "carrick_personality_linux::abi::entry::layout_manifest::linux_task_state"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::entry` down into `carrick_el1_abi::entry_state` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::entry_state::layout_manifest::linux_task_state"
+pr = 3798

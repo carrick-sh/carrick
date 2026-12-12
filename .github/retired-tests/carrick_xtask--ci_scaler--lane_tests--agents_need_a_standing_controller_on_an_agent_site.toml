@@ -1,0 +1,4 @@
+test = "carrick_xtask::ci_scaler::lane_tests::agents_need_a_standing_controller_on_an_agent_site"
+reason = "#3016: non-standing (pilot) controllers were retired, so Lanes::select dropped its standing parameter and the test was renamed for what remains (agents need an agent site)."
+replaced_by = "carrick_xtask::ci_scaler::lane_tests::agents_need_an_agent_site"
+pr = 3016

@@ -1,0 +1,3 @@
+test = "carrick_x86_cpl0_host::cpl0_boot::carrier_record_admission_tests::x86_stamp_refusing_a_served_row_is_refused_unstamped"
+reason = "#3592 (S1, PR #3598, commit 1b07f49c5): `publish_x86_cpl0_carrier_capabilities` was removed when all carriers routed capability stamping through `carrick_hal::carrier::stamp_carrier_capabilities`, which mints directly from `B::PROFILE.policies`; rejecting weakened CPL0 policies without stamping is covered by `carrick_hal::carrier::tests::cpl0_restamp_refuses_a_decoded_foreign_record` (host lane)."
+pr = 3598

@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::sched::tests::timed_waits_this_vcpu_cannot_keep_forward"
+reason = "#1894: a switched-in thread's timed wait is now served in ring on its own timer lease (`timed_wait_allowed` no longer forwards when the thread is not the vCPU's host record), so the forwarding witness became a witness that the wait times out in ring with ETIMEDOUT and consumes its lease; the invalid-timespec refusal is still asserted in the same test."
+replaced_by = "carrick_el1_linux::sched::tests::switched_in_timed_wait_uses_its_own_timer_lease"
+pr = 1894

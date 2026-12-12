@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::aarch64_process_tests::a_parent_changed_at_prepare_is_counted_as_not_now_through_fork_owned"
+reason = "#3079 (B): a loaned fork whose parent moved during its stock crossing now rebases in place under the held parent editor instead of returning ParentChanged as prepare/not_now, so the witness was renamed for the new behaviour."
+replaced_by = "carrick_el1_linux::aarch64_process_tests::a_parent_changed_at_prepare_is_rebased_with_no_not_now_through_fork_owned"
+pr = 3629

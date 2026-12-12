@@ -1,0 +1,4 @@
+test = "carrick_personality_linux::abi::thread::affinity_seed_tests::quiescent_affinity_seed_refuses_live_residency_without_panicking"
+reason = "#3737 (PR #3798, Cut C1 of #3734): moved `abi::thread` down into `carrick_el1_abi::thread_lifecycle` so `carrick-el1-abi` no longer depends on `carrick-personality-linux`; this unit test moved with its module unchanged."
+replaced_by = "carrick_el1_abi::thread_lifecycle::affinity_seed_tests::quiescent_affinity_seed_refuses_live_residency_without_panicking"
+pr = 3798

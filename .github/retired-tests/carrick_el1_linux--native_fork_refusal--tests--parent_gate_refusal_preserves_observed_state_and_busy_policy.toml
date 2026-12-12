@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::native_fork_refusal::tests::parent_gate_refusal_preserves_observed_state_and_busy_policy"
+reason = "#2306: contention at the parent gate now parks via NativeContention instead of returning an errno, so the Busy-policy errno witness was replaced by one that asserts the observed state is preserved as contention."
+replaced_by = "carrick_el1_linux::native_fork_refusal::tests::parent_gate_refusal_preserves_observed_state_as_contention"
+pr = 2353

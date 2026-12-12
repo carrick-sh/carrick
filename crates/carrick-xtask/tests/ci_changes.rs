@@ -1405,7 +1405,7 @@ fn el1_native_closure_gates_pr_surfaces_and_refuses_new_failures_before_landing(
         "crates/carrick-kernel/src/lib.rs",
         "crates/carrick-xtask/src/ci_receipt.rs",
         "justfile",
-        ".github/retired-tests.toml",
+        ".github/retired-tests/example--retired_test.toml",
         ".github/workflows/ci.yml",
         "Cargo.lock",
         "rust-toolchain.toml",
