@@ -4368,6 +4368,188 @@ mod tests {
         }
     }
 
+    /// Host-side identity of one lower file: mode, uid, gid, mtime and its
+    /// sorted xattr names. The shared image-layer cache must never change.
+    fn lower_host_identity(path: &std::path::Path) -> (u32, u32, u32, i64, i64, Vec<String>) {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let mut names = vec![0u8; 4096];
+        // SAFETY: `c` is NUL-terminated; `names` is writable for its length.
+        let len = unsafe {
+            carrick_portable::llistxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len())
+        };
+        assert!(len >= 0, "llistxattr: {}", std::io::Error::last_os_error());
+        names.truncate(len as usize);
+        let mut list: Vec<String> = names
+            .split(|&b| b == 0)
+            .filter(|n| !n.is_empty())
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .collect();
+        list.sort();
+        (
+            meta.mode(),
+            meta.uid(),
+            meta.gid(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            list,
+        )
+    }
+
+    /// #3963: `fchmod`, `fchown`, `futimens` and `fsetxattr` through an
+    /// `O_RDONLY` descriptor of an immutable-lower file, served by the
+    /// production native venue for the given ISA's entry decoder, each answer
+    /// 0 and land as Docker's overlay2 copy-up does: `fstat(fd)` and
+    /// `stat(path)` report the new mode, owner and mtime with `st_ino`
+    /// unchanged and `fgetxattr` reads the value back. The lower file's host
+    /// mode, owner, mtime, xattr names and contents stay exactly as they were.
+    fn fd_metadata_on_a_lower_descriptor_copies_up(x86: bool) {
+        const SRC: &[u8] = b"/usr/lib/libc.so.6";
+        // Distinct high-bit values a truncated or sign-extended word would
+        // not reproduce.
+        const UID: u32 = 0x8001_2345;
+        const GID: u32 = 0x4003_6789;
+        const MTIME: (i64, i64) = (1_100_000_000, 700_000_001);
+        let lower = rootfs();
+        let lower_file = lower.path().join("usr/lib/libc.so.6");
+        let lower_before = lower_host_identity(&lower_file);
+        let fixture = mutation_child_over(Upper::Host, lower);
+        let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+        let decode = |stat: &[u8]| {
+            let st =
+                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(stat).unwrap();
+            (
+                st.st_ino,
+                st.st_mode,
+                st.st_uid,
+                st.st_gid,
+                st.st_mtime,
+                st.st_mtime_nsec,
+            )
+        };
+        let stat_path = || {
+            let (rc, bytes) = fixture.result(
+                Some(&authority),
+                record(
+                    fixture.table,
+                    HostFileOp::Newfstatat,
+                    FDCWD,
+                    [0; 4],
+                    SRC,
+                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                ),
+            );
+            assert_eq!(rc, 0, "x86={x86}: stat");
+            decode(&bytes)
+        };
+        let fstat = |fd: i64| {
+            let (rc, bytes) = fixture.result(
+                Some(&authority),
+                record(
+                    fixture.table,
+                    HostFileOp::Fstat,
+                    fd as i32,
+                    [0; 4],
+                    b"",
+                    carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
+                ),
+            );
+            assert_eq!(rc, 0, "x86={x86}: fstat");
+            decode(&bytes)
+        };
+        let call = |arm: u64, native: u64, args: [u64; 6], inputs: &[(usize, &[u8])]| {
+            if x86 {
+                fixture.child_call_x86(&authority, native, args, inputs)
+            } else {
+                fixture.child_call(&authority, arm, args, inputs)
+            }
+        };
+        let lower_ino = stat_path().0;
+        let fd = fixture.venue_open(&authority, SRC, carrick_abi::LINUX_O_RDONLY, 0);
+        assert!(fd >= 0, "x86={x86}: open: {fd}");
+        let fdu = fd as u64;
+
+        assert_eq!(
+            call(52, 91, [fdu, 0o600, 0, 0, 0, 0], &[]),
+            0,
+            "x86={x86}: fchmod"
+        );
+        assert_eq!(
+            call(55, 93, [fdu, u64::from(UID), u64::from(GID), 0, 0, 0], &[]),
+            0,
+            "x86={x86}: fchown"
+        );
+        let mut times = Vec::new();
+        for word in [1_000_000_000i64, 500_000_000, MTIME.0, MTIME.1] {
+            times.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(
+            call(88, 280, [fdu, 0, 0, 0, 0, 0], &[(2, &times)]),
+            0,
+            "x86={x86}: futimens"
+        );
+        assert_eq!(
+            call(
+                7,
+                190,
+                [fdu, 0, 0, 2, 0, 0],
+                &[(1, b"user.fdmeta\0"), (2, b"v1")]
+            ),
+            0,
+            "x86={x86}: fsetxattr"
+        );
+
+        let expected = (lower_ino, 0o100_600, UID, GID, MTIME.0, MTIME.1 as u64);
+        assert_eq!(
+            fstat(fd),
+            expected,
+            "x86={x86}: fstat(fd) after the fd calls"
+        );
+        assert_eq!(
+            stat_path(),
+            expected,
+            "x86={x86}: stat(path) after the fd calls"
+        );
+        let (rc, value) = fixture.result(
+            Some(&authority),
+            record(
+                fixture.table,
+                HostFileOp::GetXattr,
+                FDCWD,
+                [0; 4],
+                b"/usr/lib/libc.so.6\0user.fdmeta\0",
+                16,
+            ),
+        );
+        assert_eq!(
+            (rc, value.as_slice()),
+            (2, &b"v1"[..]),
+            "x86={x86}: getxattr"
+        );
+        assert_eq!(
+            fixture.venue_contents(&authority, SRC),
+            b"\x7fELF-libc-bytes",
+            "x86={x86}: the copied-up contents"
+        );
+        assert_eq!(
+            lower_host_identity(&lower_file),
+            lower_before,
+            "x86={x86}: the immutable lower's mode, owner, mtime or xattrs changed"
+        );
+        assert_eq!(std::fs::read(&lower_file).unwrap(), b"\x7fELF-libc-bytes");
+    }
+
+    #[test]
+    fn fd_metadata_on_a_lower_descriptor_copies_up_arm() {
+        fd_metadata_on_a_lower_descriptor_copies_up(false);
+    }
+
+    #[test]
+    fn fd_metadata_on_a_lower_descriptor_copies_up_x86() {
+        fd_metadata_on_a_lower_descriptor_copies_up(true);
+    }
+
     /// Every staged copy left in `upper`: a staging file in the guest
     /// namespace (the pre-#3615-round-2 `.carrick-copyup.*` name) or any file
     /// in the Carrick work directory other than its sweep and mount locks.
