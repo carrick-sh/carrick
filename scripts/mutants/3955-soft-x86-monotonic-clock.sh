@@ -2,8 +2,8 @@
 # #3955 / #2547 (L5c): independent-clock mutants for the two-vCPU soft x86
 # CLOCK_MONOTONIC ordering controls.
 #
-# Each mutant breaks the VM-wide shared clock on the soft x86 carrier and must
-# turn its two-vCPU CLOCK_MONOTONIC control RED for the stated reason:
+# The boot mutants keep the one-tick production floor. The CLOCK_MONOTONIC
+# sensitivity controls below deliberately exercise a larger test floor.
 #
 #   M1 (independent-clocks-set-exec):
 #       `SoftCarrier::set_execution_clock` gives each peer its own independent
@@ -16,18 +16,25 @@
 #       Killed by `soft_siblings::two_soft_vcpus_agree_on_clock_monotonic_under_block_floor`
 #       (guest exit 98: cross-vCPU CLOCK_MONOTONIC step back).
 #
-#   M3 (independent-clocks-soft-runner-new):
-#       `SoftRunner::new` installs an independent per-vCPU block-floored clock
-#       instead of sharing `SoftVm::tsc_clock`.
+#   M3 (cli-amplified-independent-clock):
+#       `SoftRunner::new` installs per-vCPU clocks at 2^20 ticks per block.
 #       Killed by `carrick-cli --test x86_soft_run::two_soft_vcpus_agree_on_clock_monotonic_matching_native`
-#       on the production `carrick run --vcpu soft` binary (guest exit 98).
+#       (guest exit 98). This is a sensitivity control for the CLI fixture.
 #
 #   M4 (no-block-floor-accounting):
 #       `MonotonicTscClock::account_blocks` drops block-floor ticks.
 #       Killed by `soft_siblings::two_soft_vcpus_agree_on_clock_monotonic_under_block_floor`
-#       (guest exit 90: host time alone drove CLOCK_MONOTONIC).
+#       (guest exit 90: fewer than half the turn samples were on floor boundaries).
 #
-# Refuses a dirty tree and restores every mutated file on exit.
+#   M5 (delete-boot-clock-install):
+#       Remove the shared clock installation in `SoftRunner::new`.
+#   M6 (pre-3386-boot-clock):
+#       Restore `machine.set_block_tsc_clock(SOFT_TSC_TICKS_PER_BLOCK)` there.
+#       Both fail `production_boot_vcpus_read_the_vm_block_clock` because
+#       the guest RDTSC sample misses the actual VM clock's advance.
+#
+# Mutated source files must be clean. The script restores them on exit.
+# Set RUNS to repeat each control and mutant, and LOG_DIR to keep the logs.
 set -euo pipefail
 
 repo=$(git rev-parse --show-toplevel)
@@ -36,6 +43,11 @@ cd "$repo"
 carrier=crates/carrick-vmm-soft/src/carrier.rs
 apic=crates/carrick-softcpu-x86/src/apic.rs
 logs=${LOG_DIR:-/var/tmp/gates/3955-mutants}
+runs=${RUNS:-1}
+if ! [[ "$runs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "RUNS must be a positive integer" >&2
+    exit 2
+fi
 mkdir -p "$logs"
 
 if [ -n "$(git status --porcelain --untracked-files=no -- "$carrier" "$apic")" ]; then
@@ -69,39 +81,47 @@ run_cli() {
     bash -c 'exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; cargo test --locked --release -p carrick-cli --no-default-features --features platform-linux --test x86_soft_run -- --exact two_soft_vcpus_agree_on_clock_monotonic_matching_native --nocapture'
 }
 
+run_boot() {
+    CARRICK_EXPOSED_CPUS=2 bash -c 'exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; cargo test --locked --release -p carrick-vmm-soft --lib -- --exact clock_tests::production_boot_vcpus_read_the_vm_block_clock --nocapture'
+}
+
 run_baseline() {
-    local name="$1" fn="$2" log="$logs/baseline-$1.log"
-    if "$fn" > "$log" 2>&1 && grep -F -q "test result: ok. 1 passed" "$log"; then
-        echo "BASELINE PASS: $name"
-    else
-        echo "BASELINE FAILED: $name (see $log)" >&2
-        tail -n 40 "$log" >&2
-        exit 1
-    fi
+    local name="$1" fn="$2" iteration log
+    for ((iteration = 1; iteration <= runs; iteration++)); do
+        log="$logs/baseline-$name-$iteration.log"
+        if ! "$fn" > "$log" 2>&1 || ! grep -F -q "test result: ok. 1 passed" "$log"; then
+            echo "BASELINE FAILED: $name (see $log)" >&2
+            exit 1
+        fi
+    done
+    echo "BASELINE PASS: $name $runs/$runs"
 }
 
 run_mutant() {
-    local name="$1" fn="$2" expected="$3" log="$logs/$1.log" rc=0
-    "$fn" > "$log" 2>&1 || rc=$?
+    local name="$1" fn="$2" expected="$3" iteration log rc
+    for ((iteration = 1; iteration <= runs; iteration++)); do
+        log="$logs/$name-$iteration.log"
+        rc=0
+        "$fn" > "$log" 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            echo "SURVIVED: $name (exited 0; see $log)" >&2
+            exit 1
+        fi
+        if [ "$rc" -ne 101 ] || ! grep -F -q "test result: FAILED" "$log"; then
+            echo "NOT-RUN (build/harness error): $name rc=$rc (see $log)" >&2
+            exit 1
+        fi
+        if ! grep -F -q -- "$expected" "$log"; then
+            echo "WRONG-REASON: $name rc=$rc missing '$expected' (see $log)" >&2
+            exit 1
+        fi
+    done
     restore
-    if [ "$rc" -eq 0 ]; then
-        echo "SURVIVED: $name (exited 0; see $log)" >&2
-        exit 1
-    fi
-    if ! grep -F -q "test result: FAILED" "$log"; then
-        echo "NOT-RUN (build/harness error): $name rc=$rc (see $log)" >&2
-        tail -n 30 "$log" >&2
-        exit 1
-    fi
-    if ! grep -F -q -- "$expected" "$log"; then
-        echo "WRONG-REASON: $name rc=$rc missing '$expected' (see $log)" >&2
-        tail -n 30 "$log" >&2
-        exit 1
-    fi
-    echo "KILLED $name rc=$rc ($expected)"
+    echo "KILLED $name $runs/$runs rc=$rc ($expected)"
 }
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
+run_baseline boot run_boot
 run_baseline siblings run_siblings
 run_baseline cli run_cli
 
@@ -131,13 +151,13 @@ replace "$carrier" \
 '        let _ = &mut self.peers;'
 run_mutant M2-peer-dropped-set-exec run_siblings "left: Some(98)"
 
-# M3: SoftRunner::new gives each vCPU an independent per-vCPU block clock
+# M3: replace the boot installation with amplified per-vCPU clocks
+boot_install='        let clock = machine.mem().tsc_clock();
+        machine.set_shared_block_tsc_clock(clock);'
 replace "$carrier" \
-'        let clock = machine.mem().tsc_clock();
-        machine.set_shared_block_tsc_clock(clock);' \
-'        let _ = machine.mem().tsc_clock();
-        machine.set_block_tsc_clock(NonZeroU64::new(1 << 20).expect("nonzero"));'
-run_mutant M3-independent-clocks-soft-runner-new run_cli "left: Some(98)"
+"$boot_install" \
+'        machine.set_block_tsc_clock(NonZeroU64::new(1 << 20).expect("nonzero"));'
+run_mutant M3-cli-amplified-independent-clock run_cli "left: Some(98)"
 
 # M4: drop block-floor accounting in MonotonicTscClock::account_blocks
 replace "$apic" \
@@ -146,5 +166,14 @@ replace "$apic" \
                 .fetch_add(self.ticks_per_block.wrapping_mul(blocks), Ordering::Relaxed);' \
 '            let _ = blocks;'
 run_mutant M4-no-block-floor-accounting run_siblings "left: Some(90)"
+
+# M5: preserve the machine's default clock by deleting the shared install
+replace "$carrier" "$boot_install" '        let clock = machine.mem().tsc_clock();'
+run_mutant M5-delete-boot-clock-install run_boot "missed the VM block clock"
+
+# M6: the exact pre-#3386 construction, using the production one-tick floor
+replace "$carrier" "$boot_install" \
+'        machine.set_block_tsc_clock(SOFT_TSC_TICKS_PER_BLOCK);'
+run_mutant M6-pre-3386-boot-clock run_boot "missed the VM block clock"
 
 echo "ALL L5c MUTANTS KILLED"

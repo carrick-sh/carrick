@@ -4,14 +4,14 @@
 // Thread 0 (parity 0) burns > CHAIN_QUANTUM (256) chained blocks before
 // reading CLOCK_MONOTONIC and handing the turn over; thread 1 (parity 1)
 // reads CLOCK_MONOTONIC immediately upon receiving its turn. That maximizes
-// block-count asymmetry and minimizes handoff delay so any independent
-// per-vCPU clock (different anchor or independent block floor) surfaces as a
-// cross-CPU step back (exit 98).
+// block-count asymmetry and minimizes handoff delay so an independent block
+// floor can surface as a cross-CPU step back (exit 98).
 //
 // Pass `--2` (or compile with -DREQUIRE_VCPU_01) to assert that both vCPU 0
 // and vCPU 1 (CPUID initial APIC IDs 0 and 1) executed turns (exit 93 if not).
-// Compile with -DMIN_ELAPSED_MS=<n> to assert that CLOCK_MONOTONIC advanced by
-// at least <n> ms across the run (exit 90 if host time alone decided reads).
+// Compile with -DBLOCK_FLOOR_NS=<n> when the test clock steps in <n> ns per
+// retired block. At least half the turn samples must land on that step's
+// boundaries (exit 90 otherwise).
 //
 // Prints `clock=ok\n` and exits 7 on success.
 
@@ -47,7 +47,7 @@ static int ts_lt(struct timespec_raw a, struct timespec_raw b) {
     return a.sec < b.sec || (a.sec == b.sec && a.nsec < b.nsec);
 }
 
-#ifdef MIN_ELAPSED_MS
+#ifdef BLOCK_FLOOR_NS
 static unsigned long ts_to_ns(struct timespec_raw t) {
     return t.sec * 1000000000ul + t.nsec;
 }
@@ -77,6 +77,10 @@ static unsigned int turn = 0;
 static unsigned long shared_sec = 0;
 static unsigned long shared_nsec = 0;
 static int fail_code = 0;
+#ifdef BLOCK_FLOOR_NS
+// The turn release publishes this tally to the next reader.
+static unsigned int floor_reads = 0;
+#endif
 
 static void record_fail(int code) {
     int expected = 0;
@@ -128,6 +132,11 @@ static void run_turns(unsigned int parity) {
             record_fail(98);
             return;
         }
+#ifdef BLOCK_FLOOR_NS
+        if (ts_to_ns(now) % BLOCK_FLOOR_NS == 0) {
+            ++floor_reads;
+        }
+#endif
         local_prev = now;
         has_local = 1;
         __atomic_store_n(&shared_sec, now.sec, __ATOMIC_RELAXED);
@@ -137,7 +146,6 @@ static void run_turns(unsigned int parity) {
 }
 
 static void child_entry(void) {
-    record_apic();
     __atomic_store_n(&ready_child, 1, __ATOMIC_RELEASE);
     run_turns(1u);
     __atomic_store_n(&done_flag, 1, __ATOMIC_RELEASE);
@@ -158,7 +166,6 @@ void start_c(long *sp) {
         }
     }
 
-    record_apic();
     struct timespec_raw start_ts = {0, 0};
     if (read_monotonic(&start_ts) != 0) sc(231, 95, 0, 0, 0, 0, 0);
     __atomic_store_n(&shared_sec, start_ts.sec, __ATOMIC_RELAXED);
@@ -210,8 +217,8 @@ void start_c(long *sp) {
         __atomic_load_n(&shared_nsec, __ATOMIC_ACQUIRE),
     };
     if (!ts_lt(start_ts, end_ts)) sc(231, 99, 0, 0, 0, 0, 0);
-#ifdef MIN_ELAPSED_MS
-    if (ts_to_ns(end_ts) - ts_to_ns(start_ts) < (unsigned long)(MIN_ELAPSED_MS) * 1000000ul) {
+#ifdef BLOCK_FLOOR_NS
+    if (floor_reads < ROUNDS / 2) {
         sc(231, 90, 0, 0, 0, 0, 0);
     }
 #endif
