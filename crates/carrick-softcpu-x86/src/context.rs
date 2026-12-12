@@ -27,6 +27,9 @@ pub(crate) struct ActiveInsn {
     avx_leaf: Option<crate::avx::LeafFn>,
     x87_opcode: u16,
     is_avx: bool,
+    /// For an AVX-step instruction: which operands it writes, classified
+    /// once when the block is prepared rather than on every step (#3920).
+    avx_access: crate::avx::Access,
 }
 
 /// Pre-classified instruction metadata cached per translated block so block
@@ -1187,6 +1190,11 @@ impl SoftCpuContext {
                 avx_leaf: avx,
                 x87_opcode,
                 is_avx,
+                avx_access: if is_avx {
+                    crate::avx::Access::of(&d.raw)
+                } else {
+                    crate::avx::Access::NONE
+                },
             });
         }
         Ok(PreparedBlock {
@@ -1762,6 +1770,7 @@ extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64)
         avx_leaf,
         x87_opcode,
         is_avx,
+        avx_access,
     }) = active.get(insn_idx as usize)
     else {
         record_exception(ctx, X86Exception::invalid_opcode(ctx.rip));
@@ -1770,7 +1779,7 @@ extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64)
     ctx.fxsave.0[28..32].copy_from_slice(&GUEST_MXCSR_MASK.to_le_bytes());
     let entry_flags = ctx.rflags;
     match if is_avx {
-        crate::avx::step(ctx, &insn, insn_va, avx_leaf)
+        crate::avx::step(ctx, &insn, insn_va, avx_leaf, avx_access)
     } else {
         step_complex_inner(ctx, &insn, insn_va, fp_leaf, x87_opcode)
     } {

@@ -489,9 +489,61 @@ fn set_vector(ctx: &mut SoftCpuContext, index: usize, bytes: &[u8; 32]) {
     ctx.ymm_hi128[index * 16..index * 16 + 16].copy_from_slice(&bytes[16..]);
 }
 
-thread_local! {
-    static INFO_FACTORY: core::cell::RefCell<InstructionInfoFactory> =
-        core::cell::RefCell::new(InstructionInfoFactory::new());
+/// What an AVX-step instruction writes, classified once when its block is
+/// prepared (#3920). Classifying on every step cost a heap round trip and
+/// an iced operand walk per guest AVX instruction, and writing back all
+/// sixteen vector registers cost more than the instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Access {
+    /// Operands the instruction writes without reading.
+    op_write: u8,
+    /// Operands it writes, read or not.
+    op_written: u8,
+    /// Vector registers (by number) it may write, explicit or implicit.
+    vec_written: u16,
+}
+
+impl Access {
+    pub(crate) const NONE: Self = Self {
+        op_write: 0,
+        op_written: 0,
+        vec_written: 0,
+    };
+
+    pub(crate) fn of(insn: &Instruction) -> Self {
+        let mut factory = InstructionInfoFactory::new();
+        let info = factory.info(insn);
+        let mut access = Self::NONE;
+        for i in 0..insn.op_count().min(8) {
+            match info.op_access(i) {
+                OpAccess::Write => {
+                    access.op_write |= 1 << i;
+                    access.op_written |= 1 << i;
+                }
+                OpAccess::ReadWrite => access.op_written |= 1 << i,
+                _ => {}
+            }
+        }
+        // iced names a VEX destination by the full register it
+        // zero-extends into (ZMM), so count every vector width. Implicit
+        // destinations (`PCMPESTRM`'s XMM0) and VZEROUPPER's sixteen are
+        // listed as written too.
+        let vector = |r: Register| r.is_xmm() || r.is_ymm() || r.is_zmm();
+        access.vec_written = info
+            .used_registers()
+            .iter()
+            .filter(|used| {
+                vector(used.register())
+                    && !matches!(
+                        used.access(),
+                        OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
+                    )
+            })
+            .fold(0u16, |mask, used| {
+                mask | 1 << (used.register().number() & 15)
+            });
+        access
+    }
 }
 
 pub(crate) fn step(
@@ -499,6 +551,7 @@ pub(crate) fn step(
     insn: &Instruction,
     ip: u64,
     leaf: Option<LeafFn>,
+    access: Access,
 ) -> Result<(), X86Exception> {
     check_controls(ctx, insn, ip)?;
     if insn.mnemonic() == Mnemonic::Vmaskmovdqu {
@@ -530,24 +583,11 @@ pub(crate) fn step(
         masked_mxcsr &= !(1 << 15);
     }
     run.working.0[24..28].copy_from_slice(&masked_mxcsr.to_le_bytes());
-    // One factory a thread, reused: a new one allocates its register and
-    // memory lists, a heap round trip for every guest AVX step (#3920).
-    let (op_write, op_written) = INFO_FACTORY.with_borrow_mut(|factory| {
-        let info = factory.info(insn);
-        let mut write = 0u8;
-        let mut written = 0u8;
-        for i in 0..insn.op_count().min(8) {
-            match info.op_access(i) {
-                OpAccess::Write => {
-                    write |= 1 << i;
-                    written |= 1 << i;
-                }
-                OpAccess::ReadWrite => written |= 1 << i,
-                _ => {}
-            }
-        }
-        (write, written)
-    });
+    let Access {
+        op_write,
+        op_written,
+        vec_written,
+    } = access;
     let mut memory = None;
     for i in 0..insn.op_count() {
         if insn.op_kind(i) == OpKind::Register && insn.op_register(i).is_gpr() {
@@ -655,6 +695,9 @@ pub(crate) fn step(
         )?;
     }
     for i in 0..16 {
+        if vec_written & (1 << i) == 0 {
+            continue;
+        }
         if insn.encoding() == EncodingKind::Legacy {
             run.vectors[i][..16].copy_from_slice(&run.working.0[160 + i * 16..176 + i * 16]);
         }
