@@ -68,10 +68,12 @@
 //!
 //! **The status rule.** With a group exit, the run's status is the first
 //! closer's (`exit_group`'s code, or the fatal signal). With none, it is the
-//! thread group leader's own raw exit status, even when a worker leaves
-//! last. That rule is the design's reading of `wait(2)` and must be
-//! confirmed on the native oracle before R4's spec (a leader `SYS_exit(3)`,
-//! a worker `SYS_exit(5)` last, `$?`).
+//! raw exit status of the **last** thread to leave, even when the thread
+//! group leader raw-exited earlier as a zombie. The native x86 oracle
+//! measured it (#3958, #3966): a leader `SYS_exit(3)` then a worker
+//! `SYS_exit(5)` last gives `$?` = 5, and the reverse order gives 3. The
+//! earlier reading of `wait(2)` (the leader's own status) was wrong; it is
+//! kept as the `CrossWithLeaderStatus` mutant.
 //!
 //! Known bad constructions, each a seeded mutant that must die:
 //!
@@ -85,7 +87,8 @@
 //! | `CloseMissesParkedMember` | a close that kicks only running members | I1 |
 //! | `RootTakesChildExit` | the root leaving through a child's exit path (`retire_mm`) | `root-mm-once` |
 //! | `CrossPeekThenTake` | a boundary that reads `root_exit`, crosses, then clears it | `cross-once` |
-//! | `CrossWithMemberStatus` | the crossing carrying the last member's own status | `status-exact` |
+//! | `CrossWithMemberStatus` | a group exit's crossing carrying the last member's own status | `status-exact` |
+//! | `CrossWithLeaderStatus` | a raw-last crossing carrying the zombie leader's raw status (#3368's first rule, #3966) | `status-exact` |
 //! | `ExecAdoptsUnderClose` | exec adoption that ignores a started close | I4 |
 //! | `ExecLeavesEntryless` | an exec drain that counts only entered siblings | `live-mm` |
 //! | `RootExitStrandsChild` | pid 1's exit that ignores its child processes | `run-ends-last` |
@@ -113,6 +116,7 @@ pub(super) enum Mutant {
     RootTakesChildExit,
     CrossPeekThenTake,
     CrossWithMemberStatus,
+    CrossWithLeaderStatus,
     ExecAdoptsUnderClose,
     ExecLeavesEntryless,
     RootExitStrandsChild,
@@ -132,6 +136,7 @@ crate::mutants!(Mutant {
     RootTakesChildExit,
     CrossPeekThenTake,
     CrossWithMemberStatus,
+    CrossWithLeaderStatus,
     ExecAdoptsUnderClose,
     ExecLeavesEntryless,
     RootExitStrandsChild,
@@ -277,7 +282,8 @@ pub(super) struct World {
     mm: [u8; THREADS],
     closing: bool,
     group_status: Option<u8>,
-    /// The leader's own raw status, once it raw-exits.
+    /// The leader's own raw status, once it raw-exits (read only by the
+    /// `CrossWithLeaderStatus` mutant).
     leader_raw: Option<u8>,
     /// A raw-last owner's own status.
     own: [Option<u8>; THREADS],
@@ -314,6 +320,9 @@ pub(super) struct World {
     /// Ghosts, for the checker: the first closer's status, set however the
     /// protocol records it.
     first_status: Option<u8>,
+    /// Ghost, for the checker: the raw status of the last thread out on a
+    /// raw-last exit, set however the protocol records it.
+    last_raw: Option<u8>,
     seen: u32,
 }
 
@@ -508,8 +517,11 @@ impl RingRoot {
             own
         } else if s.closing {
             s.group_status.unwrap_or(own)
-        } else {
+        } else if mutant::is(Mutant::CrossWithLeaderStatus) {
             s.leader_raw.unwrap_or(own)
+        } else {
+            // The last thread's own raw status (the native oracle).
+            own
         });
         for m in 0..THREADS {
             if s.members[m] == Member::Zombie {
@@ -594,6 +606,7 @@ impl Protocol for RingRoot {
             closing: false,
             group_status: None,
             leader_raw: None,
+            last_raw: None,
             own: [None; THREADS],
             exec_owner: None,
             execs: 0,
@@ -864,6 +877,7 @@ impl Protocol for RingRoot {
                         s.seen |= SEEN_WORKER_LAST_RAW;
                     }
                     s.own[t] = Some(raw);
+                    s.last_raw.get_or_insert(raw);
                     s.members[t] = Member::Closing;
                     self.release_cpu(s, t);
                     members(s, ledger)?;
@@ -1118,8 +1132,9 @@ impl Protocol for RingRoot {
             return Err(Violation::MmInUseRetired);
         }
         if s.crossings > 0 {
-            // The first closer's status, else the leader's own raw status.
-            let expected = s.first_status.or(s.leader_raw);
+            // The first closer's status, else the last thread's own raw
+            // status (the native oracle, #3966).
+            let expected = s.first_status.or(s.last_raw);
             if expected.is_none() || s.crossed_status != expected {
                 return Err(Violation::WrongStatus);
             }
@@ -1173,7 +1188,7 @@ const SHAPES: [(u32, &str); 24] = [
     ),
     (
         SEEN_WORKER_LAST_RAW,
-        "a worker's raw exit is the last; the status is the leader's",
+        "a worker's raw exit is the last; the status is the worker's",
     ),
     (
         SEEN_PARKED_LEADER_CLOSED,
@@ -1308,6 +1323,7 @@ fn each_ring_root_mutant_dies_on_its_invariant() {
         (Mutant::RootTakesChildExit, BASE, P("root-mm-once")),
         (Mutant::CrossPeekThenTake, BASE, P("cross-once")),
         (Mutant::CrossWithMemberStatus, BASE, P("status-exact")),
+        (Mutant::CrossWithLeaderStatus, BASE, P("status-exact")),
         (Mutant::ExecAdoptsUnderClose, EXEC, I4),
         (Mutant::ExecLeavesEntryless, EXEC, P("live-mm")),
         (Mutant::RootExitStrandsChild, FORK, P("run-ends-last")),
