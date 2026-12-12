@@ -52,3 +52,27 @@ impl<D, R> OwnerWait<D, R> {
         Settlement::Resume(resume)
     }
 }
+
+/// Transfer a proven `NativeFatal` owner-wait obligation to native signal
+/// custody, the one shared step every carrier takes (#3918): publish the
+/// loaded task's host-signal ingress first, so native ingress owns the kill,
+/// then hand the wait's completion origin to the engine's native cancel.
+/// This is never a syscall completion and never a thread exit: another
+/// member may already be draining the group, and the fatal signal decides
+/// the terminal status.
+///
+/// HVF (`ProductionHvpatchLoopJob::cancel_native_owner_wait`) and Soft A64
+/// (`SoftA64ExitService::settle_ipc_drive_outcome`) both call this; each
+/// keeps only its own completion bookkeeping.
+pub(super) fn transfer_native_fatal<E: carrick_hal::threaded::ThreadedEngine>(
+    engine: &mut E,
+    origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+    ingress: &mut super::signal_ingress_producer::HostSignalIngressProducer,
+    context: Option<&carrick_kernel::kernel::KernelContext>,
+    host_signal: &dyn carrick_hal::HostSignalBridge,
+) -> Result<(), carrick_kernel::run_result::RuntimeError> {
+    super::signal_ingress_producer::publish_loaded_ingress(ingress, context, host_signal)?;
+    engine
+        .cancel_native_owner_wait(origin)
+        .map_err(carrick_kernel::run_result::RuntimeError::Trap)
+}

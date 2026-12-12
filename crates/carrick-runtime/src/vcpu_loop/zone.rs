@@ -323,6 +323,18 @@ pub(super) fn owner_wait_interruption(
     }
 }
 
+/// Bytes an owner-memory dispatch outcome reports as already committed in its
+/// attempt (`OwnerMemoryWait`, `OwnerMemorySupply`, `OwnerPhysicalWait`), or
+/// zero for any other outcome.
+pub(super) fn owner_outcome_committed(outcome: &DispatchOutcome) -> u64 {
+    match outcome {
+        DispatchOutcome::OwnerMemoryWait { committed, .. }
+        | DispatchOutcome::OwnerMemorySupply { committed, .. }
+        | DispatchOutcome::OwnerPhysicalWait { committed, .. } => *committed,
+        _ => 0,
+    }
+}
+
 /// Derive killable owner-wait cancellation from a resumed continuation result
 /// and the thread's current fatal/process-exit obligation. Shared by HVF
 /// (`resume_owner_zone`) and Soft A64 (`resume_blocked` owner-zone resume).
@@ -2219,9 +2231,19 @@ pub(super) fn complete_ipc_el0<E: ThreadedEngine>(
 /// terminal zone wait (`ZoneWaitResume::Terminal`), through the HVF
 /// `host_ipc::interrupt(..., IpcCause::Control)` path. Replayable
 /// `Metadata`/`PreparedEdit`/`AnonymousEdit` tokens own no IPC arena slot.
-#[allow(
-    dead_code,
-    reason = "called by soft A64 terminal zone-wait retirement (soft_a64.rs); HVF retires via Active handback"
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            feature = "platform-linux",
+            target_os = "linux",
+            target_arch = "aarch64"
+        )
+    )),
+    expect(
+        dead_code,
+        reason = "only soft A64 terminal zone-wait retirement (soft_a64.rs) calls it; HVF retires via Active handback"
+    )
 )]
 pub(super) fn retire_terminal_custody<E: ThreadedEngine>(
     dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
@@ -3098,6 +3120,14 @@ where
                 pending,
                 outcome,
             } => {
+                // An IPC operation records its own progress in its arena
+                // record; the dispatch outcome that retained it never commits
+                // a prefix, so no `owner_read_progress` is owed here (#3918).
+                debug_assert_eq!(
+                    owner_outcome_committed(&outcome),
+                    0,
+                    "an IPC owner-memory resume must not carry a committed prefix"
+                );
                 let scheduler = self
                     .kernel
                     .hvpatch_runtime

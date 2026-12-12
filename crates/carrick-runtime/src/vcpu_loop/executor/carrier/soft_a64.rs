@@ -1764,7 +1764,7 @@ impl SoftA64ExitService {
         reason = "shared IPC orchestration settlement onto SoftA64Seat"
     )]
     fn settle_ipc_drive_outcome(
-        &self,
+        &mut self,
         lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
         binding: &Arc<SoftA64TaskBinding>,
         task: SoftA64Task,
@@ -1909,13 +1909,34 @@ impl SoftA64ExitService {
                 cancellation,
                 origin,
             } => match cancellation {
-                OwnerWaitCancellation::GroupExit | OwnerWaitCancellation::NativeFatal => {
-                    Self::settle_thread_exit(
-                        lane,
-                        binding,
-                        context,
-                        GuestExitStatus::from_linux_code(0),
+                OwnerWaitCancellation::GroupExit => Self::settle_thread_exit(
+                    lane,
+                    binding,
+                    context,
+                    GuestExitStatus::from_linux_code(0),
+                ),
+                // A native signal owner's pending SIGKILL: transfer the
+                // obligation to native custody through the shared step HVF
+                // takes, never a thread exit with a fabricated status. The
+                // seat keeps its live CPU state; EL1 delivers the kill at
+                // the next entry and decides the terminal status.
+                OwnerWaitCancellation::NativeFatal => {
+                    let host_signal = {
+                        let dispatcher = self.host.dispatcher.lock().map_err(|_| {
+                            TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
+                        })?;
+                        Arc::clone(&dispatcher.host_signal)
+                    };
+                    lane.seat_mut().idle_parked = false;
+                    crate::vcpu_loop::owner_wait::transfer_native_fatal(
+                        lane.seat_mut().engine_mut()?,
+                        origin,
+                        &mut self.external_signals,
+                        Some(context),
+                        host_signal.as_ref(),
                     )
+                    .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+                    Ok(ExecutorExit::Syscall)
                 }
                 OwnerWaitCancellation::Carrier => {
                     if origin == NativeOwnerWaitOrigin::HostTrap {

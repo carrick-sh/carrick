@@ -4446,10 +4446,13 @@ where
             )
             .into());
         }
-        self.state.publish_external_ingress(&self.kernel)?;
-        engine
-            .cancel_native_owner_wait(origin)
-            .map_err(RuntimeError::Trap)?;
+        super::owner_wait::transfer_native_fatal(
+            engine,
+            origin,
+            &mut self.state.external_signals,
+            self.state.service_kernel_context.as_ref(),
+            self.kernel.dispatcher.host_signal.as_ref(),
+        )?;
         self.state.retire_owner_wait(origin)?;
         self.state.continuation_restart = None;
         self.phase = HvpatchProductionPhase::Resident;
