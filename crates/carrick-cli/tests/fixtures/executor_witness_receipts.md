@@ -86,14 +86,15 @@ required evidence.
 
 There are two separate fixture invocations so an epoll run cannot
 satisfy its handback requirement with a handback from a pipe-only run.
-The epoll row needs the production counter to attribute its handback to
-`epoll_pwait` if another call in the same fixture starts using a handback.
+The per-syscall counters attribute the handback to `read` or
+`epoll_pwait`, even if another syscall in that invocation uses a handback.
 Both fixtures run natively and pin stdout and exit status. The epoll
 fixture also pins a 64-bit event cookie. Its destination is prefaulted.
 
 Export the CPL0 host IPC handback count at
-`report.execution_witness.ipc_handbacks`. A qualifying operation is
-handed back with authenticated IPC custody and served by the shared IPC
+`report.execution_witness.ipc_handbacks` and the per-syscall counts in
+`report.execution_witness.ipc_handbacks_by_syscall`. A qualifying operation
+is handed back with authenticated IPC custody and served by the shared IPC
 step. A ring-only completion, raw host syscall forward, or page supply
 exit cannot increment this counter. The current native IPC venue's
 `IpcExecution::hand_back` is a no-op, so the guest protocol alone cannot
