@@ -945,11 +945,22 @@ impl LiveDescriptorWords for PagedMemory {
     }
 }
 
-/// One fork of a four-level parent with a private and a shared leaf and a
-/// private block, through census, copy and publish: what each step decided.
-fn fork_paged(
+/// A word the fork must find zero, poisoned before the publish stores it.
+#[derive(Clone, Copy)]
+enum Poison {
+    Child(u64),
+    Parent(u64),
+}
+
+/// One fork of a four-level parent with a private and a shared leaf, a
+/// wholly private block (armed in place) and a block half private and half
+/// shared (split into a child and a parent table), through census, copy and
+/// publish: what each step decided. `words` is the view the fork is handed,
+/// `mem` itself or a forwarding wrapper of it.
+fn fork_paged<W: LiveDescriptorWords + ?Sized>(
     mem: &PagedMemory,
-    poison_child_word: Option<u64>,
+    words: &W,
+    poison: Option<Poison>,
 ) -> (
     [usize; 4],
     ForkScratch,
@@ -970,6 +981,10 @@ fn fork_paged(
         0x80_0000 | USER_PAGE_FLAGS | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
     );
     mem.store(l3_pa + 17 * 8, 0x80_1000 | USER_PAGE_FLAGS);
+    mem.store(
+        l2_pa + 16,
+        0x90_0000 | USER_BLOCK_FLAGS | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
+    );
     let mapping = |start: u64, len: u64, flags| Mapping {
         range: ReservationRange::new(start, start + len).unwrap(),
         protection: ReservationProtection::READ_WRITE,
@@ -982,9 +997,13 @@ fn fork_paged(
         mapping(0x1_0000, 4096, ReservationNodeFlags::PRIVATE),
         mapping(0x1_1000, 4096, ReservationNodeFlags::EMPTY),
         mapping(0x20_0000, 0x20_0000, ReservationNodeFlags::PRIVATE),
+        mapping(0x40_0000, 0x10_0000, ReservationNodeFlags::PRIVATE),
+        mapping(0x50_0000, 0x10_0000, ReservationNodeFlags::EMPTY),
     ];
-    if let Some(word) = poison_child_word {
-        mem.store(req.child_tables.base + 8 * 7, word);
+    match poison {
+        Some(Poison::Child(word)) => mem.store(req.child_tables.base + 8 * 7, word),
+        Some(Poison::Parent(word)) => mem.store(req.parent_tables.base + 8 * 7, word),
+        None => {}
     }
     let mut census = ForkCensus {
         child: 0,
@@ -992,8 +1011,16 @@ fn fork_paged(
         live: 0,
         custody: 0,
     };
-    census_table::<Aarch64Mmu, _, _>(&LinuxForkPolicy, mem, &mappings, root_pa, 0, 0, &mut census)
-        .unwrap();
+    census_table::<Aarch64Mmu, _, _>(
+        &LinuxForkPolicy,
+        words,
+        &mappings,
+        root_pa,
+        0,
+        0,
+        &mut census,
+    )
+    .unwrap();
     let mut scratch = ForkScratch::bounded(
         req,
         mappings.len(),
@@ -1006,7 +1033,7 @@ fn fork_paged(
     scratch.mappings = mappings;
     copy_table::<Aarch64Mmu, _, _>(
         &LinuxForkPolicy,
-        mem,
+        words,
         req,
         &mut scratch,
         ForkTableCursor {
@@ -1034,7 +1061,7 @@ fn fork_paged(
         finished: false,
     };
     let published = PreparedOwnerFork::<Aarch64Mmu>::new(req, root_pa, scratch.clone())
-        .publish(mem, parent_root, child_root, sample_child_handle(20))
+        .publish(words, parent_root, child_root, sample_child_handle(20))
         .map(|_| ());
     (
         [census.child, census.parent, census.live, census.custody],
@@ -1045,52 +1072,106 @@ fn fork_paged(
 }
 
 /// #3894: a backend that holds whole table pages resident gives the fork
-/// census, copy, publish verification and child stores exactly what the
-/// per-word path gives, with no per-word `load` or `store_unlinked` call;
-/// a backend that does not (`None`, the default) keeps every per-word call.
+/// census, copy, publish verification, child stores and parent stores
+/// exactly what the per-word path gives, with no per-word `load` or
+/// `store_unlinked` call; a backend that does not (`None`, the default)
+/// keeps every per-word call.
 #[test]
 fn resident_table_pages_fork_exactly_as_per_word_loads() {
     let per_word = PagedMemory::new(false);
     let resident = PagedMemory::new(true);
-    let (census, scratch, published, memory) = fork_paged(&per_word, None);
+    let (census, scratch, published, memory) = fork_paged(&per_word, &per_word, None);
     let (resident_census, resident_scratch, resident_published, resident_memory) =
-        fork_paged(&resident, None);
+        fork_paged(&resident, &resident, None);
     assert_eq!(published, Ok(()));
     assert_eq!(resident_published, Ok(()));
     assert_eq!(resident_census, census);
+    // The half-shared block is split: the publish stores a parent table too.
+    assert_eq!(census[1], 512);
+    assert_eq!(scratch.parent_used, 512);
+    assert!(scratch.parent.iter().any(|word| *word != 0));
     assert_eq!(resident_scratch.reads, scratch.reads);
     assert_eq!(resident_scratch.child, scratch.child);
     assert_eq!(resident_scratch.parent, scratch.parent);
     assert_eq!(resident_scratch.edits, scratch.edits);
     assert_eq!(resident_memory, memory);
     // The census and copy each load 4 tables of 512 words, the publish
-    // verifies the copy's 2,048 reads and stores 4 child tables.
+    // verifies the copy's 2,048 reads and stores the child and parent tables.
     assert!(
-        per_word.word_calls() >= 4 * 512 * 4,
+        per_word.word_calls() >= 4 * 512 * 4 + 512,
         "{}",
         per_word.word_calls()
     );
     assert_eq!(resident.word_calls(), 0);
 }
 
-/// #3894 negative: a resident child-table word that is not zero refuses the
-/// publication (as `store_unlinked` refuses it), on both paths, and the
-/// poisoned word is left as it was.
+/// #3894: the forwarding views a fork may be handed (`&W` and
+/// `ObservedDescriptorWords`) pass the backend's resident page through, so
+/// the fork through either makes no per-word call and decides exactly what
+/// the fork through the backend itself decides.
 #[test]
-fn a_resident_nonzero_child_word_refuses_publication() {
+fn forwarding_views_keep_the_resident_table_page() {
+    use carrick_mmu_core::live_descriptor_words::ObservedDescriptorWords;
+    let direct = PagedMemory::new(true);
+    let expected = fork_paged(&direct, &direct, None);
+    assert_eq!(expected.2, Ok(()));
+
+    let by_ref = PagedMemory::new(true);
+    let by_ref_view: &PagedMemory = &by_ref;
+    let through_ref = fork_paged(&by_ref, &by_ref_view, None);
+    assert_eq!(by_ref.word_calls(), 0, "&W must forward the resident page");
+
+    let observed = PagedMemory::new(true);
+    let observed_view = ObservedDescriptorWords {
+        words: &observed,
+        observe: None,
+    };
+    let through_observed = fork_paged(&observed, &observed_view, None);
+    assert_eq!(
+        observed.word_calls(),
+        0,
+        "ObservedDescriptorWords must forward the resident page"
+    );
+
+    for (name, (census, scratch, published, memory)) in
+        [("&W", through_ref), ("observed", through_observed)]
+    {
+        assert_eq!(published, expected.2, "{name}");
+        assert_eq!(census, expected.0, "{name}");
+        assert_eq!(scratch.reads, expected.1.reads, "{name}");
+        assert_eq!(scratch.child, expected.1.child, "{name}");
+        assert_eq!(scratch.parent, expected.1.parent, "{name}");
+        assert_eq!(memory, expected.3, "{name}");
+    }
+}
+
+/// #3894 negative: a resident child- or parent-table word that is not zero
+/// refuses the publication (as `store_unlinked` refuses it), on both paths,
+/// and the poisoned word is left as it was.
+#[test]
+fn a_resident_nonzero_table_word_refuses_publication() {
     let poison = 0x5a5a_0000_0000_0003;
-    for resident in [false, true] {
-        let mem = PagedMemory::new(resident);
-        let (_, _, published, memory) = fork_paged(&mem, Some(poison));
-        assert_eq!(
-            published.unwrap_err(),
-            ForkError::Core,
-            "resident {resident}"
-        );
-        assert_eq!(
-            memory.get(&(sample_arm_request(1).child_tables.base + 8 * 7)),
-            Some(&poison),
-            "resident {resident}"
-        );
+    let req = sample_arm_request(1);
+    for (site, at, base) in [
+        ("child", Poison::Child(poison), req.child_tables.base),
+        ("parent", Poison::Parent(poison), req.parent_tables.base),
+    ] {
+        for resident in [false, true] {
+            let mem = PagedMemory::new(resident);
+            let (_, _, published, memory) = fork_paged(&mem, &mem, Some(at));
+            assert_eq!(
+                published.unwrap_err(),
+                ForkError::Core,
+                "{site} resident {resident}"
+            );
+            assert_eq!(
+                memory.get(&(base + 8 * 7)),
+                Some(&poison),
+                "{site} resident {resident}"
+            );
+            if resident {
+                assert_eq!(mem.word_calls(), 0, "{site}");
+            }
+        }
     }
 }
