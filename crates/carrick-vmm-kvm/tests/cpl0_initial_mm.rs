@@ -12003,3 +12003,244 @@ fn production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_censu
          reran on a fresh loan: {loans_before} -> {loans}"
     );
 }
+
+#[test]
+fn loaded_pool_preserves_run_on_file_admission_busy() {
+    use carrick_runtime::prepare::try_run_prepared_kvm_pool_with_loaded_pre_entry_hook;
+    use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
+    use std::sync::{Arc, Once, mpsc};
+
+    // The marker fixture takes three actual entries on the sole loaded CPU.
+    // Leaving the refused attempt charged would exhaust that same budget.
+    const ENTRY_BUDGET: usize = 3;
+    carrick_test_support::require_kvm!();
+    let test = "loaded_pool_preserves_run_on_file_admission_busy";
+    if !is_bounded_child(test) {
+        let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
+            test,
+            Duration::from_secs(30),
+            |command| {
+                command.env("CARRICK_EXPOSED_CPUS", "1");
+            },
+        );
+        assert!(child.passed(), "{child}");
+        return;
+    }
+    let elf = native_exit_fixture("native_exec_marker.S");
+    let (carrier, root, dispatcher) = boot_initial_mm_carrier(&elf, ROOT_AFFINITY_LOADED);
+    let execution = Arc::clone(carrier.custody().file_execution());
+    let enrolled = execution.fixture_observe_enrollment();
+    let kernel = Arc::clone(root.kernel());
+    let owner = root.thread().key();
+    let first = Once::new();
+
+    let result = std::thread::scope(|scope| {
+        let (request, requested) = mpsc::channel();
+        let (acquired, held) = mpsc::channel();
+        scope.spawn(move || {
+            requested.recv().expect("loaded seat requested contention");
+            let guard = execution
+                .fixture_try_write()
+                .expect("exclusive admission on the stopped single CPU");
+            acquired.send(()).expect("report exclusive file admission");
+            let enrollment = enrolled.recv_timeout(Duration::from_secs(8));
+            let rows = kernel
+                .debug_aux_provider()
+                .map(|provider| provider.scheduler_rows());
+            drop(guard);
+            enrollment.expect("the pool did not enroll on the writer's release");
+            let rows = rows.expect("installed scheduler census");
+            let wait = rows[0].host_wait.as_ref().expect("host wait census");
+            assert_eq!((wait.entered, wait.resumed), (1, 0));
+            let [slot] = wait.slots.as_slice() else {
+                panic!("expected one lent CPU slot: {:?}", wait.slots);
+            };
+            assert_eq!((slot.cpu, slot.owner), (0, None));
+            let [waiter] = slot.waiters.as_slice() else {
+                panic!("expected exactly the loaded owner: {:?}", slot.waiters);
+            };
+            assert_eq!(
+                (waiter.thread.tid, waiter.thread.serial),
+                (owner.tid.raw(), owner.serial.raw())
+            );
+            assert!(!waiter.returning);
+        });
+        let held = std::sync::Mutex::new(held);
+        try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
+            carrier,
+            root,
+            dispatcher,
+            ENTRY_BUDGET,
+            64,
+            Arc::new(move |_, _| {
+                first.call_once(|| {
+                    request.send(()).expect("request exclusive file admission");
+                    held.lock().unwrap().recv().expect("file admission is held");
+                });
+            }),
+        )
+    });
+
+    let outcome = result.expect("pre-entry contention must not end the run");
+    assert_eq!(outcome.teardown_death, None);
+    assert_eq!(outcome.run.traps, ENTRY_BUDGET);
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.stdout.as_slice()),
+        (0, &b"X\n"[..])
+    );
+}
+
+#[test]
+fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
+    use carrick_hal::TrapError;
+    use carrick_runtime::prepare::try_run_prepared_kvm_pool;
+    use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, Once, mpsc};
+
+    carrick_test_support::require_kvm!();
+    let test = "idle_pool_reruns_when_file_admission_releases_before_enrollment";
+    if !is_bounded_child(test) {
+        let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
+            test,
+            Duration::from_secs(45),
+            |command| {
+                command.env("CARRICK_EXPOSED_CPUS", "2");
+            },
+        );
+        assert!(child.passed(), "{child}");
+        return;
+    }
+    let elf = native_exit_fixture("native_exec_marker.S");
+    let (mut carrier, root, dispatcher) = boot_initial_mm_carrier(&elf, ROOT_AFFINITY_LOADED);
+    let execution = Arc::clone(carrier.custody().file_execution());
+    let idle_entries = Arc::new(AtomicUsize::new(0));
+    let idle_refusals = Arc::new(AtomicUsize::new(0));
+    let idle_reran_before_root = Arc::new(AtomicBool::new(false));
+
+    let result = std::thread::scope(|scope| {
+        let (request, requested) = mpsc::channel();
+        let (acquired, held) = mpsc::channel();
+        let (release, relinquish) = mpsc::channel();
+        let (released, dropped) = mpsc::channel();
+        let (peer_entering, peer_ready) = mpsc::channel();
+        scope.spawn(move || {
+            requested.recv().expect("idle peer requested contention");
+            let guard = execution
+                .fixture_try_write()
+                .expect("both CPUs are stopped");
+            acquired.send(()).expect("holder acquired writer");
+            relinquish.recv().expect("idle peer refusal observed");
+            drop(guard);
+            released.send(()).expect("report writer release");
+        });
+        let entered = Arc::clone(&idle_entries);
+        let refused = Arc::clone(&idle_refusals);
+        let early_rerun = Arc::clone(&idle_reran_before_root);
+        let first_root = Once::new();
+        let held = Mutex::new(held);
+        let dropped = Mutex::new(dropped);
+        let peer_ready = Mutex::new(peer_ready);
+        carrier.fixture_observe_worker_admission(move |slot, error| match (slot, error) {
+            (0, None) => first_root.call_once(|| {
+                // In the red path the idle worker fails. Unblock root so the
+                // pool can finish reporting that verdict and join.
+                let did_rerun = peer_ready
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(8))
+                    .is_ok();
+                early_rerun.store(did_rerun, Ordering::Release);
+            }),
+            (1, None) => match entered.fetch_add(1, Ordering::AcqRel) {
+                0 => {
+                    request.send(()).expect("arrange idle admission contention");
+                    held.lock().unwrap().recv().expect("admission is held");
+                }
+                1 => {
+                    peer_entering.send(()).expect("idle peer retried admission");
+                }
+                _ => {}
+            },
+            (1, Some(TrapError::ExecutionAdmissionBusy)) => {
+                refused.fetch_add(1, Ordering::Release);
+                release.send(()).expect("release before pool enrollment");
+                dropped.lock().unwrap().recv().expect("admission released");
+            }
+            other => panic!("unexpected admission fixture event: {other:?}"),
+        });
+        try_run_prepared_kvm_pool(carrier, root, dispatcher, 64)
+    });
+    let outcome = result.expect("idle pre-entry contention must not end the run");
+    assert_eq!(outcome.teardown_death, None);
+    assert_eq!(idle_refusals.load(Ordering::Acquire), 1);
+    assert!(
+        idle_reran_before_root.load(Ordering::Acquire),
+        "idle peer never reran before the root resumed",
+    );
+    assert!(
+        idle_entries.load(Ordering::Acquire) >= 2,
+        "idle peer never reran"
+    );
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.stdout.as_slice()),
+        (0, &b"X\n"[..])
+    );
+}
+
+#[test]
+fn loaded_pool_preserves_the_poisoned_admission_error() {
+    use carrick_runtime::prepare::try_run_prepared_kvm_pool_with_loaded_pre_entry_hook;
+    use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
+    use std::sync::{Arc, Once};
+
+    carrick_test_support::require_kvm!();
+    let test = "loaded_pool_preserves_the_poisoned_admission_error";
+    if !is_bounded_child(test) {
+        let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
+            test,
+            Duration::from_secs(30),
+            |command| {
+                command.env("CARRICK_EXPOSED_CPUS", "1");
+            },
+        );
+        assert!(child.passed(), "{child}");
+        return;
+    }
+    let elf = native_exit_fixture("native_exec_marker.S");
+    let (carrier, root, dispatcher) = boot_initial_mm_carrier(&elf, ROOT_AFFINITY_LOADED);
+    let execution = Arc::clone(carrier.custody().file_execution());
+    let first = Once::new();
+    let failure = try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
+        carrier,
+        root,
+        dispatcher,
+        64,
+        64,
+        Arc::new(move |_, _| {
+            first.call_once(|| {
+                let poison = std::panic::catch_unwind(|| {
+                    let _writer = execution
+                        .fixture_try_write()
+                        .expect("real admission writer");
+                    panic!("fixture writer exits while holding the lock");
+                });
+                assert!(poison.is_err());
+                let revision = execution.release_revision();
+                assert!(execution.fixture_try_write().is_none());
+                assert_ne!(
+                    execution.release_revision(),
+                    revision,
+                    "the poisoned writer's transient guard release must notify admission waiters",
+                );
+            });
+        }),
+    )
+    .err()
+    .expect("poisoned admission must end the loaded run");
+    let error = failure.error.to_string();
+    assert!(
+        error.contains("fatal vCPU execution admission: protection lock poisoned"),
+        "expected the poisoned admission verdict, got {error}",
+    );
+}

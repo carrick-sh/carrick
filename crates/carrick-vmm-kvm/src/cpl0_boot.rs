@@ -4,8 +4,8 @@
 
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use kvm_bindings::{
@@ -246,7 +246,7 @@ pub(crate) fn run_member(
     slot: usize,
     vm: &VmFd,
     actual_run: Option<&carrick_x86_cpl0_host::guest_run_lane::GuestRunLane>,
-    execution: &RwLock<()>,
+    execution: &FileExecution,
 ) -> Result<VcpuExit, TrapError> {
     run_production_member(
         &mut KvmMember { cpu, vm },
@@ -268,10 +268,15 @@ pub(crate) struct ProductionRunContext {
         [carrick_x86_cpl0_host::guest_run_lane::GuestRunLane;
             carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
     >,
-    file_execution: Arc<RwLock<()>>,
+    file_execution: Arc<FileExecution>,
     slot: usize,
     pub(crate) maintenance_root: Option<RootGpa>,
+    #[cfg(feature = "test-fixtures")]
+    admission_fixture: Option<AdmissionFixtureHook>,
 }
+
+#[cfg(feature = "test-fixtures")]
+type AdmissionFixtureHook = Arc<dyn Fn(usize, Option<&TrapError>) + Send + Sync>;
 
 impl ProductionRunContext {
     pub(crate) fn physical_slot(&self) -> carrick_guest_arch::CpuId {
@@ -286,14 +291,25 @@ impl ProductionRunContext {
         // SAFETY: the retained RAM owns this aligned table for the entire
         // worker lifetime. The guest and host access its published atomics.
         let table = unsafe { &*table };
-        run_member(
+        #[cfg(feature = "test-fixtures")]
+        if let Some(hook) = &self.admission_fixture {
+            hook(self.slot, None);
+        }
+        let result = run_member(
             cpu,
             table,
             self.slot,
             &self.vm,
             Some(&self.actual_run[self.slot]),
             &self.file_execution,
-        )
+        );
+        #[cfg(feature = "test-fixtures")]
+        if let Some(hook) = &self.admission_fixture
+            && let Err(error @ TrapError::ExecutionAdmissionBusy) = &result
+        {
+            hook(self.slot, Some(error));
+        }
+        result
     }
 }
 
@@ -301,6 +317,8 @@ pub struct Cpl0Carrier {
     pub(crate) cpus: Vec<KvmVcpu>,
     pub(crate) custody: KvmBootstrapCustody,
     topology: carrick_hal::carrier::CarrierTopology<KvmX86Carrier>,
+    #[cfg(feature = "test-fixtures")]
+    admission_fixture: Option<AdmissionFixtureHook>,
 }
 
 struct BootInputs {
@@ -379,6 +397,16 @@ impl FixtureOwedReturnHolderHold {
 }
 
 impl Cpl0Carrier {
+    /// Observe each physical attempt after bootstrap has finished, and
+    /// receive the original typed error when admission refuses before entry.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fixture_observe_worker_admission(
+        &mut self,
+        hook: impl Fn(usize, Option<&TrapError>) + Send + Sync + 'static,
+    ) {
+        self.admission_fixture = Some(Arc::new(hook));
+    }
+
     /// At the first drain that finds the shared owed-return table full, the
     /// carrier holds every holder's real editor word, as active ring editors
     /// would, until [`FixtureOwedReturnHolderHold::release`]. The hold
@@ -800,15 +828,19 @@ impl Cpl0Carrier {
             .custody
             .worker_root_state(&carrick_x86::snapshot(&self.cpus[0])?)?;
         let runs = (0..self.cpus.len())
-            .map(|index| self.production_run_context(index))
+            .map(|index| {
+                let context = self.production_run_context(index)?;
+                #[cfg(feature = "test-fixtures")]
+                let context = ProductionRunContext {
+                    admission_fixture: self.admission_fixture.clone(),
+                    ..context
+                };
+                Ok::<_, TrapError>(context)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let shared_vm = self.custody.memory().vm().vm_handle();
         // The clock owner took its ring realtime word before the split.
-        let Self {
-            cpus,
-            custody,
-            topology: _,
-        } = self;
+        let Self { cpus, custody, .. } = self;
         let children = crate::carrier_cpu::CarrierChildBindings::default();
         let workers = cpus
             .into_iter()
@@ -1293,6 +1325,8 @@ impl Cpl0Carrier {
         Ok(Self {
             cpus,
             topology,
+            #[cfg(feature = "test-fixtures")]
+            admission_fixture: None,
             custody: KvmBootstrapCustody::new(
                 vm,
                 ram,
@@ -2122,7 +2156,7 @@ impl Cpl0Carrier {
             table: &ShootdownTable,
             slot: usize,
             vm: &VmFd,
-            execution: &RwLock<()>,
+            execution: &FileExecution,
         ) -> Result<u64, TrapError> {
             let watchdog = Watchdog::start();
             for _ in 0..32 {
@@ -2673,6 +2707,8 @@ impl Cpl0HostCustodyKvmExt for KvmBootstrapCustody {
             file_execution: Arc::clone(self.file_execution()),
             slot,
             maintenance_root: self.maintenance_root(),
+            #[cfg(feature = "test-fixtures")]
+            admission_fixture: None,
         })
     }
 }
@@ -3408,7 +3444,7 @@ mod cpl0_layout_tests {
         let mut carrier = admission_fixture();
         let execution = Arc::clone(carrier.custody.file_execution());
         let poison = std::panic::catch_unwind(|| {
-            let _writer = execution.write().expect("exclusive admission");
+            let _writer = execution.fixture_try_write().expect("exclusive admission");
             panic!("injected host custody failure");
         });
         assert!(poison.is_err());

@@ -10,7 +10,7 @@
 //! an armed kick.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use carrick_guest_arch::{CpuId, RootGpa};
@@ -22,7 +22,8 @@ use carrick_x86::{
     X86VcpuSnapshot,
 };
 use carrick_x86_cpl0_host::cpl0_boot::{
-    META_GPA, ProductionMemberCpu, SHOOTDOWN_OFFSET, StoppedCpu, fail, run_production_member,
+    FileExecution, META_GPA, ProductionMemberCpu, SHOOTDOWN_OFFSET, StoppedCpu, fail,
+    run_production_member,
 };
 use carrick_x86_cpl0_host::guest_ram::GuestRam;
 
@@ -94,7 +95,7 @@ pub struct SoftRunContext {
         [carrick_x86_cpl0_host::guest_run_lane::GuestRunLane;
             carrick_x86::cpl0_entry::CPL0_MAX_CPUS],
     >,
-    pub file_execution: Arc<RwLock<()>>,
+    pub file_execution: Arc<FileExecution>,
     pub slot: CpuId,
     pub maintenance_root: Option<RootGpa>,
 }
