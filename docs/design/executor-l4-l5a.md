@@ -190,16 +190,36 @@ lower the runtime's count.
 
 **Executor census (L0, #3950, landed on main after L1's base).** `just
 xtask executor-census --check` runs inside `lint-domains-source` and
-ratchets four structural counts so they can only fall. Three bind this
-work:
-- `isa_exit_service_impl`: L4c takes it to **0**. The
-  `compile_fail` doctest in §4.3 keeps it there.
+ratchets four structural counts so they can only fall.
+
+Baseline, from `just xtask executor-census` on `main` `c597b51e8`, which
+does not yet include L1:
+
+| Count | Total | By backend |
+|---|---|---|
+| `dispatch_outcome_match` | 20 | hvf 18, soft_a64 2 |
+| `isa_exit_service_impl` | 2 | `SoftA64ExitService` 418 lines, `Cpl0ExitService` 347 lines |
+| `service_loop_entry` | 12 | hvf 5, kvm_arm 1, soft_a64 3, x86_cpl0 2, x86_shared 1 |
+| `carrier_bypass_entry` | 27 | hvf 15, soft_a64 4, bhyve 2, kvm_arm 2, kvm_x86 2, nvmm 2 |
+
+Three of these counts bind this work:
+- `isa_exit_service_impl`: L4c takes it from **2 to 0**, and the
+  `compile_fail` doctest in §4.3 keeps it there. In the same move,
+  `service_loop_entry` loses its four `isa_exit_service_entry` sites, the
+  two `service_loaded_stop` and the two `service_idle_stop`, so it goes
+  from 12 to 8. If the census policy classifies the new dispatcher as a
+  service-loop entry at all, it counts once, as `shared`, and the total
+  is 9. Either way the count falls, and the L4c mutant that restores one
+  ISA-local `service_loaded_stop` also turns `--check` red.
 - `dispatch_outcome_match`: a `DispatchOutcome` match outside
   `shared_lowering_files`, which today lists only `forward.rs`. The
   `service/` dispatcher matches `ExecutionStop`, never `DispatchOutcome`.
-  A role owner that needs the outcome calls `forward.rs`'s lowering, or
-  L4c moves that lowering. It never matches the outcome in a new file.
-- `service_loop_entry`: L4 adds no service-loop entry.
+  A role owner that needs the outcome calls `forward.rs`'s lowering. If
+  L4c moves that lowering into `service/`, the destination file replaces
+  `forward.rs` in `shared_lowering_files` in the same commit. The
+  outcome is never matched in a file that is not on that list.
+- `carrier_bypass_entry`: L4 and L5a leave it unchanged. Soft A64's
+  `run_single_process*` entries belong to L9a.
 
 The census fails closed on an unclassified production file under a
 tracked root, and `carrick-runtime/src` is one. So L4c's new `service/**`
