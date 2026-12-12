@@ -774,9 +774,9 @@ fn clone_closed_gate_returns_eagain_and_threads_hatch_forwards() {
         assert_eq!(w.page().claimed_count(), 0);
         assert_eq!(w.zone.slot(SLOT).queued(), 0);
     };
-    let mut w = World::new(LifecycleHatches::ON);
-    w.page().close_for_fork().unwrap();
-    run(&mut w, Action::Served);
+    // A terminal close never reopens: the dying process's clone is refused.
+    // `ForkClosing` and `AwaitingExecBinding` reopen; they are contention
+    // (`clone_on_a_reopening_gate_is_not_now_then_served`).
     let mut w = World::new(LifecycleHatches::ON);
     w.page().close();
     run(&mut w, Action::Served);
@@ -786,6 +786,78 @@ fn clone_closed_gate_returns_eagain_and_threads_hatch_forwards() {
         sigmask: true,
     });
     run(&mut w, Action::Forward);
+}
+
+/// #3931: a gate another owner holds only for a moment (a host fork, exec or
+/// tracer transaction, `ForkClosing`; an exec successor not yet bound,
+/// `AwaitingExecBinding`) is contention, never `EAGAIN`. On a host-stocked
+/// page the clone goes to the host's clone admission, which is the holder's
+/// own queue, with no effect in ring (no tid output, no claim, nothing
+/// queued, no decline). Once the holder reopens the gate, the same clone is
+/// served in ring: Busy once, then success.
+#[test]
+fn clone_on_a_reopening_gate_is_not_now_then_served() {
+    let declines = |w: &World| -> u64 {
+        w.counters
+            .lifecycle_declines
+            .iter()
+            .map(|count| count.load(Ordering::Relaxed))
+            .sum()
+    };
+    let hold = |w: &World, gate: carrick_el1_abi::GateState| {
+        w.page().close_for_fork().unwrap();
+        if gate == carrick_el1_abi::GateState::AwaitingExecBinding {
+            w.page().await_exec_binding().unwrap();
+        }
+        assert_eq!(w.page().gate(), gate);
+    };
+    let release = |w: &World, gate: carrick_el1_abi::GateState| {
+        if gate == carrick_el1_abi::GateState::AwaitingExecBinding {
+            w.page().reopen_after_exec_binding().unwrap();
+        } else {
+            w.page().reopen_after_fork().unwrap();
+        }
+        assert_eq!(w.page().gate(), carrick_el1_abi::GateState::Open);
+    };
+    for gate in [
+        carrick_el1_abi::GateState::ForkClosing,
+        carrick_el1_abi::GateState::AwaitingExecBinding,
+    ] {
+        for flags in [GLIBC_FLAGS, MUSL_FLAGS, GO_FLAGS] {
+            let mut w = World::new(LifecycleHatches::ON);
+            let entry = w.venue.stock(0, CHILD_TID, CHILD_VISIBLE);
+            hold(&w, gate);
+            let word = GuestUserValue::new(0xaaaa_u32);
+            let (action, frame) =
+                w.syscall(SYS_CLONE, &clone_args(flags, word.arg(), word.arg()));
+            assert_eq!(action, Action::Forward, "{gate:?} {flags:#x}: not now");
+            assert_ne!(frame.x[0] as i64, -11, "{gate:?} {flags:#x}: never EAGAIN");
+            assert_eq!(word.get(), 0xaaaa, "{gate:?} {flags:#x}: no tid output");
+            assert_eq!(
+                w.page().state(0).unwrap(),
+                (entry.generation(), EntryState::Reserved),
+                "{gate:?} {flags:#x}: the identity stays stocked"
+            );
+            assert_eq!(w.page().claimed_count(), 0);
+            assert_eq!(w.page().live(), 1);
+            assert_eq!(w.zone.slot(SLOT).queued(), 0, "{gate:?} {flags:#x}");
+            assert_eq!(w.page().gate(), gate, "the holder keeps its gate");
+            assert_eq!(declines(&w), 0, "{gate:?} {flags:#x}: not a refusal");
+
+            release(&w, gate);
+            let word = GuestUserValue::new(0xaaaa_u32);
+            let (action, frame) =
+                w.syscall(SYS_CLONE, &clone_args(flags, word.arg(), word.arg()));
+            assert_eq!(action, Action::Served, "{gate:?} {flags:#x}: rerun");
+            assert_eq!(
+                frame.x[0],
+                u64::from(CHILD_VISIBLE),
+                "{gate:?} {flags:#x}: the thread is born after the release"
+            );
+            assert_eq!(w.zone.slot(SLOT).queued(), 1);
+            assert_eq!(declines(&w), 0);
+        }
+    }
 }
 
 /// #3352: on a page whose carrier runs only the root's executor, every libc
