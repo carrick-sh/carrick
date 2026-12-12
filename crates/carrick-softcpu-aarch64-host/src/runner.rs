@@ -1880,6 +1880,10 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
+    // Acquire the process-global soft carrier lease BEFORE creating any
+    // container or PID namespace, so a concurrent soft carrier is refused
+    // immediately with `SoftCarrierActiveError`.
+    let carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
     // The root boots in its own PID namespace, as a `carrick run` root does
     // by default (`PidMode::Private`), so it is PID 1 there (#3339).
     let container = Arc::new(carrick_kernel::kernel::Container::new(
@@ -1906,11 +1910,16 @@ where
             .try_set_cwd(workdir)
             .map_err(|e| format!("set initial workdir {workdir:?}: errno {}", e.get()))?;
     }
-    boot_soft_root_with_dispatcher(dispatcher, config, executor, task_state).map_err(|error| {
-        match error {
-            carrick_kernel::run_result::RuntimeError::CarrierFailed(message) => message,
-            other => other.to_string(),
-        }
+    boot_soft_root_with_dispatcher_and_lease(
+        dispatcher,
+        carrier_lease,
+        config,
+        executor,
+        task_state,
+    )
+    .map_err(|error| match error {
+        carrick_kernel::run_result::RuntimeError::CarrierFailed(message) => message,
+        other => other.to_string(),
     })
 }
 
@@ -1921,7 +1930,29 @@ where
 /// so `carrick run` classifies 126/127 identically to HVF and x86 CPL0
 /// (#3953 L8a).
 pub fn boot_soft_root_with_dispatcher<X>(
+    dispatcher: SyscallDispatcher,
+    config: &SoftSingleProcessConfig<'_>,
+    executor: X,
+    task_state: SoftRootTaskState,
+) -> Result<SoftRootBoot<X>, carrick_kernel::run_result::RuntimeError>
+where
+    X: SpawnExecutor + Send + 'static,
+    X::Error: core::fmt::Debug,
+{
+    let carrier_lease = SoftCarrierLease::try_acquire()
+        .map_err(|e| carrick_kernel::run_result::RuntimeError::CarrierFailed(e.to_string()))?;
+    boot_soft_root_with_dispatcher_and_lease(
+        dispatcher,
+        carrier_lease,
+        config,
+        executor,
+        task_state,
+    )
+}
+
+fn boot_soft_root_with_dispatcher_and_lease<X>(
     mut dispatcher: SyscallDispatcher,
+    carrier_lease: SoftCarrierLease,
     config: &SoftSingleProcessConfig<'_>,
     executor: X,
     task_state: SoftRootTaskState,
@@ -1933,8 +1964,6 @@ where
     use carrick_kernel::run_result::RuntimeError;
     let carrier_failed = |msg: String| RuntimeError::CarrierFailed(msg);
 
-    let carrier_lease =
-        SoftCarrierLease::try_acquire().map_err(|e| RuntimeError::CarrierFailed(e.to_string()))?;
     let topology = carrick_hal::carrier::carrier_topology(&crate::facade::SoftArmCarrier);
     let cpu_count = usize::from(topology.cpu_count().get().get());
 
