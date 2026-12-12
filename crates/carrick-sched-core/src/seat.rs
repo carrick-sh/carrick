@@ -197,32 +197,41 @@ pub const fn step(
 mod tests;
 
 /// #3958 interim, **deleted at L4** (#3948's seat machine gives the loaded
-/// lease a `MaintenanceRoot` subject instead): a ring-owned thread-group
-/// leader's raw `exit` retires its ring record while that record may be its
-/// slot's home record (the CPL0 run root on CPU 0).
+/// lease a `MaintenanceRoot` subject instead): which scheduler release a
+/// ring-owned thread-group leader's raw `exit` performs on its record.
 ///
 /// ```text
-/// HomeRecord(L) -retire, record is home-> Vacate: the slot's host record
-///     empties with L's release; the lease stays loaded as the process's
-///     carrier lease and runs members as `Member` subjects
-/// Away(L) -retire, record not home-> Away: an ordinary record release
+/// LoadedHome(L) -retire, L is the slot's host record and nothing is
+///     switched in-> Vacate: release_host_home empties the slot's host
+///     record; the lease stays loaded as the process's carrier lease
+/// Switched(L) -retire, L is the slot's switched-in record-> Switched:
+///     release_current frees the running record
 /// ```
 ///
-/// Owner: the ring scheduler's slot binding, the owner that sets
-/// `host_record`. Only the process's close undoes a vacated home.
+/// The transition, not the slot it happens to find, selects the release:
+/// a `Vacate` refuses a slot with a switched-in record, a `Switched`
+/// refuses one whose current record is not the leader. Owner: the ring
+/// scheduler's slot binding, the owner that sets `host_record`. Only the
+/// process's close undoes a vacated home.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RingLeaderHome {
-    /// The leader was its slot's home record; its release vacates the home.
+    /// The leader is its slot's loaded home record: its release vacates
+    /// the home and leaves the lease loaded.
     Vacate,
-    /// The leader ran away from its home slot; nothing more to vacate.
-    Away,
+    /// The leader is switched in: an ordinary current-record release.
+    Switched,
 }
 
 impl RingLeaderHome {
-    /// The one transition: which home release a ring-owned leader's raw
-    /// exit performs, decided from whether its record is the slot's home.
-    pub const fn retire(home: bool) -> Self {
-        if home { Self::Vacate } else { Self::Away }
+    /// The one transition: which release a ring-owned leader's raw exit
+    /// performs, decided from whether its record is the slot's loaded home
+    /// (host record, nothing switched in).
+    pub const fn retire(loaded_home: bool) -> Self {
+        if loaded_home {
+            Self::Vacate
+        } else {
+            Self::Switched
+        }
     }
 
     /// Whether the release must leave the slot with no host record.
