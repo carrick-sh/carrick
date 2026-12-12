@@ -1350,6 +1350,7 @@ dependencies = [
  "static_assertions",
  "tempfile",
  "toml",
+ "tracing",
  "vmm-sys-util",
  "zerocopy",
 ]

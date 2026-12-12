@@ -43,6 +43,12 @@ use super::super::binding::PendingExecReplacement;
 use super::Cpl0TaskBinding;
 use crate::runtime::exec::X86RootExecLoad;
 
+/// Set in a test-control process, the run root's settled exec fails at its
+/// image verification, after the Kernel commit (`carrier-pool-test-control`
+/// only; a product build never reads it).
+#[cfg(feature = "carrier-pool-test-control")]
+const INJECT_FAILURE_PAST_NO_RETURN_ENV: &str = "CARRICK_TEST_ROOT_EXEC_FAIL_PAST_NO_RETURN";
+
 /// Why the Kernel's half of a settled root exec killed the process.
 pub(super) struct RootExecKilled {
     pub(super) cause: String,
@@ -338,6 +344,16 @@ impl<'a, 's> RootExecVenue for Cpl0RootExecVenue<'a, 's> {
     fn rebind_identity(&mut self, _committed_context: &KernelContext) {}
 
     fn verify_image(&mut self) -> ExecStep<(), RootExecKilled> {
+        // Test control (#3989): fail the Kernel's half here, past the ring's
+        // and the Kernel's points of no return, through the venue's own
+        // past-no-return verdict.
+        #[cfg(feature = "carrier-pool-test-control")]
+        if std::env::var_os(INJECT_FAILURE_PAST_NO_RETURN_ENV).is_some() {
+            return Err(self.fail_past_no_return(
+                ExecPastNoReturn,
+                "injected root exec failure past the point of no return",
+            ));
+        }
         Ok(())
     }
 
