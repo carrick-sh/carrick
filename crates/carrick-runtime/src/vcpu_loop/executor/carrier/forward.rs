@@ -15,9 +15,12 @@
 //!   resume completes, re-dispatches or parks it again
 //!   ([`resume_retained_forward`], over a [`ForwardSeat`]);
 //! - which dispatch outcomes are neutral and settle the same on every ISA
-//!   ([`serve_neutral`]): a result, an exit, a signal death, a scheduler
-//!   yield and a zone futex wake; and which only the stopped CPU's seat can
-//!   apply ([`SeatForward`], [`serve_seat_forward`]);
+//!   ([`serve_neutral`]): a result, an exit, a signal death and a zone
+//!   futex wake; and which only the stopped CPU's seat can apply
+//!   ([`SeatForward`], [`serve_seat_forward`]);
+//! - what a carrier does with a settled disposition, once for every ISA
+//!   ([`lower_forwarded_outcome`]): complete the stopped call, retire only
+//!   the calling thread, or end the process;
 //! - what a resumed continuation's effects mean ([`route_resume_effects`]);
 //! - the run root binding every executor's idle lane serves ([`RootBinding`]).
 //!
@@ -104,6 +107,35 @@ pub(crate) enum ForwardDisposition {
     Signaled(GuestDeathSignal),
 }
 
+/// What a carrier does with a forward's settled [`ForwardDisposition`]: the
+/// one lowering every ISA and backend applies (#3948 L1, #3951).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ForwardAction {
+    /// Resume the stopped call with this guest return value (a result, or a
+    /// refusal's negative errno).
+    Complete(i64),
+    /// Retire only the calling thread: a raw `exit(2)` beside a live
+    /// sibling. Its code is that thread's, never the process's status.
+    RetireThread(GuestExitStatus),
+    /// End the run's process with this terminal.
+    EndProcess(GuestTerminal),
+}
+
+/// Lower `disposition` to the one [`ForwardAction`] every carrier applies.
+pub(crate) const fn lower_forwarded_outcome(disposition: ForwardDisposition) -> ForwardAction {
+    match disposition {
+        ForwardDisposition::Return(value) => ForwardAction::Complete(value),
+        ForwardDisposition::Refused(errno) => ForwardAction::Complete(errno.guest_retval()),
+        ForwardDisposition::Exit(status) => {
+            ForwardAction::EndProcess(GuestTerminal::Exited(status))
+        }
+        ForwardDisposition::ThreadExit(status) => ForwardAction::RetireThread(status),
+        ForwardDisposition::Signaled(signal) => {
+            ForwardAction::EndProcess(GuestTerminal::Signaled(signal))
+        }
+    }
+}
+
 /// A mapping of host memory into the stopped task's address space
 /// (`DispatchOutcome::MapHostAlias`): the dispatcher's reserved alias
 /// transaction and the backing it installs. Only the stopped CPU's seat owns
@@ -156,20 +188,23 @@ pub(crate) enum SeatServed {
 }
 
 /// What [`serve_neutral`] made of a dispatch outcome.
-pub(crate) enum NeutralOutcome {
+pub(crate) enum NeutralOutcome<R = ForwardAuthorityRefusal> {
     /// The call settled the same on every ISA.
     Settled(ForwardDisposition),
     /// Only the stopped CPU's seat can apply it.
     Seat(SeatForward),
     /// A wait or an ISA-owned outcome the caller decides.
     Other(DispatchOutcome),
+    /// An outcome no host crossing can produce: a typed invariant refusal
+    /// the caller counts before the run fails closed.
+    Refused(R),
 }
 
 /// Serve the dispatch outcomes that mean the same on every ISA, once, for
 /// every carrier (#3631 L2b). A zone futex wake hands its woken waiters back
-/// to their continuations before its count returns; a scheduler yield
-/// returns 0 to the caller; a signal death ends the process with that
-/// signal. `prctl(PR_SET_MEM_MODEL)` and a host alias mapping go to the
+/// to their continuations before its count returns; a scheduler yield is a
+/// typed invariant refusal (it is wire-in-ring); a signal death ends the
+/// process with that signal. `prctl(PR_SET_MEM_MODEL)` and a host alias mapping go to the
 /// seat. Everything else is the caller's.
 pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, TrapError> {
     let settled = match outcome {
@@ -185,8 +220,14 @@ pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, 
             ForwardDisposition::Signaled(GuestDeathSignal::from_linux(signum)?)
         }
         DispatchOutcome::SchedulerYield => {
-            std::thread::yield_now();
-            ForwardDisposition::Return(0)
+            // `sched_yield` is wire-in-ring on both ISAs and no host
+            // crossing allowlist admits it, so no forward dispatches it on
+            // the host. Reaching here is a broken invariant, refused typed
+            // and counted; the host thread never yields for a guest
+            // (#3948 §A.2, #3951).
+            return Ok(NeutralOutcome::Refused(
+                ForwardAuthorityRefusal::HostSchedulerYield,
+            ));
         }
         DispatchOutcome::ZoneFutexWoken { value, woken } => {
             // The wake made these waiters host-owned: hand them back to their
@@ -377,6 +418,7 @@ impl MemberCrossing {
             ) => Err(ForwardAuthorityRefusal::HostTaskContext { native }),
             NeutralOutcome::Settled(disposition) => Ok(Self::NonBlocking(disposition)),
             NeutralOutcome::Seat(_) | NeutralOutcome::Other(_) => Ok(Self::Continuation),
+            NeutralOutcome::Refused(refusal) => Err(refusal),
         }
     }
 
@@ -406,6 +448,10 @@ pub enum ForwardAuthorityRefusal {
     /// The outcome edits the stopped CPU (its memory model or its
     /// translation tables) and this seat has no such mechanism.
     SeatUnserved(SeatForwardKind),
+    /// A forward dispatched `sched_yield` on the host. It is wire-in-ring on
+    /// both ISAs and no host crossing allowlist admits it, so this is a
+    /// broken invariant, never a host thread yield (#3948 §A.2).
+    HostSchedulerYield,
 }
 
 impl ForwardAuthorityRefusal {
@@ -415,6 +461,7 @@ impl ForwardAuthorityRefusal {
             Self::BlockingWait => "authority_blocking_wait",
             Self::SeatUnserved(SeatForwardKind::MemoryModel) => "seat_unserved_memory_model",
             Self::SeatUnserved(SeatForwardKind::HostAlias) => "seat_unserved_host_alias",
+            Self::HostSchedulerYield => "invariant_host_scheduler_yield",
         }
     }
 }
@@ -432,6 +479,9 @@ impl std::fmt::Display for ForwardAuthorityRefusal {
             Self::SeatUnserved(kind) => write!(
                 formatter,
                 "forward refused: this seat cannot apply a {kind:?} outcome to the stopped CPU"
+            ),
+            Self::HostSchedulerYield => formatter.write_str(
+                "forward refused: sched_yield is wire-in-ring and reached a host forward",
             ),
         }
     }
@@ -498,9 +548,24 @@ pub(crate) fn settle_dispatched<H>(
     Ok(match neutral {
         NeutralOutcome::Settled(disposition) => Ok(ForwardDecision::Immediate(disposition)),
         NeutralOutcome::Seat(forward) => Ok(ForwardDecision::Seat(forward)),
+        NeutralOutcome::Refused(refusal) => Err(refusal),
         NeutralOutcome::Other(_) if !may_park => Err(ForwardAuthorityRefusal::BlockingWait),
         NeutralOutcome::Other(other) => Ok(ForwardDecision::Blocked(request, Box::new(other))),
     })
+}
+
+/// The census family a refused host-file serve is counted under
+/// (`kernel.native.host-file-venue`, #3951).
+pub(crate) const HOST_FILE_VENUE_REFUSAL: ForwardClass = ForwardClass::Refuse("host_file_venue");
+
+/// Answer a host-file `record` whose host serve refused: the record carries
+/// the ENOSYS reply the guest sees, and the refusal is counted exactly once,
+/// never answered silently.
+pub(crate) fn refuse_host_file(record: &mut [u8], stats: &ForwardStats) -> Result<(), TrapError> {
+    carrick_core_abi::host_file::HostFileRequestView::parse(record)
+        .and_then(|view| view.reply(carrick_abi::LINUX_ENOSYS.guest_retval(), &[]))
+        .map_err(|_| TrapError::Hypervisor("host file refusal reply".into()))?;
+    stats.record(HOST_FILE_VENUE_REFUSAL)
 }
 
 /// A parked forward: the seat's frame token `F` that completes it, and the
@@ -697,6 +762,22 @@ pub(crate) fn block_bound_forward<S: ForwardSeat, B: ForwardBinding<S>>(
     )
 }
 
+/// Classify a retained forward after its continuation folds or redispatches.
+fn serve_retained_neutral(
+    outcome: DispatchOutcome,
+    stats: &ForwardStats,
+) -> Result<NeutralOutcome<core::convert::Infallible>, TrapError> {
+    match serve_neutral(outcome)? {
+        NeutralOutcome::Refused(refusal) => {
+            stats.record_authority_refusal(refusal)?;
+            Err(TrapError::Hypervisor(refusal.to_string()))
+        }
+        NeutralOutcome::Settled(disposition) => Ok(NeutralOutcome::Settled(disposition)),
+        NeutralOutcome::Seat(forward) => Ok(NeutralOutcome::Seat(forward)),
+        NeutralOutcome::Other(other) => Ok(NeutralOutcome::Other(other)),
+    }
+}
+
 /// Resume the loaded `task`'s parked forward on its ready continuation.
 ///
 /// The continuation's effects either refuse the call or let it continue (an
@@ -757,8 +838,9 @@ where
                     .map_err(|error| TrapError::Hypervisor(error.to_string())),
             }
         })?;
-    let disposition = match serve_neutral(outcome)? {
+    let disposition = match serve_retained_neutral(outcome, host.stats)? {
         NeutralOutcome::Settled(disposition) => disposition,
+        NeutralOutcome::Refused(impossible) => match impossible {},
         NeutralOutcome::Seat(forward) => serve_seat_forward(
             lane.seat_mut(),
             task,
@@ -776,12 +858,9 @@ where
         }
     };
     drop(dispatcher);
-    let value = match disposition {
-        ForwardDisposition::Return(value) => value,
-        ForwardDisposition::Refused(errno) => errno.guest_retval(),
-        terminal @ (ForwardDisposition::Exit(_)
-        | ForwardDisposition::ThreadExit(_)
-        | ForwardDisposition::Signaled(_)) => {
+    let value = match lower_forwarded_outcome(disposition) {
+        ForwardAction::Complete(value) => value,
+        terminal @ (ForwardAction::RetireThread(_) | ForwardAction::EndProcess(_)) => {
             // A terminal settles on the stop that dispatched it; a resumed
             // wait that ends the process has no exit path here yet.
             return Err(TrapError::Hypervisor(format!(

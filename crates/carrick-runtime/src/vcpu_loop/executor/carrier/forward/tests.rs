@@ -360,10 +360,18 @@ fn neutral_zone_futex_wake_hands_back_its_waiters_then_returns_its_count() {
     }
 }
 
-/// #3631 L2b: `sched_yield` returns 0 to its caller on every carrier and
-/// authority, never a park and never a refusal.
+/// #3951 (#3948 §A.2): `sched_yield` is wire-in-ring on both ISAs and no
+/// host crossing allowlist admits it, so a forward that dispatched it on the
+/// host is a typed, counted invariant refusal on every authority, never a
+/// host thread yield and never a guest result.
 #[test]
-fn neutral_scheduler_yield_returns_zero_on_every_authority() {
+fn neutral_scheduler_yield_is_a_typed_invariant_refusal_on_every_authority() {
+    assert!(matches!(
+        serve_neutral(DispatchOutcome::SchedulerYield),
+        Ok(NeutralOutcome::Refused(
+            ForwardAuthorityRefusal::HostSchedulerYield
+        ))
+    ));
     for host_context in [
         HostContextCrossing::Owner { may_park: true },
         HostContextCrossing::Owner { may_park: false },
@@ -377,11 +385,179 @@ fn neutral_scheduler_yield_returns_zero_on_every_authority() {
                     124,
                     syscall_request()
                 ),
-                Ok(ForwardDecision::Immediate(ForwardDisposition::Return(0)))
+                Err(ForwardAuthorityRefusal::HostSchedulerYield)
             ),
-            "{host_context:?}: sched_yield returns 0"
+            "{host_context:?}: sched_yield reaching a host forward is refused"
         );
     }
+    assert_eq!(
+        ForwardAuthorityRefusal::HostSchedulerYield.family(),
+        "invariant_host_scheduler_yield"
+    );
+}
+
+#[test]
+fn retained_scheduler_yield_refusal_updates_run_census() {
+    let stats = ForwardStats::default();
+    let refusal = ForwardAuthorityRefusal::HostSchedulerYield;
+    assert!(matches!(
+        serve_retained_neutral(DispatchOutcome::SchedulerYield, &stats),
+        Err(TrapError::Hypervisor(reason)) if reason == refusal.to_string()
+    ));
+    let (host, refusals) = stats.snapshot().unwrap();
+    assert!(host.is_empty());
+    assert_eq!(refusals, [("invariant_host_scheduler_yield", 1)].into());
+    assert_eq!(stats.authority_refusals().unwrap(), [refusal]);
+}
+
+fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    let (_, rest) = source.split_once(start).expect(start);
+    let (body, _) = rest.split_once(end).expect(end);
+    body
+}
+
+fn cpl0_trap_source() -> &'static str {
+    between(
+        include_str!("../../cpl0.rs"),
+        "fn service_syscall_trap(",
+        "impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeatFactory",
+    )
+}
+
+#[test]
+fn cpl0_forward_trap_routes_captured_host_file_to_run_census() {
+    let host_file = between(
+        cpl0_trap_source(),
+        "let decision = match decision",
+        "Cpl0ForwardDecision::Seat(",
+    );
+    let host_file: String = host_file.split_whitespace().collect();
+    assert!(
+        host_file.contains(concat!(
+            "letsource=serve_captured_host_file(",
+            "&dispatcher,authority,&binding.host_root_resources,&mutrecord,&self.stats,)?;"
+        )) && host_file.contains("venue.complete_host_file(address,&mutrecord,source,"),
+        "the live CPL0 host-file stop must serve and copy back the same record using the run census"
+    );
+}
+
+#[test]
+fn cpl0_immediate_forward_routes_disposition_lowering() {
+    let immediate = between(
+        cpl0_trap_source(),
+        "drop(dispatcher);",
+        "// A physical peer parked after HLT",
+    );
+    assert!(
+        immediate.contains("match lower_forwarded_outcome(disposition)"),
+        "CPL0 immediate settlement must use the shared disposition lowering"
+    );
+}
+
+#[test]
+fn retained_forward_routes_neutral_service_and_disposition_lowering() {
+    let resume = between(
+        include_str!("../forward.rs"),
+        "fn resume_retained_forward",
+        "enum ResumeEffect",
+    );
+    assert!(
+        resume.contains("match serve_retained_neutral(outcome, host.stats)?"),
+        "retained resume must settle the continuation outcome against the run census"
+    );
+    assert!(
+        resume.contains("match lower_forwarded_outcome(disposition)"),
+        "retained resume must use the shared disposition lowering"
+    );
+}
+
+#[test]
+fn soft_a64_immediate_forward_routes_disposition_lowering() {
+    let immediate = between(
+        include_str!("../soft_a64.rs"),
+        "fn settle_immediate(",
+        "fn service_syscall(",
+    );
+    assert!(
+        immediate.contains("match lower_forwarded_outcome(disposition)"),
+        "soft A64 immediate settlement must use the shared disposition lowering"
+    );
+}
+
+/// #3951 (#3948 L1): the one lowering every carrier applies to a settled
+/// forward. Each arm is pinned with asymmetric values, so a deleted or
+/// swapped arm (a thread exit lowered as a process exit, a refusal as a
+/// positive value, a signal as an exit) is caught.
+#[test]
+fn lower_forwarded_outcome_maps_each_disposition_to_one_action() {
+    const SIGSYS: i32 = 31;
+    let signal = GuestDeathSignal::from_linux(SIGSYS).unwrap();
+    let cases = [
+        (
+            ForwardDisposition::Return(0x7fff_0000_0000_0123),
+            ForwardAction::Complete(0x7fff_0000_0000_0123),
+        ),
+        (ForwardDisposition::Return(-1), ForwardAction::Complete(-1)),
+        (
+            ForwardDisposition::Refused(carrick_abi::LINUX_ENOSYS),
+            ForwardAction::Complete(-38),
+        ),
+        (
+            ForwardDisposition::Exit(GuestExitStatus::from_linux_code(0x1_05)),
+            ForwardAction::EndProcess(GuestTerminal::Exited(GuestExitStatus::from_linux_code(5))),
+        ),
+        (
+            ForwardDisposition::ThreadExit(GuestExitStatus::from_linux_code(5)),
+            ForwardAction::RetireThread(GuestExitStatus::from_linux_code(5)),
+        ),
+        (
+            ForwardDisposition::Signaled(signal),
+            ForwardAction::EndProcess(GuestTerminal::Signaled(signal)),
+        ),
+    ];
+    for (disposition, action) in cases {
+        assert_eq!(
+            lower_forwarded_outcome(disposition),
+            action,
+            "{disposition:?}"
+        );
+    }
+}
+
+/// #3951 (#3948 L1): a host-file record whose host serve refused carries
+/// the ENOSYS reply the guest sees and is counted exactly once under the
+/// `host_file_venue` refusal family, never answered silently.
+#[test]
+fn refused_host_file_record_replies_enosys_and_counts_once() {
+    use carrick_core_abi::host_file::{self, HostFileHeader, HostFileOp};
+    let header = HostFileHeader {
+        op: HostFileOp::Fchdir,
+        table: [1, 2, 3],
+        fd: 4,
+        flags: 0,
+        args: [0; 4],
+    };
+    let mut record = std::vec![0_u8; host_file::record_len(0, 0).unwrap()];
+    host_file::encode(&mut record, header, &[], 0).unwrap();
+    assert!(
+        host_file::reply(&record).is_none(),
+        "the reply starts pending"
+    );
+    let stats = ForwardStats::default();
+    refuse_host_file(&mut record, &stats).unwrap();
+    let reply = host_file::reply(&record).expect("a written refusal reply");
+    assert_eq!(reply.result, carrick_abi::LINUX_ENOSYS.guest_retval());
+    assert!(reply.output.is_empty());
+    let (host, refusal) = stats.snapshot().unwrap();
+    assert!(host.is_empty());
+    assert_eq!(
+        refusal.into_iter().collect::<Vec<_>>(),
+        std::vec![("host_file_venue", 1)]
+    );
+    // A malformed record is a broken invariant, not a reply.
+    let mut garbage = std::vec![0_u8; 8];
+    assert!(refuse_host_file(&mut garbage, &stats).is_err());
+    assert_eq!(stats.snapshot().unwrap().1, [("host_file_venue", 1)].into());
 }
 
 /// #3631 L2b: a signal death ends the owner's process with that signal (a

@@ -1294,6 +1294,16 @@ fn mounted_static_x86_raise_uses_set_tid_address_returned_tid() {
     compare_mounted_assembly_with_native("x86_clear_tid_raise.S", b"S\n");
 }
 
+/// #3951 (#3948 L1) witness 1: the root's raw `exit(5)` beside a live
+/// sibling retires only the root thread. The kernel's clear-tid store gates
+/// the sibling's `S\n` and `exit_group(7)`. The native oracle observes both
+/// the output and the sibling's group status.
+#[test]
+#[ignore = "#3958: CPL0 cannot retire only the root's ring thread beside a live sibling"]
+fn mounted_static_x86_root_raw_exit_leaves_sibling_running() {
+    compare_mounted_assembly_with_native("x86_root_raw_exit_sibling.S", b"S\n");
+}
+
 /// With #2142 serving the x86 run root's execve, mounted static self-exec
 /// replaces the image and matches the native Linux oracle (`"E\n"`, exit 7).
 /// Function name retained until `.github/retired-tests.toml` retires the old name.
@@ -4650,6 +4660,38 @@ fn exit_group_beside_host_file_readers_answers_its_status() {
             );
         }
     }
+}
+
+#[test]
+fn mounted_static_x86_host_file_map_refusal_reaches_guest_and_census() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("host-file-map-refusal");
+    compile_assembly("x86_host_file_map_refusal.S", &elf);
+
+    let guest = run_mounted_binary(&elf, "host-file-map-refusal", true);
+    assert_eq!(
+        guest.status.code(),
+        Some(libc::ENOSYS),
+        "the guest mmap must receive the host-file refusal: {}",
+        String::from_utf8_lossy(&guest.stderr),
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&guest.stdout).expect("parse CPL0 execution witness JSON");
+    let witness = &report["report"]["execution_witness"];
+    assert_eq!(witness["backend"], expected_backend_label());
+    assert_eq!(
+        witness["host_forward_families"],
+        serde_json::json!([{ "family": "host-file", "count": 1 }]),
+        "one MapPrivate record must cross the CPL0 host-file trap",
+    );
+    assert_eq!(
+        witness["guest_refusal_families"],
+        serde_json::json!([{ "family": "host_file_venue", "count": 1 }]),
+        "the refused mapping must be counted once by the run",
+    );
 }
 
 /// #3275: a host-file `pread64` into a fresh anonymous map must cross to the

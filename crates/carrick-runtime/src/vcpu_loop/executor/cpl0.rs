@@ -53,10 +53,11 @@ use carrick_kernel::kernel::objects::{
 use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, SubmissionAuthority};
 
 use super::carrier::forward::{
-    ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding, ForwardClass, ForwardDecision,
-    ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats, HostAliasForward,
-    HostContextCrossing, RetainedForwardSlot, RootBinding, SeatForwardHost, SeatForwardKind,
-    SeatServed, StoppedSubject, block_bound_forward, resume_retained_forward, serve_seat_forward,
+    ForwardAction, ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding, ForwardClass,
+    ForwardDecision, ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats,
+    GuestTerminal, HostAliasForward, HostContextCrossing, RetainedForwardSlot, RootBinding,
+    SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject, block_bound_forward,
+    lower_forwarded_outcome, refuse_host_file, resume_retained_forward, serve_seat_forward,
     settle_dispatched,
 };
 use super::carrier::{
@@ -675,38 +676,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             } => {
                 // Capture released physical custody. The shared host-file owner
                 // resolves the caller's ring descriptor, never a host task fd.
-                let source = if carrick_core_abi::host_file::reply(&record).is_some() {
-                    None
-                } else {
-                    let served = if ForwardAuthority::of(
-                        task,
-                        binding.arch().task(),
-                        stopped_subject(token.subject()),
-                    )
-                    .holds_host_root_resources()
-                    {
-                        dispatcher.serve_host_root_file(
-                            &binding.host_root_resources,
-                            &mut record,
-                            None,
-                        )
-                    } else {
-                        dispatcher.serve_native_host_file(&mut record, None)
-                    };
-                    match served {
-                        Ok(served) => served.retained_source,
-                        Err(_) => {
-                            carrick_core_abi::host_file::HostFileRequestView::parse(&mut record)
-                                .and_then(|view| {
-                                    view.reply(carrick_abi::LINUX_ENOSYS.guest_retval(), &[])
-                                })
-                                .map_err(|_| {
-                                    TrapError::Hypervisor("host file refusal reply".into())
-                                })?;
-                            None
-                        }
-                    }
-                };
+                let authority = ForwardAuthority::of(
+                    task,
+                    binding.arch().task(),
+                    stopped_subject(token.subject()),
+                );
+                let source = serve_captured_host_file(
+                    &dispatcher,
+                    authority,
+                    &binding.host_root_resources,
+                    &mut record,
+                    &self.stats,
+                )?;
                 lane.seat_mut()
                     .with_retained_forward(task, &token, |venue| {
                         venue.complete_host_file(address, &mut record, source, |fd| {
@@ -752,25 +733,31 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     Some(token),
                 );
             }
-            Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(value)) => {
-                lane.seat_mut().complete_forward(task, token, value)?
-            }
-            Cpl0ForwardDecision::Immediate(ForwardDisposition::Refused(errno)) => {
-                lane.seat_mut()
-                    .complete_forward(task, token, errno.guest_retval())?
-            }
-            Cpl0ForwardDecision::Immediate(
-                ForwardDisposition::Exit(status) | ForwardDisposition::ThreadExit(status),
-            ) => {
-                lane.publish_exit(InitialProcessExit::Exited {
-                    code: status.code(),
-                    exits: exited,
-                })?;
-                return Ok(ExecutorExit::Exited);
-            }
-            Cpl0ForwardDecision::Immediate(ForwardDisposition::Signaled(signal)) => {
-                lane.publish_exit(InitialProcessExit::signaled(signal.signum(), false, exited))?;
-                return Ok(ExecutorExit::Exited);
+            Cpl0ForwardDecision::Immediate(disposition) => {
+                match lower_forwarded_outcome(disposition) {
+                    ForwardAction::Complete(value) => {
+                        lane.seat_mut().complete_forward(task, token, value)?
+                    }
+                    // CPL0 cannot yet retire only the root's ring thread
+                    // beside a live sibling: the run ends with the thread's
+                    // code, as before #3951 (#3958 owns the retirement).
+                    ForwardAction::RetireThread(status)
+                    | ForwardAction::EndProcess(GuestTerminal::Exited(status)) => {
+                        lane.publish_exit(InitialProcessExit::Exited {
+                            code: status.code(),
+                            exits: exited,
+                        })?;
+                        return Ok(ExecutorExit::Exited);
+                    }
+                    ForwardAction::EndProcess(GuestTerminal::Signaled(signal)) => {
+                        lane.publish_exit(InitialProcessExit::signaled(
+                            signal.signum(),
+                            false,
+                            exited,
+                        ))?;
+                        return Ok(ExecutorExit::Exited);
+                    }
+                }
             }
         }
         // A physical peer parked after HLT may have acquired an
@@ -1677,6 +1664,38 @@ mod tests {
         Kernel::bootstrap_root(input).expect("kernel")
     }
 
+    #[test]
+    fn malformed_host_file_record_does_not_count_as_a_venue_refusal() {
+        let dispatcher = SyscallDispatcher::new();
+        let context = dispatcher.capture_one_task_context().expect("root context");
+        context
+            .task_binding()
+            .kernel()
+            .ipc()
+            .expect("run IPC owner");
+        let resources = carrick_kernel::dispatch::resources::HostRootResources::capture(&context);
+        let stats = ForwardStats::default();
+        let mut malformed = [0xa5; 8];
+        assert!(
+            matches!(
+                serve_captured_host_file(
+                    &dispatcher,
+                    ForwardAuthority::InZoneChild,
+                    &resources,
+                    &mut malformed,
+                    &stats,
+                ),
+                Err(TrapError::Hypervisor(reason)) if reason == "host file refusal reply"
+            ),
+            "the refusal boundary must reject a malformed record"
+        );
+        assert_eq!(malformed, [0xa5; 8]);
+        assert!(
+            stats.snapshot().unwrap().1.is_empty(),
+            "a rejected record cannot increment the host-file refusal counter"
+        );
+    }
+
     fn make_x86_state(context: &KernelContext) -> MigratableTaskState {
         let root = RootGpa::page_aligned(FrameGpa::new(0x7000)).expect("aligned root");
         let mut resume = [0u8; X86_TASK_RESUME_PAYLOAD_LEN];
@@ -2068,6 +2087,31 @@ fn root_fork_seed(
     match dispatcher.lock() {
         Ok(dispatcher) => (true, dispatcher.root_executable_seed()),
         Err(_) => (false, None),
+    }
+}
+
+/// Settle a captured record after the stopped seat has released physical custody.
+fn serve_captured_host_file(
+    dispatcher: &SyscallDispatcher,
+    authority: ForwardAuthority,
+    resources: &carrick_kernel::dispatch::resources::HostRootResources,
+    record: &mut [u8],
+    stats: &ForwardStats,
+) -> Result<Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>>, TrapError> {
+    if carrick_core_abi::host_file::reply(record).is_some() {
+        return Ok(None);
+    }
+    let served = if authority.holds_host_root_resources() {
+        dispatcher.serve_host_root_file(resources, record, None)
+    } else {
+        dispatcher.serve_native_host_file(record, None)
+    };
+    match served {
+        Ok(served) => Ok(served.retained_source),
+        Err(_) => {
+            refuse_host_file(record, stats)?;
+            Ok(None)
+        }
     }
 }
 

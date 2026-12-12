@@ -192,6 +192,7 @@ vm_free = [
   "carrick-kernel::dispatch::native_files::tests::native_open_and_read_proc_modules_matches_host_task_and_refuses_proc_self (#3834: OpenSink::Native serves every /proc node that ProcVfs::open_needs_caller_task classifies as not task-relative with no per-name allow-list — /proc/modules, /proc/version, /proc/filesystems, /proc/cpuinfo (respecting reported_arch), and kernel-wide sysctls match host-task output byte-for-byte while /proc, /proc/self/status, /proc/1/status, /proc/net/tcp, /proc/sysvipc/shm, and /proc/sys/kernel/hostname stay refused)",
   "carrick-kernel::dispatch::native_files::tests::native_open_proc_cpu_topology_matches_carrier_guest_cpus (#3834: OpenSink::Native populates OpenContext::guest_cpus from the carrier kernel so native /proc/cpuinfo and /proc/stat match OpenSink::Task for non-default GuestCpuCount on both ISAs)",
   "carrick-kernel::vfs::proc::tests::proc_open_needs_caller_task_classifies_trailing_slash_and_subtrees (#3834: ProcVfs::open_needs_caller_task treats non-normalized /proc/ and task/namespace subtrees as task-relative while allowing kernel-wide nodes)",
+  "carrick-runtime::vcpu_loop::executor::cpl0::tests::malformed_host_file_record_does_not_count_as_a_venue_refusal",
 ]
 
 embed = [
@@ -209,6 +210,7 @@ embed = [
   "KVM production: carrick-vmm-kvm::cpl0_entry::serial_host_root_legacy_metadata_syscalls_match_linux",
   "KVM production: carrick-vmm-kvm::cpl0_entry::serial_host_fork_child_legacy_metadata_syscalls_match_linux",
   "KVM CLI root + fork child: carrick-cli::x86_kvm_run::mounted_static_x86_proc_modules_and_socket_errnos (#3834: root and fork child open and read /proc/modules, /proc/version, /proc/filesystems, and x86 /proc/cpuinfo with zero openat refusals while /proc/self/status stays refused ENOSYS on KVM x86 and soft-x86)",
+  "KVM CLI and soft x86: carrick-cli::x86_kvm_run::mounted_static_x86_host_file_map_refusal_reaches_guest_and_census (#3951: a private mmap of implicit stdin crosses CPL0 once, returns the host refusal as ENOSYS, and increments host_file_venue once)",
 ]
 
 [bindings.unresolved]
