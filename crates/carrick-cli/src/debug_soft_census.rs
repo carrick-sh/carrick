@@ -134,7 +134,7 @@ fn parse(text: &str, source: &Path, into: &mut BTreeMap<String, IsaCensus>) -> R
     Ok(())
 }
 
-fn read(paths: &[PathBuf]) -> Result<BTreeMap<String, IsaCensus>> {
+fn read_census_files(paths: &[PathBuf]) -> Result<BTreeMap<String, IsaCensus>> {
     let mut out = BTreeMap::new();
     for path in paths {
         let text = std::fs::read_to_string(path)
@@ -231,7 +231,7 @@ pub(crate) fn run(
         !inputs.is_empty(),
         "soft-census needs at least one census file"
     );
-    let mut by_isa = read(inputs)?;
+    let mut by_isa = read_census_files(inputs)?;
     ensure!(
         !by_isa.is_empty(),
         "no census records in {} (was CARRICK_SOFT_CENSUS set for the run?)",
@@ -242,7 +242,7 @@ pub(crate) fn run(
             .join(", ")
     );
     if let Some(path) = baseline {
-        let base = read(&[path.to_owned()])?;
+        let base = read_census_files(&[path.to_owned()])?;
         for (isa, census) in &mut by_isa {
             if let Some(start) = base.get(isa) {
                 *census = census.less(start);
