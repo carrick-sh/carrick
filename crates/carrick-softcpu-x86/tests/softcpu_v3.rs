@@ -8,6 +8,31 @@ use carrick_softcpu_x86::{
 use iced_x86::{Code, Encoder, Instruction, MemoryOperand, Register};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Counts this thread's heap allocations, so a witness can bound what one
+/// guest instruction costs the host allocator (#3920).
+struct CountingAlloc;
+thread_local! {
+    static THREAD_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+// SAFETY: forwards every call to the system allocator unchanged.
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let _ = THREAD_ALLOCS.try_with(|n| n.set(n.get() + 1));
+        // SAFETY: the caller's layout contract is the system allocator's.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: `ptr` came from `alloc` above with this layout.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+fn thread_allocs() -> u64 {
+    THREAD_ALLOCS.with(std::cell::Cell::get)
+}
+
 // Four-level identity map for a single executable/data page. As in level0,
 // AtomicU64 backing supplies aligned storage for architectural page entries.
 struct Memory {
@@ -1457,4 +1482,106 @@ fn sse2_baseline_forms_fault_without_publishing() {
     );
     assert_eq!(cpu.context().read_xmm(1), 0x10);
     cpu.context_mut().cr4 = cr4;
+}
+
+fn host_mxcsr() -> u32 {
+    let mut csr = 0u32;
+    // SAFETY: STMXCSR stores four bytes to the local.
+    unsafe {
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+    }
+    csr
+}
+
+/// A VEX instruction runs on the guest's MXCSR and publishes its status
+/// back to the guest, and the host's MXCSR comes back unchanged (#3920:
+/// the VEX leaf swaps MXCSR alone instead of the whole FXSAVE image).
+/// Guest rounding is upward, so `1 + 2^-30` rounds to the next float and
+/// raises the precision flag; the host thread keeps round-to-nearest.
+#[test]
+fn a_vex_step_runs_on_the_guest_mxcsr_and_returns_the_host_one() {
+    let (mut cpu, mut mem) = fixture();
+    let guest_up = 0x1f80 | (2 << 13);
+    mxcsr(&mut cpu, guest_up);
+    cpu.context_mut()
+        .write_xmm(1, u128::from(1f32.to_bits()) | (0xdead_beef << 64));
+    cpu.context_mut()
+        .write_xmm(2, u128::from(2f32.powi(-30).to_bits()));
+    let host_before = host_mxcsr();
+    run(
+        &mut cpu,
+        &mut mem,
+        Instruction::with3(
+            Code::VEX_Vaddss_xmm_xmm_xmmm32,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap(),
+    );
+    let host_after = host_mxcsr();
+    let xmm0 = cpu.context().read_xmm(0);
+    assert_eq!(xmm0 as u32, 0x3f80_0001, "guest rounding was not loaded");
+    assert_eq!(
+        xmm0 >> 64,
+        0xdead_beef,
+        "VADDSS keeps bits 127:32 of the first source"
+    );
+    let guest_after = u32::from_le_bytes(cpu.context().fxsave.0[24..28].try_into().unwrap());
+    assert_eq!(
+        guest_after,
+        guest_up | 0x20,
+        "the precision flag never reached the guest"
+    );
+    assert_eq!(
+        host_after & !0x3f,
+        host_before & !0x3f,
+        "the guest's MXCSR leaked into the host: {host_before:#x} -> {host_after:#x}"
+    );
+}
+
+/// A translated block's AVX step is served without the host allocator
+/// (#3920). Every Go `memmove`, `memclr`, `IndexByte` and `Compare` loop
+/// runs AVX2 instructions through the step, and a heap round trip a step
+/// was a measured share of go-bytes on soft x86. Once the block is
+/// translated, stepping it must allocate no more than an integer block.
+#[test]
+fn a_cached_vex_block_steps_without_the_host_allocator() {
+    const STEPS: u64 = 64;
+    let steady_allocs = |insn: Instruction| {
+        let (mut cpu, mut mem) = fixture();
+        cpu.context_mut()
+            .write_xmm(1, 0x8000_0000_0000_0001_7fff_ffff_ffff_fffe);
+        cpu.context_mut()
+            .write_xmm(2, 0x0000_0000_0000_0001_0000_0000_0000_0001);
+        // Translate the block and warm any per-thread state once.
+        run(&mut cpu, &mut mem, insn);
+        let before = thread_allocs();
+        for _ in 0..STEPS {
+            cpu.context_mut().rip = 0x4000;
+            assert!(matches!(
+                cpu.step_block(&mut mem).unwrap(),
+                SoftCpuExit::Continue { .. }
+            ));
+        }
+        let allocs = thread_allocs() - before;
+        (allocs, cpu.context().read_xmm(0))
+    };
+    let (integer, _) = steady_allocs(
+        Instruction::with2(Code::Add_r64_rm64, Register::RAX, Register::RBX).unwrap(),
+    );
+    let (vex, xmm0) = steady_allocs(
+        Instruction::with3(
+            Code::VEX_Vpaddq_xmm_xmm_xmmm128,
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+        )
+        .unwrap(),
+    );
+    assert_eq!(xmm0, 0x8000_0000_0000_0002_7fff_ffff_ffff_ffff);
+    assert!(
+        vex <= integer,
+        "{STEPS} cached VEX steps allocated {vex} times, an integer block {integer}"
+    );
 }
