@@ -1,9 +1,13 @@
 //! ISA-neutral access to a live stage-1 descriptor graph.
 
 use crate::descriptor_refusal::DescriptorRefusal;
+use core::sync::atomic::AtomicU64;
 
 /// The bytes of one stage-1 table page on every supported ISA.
 pub const TABLE_PAGE: u64 = 4096;
+
+/// The descriptor words of one stage-1 table page.
+pub const TABLE_WORDS: usize = (TABLE_PAGE / 8) as usize;
 
 /// A 4 KiB-aligned stage-1 table page physical address whose byte range
 /// `[base, base + TABLE_PAGE)` does not wrap `u64`.
@@ -69,6 +73,26 @@ pub trait LiveDescriptorWords {
         Ok(true)
     }
 
+    /// The 512 descriptor words of the table page at `page`, when this
+    /// backend admits every word of the page through one resolution (#3894).
+    ///
+    /// The contract for `Some(words)`: for every index `i`, an
+    /// `Ordering::Acquire` load of `words[i]` is exactly
+    /// [`Self::load`]`(page + 8 * i)`, and a
+    /// `compare_exchange(0, value, AcqRel, Acquire)` on it is exactly
+    /// [`Self::store_unlinked`]`(page + 8 * i, value)` (a nonzero current
+    /// word is the same refusal). A backend whose `load` or `store_unlinked`
+    /// does anything more (maintenance, accounting, a narrower admission)
+    /// returns `None`. The default is `None`, so callers fall back to the
+    /// per-word methods.
+    ///
+    /// A fork walks, verifies and stores every word of every table. One
+    /// out-of-line resolution per word is most of a fork's guest work on the
+    /// soft CPU, where each call and return leaves translated code.
+    fn resident_table_page(&self, _page: TablePagePa) -> Option<&[AtomicU64; TABLE_WORDS]> {
+        None
+    }
+
     /// Opt in to scanning residency occupancy after a failed publication.
     fn observe_residency_failure(&self) -> bool {
         false
@@ -100,6 +124,10 @@ impl<W: LiveDescriptorWords + ?Sized> LiveDescriptorWords for &W {
 
     fn table_page_is_zero(&self, page: TablePagePa) -> Result<bool, DescriptorRefusal> {
         (**self).table_page_is_zero(page)
+    }
+
+    fn resident_table_page(&self, page: TablePagePa) -> Option<&[AtomicU64; TABLE_WORDS]> {
+        (**self).resident_table_page(page)
     }
 
     fn observe_residency_failure(&self) -> bool {
@@ -170,6 +198,10 @@ impl<W: LiveDescriptorWords + ?Sized> LiveDescriptorWords for ObservedDescriptor
 
     fn table_page_is_zero(&self, page: TablePagePa) -> Result<bool, DescriptorRefusal> {
         self.words.table_page_is_zero(page)
+    }
+
+    fn resident_table_page(&self, page: TablePagePa) -> Option<&[AtomicU64; TABLE_WORDS]> {
+        self.words.resident_table_page(page)
     }
 
     fn observe_residency_failure(&self) -> bool {

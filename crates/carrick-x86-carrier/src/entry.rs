@@ -663,6 +663,25 @@ impl carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords for InitialWords
     fn publish_barrier(&self) {
         core::sync::atomic::fence(Ordering::SeqCst);
     }
+    /// The whole page when one admitting span holds it: `load` is an
+    /// `Acquire` load and `store_unlinked` a `CAS(0, value)` of
+    /// [`Self::word`], so the page's words are those methods exactly.
+    fn resident_table_page(
+        &self,
+        page: carrick_mmu_core::live_descriptor_words::TablePagePa,
+    ) -> Option<
+        &[core::sync::atomic::AtomicU64; carrick_mmu_core::live_descriptor_words::TABLE_WORDS],
+    > {
+        let mapped = self.admission.page_address(page.raw())?;
+        // SAFETY: every word of the page is admitted at `mapped` (one span
+        // holds the page), and the exact editor and mapped table window
+        // remain held for this borrow, as for `Self::word`.
+        Some(unsafe {
+            &*(mapped
+                as *const [core::sync::atomic::AtomicU64;
+                    carrick_mmu_core::live_descriptor_words::TABLE_WORDS])
+        })
+    }
     fn invalidate_range(&self, _va: u64, _len: u64) {
         if let Some(context) = self.context {
             use carrick_guest_arch::{GuestLen, MmuBackend, UserRange};
