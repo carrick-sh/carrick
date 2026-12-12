@@ -188,7 +188,7 @@ pub(crate) enum SeatServed {
 }
 
 /// What [`serve_neutral`] made of a dispatch outcome.
-pub(crate) enum NeutralOutcome {
+pub(crate) enum NeutralOutcome<R = ForwardAuthorityRefusal> {
     /// The call settled the same on every ISA.
     Settled(ForwardDisposition),
     /// Only the stopped CPU's seat can apply it.
@@ -197,7 +197,7 @@ pub(crate) enum NeutralOutcome {
     Other(DispatchOutcome),
     /// An outcome no host crossing can produce: a typed invariant refusal
     /// the caller counts before the run fails closed.
-    Refused(ForwardAuthorityRefusal),
+    Refused(R),
 }
 
 /// Serve the dispatch outcomes that mean the same on every ISA, once, for
@@ -762,6 +762,22 @@ pub(crate) fn block_bound_forward<S: ForwardSeat, B: ForwardBinding<S>>(
     )
 }
 
+/// Classify a retained forward after its continuation folds or redispatches.
+fn serve_retained_neutral(
+    outcome: DispatchOutcome,
+    stats: &ForwardStats,
+) -> Result<NeutralOutcome<core::convert::Infallible>, TrapError> {
+    match serve_neutral(outcome)? {
+        NeutralOutcome::Refused(refusal) => {
+            stats.record_authority_refusal(refusal)?;
+            Err(TrapError::Hypervisor(refusal.to_string()))
+        }
+        NeutralOutcome::Settled(disposition) => Ok(NeutralOutcome::Settled(disposition)),
+        NeutralOutcome::Seat(forward) => Ok(NeutralOutcome::Seat(forward)),
+        NeutralOutcome::Other(other) => Ok(NeutralOutcome::Other(other)),
+    }
+}
+
 /// Resume the loaded `task`'s parked forward on its ready continuation.
 ///
 /// The continuation's effects either refuse the call or let it continue (an
@@ -822,12 +838,9 @@ where
                     .map_err(|error| TrapError::Hypervisor(error.to_string())),
             }
         })?;
-    let disposition = match serve_neutral(outcome)? {
+    let disposition = match serve_retained_neutral(outcome, host.stats)? {
         NeutralOutcome::Settled(disposition) => disposition,
-        NeutralOutcome::Refused(refusal) => {
-            host.stats.record_authority_refusal(refusal)?;
-            return Err(TrapError::Hypervisor(refusal.to_string()));
-        }
+        NeutralOutcome::Refused(impossible) => match impossible {},
         NeutralOutcome::Seat(forward) => serve_seat_forward(
             lane.seat_mut(),
             task,

@@ -1295,10 +1295,9 @@ fn mounted_static_x86_raise_uses_set_tid_address_returned_tid() {
 }
 
 /// #3951 (#3948 L1) witness 1: the root's raw `exit(5)` beside a live
-/// sibling retires only the root thread. The sibling joins through a futex
-/// on a word the root set before exiting, writes `S`, then `exit_group(7)`:
-/// the run's status is the sibling's group code, never the root's thread
-/// code (native oracle `S\n`, status 7).
+/// sibling retires only the root thread. The kernel's clear-tid store gates
+/// the sibling's `S\n` and `exit_group(7)`. The native oracle observes both
+/// the output and the sibling's group status.
 #[test]
 #[ignore = "#3958: CPL0 cannot retire only the root's ring thread beside a live sibling"]
 fn mounted_static_x86_root_raw_exit_leaves_sibling_running() {

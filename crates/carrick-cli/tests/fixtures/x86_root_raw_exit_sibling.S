@@ -1,11 +1,16 @@
 # #3951 (#3948 L1) witness 1: the root's raw exit(5) beside a live sibling.
-# The root clones a thread, publishes `word = 1`, wakes it, then calls raw
-# exit(5): only the root thread retires. The sibling joins on the word
-# through a futex (no sleep), writes "S\n", then exit_group(7). Linux
-# oracle: stdout "S\n", status 7. Exit 91: clone or the futex wait failed.
+# The root registers a clear-tid word, clones a sibling, then calls exit(5).
+# The sibling can write "S\n" and call exit_group(7) only after the kernel
+# clears the root's word on retirement. No user-space store clears it.
+# Linux oracle: stdout "S\n", status 7. Exit 91: setup or futex failure.
 .global _start
 .text
 _start:
+    lea word(%rip), %rdi
+    mov $218, %rax             # set_tid_address
+    syscall
+    test %rax, %rax
+    jle fail
     mov $56, %rax
     mov $0x50f00, %rdi
     lea sibling_stack_end(%rip), %rsi
@@ -16,22 +21,16 @@ _start:
     test %rax, %rax
     js fail
     jz sibling
-    movl $1, word(%rip)
-    lea word(%rip), %rdi
-    mov $1, %rsi
-    mov $1, %rdx
-    mov $202, %rax
-    syscall
     mov $5, %rdi
     mov $60, %rax
     syscall
     ud2
 sibling:
     cmpl $0, word(%rip)
-    jne joined
+    je joined
     lea word(%rip), %rdi
     xor %rsi, %rsi
-    xor %rdx, %rdx
+    mov $1, %rdx               # FUTEX_WAIT while word is 1
     xor %r10, %r10
     mov $202, %rax
     syscall
@@ -59,7 +58,7 @@ fail:
     ud2
 .data
 .balign 8
-word: .long 0
+word: .long 1
 .section .bss
 .balign 16
 sibling_stack: .skip 16384
