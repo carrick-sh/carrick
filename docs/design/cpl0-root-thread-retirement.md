@@ -220,6 +220,11 @@ the publication of a thread's code as a run's status.
 - `x86_kvm_run.rs::mounted_static_x86_root_raw_exit_leaves_sibling_running`, with fixture `x86_root_raw_exit_sibling.S`.
 - **Oracle:** native x86 Linux, stdout `S\n`, status 7, compared by `compare_mounted_assembly_with_native`. Under `CARRICK_VCPU=soft` the same row is the soft x86 lane.
 - **Red today:** status 5 (recorded in #3959 cdbf0ff4bd and again here).
+- **The fixture is being strengthened on the lower layer.** #3958's comment of 2026-12-12 describes it, at a #3959 head (`1dd3ebf56b`) not yet on GitHub when this was written:
+  - the root registers a nonzero clear-tid word before cloning, and only the kernel clears it;
+  - the sibling waits for zero before it prints `S\n` and calls `exit_group(7)`.
+
+  That ordering makes witness 1 also cover the leader's clear-tid copy and wake (witness 2 below, and the "skip clear-tid" mutant). It was red 10 of 10 under `CARRICK_ALLOW_LOAD=1`, with status 5 each time.
 
 **Further witnesses** (new fixtures, each checked against the native oracle):
 
