@@ -285,8 +285,30 @@ The implementation reused existing mechanisms where §5 planned new ones:
   `Free`, homed on the slot). The existing `release_host_home_with` releases
   it and empties `host_record`. The interim is named once as
   `carrick_sched_core::seat::RingLeaderHome` (delete at L4; noted on #3948).
+  Review round 1 made it govern the release: `Vacate` (the loaded home,
+  nothing switched in) or `Switched` (the leader switched in) is bound to the
+  `ZoneRetirement` by `for_ring_leader`, and `entry::retire_current_with`
+  runs `release_host_home_with` or `release_current_with` from it, refusing
+  a slot that disagrees with no state change.
 - **Status rule.** No code reads a leader status: the last thread's raw exit
   meets the floor and runs `process_exit_group` with its own code.
 - **Host route.** `route_host_thread_exit` refuses an entryless identity on a
   `Ring` venue (`NativeStale`), and the CPL0 `ForwardAction::RetireThread`
   arm is the counted `ForwardAuthorityRefusal::HostThreadRetirement`.
+
+### 8.1 Review round 1 fixes
+
+- **Faulting clear-tid word.** A permanent fault on the leader's word skips
+  the store and the wake and the leader still retires, as Linux does
+  (set_tid_address(2)). `CopyOutcome::Fault` skips the wake in place; a
+  `NotYet` whose owner then finds a real fault drops the word and runs the
+  exit once more, as a second sequential pass of `serve_exit` (no recursion
+  on the small EL1/CPL0 stacks). `NotYet` keeps its owner wait.
+- **Survivor fork identity.** `fork_reserve` reads the caller from the
+  leader's record only while its retained incarnation holds; after the
+  ring-owned leader retired, it reads the surviving caller's own switched-in
+  record and pairs the `BornRecord` caller task with that record's tid.
+- **Pending signal (#3981).** The ring still declines a leader's raw exit
+  with a pending signal (`ExitPending`), and the `Ring` venue fails the run.
+  The run census now publishes `lifecycle_declines` by name, and a CLI
+  witness asserts the visible failure and the count of exactly one.
