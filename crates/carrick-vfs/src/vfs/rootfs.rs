@@ -1103,12 +1103,14 @@ impl RootFsVfs {
     /// metadata keeps today's behaviour) or nothing at all (the setter then
     /// reports its own errno).
     pub fn copy_up_for_metadata(&self, path: &str) -> Result<(), LinuxErrno> {
-        if self.overlay.lookup_kind(path).is_some() {
-            return Ok(());
-        }
+        // A root without a lower pays nothing; a writable-layer entry needs
+        // no copy.
         let Some(rootfs) = self.rootfs.as_ref() else {
             return Ok(());
         };
+        if self.overlay.lookup_kind(path).is_some() {
+            return Ok(());
+        }
         let Some(lower) = rootfs.immutable_real_stat(path, false) else {
             return Ok(());
         };
