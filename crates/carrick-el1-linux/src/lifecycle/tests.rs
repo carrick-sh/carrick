@@ -828,8 +828,7 @@ fn clone_on_a_reopening_gate_is_not_now_then_served() {
             let entry = w.venue.stock(0, CHILD_TID, CHILD_VISIBLE);
             hold(&w, gate);
             let word = GuestUserValue::new(0xaaaa_u32);
-            let (action, frame) =
-                w.syscall(SYS_CLONE, &clone_args(flags, word.arg(), word.arg()));
+            let (action, frame) = w.syscall(SYS_CLONE, &clone_args(flags, word.arg(), word.arg()));
             assert_eq!(action, Action::Forward, "{gate:?} {flags:#x}: not now");
             assert_ne!(frame.x[0] as i64, -11, "{gate:?} {flags:#x}: never EAGAIN");
             assert_eq!(word.get(), 0xaaaa, "{gate:?} {flags:#x}: no tid output");
@@ -846,8 +845,7 @@ fn clone_on_a_reopening_gate_is_not_now_then_served() {
 
             release(&w, gate);
             let word = GuestUserValue::new(0xaaaa_u32);
-            let (action, frame) =
-                w.syscall(SYS_CLONE, &clone_args(flags, word.arg(), word.arg()));
+            let (action, frame) = w.syscall(SYS_CLONE, &clone_args(flags, word.arg(), word.arg()));
             assert_eq!(action, Action::Served, "{gate:?} {flags:#x}: rerun");
             assert_eq!(
                 frame.x[0],
