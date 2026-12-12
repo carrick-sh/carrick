@@ -3,7 +3,10 @@
  * lower. Rows (Docker overlay2 oracle): fchmod, fchown, futimens
  * (utimensat(fd, NULL, ..)) and fsetxattr through a read-only fd each answer
  * 0; fstat(fd) and stat(path) then report the new mode, owner and mtime with
- * st_ino unchanged; fgetxattr(fd) reads the value back. Each failed step
+ * st_ino unchanged; fgetxattr(fd) reads the value back. The fd's file
+ * position (3, set before the first metadata call) survives the copy-up:
+ * lseek(fd, 0, SEEK_CUR) is still 3 and the next read returns the bytes
+ * pread saw at offset 3 on the lower. Each failed step
  * exits with its number and writes the failing value (8 bytes) to stderr. */
 .global _start
 .text
@@ -27,6 +30,25 @@ _start:
     test %rax, %rax
     jnz report
     mov st+8(%rip), %r12
+
+    mov %r14, %rdi                  /* pread64(fd, pre, 8, 3) == 8 (lower bytes) */
+    lea pre(%rip), %rsi
+    mov $8, %edx
+    mov $3, %r10d
+    mov $17, %eax
+    syscall
+    mov $16, %edi
+    cmp $8, %rax
+    jne report
+
+    mov %r14, %rdi                  /* lseek(fd, 3, SEEK_SET) == 3 */
+    mov $3, %esi
+    xor %edx, %edx
+    mov $8, %eax
+    syscall
+    mov $17, %edi
+    cmp $3, %rax
+    jne report
 
     mov %r14, %rdi                  /* fchmod(fd, 0600) */
     mov $0600, %esi
@@ -102,6 +124,28 @@ _start:
     cmp $0x3176, %eax               /* "v1" little-endian */
     jne report
 
+    mov %r14, %rdi                  /* lseek(fd, 0, SEEK_CUR) == 3 */
+    xor %esi, %esi
+    mov $1, %edx
+    mov $8, %eax
+    syscall
+    mov $42, %edi
+    cmp $3, %rax
+    jne report
+
+    mov %r14, %rdi                  /* read(fd, buf, 8) == 8, the bytes at 3 */
+    lea buf(%rip), %rsi
+    mov $8, %edx
+    xor %eax, %eax
+    syscall
+    mov $43, %edi
+    cmp $8, %rax
+    jne report
+    mov buf(%rip), %rax
+    mov $44, %edi
+    cmp pre(%rip), %rax
+    jne report
+
     xor %edi, %edi
     jmp exit
 
@@ -160,4 +204,5 @@ times:
 result: .skip 8
 st:     .skip 160
 buf:    .skip 16
+pre:    .skip 8
 .section .note.GNU-stack,"",@progbits
