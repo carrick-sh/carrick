@@ -10837,6 +10837,29 @@ mod transfer_service_tests {
             .unwrap();
     }
 
+    /// #3918: a native owner cancel the vCPU refuses discharges nothing:
+    /// the engine still owes the pending syscall's return.
+    #[test]
+    fn refused_native_owner_cancel_keeps_the_owed_resume_pc() {
+        use carrick_hal::threaded::{NativeOwnerWaitOrigin, ThreadedEngine as _};
+        let mut engine = engine_fixture();
+        engine.pending_resume_pc = Some(0x2004);
+        for origin in [
+            NativeOwnerWaitOrigin::HostTrap,
+            NativeOwnerWaitOrigin::HostEl0,
+        ] {
+            assert!(
+                engine.cancel_native_owner_wait(origin).is_err(),
+                "the fixture vCPU refuses a native owner cancel"
+            );
+            assert_eq!(
+                engine.pending_resume_pc,
+                Some(0x2004),
+                "a refused {origin:?} cancel dropped the owed resume PC"
+            );
+        }
+    }
+
     #[test]
     fn parked_core_registers_capture_costs_no_guest_memory_round_trip() {
         let mut engine = engine_fixture();
