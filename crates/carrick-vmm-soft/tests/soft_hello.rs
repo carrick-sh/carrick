@@ -1221,3 +1221,38 @@ fn production_cpl0_signal_irq_return_preemption_before_pipe_read_replay_keeps_ei
     assert!(run.stdout.is_empty(), "{}", run.summary());
     assert_eq!(run.exit, Some(0), "{}", run.summary());
 }
+
+#[test]
+fn file_admission_busy_preserves_the_loaded_soft_cpu() {
+    use carrick_hal::TrapError;
+
+    let dispatcher = SyscallDispatcher::default();
+    let root = dispatcher.capture_one_task_context().expect("issued root");
+    let elf = static_elf(HELLO);
+    let carrier = boot_initial_mm(&elf, &dispatcher, &root).expect("boot production CPL0");
+    let (state, factory) = carrier
+        .into_worker_parts()
+        .expect("stopped worker handoff")
+        .into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let binding = state.binding();
+    let task = binding.task();
+    let mut lease = factory.claim(0).expect("boot CPU");
+    lease.cpu_mut().load(state).expect("load boot task");
+
+    let refused = factory
+        .with_stopped_file_tables(|_| lease.fixture_run_loaded(task))
+        .expect("exclusive file admission");
+    assert!(matches!(refused, Err(TrapError::ExecutionAdmissionBusy)));
+    assert_eq!(
+        lease.cpu_mut().loaded_binding(),
+        Some(binding),
+        "a pre-entry refusal must preserve the exact loaded binding",
+    );
+    let entry = lease
+        .fixture_run_loaded(task)
+        .expect("the same loaded CPU can enter after the holder releases");
+    assert!(matches!(
+        entry.exit,
+        CarrierRunExit::SyscallTrap | CarrierRunExit::PhysicalDoorbell { .. }
+    ));
+}
