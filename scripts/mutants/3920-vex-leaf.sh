@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Mutants for #3920 (PR #3923): each deletes one site of the VEX leaf's
-# MXCSR swap or the reused info factory, runs the witnesses, and restores.
+# MXCSR swap, the per-block access classification or the selective
+# vector write-back, runs the witnesses, and restores.
 # Usage: scripts/mutants/3920-vex-leaf.sh [mutant...]; prints KILLED/SURVIVED.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -34,7 +35,13 @@ elif which == "M-fxsave":
 elif which == "M-zmm":
     s = s.replace("r.is_xmm() || r.is_ymm() || r.is_zmm()", "r.is_xmm() || r.is_ymm()", 1)
 elif which == "M-implicit":
-    s = s.replace("vector(used.register())\n", "false && vector(used.register())\n", 1)
+    # Keep only registers named by an explicit operand: drops PCMPESTRM's
+    # XMM0 and VZEROUPPER's sixteen, keeps every explicit destination.
+    s = s.replace("vector(used.register())\n", "vector(used.register()) && (0..insn.op_count()).any(|k| insn.op_kind(k) == OpKind::Register && insn.op_register(k).number() == used.register().number())\n", 1)
+elif which == "M-writeback-not-selective":
+    s = s.replace("if vec_written & (1 << i) == 0 {", "if false {", 1)
+elif which == "M-host-save":
+    drop("slot(offset_of!(Run, host) + MXCSR_OFFSET)", 1)
 elif which == "M-writeback-all-skipped":
     s = s.replace("if vec_written & (1 << i) == 0 {", "if true {", 1)
 else:
@@ -45,13 +52,15 @@ open(path, "w").write(s)
 PY
 }
 status=0
-for m in "${@:-M-load M-status M-host M-factory M-fxsave M-zmm M-implicit M-writeback-all-skipped}"; do
+for m in "${@:-M-load M-status M-host M-host-save M-factory M-fxsave M-zmm M-implicit M-writeback-all-skipped M-writeback-not-selective}"; do
   for one in $m; do
     cp "$orig" "$F"
     mutate "$one" || { echo "$one: MUTATION FAILED"; status=1; continue; }
     log=/var/tmp/gates/mutant-$one.log
-    if [ "$one" = M-fxsave ] || [ "$one" = M-host ]; then
+    if [ "$one" = M-fxsave ] || [ "$one" = M-host ] || [ "$one" = M-host-save ]; then
         cargo test -q -p carrick-softcpu-x86 --lib vex_leaf_ > "$log" 2>&1
+    elif [ "$one" = M-writeback-not-selective ]; then
+        cargo test -q -p carrick-softcpu-x86 --lib step_writes_back_only > "$log" 2>&1
     else
         cargo test -q -p carrick-softcpu-x86 --test softcpu_v3 > "$log" 2>&1 &&
             cargo test -q -p carrick-softcpu-x86 --test softcpu_level0 avx_ >> "$log" 2>&1
