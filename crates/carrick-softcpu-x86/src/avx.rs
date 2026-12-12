@@ -1018,8 +1018,7 @@ mod tests {
         unsafe { leaf(&mut *run) };
         let after = host_mxcsr();
         assert_eq!(
-            after & !0x3f,
-            before & !0x3f,
+            after, before,
             "the leaf returned to Rust on the guest's MXCSR: {before:#x} -> {after:#x}"
         );
         assert_eq!(&run.vectors[0][..4], &0x3f80_0001u32.to_le_bytes());
@@ -1029,6 +1028,200 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(status, guest_up | 0x20);
+    }
+
+    fn mask(registers: &[usize]) -> u16 {
+        registers.iter().fold(0, |m, &r| m | 1 << r)
+    }
+
+    /// The written-vector set `prepare_block` classifies once (#3920), pinned
+    /// to exact masks: a VEX destination iced names by its ZMM, a VEX.128
+    /// destination, an implicit destination, VZEROUPPER/VZEROALL's sixteen,
+    /// a legacy partial write, and read-only vector instructions (none).
+    #[test]
+    fn access_names_exactly_the_vector_registers_an_instruction_writes() {
+        let reg3 = |code, a, b, c| Instruction::with3(code, a, b, c).unwrap();
+        let reg2 = |code, a, b| Instruction::with2(code, a, b).unwrap();
+        let cases: [(Instruction, u16); 9] = [
+            (
+                reg3(
+                    Code::VEX_Vpaddd_ymm_ymm_ymmm256,
+                    Register::YMM9,
+                    Register::YMM1,
+                    Register::YMM2,
+                ),
+                mask(&[9]),
+            ),
+            (
+                reg3(
+                    Code::VEX_Vpxor_xmm_xmm_xmmm128,
+                    Register::XMM14,
+                    Register::XMM3,
+                    Register::XMM4,
+                ),
+                mask(&[14]),
+            ),
+            (
+                Instruction::with3(
+                    Code::VEX_Vpcmpestrm_xmm_xmmm128_imm8,
+                    Register::XMM5,
+                    Register::XMM6,
+                    0x08,
+                )
+                .unwrap(),
+                mask(&[0]),
+            ),
+            (Instruction::with(Code::VEX_Vzeroupper), 0xffff),
+            (Instruction::with(Code::VEX_Vzeroall), 0xffff),
+            (
+                reg2(Code::Pshufb_xmm_xmmm128, Register::XMM7, Register::XMM8),
+                mask(&[7]),
+            ),
+            (
+                reg2(Code::VEX_Vptest_ymm_ymmm256, Register::YMM3, Register::YMM4),
+                0,
+            ),
+            (
+                reg2(Code::VEX_Vcomiss_xmm_xmmm32, Register::XMM5, Register::XMM6),
+                0,
+            ),
+            (
+                Instruction::with2(
+                    Code::VEX_Vmovdqu_ymmm256_ymm,
+                    MemoryOperand::with_base(Register::RDI),
+                    Register::YMM0,
+                )
+                .unwrap(),
+                0,
+            ),
+        ];
+        for (insn, written) in cases {
+            assert_eq!(
+                Access::of(&insn).vec_written,
+                written,
+                "{:?}: {:#06x} != {written:#06x}",
+                insn.code(),
+                Access::of(&insn).vec_written
+            );
+        }
+    }
+
+    /// A leaf that overwrites every vector slot of its `Run`, so the step's
+    /// write-back alone decides which guest registers change.
+    unsafe extern "sysv64" fn scribble(run: *mut Run) {
+        // SAFETY: `step` passes its private, live `Run`.
+        let run = unsafe { &mut *run };
+        for (i, v) in run.vectors.iter_mut().enumerate() {
+            v.fill(0xc0 | i as u8);
+        }
+        for i in 0..16 {
+            run.working.0[160 + i * 16..176 + i * 16].fill(0xd0 | i as u8);
+        }
+    }
+
+    /// The production AVX step publishes exactly the vector registers the
+    /// instruction writes and leaves every other guest register as it was
+    /// (#3920), whatever the leaf left in the other `Run` slots. A step that
+    /// wrote back all sixteen (as before #3920) overwrites registers the
+    /// guest instruction never touched; one that skipped a written register
+    /// loses its result. A legacy write takes its low 128 bits from the
+    /// FXSAVE image the leaf ran on.
+    #[test]
+    fn step_writes_back_only_the_vector_registers_the_instruction_writes() {
+        fn seed(i: usize) -> [u8; 32] {
+            let mut v = [0u8; 32];
+            for (k, b) in v.iter_mut().enumerate() {
+                *b = (i as u8) << 4 | (k as u8 & 15);
+            }
+            v[31] = 0x80 | i as u8;
+            v
+        }
+        let cases: [(Instruction, &[usize]); 6] = [
+            (
+                Instruction::with3(
+                    Code::VEX_Vpaddd_ymm_ymm_ymmm256,
+                    Register::YMM9,
+                    Register::YMM1,
+                    Register::YMM2,
+                )
+                .unwrap(),
+                &[9],
+            ),
+            (
+                Instruction::with3(
+                    Code::VEX_Vpxor_xmm_xmm_xmmm128,
+                    Register::XMM14,
+                    Register::XMM3,
+                    Register::XMM4,
+                )
+                .unwrap(),
+                &[14],
+            ),
+            (
+                Instruction::with3(
+                    Code::VEX_Vpcmpestrm_xmm_xmmm128_imm8,
+                    Register::XMM5,
+                    Register::XMM6,
+                    0x08,
+                )
+                .unwrap(),
+                &[0],
+            ),
+            (
+                Instruction::with2(Code::Pshufb_xmm_xmmm128, Register::XMM7, Register::XMM8)
+                    .unwrap(),
+                &[7],
+            ),
+            (
+                Instruction::with2(Code::VEX_Vptest_ymm_ymmm256, Register::YMM3, Register::YMM4)
+                    .unwrap(),
+                &[],
+            ),
+            (
+                Instruction::with(Code::VEX_Vzeroupper),
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            ),
+        ];
+        for (insn, written) in cases {
+            let mut ctx =
+                SoftCpuContext::new(&carrick_softmmu::ExtentTable::new().unwrap()).unwrap();
+            ctx.legacy_features = (1 << 28) | (1 << 9) | (1 << 20);
+            ctx.extended_features = 1 << 5;
+            ctx.cr4 = (1 << 18) | (1 << 9);
+            ctx.xcr0 = 7;
+            ctx.cr0 = 0;
+            ctx.fxsave.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+            for i in 0..16 {
+                set_vector(&mut ctx, i, &seed(i));
+            }
+            step(&mut ctx, &insn, 0x1000, Some(scribble), Access::of(&insn)).unwrap();
+            for i in 0..16 {
+                let now = vector(&ctx, i);
+                let expected = if !written.contains(&i) {
+                    seed(i)
+                } else if insn.encoding() == EncodingKind::Legacy {
+                    // A legacy leaf runs on the FXSAVE image: the low lane
+                    // comes from it, the upper lane from the leaf's vector
+                    // slot (a real legacy leaf never touches YMM).
+                    let mut v = [0xc0 | i as u8; 32];
+                    v[..16].fill(0xd0 | i as u8);
+                    v
+                } else {
+                    [0xc0 | i as u8; 32]
+                };
+                assert_eq!(
+                    now,
+                    expected,
+                    "{:?}: register {i} {}",
+                    insn.code(),
+                    if written.contains(&i) {
+                        "was not published"
+                    } else {
+                        "was written back though the instruction never writes it"
+                    }
+                );
+            }
+        }
     }
 
     #[test]

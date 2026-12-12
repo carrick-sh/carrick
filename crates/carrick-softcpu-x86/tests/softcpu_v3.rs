@@ -1695,6 +1695,13 @@ fn a_vex_step_publishes_exactly_the_registers_it_writes() {
                     "VEX.128 zeroes 255:128"
                 );
             }
+            Code::VEX_Vpcmpestrm_xmm_xmmm128_imm8 => {
+                assert_eq!(
+                    ctx.ymm_hi128[..16],
+                    [0; 16],
+                    "VEX.128 VPCMPESTRM zeroes XMM0's 255:128"
+                );
+            }
             Code::VEX_Vzeroupper => {
                 for i in 0..16 {
                     assert_eq!(ctx.read_xmm(i), seed(i).0);
