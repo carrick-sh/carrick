@@ -497,8 +497,12 @@ impl<'a> FsView<'a> {
         else {
             return;
         };
-        let lower_raw = host_fd.raw();
-        self.invalidate_dentry_host_fd(lower_raw);
+        // Invalidate the lower inode's cached record while its descriptor is
+        // still open: the invalidation identifies the inode by fstat-ing the
+        // descriptor, and once the swap closes it that number names nothing
+        // (or another file), leaving the stale record to answer the next
+        // path stat with the upper's host inode.
+        self.invalidate_dentry_host_fd(host_fd.raw());
         *host_fd = host_fd.retarget_to_upper(upper);
     }
 
