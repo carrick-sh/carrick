@@ -2719,9 +2719,9 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                     owed_kick.settle(self.vcpu.get_mut())?;
                     return Ok(None);
                 }
-                Aarch64Exit::NativeRootExit { status, .. } => {
+                Aarch64Exit::NativeRootExit { status, binding } => {
                     owed_kick.settle(self.vcpu.get_mut())?;
-                    return Err(TrapError::NativeRootExit { status });
+                    return Err(TrapError::NativeRootExit { status, binding });
                 }
                 Aarch64Exit::Kicked => {
                     // A cross-thread kick (host signal → KVM_RUN EINTR, e.g. a timer
