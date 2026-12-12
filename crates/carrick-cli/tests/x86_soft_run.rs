@@ -288,3 +288,146 @@ fn unserved_syscall_is_typed_refusal_not_hang_under_soft_vcpu() {
         "{summary}"
     );
 }
+
+/// The address of `symbol` in the static ELF at `elf`, from `nm`.
+fn symbol_address(elf: &std::path::Path, symbol: &str) -> u64 {
+    let nm = Command::new("nm")
+        .timeout(Duration::from_secs(10))
+        .arg(elf)
+        .output()
+        .expect("run nm");
+    assert!(nm.status.success(), "nm {}", elf.display());
+    String::from_utf8_lossy(&nm.stdout)
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let address = fields.next()?;
+            (fields.nth(1)? == symbol).then(|| u64::from_str_radix(address, 16).ok())?
+        })
+        .unwrap_or_else(|| panic!("{symbol} not in {}", elf.display()))
+}
+
+/// #3935: a production soft x86 vCPU dropped at the end of a `carrick run
+/// --vcpu soft` appends its slow-path census to the file
+/// `CARRICK_SOFT_CENSUS` names (the `Drop for SoftCpuBackend` sink), with the
+/// complex-step DIV under its class, privilege and exact site (sites are kept
+/// only because `SoftCpuBackend::new` saw the variable), and `carrick debug
+/// soft-census` ranks that file.
+#[test]
+fn dropped_soft_vcpu_writes_its_slow_path_census() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("census");
+    compile_assembly("x86_soft_census.S", &elf);
+    let div = symbol_address(&elf, "census_div");
+
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(5))
+        .output()
+        .expect("run native x86 census oracle");
+    assert_eq!(native.status.code(), Some(2));
+
+    let archive = dir.path().join("image.tar");
+    std::fs::write(&archive, empty_image_archive()).unwrap();
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
+    let home = dir.path().join("home");
+    let load = Command::new(&cli)
+        .timeout(Duration::from_secs(10))
+        .env("CARRICK_HOME", &home)
+        .args(["load", "--input", archive.to_str().unwrap()])
+        .output()
+        .expect("load local image");
+    assert!(
+        load.status.success(),
+        "load stderr: {}",
+        String::from_utf8_lossy(&load.stderr)
+    );
+
+    let census = dir.path().join("census.records");
+    let run = Command::new(&cli)
+        .current_dir(dir.path())
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env_remove("CARRICK_VCPU")
+        .timeout(Duration::from_secs(60))
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "x86-soft-census-test")
+        .env("CARRICK_SOFT_CENSUS", &census)
+        .args([
+            "run",
+            "--platform",
+            "linux/amd64",
+            "--vcpu",
+            "soft",
+            "--pull",
+            "never",
+            "--volume",
+            &format!("{}:/hello:ro", elf.display()),
+            "x86-soft-hello:latest",
+        ])
+        .output()
+        .expect("run census fixture through carrick --vcpu soft");
+    assert_eq!(
+        run.status.code(),
+        native.status.code(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let text = std::fs::read_to_string(&census).expect("the dropped vCPU wrote its census");
+    let lines: Vec<_> = text.lines().collect();
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.starts_with("SOFTCENSUS1|isa=x86|vcpu=")),
+        "{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("|work|blocks|") && !l.ends_with("|blocks|0")),
+        "no block work counted: {text}"
+    );
+    assert!(
+        lines.iter().any(|l| l.ends_with("|class|user|divide|3")),
+        "the three user DIVs under their class: {text}"
+    );
+    let site = format!("|site|user|divide|{div:#x}|");
+    let div_sites: Vec<_> = lines.iter().filter(|l| l.contains(&site)).collect();
+    assert_eq!(div_sites.len(), 1, "one DIV site at {div:#x}: {text}");
+    assert!(div_sites[0].ends_with("|3|div"), "{text}");
+
+    let ranked = Command::new(&cli)
+        .timeout(Duration::from_secs(10))
+        .args(["debug", "soft-census"])
+        .arg(&census)
+        .output()
+        .expect("run carrick debug soft-census");
+    assert!(
+        ranked.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ranked.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&ranked.stdout).expect("census JSON");
+    let isa = &report["isas"][0];
+    assert_eq!(isa["isa"], "x86", "{report}");
+    assert!(
+        isa["classes"].as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|row| row["privilege"] == "user"
+                && row["class"] == "divide"
+                && row["count"] == 3)),
+        "{report}"
+    );
+    // The gate refuses the same census once a 0% budget is set.
+    let gated = Command::new(&cli)
+        .timeout(Duration::from_secs(10))
+        .args(["debug", "soft-census", "--max-class-share", "0"])
+        .arg(&census)
+        .output()
+        .expect("run carrick debug soft-census gate");
+    assert!(!gated.status.success());
+    assert!(
+        String::from_utf8_lossy(&gated.stderr).contains("x86/user/divide="),
+        "stderr: {}",
+        String::from_utf8_lossy(&gated.stderr)
+    );
+}

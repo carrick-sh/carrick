@@ -278,7 +278,7 @@ impl<C: SlowPathClass> core::fmt::Display for CensusRecords<'_, C> {
             )?;
             if let Some(describe) = self.describe {
                 let name = describe(site.encoding);
-                write!(f, "|{}", name.replace(['|', '\n'], "_"))?;
+                write!(f, "|{}", name.replace(['|', '\n', '\r'], "_"))?;
             }
             writeln!(f)?;
         }
@@ -381,13 +381,27 @@ impl<'a> Record<'a> {
     }
 }
 
+/// The census file [`SOFT_CENSUS_ENV`] names, when the variable is set to
+/// a non-empty value other than `0` (as `CARRICK_EL1_CENSUS` reads).
+#[cfg(feature = "std")]
+#[must_use]
+pub fn census_destination() -> Option<std::ffi::OsString> {
+    census_destination_from(std::env::var_os(SOFT_CENSUS_ENV))
+}
+
+#[cfg(feature = "std")]
+fn census_destination_from(setting: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    setting.filter(|value| !value.is_empty() && value != "0")
+}
+
 /// Append `records` to the file [`SOFT_CENSUS_ENV`] names, in one write so
-/// vCPUs dropped together do not interleave lines. Without the variable this
-/// does nothing; a failed append is reported to the caller, never the guest.
+/// vCPUs dropped together do not interleave lines. Without a destination
+/// this does nothing; a failed append is reported to the caller, never the
+/// guest.
 #[cfg(feature = "std")]
 pub fn append_census_records(records: &dyn core::fmt::Display) -> std::io::Result<()> {
     use std::io::Write;
-    let Some(path) = std::env::var_os(SOFT_CENSUS_ENV) else {
+    let Some(path) = census_destination() else {
         return Ok(());
     };
     let text = alloc::format!("{records}");
@@ -398,11 +412,11 @@ pub fn append_census_records(records: &dyn core::fmt::Display) -> std::io::Resul
         .write_all(text.as_bytes())
 }
 
-/// Whether [`SOFT_CENSUS_ENV`] is set: a vCPU then also keeps sites.
+/// Whether a census destination is set: a vCPU then also keeps sites.
 #[cfg(feature = "std")]
 #[must_use]
 pub fn census_requested() -> bool {
-    std::env::var_os(SOFT_CENSUS_ENV).is_some()
+    census_destination().is_some()
 }
 
 #[cfg(test)]
@@ -587,5 +601,46 @@ mod tests {
         assert_eq!(a.count(Privilege::Kernel, Probe::C), 2);
         assert_eq!(a.count(Privilege::User, Probe::A), 1);
         assert_eq!(a.top_sites(1)[0].count, 2);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn census_destination_requires_a_non_empty_non_zero_setting() {
+        use std::ffi::OsString;
+        assert_eq!(census_destination_from(None), None);
+        assert_eq!(census_destination_from(Some(OsString::from(""))), None);
+        assert_eq!(census_destination_from(Some(OsString::from("0"))), None);
+        assert_eq!(
+            census_destination_from(Some(OsString::from("00"))),
+            Some(OsString::from("00"))
+        );
+        assert_eq!(
+            census_destination_from(Some(OsString::from("/tmp/census"))),
+            Some(OsString::from("/tmp/census"))
+        );
+    }
+
+    #[test]
+    fn a_site_name_cannot_split_its_record_line() {
+        let mut census = SlowPathCensus::<Probe>::with_sites();
+        census.record(Privilege::User, 0x10, 0x5b, Probe::A);
+        let describe = |_: u64| alloc::string::String::from("a|b\r\nc");
+        let text = alloc::format!(
+            "{}",
+            CensusRecords {
+                isa: "x86",
+                vcpu: 0,
+                census: &census,
+                work: &[],
+                describe: Some(&describe),
+            }
+        );
+        let lines: alloc::vec::Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text:?}");
+        assert!(lines[1].ends_with("|a_b__c"), "{text:?}");
+        assert!(
+            lines.iter().all(|line| Record::parse(line).is_ok()),
+            "{text:?}"
+        );
     }
 }
