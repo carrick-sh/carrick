@@ -118,6 +118,14 @@ pub struct SuiteReport {
     pub docker_argv: Vec<String>,
     /// id -> [carrick, docker] outcome (the baseline payload for excuser 2).
     pub pairs: BTreeMap<String, [Outcome; 2]>,
+    /// Counted ENOSYS / venue syscall refusals aggregated from this row's
+    /// carrier census, sorted descending by total count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusals: Vec<crate::diagnostics::RefusalSummaryEntry>,
+    /// Failure diagnostic metadata for non-`Match` rows (exit status/signal,
+    /// `CARRICK_LAST_FATAL`, first error line, and bounded transcript path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<crate::diagnostics::RowDiagnostics>,
 }
 
 /// Why a row was re-measured serially in Phase 1b.

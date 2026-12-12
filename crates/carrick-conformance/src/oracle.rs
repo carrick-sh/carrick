@@ -1529,6 +1529,8 @@ mod tests {
             carrick_argv: vec![],
             docker_argv: vec![],
             pairs: p,
+            refusals: vec![],
+            diagnostics: None,
         }
     }
 

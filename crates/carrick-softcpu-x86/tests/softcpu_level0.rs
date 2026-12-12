@@ -7293,3 +7293,148 @@ fn simd_block_switches_every_xmm_and_mxcsr_and_leaves_x87_alone() {
     assert_eq!(image[..2], fcw_before[..]);
     assert_eq!(host_after, host_before, "the host MXCSR did not survive");
 }
+
+/// #3935: every instruction the complex-step helper runs lands in the CPU's
+/// shared slow-path census under its class and guest site, and the census
+/// total is the helper's step count. Driven through `SoftCpu::step_block`,
+/// the production block entry.
+#[test]
+fn complex_step_census_counts_each_helper_step_by_class_and_site() {
+    use carrick_softcpu_x86::ComplexStepClass;
+    use carrick_softcpu_x86::slow_path::{ComplexStepCensus, Privilege};
+    // div rcx; push rsp; push ax; rep stosb; jmp $
+    let code = [0x48, 0xf7, 0xf1, 0x54, 0x66, 0x50, 0xf3, 0xaa, 0xeb, 0xfe];
+    let (mut cpu, mut mem, va) = setup_snippet(&code);
+    cpu.context_mut().record_complex_step_sites();
+    let stack_va = 0x0080_0000u64;
+    for round in 1..=2u64 {
+        let ctx = cpu.context_mut();
+        ctx.rip = va;
+        ctx.gpr[reg::RSP] = stack_va + 4096;
+        ctx.gpr[reg::RAX] = 0x0000_0071_0000_0005;
+        ctx.gpr[reg::RDX] = 0;
+        ctx.gpr[reg::RCX] = 3;
+        ctx.gpr[reg::RDI] = stack_va + 16;
+        step_ok(
+            &mut cpu,
+            &mut mem,
+            SoftCpuExit::Continue { next_rip: va + 8 },
+        );
+        let census: &ComplexStepCensus = cpu.context().complex_step_census();
+        assert_eq!(census.total(), cpu.complex_step_count());
+        let privilege = if cpu.context().cpl < 3 {
+            Privilege::Kernel
+        } else {
+            Privilege::User
+        };
+        assert_eq!(census.count(privilege, ComplexStepClass::Divide), round);
+        assert_eq!(census.count(privilege, ComplexStepClass::RepString), round);
+        assert_eq!(
+            census.count(privilege, ComplexStepClass::Stack),
+            2 * round,
+            "push rsp and push ax stay on the helper"
+        );
+        assert_eq!(census.total(), 4 * round);
+        let sites = census.top_sites(8);
+        assert_eq!(sites.len(), 4);
+        assert!(sites.iter().all(|s| s.count == round));
+        let mut pcs: Vec<u64> = sites.iter().map(|s| s.pc - va).collect();
+        pcs.sort_unstable();
+        assert_eq!(pcs, [0, 3, 4, 6]);
+    }
+}
+
+/// #3935 budget row: 64-bit `LEAVE` runs inside translated code, through the
+/// block's own soft-TLB probe, so a frame epilogue costs no complex step.
+/// On main every `LEAVE` was a complex step (the hottest helper class on
+/// CPython after AVX in #3935's census).
+#[test]
+fn leave_runs_inside_translated_code_with_no_complex_step() {
+    use carrick_softcpu_x86::ComplexStepClass;
+    use carrick_softcpu_x86::slow_path::Privilege;
+    const SAVED_RBP: u64 = 0x8000_7fff_0123_4567;
+    // push rbp; mov rbp, rsp; lea rsp, [rsp - 0x20]; mov [rbp], rax (a
+    // distinct saved RBP); leave; jmp self. None of these writes the flags.
+    let snippet = [
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x64, 0x24, 0xe0, 0x48, 0x89, 0x45, 0x00, 0xc9, 0xeb,
+        0xfe,
+    ];
+    let (mut cpu, mut mem, va) = setup_snippet(&snippet);
+    let rsp = cpu.context().gpr[reg::RSP];
+    let flags = cpu.context().rflags | 0x8d5;
+    cpu.context_mut().rflags = flags;
+    cpu.context_mut().gpr[reg::RBP] = 0x1111_2222_3333_4444;
+    cpu.context_mut().gpr[reg::RAX] = SAVED_RBP;
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 14 },
+    );
+    let ctx = cpu.context();
+    assert_eq!(ctx.gpr[reg::RSP], rsp, "LEAVE pops the frame RBP named");
+    assert_eq!(ctx.gpr[reg::RBP], SAVED_RBP, "LEAVE loads RBP from [RBP]");
+    assert_eq!(ctx.gpr[reg::RAX], SAVED_RBP);
+    assert_eq!(ctx.rflags & 0x8d5, flags & 0x8d5, "LEAVE keeps the flags");
+    assert_eq!(cpu.complex_step_count(), 0, "LEAVE left translated code");
+    assert_eq!(
+        cpu.context()
+            .complex_step_census()
+            .count(Privilege::User, ComplexStepClass::Stack),
+        0
+    );
+}
+
+/// A `LEAVE` whose `[RBP]` is unmapped faults whole: `#PF` names it, and RSP
+/// and RBP keep their values (SDM Vol. 2A LEAVE), so it restarts cleanly.
+#[test]
+fn inline_leave_faults_before_moving_rsp_or_rbp() {
+    let stack_va = 0x0080_0000u64;
+    let (mut cpu, mut mem, va) = setup_snippet(&[0xc9, 0xeb, 0xfe]);
+    let unmapped = stack_va + 8192 + 0x40;
+    let rsp = stack_va + 0x800;
+    cpu.context_mut().gpr[reg::RSP] = rsp;
+    cpu.context_mut().gpr[reg::RBP] = unmapped;
+    step_ok(&mut cpu, &mut mem, pf(va, PF_ERR_USER, unmapped));
+    assert_eq!(
+        (
+            cpu.context().rip,
+            cpu.context().gpr[reg::RSP],
+            cpu.context().gpr[reg::RBP]
+        ),
+        (va, rsp, unmapped),
+        "LEAVE moved RSP or RBP before its load faulted"
+    );
+    assert_eq!(cpu.complex_step_count(), 0);
+}
+
+/// A saved RBP that straddles two pages loads whole through the slow path,
+/// and the 16-bit `LEAVE` (`66 C9`) stays with the helper.
+#[test]
+fn inline_leave_reads_a_straddling_slot_and_leaves_leavew_to_the_helper() {
+    const SAVED_RBP: u64 = 0xfedc_0000_89ab_0001;
+    let stack_va = 0x0080_0000u64;
+    let (mut cpu, mut mem, va) = setup_snippet(&[0xc9, 0xeb, 0xfe]);
+    let rbp = stack_va + 4096 - 3;
+    mem.write_direct(rbp, &SAVED_RBP.to_le_bytes());
+    cpu.context_mut().gpr[reg::RBP] = rbp;
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 1 },
+    );
+    assert_eq!(cpu.context().gpr[reg::RSP], rbp + 8);
+    assert_eq!(cpu.context().gpr[reg::RBP], SAVED_RBP);
+    assert_eq!(cpu.complex_step_count(), 0);
+
+    // Only where it runs is checked here: the helper's 16-bit LEAVE
+    // semantics are tracked separately.
+    let (mut cpu, mut mem, va) = setup_snippet(&[0x66, 0xc9, 0xeb, 0xfe]);
+    let rbp = stack_va + 0x100;
+    cpu.context_mut().gpr[reg::RBP] = rbp;
+    step_ok(
+        &mut cpu,
+        &mut mem,
+        SoftCpuExit::Continue { next_rip: va + 2 },
+    );
+    assert_eq!(cpu.complex_step_count(), 1, "LEAVEW stays with the helper");
+}

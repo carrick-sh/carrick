@@ -241,6 +241,12 @@ pub enum Commands {
     },
 
     #[command(
+        name = "executor-census",
+        about = "Report executor production lines by backend/role and ratchet structural counts (#3950 / #3948)"
+    )]
+    ExecutorCensus(crate::executor_census::ExecutorCensusArgs),
+
+    #[command(
         name = "terminal-custody",
         about = "Ratchet neutral terminal decision ownership"
     )]
@@ -884,6 +890,11 @@ where
                     .map_err(CliError::Impact)
             }
         }
+        Commands::ExecutorCensus(args) => {
+            let info = resolve_repo_info(cli.root.as_deref())?;
+            crate::executor_census::run(&info.repository_root, &args, writer)
+                .map_err(CliError::Impact)
+        }
         Commands::TerminalCustody { list, base } => {
             let info = resolve_repo_info(cli.root.as_deref())?;
             if list {
@@ -981,10 +992,11 @@ fn derive_lint_base(root: Option<&Path>) -> Result<(String, String), String> {
 }
 
 fn run_lint_source<W: Write>(root: Option<PathBuf>, writer: &mut W) -> Result<(), CliError> {
-    let checks: [(&[&str], RangeBase); 10] = [
+    let checks: [(&[&str], RangeBase); 11] = [
         (&["workflow-patches"], RangeBase::None),
         (&["terminal-custody"], RangeBase::Authority),
         (&["neutral-debt"], RangeBase::Authority),
+        (&["executor-census", "--check"], RangeBase::Authority),
         (&["copyout-debt"], RangeBase::Authority),
         (&["guest-copy-debt"], RangeBase::Authority),
         (&["test-lanes", "check"], RangeBase::None),

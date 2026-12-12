@@ -284,13 +284,17 @@ fn native_direct_branch(raw: &Instruction, kind: CflowKind) -> Option<NativeBran
     }
 }
 
-/// `PUSH r64` / `POP r64` translated in line as the `MOV` and `LEA` they are
-/// made of, so they use the block's own soft-TLB probe instead of leaving
-/// translated code for [`crate::context`]'s complex-step helper.
+/// `PUSH r64` / `POP r64` / `LEAVE` translated in line as the `MOV`, `XCHG`
+/// and `LEA` they are made of, so they use the block's own soft-TLB probe
+/// instead of leaving translated code for [`crate::context`]'s complex-step
+/// helper.
 #[derive(Clone, Copy)]
 enum InlineStackOp {
     Push(Register),
     Pop(Register),
+    /// 64-bit `LEAVE`: `RSP = RBP + 8`, `RBP = [RBP]` (#3935: the hottest
+    /// helper class on CPython after AVX).
+    Leave,
 }
 
 impl InlineStackOp {
@@ -298,6 +302,10 @@ impl InlineStackOp {
     /// stores the old RSP and `POP RSP` does not increment it, and the 16-bit,
     /// immediate and memory forms are rare. Those stay with the helper.
     fn of(insn: &Instruction) -> Option<Self> {
+        // 64-bit LEAVE only; the 16-bit form stays with the helper.
+        if insn.code() == Code::Leaveq {
+            return Some(Self::Leave);
+        }
         let register = match insn.code() {
             Code::Push_r64 | Code::Pop_r64 => insn.op0_register(),
             _ => return None,
@@ -330,6 +338,9 @@ fn emit_inline_stack_op(
     // The memory access comes first: when it faults, RSP and the register
     // are untouched and the instruction restarts whole (SDM Vol. 2B PUSH/POP).
     let (access, displacement) = match op {
+        InlineStackOp::Leave => {
+            return emit_inline_leave(code, va, block_start, info_factory, cold_paths);
+        }
         InlineStackOp::Push(register) => (
             synth(Instruction::with2(
                 Code::Mov_rm64_r64,
@@ -353,6 +364,43 @@ fn emit_inline_stack_op(
         Code::Lea_r64_m,
         Register::RSP,
         MemoryOperand::with_base_displ(Register::RSP, displacement),
+    ))?;
+    emit_lea(code, &adjust, va, info_factory)
+}
+
+/// `LEAVE` as `MOV RSP, [RBP]; XCHG RBP, RSP; LEA RSP, [RSP + 8]`. The load
+/// comes first and writes only RSP, so a fault leaves RSP and RBP as they
+/// were and the instruction restarts whole (SDM Vol. 2A LEAVE). None of the
+/// three touches the flags.
+fn emit_inline_leave(
+    code: &mut Vec<u8>,
+    va: u64,
+    block_start: u64,
+    info_factory: &mut InstructionInfoFactory,
+    cold_paths: &mut Vec<ColdSlowPath>,
+) -> Result<(), EmitError> {
+    let synth = |result: Result<Instruction, iced_x86::IcedError>| {
+        result.map_err(|e| EmitError::EncodeFailed {
+            va,
+            detail: e.to_string(),
+        })
+    };
+    let load = synth(Instruction::with2(
+        Code::Mov_r64_rm64,
+        Register::RSP,
+        MemoryOperand::with_base(Register::RBP),
+    ))?;
+    emit_mem_insn(code, &load, va, block_start, info_factory, cold_paths)?;
+    let swap = synth(Instruction::with2(
+        Code::Xchg_rm64_r64,
+        Register::RBP,
+        Register::RSP,
+    ))?;
+    emit_reg_only_insn(code, &swap, &[], va, info_factory)?;
+    let adjust = synth(Instruction::with2(
+        Code::Lea_r64_m,
+        Register::RSP,
+        MemoryOperand::with_base_displ(Register::RSP, 8),
     ))?;
     emit_lea(code, &adjust, va, info_factory)
 }

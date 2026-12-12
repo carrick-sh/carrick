@@ -374,6 +374,7 @@ fn lint_source_reports_later_checks_after_a_ratchet_failure() {
             "lint-source: workflow-patches: ok",
             "lint-source: terminal-custody: FAIL",
             "lint-source: neutral-debt: ok",
+            "lint-source: executor-census --check: ok",
             "lint-source: copyout-debt: ok",
             "lint-source: guest-copy-debt: ok",
             "lint-source: test-lanes check: ok",
@@ -482,6 +483,7 @@ fn lint_source_without_a_base_derives_the_ci_range_and_fails_dropped_tests() {
             "lint-source: workflow-patches: ok",
             "lint-source: terminal-custody: ok",
             "lint-source: neutral-debt: ok",
+            "lint-source: executor-census --check: ok",
             "lint-source: copyout-debt: ok",
             "lint-source: guest-copy-debt: ok",
             "lint-source: test-lanes check: ok",
@@ -556,7 +558,7 @@ fn lint_source_without_a_derivable_base_fails_closed_unless_opted_out() {
     assert!(stderr.contains(skipped), "stderr: {stderr}");
     assert_eq!(
         lint_verdicts(&stdout).len(),
-        10,
+        11,
         "every check ran: {stdout}"
     );
     assert!(!stderr.contains("no change-range base"), "stderr: {stderr}");
@@ -658,6 +660,7 @@ fn lint_source_keeps_a_set_base_and_derives_only_the_unset_one() {
             "lint-source: workflow-patches: ok",
             "lint-source: terminal-custody: ok",
             "lint-source: neutral-debt: ok",
+            "lint-source: executor-census --check: ok",
             "lint-source: copyout-debt: ok",
             "lint-source: guest-copy-debt: ok",
             "lint-source: test-lanes check: ok",

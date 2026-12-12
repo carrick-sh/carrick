@@ -523,8 +523,9 @@ pub struct SoftCpuContext {
     avx_leaves: HashMap<Vec<u8>, crate::avx::Leaf>,
     host_fxsave: FxsaveArea,
     helper_resume: u64,
-    /// Instructions the complex-step helper ran for this CPU.
-    complex_steps: u64,
+    /// Instructions the complex-step helper ran for this CPU, by class
+    /// (#3935).
+    complex_census: crate::slow_path::ComplexStepCensus,
     virt_rsp_spill: u64,
     /// Non-zero when the active translated block may touch host XMM/x87/MXCSR
     /// registers; `0` lets the gateway skip `FXSAVE`/`FXRSTOR`/`MOVDQU` on
@@ -727,7 +728,7 @@ impl SoftCpuContext {
             avx_leaves: HashMap::new(),
             host_fxsave: FxsaveArea::default(),
             helper_resume: 0,
-            complex_steps: 0,
+            complex_census: crate::slow_path::ComplexStepCensus::classes_only(),
             virt_rsp_spill: 0,
             block_uses_simd: 1,
             x87_code_selector: 0,
@@ -1207,8 +1208,25 @@ impl SoftCpuContext {
 
     /// Instructions that left translated code for the complex-step helper.
     #[must_use]
-    pub const fn complex_step_count(&self) -> u64 {
-        self.complex_steps
+    pub fn complex_step_count(&self) -> u64 {
+        self.complex_census.total()
+    }
+
+    /// The complex-step helper's instructions by class (and, once
+    /// [`Self::record_complex_step_sites`] is on, by guest site).
+    #[must_use]
+    pub fn complex_step_census(&self) -> &crate::slow_path::ComplexStepCensus {
+        &self.complex_census
+    }
+
+    /// Also count complex steps by guest site, up to the census's bound. Off
+    /// by default: a site count costs a map lookup per step.
+    pub fn record_complex_step_sites(&mut self) {
+        if !self.complex_census.keeps_sites() {
+            let mut census = crate::slow_path::ComplexStepCensus::with_sites();
+            census.accumulate(&self.complex_census);
+            self.complex_census = census;
+        }
     }
 
     /// The address translated code leaves through (zero without a gateway).
@@ -1750,10 +1768,42 @@ fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
     ctx.pending_exception = Some(exc);
 }
 
+/// Count one complex step in the CPU's slow-path census, under the class of
+/// the active block's instruction `insn_idx` (#3935). An index outside the
+/// block counts as [`crate::slow_path::ComplexStepClass::Other`]; the step
+/// itself then raises `#UD`.
+fn record_complex_step(ctx: &mut SoftCpuContext, insn_idx: u64) {
+    use crate::slow_path::ComplexStepClass;
+    use carrick_softmmu::slow_path::Privilege;
+    let active = if ctx.active_block_insns_ptr.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: bound to a live `&[ActiveInsn]` for the duration of `execute`,
+        // cleared in `Guard::drop`.
+        unsafe {
+            core::slice::from_raw_parts(ctx.active_block_insns_ptr, ctx.active_block_insns_len)
+        }
+    };
+    let (pc, encoding, class) = match active.get(insn_idx as usize) {
+        Some(a) => (
+            a.va,
+            a.insn.mnemonic() as u64,
+            ComplexStepClass::of(&a.insn, a.is_avx, a.fp_leaf.is_some(), a.x87_opcode != 0),
+        ),
+        None => (ctx.rip, 0, ComplexStepClass::Other),
+    };
+    let privilege = if ctx.cpl < 3 {
+        Privilege::Kernel
+    } else {
+        Privilege::User
+    };
+    ctx.complex_census.record(privilege, pc, encoding, class);
+}
+
 /// Execute a complex body instruction (`div`/`idiv`, string ops, `push`/`pop`, etc.).
 #[unsafe(no_mangle)]
 extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64) -> u64 {
-    ctx.complex_steps = ctx.complex_steps.wrapping_add(1);
+    record_complex_step(ctx, insn_idx);
     let active = if ctx.active_block_insns_ptr.is_null() {
         &[][..]
     } else {

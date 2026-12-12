@@ -17,6 +17,7 @@ pub mod machine;
 pub mod mmu;
 pub mod msr;
 pub mod privileged;
+pub mod slow_path;
 
 pub use apic::{
     ApicCluster, ApicNode, BLOCK_TSC_FOLD_BLOCKS, LAPIC_APR_OFFSET, LAPIC_DEFAULT_PHYS_BASE,
@@ -72,3 +73,4 @@ pub use msr::{
     MSR_IA32_MISC_ENABLE, MSR_IA32_PAT, MSR_IA32_SFMASK, MSR_IA32_STAR, MSR_IA32_TSC,
     MSR_IA32_TSC_DEADLINE, MsrCapabilities, MsrError, MsrFile, MsrIndex, MsrWriteEffects,
 };
+pub use slow_path::{ComplexStepCensus, ComplexStepClass};

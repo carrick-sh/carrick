@@ -3483,6 +3483,26 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
 
 impl<X: ExecuteBlock> Drop for SoftAarch64Vcpu<X> {
     fn drop(&mut self) {
+        // The vCPU's slow-path census goes to the file `CARRICK_SOFT_CENSUS`
+        // names (#3935), as a dropped soft x86 vCPU's does.
+        if let Some(code) = &self.code {
+            let work = self.work;
+            let records = carrick_softmmu::slow_path::CensusRecords {
+                isa: "a64",
+                vcpu: self.seat_lease.as_ref().map_or(0, |(slot, _)| *slot as u64),
+                census: code.memory_exit_census(),
+                work: &[
+                    ("retired_instructions", work.retired_instructions),
+                    ("blocks", work.executed_blocks),
+                    ("dispatches", work.dispatches),
+                    ("memory_exits", work.memory_exits),
+                    ("decoded_blocks", work.decoded_blocks),
+                ],
+                describe: None,
+            };
+            // A census the host cannot write is lost, never a guest error.
+            let _ = carrick_softmmu::slow_path::append_census_records(&records);
+        }
         if let Some((slot, seat_slots)) = self.seat_lease.take() {
             self.stage2.arbiter.unseat(&self.seat);
             let mut slots = seat_slots.lock().unwrap_or_else(|p| p.into_inner());
