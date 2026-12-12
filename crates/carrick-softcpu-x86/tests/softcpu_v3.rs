@@ -1585,3 +1585,123 @@ fn a_cached_vex_block_steps_without_the_host_allocator() {
         "{STEPS} cached VEX steps allocated {vex} times, an integer block {integer}"
     );
 }
+
+/// A VEX step publishes every vector register the instruction writes and
+/// no other (#3920: the step writes back only the registers its block
+/// preparation classified as written). Each case seeds all sixteen YMM
+/// registers with distinct high-bit values, then checks the destination's
+/// full 256 bits (a VEX.128 write zeroes 255:128), an implicit destination
+/// (`VPCMPESTRM` writes XMM0), and that every other register kept its value.
+#[test]
+fn a_vex_step_publishes_exactly_the_registers_it_writes() {
+    fn seed(i: usize) -> (u128, [u8; 16]) {
+        let lo = 0x8000_0000_0000_0000_0000_0000_0000_0000u128 | ((i as u128 + 1) * 0x0101_0101);
+        let mut hi = [0u8; 16];
+        hi.iter_mut().for_each(|b| *b = 0xa0 | i as u8);
+        (lo, hi)
+    }
+    let cases: [(Instruction, &[usize]); 4] = [
+        (
+            Instruction::with3(
+                Code::VEX_Vpaddd_ymm_ymm_ymmm256,
+                Register::YMM9,
+                Register::YMM1,
+                Register::YMM2,
+            )
+            .unwrap(),
+            &[9],
+        ),
+        (
+            Instruction::with3(
+                Code::VEX_Vpxor_xmm_xmm_xmmm128,
+                Register::XMM14,
+                Register::XMM3,
+                Register::XMM4,
+            )
+            .unwrap(),
+            &[14],
+        ),
+        (
+            Instruction::with3(
+                Code::VEX_Vpcmpestrm_xmm_xmmm128_imm8,
+                Register::XMM5,
+                Register::XMM6,
+                0x08,
+            )
+            .unwrap(),
+            &[0],
+        ),
+        (
+            Instruction::with(Code::VEX_Vzeroupper),
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        ),
+    ];
+    for (insn, written) in cases {
+        let (mut cpu, mut mem) = fixture();
+        cpu.context_mut().gpr[reg::RAX] = 16;
+        cpu.context_mut().gpr[reg::RDX] = 16;
+        for i in 0..16 {
+            let (lo, hi) = seed(i);
+            cpu.context_mut().write_xmm(i, lo);
+            cpu.context_mut().ymm_hi128[i * 16..i * 16 + 16].copy_from_slice(&hi);
+        }
+        run(&mut cpu, &mut mem, insn);
+        let ctx = cpu.context();
+        for i in 0..16 {
+            let (lo, hi) = seed(i);
+            let now = (ctx.read_xmm(i), &ctx.ymm_hi128[i * 16..i * 16 + 16]);
+            if written.contains(&i) {
+                assert_ne!(
+                    now,
+                    (lo, &hi[..]),
+                    "{:?}: register {i} was never published",
+                    insn.code()
+                );
+            } else {
+                assert_eq!(
+                    now,
+                    (lo, &hi[..]),
+                    "{:?}: register {i} changed",
+                    insn.code()
+                );
+            }
+        }
+        match insn.code() {
+            Code::VEX_Vpaddd_ymm_ymm_ymmm256 => {
+                // Lane-wise dword adds of the seeds, upper half included.
+                let (l1, h1) = seed(1);
+                let (l2, h2) = seed(2);
+                let mut expect = [0u8; 32];
+                let mut a = [0u8; 32];
+                let mut b = [0u8; 32];
+                a[..16].copy_from_slice(&l1.to_le_bytes());
+                a[16..].copy_from_slice(&h1);
+                b[..16].copy_from_slice(&l2.to_le_bytes());
+                b[16..].copy_from_slice(&h2);
+                for lane in 0..8 {
+                    let x = u32::from_le_bytes(a[lane * 4..lane * 4 + 4].try_into().unwrap());
+                    let y = u32::from_le_bytes(b[lane * 4..lane * 4 + 4].try_into().unwrap());
+                    expect[lane * 4..lane * 4 + 4]
+                        .copy_from_slice(&x.wrapping_add(y).to_le_bytes());
+                }
+                assert_eq!(ctx.read_xmm(9).to_le_bytes(), expect[..16]);
+                assert_eq!(ctx.ymm_hi128[9 * 16..10 * 16], expect[16..]);
+            }
+            Code::VEX_Vpxor_xmm_xmm_xmmm128 => {
+                assert_eq!(ctx.read_xmm(14), seed(3).0 ^ seed(4).0);
+                assert_eq!(
+                    ctx.ymm_hi128[14 * 16..15 * 16],
+                    [0; 16],
+                    "VEX.128 zeroes 255:128"
+                );
+            }
+            Code::VEX_Vzeroupper => {
+                for i in 0..16 {
+                    assert_eq!(ctx.read_xmm(i), seed(i).0);
+                    assert_eq!(ctx.ymm_hi128[i * 16..i * 16 + 16], [0; 16]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
