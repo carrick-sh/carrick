@@ -12226,6 +12226,13 @@ fn loaded_pool_preserves_the_poisoned_admission_error() {
                     panic!("fixture writer exits while holding the lock");
                 });
                 assert!(poison.is_err());
+                let revision = execution.release_revision();
+                assert!(execution.fixture_try_write().is_none());
+                assert_ne!(
+                    execution.release_revision(),
+                    revision,
+                    "the poisoned writer's transient guard release must notify admission waiters",
+                );
             });
         }),
     )
