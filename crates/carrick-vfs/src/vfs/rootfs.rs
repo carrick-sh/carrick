@@ -1322,6 +1322,46 @@ impl RootFsVfs {
         Ok(())
     }
 
+    /// `fsetxattr(2)` on an open writable-layer host descriptor: the
+    /// descriptor form of [`Self::set_xattr`], so a held lower file's
+    /// attribute lands on its verified copy, never on the name (#3963).
+    pub fn fset_xattr(
+        &self,
+        fd: MutableHostFd<'_>,
+        name: &str,
+        value: &[u8],
+        flags: i32,
+    ) -> Result<(), LinuxErrno> {
+        use crate::fs_backend::{is_guest_xattr_namespace, is_internal_carrick_xattr};
+        use crate::vfs::errno::HostSyscallResult as _;
+        if !is_guest_xattr_namespace(name) || is_internal_carrick_xattr(name) {
+            return Err(carrick_abi::LINUX_ENOTSUP);
+        }
+        let cname = std::ffi::CString::new(name).map_err(|_| carrick_abi::LINUX_EINVAL)?;
+        let mut opts: libc::c_int = 0;
+        let xflags = carrick_abi::LinuxXattrFlags::from_bits_truncate(flags);
+        if xflags.contains(carrick_abi::LinuxXattrFlags::CREATE) {
+            opts |= carrick_portable::XATTR_CREATE;
+        }
+        if xflags.contains(carrick_abi::LinuxXattrFlags::REPLACE) {
+            opts |= carrick_portable::XATTR_REPLACE;
+        }
+        // SAFETY: `fd` is a live borrowed descriptor, `cname` is
+        // NUL-terminated and `value` is a live buffer of its length.
+        let rc = unsafe {
+            carrick_portable::fsetxattr(
+                fd.raw(),
+                cname.as_ptr(),
+                value.as_ptr() as *const libc::c_void,
+                value.len() as libc::size_t,
+                opts,
+            )
+        };
+        rc.host_syscall_errno()?;
+        self.invalidate_host_fd(fd.raw());
+        Ok(())
+    }
+
     /// Set file contents and update dentry cache.
     pub fn set_file_contents(&self, path: &str, contents: Vec<u8>) -> Result<(), BackendError> {
         self.with_namespace_batch(&[path], false, |_permit| {

@@ -1385,7 +1385,8 @@ impl SyscallDispatcher {
         let (path, payload) = (&input[..path_len], &input[path_len + 1..]);
         let follow = header.flags & XATTR_NOFOLLOW == 0;
         let fs = self.fs_view();
-        let serve = |path: Result<String, carrick_abi::LinuxErrno>| {
+        let serve = |path: Result<String, carrick_abi::LinuxErrno>,
+                     held: Option<&Arc<crate::kernel::FileDescription>>| {
             let resolved = match path {
                 Ok(path) => path,
                 Err(errno) => return Served::errno(errno),
@@ -1404,6 +1405,7 @@ impl SyscallDispatcher {
                     HostFileOp::SetXattr => {
                         return match fs.set_xattr_bytes(
                             &resolved,
+                            held,
                             name,
                             header.args[0],
                             follow,
@@ -1434,10 +1436,18 @@ impl SyscallDispatcher {
                 fd::Fd(header.fd),
                 Some(unsupported),
                 || Served::errno(unsupported),
-                |description| serve(super::FsView::description_xattr_path(description)),
+                |description| {
+                    serve(
+                        super::FsView::description_xattr_path(description),
+                        Some(description),
+                    )
+                },
             )
         } else if header.flags & !XATTR_NOFOLLOW == 0 {
-            serve(fs.resolve_xattr_path(&carrick_vfs::pathcodec::encode_bytes(path), follow))
+            serve(
+                fs.resolve_xattr_path(&carrick_vfs::pathcodec::encode_bytes(path), follow),
+                None,
+            )
         } else {
             Served::Refused
         }
@@ -4586,6 +4596,8 @@ mod tests {
     const FCHOWN: (u64, u64) = (55, 93);
     const UNLINKAT: (u64, u64) = (35, 263);
     const RENAMEAT: (u64, u64) = (38, 264);
+    const FSETXATTR: (u64, u64) = (7, 190);
+    const FCHMODAT: (u64, u64) = (53, 268);
 
     /// A lower-file fixture for the #3963 held-file witnesses: `files` are
     /// written into the immutable lower with distinct bytes, and their host
@@ -4719,6 +4731,33 @@ mod tests {
             "x86={x86}: fchmod of the held fd changed the replacement's mode"
         );
         assert_eq!(
+            held.call(
+                FSETXATTR,
+                [fd as u64, 0, 0, 2, 0, 0],
+                &[(1, b"user.fdmeta\0"), (2, b"v1")],
+            ),
+            -i64::from(carrick_abi::LINUX_EROFS.get()),
+            "x86={x86}: fsetxattr of a held lower file whose name now names another file"
+        );
+        let mut query = b"/usr/lib/held".to_vec();
+        query.extend_from_slice(b"\0user.fdmeta\0");
+        let (rc, _) = held.fixture.result(
+            Some(&held.authority),
+            record(
+                held.fixture.table,
+                HostFileOp::GetXattr,
+                FDCWD,
+                [0; 4],
+                &query,
+                16,
+            ),
+        );
+        assert_eq!(
+            rc,
+            -i64::from(carrick_abi::LINUX_ENODATA.get()),
+            "x86={x86}: fsetxattr of the held fd set the replacement's attribute"
+        );
+        assert_eq!(
             held.fixture
                 .venue_contents(&held.authority, b"/usr/lib/held"),
             b"\x7fELF-other",
@@ -4740,6 +4779,51 @@ mod tests {
     #[test]
     fn fd_metadata_after_rename_over_never_touches_the_replacement_x86() {
         fd_metadata_after_rename_over_never_touches_the_replacement(true);
+    }
+
+    /// #3963 review P0 6: `fsetxattr(fd)` on a lower description moves the
+    /// description onto the copied-up file, as the other fd setters do: a
+    /// later `chmod(path)` is then visible through `fstat(fd)` (Linux keeps
+    /// one inode across copy-up). Red with the descriptor branch routed by
+    /// path: the description still held the lower fd and reported 0644.
+    fn fsetxattr_moves_a_lower_description_to_the_copy(x86: bool) {
+        let held = HeldLower::new(x86, &["xattr"]);
+        let fd = held.open(b"/usr/lib/xattr");
+        let (_, ino, _) = held.fstat(fd);
+        assert_eq!(
+            held.call(
+                FSETXATTR,
+                [fd as u64, 0, 0, 2, 0, 0],
+                &[(1, b"user.fdmeta\0"), (2, b"v1")],
+            ),
+            0,
+            "x86={x86}: fsetxattr"
+        );
+        assert_eq!(
+            held.call(
+                FCHMODAT,
+                [FDCWD as u64, 0, 0o600, 0, 0, 0],
+                &[(1, b"/usr/lib/xattr\0")],
+            ),
+            0,
+            "x86={x86}: chmod(path)"
+        );
+        assert_eq!(
+            held.fstat(fd),
+            (0, ino, 0o100_600),
+            "x86={x86}: fstat(fd) after fsetxattr(fd) and chmod(path)"
+        );
+        held.assert_lower_unchanged();
+    }
+
+    #[test]
+    fn fsetxattr_moves_a_lower_description_to_the_copy_arm() {
+        fsetxattr_moves_a_lower_description_to_the_copy(false);
+    }
+
+    #[test]
+    fn fsetxattr_moves_a_lower_description_to_the_copy_x86() {
+        fsetxattr_moves_a_lower_description_to_the_copy(true);
     }
 
     /// #3963 review P0 3: a re-targeted description keeps its guest inode
