@@ -4,14 +4,14 @@
 //! zone (the KVM/soft x86 venue), with a sibling thread racing the probe.
 use super::test_support::*;
 use carrick_core::mm::reservation::{
-    ABSENT_SOURCE_LIVE_MAPPING, ABSENT_SOURCE_ROOT, Decision, NoRootWait, ReservationGeometry,
-    ReservationPolicy, ResolvedReservationNodes, RootReleaseVenue, SharedReservations,
-    verify_absent_file_source,
+    ABSENT_SOURCE_LIVE_MAPPING, ABSENT_SOURCE_ROOT, AbsentFileSourceAnswer, Decision, NoRootWait,
+    ReservationGeometry, ReservationPolicy, ResolvedReservationNodes, RootReleaseVenue,
+    SharedReservations, answer_absent_file_source, verify_absent_file_source,
 };
 use carrick_core_abi::{
-    HostBackingIdentity, PortalGrantWindow, PortalOperation, ReservationBackingReceipt,
-    ReservationCompletion, ReservationIncarnation, ReservationMm, ReservationNodeFlags,
-    ReservationProtection, ReservationRange,
+    El1MmHandle, HostBackingIdentity, PortalGrantWindow, PortalOperation, PortalWaitCause,
+    ReservationBackingReceipt, ReservationCompletion, ReservationIncarnation, ReservationMm,
+    ReservationNodeFlags, ReservationProtection, ReservationRange,
 };
 use carrick_sched_core::refusal::{Attempt, InvariantKind, ReleaseCause, Settled};
 use carrick_sched_core::spaces::notification::SpaceReleaseVenue;
@@ -26,6 +26,17 @@ enum Verdict {
     Fatal(InvariantKind),
 }
 const RESERVATIONS: Verdict = Verdict::Contended(ReleaseCause::Space(SpaceWaitCause::Reservations));
+
+/// What a parking carrier (HVF's native service) answers.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Rerun,
+    Wait {
+        cause: PortalWaitCause,
+        revision: u64,
+    },
+    Fatal(InvariantKind),
+}
 
 /// The faulting page lies inside the admitted four-page mapping at `VA`.
 const FAULT: u64 = VA + 0x2000;
@@ -130,6 +141,64 @@ where
         }
     }
 
+    /// The admitted owner handle of this venue's MM, at the incarnation its
+    /// reservation root holds.
+    fn owner(&self) -> El1MmHandle {
+        let nodes = self.nodes();
+        let incarnation = RootReleaseVenue::new(self.table, self.release)
+            .unwrap()
+            .lock_resolved(self.index(), self.mm, &nodes, &NoRootWait)
+            .unwrap()
+            .incarnation();
+        // SAFETY: this fixture admitted `mm` at this root incarnation, under
+        // the carrier the window names.
+        unsafe {
+            El1MmHandle::from_admitted_owner(
+                NonZeroU64::MIN,
+                self.mm,
+                NonZeroU64::new(incarnation.raw()).unwrap(),
+            )
+        }
+    }
+
+    /// The MM's `Reservations` release revision a parked member waits on.
+    fn reservations_revision(&self, owner: El1MmHandle) -> u64 {
+        self.release
+            .zone
+            .space_entry(NonZeroU64::new(self.mm.raw()).unwrap())
+            .unwrap()
+            .notifications(owner.incarnation())
+            .unwrap()
+            .observe(SpaceWaitCause::Reservations)
+            .revision()
+    }
+
+    /// The parking adapter's answer for `owner`, reduced to a comparable one.
+    fn answer(&self, owner: El1MmHandle, window: PortalGrantWindow) -> Answer {
+        // SAFETY: the bootstrap alias, resolver and zone belong to this
+        // retained region, and `owner` names its admitted MM.
+        match unsafe {
+            answer_absent_file_source(
+                self.table,
+                self.release,
+                owner,
+                &self.region.resolver(),
+                self.region.bootstrap(),
+                window,
+            )
+        } {
+            Ok(AbsentFileSourceAnswer::Rerun(_)) => Answer::Rerun,
+            Ok(AbsentFileSourceAnswer::Wait(wait)) => {
+                assert_eq!(wait.handle(), owner, "the wait parks the faulting owner");
+                Answer::Wait {
+                    cause: wait.cause(),
+                    revision: wait.revision(),
+                }
+            }
+            Err(kind) => Answer::Fatal(kind),
+        }
+    }
+
     /// A sibling unmap of the whole mapping, committed under the root.
     fn unmap(root: &mut carrick_core::mm::reservation::Reservations<'_, Policy, Geometry, C>) {
         let Decision::Work(request) = root
@@ -166,6 +235,12 @@ where
             self.verify(window),
             Verdict::Fatal(ABSENT_SOURCE_LIVE_MAPPING)
         );
+        let owner = self.owner();
+        assert_eq!(
+            self.answer(owner, window),
+            Answer::Fatal(ABSENT_SOURCE_LIVE_MAPPING),
+            "the parking adapter fails a live selection too"
+        );
         assert_eq!(
             self.incarnation(),
             Some(selected),
@@ -192,10 +267,29 @@ where
             });
             held_rx.recv().unwrap();
             assert_eq!(self.verify(window), RESERVATIONS);
+            // The parking adapter turns the held root into a wait on the
+            // MM's `Reservations` release, at the revision observed before
+            // its probe: "not now", never an errno or a fatal.
+            let observed = self.reservations_revision(owner);
+            assert_eq!(
+                self.answer(owner, window),
+                Answer::Wait {
+                    cause: PortalWaitCause::Reservations,
+                    revision: observed,
+                }
+            );
             go_tx.send(()).unwrap();
             sibling.join().unwrap();
+            // The holder's release moved the revision the member parked on,
+            // so the ring wakes and reruns it once.
+            assert!(
+                self.reservations_revision(owner) > observed,
+                "the root holder's release must wake the parked member"
+            );
         });
         assert_eq!(self.verify(window), Verdict::Raced);
+        // Busy once, then success: the rerun answers `Rerun`.
+        assert_eq!(self.answer(owner, window), Answer::Rerun);
 
         // 3. A sibling maps a new incarnation over the page: the old
         //    selection still raced.
@@ -225,6 +319,29 @@ where
         let mut foreign = self.window(replacement);
         foreign.operation.mm = ReservationMm::new(0x7fff_0000_0000_0077).unwrap();
         assert_eq!(self.verify(foreign), Verdict::Fatal(ABSENT_SOURCE_ROOT));
+
+        // 5. The parking adapter refuses an owner that is not the window's
+        //    MM, or a stale incarnation of it, and changes nothing.
+        let raced = self.window(selected);
+        assert_eq!(
+            self.answer(owner, foreign),
+            Answer::Fatal(ABSENT_SOURCE_ROOT)
+        );
+        // SAFETY: deliberately stale identity; the adapter must refuse it.
+        let stale = unsafe {
+            El1MmHandle::from_admitted_owner(
+                owner.carrier(),
+                owner.mm(),
+                owner.incarnation().checked_add(1).unwrap(),
+            )
+        };
+        assert_eq!(self.answer(stale, raced), Answer::Fatal(ABSENT_SOURCE_ROOT));
+        assert_eq!(
+            self.incarnation(),
+            Some(replacement),
+            "refusals change no state"
+        );
+        assert_eq!(self.answer(owner, raced), Answer::Rerun);
     }
 }
 

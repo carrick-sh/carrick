@@ -111,3 +111,69 @@ where
     }
     Ok(AbsentFileSourceRaced)
 }
+
+/// What a carrier that parks its ring member answers for a missing host
+/// source: rerun the fault now, or park the member on the MM's release.
+#[derive(::core::fmt::Debug)]
+pub enum AbsentFileSourceAnswer {
+    /// The selection raced a sibling unmap: complete the service with an
+    /// empty reply, and the ring reruns the fault against live descriptors.
+    Rerun(AbsentFileSourceRaced),
+    /// Another holder had the root across the observed revision: park the
+    /// member on this `Reservations` wait, and it reruns once that holder
+    /// settles ("not now", never an errno).
+    Wait(carrick_core_abi::PortalOwnerWait),
+}
+
+/// [`verify_absent_file_source`] under `owner`'s own space notifications: a
+/// held root is contended through the zone's one contention source (the
+/// `Reservations` revision is observed before the single rerun probe) and,
+/// if still held, becomes a [`carrick_core_abi::PortalOwnerWait`] the ring
+/// parks on. Every carrier that answers a stopped native service with a
+/// portal wait (AArch64 HVF today) asks this one adapter.
+///
+/// # Safety
+/// As [`verify_absent_file_source`]; and `release.zone` must be the zone of
+/// the retained carrier region that authenticated `owner`'s carrier, as
+/// [`carrick_core_abi::PortalWaitAuthority::from_retained_zone`] requires.
+pub unsafe fn answer_absent_file_source<P, R, Policy, Geometry, C>(
+    table: &SharedReservations<Policy, Geometry>,
+    release: SpaceReleaseVenue<'_, C>,
+    owner: carrick_core_abi::El1MmHandle,
+    resolver: &R,
+    bootstrap: core::ptr::NonNull<u8>,
+    window: PortalGrantWindow,
+) -> Result<AbsentFileSourceAnswer, InvariantKind>
+where
+    P: PinnedMetadataExtent,
+    R: MetadataExtentResolver<Pin = P>,
+    Policy: ReservationPolicy,
+    Geometry: ReservationGeometry,
+    C: Copy + Send + Sync + zerocopy::FromZeros,
+{
+    use carrick_core_abi::{PortalWaitAuthority, ReleaseTicketPortalExt};
+    use carrick_sched_core::refusal::{ContentionSource, Refusal};
+    if window.operation.mm != owner.mm() {
+        return Err(ABSENT_SOURCE_ROOT);
+    }
+    let source = core::num::NonZeroU64::new(owner.mm().raw())
+        .and_then(|mm| release.zone.space_entry(mm))
+        .ok_or(ABSENT_SOURCE_ROOT)?
+        .notifications(owner.incarnation())
+        .map_err(|_| ABSENT_SOURCE_ROOT)?;
+    // SAFETY: the caller's contract is `verify_absent_file_source`'s.
+    match source.contend(|| unsafe {
+        verify_absent_file_source(table, release, resolver, bootstrap, window)
+    }) {
+        Ok(raced) => Ok(AbsentFileSourceAnswer::Rerun(raced)),
+        Err(Refusal::Contended(ticket)) => {
+            // SAFETY: the caller pairs `release.zone` with `owner`'s carrier.
+            let authority = unsafe { PortalWaitAuthority::from_retained_zone(release.zone, owner) };
+            ticket
+                .into_portal_wait(&authority)
+                .map(AbsentFileSourceAnswer::Wait)
+        }
+        Err(Refusal::Invariant(kind)) => Err(kind),
+        Err(Refusal::Guest(never)) => match never {},
+    }
+}
