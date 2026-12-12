@@ -738,11 +738,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     ForwardAction::Complete(value) => {
                         lane.seat_mut().complete_forward(task, token, value)?
                     }
-                    // CPL0 cannot yet retire only the root's ring thread
-                    // beside a live sibling: the run ends with the thread's
-                    // code, as before #3951 (#3958 owns the retirement).
-                    ForwardAction::RetireThread(status)
-                    | ForwardAction::EndProcess(GuestTerminal::Exited(status)) => {
+                    // The ring retires every CPL0 thread, its leader too
+                    // (#3958): a host thread retirement is a typed, counted
+                    // invariant refusal, never the run's exit.
+                    ForwardAction::RetireThread(_) => {
+                        self.stats.record_authority_refusal(
+                            ForwardAuthorityRefusal::HostThreadRetirement,
+                        )?;
+                        return Err(TrapError::Hypervisor(
+                            ForwardAuthorityRefusal::HostThreadRetirement.to_string(),
+                        ));
+                    }
+                    ForwardAction::EndProcess(GuestTerminal::Exited(status)) => {
                         lane.publish_exit(InitialProcessExit::Exited {
                             code: status.code(),
                             exits: exited,

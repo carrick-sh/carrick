@@ -284,7 +284,24 @@ pub enum ExitReservationWait {
     ProbeOnce,
 }
 
+/// Who retires a non-last thread-group leader's raw `exit` (#3958). The
+/// leader holds no pool entry and is its slot's home record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaderExitVenue {
+    /// The ring owns the process's membership (the x86 CPL0 run root and
+    /// every ring-born process): the shared lifecycle owner retires the
+    /// leader in ring as a zombie that keeps the group's identity.
+    Ring,
+    /// A host thread executes the leader and owes the host Kernel its
+    /// retirement (the ARM run root until seam #3972).
+    Host,
+}
+
 pub trait ProcessNative<'ipc, C: carrick_core_abi::EntryContext = carrick_sched_core::ThreadCtx> {
+    /// Who retires this process's non-last leader's raw `exit`.
+    fn leader_exit_venue(&self) -> LeaderExitVenue {
+        LeaderExitVenue::Host
+    }
     fn monotonic_counter(&mut self) -> Option<(CounterTick, CounterFrequency)> {
         None
     }
@@ -699,6 +716,10 @@ impl From<carrick_sched_core::Requeue> for BornEnqueue {
 /// ISA hooks acquire retained metadata and move real native context. They do
 /// not route, validate clone flags, lower errno or publish entry completion.
 pub trait LifecycleNative<'a>: UserCopy {
+    /// Who retires this caller's process's non-last leader's raw `exit`.
+    fn leader_exit_venue(&mut self) -> LeaderExitVenue {
+        LeaderExitVenue::Host
+    }
     fn monotonic_counter(&mut self) -> Option<(CounterTick, CounterFrequency)> {
         None
     }
@@ -1836,19 +1857,28 @@ fn serve_exit<'a>(
     // The leader holds no pool entry. At the live floor, recheck terminal
     // ownership through the reservation wait path. A peer may have committed
     // its reservation since the entry check without changing the live count.
-    let entry = slot.entry().ok_or_else(|| {
-        native.record_decline(LifecycleDecline::ExitNoEntry);
-        if carrick_core::terminal::raw_exit_at_floor(page) {
-            ServeExitDecline::Floor
-        } else {
-            ServeExitDecline::Other
+    // A leader whose membership the ring owns has no entry either, but the
+    // ring is its only retirement owner (#3958): it leaves as a zombie that
+    // keeps the group's identity, below.
+    let entry = match slot.entry() {
+        Some(entry) => Some(entry),
+        None if native.leader_exit_venue() == LeaderExitVenue::Ring => None,
+        None => {
+            native.record_decline(LifecycleDecline::ExitNoEntry);
+            return Err(if carrick_core::terminal::raw_exit_at_floor(page) {
+                ServeExitDecline::Floor
+            } else {
+                ServeExitDecline::Other
+            });
         }
-    })?;
-    if !matches!(
-        page.state(entry.index()),
-        Some((generation, EntryState::Born | EntryState::Published))
-            if generation == entry.generation()
-    ) {
+    };
+    if let Some(entry) = entry
+        && !matches!(
+            page.state(entry.index()),
+            Some((generation, EntryState::Born | EntryState::Published))
+                if generation == entry.generation()
+        )
+    {
         return decline!(LifecycleDecline::ExitEntryState);
     }
     // A registered robust list is no reason to leave the ring: no lane walks
@@ -1866,11 +1896,17 @@ fn serve_exit<'a>(
     if mm == 0 {
         return decline!(LifecycleDecline::ExitNoMm);
     }
-    if record.home {
+    // The ring-owned leader is its slot's home record: its release vacates
+    // that home through the seat kernel's named interim transition.
+    let leader = entry
+        .is_none()
+        .then(|| carrick_sched_core::seat::RingLeaderHome::retire(record.home));
+    if record.home && leader.is_none() {
         return decline!(LifecycleDecline::ExitHome);
     }
-    // An adopted job's terminal completion stays with its retained runtime owner.
-    if !record.unadopted && native.process_exit_binding() != Some(binding) {
+    // An adopted job's terminal completion stays with its retained runtime
+    // owner. A ring-owned leader's owner is the ring itself.
+    if leader.is_none() && !record.unadopted && native.process_exit_binding() != Some(binding) {
         return decline!(LifecycleDecline::ExitHostAdopted);
     }
     if !record.on_cpu {
@@ -1890,7 +1926,7 @@ fn serve_exit<'a>(
     }
     let identity = carrick_core::terminal::ThreadTerminalIdentity::from_exit(
         binding,
-        Some(entry),
+        entry,
         carrick_sched_core::process::TerminationStatus::exited(native.arguments()[0] as u32),
     )
     .ok_or(ServeExitDecline::Other)?;
@@ -1910,9 +1946,12 @@ fn serve_exit<'a>(
     })?;
     // The member claim precedes ABI admission, so a host retirement which
     // already owns the live unit never encounters a new Exiting state.
-    let mut admission = match page.begin_exit(entry) {
-        Ok(admission) => admission,
-        Err(_) => {
+    // Only a pool entry has an ABI exit admission; the leader's departure
+    // is recorded on its own control slot by the membership commit.
+    let mut admission = match entry.map(|entry| page.begin_exit(entry)) {
+        Some(Ok(admission)) => Some(admission),
+        None => None,
+        Some(Err(_)) => {
             if let Some(notification) = membership.rollback_with_wake() {
                 native.exit_reservation_released(notification);
             }
@@ -1969,7 +2008,7 @@ fn serve_exit<'a>(
         // exact-address CAS preserves a newer set_tid_address if one won.
         slot.mark_child_tid_cleared_in_zone(clear_child_tid);
     }
-    let Some(retirement) = custody.zone_retirement(slot, &mut membership, Some(&mut admission))
+    let Some(retirement) = custody.zone_retirement(slot, &mut membership, admission.as_mut())
     else {
         drop(admission);
         if let Some(notification) = membership.rollback_with_wake() {
@@ -1990,7 +2029,9 @@ fn serve_exit<'a>(
         }
         return Err(ServeExitDecline::Other);
     }
-    if admission.commit_with_member(slot).is_err() {
+    if let Some(admission) = admission
+        && admission.commit_with_member(slot).is_err()
+    {
         // Unreachable (checked above; only this thread leaves Born or
         // Published that way): the host must look at this process.
         native.fail_lifecycle(NativeRunFailureReason::NativeQuarantined);
@@ -2000,7 +2041,7 @@ fn serve_exit<'a>(
         native.exit_reservation_released(notification);
     }
     native.thread_exited(custody.into_verdict(page));
-    let (progress, result) = if record.unadopted {
+    let (progress, result) = if record.unadopted || leader.is_some() {
         native.run_next(SyscallResult::new(crate::sched::ETIMEDOUT_RESULT as i64))
     } else {
         // The retained runtime consumes this exact terminal handoff; another

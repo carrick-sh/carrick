@@ -358,3 +358,14 @@ mod loom_models {
         });
     }
 }
+
+/// #3958 interim (deleted at L4): a ring-owned leader that is its slot's
+/// home record vacates the home with its release; one that ran away from
+/// its home slot vacates nothing.
+#[test]
+fn ring_leader_home_retirement_vacates_only_a_home_record() {
+    assert_eq!(RingLeaderHome::retire(true), RingLeaderHome::Vacate);
+    assert!(RingLeaderHome::retire(true).vacates_home());
+    assert_eq!(RingLeaderHome::retire(false), RingLeaderHome::Away);
+    assert!(!RingLeaderHome::retire(false).vacates_home());
+}
