@@ -1921,6 +1921,20 @@ impl SoftA64ExitService {
                 // seat keeps its live CPU state; EL1 delivers the kill at
                 // the next entry and decides the terminal status.
                 OwnerWaitCancellation::NativeFatal => {
+                    // The origin is immutable: a trap-origin cancel consumes
+                    // exactly the forward its frame names, as HVF refuses a
+                    // changed completion origin.
+                    lane.seat().holding(task, "a native owner cancel")?;
+                    if origin == NativeOwnerWaitOrigin::HostTrap {
+                        frame
+                            .ok_or_else(|| {
+                                TrapError::Hypervisor(
+                                    "soft A64 HostTrap native owner cancel lost its forward frame"
+                                        .into(),
+                                )
+                            })?
+                            .check_pending(lane.seat())?;
+                    }
                     let host_signal = {
                         let dispatcher = self.host.dispatcher.lock().map_err(|_| {
                             TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
