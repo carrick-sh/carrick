@@ -493,11 +493,11 @@ fn base_comparison_reports_net_moves_and_deletions_and_raw_loc_is_not_ratcheted(
          mod file_level_test;\n",
     );
     // 2. Delete the x86_cpl0 IsaExitService impl and DispatchOutcome match,
-    //    AND grow raw production lines in cpl0.rs by adding 14 comment lines
+    //    AND grow raw production lines in cpl0.rs by adding 15 comment lines
     //    (proves raw LOC growth is trend-only and NEVER fails --check).
     f.write(
         "crates/carrick-runtime/src/cpl0.rs",
-        "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\n// 7\n// 8\n// 9\n// 10\n// 11\n// 12\n// 13\n// 14\n\
+        "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\n// 7\n// 8\n// 9\n// 10\n// 11\n// 12\n// 13\n// 14\n// 15\n\
          pub struct Cpl0Svc;\n\
          pub fn no_longer_matches() -> bool { false }\n",
     );
@@ -544,11 +544,11 @@ fn base_comparison_reports_net_moves_and_deletions_and_raw_loc_is_not_ratcheted(
     assert_eq!(delta.deleted_files_lines, 3);
     assert_eq!(delta.added_files_count, 0);
     assert_eq!(delta.added_files_lines, 0);
-    // CPL0 grows by six lines, HVF loses the three-line file and its two
+    // CPL0 grows by seven lines, HVF loses the three-line file and its two
     // module declarations, and runtime adds the module declaration for the
     // moved line. The one moved line changes backend without changing total.
-    assert_eq!(delta.total_production_lines_delta, 2);
-    assert_eq!(delta.backend_specific_lines_delta, 0);
+    assert_eq!(delta.total_production_lines_delta, 3);
+    assert_eq!(delta.backend_specific_lines_delta, 1);
     assert_eq!(delta.shared_lines_delta, 2);
     assert_eq!(
         delta
@@ -568,7 +568,7 @@ fn base_comparison_reports_net_moves_and_deletions_and_raw_loc_is_not_ratcheted(
         delta.structural_deltas.get("service_loop_entry").copied(),
         Some(-2)
     );
-    assert_eq!(delta.backend_deltas.get("x86_cpl0").copied(), Some(6));
+    assert_eq!(delta.backend_deltas.get("x86_cpl0").copied(), Some(7));
 }
 
 fn edit_policy(f: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
@@ -605,6 +605,18 @@ fn live_named_service_loop_cannot_be_traded_for_another_loop() {
     f.commit("hide a live policy entry to add a loop");
     let subject = "crates/carrick-runtime/src/hvf_loop.rs::run_legacy_wrapper";
     expect_policy_retreat(&f, &base, "named_service_loop_entry", subject);
+
+    // Changing the rule's backend also loses the original backend's count.
+    // The policy-retreat diagnostic must be present even if the new backend
+    // is already rejected by its own count ceiling.
+    let dropped_entry_policy = fs::read_to_string(f.root().join(POLICY_REL)).unwrap();
+    edit_policy(&f, |policy| {
+        policy["named_service_loop_entries"] = serde_json::json!([{
+            "path": path, "symbol": "run_legacy_wrapper", "backend": "shared"
+        }]);
+    });
+    expect_policy_retreat(&f, &base, "named_service_loop_entry", subject);
+    f.write(POLICY_REL, &dropped_entry_policy);
 
     // Keep the new loop but remove the old one from the code. The resulting
     // count is a real one-for-one replacement.
@@ -685,6 +697,23 @@ fn live_tracked_root_cannot_be_dropped_with_its_entries() {
     });
     f.commit("hide a backend by dropping its root and entries");
     expect_policy_retreat(&f, &base, "tracked_root", root);
+
+    // Excluding the crate entirely must still leave its removed entries
+    // visible to the liveness check, even though its normal scan is skipped.
+    let dropped_root_policy = fs::read_to_string(f.root().join(POLICY_REL)).unwrap();
+    edit_policy(&f, |policy| {
+        policy["non_executor_crates"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("carrick-vmm-bhyve"));
+    });
+    for subject in [
+        "crates/carrick-vmm-bhyve/src/lib.rs::run_elf_bhyve",
+        "crates/carrick-vmm-bhyve/src/main.rs::main[x86_64]",
+    ] {
+        expect_policy_retreat(&f, &base, "named_carrier_bypass_entry", subject);
+    }
+    f.write(POLICY_REL, &dropped_root_policy);
 
     let admission = |family: &str, subject: &str| {
         serde_json::json!({
