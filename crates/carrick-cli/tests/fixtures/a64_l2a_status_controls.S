@@ -124,34 +124,22 @@ sole_member:
 
 .global idle_root
 idle_root:
-    sub sp, sp, #16
-    mov x0, sp
-    mov x1, #0
-    mov x8, #59            // pipe2
-    svc #0
-    cbnz x0, pipe_failed
-    mmap_page
-    cmn x0, #4095
-    b.cs mmap_failed
-    mov x19, x0
-
-    // With no other member and no pipe writer runnable, ITIMER_REAL is
-    // the only wake source. The seat must settle the root's terminal
-    // after the timer's native SIGALRM default action.
-    marker idle
-    mov x0, #0             // ITIMER_REAL
-    adrp x1, alarm_value
-    add x1, x1, :lo12:alarm_value
-    mov x2, #0
-    mov x8, #103           // setitimer
-    svc #0
-    cbnz x0, timer_failed
-    ldr w0, [sp]
-    mov x1, x19
+    spawn_thread
+    cbz x0, idle_owner
+    tbnz x0, #63, clone_failed
+    // Root parks with no wake source of its own. The sibling makes no host
+    // crossings before exit_group, so it can retire from the native lane.
+    adrp x0, root_tid
+    add x0, x0, :lo12:root_tid
+    mov x1, #0             // FUTEX_WAIT
     mov x2, #1
-    mov x8, #63            // blocking read
+    mov x3, #0
+    mov x8, #98
     svc #0
-    mov w0, #94
+    mov w0, #97            // only process termination should end the wait
+    b group_exit
+idle_owner:
+    mov w0, #61
     b group_exit
 
 pipe_failed:
@@ -166,8 +154,6 @@ clone_failed:
 tid_failed:
     mov w0, #96
     b group_exit
-timer_failed:
-    mov w0, #97
 group_exit:
     mov x8, #94           // exit_group
     svc #0
@@ -176,9 +162,6 @@ group_exit:
 .section .rodata
 terminator: .ascii "T"
 last: .ascii "L"
-idle: .ascii "I"
-.balign 8
-alarm_value: .quad 0, 0, 0, 100000
 
 .data
 .balign 4

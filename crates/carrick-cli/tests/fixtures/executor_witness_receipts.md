@@ -14,11 +14,12 @@ group. The explicit test launcher invokes the same libtest binary with
 `soft_run_l2a_ --ignored --nocapture --test-threads=1`. On an ARM64 host
 the four fixture ELFs also run directly as native oracles.
 
-For the idle case count a receipt in `idle_root_exit_receipts` when
-`service_idle_stop` accepts its actual `NativeRootExit` through
-`IdleRootExit::settle`. An idle entry or a loaded terminal publication
-cannot increment this field. The idle fixture requires both the Linux
-terminal outcome and one receipt.
+For the idle case use the L2a run record's `terminal_owner` value
+`idle_root_exit`. It must be derived from the receipt after
+`service_idle_stop` has accepted its actual `NativeRootExit` through
+`IdleRootExit::settle`. The idle fixture parks the leader on a futex and
+requires both the Linux result of the sibling's `exit_group(61)` and
+the idle receipt.
 
 ## #3989 (L2b)
 
