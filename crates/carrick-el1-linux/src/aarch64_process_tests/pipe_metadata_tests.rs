@@ -3,9 +3,25 @@ use carrick_abi::*;
 use carrick_personality_linux::crossing::nr;
 use carrick_test_support::GuestUserBuffer;
 
+/// The ring pin site a [`Case::PinRaced`] races.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PinRacedSite {
+    /// `fcntl(F_GETPIPE_SZ)`: `serve_pipe_metadata`.
+    Metadata,
+    /// `dup`: `duplicate_owned_ipc`.
+    Dup,
+    /// `epoll_ctl`'s epoll fd: `serve_ring_epoll_ctl`.
+    EpollFd,
+    /// `epoll_ctl`'s member fd: `serve_ring_epoll_ctl`.
+    EpollMember,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Case {
     Contended,
+    /// The fd is closed and its description record reused between a ring
+    /// pin's slot read and its retain (#3931), at the named pin site.
+    PinRaced(PinRacedSite),
     Stat,
     EmptyPath,
     Flags,
@@ -606,7 +622,9 @@ pub(super) fn exercise(case: Case, mut call: impl FnMut(u64, [u64; 4]) -> i64) {
     let (read, write) = (fds[0], fds[1]);
     let data = GuestUserBuffer::from_bytes(b"hi\n");
     match case {
-        Case::Contended => unreachable!("fixture owns the contention schedule"),
+        Case::Contended | Case::PinRaced(_) => {
+            unreachable!("fixture owns the contention schedule")
+        }
         Case::Stat | Case::EmptyPath => {
             let empty = GuestUserBuffer::from_bytes(b"\0");
             let mut stat = |fd| {
@@ -828,4 +846,46 @@ fn serial_host_pipe_metadata_busy_once_then_success() {
         false,
         Some(Case::Contended),
     );
+}
+
+/// #3931: a ring call whose pin lands on a description record that a
+/// concurrent close freed and a reopen reused (`PinRaced`) is not answered
+/// EIO: the raced pin is released and the slot probed once more, so the call
+/// is served on the fd as it is now, and no hold leaks. Busy once, then
+/// success, at every ring pin site, from a native child and from the root.
+fn pin_raced(root: bool, site: PinRacedSite) {
+    super::native_descriptor_metadata_witness(
+        None,
+        root,
+        false,
+        false,
+        false,
+        false,
+        false,
+        Some(Case::PinRaced(site)),
+    );
+}
+
+#[test]
+fn serial_host_pipe_metadata_pin_raced_reruns_then_success() {
+    pin_raced(false, PinRacedSite::Metadata);
+    pin_raced(true, PinRacedSite::Metadata);
+}
+
+#[test]
+fn serial_host_dup_pin_raced_reruns_then_success() {
+    pin_raced(false, PinRacedSite::Dup);
+    pin_raced(true, PinRacedSite::Dup);
+}
+
+#[test]
+fn serial_host_epoll_ctl_epoll_fd_pin_raced_reruns_then_success() {
+    pin_raced(false, PinRacedSite::EpollFd);
+    pin_raced(true, PinRacedSite::EpollFd);
+}
+
+#[test]
+fn serial_host_epoll_ctl_member_pin_raced_reruns_then_success() {
+    pin_raced(false, PinRacedSite::EpollMember);
+    pin_raced(true, PinRacedSite::EpollMember);
 }

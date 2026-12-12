@@ -18692,6 +18692,153 @@ fn native_descriptor_argument_witness(
         assert!(runtime.task_binding(binding.key).is_some());
     }
 
+    if let Some(pipe_metadata_tests::Case::PinRaced(site)) = metadata {
+        use carrick_kernel::el1_zone::HostLockWait;
+        use pipe_metadata_tests::PinRacedSite;
+        // fds 6 and 7 are free in every table here and within the initial
+        // extent; fd 3 is the inherited pipe reader.
+        let raced = fd::Fd(7);
+        let target = if root_constructor {
+            table.id()
+        } else {
+            fd::TableId::from_raw(map.lookup_owned(children[0]).unwrap())
+        };
+        let epoll_site = matches!(site, PinRacedSite::EpollFd);
+        // A fresh description whose only reference the slot will hold.
+        let admit = move |owner: &Arc<HostIpc>| {
+            let backing = if epoll_site {
+                IpcBacking::Epoll {
+                    object: owner.create_epoll().unwrap(),
+                }
+            } else {
+                IpcBacking::Pipe {
+                    object,
+                    end: End::Reader,
+                }
+            };
+            owner
+                .admit_description(fd::Description::new(
+                    backing.encode(),
+                    if epoll_site {
+                        fd::AccessMode::ReadWrite
+                    } else {
+                        fd::AccessMode::ReadOnly
+                    },
+                    fd::StatusFlags::default(),
+                ))
+                .unwrap()
+        };
+        admit(&owner).install(target, raced, false).unwrap();
+        if matches!(site, PinRacedSite::EpollMember) {
+            let epoll = owner
+                .admit_description(fd::Description::new(
+                    IpcBacking::Epoll {
+                        object: owner.create_epoll().unwrap(),
+                    }
+                    .encode(),
+                    fd::AccessMode::ReadWrite,
+                    fd::StatusFlags::default(),
+                ))
+                .unwrap();
+            epoll.install(target, fd::Fd(6), false).unwrap();
+        }
+        let racer = Arc::clone(&owner);
+        let raced_once = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let ran = Arc::clone(&raced_once);
+        // Between the ring pin's slot read and its retain: close the fd (its
+        // record is freed) and reopen it on a new description, which reuses
+        // that record at the next generation.
+        carrick_fd_core::test_hooks::before_pin_retain(move |table, fd| {
+            if table != target || fd != raced {
+                return false;
+            }
+            let closed = racer
+                .region()
+                .fd(HostLockWait)
+                .close(target, raced)
+                .unwrap()
+                .expect("the slot held the only reference");
+            let _ = racer
+                .region()
+                .release_backing(closed.backing, &HostLockWait);
+            admit(&racer).install(target, raced, false).unwrap();
+            ran.store(true, Ordering::Release);
+            true
+        });
+        let event = carrick_test_support::GuestUserBuffer::from_bytes(&[
+            1, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        ]);
+        let sys_epoll_ctl = carrick_personality_linux::crossing::nr::EPOLL_CTL.raw();
+        let (nr, args, expected) = match site {
+            PinRacedSite::Metadata => (
+                sys_fcntl,
+                [raced.0 as u64, carrick_abi::LINUX_F_GETPIPE_SZ, 0, 0],
+                Some(65536),
+            ),
+            PinRacedSite::Dup => (sys_dup, [raced.0 as u64, 0, 0, 0], None),
+            PinRacedSite::EpollFd => (
+                sys_epoll_ctl,
+                [
+                    raced.0 as u64,
+                    carrick_abi::LINUX_EPOLL_CTL_ADD,
+                    3,
+                    event.arg(),
+                ],
+                Some(0),
+            ),
+            PinRacedSite::EpollMember => (
+                sys_epoll_ctl,
+                [
+                    6,
+                    carrick_abi::LINUX_EPOLL_CTL_ADD,
+                    raced.0 as u64,
+                    event.arg(),
+                ],
+                Some(0),
+            ),
+        };
+        let (route, result) = run_in_child_full(0, nr, args);
+        assert!(
+            raced_once.load(Ordering::Acquire),
+            "{site:?}: the ring pin ran through the race window"
+        );
+        assert!(
+            matches!(route, CompletionRoute::Served | CompletionRoute::WithWork),
+            "{site:?}: {route:?}"
+        );
+        match expected {
+            Some(expected) => assert_eq!(result, expected, "{site:?}: served, never EIO"),
+            None => assert!(result >= 0, "{site:?}: served, never EIO: {result}"),
+        }
+        let host = owner.region();
+        let authority = host.fd(HostLockWait);
+        if matches!(site, PinRacedSite::Dup) {
+            // The duplicate names the reopened description.
+            assert!(
+                authority
+                    .close(target, fd::Fd(result as i32))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        if matches!(site, PinRacedSite::EpollMember) {
+            assert_eq!(
+                run_in_child_full(
+                    0,
+                    sys_epoll_ctl,
+                    [6, carrick_abi::LINUX_EPOLL_CTL_DEL, raced.0 as u64, 0],
+                )
+                .1,
+                0
+            );
+        }
+        // No hold leaked: closing the reopened fd releases its description.
+        assert!(
+            authority.close(target, raced).unwrap().is_some(),
+            "{site:?}: the raced pin was released"
+        );
+        return;
+    }
     if matches!(metadata, Some(pipe_metadata_tests::Case::Contended)) {
         let start = crate::dispatch::NATIVE_FD_CONTENTIONS.load(Ordering::Acquire);
         std::thread::scope(|scope| {
