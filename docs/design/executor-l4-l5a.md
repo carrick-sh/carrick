@@ -35,15 +35,22 @@ this document must repeat that.
 | D4 | The #3884 lock is removed by splitting capture (under custody) from service (under a stopped-MM lease), not by catching the panic | `catch_unwind` around the writer. That fences nothing a non-poisoning lock already released (#3884 PR text) | yes |
 | D5 | L5a hands the `ReservedSignal` to the ring's existing signal-delivery owner. It adds no delivery code and keeps today's requeue as the stale-action fallback | deliver from the host side as HVF does (`R/signal.rs:1490`). That would make the carrier lanes a third delivery path | **no**: guest-visible (Q3) |
 | D6 | `StoppedSubject` gains `Child` and `MaintenanceRoot` in place. L1's two-arm enum moves to `carrick-hal::carrier::stop` | a second subject enum for the envelope | yes |
+| D7 | `StopEnvelope::pending` is `Option<I::PendingService>`. Soft A64 keeps `RetainedNativeService`, CPL0 keeps its `Pending*` structs, and both share the `ServiceTicket` core | move `RetainedNativeService` out of `carrick-aarch64` into a neutral crate so that CPL0 uses it too. That move is larger than L4, and the CPL0 structs carry data the ARM one does not (Q9) | yes |
 
 ## 1. Existing-mechanism inventory
 
 Read at L1's head `ababd53e54` (PR #3959, branch
-`work/3951-forward-lowering`), which is `origin/main` `c597b51e8` plus L1.
+`work/3951-forward-lowering`). That head is L1 on top of `main`
+`5cb5df79f`. Since then, `main` has moved to `c597b51e8`, which adds the
+L0 executor census (§1.5) and the soft-CPU census. Among those 26 commits,
+only two touch inventoried files, and only above the rows: one line in
+`carrick-softcpu-aarch64/src/dispatch.rs` (P13) and 28 lines in
+`carrick-vmm-soft/src/backend.rs` (C19, and P13's `:303–326`). Every
+`path:line` below is still read at `ababd53e54`.
 Rows marked **P** are read at #3965's head `66ae00f9e6`, which stacks on L1.
 Paths are under `crates/`; `R` is `carrick-runtime/src/vcpu_loop`. Every
-row was read for this document; three bodies not read in full are marked
-*unverified*.
+row was read for this document. The bodies not read in full are listed in
+§7; the one inside an inventory row is marked *unverified*.
 
 Each row ends in one verdict: **kept** (it is the shared path), **moved**
 (into the named shared type; the original is deleted in the same PR),
@@ -85,7 +92,7 @@ loops are L9a/L9b's (v2 §C).
 | C14 | `CarrierCpu`, `ArmedKick::run`, `VcpuExit` | `carrick-hal/src/carrier.rs:469`, `:400–454`; `carrick-hal/src/hypervisor.rs:42` | all carrier seats | `Aarch64Exit` `carrick-aarch64/src/vmm.rs:125`, `X86Exit` `carrick-x86/src/vmm.rs:144` | **Mechanics** |
 | C15 | ARM exit lowering `run_to_next_syscall` | `carrick-aarch64/src/engine.rs:2567`, `:5198–5282` | HVF, KVM ARM, soft A64 | x86 `carrick-x86/src/engine.rs:1119` | **Mechanics** (already one per ISA) |
 | C16 | HVF stop handler `poll_with_engine`, `route_outcome` | `R/binding.rs:4584`, `:5387–5530`, `:3596`; executor `R/executor/backend.rs:268`, `:1579–1620`, `:2099–2215` | HVF | C10 | **Deleted at L7b**, not here |
-| C17 | Native-service tickets | `carrick-core-abi/src/service.rs:2166` `ServiceTicket`; `carrick-aarch64/src/persistent.rs:434` `RetainedNativeService`, `supply_fault` `:706–724`; CPL0 `carrick-x86-cpl0-host/src/cpl0_native_service.rs:24–57`, `:284`; HVF `carrick-vmm-hvf/src/metadata_grant/native_service.rs:106` | all | three wrappers | `RetainedNativeService` **kept** as `pending`; the CPL0 `Pending*` wrapper is **moved** onto it at L4b; HVF's at L7b |
+| C17 | Native-service tickets | `carrick-core-abi/src/service.rs:2166` `ServiceTicket`; `carrick-aarch64/src/persistent.rs:434` `RetainedNativeService`, `supply_fault` `:706–724`; CPL0 `carrick-x86-cpl0-host/src/cpl0_native_service.rs:24–57`, `:284`; HVF `carrick-vmm-hvf/src/metadata_grant/native_service.rs:106` | all | three wrappers | The shared core is `ServiceTicket` (`carrick-core-abi`), which every leaf can name. `pending` is `I::PendingService`: `RetainedNativeService` for soft A64 (**kept**), the CPL0 `Pending*` structs for CPL0 (**kept**, re-typed as `Cpl0Leaf::PendingService` at L4b), HVF's at L7b. They are not merged at L4: `carrick-hal` cannot name a `carrick-aarch64` type, and `carrick-x86-cpl0-host` does not depend on `carrick-aarch64` (D7, Q9) |
 | C18 | Root fork-seed service | `cpl0_boot.rs:7198` | KVM x86, soft x86 | HVF `metadata_grant.rs:2388` | Kept on CPL0 as a `NeutralOp::ForkStock` arm; HVF twin is L6a/L7b's |
 | C19 | Soft x86 exit mapping, written twice | `carrick-vmm-soft/src/backend.rs:155–192` and `carrier.rs:1071–1094` | soft x86 | each other | **Mechanics**; the duplicate is a `follow-up`, outside L4's fence |
 | C20 | CPL0 forward token `ProductionForwardFrame` | `cpl0_boot.rs:6178–6190`; minted `:7050–7103`; consumed `complete_forward` `:7105–7160` | KVM x86, soft x86 | soft A64 ticket, HVF mailbox frame | **Moved** into `CrossingReceipt<Cpl0Leaf>` (§2.3) |
@@ -122,10 +129,10 @@ legacy `run_elf` engines do not use the executor. They are L9a/L9b's.
 
 | Row | Mechanism | path:line | Backends | L5a verdict |
 |---|---|---|---|---|
-| S1 | `route_resume_effects`: unconditional `Refuse(EINTR)` on a reserved signal | `forward.rs:877–892`; used `:804–811` | CPL0, soft A64 | **Rewritten** (§5.3) |
+| S1 | `route_resume_effects`: unconditional `Refuse(EINTR)` on a reserved signal | `ResumeEffect` `forward.rs:877–881`, `route_resume_effects` `:883–892`; used `:804–811` | CPL0, soft A64 | **Rewritten** (§5.3) |
 | S2 | `restart_interrupted` (applies `RestartDecision` only on `Continue`) | `R/executor/carrier.rs:689–701` | CPL0, soft A64 | Kept; now also applied on the deliver arm |
 | S3 | `ReservedSignal` with exact action, generations, masks; `Drop` requeues unless `consume`d | `carrick-kernel/src/kernel/continuation/readiness.rs:90–130`, `:262`; `requeue_reserved` `kernel/objects/signal.rs:1521` | all | Kept; L5a consumes it instead of dropping it |
-| S4 | Soft A64 zone-resume drops (requeue) | `soft_a64.rs:1594`, `:1636`, `:1656` | soft A64 | Rerouted to the same deliver arm |
+| S4 | Soft A64 zone resume: reservation taken (`soft_a64.rs:1594`), then dropped to requeue on the `Finished` arm (`:1635`), the replaying-custody arm (`:1656`), and at scope end after `resume_ipc_operation(.., reserved.as_ref(), ..)` (`:1689`) | as listed | soft A64 | Rerouted to the same deliver arm |
 | S5 | ARM `zone_wait_return`: `Handback::Signal` → EINTR | `R/executor/carrier/aarch64.rs:31` | soft A64 | Kept: a zone wait's EINTR is the ring's, restart decided by S7 |
 | S6 | CPL0 `complete_forward` publishes the interrupted ordinal on EINTR | `carrick-x86-cpl0-host/src/cpl0_boot.rs:7143–7153`; `carrick-el1-abi/src/lib.rs:1867/1874` | KVM x86, soft x86 | Kept: it is the x86 restart marker the deliver arm writes |
 | S7 | **Ring signal-delivery owner, both ISAs**: `deliver_signal_on_syscall_return`, retained `PendingSignalDelivery`, `restart_forwarded` | `carrick-el1-linux/src/signal_delivery.rs:150–174`, `:273`, `:318–354`; ARM `arm_signal.rs:126`, `:166–190`; x86 `carrick-x86-cpl0/src/linux_personality.rs:513–533`; x86 call sites `carrick-x86-cpl0/src/native_execution.rs:193`, `:307` | ARM EL1 (soft A64, HVF HVPatch ring), x86 CPL0 | **The one owner** L5a routes to |
@@ -159,18 +166,19 @@ lock held (`carrier_loop.rs:690–692`).
 | CPL0 idle raw-port doorbell match | `cpl0_boot.rs:6812–6902` | L4b | `Cpl0Leaf::decode` → `NeutralOp` |
 | CPL0 runtime doorbell service, loaded and idle copies | `R/executor/cpl0.rs:1144–1176`, `:1244–1285` | L4b/L4c | one dispatcher arm |
 | `StoppedTaskExit`, `SoftA64Stop`, `SoftA64IdleStop` | `carrier_cpu.rs:242`; `soft_a64.rs:85`, `:94` | L4b/L4c | `StopEnvelope<I>` |
-| CPL0 `Pending*` native-service wrapper | `cpl0_native_service.rs:24–51` | L4b | `RetainedNativeService` in `pending` |
 | Custody lock across the forward callback (capture and resume) | `cpl0_boot.rs:7058–7103`, `:7173–7192` | L4b | receipt minted under the lock, service under `MmVenue` |
 | `RingLeaderHome`, the `leader` parameters, the home-record fallback | P: `seat.rs:217–240`; `carrick-core/src/entry.rs:476–487`; `terminal.rs:1423`, `:1441`; `carrick-el1-linux/src/lifecycle.rs:1379–1405`; `carrick-personality-linux/src/lifecycle.rs:1931–1933` | L4d | `StoppedSubject::MaintenanceRoot` |
 | The `thread::park` loop in the single-carrier owner wait | `carrier_loop.rs:690–692` | L3a (consumed by L4a) | op machine `Parked` |
-| Unconditional `Refuse(EINTR)` and the drop-to-requeue on resume | `forward.rs:883–892`; `soft_a64.rs:1594`, `:1636`, `:1656` | L5a.1 | `Completion::DeliverSignal` into the ring owner |
+| Unconditional `Refuse(EINTR)` and the drop-to-requeue on resume | `forward.rs:883–892`; `soft_a64.rs:1635`, `:1656`, `:1689` (taken at `:1594`) | L5a.1 | `Completion::DeliverSignal` into the ring owner |
 | `complete_native_signal_return(value, true)` constant | `soft_a64.rs:556` | L5a.1 | the continuation's `RestartDecision` |
 
 **Deliberately not deleted here** (each has a named later owner):
 HVF's `HvpatchPersistentExecutor`, `poll_with_engine`, `route_outcome` and
 the host-side delivery twin `service_signals_threaded` (L7b); soft A64's
 `SoftRootLane` (L9a); the thin `run_elf` loops and `X86EngineCore` (L9b);
-soft x86's doubled exit mapping (C19, a `follow-up` outside both fences).
+soft x86's doubled exit mapping (C19, a `follow-up` outside both fences);
+the CPL0 `Pending*` native-service structs (`cpl0_native_service.rs:24–57`),
+which become `Cpl0Leaf::PendingService` unchanged (D7, Q9).
 
 **Authority and neutral debt.** L4 adds no dependency from a neutral
 crate to `carrick-personality-linux`. `carrick-hal::carrier::stop` names no
@@ -179,6 +187,28 @@ stays in `carrick-runtime`. Each slice runs `just xtask authority-debt
 --source-only` and `just xtask neutral-debt`. Both must be flat or
 falling, and L4c's deletion of the two `IsaExitService` impls should
 lower the runtime's count.
+
+**Executor census (L0, #3950, landed on main after L1's base).** `just
+xtask executor-census --check` runs inside `lint-domains-source` and
+ratchets four structural counts so they can only fall. Three bind this
+work:
+- `isa_exit_service_impl`: L4c takes it to **0**. The
+  `compile_fail` doctest in §4.3 keeps it there.
+- `dispatch_outcome_match`: a `DispatchOutcome` match outside
+  `shared_lowering_files`, which today lists only `forward.rs`. The
+  `service/` dispatcher matches `ExecutionStop`, never `DispatchOutcome`.
+  A role owner that needs the outcome calls `forward.rs`'s lowering, or
+  L4c moves that lowering. It never matches the outcome in a new file.
+- `service_loop_entry`: L4 adds no service-loop entry.
+
+The census fails closed on an unclassified production file under a
+tracked root, and `carrick-runtime/src` is one. So L4c's new `service/**`
+files each need a `file_rules` row in
+`scripts/migrate/executor-census-policy.json`, in the same commit. That
+file is in L4c's fence. `carrick-hal` and `carrick-sched-core` are not
+tracked roots, so `carrier/stop.rs`, `isa.rs` and `seat/op.rs` need no row.
+Each slice records the census table at its merge-base and its head in the
+PR body.
 
 ## 2. The types
 
@@ -211,7 +241,7 @@ pub struct StopEnvelope<I: IsaLeaf> {
     pub subject: StoppedSubject,
     pub zone: ZoneObligation,
     pub execution: ExecutionStop<I>,
-    pub pending: Option<RetainedNativeService>,
+    pub pending: Option<I::PendingService>,
 }
 
 /// Which seat phase produced the stop. Mirrors L1's `SeatPhase`: a
@@ -265,9 +295,18 @@ Rules:
    `IsaLeaf::decode` and carried.
 2. **The parts are independent.** An idle peer can stop with
    `ZoneObligation::Settle` *and* `ExecutionStop::Op(HostFile, ..)`; the
-   flat `IsaExitService` sum today has to pick one (§1.1 rows C3, S2).
-3. **`pending` is the existing ticket.** `RetainedNativeService`
-   (`carrick-aarch64/src/persistent.rs`) is reused, not wrapped.
+   flat `IsaExitService` sum today has to pick one (§1.1 rows C3 and C12).
+3. **`pending` is the existing ticket, typed by the leaf.** Each leaf binds
+   `IsaLeaf::PendingService` to the ticket holder it already has.
+   - Soft A64 binds `RetainedNativeService<P, R>`
+     (`carrick-aarch64/src/persistent.rs:434`).
+   - CPL0 binds its `Pending*` structs (`cpl0_native_service.rs:24–57`).
+
+   Both hold the one shared `carrick_core_abi::service::ServiceTicket`.
+   No wrapper is added. The two are not merged at L4: `carrick-hal`
+   cannot name a `carrick-aarch64` type, because the dependency runs the
+   other way, and the CPL0 structs carry per-operation data (the exec
+   receipt, the manifest, the grant window). See D7 and Q9.
 4. **`HaltBoundary`** is `IdleBoundary` (a legitimate idle `hlt`/`wfi`) or
    `LoadedOffRoot` (a loaded seat whose subject is not `LeaseLeader`).
    Witness L4(c): neither may save the stopped state as the leader's, and
@@ -507,9 +546,9 @@ may touch; a diff outside the fence is a review P0.
 
 | Slice | Fence (may touch only) | Waits on |
 |---|---|---|
-| L4a op machine and park | `carrick-sched-core/src/seat.rs`, `seat/**` (new `seat/op.rs`); `carrick-runtime/src/vcpu_loop/executor/carrier/forward.rs` (`block_forward`, `RetainedForwardSlot`); `carrick-runtime/src/vcpu_loop/owner_wait.rs`; `carrick-kernel/src/dispatch/carrier_loop.rs` first-touch functions (the L3a ticket, as consumer) | L3a, L3c |
+| L4a op machine and park | `carrick-sched-core/src/seat.rs`, `seat/**` (new `seat/op.rs`); `carrick-runtime/src/vcpu_loop/executor/carrier/forward.rs` (`block_forward`, `RetainedForwardSlot`); `carrick-runtime/src/vcpu_loop/owner_wait.rs`; `carrick-kernel/src/dispatch/carrier_loop.rs` first-touch functions (the L3a ticket, as consumer); `carrick-runtime/src/prepare.rs` (`Cpl0PoolTestControl` only) and the `carrier-pool-test-control` stop in `soft_a64.rs`; one new `carrick-vmm-kvm/tests/` file | L3a, L3c |
 | L4b CPL0 leaf and receipts | `carrick-hal/src/carrier/stop.rs` (new), `carrick-hal/src/isa.rs` (new); `executor/cpl0.rs`, `executor/cpl0/**`; `carrick-x86-cpl0-host/src/{carrier_cpu.rs,cpl0_boot.rs}`; `carrick-runtime/tests/{kvm,soft}_topology.rs` (the #3884 rows) | L4a |
-| L4c soft A64 leaf and the one dispatcher | `executor/carrier/soft_a64.rs`; `executor/carrier.rs`; `executor/service/**` (new); `carrick-aarch64/src/persistent.rs` (ticket into `pending`) | L4b |
+| L4c soft A64 leaf and the one dispatcher | `executor/carrier/soft_a64.rs`; `executor/carrier.rs`; `executor/service/**` (new); `carrick-aarch64/src/persistent.rs` (ticket into `pending`); `scripts/migrate/executor-census-policy.json` (rows for `service/**`) | L4b |
 | L4d `MaintenanceRoot` subject | `carrick-sched-core/src/seat.rs`; `carrick-core/src/{entry.rs,terminal.rs}`; `carrick-el1-linux/src/lifecycle.rs`; `carrick-personality-linux/src/lifecycle.rs`; `carrick-core/tests/entry_completion.rs` | L4c and #3965 landed |
 | L5a.0 read-only pass and red rows | `carrick-cli/tests/{x86_kvm_run.rs,a64_soft_run.rs}`, fixtures; no production file | L4d |
 | L5a.1 deliver the reservation | `forward.rs` (`route_resume_effects`, `resume_retained_forward`); `carrick-hal/src/isa.rs` (`Completion::DeliverSignal`); `executor/cpl0.rs`, `carrick-x86-cpl0-host/src/cpl0_boot.rs` (`complete_forward`); `soft_a64.rs` (resume and the three zone-resume drops); `carrick-el1-linux/src/signal_delivery.rs` (accept the reservation as the retained deliverable); `seat/tests.rs` (W6, W7) | L5a.0 |
@@ -526,15 +565,26 @@ types HVF compiles against change.
   ticket both enter `Handoff` through `ReleaseTicket::park_and_rerun`;
   `OwnerWait::settle` (`owner_wait.rs`) becomes the O6/O7 transitions
   (moved, not copied: the function keeps its name and calls `op_step`).
-- **Red first (production entry).** A soft A64 `carrick debug soft-run`
-  row and a KVM x86 `carrick run` row, each with two guest threads: A
-  blocks on a resource B holds; B releases inside the window between A's
-  observe and A's enrolment. The window is opened deterministically by a
-  `carrier-pool-test-control` hook that holds A at the `Handoff` boundary
-  until B's release has been published (a gate, not a sleep). Expected:
-  A completes once. Red status: unknown; the first commit records it. If
-  it is green on main, the row stays as a control and L4a's claim is
-  structural (models W1, W2, W4, W5 plus the table test).
+- **Red first (production entry).** Two rows, each with two guest
+  threads: A blocks on a resource B holds, and B releases inside the
+  window between A's observe and A's enrolment.
+  - KVM x86: a `carrick-vmm-kvm/tests/` row through the production pool
+    entry `assemble_cpl0_root_pool` (`carrick-runtime/src/prepare.rs:904`).
+  - Soft A64: a pool row through `run_soft_a64_root` (`soft_a64.rs:2953`).
+
+  The window is opened by a pause gate on `Cpl0PoolTestControl`
+  (`prepare.rs:795`; today it has `loaded_pre_entry_hook`,
+  `injected_death` and `off_root_kick_probe`) and by its soft A64 twin
+  under the same `carrier-pool-test-control` feature (`soft_a64.rs:2963`).
+  The gate holds A at the `Handoff` boundary until B's release is
+  published, which makes it a gate, not a sleep. It only pauses the
+  production path. It substitutes no edge and fabricates no step
+  (worker rule 14a), so the release, enrolment and wake that run are the
+  production ones. A product build has no gate. Expected: A completes
+  once. Red status: unknown; the first commit records it. If the row is
+  green on main, it stays as a control and L4a's claim becomes structural
+  (models W1, W2, W4 and W5, plus the table test). Hook-free
+  `carrick run` CLI rows stay as controls.
 - **Mutants.** Delete the single re-probe (W1 and the row); drop the
   second fatal sample (W2); load+store instead of CAS in `WakeLatch`
   (W2b); remove the generation compare (W4); each table arm (table test).
@@ -557,6 +607,12 @@ types HVF compiles against change.
     `Arc<Mutex<Cpl0HostCustody>>` shared by every CPU (`:6145`).
     `complete_forward` (`:7105`) takes the receipt by value and adds the
     generation check (§2.3 step 4).
+  - The idle-peer `RootSettled` fatal arm (`cpl0_boot.rs:6834–6836`) is
+    unreachable from valid input (design v2 §A: `exec_owner.rs:899–902`
+    returns `NotHere` for a root settlement on `ExecSettleLane::Peer`).
+    The merged decoder keeps it as a typed invariant (a `Quarantine`, not
+    a host string error), with a negative control: v2 witness L4(a),
+    planned in §4.3.
   - The resumed twin gets the same split: `with_retained_forward`
     (`cpl0_boot.rs:7164–7193`) holds custody from `:7173` across
     `service(&mut venue)` at `:7192`, which is the resumed dispatch and
@@ -609,7 +665,11 @@ types HVF compiles against change.
 - **Red first.** Structural: the dispatcher's routing table (each
   `ExecutionStop` × `EntryVenue` pair to one role owner), plus the
   unchanged production rows on all three hosted lanes, including the
-  #3902 rows (`a64_soft_run.rs:453/:474/:497`) as controls. Design v2's
+  #3901 zone-custody rows as controls:
+  `a64_soft_run.rs::soft_run_two_threads_pipe_wait_resumes_ipc_custody`
+  (`:460`), `::soft_run_two_threads_epoll_pwait_resumes_ipc_custody`
+  (`:481`) and `::soft_run_two_threads_pipe_read_into_untouched_mmap_page`
+  (`:504`). Design v2's
   L4(a) (peer-handback `NotHere` is not fatal) and L4(b) (root custody
   consumes the settlement exactly once and fences entry between seal and
   retarget) are expected-green controls on the production entry.
@@ -646,7 +706,7 @@ types HVF compiles against change.
   - Name, with a `carrick trace` run and real values, which authority
     owns a forwarded task's pending set on CPL0 and on soft A64 at the
     moment of resume (Q4).
-  - Add rows R1–R5 (§5.2) on the production entries:
+  - Add rows R0–R5 (§5.2) on the production entries:
     `carrick-cli/tests/x86_kvm_run.rs` (KVM, and soft x86 with
     `CARRICK_VCPU=soft`) and a new `carrick-cli/tests/a64_soft_run.rs`
     row through `carrick debug soft-run`. There is no ARM CLI row for
@@ -656,8 +716,9 @@ types HVF compiles against change.
   - The existing green `mounted_static_x86_sa_restart_host_signal_resumes_enrolled_read`
     (`x86_kvm_run.rs:9498`) does not hit a reserved signal at resume and
     does not count.
-- **L5a.1 (the fix).** §5.3. Witnesses: every row from L5a.0 that was
-  red turns green; every green row stays green.
+- **L5a.1 (the fix).** §5.3. Witnesses: R0 turns green on KVM x86 and
+  soft A64 on both the `SA_RESTART` and the no-`SA_RESTART` arm; every
+  other row that was red turns green; every green row stays green.
 - **Mutants.** Restore the unconditional `Refuse(EINTR)`; drop the
   reservation without requeue; skip the `action_generation`
   revalidation (R5 red); deliver before writing the restart marker.
@@ -671,9 +732,19 @@ Per the landing check, each code PR names one test per ISA. Planned:
 
 - L4b: `arm=n/a (CPL0 leaf only; the ARM decode is L4c's)`;
   `x86=crates/carrick-runtime/tests/kvm_topology.rs::kvm_service_panic_ends_run`.
-- L4c: `arm=crates/carrick-cli/tests/a64_soft_run.rs::<#3902 row>`;
-  `x86=crates/carrick-cli/tests/x86_kvm_run.rs::<root raw exit row>`.
-- L5a.1: one R-row per ISA, named when L5a.0 adds them.
+- L4a: the two Handoff-gate rows named when L4a's first commit adds them
+  (one in `carrick-vmm-kvm/tests/`, one soft A64 pool test).
+- L4c: `arm=crates/carrick-cli/tests/a64_soft_run.rs::soft_run_two_threads_pipe_wait_resumes_ipc_custody`;
+  `x86=crates/carrick-cli/tests/x86_kvm_run.rs::mounted_static_x86_root_raw_exit_leaves_sibling_running`.
+- L4d: `x86=crates/carrick-cli/tests/x86_kvm_run.rs::mounted_static_x86_root_raw_exit_leaves_sibling_running`.
+  ARM is **not** n/a by assumption: the ARM-scheduler arm of
+  `exit_record` (`carrick-el1-linux/src/lifecycle.rs:923–925` at #3965's
+  head) also calls `exit_record_id`, so it can reach the home-record
+  fallback. L4d's first commit reads whether a soft A64 raw exit with no
+  switched-in record reaches it. If it does, the ARM witness is a soft A64
+  root-raw-exit-beside-a-sibling row added there. If it does not, the line
+  is `arm=n/a` citing that read.
+- L5a.1: the R0 row per ISA (§5.2), named when L5a.0 adds them.
 
 This design PR itself changes no code: `ISA witnesses: arm=n/a (design
 document only, no code path changed); x86=n/a (design document only, no
@@ -706,8 +777,9 @@ code path changed)`.
 
 Callers of `resume_retained_forward`: CPL0 `resume_blocked`
 (`executor/cpl0.rs:1065`, call at `:1080`) and soft A64 `resume_blocked`
-(`carrier/soft_a64.rs:2570`, call at `:2639`). Soft A64's zone resume has
-three more drop-to-requeue sites (`soft_a64.rs:1594`, `:1636`, `:1656`),
+(`carrier/soft_a64.rs:2570`, call at `:2639`). Soft A64's zone resume takes
+the reservation at `soft_a64.rs:1594` and has three more drop-to-requeue
+sites (`:1635`, `:1656`, and the scope end after `:1689`),
 and ARM's `zone_wait_return` maps `Handback::Signal` to EINTR
 (`carrier/aarch64.rs:31`). The current unit test
 `reserved_signal_refuses_guest_call_and_requeues_the_reservation`
@@ -743,8 +815,25 @@ action hold at that moment.
 
 ### 5.2 Where that round trip is guest-visible
 
-Each row is a hypothesis until L5a's first commit records it red on the
-production entry. They are ordered by how likely they are to be red.
+R0 is design v2's L5a witness, and its red is source-proven. R1–R5 are
+hypotheses about where the round trip is also visible in the guest's
+result. Each is recorded red or green on the production entry by L5a.0
+before any fix commit. They are ordered by how likely they are to be red.
+
+**R0 (v2 witness, the receipt).** A retained host-forward `read`, with a
+signal reserved at resume, runs on KVM x86 and soft A64, once with
+`SA_RESTART` and once without. The row asserts the guest-visible result
+(handler ran once; the `read` restarted, or returned `-1 EINTR`). It also
+asserts a **receipt that the reserved continuation signal itself was
+delivered**: the run report counts a reservation consumed by the deliver
+arm (`ReservedSignal::consume` returned `true`, `readiness.rs:262`) and
+zero requeued from resume (`requeue_reserved`, `signal.rs:1521`). The
+counter names are L5a.0's to choose and pin in the contract. Red on main,
+source-proven: `route_resume_effects` drops every reservation
+(`forward.rs:887–888`), so the consumed count is zero and the requeued
+count is one, whatever the guest result shows. The existing green
+enrolled-read `SA_RESTART` row does not reserve a signal at resume, so it
+does not count (v2).
 
 | # | Scenario | Linux result (man pages: `signal(7)` "Interruption of system calls and library functions by signal handlers", `ppoll(2)`, `pselect(2)`) | Risk with the round trip |
 |---|---|---|---|
@@ -794,7 +883,7 @@ both leaves, no new delivery code:
    delivery implementation.
 5. A fatal default action (`SIGKILL`, or default-terminate with no handler)
    is never returned through the forward: it goes to the existing
-   `transfer_native_fatal` (`vcpu_loop/owner_wait.rs:57`) path, and the
+   `transfer_native_fatal` (`vcpu_loop/owner_wait.rs:67`) path, and the
    op machine's O5/O6 (§2.4) decide it.
 
 **Exec-predecessor replay** (moved to L5a by the director's L1 ruling):
@@ -867,16 +956,30 @@ the hard-to-undo ones: ownership, ABI, or guest-visible semantics.
   before adding them. If headroom is under 25%, should the new models go
   to a third shard (`test-loom-c`), or should the bound drop from 3 to 2?
   Dropping it is a weaker model.
+- **Q9 (ownership): one native-service ticket holder.** D7 keeps two
+  ticket holders behind `I::PendingService`: soft A64's
+  `RetainedNativeService` (`carrick-aarch64`) and CPL0's `Pending*` structs
+  (`carrick-x86-cpl0-host`). Both are built on the shared `ServiceTicket`.
+  Merging them means moving `RetainedNativeService` into a neutral crate
+  that both carriers already depend on (`carrick-hal` or
+  `carrick-core-abi`), and giving the CPL0 per-operation data (the exec
+  receipt, the manifest, the grant window) a typed payload slot. Should
+  that be an L4 slice, or a tracked `seam` after L4c?
 
 ## 7. Where each claim comes from
 
 - Read for this document: every `path:line` in §1, at `ababd53e54` or the
   #3965 head `66ae00f9e6`. #3884's rows were read at its head
-  `d6d11320dc`.
-- Not run: nothing in this document has been executed. Every "red" is
-  marked source-proven, or "record at lane start". A slice whose row
-  turns out green on main keeps the row as a control and narrows its
-  claim to the structural one, with deletion mutants only (the v2 rule).
+  `d6d11320dc`. A second pass re-read the rows that §§2–5 build on
+  against the same heads. It corrected the soft A64 drop sites (S4), the
+  `transfer_native_fatal` line, the #3901 control rows and L1's base. It
+  also found that `carrick-hal` cannot name `RetainedNativeService`, which
+  gave D7 and Q9.
+- Not run, apart from `just xtask executor-census` on `main` `c597b51e8`
+  to read the ratchet baseline in §1.5. Every "red" is marked
+  source-proven or "record at lane start". A slice whose row turns out
+  green on main keeps the row as a control and narrows its claim to the
+  structural one, with deletion mutants only (the v2 rule).
 - Not read in full: HVF's legacy `run_threaded_loop` internals, and the
   soft A64 `facade.rs` `run`/`run_seated` bodies. Neither is in L4 or
   L5a's fence.
