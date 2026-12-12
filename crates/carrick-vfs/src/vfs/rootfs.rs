@@ -1094,7 +1094,7 @@ impl RootFsVfs {
 
     /// Copy `path` up from the immutable cached lower before a metadata
     /// change (mode, owner, times, xattrs) lands on it (#3963), through the
-    /// shared #3615 staging ([`Self::copy_up_lower_entry`]). The lower is the
+    /// shared #3615 staging (`copy_up_lower_entry`). The lower is the
     /// shared image-layer cache: a metadata write must never reach it.
     ///
     /// A no-op when the writable layer already holds `path` (or a whiteout
