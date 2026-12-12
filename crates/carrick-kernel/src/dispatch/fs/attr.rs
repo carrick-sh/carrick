@@ -510,8 +510,10 @@ impl<'a> FsView<'a> {
     /// opened descriptor must be the copy-up of the held file (its recorded
     /// origin is the held guest inode, the rule the verified `/proc/self/fd`
     /// reopen uses). A name that now resolves to another file (renamed
-    /// over, unlinked and replaced) refuses with `EROFS` and changes
-    /// nothing. `apply` writes through the verified descriptor, so a rename
+    /// over, unlinked, unlinked and replaced) refuses with `EROFS` and
+    /// changes nothing; the refusal is counted under its
+    /// [`HeldLowerRefusal`](super::state::HeldLowerRefusal) reason and
+    /// reported to the `carrick::copy_up` diagnostics target. `apply` writes through the verified descriptor, so a rename
     /// after the check cannot redirect it. Copy-up and setter errors return
     /// before anything is published. `Ok(None)`: the upper holds no host
     /// files, so the caller applies the change by path instead.
@@ -554,12 +556,16 @@ impl<'a> FsView<'a> {
             .flatten()
             .ok_or(LINUX_EBADF)?;
         // 2. Copy the name up, open the copy and verify it is the held file.
+        //    A name that no longer leads to the held file is a counted,
+        //    named refusal (`HeldLowerRefusal`), never a write elsewhere.
+        use super::state::HeldLowerRefusal;
+        let refuse = |reason| self.fs.held_lower_refusals.refuse(reason, &path);
         self.fs
             .rootfs_vfs
             .copy_up_for_metadata(&path)
             .map_err(|errno| {
                 if errno == LINUX_ENOENT {
-                    LINUX_EROFS
+                    refuse(HeldLowerRefusal::NameGone)
                 } else {
                     errno
                 }
@@ -568,14 +574,14 @@ impl<'a> FsView<'a> {
             .fs
             .rootfs_vfs
             .dentry_fast_open(&path, false)
-            .map_err(|_| LINUX_EROFS)?;
+            .map_err(|_| refuse(HeldLowerRefusal::NameGone))?;
         if source != carrick_guest_mem::PrivateFileSource::Mutable {
-            return Err(LINUX_EROFS);
+            return Err(refuse(HeldLowerRefusal::NotWritable));
         }
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `upper` is a live owned descriptor; `st` a valid out-param.
         if unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&upper), &mut st) } != 0 {
-            return Err(LINUX_EROFS);
+            return Err(refuse(HeldLowerRefusal::NameReplaced));
         }
         let upper_identity = carrick_vfs::InodeIdentity::new(st.st_dev as u64, st.st_ino as u64);
         if self
@@ -584,7 +590,7 @@ impl<'a> FsView<'a> {
             .guest_ino_for_host(upper_identity.dev, upper_identity.ino)
             != Some(held_guest_ino)
         {
-            return Err(LINUX_EROFS);
+            return Err(refuse(HeldLowerRefusal::NameReplaced));
         }
         // 3. Mutate the verified inode through its descriptor.
         // SAFETY: `dentry_fast_open` reported `upper` as a writable-layer
@@ -596,7 +602,7 @@ impl<'a> FsView<'a> {
             )
         };
         let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) = writable else {
-            return Err(LINUX_EROFS);
+            return Err(refuse(HeldLowerRefusal::NotWritable));
         };
         let result = apply(writable)?;
         // 4. Publish onto the description, unless another call already did.
