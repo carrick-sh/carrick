@@ -1921,36 +1921,7 @@ impl SoftA64ExitService {
                 // seat keeps its live CPU state; EL1 delivers the kill at
                 // the next entry and decides the terminal status.
                 OwnerWaitCancellation::NativeFatal => {
-                    // The origin is immutable: a trap-origin cancel consumes
-                    // exactly the forward its frame names, as HVF refuses a
-                    // changed completion origin.
-                    lane.seat().holding(task, "a native owner cancel")?;
-                    if origin == NativeOwnerWaitOrigin::HostTrap {
-                        frame
-                            .ok_or_else(|| {
-                                TrapError::Hypervisor(
-                                    "soft A64 HostTrap native owner cancel lost its forward frame"
-                                        .into(),
-                                )
-                            })?
-                            .check_pending(lane.seat())?;
-                    }
-                    let host_signal = {
-                        let dispatcher = self.host.dispatcher.lock().map_err(|_| {
-                            TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
-                        })?;
-                        Arc::clone(&dispatcher.host_signal)
-                    };
-                    lane.seat_mut().idle_parked = false;
-                    crate::vcpu_loop::owner_wait::transfer_native_fatal(
-                        lane.seat_mut().engine_mut()?,
-                        origin,
-                        &mut self.external_signals,
-                        Some(context),
-                        host_signal.as_ref(),
-                    )
-                    .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-                    Ok(ExecutorExit::Syscall)
+                    self.cancel_native_owner_wait(lane.seat_mut(), task, context, origin, frame)
                 }
                 OwnerWaitCancellation::Carrier => {
                     if origin == NativeOwnerWaitOrigin::HostTrap {
@@ -1962,6 +1933,72 @@ impl SoftA64ExitService {
                 }
             },
         }
+    }
+
+    /// A native signal owner's pending SIGKILL cancelled an IPC owner wait:
+    /// transfer the obligation to native custody through the shared step
+    /// HVF takes (`owner_wait::transfer_native_fatal`), never a thread exit
+    /// with a fabricated status. The seat keeps its live CPU state; EL1
+    /// delivers the kill at the next entry and decides the terminal status.
+    ///
+    /// Every refusal is decided before any state moves, so a refused cancel
+    /// leaves the seat, the engine, the mailbox and the host bridge as they
+    /// were. The origin is immutable in both directions, as HVF's
+    /// `owner_wait_origin` check is: a `HostTrap` cancel consumes exactly the
+    /// forward its frame names, and a `HostEl0` cancel names no forward and
+    /// finds none owed.
+    fn cancel_native_owner_wait(
+        &mut self,
+        seat: &mut SoftA64Seat,
+        task: SoftA64Task,
+        context: &KernelContext,
+        origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
+        frame: Option<SoftA64ForwardFrame>,
+    ) -> Result<ExecutorExit, TrapError> {
+        use carrick_hal::threaded::NativeOwnerWaitOrigin;
+
+        seat.holding(task, "a native owner cancel")?;
+        match (origin, frame) {
+            (NativeOwnerWaitOrigin::HostTrap, Some(frame)) => frame.check_pending(seat)?,
+            (NativeOwnerWaitOrigin::HostTrap, None) => {
+                return Err(TrapError::Hypervisor(
+                    "soft A64 HostTrap native owner cancel lost its forward frame".into(),
+                ));
+            }
+            (NativeOwnerWaitOrigin::HostEl0, Some(frame)) => {
+                return Err(TrapError::Hypervisor(format!(
+                    "soft A64 HostEl0 native owner cancel names forward {}",
+                    frame.number
+                )));
+            }
+            (NativeOwnerWaitOrigin::HostEl0, None) => {
+                if seat.engine()?.pending_resume_pc().is_some() {
+                    return Err(TrapError::Hypervisor(
+                        "soft A64 HostEl0 native owner cancel found a forward still owed".into(),
+                    ));
+                }
+            }
+        }
+        let host_signal = {
+            let dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+            Arc::clone(&dispatcher.host_signal)
+        };
+        crate::vcpu_loop::owner_wait::transfer_native_fatal(
+            seat.engine_mut()?,
+            origin,
+            &mut self.external_signals,
+            Some(context),
+            host_signal.as_ref(),
+        )
+        .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+        // Only a completed transfer leaves the idle park: the engine now
+        // owes the cancel's entry, not an idle wait.
+        seat.idle_parked = false;
+        Ok(ExecutorExit::Syscall)
     }
 
     /// Resume a killable IPC owner-memory zone wait (`PendingIpcOwnerZone`)
