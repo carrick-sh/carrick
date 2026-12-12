@@ -1,0 +1,4 @@
+test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_only_runtime_projection_retains_one_exact_mm_binding"
+reason = "#3368 S3-P1: moved with the task-only engine state into carrick-aarch64"
+replaced_by = "carrick_aarch64::task_only::tests::task_only_runtime_projection_retains_one_exact_mm_binding"
+pr = 3427

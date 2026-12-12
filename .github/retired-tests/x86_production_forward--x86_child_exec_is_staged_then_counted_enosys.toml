@@ -1,0 +1,4 @@
+test = "x86_production_forward::x86_child_exec_is_staged_then_counted_enosys"
+reason = "#2273: x86 fork-child exec now serves the staged payload through the native owner, so the counted-ENOSYS witness became a payload-staging and fault witness."
+replaced_by = "x86_production_forward::x86_child_exec_stages_its_payload_or_faults"
+pr = 2273

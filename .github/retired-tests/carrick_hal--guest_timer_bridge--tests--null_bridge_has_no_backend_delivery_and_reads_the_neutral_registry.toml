@@ -1,0 +1,4 @@
+test = "carrick_hal::guest_timer_bridge::tests::null_bridge_has_no_backend_delivery_and_reads_the_neutral_registry"
+reason = "#3833 (PR #3887): the POSIX timer registry left `GuestTimerBridge` for the carrier kernel's `PosixTimerTable`, so the bridge half of the witness is all that remains under its own name; unknown-id reads are asserted on the table."
+replaced_by = "carrick_hal::guest_timer_bridge::tests::null_bridge_has_no_backend_delivery"
+pr = 3887

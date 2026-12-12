@@ -1,0 +1,4 @@
+test = "boot_probe::soft_cpu_thread_clone_without_a_sibling_executor_is_a_counted_eagain"
+reason = "#3901: soft A64 no longer refuses a thread clone. Its executor pool adopts the born thread, so the counted-EAGAIN witness became a witness that two threads run and join."
+replaced_by = "a64_soft_run::soft_run_two_threads_futex_ping_pong"
+pr = 3902

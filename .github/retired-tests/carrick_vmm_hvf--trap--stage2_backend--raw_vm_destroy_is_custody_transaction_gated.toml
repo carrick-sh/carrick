@@ -1,0 +1,4 @@
+test = "carrick_vmm_hvf::trap::stage2_backend::raw_vm_destroy_is_custody_transaction_gated"
+reason = "#2814 S0: the destroy and replay counts moved with the stage-2 gate to carrick-xtask, over the renamed `inventory_stage2_*` wrappers."
+replaced_by = "stage2_backend_gate::custody_reaches_stage2_only_through_the_inventory_wrappers"
+pr = 2882

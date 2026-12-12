@@ -1,0 +1,3 @@
+test = "carrick_vmm_hvf::staged_cpu::tests::maintenance_a_staged_root_cannot_run_is_owed_once"
+reason = "#1236: the deferred stage-1 maintenance witness for StagedCpu moved unchanged to carrick_aarch64::staged_cpu::tests::maintenance_a_staged_root_cannot_run_is_owed_once, where it runs on the host unit lane."
+pr = 2564

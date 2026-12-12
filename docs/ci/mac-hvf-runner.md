@@ -459,17 +459,18 @@ be skipped. On schedule, `signed-fixtures` and `hvf-kernel` must succeed and the
 every lane must succeed (the closure only if enabled). Any other result, or an
 unknown event, fails. It remains visible after landing and does not gate merging.
 
-### Retiring or renaming gated tests (`.github/retired-tests.toml`)
+### Retiring or renaming gated tests (`.github/retired-tests/`)
 
 When a PR legitimately renames or retires a passing test in an HVF or KVM
-receipt lane, the candidate commit may include a PR-scoped
-`.github/retired-tests.toml` with `[[retired]]` entries naming
-`test = "<bin>::<test>"`, `reason`, `pr`, and optional
+receipt lane, the candidate commit may add one PR-scoped TOML file per retired
+test under `.github/retired-tests/` (for example,
+`.github/retired-tests/<bin>--<test>.toml`, replacing `::` with `--`) with
+top-level fields `test = "<bin>::<test>"`, `reason`, `pr`, and optional
 `replaced_by = "<bin>::<test>"`. The binary and every test-path segment must
 match `[A-Za-z_][A-Za-z0-9_]*`; receipt matches always include the binary.
 Hosted `kvm-gate` and `el1-native-gate` build the comparison xtask from the
 selected receipted ancestor; `ci-receipt gate` fetches `--candidate-sha` from `origin`
-and inspects the candidate tree's `.github/retired-tests.toml` alongside the
+and inspects the candidate tree's `.github/retired-tests/` alongside the
 parent main commit's tree. A declaration drops `missing:` only when the
 retired test did not fail in the applicable receipt lane, is absent from the
 candidate's test sources, still existed in the base's test sources, and (when
@@ -498,8 +499,12 @@ merge base with HEAD). It scans the base and head trees with the same source
 parser and lane metadata, and fails when:
 - a test in a receipt-graded lane (`kvm`, `signed-hvf`, `signed-cli`, `host`,
   `integration`) exists at the base, is absent at the head, and has no head
-  `[[retired]]` entry (the error prints the entry to add), or
-- a `[[retired]]` entry names a test that still exists in head source.
+  entry under `.github/retired-tests/` (the error prints the file path and entry
+  to add), or
+- a declaration under `.github/retired-tests/` names a test that still exists in
+  head source, or
+- `.github/retired-tests/` contains a malformed entry, duplicate `test`, non-`.toml`
+  file, or subdirectory, or the legacy `.github/retired-tests.toml` file is present.
 
 Presence is by `(test binary, module path::fn name)`, so a rename or move to
 another module or binary counts as a removal plus an addition, and tests
@@ -510,9 +515,8 @@ gate (`ci-receipt`), stale entries (already absent in both base and head
 source) remain inert and appear as non-blocking `WARNING` lines: hosted CI
 cannot cheaply determine the newest receipted `main` ancestor across all
 receipt lanes, and an entry may still be needed against an older receipted
-baseline. Prune stale entries in a separate step once all receipted baselines
-have rolled past the retirement, and delete the file when no entries remain.
-Empty declaration files fail the gate.
+baseline. Prune stale entry files in a separate step once all receipted baselines
+have rolled past the retirement. Empty or malformed declaration files fail the gate.
 Selector changes take effect when they reach trusted event.before.
 Comparison changes take effect when that commit supplies the chosen receipt.
 

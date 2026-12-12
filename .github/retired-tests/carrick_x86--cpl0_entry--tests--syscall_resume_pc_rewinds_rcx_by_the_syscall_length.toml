@@ -1,0 +1,4 @@
+test = "carrick_x86::cpl0_entry::tests::syscall_resume_pc_rewinds_rcx_by_the_syscall_length"
+reason = "#2900: NativeFrame now carries its syscall position, so the rewind test also asserts the label and that a second rewind keeps RCX on the SYSCALL; it was renamed for what it proves."
+replaced_by = "carrick_x86::cpl0_entry::tests::syscall_resume_pc_rewinds_rcx_by_the_syscall_length_once"
+pr = 2922

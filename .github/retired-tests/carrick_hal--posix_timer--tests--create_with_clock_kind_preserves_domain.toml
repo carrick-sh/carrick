@@ -1,0 +1,4 @@
+test = "carrick_hal::posix_timer::tests::create_with_clock_kind_preserves_domain"
+reason = "#3833 (PR #3887): merged with the target-tid witness when the free `create_*` functions became `PosixTimerTable` methods."
+replaced_by = "carrick_hal::posix_timer::tests::create_carries_target_tid_and_clock_domain"
+pr = 3887

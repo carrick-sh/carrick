@@ -1,0 +1,4 @@
+test = "carrick_hal::posix_timer::tests::cpu_fallback_does_not_fire_after_timer_delete_returns"
+reason = "#3833 (PR #3887): the per-timer fallback thread became a step driver on the carrier's timer owner; same interleaving, driven through the production arm."
+replaced_by = "carrick_hal::posix_timer::tests::cpu_driver_does_not_fire_after_timer_delete_returns"
+pr = 3887

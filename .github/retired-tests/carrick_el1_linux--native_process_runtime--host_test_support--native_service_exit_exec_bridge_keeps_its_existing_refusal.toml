@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::native_process_runtime::host_test_support::native_service_exit_exec_bridge_keeps_its_existing_refusal"
+reason = "#1051 (#3045 P0-5): a native service exit retains its IPC operation whenever its record retains an adapter operation, by construction from the record rather than the exit's shape, so the `NativeServiceExit::Bridge` classification and its 'a bridge keeps Busy' refusal row are gone; Busy with a retained operation yields through the service checkpoint (native_service_exit_busy_retains_ipc_operation_and_pin)."
+replaced_by = "carrick_el1_linux::native_process_runtime::host_test_support::native_service_exit_busy_retains_ipc_operation_and_pin"
+pr = 3045

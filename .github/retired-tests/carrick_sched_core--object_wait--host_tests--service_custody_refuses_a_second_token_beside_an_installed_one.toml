@@ -1,0 +1,4 @@
+test = "carrick_sched_core::object_wait::host_tests::service_custody_refuses_a_second_token_beside_an_installed_one"
+reason = "#3368 P1: the service custody and its token are deleted. A service park beside an installed owner operation is now the expected case (the link park leaves the owner's slot alone), not a refusal; mutant ParkRefusesOccupiedOwner is killed by the replacement."
+replaced_by = "carrick_sched_core::object_wait::host_tests::service_link_park_keeps_the_owners_operation_and_wake_state"
+pr = 3404

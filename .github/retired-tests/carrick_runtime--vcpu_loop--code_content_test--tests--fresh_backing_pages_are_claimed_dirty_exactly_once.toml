@@ -1,0 +1,4 @@
+test = "carrick_runtime::vcpu_loop::code_content_test::tests::fresh_backing_pages_are_claimed_dirty_exactly_once"
+reason = "#1236 M1: `code_content` was a second test build of the same file through #[path] in carrick-runtime; runtime now uses the crate; the test is unchanged at carrick_aarch64::code_content::tests::fresh_backing_pages_are_claimed_dirty_exactly_once, where it runs on the Linux host unit lanes."
+replaced_by = "carrick_aarch64::code_content::tests::fresh_backing_pages_are_claimed_dirty_exactly_once"
+pr = 2916

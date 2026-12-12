@@ -1,0 +1,3 @@
+test = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status_on_soft_x86"
+reason = "#3802 (PR #3813): renamed to `mounted_static_x86_exit_group_beside_host_file_readers_reports_its_status_on_soft_x86` so the PR #3776 retired name is no longer a substring in `crates/carrick-cli` under baseline `b497997099`'s pre-#3805 comparison tool; `replaced_by` is omitted because the renamed soft-x86 twin stays `#[ignore]` for #3778 and does not start in KVM receipts."
+pr = 3813

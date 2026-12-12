@@ -1,0 +1,4 @@
+test = "carrick_vmm_hvf::hvf_aarch64_engine::task_only_materializer_tests::task_only_child_activation_publishes_receipts_after_inventory_activation"
+reason = "#3919 (PR #3925): the macOS-only `include_str!` source-text check over `task_only.rs` broke when `Aarch64TaskOnlyCarrier` methods took `seal()` and was replaced by a behavioural ordering witness in `carrick-aarch64` driving production `activate_child` through a recording carrier so it runs on Linux CI as well."
+replaced_by = "carrick_aarch64::task_only::tests::task_only_child_activation_publishes_receipts_after_inventory_activation"
+pr = 3925

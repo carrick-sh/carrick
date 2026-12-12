@@ -1,0 +1,4 @@
+test = "carrick_el1_linux::file_table::tests::readmitting_a_table_does_not_reopen_explicitly_closed_stdio"
+reason = "Part of #2820: per-CPU lazy `admit_stdio` and its closed-stdio tombstones are replaced by one stopped-carrier `StdioDescriptions` admission shared by reference and inherited only via fork, so the re-admission tombstone witness became `stdio_is_admitted_once_and_shared_by_reference` and `stdout_replaced_by_a_ring_pipe_stays_gone_across_fork`."
+replaced_by = "carrick_el1_linux::file_table::tests::stdio_is_admitted_once_and_shared_by_reference"
+pr = 3020

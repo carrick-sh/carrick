@@ -7,9 +7,10 @@ use carrick_xtask::accept::{
     parse_failed_tests, parse_test_log, parse_unitemized_failures, populate_step_from_log,
 };
 use carrick_xtask::ci_receipt::{
-    Baseline, Lane, RETIRED_TESTS_PATH, artifact_name, baseline_decision, diff, diff_trees,
-    diff_with_retired, failure_keys, load_retired_tests, newest_receipt, parse_retired_tests,
-    pick_candidate, tree_has_macro_tests, tree_has_test, trusted_baseline_run,
+    Baseline, LEGACY_RETIRED_TESTS_PATH, Lane, RETIRED_TESTS_DIR, artifact_name, baseline_decision,
+    diff, diff_trees, diff_with_retired, failure_keys, load_retired_tests, newest_receipt,
+    parse_retired_test, pick_candidate, retired_test_filename, tree_has_macro_tests, tree_has_test,
+    trusted_baseline_run,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -536,7 +537,7 @@ else:
         }
 
         // Verify `ci-receipt gate` fetches `candidate_sha` from `origin` and reads
-        // `.github/retired-tests.toml` from the candidate commit when checked out at `base_sha`.
+        // `.github/retired-tests/` from the candidate commit when checked out at `base_sha`.
         let origin = dir.path().join("origin.git");
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
@@ -599,7 +600,7 @@ else:
                 checkout.to_str().unwrap(),
             ],
         );
-        assert!(!checkout.join(RETIRED_TESTS_PATH).exists());
+        assert!(!checkout.join(RETIRED_TESTS_DIR).exists());
 
         let mut git_base = cpl0_receipt(&[OLD_WAIT4], &[]);
         git_base.head = base_sha.clone();
@@ -1164,7 +1165,9 @@ fn write_test_tree(root: &Path, cpl0_source: &str, retired_toml: Option<&str>) {
     std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
     std::fs::write(&test_file, cpl0_source).unwrap();
     if let Some(toml_body) = retired_toml {
-        let toml_path = root.join(RETIRED_TESTS_PATH);
+        let toml_path = root
+            .join(RETIRED_TESTS_DIR)
+            .join(retired_test_filename(OLD_WAIT4));
         std::fs::create_dir_all(toml_path.parent().unwrap()).unwrap();
         std::fs::write(&toml_path, toml_body).unwrap();
     }
@@ -1179,8 +1182,7 @@ fn cpl0_receipt(started: &[&str], failed: &[&str]) -> AcceptReceipt {
 
 const OLD_WAIT4: &str = "cpl0_fork_e2e::wait4_rejects_unwritable_rusage_without_writing_status";
 const NEW_WAIT4: &str = "cpl0_fork_e2e::wait4_writes_status_before_unwritable_rusage_efault";
-const PR583_RETIRED_TOML: &str = r#"[[retired]]
-test = "cpl0_fork_e2e::wait4_rejects_unwritable_rusage_without_writing_status"
+const PR583_RETIRED_TOML: &str = r#"test = "cpl0_fork_e2e::wait4_rejects_unwritable_rusage_without_writing_status"
 replaced_by = "cpl0_fork_e2e::wait4_writes_status_before_unwritable_rusage_efault"
 reason = "Linux reaps and writes status before -EFAULT on an unwritable rusage"
 pr = 583
@@ -1431,11 +1433,16 @@ fn stale_declaration_is_inert_after_the_retirement_lands() {
         summary.contains("WARNING") && summary.contains(OLD_WAIT4),
         "{summary}"
     );
-    let empty_err =
-        parse_retired_tests("retired = []\n", Path::new(RETIRED_TESTS_PATH)).unwrap_err();
+    let sample_path = Path::new(RETIRED_TESTS_DIR).join("empty.toml");
+    let empty_err = parse_retired_test("", &sample_path).unwrap_err();
     assert!(
-        empty_err.to_string().contains("delete the file when empty"),
+        empty_err.to_string().contains("missing field"),
         "{empty_err}"
+    );
+    let legacy_array_err = parse_retired_test("retired = []\n", &sample_path).unwrap_err();
+    assert!(
+        legacy_array_err.to_string().contains("unknown field"),
+        "{legacy_array_err}"
     );
     assert!(load_retired_tests(&base_tree).unwrap().is_empty());
     assert!(
@@ -1688,9 +1695,9 @@ fn retirement_identities_require_rust_identifier_segments() {
             retirement(invalid, None),
             retirement("bin::gone", Some(invalid)),
         ] {
-            let result = parse_retired_tests(
+            let result = parse_retired_test(
                 &format!(
-                    "[[retired]]\ntest = {:?}\nreason = {:?}\npr = 613\n{}",
+                    "test = {:?}\nreason = {:?}\npr = 613\n{}",
                     entry.test,
                     entry.reason,
                     entry
@@ -1698,7 +1705,7 @@ fn retirement_identities_require_rust_identifier_segments() {
                         .map(|r| format!("replaced_by = {r:?}\n"))
                         .unwrap_or_default()
                 ),
-                Path::new(RETIRED_TESTS_PATH),
+                &Path::new(RETIRED_TESTS_DIR).join("invalid.toml"),
             );
             assert!(
                 result.is_err(),
@@ -1706,6 +1713,161 @@ fn retirement_identities_require_rust_identifier_segments() {
             );
         }
     }
+}
+
+#[test]
+fn load_retired_tests_reads_directory_and_rejects_malformed_duplicate_stray_and_legacy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Absent directory is empty.
+    assert!(load_retired_tests(root).unwrap().is_empty());
+
+    // Multiple files load in deterministic sorted order.
+    let retired_dir = root.join(RETIRED_TESTS_DIR);
+    std::fs::create_dir_all(&retired_dir).unwrap();
+    std::fs::write(
+        retired_dir.join(retired_test_filename("bin_b::mod_b::gone_b")),
+        "test = \"bin_b::mod_b::gone_b\"\nreason = \"removed b\"\npr = 102\n",
+    )
+    .unwrap();
+    std::fs::write(
+        retired_dir.join(retired_test_filename("bin_a::gone_a")),
+        "test = \"bin_a::gone_a\"\nreason = \"renamed a\"\nreplaced_by = \"bin_a::new_a\"\npr = 101\n",
+    )
+    .unwrap();
+    let loaded = load_retired_tests(root).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].test, "bin_a::gone_a");
+    assert_eq!(loaded[0].replaced_by.as_deref(), Some("bin_a::new_a"));
+    assert_eq!(loaded[1].test, "bin_b::mod_b::gone_b");
+
+    // Cross-file duplicate test declaration is rejected.
+    let dup_file = retired_dir.join("dup.toml");
+    std::fs::write(
+        &dup_file,
+        "test = \"bin_a::gone_a\"\nreason = \"duplicate\"\npr = 103\n",
+    )
+    .unwrap();
+    let dup_err = load_retired_tests(root).unwrap_err();
+    assert!(
+        dup_err
+            .to_string()
+            .contains("duplicate retired test declaration"),
+        "{dup_err}"
+    );
+    std::fs::remove_file(&dup_file).unwrap();
+
+    // Malformed entry (bad syntax, missing field, legacy [[retired]], pr=0, empty reason) fails.
+    for (label, bad_body) in [
+        ("bad_syntax", "test = [unterminated"),
+        ("missing_reason", "test = \"bin_c::gone\"\npr = 1\n"),
+        (
+            "legacy_array",
+            "[[retired]]\ntest = \"bin_c::gone\"\nreason = \"old\"\npr = 1\n",
+        ),
+        (
+            "zero_pr",
+            "test = \"bin_c::gone\"\nreason = \"zero pr\"\npr = 0\n",
+        ),
+        (
+            "empty_reason",
+            "test = \"bin_c::gone\"\nreason = \"   \"\npr = 1\n",
+        ),
+        (
+            "self_replace",
+            "test = \"bin_c::gone\"\nreason = \"self\"\nreplaced_by = \"bin_c::gone\"\npr = 1\n",
+        ),
+    ] {
+        let bad_file = retired_dir.join(format!("{label}.toml"));
+        std::fs::write(&bad_file, bad_body).unwrap();
+        let err =
+            load_retired_tests(root).expect_err(&format!("must reject malformed entry ({label})"));
+        assert!(
+            err.to_string().contains(label),
+            "error for {label} should name the bad file: {err}"
+        );
+        std::fs::remove_file(&bad_file).unwrap();
+    }
+
+    // Non-.toml stray file is rejected.
+    let stray = retired_dir.join("notes.txt");
+    std::fs::write(&stray, "stray").unwrap();
+    let stray_err = load_retired_tests(root).unwrap_err();
+    assert!(stray_err.to_string().contains("non-.toml"), "{stray_err}");
+    std::fs::remove_file(&stray).unwrap();
+
+    // Subdirectory inside .github/retired-tests is rejected.
+    let sub = retired_dir.join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    let sub_err = load_retired_tests(root).unwrap_err();
+    assert!(sub_err.to_string().contains("subdirectory"), "{sub_err}");
+    std::fs::remove_dir(&sub).unwrap();
+
+    // Legacy .github/retired-tests.toml is rejected even alongside the directory.
+    let legacy = root.join(LEGACY_RETIRED_TESTS_PATH);
+    std::fs::write(
+        &legacy,
+        "[[retired]]\ntest = \"bin_z::old\"\nreason = \"old\"\npr = 1\n",
+    )
+    .unwrap();
+    let legacy_err = load_retired_tests(root).unwrap_err();
+    assert!(
+        legacy_err.to_string().contains(LEGACY_RETIRED_TESTS_PATH)
+            && legacy_err.to_string().contains(RETIRED_TESTS_DIR),
+        "{legacy_err}"
+    );
+    std::fs::remove_file(&legacy).unwrap();
+
+    // `.github/retired-tests` as a regular file instead of a directory is rejected.
+    let file_tree = tempfile::tempdir().unwrap();
+    let as_file = file_tree.path().join(RETIRED_TESTS_DIR);
+    std::fs::create_dir_all(as_file.parent().unwrap()).unwrap();
+    std::fs::write(&as_file, "not a dir").unwrap();
+    let not_dir_err = load_retired_tests(file_tree.path()).unwrap_err();
+    assert!(
+        not_dir_err.to_string().contains("must be a directory"),
+        "{not_dir_err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn load_retired_tests_skips_symlink_files_and_directories() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_toml = outside.join("escaped.toml");
+    std::fs::write(
+        &outside_toml,
+        "test = \"bin::escaped\"\nreason = \"outside\"\npr = 1\n",
+    )
+    .unwrap();
+
+    // Symlinked entry file inside `.github/retired-tests/` is skipped.
+    let tree_file = dir.path().join("tree-file");
+    let retired_dir = tree_file.join(RETIRED_TESTS_DIR);
+    std::fs::create_dir_all(&retired_dir).unwrap();
+    symlink(&outside_toml, retired_dir.join("link.toml")).unwrap();
+    assert!(load_retired_tests(&tree_file).unwrap().is_empty());
+
+    // Symlinked `.github/retired-tests` directory is skipped.
+    let tree_dir = dir.path().join("tree-dir");
+    std::fs::create_dir_all(tree_dir.join(".github")).unwrap();
+    symlink(&outside, tree_dir.join(RETIRED_TESTS_DIR)).unwrap();
+    assert!(load_retired_tests(&tree_dir).unwrap().is_empty());
+}
+
+#[test]
+fn repo_retired_tests_directory_loads_all_entries_cleanly() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    assert!(
+        !repo_root.join(LEGACY_RETIRED_TESTS_PATH).exists(),
+        "legacy {LEGACY_RETIRED_TESTS_PATH} must stay deleted"
+    );
+    let _entries = load_retired_tests(&repo_root).expect("repo .github/retired-tests/ must load");
 }
 
 #[test]

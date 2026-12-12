@@ -18,10 +18,20 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-/// Relative path to the PR-scoped retired-tests declaration file.
-pub const RETIRED_TESTS_PATH: &str = ".github/retired-tests.toml";
+/// Relative path to the directory holding PR-scoped retired-test declarations,
+/// one `.toml` file per retired test.
+pub const RETIRED_TESTS_DIR: &str = ".github/retired-tests";
 
-/// One PR-scoped retired or renamed test declaration in `.github/retired-tests.toml`.
+/// Legacy single-file retired-tests path replaced by [`RETIRED_TESTS_DIR`].
+pub const LEGACY_RETIRED_TESTS_PATH: &str = ".github/retired-tests.toml";
+
+/// Canonical filename under [`RETIRED_TESTS_DIR`] for a qualified `<bin>::<test>`
+/// identity (`::` becomes `--`, which cannot appear in valid identifier segments).
+pub fn retired_test_filename(qualified: &str) -> String {
+    format!("{}.toml", qualified.replace("::", "--"))
+}
+
+/// One PR-scoped retired or renamed test declaration in `.github/retired-tests/<name>.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetiredTest {
@@ -34,13 +44,6 @@ pub struct RetiredTest {
     pub replaced_by: Option<String>,
     /// PR number that retires or renames this test.
     pub pr: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetiredTestsDoc {
-    #[serde(default, rename = "retired")]
-    retired: Vec<RetiredTest>,
 }
 
 #[derive(Debug, Error)]
@@ -268,32 +271,77 @@ pub struct ReceiptDiff {
     pub retired: Vec<String>,
 }
 
-/// Parse `.github/retired-tests.toml` content and validate entry syntax.
-pub fn parse_retired_tests(raw: &str, path: &Path) -> Result<Vec<RetiredTest>, ReceiptError> {
-    let doc: RetiredTestsDoc = toml::from_str(raw)
+/// Parse one `.github/retired-tests/<name>.toml` declaration and validate its syntax.
+pub fn parse_retired_test(raw: &str, path: &Path) -> Result<RetiredTest, ReceiptError> {
+    let entry: RetiredTest = toml::from_str(raw)
         .map_err(|err| ReceiptError::Retired(format!("invalid '{}': {err}", path.display())))?;
-    if doc.retired.is_empty() {
-        return Err(ReceiptError::Retired(format!(
-            "'{}' has no [[retired]] entries; delete the file when empty",
-            path.display()
-        )));
-    }
-    validate_retired_entries(&doc.retired)?;
-    Ok(doc.retired)
+    validate_retired_entries(std::slice::from_ref(&entry))
+        .map_err(|err| ReceiptError::Retired(format!("invalid '{}': {err}", path.display())))?;
+    Ok(entry)
 }
 
-/// Load `.github/retired-tests.toml` from `tree_root`, returning an empty list
-/// when the file is absent.
+/// Load every `.toml` declaration under `.github/retired-tests/` from `tree_root`,
+/// returning an empty list when the directory is absent.
+///
+/// Fails closed if the legacy `.github/retired-tests.toml` file is present, if
+/// `.github/retired-tests` is a regular file instead of a directory, or if the
+/// directory contains a subdirectory, a non-`.toml` file, a malformed entry, or
+/// duplicate declarations across files. Symlinked directories and files are
+/// skipped without leaving `tree_root`.
 pub fn load_retired_tests(tree_root: &Path) -> Result<Vec<RetiredTest>, ReceiptError> {
-    let path = tree_root.join(RETIRED_TESTS_PATH);
-    if !regular_path(tree_root, Path::new(RETIRED_TESTS_PATH), false)? {
+    if regular_path(tree_root, Path::new(LEGACY_RETIRED_TESTS_PATH), false)? {
+        return Err(ReceiptError::Retired(format!(
+            "legacy '{LEGACY_RETIRED_TESTS_PATH}' is no longer supported; move each entry into its own file under '{RETIRED_TESTS_DIR}/<test-name>.toml'"
+        )));
+    }
+    let dir_rel = Path::new(RETIRED_TESTS_DIR);
+    if regular_path(tree_root, dir_rel, false)? {
+        return Err(ReceiptError::Retired(format!(
+            "'{RETIRED_TESTS_DIR}' must be a directory of one .toml file per retired test"
+        )));
+    }
+    if !regular_path(tree_root, dir_rel, true)? {
         return Ok(Vec::new());
     }
-    let raw = std::fs::read_to_string(&path).map_err(|source| ReceiptError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    parse_retired_tests(&raw, &path)
+    let dir = tree_root.join(dir_rel);
+    let mut entries_on_disk = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|source| source_io(&dir, source))? {
+        let entry = entry.map_err(|source| source_io(&dir, source))?;
+        entries_on_disk.push(entry.path());
+    }
+    entries_on_disk.sort();
+
+    let mut retired = Vec::new();
+    for entry_path in entries_on_disk {
+        let metadata = std::fs::symlink_metadata(&entry_path)
+            .map_err(|source| source_io(&entry_path, source))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            return Err(ReceiptError::Retired(format!(
+                "unexpected subdirectory '{}' in '{RETIRED_TESTS_DIR}'; store one .toml file per retired test directly under '{RETIRED_TESTS_DIR}'",
+                entry_path.display()
+            )));
+        }
+        if !metadata.is_file() {
+            return Err(ReceiptError::Retired(format!(
+                "unexpected non-regular entry '{}' in '{RETIRED_TESTS_DIR}'",
+                entry_path.display()
+            )));
+        }
+        if entry_path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            return Err(ReceiptError::Retired(format!(
+                "unexpected non-.toml file '{}' in '{RETIRED_TESTS_DIR}'; each retired test must be a .toml file",
+                entry_path.display()
+            )));
+        }
+        let raw = std::fs::read_to_string(&entry_path)
+            .map_err(|source| source_io(&entry_path, source))?;
+        retired.push(parse_retired_test(&raw, &entry_path)?);
+    }
+    validate_retired_entries(&retired)?;
+    Ok(retired)
 }
 
 fn validate_retired_entries(retired: &[RetiredTest]) -> Result<(), ReceiptError> {
@@ -1781,7 +1829,7 @@ pub fn diff(
     diff_with_retired(baseline, candidate, &[], empty, empty)
 }
 
-/// Compare two receipts while validating `.github/retired-tests.toml` loaded
+/// Compare two receipts while validating `.github/retired-tests/` loaded
 /// from `candidate_tree` against `base_tree` and `candidate_tree` sources.
 pub fn diff_trees(
     baseline: &AcceptReceipt,
@@ -3252,10 +3300,10 @@ pub enum ReceiptAction {
         baseline: PathBuf,
         #[arg(long)]
         candidate: PathBuf,
-        /// Optional base source tree for verifying `.github/retired-tests.toml`.
+        /// Optional base source tree for verifying `.github/retired-tests/`.
         #[arg(long)]
         base_tree: Option<PathBuf>,
-        /// Optional candidate source tree for loading `.github/retired-tests.toml`.
+        /// Optional candidate source tree for loading `.github/retired-tests/`.
         #[arg(long)]
         candidate_tree: Option<PathBuf>,
         /// Exit non-zero when NEW is non-empty.

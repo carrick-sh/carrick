@@ -28,7 +28,7 @@ Mutant script: `scripts/mutants/3232.sh`
 - **Witness:** each backticked test name, `name`, `path::name` or
   `path::{a, b}`, whose last segment is an identifier with an `_`. Each must
   be defined as `fn <name>` in a tracked `*.rs` file at the checked
-  revision: a mention in a comment, a doc or `retired-tests.toml` doesn't
+  revision: a mention in a comment, a doc or `.github/retired-tests/` doesn't
   count. Backticked code without an `_` (`Forward`) and commit SHAs are
   skipped. A module or test binary (`x86_kvm_run`: a tracked `<name>.rs`
   or `<name>/mod.rs`, or a `mod <name>`) says where a test lives and is

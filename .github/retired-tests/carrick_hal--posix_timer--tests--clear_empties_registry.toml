@@ -1,0 +1,4 @@
+test = "carrick_hal::posix_timer::tests::clear_empties_registry"
+reason = "#3833 (PR #3887): the process-wide registry became a per-carrier table whose `clear` also joins the carrier's timer thread."
+replaced_by = "carrick_hal::posix_timer::tests::clear_empties_the_table_and_joins_the_timer_thread"
+pr = 3887

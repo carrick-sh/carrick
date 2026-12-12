@@ -1,0 +1,4 @@
+test = "boot_probe::soft_cpu_raw_thread_clone_without_a_sibling_executor_is_a_counted_eagain"
+reason = "#3901: a raw thread clone on soft A64 is served and its CLONE_CHILD_CLEARTID join completes, so the refusal witness became the raw-exit witness."
+replaced_by = "a64_soft_run::soft_run_non_last_thread_raw_exit_leaves_its_siblings_running"
+pr = 3902

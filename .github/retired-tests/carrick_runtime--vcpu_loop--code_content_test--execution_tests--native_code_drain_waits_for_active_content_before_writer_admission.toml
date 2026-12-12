@@ -1,0 +1,4 @@
+test = "carrick_runtime::vcpu_loop::code_content_test::execution_tests::native_code_drain_waits_for_active_content_before_writer_admission"
+reason = "#1236 M1: `code_content` was a second test build of the same file through #[path] in carrick-runtime; runtime now uses the crate; the test is unchanged at carrick_aarch64::code_content::execution_tests::native_code_drain_waits_for_active_content_before_writer_admission, where it runs on the Linux host unit lanes."
+replaced_by = "carrick_aarch64::code_content::execution_tests::native_code_drain_waits_for_active_content_before_writer_admission"
+pr = 2916

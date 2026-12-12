@@ -3,7 +3,9 @@
 //! End-to-end: the built `retired-tests` command over a real git history.
 
 use carrick_xtask::accept::AcceptReceipt;
-use carrick_xtask::ci_receipt::{diff_with_retired, parse_retired_tests};
+use carrick_xtask::ci_receipt::{
+    RETIRED_TESTS_DIR, diff_with_retired, parse_retired_test, retired_test_filename,
+};
 use std::path::Path;
 use std::process::Command;
 
@@ -89,13 +91,17 @@ fn a_renamed_kvm_test_fails_until_a_retired_entry_is_added() {
     let (code, err) = check(root, &base, &renamed);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("test = \"kvm_witness::old_name\""), "{err}");
+    assert!(
+        err.contains(".github/retired-tests/kvm_witness--old_name.toml"),
+        "{err}"
+    );
     assert!(err.contains("(lane kvm)"), "{err}");
     assert!(!err.contains("kept"), "{err}");
 
     write(
         root,
-        ".github/retired-tests.toml",
-        "[[retired]]\ntest = \"kvm_witness::old_name\"\nreason = \"renamed\"\nreplaced_by = \"kvm_witness::new_name\"\npr = 1\n",
+        ".github/retired-tests/kvm_witness--old_name.toml",
+        "test = \"kvm_witness::old_name\"\nreason = \"renamed\"\nreplaced_by = \"kvm_witness::new_name\"\npr = 1\n",
     );
     let declared = commit(root, "declare");
     assert_eq!(check(root, &base, &declared).0, 0);
@@ -187,8 +193,12 @@ fn the_printed_entry_for_a_nested_test_is_the_one_the_receipt_gate_consumes() {
         .find_map(|l| l.trim().strip_prefix("test = "))
         .unwrap();
 
-    let toml = format!("[[retired]]\ntest = {printed}\nreason = \"removed\"\npr = 1\n");
-    write(root, ".github/retired-tests.toml", &toml);
+    let toml = format!("test = {printed}\nreason = \"removed\"\npr = 1\n");
+    let entry_rel = format!(
+        "{RETIRED_TESTS_DIR}/{}",
+        retired_test_filename("demo::tests::old")
+    );
+    write(root, &entry_rel, &toml);
     let declared = commit(root, "declare");
     let (code, out) = check(root, &base, &declared);
     assert_eq!(code, 0, "{out}");
@@ -231,7 +241,7 @@ fn the_printed_entry_for_a_nested_test_is_the_one_the_receipt_gate_consumes() {
         }))
         .unwrap()
     };
-    let retired = parse_retired_tests(&toml, Path::new(".github/retired-tests.toml")).unwrap();
+    let retired = vec![parse_retired_test(&toml, Path::new(&entry_rel)).unwrap()];
     let diff = diff_with_retired(
         &receipt(&["demo::kept", "demo::tests::old"]),
         &receipt(&["demo::kept"]),
@@ -267,8 +277,8 @@ fn an_unrelated_follow_on_pr_after_a_declared_retirement_passes_with_warning() {
     );
     write(
         root,
-        ".github/retired-tests.toml",
-        "[[retired]]\ntest = \"kvm_witness::old_name\"\nreason = \"renamed in R1\"\nreplaced_by = \"kvm_witness::new_name\"\npr = 9999\n",
+        ".github/retired-tests/kvm_witness--old_name.toml",
+        "test = \"kvm_witness::old_name\"\nreason = \"renamed in R1\"\nreplaced_by = \"kvm_witness::new_name\"\npr = 9999\n",
     );
     let r1 = commit(root, "R1: rename and declare");
     let (code, out) = check(root, &base, &r1);
@@ -330,8 +340,8 @@ fn a_retroactive_declaration_warns_without_failing_and_undeclared_deletion_still
     // (still needed against an older receipted main ancestor). Must warn, not fail.
     write(
         root,
-        ".github/retired-tests.toml",
-        "[[retired]]\ntest = \"kvm_witness::already_gone\"\nreason = \"old rename still in receipted baseline\"\npr = 3685\n",
+        ".github/retired-tests/kvm_witness--already_gone.toml",
+        "test = \"kvm_witness::already_gone\"\nreason = \"old rename still in receipted baseline\"\npr = 3685\n",
     );
     let declared = commit(root, "add retroactive declaration");
 
@@ -371,7 +381,7 @@ fn a_retroactive_declaration_warns_without_failing_and_undeclared_deletion_still
         "crates/demo/tests/kvm_witness.rs",
         "#[test]\nfn kept() {}\n",
     );
-    remove(root, ".github/retired-tests.toml");
+    remove(root, ".github/retired-tests/kvm_witness--already_gone.toml");
     let cleaned = commit(root, "prune stale declaration");
     let (code, out) = check(root, &base, &cleaned);
     assert_eq!(code, 0, "cleaned tree must pass: {out}");
@@ -396,8 +406,8 @@ fn a_retired_declaration_for_a_still_present_test_fails() {
 
     write(
         root,
-        ".github/retired-tests.toml",
-        "[[retired]]\ntest = \"kvm_witness::still_here\"\nreason = \"premature\"\npr = 42\n",
+        ".github/retired-tests/kvm_witness--still_here.toml",
+        "test = \"kvm_witness::still_here\"\nreason = \"premature\"\npr = 42\n",
     );
     let bad = commit(root, "retire existing test");
 
@@ -484,8 +494,8 @@ fn lint_source_runs_retired_tests_with_authority_base() {
 
     write(
         root,
-        ".github/retired-tests.toml",
-        "[[retired]]\ntest = \"kvm_witness::dropped_kvm_test\"\nreason = \"declared\"\npr = 3681\n",
+        ".github/retired-tests/kvm_witness--dropped_kvm_test.toml",
+        "test = \"kvm_witness::dropped_kvm_test\"\nreason = \"declared\"\npr = 3681\n",
     );
     let _declared = commit(root, "declare retired kvm test");
 
@@ -496,4 +506,137 @@ fn lint_source_runs_retired_tests_with_authority_base() {
         "expected lint-source retired-tests to pass once declared:\nstdout: {declared_stdout}\nstderr: {}",
         String::from_utf8_lossy(&declared_out.stderr)
     );
+}
+
+#[test]
+fn malformed_retired_test_entry_fails_retired_tests_and_lint_source() {
+    let dir = repo();
+    let root = dir.path();
+    write(
+        root,
+        "crates/demo/Cargo.toml",
+        &manifest("kvm_witness = \"kvm\"", ""),
+    );
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "#[test]\nfn kept() {}\n",
+    );
+    let base = commit(root, "base");
+
+    write(
+        root,
+        ".github/retired-tests/malformed.toml",
+        "test = \"kvm_witness::gone\"\npr = 0\n",
+    );
+    let bad = commit(root, "add malformed retired-test entry");
+
+    let (code, err) = check(root, &base, &bad);
+    assert_eq!(code, 1, "malformed entry must fail retired-tests: {err}");
+    assert!(
+        err.contains("malformed.toml") && err.contains("missing field"),
+        "{err}"
+    );
+
+    let lint_out = Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .arg("--root")
+        .arg(root)
+        .arg("lint-source")
+        .env("CARRICK_AUTHORITY_BASE", &base)
+        .env_remove("CARRICK_PROBE_COVERAGE_BASE")
+        .env("CARRICK_LINT_NO_BASE", "1")
+        .output()
+        .unwrap();
+    let lint_stdout = String::from_utf8_lossy(&lint_out.stdout);
+    assert!(
+        lint_stdout.contains("lint-source: retired-tests: FAIL"),
+        "expected lint-source retired-tests to fail on malformed entry:\nstdout: {lint_stdout}\nstderr: {}",
+        String::from_utf8_lossy(&lint_out.stderr)
+    );
+}
+
+#[test]
+fn legacy_single_file_retired_tests_toml_is_rejected_by_retired_tests() {
+    let dir = repo();
+    let root = dir.path();
+    write(
+        root,
+        "crates/demo/Cargo.toml",
+        &manifest("kvm_witness = \"kvm\"", ""),
+    );
+    write(
+        root,
+        "crates/demo/tests/kvm_witness.rs",
+        "#[test]\nfn kept() {}\n",
+    );
+    let base = commit(root, "base");
+
+    write(
+        root,
+        ".github/retired-tests.toml",
+        "[[retired]]\ntest = \"kvm_witness::gone\"\nreason = \"legacy\"\npr = 1\n",
+    );
+    let legacy = commit(root, "restore legacy single file");
+
+    let (code, err) = check(root, &base, &legacy);
+    assert_eq!(code, 1, "legacy single file must be rejected: {err}");
+    assert!(
+        err.contains(".github/retired-tests.toml") && err.contains(".github/retired-tests"),
+        "{err}"
+    );
+}
+
+#[test]
+fn two_prs_retiring_different_tests_merge_without_conflict() {
+    let dir = repo();
+    let root = dir.path();
+    write(
+        root,
+        "crates/demo/Cargo.toml",
+        &manifest("kvm_a = \"kvm\"\nkvm_b = \"kvm\"", ""),
+    );
+    write(
+        root,
+        "crates/demo/tests/kvm_a.rs",
+        "#[test]\nfn retire_a() {}\n#[test]\nfn kept_a() {}\n",
+    );
+    write(
+        root,
+        "crates/demo/tests/kvm_b.rs",
+        "#[test]\nfn retire_b() {}\n#[test]\nfn kept_b() {}\n",
+    );
+    let base = commit(root, "base");
+
+    git(root, &["checkout", "-q", "-b", "pr-a"]);
+    write(
+        root,
+        "crates/demo/tests/kvm_a.rs",
+        "#[test]\nfn kept_a() {}\n",
+    );
+    write(
+        root,
+        ".github/retired-tests/kvm_a--retire_a.toml",
+        "test = \"kvm_a::retire_a\"\nreason = \"retired in PR A\"\npr = 1001\n",
+    );
+    let _pr_a = commit(root, "PR A retires kvm_a::retire_a");
+
+    git(root, &["checkout", "-q", "-b", "pr-b", &base]);
+    write(
+        root,
+        "crates/demo/tests/kvm_b.rs",
+        "#[test]\nfn kept_b() {}\n",
+    );
+    write(
+        root,
+        ".github/retired-tests/kvm_b--retire_b.toml",
+        "test = \"kvm_b::retire_b\"\nreason = \"retired in PR B\"\npr = 1002\n",
+    );
+    let pr_b = commit(root, "PR B retires kvm_b::retire_b");
+
+    git(root, &["checkout", "-q", "pr-a"]);
+    git(root, &["merge", "-q", "--no-edit", &pr_b]);
+    let merged = git(root, &["rev-parse", "HEAD"]);
+
+    let (code, out) = check(root, &base, &merged);
+    assert_eq!(code, 0, "merged PRs must pass retired-tests cleanly: {out}");
 }

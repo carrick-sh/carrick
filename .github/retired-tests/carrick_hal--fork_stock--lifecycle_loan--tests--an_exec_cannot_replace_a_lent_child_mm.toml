@@ -1,0 +1,4 @@
+test = "carrick_hal::fork_stock::lifecycle_loan::tests::an_exec_cannot_replace_a_lent_child_mm"
+reason = "#3799 (PR #3860): Linux lets a sibling of a vfork lender exec, so the refusal this test pinned is gone. The renamed test witnesses the retained form (the old MM stays live and unquarantined for its borrower, then returns to the stock) and keeps the refusal as its negative half: a replacing form for an MM the stock still lends is refused unchanged."
+replaced_by = "carrick_hal::fork_stock::lifecycle_loan::tests::a_lent_child_lender_execs_without_reclaiming_its_old_mm"
+pr = 3860

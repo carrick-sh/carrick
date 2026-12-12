@@ -1,0 +1,4 @@
+test = "carrick_personality_linux::dispatch::ring_first_tests::affinity_routes_are_arm_only_even_after_x86_canonicalization"
+reason = "#1092: the affinity route is shared by both ISAs, so the test that pinned the ARM-only split now asserts identical routing."
+replaced_by = "carrick_personality_linux::dispatch::ring_first_tests::affinity_routes_are_shared_by_both_isas"
+pr = 2855

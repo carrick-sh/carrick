@@ -1,0 +1,4 @@
+test = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_answers_its_status_on_kvm"
+reason = "#3802 (PR #3813): renamed so the PR #3776 retired name is no longer a substring in `crates/carrick-cli` under baseline `b497997099`'s pre-#3805 comparison tool."
+replaced_by = "x86_kvm_run::mounted_static_x86_exit_group_beside_host_file_readers_reports_its_status_on_kvm"
+pr = 3813

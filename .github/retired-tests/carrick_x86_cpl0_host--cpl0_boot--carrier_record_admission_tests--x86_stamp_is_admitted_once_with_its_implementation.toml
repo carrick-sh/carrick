@@ -1,0 +1,3 @@
+test = "carrick_x86_cpl0_host::cpl0_boot::carrier_record_admission_tests::x86_stamp_is_admitted_once_with_its_implementation"
+reason = "#3592 (S1, PR #3598, commit 1b07f49c5): backend-specific `publish_x86_cpl0_carrier_capabilities` and `X86CapabilityStampError` were removed when all carriers routed capability stamping through the shared HAL mint `carrick_hal::carrier::stamp_carrier_capabilities`; once-only CPL0 stamping is now covered by `carrick_hal::carrier::tests::cpl0_slot_stamps_once_and_retains_high_counter_bits` (host lane) and `cpl0_entry::production_kvm_boot_publishes_ring_scheduled_capability` (KVM lane)."
+pr = 3598

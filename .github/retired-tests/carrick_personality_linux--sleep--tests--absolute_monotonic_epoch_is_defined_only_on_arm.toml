@@ -1,0 +1,3 @@
+test = "carrick_personality_linux::sleep::tests::absolute_monotonic_epoch_is_defined_only_on_arm"
+reason = "#2028: clock reads and absolute monotonic waits now share an epoch on both ISAs. The existing ARM future-deadline witness and the new CPL0 future-deadline witness exercise the production paths."
+pr = 2618

@@ -1,0 +1,4 @@
+test = "soft_seats::soft_carrier_boot_stamps_one_root_only_capability_record"
+reason = "#3901: the soft carrier publishes ThreadExecutors::Siblings, so the capability-record witness asserts that value under its new name."
+replaced_by = "soft_seats::soft_carrier_boot_stamps_one_sibling_capability_record"
+pr = 3902

@@ -1,0 +1,3 @@
+test = "carrick_xtask::ci_scaler::live::tests::recovered_one_job_preserves_error_history_and_requires_actual_assignment"
+reason = "#3016: the dead one-job Willow pilot (ScalerAction::Pilot, live::controller one_job / one_job_result) was retired, so its pilot one-job recovery test was removed."
+pr = 3016
