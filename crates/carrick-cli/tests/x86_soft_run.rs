@@ -431,3 +431,101 @@ fn dropped_soft_vcpu_writes_its_slow_path_census() {
         String::from_utf8_lossy(&gated.stderr)
     );
 }
+
+/// #3955 / #2547 (L5c): two live soft x86 vCPUs agree on `CLOCK_MONOTONIC`
+/// through the production `carrick run --vcpu soft` binary.
+///
+/// The guest spawns a sibling thread with `CARRICK_EXPOSED_CPUS=2`, verifies
+/// both vCPU 0 and vCPU 1 (CPUID APIC IDs 0 and 1) executed turns, burns
+/// more than `CHAIN_QUANTUM` blocks asymmetrically on vCPU 0 before handing
+/// the turn to vCPU 1, and asserts zero per-CPU or cross-CPU `CLOCK_MONOTONIC`
+/// regression.
+#[test]
+fn two_soft_vcpus_agree_on_clock_monotonic_matching_native() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("clock-monotonic-two-vcpus");
+    compile_fixture(
+        "x86_clock_monotonic_two_vcpus.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native x86 CLOCK_MONOTONIC oracle");
+    assert_eq!(native.status.code(), Some(7), "native oracle");
+    assert_eq!(native.stdout, b"clock=ok\n", "native oracle");
+    assert!(native.stderr.is_empty(), "native oracle stderr");
+
+    let archive = dir.path().join("image.tar");
+    std::fs::write(&archive, empty_image_archive()).unwrap();
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
+    let home = dir.path().join("home");
+    let load = Command::new(&cli)
+        .timeout(Duration::from_secs(10))
+        .env("CARRICK_HOME", &home)
+        .args(["load", "--input", archive.to_str().unwrap()])
+        .output()
+        .expect("load local image");
+    assert!(
+        load.status.success(),
+        "load stderr: {}",
+        String::from_utf8_lossy(&load.stderr)
+    );
+
+    let observed = Command::new(&cli)
+        .current_dir(dir.path())
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env_remove("CARRICK_VCPU")
+        .timeout(Duration::from_secs(60))
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_EXPOSED_CPUS", "2")
+        .env("CARRICK_RUN_ID", "x86-soft-clock-monotonic-two-vcpus-test")
+        .args([
+            "run",
+            "--json",
+            "--platform",
+            "linux/amd64",
+            "--vcpu",
+            "soft",
+            "--pull",
+            "never",
+            "--volume",
+            &format!("{}:/hello:ro", elf.display()),
+            "x86-soft-hello:latest",
+            "/hello",
+            "--2",
+        ])
+        .output()
+        .expect("run two-vCPU CLOCK_MONOTONIC control through carrick --vcpu soft");
+    assert_eq!(
+        observed.status.code(),
+        native.status.code(),
+        "98: cross-vCPU CLOCK_MONOTONIC step back; 97: per-CPU step back; \
+         93: did not run on both vCPU 0 and vCPU 1; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&observed.stdout),
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    assert!(
+        observed.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    let envelope = observed
+        .stdout
+        .strip_prefix(native.stdout.as_slice())
+        .unwrap_or_else(|| {
+            panic!(
+                "guest stdout did not match native oracle: {:?}",
+                String::from_utf8_lossy(&observed.stdout)
+            )
+        });
+    let json: serde_json::Value = serde_json::from_slice(envelope).expect("run JSON receipt");
+    let witness = &json["report"]["execution_witness"];
+    assert_eq!(witness["backend"], "soft-x86-cpl0", "report: {json}");
+}
