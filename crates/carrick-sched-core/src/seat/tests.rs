@@ -246,12 +246,12 @@ fn seat_model_two_tasks_one_seat_releases_capacity_and_progresses() {
             SeatPhase::Unclaimed => out.extend(apply(state, SeatInput::Claim)),
             SeatPhase::Idle(IdleArm::Unarmed) => {
                 for task in 0..2 {
-                    if matches!(state.tasks[task], Task::Ready | Task::Released) {
-                        if let Some(mut next) = apply(state, SeatInput::Grant) {
-                            next.on_seat = Some(task);
-                            next.tasks[task] = Task::Running;
-                            out.push(next);
-                        }
+                    if matches!(state.tasks[task], Task::Ready | Task::Released)
+                        && let Some(mut next) = apply(state, SeatInput::Grant)
+                    {
+                        next.on_seat = Some(task);
+                        next.tasks[task] = Task::Running;
+                        out.push(next);
                     }
                 }
             }
