@@ -476,7 +476,8 @@ fn base_comparison_reports_net_moves_and_deletions_and_raw_loc_is_not_ratcheted(
         "crates/carrick-vmm-hvf/src/stage2.rs",
         "crates/carrick-runtime/src/stage2_shared.rs",
     ]);
-    f.write("crates/carrick-vmm-hvf/src/lib.rs", "pub mod cow;\n");
+    f.git(&["rm", "crates/carrick-vmm-hvf/src/cow.rs"]);
+    f.write("crates/carrick-vmm-hvf/src/lib.rs", "");
     f.write(
         "crates/carrick-runtime/src/lib.rs",
         "pub mod carrier;\n\
@@ -492,11 +493,11 @@ fn base_comparison_reports_net_moves_and_deletions_and_raw_loc_is_not_ratcheted(
          mod file_level_test;\n",
     );
     // 2. Delete the x86_cpl0 IsaExitService impl and DispatchOutcome match,
-    //    AND grow raw production lines in cpl0.rs by adding 10 comment lines
+    //    AND grow raw production lines in cpl0.rs by adding 14 comment lines
     //    (proves raw LOC growth is trend-only and NEVER fails --check).
     f.write(
         "crates/carrick-runtime/src/cpl0.rs",
-        "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\n// 7\n// 8\n// 9\n// 10\n\
+        "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\n// 7\n// 8\n// 9\n// 10\n// 11\n// 12\n// 13\n// 14\n\
          pub struct Cpl0Svc;\n\
          pub fn no_longer_matches() -> bool { false }\n",
     );
@@ -507,7 +508,13 @@ fn base_comparison_reports_net_moves_and_deletions_and_raw_loc_is_not_ratcheted(
         r#"{ "path": "crates/carrick-runtime/src/stage2_shared.rs", "backend": "shared", "role": "r14_residency_deferred", "kind": "shared", "target_kind": "lib" }"#,
     );
     f.write(POLICY_REL, &updated_policy);
-    f.commit("move stage2 to shared, retire cpl0 service, grow raw loc");
+    edit_policy(&f, |policy| {
+        policy["file_rules"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule["path"] != "crates/carrick-vmm-hvf/src/cow.rs");
+    });
+    f.commit("move stage2 to shared, delete cow, retire cpl0 service, grow raw loc");
 
     // Ratchet --check must PASS even though cpl0.rs grew in raw lines.
     let (ok, stdout, stderr) = f.xtask(&["executor-census", "--check", "--base", &base]);
@@ -533,6 +540,16 @@ fn base_comparison_reports_net_moves_and_deletions_and_raw_loc_is_not_ratcheted(
         "crates/carrick-runtime/src/stage2_shared.rs"
     );
     assert_eq!(delta.lines_moved_to_shared, 1);
+    assert_eq!(delta.deleted_files_count, 1);
+    assert_eq!(delta.deleted_files_lines, 3);
+    assert_eq!(delta.added_files_count, 0);
+    assert_eq!(delta.added_files_lines, 0);
+    // CPL0 grows by six lines, HVF loses the three-line file and its two
+    // module declarations, and runtime adds the module declaration for the
+    // moved line. The one moved line changes backend without changing total.
+    assert_eq!(delta.total_production_lines_delta, 2);
+    assert_eq!(delta.backend_specific_lines_delta, 0);
+    assert_eq!(delta.shared_lines_delta, 2);
     assert_eq!(
         delta
             .structural_deltas
@@ -551,7 +568,178 @@ fn base_comparison_reports_net_moves_and_deletions_and_raw_loc_is_not_ratcheted(
         delta.structural_deltas.get("service_loop_entry").copied(),
         Some(-2)
     );
-    assert_eq!(delta.backend_deltas.get("x86_cpl0").copied(), Some(2));
+    assert_eq!(delta.backend_deltas.get("x86_cpl0").copied(), Some(6));
+}
+
+fn edit_policy(f: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
+    let source = fs::read_to_string(f.root().join(POLICY_REL)).unwrap();
+    let mut policy = serde_json::from_str(&source).unwrap();
+    edit(&mut policy);
+    f.write(POLICY_REL, &serde_json::to_string_pretty(&policy).unwrap());
+}
+
+fn expect_policy_retreat(f: &Fixture, base: &str, family: &str, subject: &str) {
+    let (ok, stdout, stderr) = f.xtask(&["executor-census", "--check", "--base", base]);
+    assert!(!ok, "expected {family} {subject} to fail: {stdout}");
+    assert!(
+        stderr.contains(&format!(
+            "{family} {subject}: removed live coverage without admission"
+        )),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn live_named_service_loop_cannot_be_traded_for_another_loop() {
+    let f = build_known_answer_fixture();
+    let base = f.init_and_commit("base");
+    let path = "crates/carrick-runtime/src/hvf_loop.rs";
+    let source = fs::read_to_string(f.root().join(path)).unwrap();
+    edit_policy(&f, |policy| {
+        policy["named_service_loop_entries"] = serde_json::json!([]);
+    });
+    f.write(
+        path,
+        &format!("{source}\npub fn smuggled_new_loop(t: &mut Trap) {{ while t.next_syscall().is_some() {{}} }}\n"),
+    );
+    f.commit("hide a live policy entry to add a loop");
+    let subject = "crates/carrick-runtime/src/hvf_loop.rs::run_legacy_wrapper";
+    expect_policy_retreat(&f, &base, "named_service_loop_entry", subject);
+
+    // Keep the new loop but remove the old one from the code. The resulting
+    // count is a real one-for-one replacement.
+    f.write(
+        path,
+        &source.replace(
+            "pub fn run_legacy_wrapper() {}",
+            "pub fn smuggled_new_loop(t: &mut Trap) { while t.next_syscall().is_some() {} }",
+        ),
+    );
+    let (ok, stdout, stderr) = f.xtask(&["executor-census", "--check", "--base", &base]);
+    assert!(ok, "stdout: {stdout}\nstderr: {stderr}");
+}
+
+#[test]
+fn live_named_carrier_bypass_cannot_be_dropped() {
+    let f = build_known_answer_fixture();
+    let base = f.init_and_commit("base");
+    edit_policy(&f, |policy| {
+        policy["carrier_bypass_entries"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule["symbol"] != "run_elf_kvm" && rule["symbol"] != "main[x86_64]");
+    });
+    f.commit("hide live public API and standalone binary entries");
+    let api = "crates/carrick-vmm-kvm/src/lib.rs::run_elf_kvm";
+    let main = "crates/carrick-vmm-bhyve/src/main.rs::main[x86_64]";
+    for subject in [api, main] {
+        expect_policy_retreat(&f, &base, "named_carrier_bypass_entry", subject);
+    }
+
+    f.git(&["rm", "crates/carrick-vmm-bhyve/src/main.rs"]);
+    f.write("crates/carrick-vmm-kvm/src/lib.rs", "pub struct ArmTrap;\n");
+    let (ok, stdout, stderr) = f.xtask(&["executor-census", "--check", "--base", &base]);
+    assert!(ok, "stdout: {stdout}\nstderr: {stderr}");
+}
+
+#[test]
+fn duplicate_carrier_bypass_key_cannot_override_a_live_rule() {
+    let f = build_known_answer_fixture();
+    let base = f.init_and_commit("base");
+    edit_policy(&f, |policy| {
+        let rules = policy["carrier_bypass_entries"].as_array_mut().unwrap();
+        let mut override_rule = rules[0].clone();
+        override_rule["backend"] = serde_json::json!("bhyve");
+        override_rule["cfg_target_arch"] = serde_json::json!("x86_64");
+        // Drop the genuine bhyve API from the source and policy below to make
+        // room for the first rule to replace the kvm_arm API's counted backend.
+        rules.remove(1);
+        rules.insert(0, override_rule);
+    });
+    f.write("crates/carrick-vmm-bhyve/src/lib.rs", "");
+    f.commit("take over a carrier bypass key with a different arch field");
+    let (ok, stdout, stderr) = f.xtask(&["executor-census", "--check", "--base", &base]);
+    assert!(!ok, "expected duplicate bypass key to fail: {stdout}");
+    assert!(
+        stderr.contains(
+            "duplicate carrier_bypass_entries entry crates/carrick-vmm-kvm/src/lib.rs::run_elf_kvm"
+        ),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn live_tracked_root_cannot_be_dropped_with_its_entries() {
+    let f = build_known_answer_fixture();
+    let root = "crates/carrick-vmm-bhyve/src";
+    let base = f.init_and_commit("base");
+    edit_policy(&f, |policy| {
+        policy["tracked_roots"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry != root);
+        policy["carrier_bypass_entries"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| !rule["path"].as_str().unwrap().starts_with(root));
+    });
+    f.commit("hide a backend by dropping its root and entries");
+    expect_policy_retreat(&f, &base, "tracked_root", root);
+
+    let admission = |family: &str, subject: &str| {
+        serde_json::json!({
+            "family": family, "subject": subject, "ceiling": 1,
+            "reason": "temporary coverage exception during migration", "issue": 3948,
+        })
+    };
+    f.write(MOVES_REL, &serde_json::json!({
+        "schema": 1,
+        "executor_census_admissions": [
+            admission("tracked_root", root),
+            admission("named_carrier_bypass_entry", "crates/carrick-vmm-bhyve/src/lib.rs::run_elf_bhyve"),
+            admission("named_carrier_bypass_entry", "crates/carrick-vmm-bhyve/src/main.rs::main[x86_64]"),
+        ]
+    }).to_string());
+    let (ok, stdout, stderr) = f.xtask(&["executor-census", "--check", "--base", &base]);
+    assert!(ok, "fresh admissions should pass: {stdout}\n{stderr}");
+
+    // With no admissions, removing the source alongside the policy still passes.
+    f.write(
+        MOVES_REL,
+        r#"{ "schema": 1, "executor_census_admissions": [] }"#,
+    );
+    f.git(&["rm", "-r", root]);
+    let (ok, stdout, stderr) = f.xtask(&["executor-census", "--check", "--base", &base]);
+    assert!(ok, "deleted root should pass: {stdout}\n{stderr}");
+}
+
+#[test]
+fn live_backend_main_cannot_be_reclassified_out_of_the_census() {
+    let f = build_known_answer_fixture();
+    let main_path = "crates/carrick-vmm-bhyve/src/main.rs";
+    edit_policy(&f, |policy| {
+        // Leave the standalone main to the automatic detector.
+        policy["carrier_bypass_entries"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule["path"] != main_path);
+    });
+    let base = f.init_and_commit("base");
+    edit_policy(&f, |policy| {
+        let rule = policy["file_rules"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|rule| rule["path"] == main_path)
+            .unwrap();
+        rule["backend"] = serde_json::json!("shared");
+    });
+    f.commit("hide the backend main by reclassifying its file");
+    expect_policy_retreat(&f, &base, "structural_backend", main_path);
+
+    f.write(main_path, "fn main() { std::process::exit(1); }\n");
+    let (ok, stdout, stderr) = f.xtask(&["executor-census", "--check", "--base", &base]);
+    assert!(ok, "retired main should pass: {stdout}\n{stderr}");
 }
 
 #[test]
