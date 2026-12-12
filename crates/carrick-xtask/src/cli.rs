@@ -202,6 +202,12 @@ pub enum Commands {
     ClaimTable(crate::claim_table::ClaimTableArgs),
 
     #[command(
+        name = "witness-hunks",
+        about = "Revert each production hunk in a scratch worktree and verify witness tests turn red (#3987)"
+    )]
+    WitnessHunks(crate::witness_hunks::WitnessHunksArgs),
+
+    #[command(
         name = "guest-copy-debt",
         about = "Ratchet guest-copy error collapses and bool copy trait methods"
     )]
@@ -396,6 +402,8 @@ pub enum CliError {
     TrustedSteps(#[from] crate::trusted_steps::TrustedStepsError),
     #[error(transparent)]
     ClaimTable(#[from] crate::claim_table::ClaimTableError),
+    #[error(transparent)]
+    WitnessHunks(#[from] crate::witness_hunks::WitnessHunksError),
 }
 
 pub fn resolve_repo_info(root: Option<&Path>) -> Result<RepoInfo, CliError> {
@@ -929,6 +937,11 @@ where
         Commands::ClaimTable(args) => {
             let root = cli.root.unwrap_or_else(|| PathBuf::from("."));
             crate::claim_table::run(&root, args, writer)?;
+            Ok(())
+        }
+        Commands::WitnessHunks(args) => {
+            let info = resolve_repo_info(cli.root.as_deref())?;
+            crate::witness_hunks::run(&info.repository_root, &args, writer)?;
             Ok(())
         }
     }

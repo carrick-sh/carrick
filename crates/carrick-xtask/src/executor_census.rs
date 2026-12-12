@@ -787,7 +787,10 @@ type ParsedCrateSources = (BTreeMap<String, (String, syn::File)>, BTreeSet<Strin
 /// Discover every `.rs` file under `<crate>/src/` and prove which files are
 /// test-only using only crate-level `#![cfg(test)]` and the module tree
 /// (`#[cfg(test)] mod ...`). Unreachable files stay production (fail-closed).
-fn discover_crate_src_files(root: &Path, crate_dir: &Path) -> Result<ParsedCrateSources, String> {
+pub(crate) fn discover_crate_src_files(
+    root: &Path,
+    crate_dir: &Path,
+) -> Result<ParsedCrateSources, String> {
     let src_dir = crate_dir.join("src");
     if !src_dir.is_dir() {
         return Ok((BTreeMap::new(), BTreeSet::new()));
@@ -1049,7 +1052,7 @@ impl<'ast> Visit<'ast> for TestLineCollector<'_> {
     }
 }
 
-fn compute_test_line_bitmap(source: &str, ast: &syn::File) -> Vec<bool> {
+pub(crate) fn compute_test_line_bitmap(source: &str, ast: &syn::File) -> Vec<bool> {
     let total = source.lines().count();
     let mut bitmap = vec![false; total];
     if attrs_test_only(&ast.attrs) {
