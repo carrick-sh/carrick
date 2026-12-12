@@ -312,3 +312,12 @@ The implementation reused existing mechanisms where §5 planned new ones:
   with a pending signal (`ExitPending`), and the `Ring` venue fails the run.
   The run census now publishes `lifecycle_declines` by name, and a CLI
   witness asserts the visible failure and the count of exactly one.
+- **Fork children (claim narrowed).** `leader_exit_venue` answers `Ring` for
+  a fork child too, but the entryless leader path never runs there: a fork
+  child's first thread is born with a pool entry (`fork_publish` claims and
+  `record_born`s it on the child's page), so its raw exit is an ordinary
+  member exit with ABI admission. The entryless path serves only the run
+  root. `mounted_static_x86_fork_child_leader_raw_exit_reports_last_thread_code`
+  guards the fork child's end-to-end result (the parent's `wait4` sees the
+  last thread's code); removing the entryless `Ring` arm leaves it green,
+  which is the evidence for the narrowing.
