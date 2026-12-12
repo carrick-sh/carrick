@@ -151,8 +151,16 @@ run_kernel_mutant M4 "$PP_TEST" "test $PP_TEST ... FAILED"
 
 # M5: prepare_host_backend skips with_prepared_launch for SoftAarch64 (loses private PID ns)
 mutate "$PREPARE" \
-    'let mut dispatcher = if plan.page.backend.uses_prepared_launch() {' \
-    'let mut dispatcher = if plan.page.backend.is_x86_cpl0() {'
+    '    if let Some((id, scratch)) = &managed_scratch {
+        record_detached_scratch(id, scratch);
+    }
+
+    let mut dispatcher = if plan.page.backend.uses_prepared_launch() {' \
+    '    if let Some((id, scratch)) = &managed_scratch {
+        record_detached_scratch(id, scratch);
+    }
+
+    let mut dispatcher = if plan.page.backend.is_x86_cpl0() {'
 run_runtime_mutant M5 lib "$RT_TEST" "test $RT_TEST ... FAILED"
 
 # M6: Linux/AArch64 execute arm refuses SoftAarch64
@@ -176,7 +184,7 @@ run_runtime_mutant M8 lib "$RT_TEST" "test $RT_TEST ... FAILED"
 # M9: drive_root_pool drops SoftHostSignalScope before running pool (no host SIGTERM ingress)
 mutate "$SOFT_A64" \
     'let host_signals = SoftHostSignalScope::bind(engine);' \
-    'let host_signals = SoftHostSignalScope::bind(engine); drop(host_signals); let host_signals = ();'
+    'let host_signals = SoftHostSignalScope::bind(engine); drop(host_signals); let host_signals = Box::new(());'
 run_runtime_mutant M9 a64_soft_run "$CLI_SIGTERM" "test $CLI_SIGTERM ... FAILED"
 
 # M10: boot_soft_root_with_dispatcher flattens AddressSpaceError to CarrierFailed (breaks 126 classification)

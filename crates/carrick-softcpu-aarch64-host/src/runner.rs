@@ -1916,9 +1916,10 @@ where
 
 /// Boot one soft A64 root onto an already-prepared `SyscallDispatcher`
 /// (`Runtime::prepare`'s OCI rootfs, bind mounts, credentials, seccomp,
-/// stdio sink, and container namespaces). Preserves [`AddressSpaceError`]
-/// on ELF/interpreter load failure so `carrick run` classifies 126/127
-/// identically to HVF and x86 CPL0 (#3953 L8a).
+/// stdio sink, and container namespaces). Preserves
+/// [`carrick_mem::memory::AddressSpaceError`] on ELF/interpreter load failure
+/// so `carrick run` classifies 126/127 identically to HVF and x86 CPL0
+/// (#3953 L8a).
 pub fn boot_soft_root_with_dispatcher<X>(
     mut dispatcher: SyscallDispatcher,
     config: &SoftSingleProcessConfig<'_>,
