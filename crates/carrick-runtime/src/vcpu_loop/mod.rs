@@ -1284,33 +1284,11 @@ where
     }
 
     fn publish_external_ingress(&mut self, kernel: &KernelState) -> Result<(), RuntimeError> {
-        let target = self
-            .service_kernel_context
-            .as_ref()
-            .and_then(signal_ingress_producer::HostIngressTarget::from_context);
-        if target.is_none() && self.external_signals.pending_event().is_none() {
-            if let Some(context) = self.service_kernel_context.as_ref()
-                && self.external_signals.entry_action(
-                    None,
-                    context.thread().registry_id(),
-                    kernel.dispatcher.host_signal.as_ref(),
-                ) == signal_ingress_producer::HostSignalEntryAction::MarkPendingHostWorkAndEnter
-            {
-                carrick_el1_abi::mark_pending_host_work_for_task(
-                    carrick_el1_abi::El1TaskId::from_linux_tid(context.thread().key().tid.raw()),
-                );
-            }
-            return Ok(());
-        }
-        let queue = carrick_el1_abi::signal_ingress_host().ok_or_else(|| {
-            RuntimeError::Configuration("native signal ingress has no shared reservation".into())
-        })?;
-        self.external_signals
-            .publish(queue, target, |tid| {
-                kernel.dispatcher.host_signal.take_pending_event_for(tid)
-            })
-            .map_err(|error| RuntimeError::Configuration(format!("external ingress: {error:?}")))?;
-        Ok(())
+        signal_ingress_producer::publish_loaded_ingress(
+            &mut self.external_signals,
+            self.service_kernel_context.as_ref(),
+            kernel.dispatcher.host_signal.as_ref(),
+        )
     }
 
     #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]

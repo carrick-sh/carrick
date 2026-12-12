@@ -9,6 +9,46 @@ pub(crate) use carrick_kernel::signal_ingress_producer::{
     HostIngressTarget, HostSignalEntryAction, HostSignalIngressProducer,
 };
 
+/// Publish pending host-signal ingress for the loaded task `context` at a
+/// stopped boundary: drain the host bridge into the native ingress queue
+/// when the task is a native signal owner, or mark its EL1 host-work
+/// doorbell when the bridge holds work it cannot target yet.
+///
+/// One owner for HVF (`ProductionHvpatchLoopState::publish_external_ingress`)
+/// and Soft A64 (native owner-wait cancellation, #3918): the ingress must be
+/// visible before an engine transfers a fatal owner wait to native custody.
+pub(crate) fn publish_loaded_ingress(
+    producer: &mut HostSignalIngressProducer,
+    context: Option<&carrick_kernel::kernel::KernelContext>,
+    host_signal: &dyn carrick_hal::HostSignalBridge,
+) -> Result<(), carrick_kernel::run_result::RuntimeError> {
+    let target = context.and_then(HostIngressTarget::from_context);
+    if target.is_none() && producer.pending_event().is_none() {
+        if let Some(context) = context
+            && producer.entry_action(None, context.thread().registry_id(), host_signal)
+                == HostSignalEntryAction::MarkPendingHostWorkAndEnter
+        {
+            carrick_el1_abi::mark_pending_host_work_for_task(
+                carrick_el1_abi::El1TaskId::from_linux_tid(context.thread().key().tid.raw()),
+            );
+        }
+        return Ok(());
+    }
+    let queue = carrick_el1_abi::signal_ingress_host().ok_or_else(|| {
+        carrick_kernel::run_result::RuntimeError::Configuration(
+            "native signal ingress has no shared reservation".into(),
+        )
+    })?;
+    producer
+        .publish(queue, target, |tid| host_signal.take_pending_event_for(tid))
+        .map_err(|error| {
+            carrick_kernel::run_result::RuntimeError::Configuration(format!(
+                "external ingress: {error:?}"
+            ))
+        })?;
+    Ok(())
+}
+
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) fn retained_ring_owner_control<'a>(
     owner: &carrick_x86_cpl0_host::cpl0_boot::LoadedRingOwnerControl<'a>,
