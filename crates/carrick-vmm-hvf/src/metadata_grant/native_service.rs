@@ -2783,4 +2783,345 @@ mod intake_tests {
             Err(ServiceError::Busy)
         );
     }
+
+    /// Production-entry witness (#3912): a native child's selected file
+    /// fault whose host byte source this carrier no longer retains, served by
+    /// `<NativeService as Aarch64NativeService>::supply` with
+    /// `ServiceFaultSupply::Backing`. The MM's live reservation root decides,
+    /// through the shared `answer_absent_file_source`:
+    /// - the selected incarnation is still live: the run fails, and the
+    ///   request stays unanswered;
+    /// - a sibling thread holds the root: the member parks on the MM's
+    ///   `Reservations` release ("not now"), and that holder's release moves
+    ///   the revision it parked on;
+    /// - after the sibling's unmap: `Supplied` with an empty reply, so the
+    ///   ring reruns the fault.
+    ///
+    /// Before #3922 this site failed the whole run on every absent source.
+    #[test]
+    fn native_child_backing_supply_answers_an_absent_source_from_the_reservation_root() {
+        use carrick_aarch64::persistent::Aarch64NativeService as _;
+        use carrick_core::mm::reservation::{
+            Decision, NoRootWait, ResolvedReservationNodes, RootReleaseVenue,
+        };
+        use carrick_core_abi::service::{
+            ServiceError, ServiceFaultSupply, ServiceOperation, ServiceResult,
+        };
+        use carrick_el1::memory::reservations::{Layout, SharedReservations};
+        use carrick_el1_abi::{
+            HostBackingIdentity, PortalGrantWindow, PortalOperation, PortalWaitCause,
+            ReservationBackingReceipt, ReservationCompletion, ReservationMm, ReservationProtection,
+            ReservationRange,
+        };
+        use carrick_guest_arch::{Access, FaultCause, FaultInfo, UserVa};
+        use carrick_sched_core::spaces::notification::{
+            SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
+        };
+        use std::sync::mpsc;
+
+        struct RestoreRegion(usize);
+        impl Drop for RestoreRegion {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_el1_region_host_ptr(self.0);
+            }
+        }
+        fn noop_deliver(
+            _: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+            _: carrick_sched_core::Waker,
+            _: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ) {
+        }
+        const VA: u64 = 0x4000_0000;
+        const FAULT: u64 = VA + 0x2000;
+
+        let _guard = crate::trap::foreign_mm_tests::global_state_test_lock();
+        let previous_region = carrick_el1_abi::get_el1_region_host_ptr();
+        let custody = Arc::new(crate::trap::CarrierVmCustody::new());
+        let generation = custody.begin_create().unwrap();
+        custody.commit_create(generation).unwrap();
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let region_ptr = region.as_mut_ptr();
+        carrick_el1_abi::record_el1_region_host_ptr(region_ptr as usize);
+        let _restore = RestoreRegion(previous_region);
+        // SAFETY: aligned zero-valid ABI records in owned TestEl1Region storage.
+        let zone = unsafe {
+            &*region_ptr
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        // SAFETY: the zero-valid reservation table at its real region offset.
+        let table = unsafe {
+            &*region_ptr
+                .add(carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize)
+                .cast::<SharedReservations>()
+        };
+        // The bootstrap metadata arena of the same owned region, as an
+        // address so the sibling thread below can share it.
+        let bootstrap =
+            region_ptr as usize + carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize;
+        let resolver = crate::metadata_grant::HostMetadataExtentResolver {
+            custody: &custody,
+            generation,
+        };
+        let release = SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Function(noop_deliver),
+        };
+        let nodes = || {
+            let mut nodes = ResolvedReservationNodes::default();
+            let arena = core::ptr::NonNull::new(bootstrap as *mut u8).unwrap();
+            // SAFETY: `arena` is this table's bootstrap metadata arena, and
+            // this table keeps every node in it (no dynamic extent resolves).
+            unsafe { nodes.refresh(table, &resolver, arena) }.unwrap();
+            nodes
+        };
+
+        // The native child: committed in this carrier's fork stock, with its
+        // space and reservation root admitted in the retained region.
+        let mm = ReservationMm::new(302).unwrap();
+        let child_root = crate::fork_stock::tests::register_test_child(
+            &custody,
+            carrick_guest_arch::CpuId::new(0),
+            mm,
+        );
+        // SAFETY: `register_test_child` commits `mm` at incarnation 1 under
+        // this carrier.
+        let handle = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                custody.transfer_carrier,
+                mm,
+                NonZeroU64::MIN,
+            )
+        };
+        let ttbr0 = child_root.address().raw();
+        let space = zone.spaces.publish_closed(mm.raw(), ttbr0, ttbr0).unwrap();
+        let index = space.index();
+        table
+            .publish(
+                index,
+                mm,
+                Layout {
+                    heap: ReservationRange::new(4096, VA).unwrap(),
+                    arena: ReservationRange::new(VA, VA + 0x1000_0000).unwrap(),
+                    brk: 4096,
+                    address_limit: u64::MAX,
+                    data_limit: u64::MAX,
+                    external_address_bytes: 0,
+                    external_data_bytes: 0,
+                },
+            )
+            .unwrap();
+        let selected = {
+            let view = nodes();
+            let mut root = RootReleaseVenue::new(table, release)
+                .unwrap()
+                .lock_el1_resolved(index, mm, &view, 0)
+                .unwrap();
+            assert_eq!(
+                root.incarnation().raw(),
+                handle.incarnation().get(),
+                "the root's incarnation is the committed child's"
+            );
+            root.import(
+                ReservationRange::new(VA, VA + 0x4000).unwrap(),
+                ReservationProtection::READ_WRITE,
+                false,
+            )
+            .unwrap();
+            root.finish_import().unwrap();
+            root.node(FAULT).unwrap().1
+        };
+        zone.spaces.open(space);
+
+        // The member the service answers, bound to its own wait queue.
+        let thread_identity = carrick_sched_core::ThreadIdentity {
+            tid: 1,
+            serial: 1,
+            mm: mm.raw(),
+            file_table: 1,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        };
+        let record = zone.record_ref(zone.alloc_record(thread_identity).unwrap());
+        let service_key =
+            carrick_sched_core::object_wait::ObjectWaitKey::native_service(record).unwrap();
+        zone.bind_object_wait(service_key, &carrick_sched_core::ShortLockSpin, &|_| {})
+            .unwrap();
+        let mut birth = birth();
+        birth.record = record;
+        birth.mm = handle;
+        let counters = Box::new(carrick_el1_abi::Counters::new());
+        let window = PortalGrantWindow {
+            operation: PortalOperation {
+                carrier: custody.transfer_carrier,
+                mm,
+                incarnation: handle.incarnation(),
+                sequence: NonZeroU64::new(0x8000_0000_0000_0003).unwrap(),
+            },
+            mapping_incarnation: selected,
+            range: ReservationRange::new(VA, VA + 0x4000).unwrap(),
+            protection: ReservationProtection::READ_WRITE,
+            fault_page: FAULT,
+            // A source this carrier's child custody never retained (or
+            // already retired): `sources.retain` misses it.
+            host_backing: Some(HostBackingIdentity::new(
+                NonZeroU64::new(0x8000_0000_0000_0011).unwrap(),
+                NonZeroU64::new(0x8000_0000_0000_0013).unwrap(),
+                0,
+            )),
+            fork_sequence: None,
+        };
+        // One fresh request per step, each with its own cell and reply slot.
+        let serve = |step: u64| {
+            let cell = Box::new(ServiceCell::new());
+            cell.bind(birth).unwrap();
+            let request = cell
+                .publish_with_reply(
+                    birth,
+                    SnapshotGeneration::from_raw(step),
+                    ServiceOperation::Fault(FaultInfo {
+                        address: UserVa::new(FAULT),
+                        access: Access::Read,
+                        cause: FaultCause::Translation,
+                    }),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let mut identity = thread_identity;
+            identity.generation = step;
+            // SAFETY: `cell` outlives the ticket and `identity` matches `birth`.
+            let ticket = unsafe {
+                ServiceCell::claim_notice(
+                    ServicePin {
+                        cell: core::ptr::NonNull::from(cell.as_ref()),
+                        _mapping: None,
+                        _carrier: Arc::clone(&custody),
+                    },
+                    ServiceSelector::from(request.identity),
+                    NonZeroU64::MIN,
+                    identity,
+                )
+            }
+            .unwrap();
+            let reply = Box::new(carrick_el1_abi::PortalGrantSlot::new());
+            let service = NativeService {
+                census: core::ptr::NonNull::from(counters.as_ref()),
+                ticket,
+                custody: Arc::clone(&custody),
+                slot: carrick_sched_core::SlotId::new(0),
+                cow: Some(ServiceFaultSupply::Backing(window)),
+                reply: Some(NativeServiceReply::Fault(core::ptr::NonNull::from(
+                    reply.as_ref(),
+                ))),
+                _reply_pin: None,
+                exec_payload: None,
+            };
+            let supplied = service.supply(noop_deliver).map(|_| ());
+            let result = cell.consume(request.identity);
+            assert!(
+                reply.window().is_none() && !reply.has_outstanding_for(mm.raw()),
+                "an absent source publishes no grant"
+            );
+            (supplied, result)
+        };
+
+        // 1. The selected incarnation is still live: a broken invariant.
+        let (supplied, result) = serve(1);
+        let error = supplied.expect_err("a live selection with no source fails the run");
+        assert!(
+            error.to_string().contains("file fault source identity (1)"),
+            "{error}"
+        );
+        assert_eq!(result, Err(ServiceError::Busy), "no answer was published");
+
+        // 2. A sibling thread holds the root, then unmaps: the member parks
+        //    on `Reservations`, and the holder's release moves its revision.
+        let revision = || {
+            zone.space_entry(NonZeroU64::new(mm.raw()).unwrap())
+                .unwrap()
+                .notifications(handle.incarnation())
+                .unwrap()
+                .observe(SpaceWaitCause::Reservations)
+                .revision()
+        };
+        std::thread::scope(|scope| {
+            let (held_tx, held_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let nodes = &nodes;
+            let sibling = scope.spawn(move || {
+                // The venue is rebuilt here: its delivery is not `Send`.
+                let release = SpaceReleaseVenue {
+                    zone,
+                    waker: carrick_sched_core::Waker::Host,
+                    deliver: SpaceWakeDelivery::Function(noop_deliver),
+                };
+                let view = nodes();
+                let mut root = RootReleaseVenue::new(table, release)
+                    .unwrap()
+                    .lock_resolved(index, mm, &view, &NoRootWait)
+                    .unwrap();
+                held_tx.send(()).unwrap();
+                if go_rx.recv().is_ok() {
+                    let Decision::Work(unmap) = root
+                        .munmap(ReservationRange::new(VA, VA + 0x4000).unwrap())
+                        .unwrap()
+                    else {
+                        panic!("expected an unmap transaction");
+                    };
+                    // SAFETY: the VM-free fixture models completed retirement.
+                    let receipt = unsafe {
+                        ReservationCompletion::after_descriptor_and_backing_commit(
+                            unmap,
+                            ReservationBackingReceipt {
+                                receipt: unmap.sequence.raw(),
+                                granted_bytes: 0,
+                                returned_bytes: 0,
+                            },
+                        )
+                    }
+                    .unwrap();
+                    root.complete(receipt).unwrap();
+                }
+            });
+            held_rx.recv().unwrap();
+            let observed = revision();
+            let (supplied, result) = serve(2);
+            supplied.expect("a held root is \"not now\", never fatal");
+            let Ok(ServiceResult::Wait(wait)) = result else {
+                panic!("expected a Reservations wait, got {result:?}");
+            };
+            assert_eq!(wait.handle(), handle);
+            assert_eq!(wait.cause(), PortalWaitCause::Reservations);
+            assert_eq!(wait.revision(), observed);
+            go_tx.send(()).unwrap();
+            sibling.join().unwrap();
+            assert!(
+                revision() > observed,
+                "the holder's release wakes the parked member"
+            );
+        });
+
+        // 3. The rerun after the unmap: `Supplied`, empty reply, so the ring
+        //    reruns the fault against live descriptors.
+        let (supplied, result) = serve(3);
+        supplied.expect("a raced selection is not fatal");
+        assert_eq!(result, Ok(ServiceResult::Supplied));
+        let view = nodes();
+        assert!(
+            RootReleaseVenue::new(table, release)
+                .unwrap()
+                .lock_resolved(index, mm, &view, &NoRootWait)
+                .unwrap()
+                .node(FAULT)
+                .is_none()
+        );
+    }
 }
