@@ -1784,7 +1784,7 @@ ci-results:
     fi
     jq -e --arg event "${CI_EVENT:?}" --arg draft "${CI_DRAFT:-false}" --arg lower "${CI_LOWER_LAYER:-false}" '
       has("lint-clippy") and has("lint-gates") and has("xtask-tests-build") and has("loom") and
-      has("el1-native-tests") and has("el1-native-gate") and
+      has("el1-native-tests") and has("el1-native-gate") and has("x86-kvm-tests") and
       .changes.result == "success" and
       .["xtask-build"].result == "success" and
       (.["macos-authority"].result ==
@@ -1798,45 +1798,48 @@ ci-results:
          | if $event == "merge_group" then all(.[]; .result == "success")
            elif $event == "pull_request" and ($root.changes.outputs.heavy // "true") == "true" and ($root.changes.outputs.el1_native // "true") == "true" and ($is_lower | not) then all(.[]; .result == "success")
            else all(.[]; .result == "skipped") end) and
+       (.["x86-kvm-tests"].result ==
+         (if ($root.changes.outputs.heavy // "true") == "true" and ($root.changes.outputs.x86_kvm // "true") == "true" and ($is_lower | not) then "success"
+          else "skipped" end)) and
        if $event == "pull_request" then
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select(.key | startswith("macos-")))
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"]) | with_entries(select(.key | startswith("macos-")))
            | if ($root.changes.outputs.heavy // "true") == "true" and ($root.changes.outputs.macos // "true") == "true" and $draft != "true" and ($is_lower | not) then all(.[]; .result == "success")
              else all(.[]; .result == "skipped") end) and
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select(.key == "lint-clippy" or .key == "lint-gates" or .key == "xtask-tests-build"))
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"]) | with_entries(select(.key == "lint-clippy" or .key == "lint-gates" or .key == "xtask-tests-build"))
            | select(length == 3)
            | if ($root.changes.outputs.heavy // "true") == "true" then all(.[]; .result == "success")
              else all(.[]; .result == "skipped") end) and
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"])["lint-domains"]
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"])["lint-domains"]
            | if ($root.changes.outputs.heavy // "true") == "true" then .result == "success"
              else .result == "skipped" end) and
          # Hosted Linux checks, lints and cross-compiles run on drafts too, so a
          # draft shows the failures ci-ok would raise at ready time. Only a job
          # outside this list waits for ready-for-review: the Linux unit lane
          # (linux-unit-arm, linux-unit-x86) is outside it (#2846).
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select((.key | startswith("macos-") | not) and .key != "actionlint" and .key != "linked-issue" and .key != "commit-trailers" and .key != "trusted-steps" and .key != "lint-clippy" and .key != "lint-gates" and .key != "xtask-tests-build" and .key != "lint-domains" and (.key | IN("portable", "loom", "x86-host-tests", "x86-soft-tests", "linux-doc", "cross-check-linux", "kernel-linux-native", "cross-check-freebsd", "cross-check-netbsd", "cross-check-macos"))))
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"]) | with_entries(select((.key | startswith("macos-") | not) and .key != "actionlint" and .key != "linked-issue" and .key != "commit-trailers" and .key != "trusted-steps" and .key != "lint-clippy" and .key != "lint-gates" and .key != "xtask-tests-build" and .key != "lint-domains" and (.key | IN("portable", "loom", "x86-host-tests", "x86-soft-tests", "linux-doc", "cross-check-linux", "kernel-linux-native", "cross-check-freebsd", "cross-check-netbsd", "cross-check-macos"))))
            | if ($root.changes.outputs.heavy // "true") == "true" and ($is_lower | not) then all(.[]; .result == "success")
              else all(.[]; .result == "skipped") end) and
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select((.key | startswith("macos-") | not) and .key != "actionlint" and .key != "linked-issue" and .key != "commit-trailers" and .key != "trusted-steps" and .key != "lint-clippy" and .key != "lint-gates" and .key != "xtask-tests-build" and .key != "lint-domains" and (.key | IN("portable", "loom", "x86-host-tests", "x86-soft-tests", "linux-doc", "cross-check-linux", "kernel-linux-native", "cross-check-freebsd", "cross-check-netbsd", "cross-check-macos") | not)))
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"]) | with_entries(select((.key | startswith("macos-") | not) and .key != "actionlint" and .key != "linked-issue" and .key != "commit-trailers" and .key != "trusted-steps" and .key != "lint-clippy" and .key != "lint-gates" and .key != "xtask-tests-build" and .key != "lint-domains" and (.key | IN("portable", "loom", "x86-host-tests", "x86-soft-tests", "linux-doc", "cross-check-linux", "kernel-linux-native", "cross-check-freebsd", "cross-check-netbsd", "cross-check-macos") | not)))
            | if ($root.changes.outputs.heavy // "true") == "true" and $draft != "true" and ($is_lower | not) then all(.[]; .result == "success")
              else all(.[]; .result == "skipped") end) and
          (.["linked-issue"].result == "success") and
          (.["commit-trailers"].result == "success") and
          (.["trusted-steps"].result == "success") and
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]).actionlint
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"]).actionlint
            | if ($root.changes.outputs.workflows // "false") == "true" then .result == "success"
              else .result == "skipped" end)
-       elif $root.changes.outputs.heavy == "true" and $root.changes.outputs.macos == "true" and ($root.changes.outputs.el1_native // "true") == "true" and ($is_lower | not) then
+       elif $root.changes.outputs.heavy == "true" and $root.changes.outputs.macos == "true" and ($root.changes.outputs.el1_native // "true") == "true" and ($root.changes.outputs.x86_kvm // "true") == "true" and ($is_lower | not) then
          # Merge groups run macOS build, clippy and the authority census;
          # the unit and integration suites ran on the PR and run nightly.
          ["macos-unit-a", "macos-unit-b", "macos-integration"] as $pr_only |
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select(.key as $k | $pr_only | index($k) | not)) | all(.[]; .result == "success")) and
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select(.key as $k | $pr_only | index($k)))
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"]) | with_entries(select(.key as $k | $pr_only | index($k) | not)) | all(.[]; .result == "success")) and
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"]) | with_entries(select(.key as $k | $pr_only | index($k)))
            | if $event == "merge_group" then all(.[]; .result == "skipped") else all(.[]; .result == "success") end)
-       elif $root.changes.outputs.heavy == "true" and $root.changes.outputs.macos == "false" and ($root.changes.outputs.el1_native // "true") == "true" and ($is_lower | not) then
+       elif $root.changes.outputs.heavy == "true" and $root.changes.outputs.macos == "false" and ($root.changes.outputs.el1_native // "true") == "true" and ($root.changes.outputs.x86_kvm // "true") == "true" and ($is_lower | not) then
          # Linux-only (vars.CARRICK_CI_MACOS == "off", owner 2026-11-22 #231):
          # every non-macOS job must succeed and every macOS job must be skipped.
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select(.key | startswith("macos-") | not)) | all(.[]; .result == "success")) and
-         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"]) | with_entries(select(.key | startswith("macos-"))) | all(.[]; .result == "skipped"))
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"]) | with_entries(select(.key | startswith("macos-") | not)) | all(.[]; .result == "success")) and
+         (del(.changes, .["xtask-build"], .["macos-authority"], .["el1-native-tests"], .["el1-native-gate"], .["x86-kvm-tests"]) | with_entries(select(.key | startswith("macos-"))) | all(.[]; .result == "skipped"))
        else false end)
     ' <<< "${CI_NEEDS:?}"
     child_pr=$(jq -r '.changes.outputs.child_pr // empty' <<< "${CI_NEEDS}" 2>/dev/null || true)
