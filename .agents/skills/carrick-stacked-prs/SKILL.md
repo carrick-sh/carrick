@@ -9,7 +9,11 @@ Dependent PRs land as a native GitHub stack (#468). Don't wait for a base
 to merge before starting the next slice, and don't fold PRs into a
 hand-built landing branch. GitHub references:
 [CLI](https://docs.github.com/en/pull-requests/reference/stacked-prs-cli-commands),
-[merging](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/merging-stacked-pull-requests).
+[merging](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/merging-stacked-pull-requests),
+[reference](https://docs.github.com/en/pull-requests/reference/stacked-pull-requests),
+[troubleshooting](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-stacked-pull-requests).
+Re-read them before landing a stack; this skill was last checked against
+them on 2026-12-12 (gh 2.105, gh-stack 0.3.0).
 
 ## When to stack
 
@@ -51,6 +55,16 @@ gh stack view                                 # layers, PRs and their state
   `gh stack rebase` (cascades upward; on conflict resolve, `git add`,
   `gh stack rebase --continue`) and `gh stack push` (force-with-lease per
   branch, not atomic: rerun it if a branch is rejected).
+- **Adopting PRs that are already open** (the usual case: each lane
+  opened its own draft on a VM): `gh stack link <bottom PR> <next PR> ...`
+  from any checkout, bottom to top. Pass PR numbers, not branch names:
+  branch arguments are pushed. It needs no local tracking, and it
+  retargets any PR whose base doesn't match the chain. GitHub also offers
+  a "turn into a stack" banner on a chain of open PRs.
+- **CI runs on every layer.** Each layer is checked as if it targets the
+  stack's base (`main`): rulesets, required checks and `pull_request`
+  workflows all apply. A layer's merge needs every layer below it approved
+  and green.
 - **Main moved:** `gh stack sync` fetches, rebases the stack onto trunk
   only if needed, and pushes.
 - Never `git stash` and never `git add -A` (AGENTS.md); commit WIP instead.
@@ -99,8 +113,13 @@ gh stack view                                 # layers, PRs and their state
    - A bare number is read as a **stack** number first. Stack numbers share
      the PR number range: stack #1120 is the #1061/#1119 stack, not PR
      #1120. Look stacks up with `gh api repos/carrick-sh/carrick/stacks`.
-   - Plain `gh pr merge` and admin bypass are refused for a stacked PR,
-     which is why step 2 unstacks first.
+   - GitHub documents (2026-12-12) that queued layers "can land in
+     separate groups rather than all at once", that ejecting a layer
+     ejects every layer above it, and that `gh stack merge` refuses
+     drafts. That matches what we saw, so collapsing stays the rule.
+   - Bypass merges only the **bottom** layer of a stack, never the whole
+     stack, and auto-merge on a stacked PR applies to every layer below
+     it. That is why step 2 unstacks first.
    - `gh stack modify` is refused while any layer is queued.
 5. After landing: remove every layer's branch, worktree and `target/` on
    every host.
