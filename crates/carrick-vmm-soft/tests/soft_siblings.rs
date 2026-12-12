@@ -560,6 +560,40 @@ fn two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read() {
     assert_eq!(stdout, b"ok");
 }
 
+/// #3955 / #2547 (L5c): two live soft x86 vCPUs agree on
+/// `clock_gettime(CLOCK_MONOTONIC)` when the carrier's block floor outruns
+/// host time (`FLOOR_TICKS = 1 << 20`, matching `RDTSC` above). Thread 0 burns
+/// more than `CHAIN_QUANTUM` blocks per turn while thread 1 reads `CLOCK_MONOTONIC`
+/// immediately upon handoff; independent per-vCPU clocks diverge deterministically
+/// and fail with exit 98.
+#[test]
+fn two_soft_vcpus_agree_on_clock_monotonic_under_block_floor() {
+    if run_with_two_exposed_cpus("two_soft_vcpus_agree_on_clock_monotonic_under_block_floor") {
+        return;
+    }
+    const FLOOR_TICKS: u64 = 1 << 20;
+    let (exit_code, stdout) = run_production_c_fixture_on(
+        "../carrick-cli/tests/fixtures/x86_clock_monotonic_two_vcpus.c",
+        &[
+            "-nostdlib",
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+            "-DREQUIRE_VCPU_01=1",
+            "-DMIN_ELAPSED_MS=200",
+        ],
+        std::num::NonZeroU64::new(FLOOR_TICKS),
+    );
+    assert_eq!(
+        exit_code,
+        Some(7),
+        "98: cross-vCPU CLOCK_MONOTONIC step back (independent clocks); \
+         97: per-CPU step back; 93: did not run on both vCPU 0 and vCPU 1; \
+         90: block floor did not drive CLOCK_MONOTONIC"
+    );
+    assert_eq!(stdout, b"clock=ok\n");
+}
+
 #[test]
 fn peer_code_write_invalidates_cached_instruction_and_executes_new_bytes() {
     if run_with_two_exposed_cpus(
