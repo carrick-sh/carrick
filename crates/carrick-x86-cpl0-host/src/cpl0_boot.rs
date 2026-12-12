@@ -8906,11 +8906,24 @@ impl FileExecution {
         false
     }
 
+    /// Take exclusive admission, or refuse. A poisoned acquisition still
+    /// owns the gate for a moment: route that guard through the writer's
+    /// release so a reader refused meanwhile is woken, then refuse.
     fn try_write(&self) -> Option<FileExecutionWriter<'_>> {
-        Some(FileExecutionWriter {
-            source: self,
-            guard: Some(self.gate.try_write().ok()?),
-        })
+        match self.gate.try_write() {
+            Ok(guard) => Some(FileExecutionWriter {
+                source: self,
+                guard: Some(guard),
+            }),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                drop(FileExecutionWriter {
+                    source: self,
+                    guard: Some(poisoned.into_inner()),
+                });
+                None
+            }
+        }
     }
 
     /// Take the real writer in a controlled admission witness.
