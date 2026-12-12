@@ -2,8 +2,9 @@
  * #3918 N1: pipe reads whose destinations are not resident when EL1's copy
  * runs: one parked in EL1 and resumed into an untouched MAP_PRIVATE file
  * page, one into an untouched anonymous page. A task with a native process
- * service completes both in ring; EL1 hands an operation back to the host
- * (`IPC_HANDBACK_NR`) only for a task without one.
+ * service completes both in ring: EL1's pipe and splice handback sites hand
+ * an operation back to the host (`IPC_HANDBACK_NR`) only for a task without
+ * one.
  * Zero timing sleeps; on one vCPU seat exactly one thread is runnable.
  *
  * Protocol:
@@ -107,17 +108,6 @@ static char *mmap_untouched_page(void) {
         return (char *)0;
     }
     return (char *)addr;
-}
-
-static int force_host_crossing(void) {
-    char *page = mmap_untouched_page();
-    if (!page) {
-        return -1;
-    }
-    if (sys2(215, (u64)page, 4096) != 0) {
-        return -1;
-    }
-    return 0;
 }
 
 static int join_tid(volatile u32 *tidword) {

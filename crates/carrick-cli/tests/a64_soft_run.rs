@@ -519,11 +519,15 @@ fn soft_run_two_threads_pipe_read_into_untouched_mmap_page() {
 /// anonymous page, both complete in ring with the right bytes (stdout
 /// `HANDBACK\n`, exit 42, zero forwarded `read`).
 ///
-/// A production soft task has a native process service, so EL1 never uses
-/// the host-only `IPC_HANDBACK_NR` ABI (`native_signals` guards every
-/// handback site in `carrick-el1-linux` `ipc.rs`): the seat's `HostTrap`
-/// handback arm stays at zero here. Hosted arm64 run 48916856925 read
-/// `ipc_handbacks == 0`; only a mailbox-only image reaches that arm
+/// A production soft task has a native process service, so EL1's pipe and
+/// splice handbacks take their native branch (`native_signals` guards each
+/// handback site in `carrick-el1-linux` `ipc.rs` and `ipc/splice.rs`): the
+/// seat's `HostTrap` handback arm stays at zero on this row. Hosted arm64
+/// run 48916856925 read `ipc_handbacks == 0`. The arm is not dead for a
+/// native task: `ipc/epoll.rs` `pin_epoll`'s `restart` still hands back
+/// `IpcHandback::Restart` when another thread replaces the epoll fd between
+/// the snapshot and the pin. A mailbox-only image reaches the arm
+/// deterministically
 /// (`soft_a64_ipc_handback_route_completes_via_complete_forward_and_preserves_el0_state`).
 #[test]
 fn soft_run_pipe_read_into_non_resident_pages_completes_in_ring_without_handback() {
