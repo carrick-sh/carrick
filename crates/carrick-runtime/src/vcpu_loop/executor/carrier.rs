@@ -172,12 +172,12 @@ pub(crate) trait CarrierSeat: Send + Sized + 'static {
         kick: &KickOf<Self>,
     ) -> Result<ArmedKick<Self::Cpu>, TrapError>;
 
-    /// Enter the loaded task. The entry is refused without its armed kick.
     /// Snapshot a release source before the actual read-side admission probe.
     fn entry_release_source(&self) -> Option<&dyn EntryReleaseSource> {
         None
     }
 
+    /// Enter the loaded task. The entry is refused without its armed kick.
     fn run_loaded(
         &mut self,
         task: Self::TaskId,
@@ -886,8 +886,8 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
         }
     }
 
-    /// Charge one loaded guest entry against the run's budgets and return
-    /// the run's entry count.
+    /// Charge one loaded entry attempt against this lane's budget. A proven
+    /// admission refusal returns the reservation before any guest stop.
     fn reserve_loaded_entry(&self) -> Result<(), TrapError> {
         let lane_exited = self
             .loaded_exits
