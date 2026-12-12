@@ -34983,7 +34983,7 @@
     {
       "family": "k1_inspect_misc",
       "operation": "write_for_io",
-      "owner": "carrick_kernel::dispatch::fs::attr::FsView<'a>::retarget_lower_description",
+      "owner": "carrick_kernel::dispatch::fs::attr::FsView<'a>::with_held_lower_copied_up",
       "lane": "shared",
       "ceiling": 1
     },

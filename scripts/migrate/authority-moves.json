@@ -334,7 +334,7 @@
   ],
   "authority_debt_admissions": [
     {
-      "owner": "carrick_kernel::dispatch::fs::attr::FsView<'a>::retarget_lower_description",
+      "owner": "carrick_kernel::dispatch::fs::attr::FsView<'a>::with_held_lower_copied_up",
       "issue": 3606
     },
     {
