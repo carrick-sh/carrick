@@ -12010,6 +12010,9 @@ fn loaded_pool_preserves_run_on_file_admission_busy() {
     use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
     use std::sync::{Arc, Once, mpsc};
 
+    // The marker fixture takes three actual entries on the sole loaded CPU.
+    // Leaving the refused attempt charged would exhaust that same budget.
+    const ENTRY_BUDGET: usize = 3;
     carrick_test_support::require_kvm!();
     let test = "loaded_pool_preserves_run_on_file_admission_busy";
     if !is_bounded_child(test) {
@@ -12067,7 +12070,7 @@ fn loaded_pool_preserves_run_on_file_admission_busy() {
             carrier,
             root,
             dispatcher,
-            64,
+            ENTRY_BUDGET,
             64,
             Arc::new(move |_, _| {
                 first.call_once(|| {
@@ -12080,6 +12083,7 @@ fn loaded_pool_preserves_run_on_file_admission_busy() {
 
     let outcome = result.expect("pre-entry contention must not end the run");
     assert_eq!(outcome.teardown_death, None);
+    assert_eq!(outcome.run.traps, ENTRY_BUDGET);
     assert_eq!(
         (outcome.run.exit_code, outcome.run.stdout.as_slice()),
         (0, &b"X\n"[..])
