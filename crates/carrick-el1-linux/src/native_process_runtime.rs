@@ -16993,6 +16993,19 @@ mod tests {
     }
     #[test]
     fn nonleader_thread_forks_through_its_authenticated_process_owner() {
+        nonleader_thread_fork(false);
+    }
+
+    /// #3958: once a ring-owned leader retired as a zombie, its record index
+    /// is released and may be reused. A surviving worker's production fork
+    /// must name itself, its own live record, as the child's caller, never
+    /// the reused index's new owner (serial 777 here).
+    #[test]
+    fn nonleader_fork_after_leader_record_reuse_names_the_live_caller() {
+        nonleader_thread_fork(true);
+    }
+
+    fn nonleader_thread_fork(reuse_leader_record: bool) {
         // SAFETY: the lazily committed mapping owns the complete zero-valid compact zone.
         let zone = unsafe {
             carrick_zeroed_pages::ZeroedBox::<ZoneTables<ParkedContextWords>>::new_zeroed()
@@ -17029,21 +17042,22 @@ mod tests {
         zone.publish_slot(slot, 1, Some(0), 1, &carrick_sched_core::OwedPasses::new());
         zone.enter_guest(slot);
         zone.install_space(slot, 1).unwrap();
-        zone.current_or_new(
-            slot,
-            ThreadIdentity {
-                tid: 41,
-                serial: 101,
-                mm: 1,
-                file_table: 5,
-                generation: 11,
-                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                affinity: 1,
-                lifecycle_page: &page as *const _ as u64,
-                control_slot: &leader_control as *const _ as u64,
-            },
-        )
-        .unwrap();
+        let leader_record = zone
+            .current_or_new(
+                slot,
+                ThreadIdentity {
+                    tid: 41,
+                    serial: 101,
+                    mm: 1,
+                    file_table: 5,
+                    generation: 11,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1,
+                    lifecycle_page: &page as *const _ as u64,
+                    control_slot: &leader_control as *const _ as u64,
+                },
+            )
+            .unwrap();
         let source = BornInZoneSource { zone: &zone, slot };
         let thread = CurrentTask::new();
         let runtime = Arc::new(
@@ -17171,11 +17185,47 @@ mod tests {
                 &mut service,
             )
             .unwrap();
+        if reuse_leader_record {
+            // The leader's release (as the ring retirement does) frees its
+            // index; the next allocation reuses it for another thread.
+            zone.free_record(leader_record);
+            let reused = zone
+                .alloc_record(ThreadIdentity {
+                    tid: 44,
+                    serial: 777,
+                    mm: 1,
+                    file_table: 5,
+                    generation: 14,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1,
+                    lifecycle_page: &page as *const _ as u64,
+                    control_slot: &leader_control as *const _ as u64,
+                })
+                .unwrap();
+            assert_eq!(reused, leader_record, "the leader's index is reused");
+        }
         let LifecycleOutcome::Returned { result, .. } = process.fork(ProcessForkChildTid::NONE)
         else {
             panic!("thread fork return");
         };
         assert_eq!(result.raw(), 42);
+        let child_entry = child_page
+            .entry_ref_for_visible_tid(42)
+            .expect("the child's first thread");
+        let born = child_page.born_record(child_entry).expect("born record");
+        if reuse_leader_record {
+            assert_eq!(
+                (born.caller_task, born.caller_serial),
+                (43, 103),
+                "the caller is the forking worker's live record"
+            );
+        } else {
+            assert_eq!(
+                (born.caller_task, born.caller_serial),
+                (41, 101),
+                "a live leader record still names the process's caller"
+            );
+        }
         let leader_key = TaskKey {
             id: carrick_personality_linux::identity::task_id_from_linux_pid(41).unwrap(),
             serial: TaskSerial::from_raw_u64(11).unwrap(),
