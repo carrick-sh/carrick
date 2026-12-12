@@ -416,29 +416,37 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     body
 }
 
-#[test]
-fn cpl0_forward_trap_routes_host_file_and_immediate_settlement() {
-    let trap = between(
+fn cpl0_trap_source() -> &'static str {
+    between(
         include_str!("../../cpl0.rs"),
         "fn service_syscall_trap(",
         "impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeatFactory",
-    );
+    )
+}
+
+#[test]
+fn cpl0_forward_trap_routes_captured_host_file_to_run_census() {
     let host_file = between(
-        trap,
+        cpl0_trap_source(),
         "let decision = match decision",
         "Cpl0ForwardDecision::Seat(",
     );
     let host_file: String = host_file.split_whitespace().collect();
     assert!(
-        host_file.contains(
-            "letsource=serve_captured_host_file(&dispatcher,authority,&binding.host_root_resources,&mutrecord,&self.stats,)?;"
-        ) && host_file.contains("venue.complete_host_file(address,&mutrecord,source,"),
+        host_file.contains(concat!(
+            "letsource=serve_captured_host_file(",
+            "&dispatcher,authority,&binding.host_root_resources,&mutrecord,&self.stats,)?;"
+        )) && host_file.contains("venue.complete_host_file(address,&mutrecord,source,"),
         "the live CPL0 host-file stop must serve and copy back the same record using the run census"
     );
+}
+
+#[test]
+fn cpl0_immediate_forward_routes_disposition_lowering() {
     let immediate = between(
-        trap,
-        "Cpl0ForwardDecision::Immediate(disposition) =>",
-        "lane.scheduler().poke_executor_control()",
+        cpl0_trap_source(),
+        "drop(dispatcher);",
+        "// A physical peer parked after HLT",
     );
     assert!(
         immediate.contains("match lower_forwarded_outcome(disposition)"),

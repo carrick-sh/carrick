@@ -1688,6 +1688,8 @@ mod tests {
         // A valid record with no access context cannot resolve a ring child's path.
         let mut record = vec![0; host_file::record_len(0, 0).unwrap()];
         host_file::encode(&mut record, header, &[], 0).unwrap();
+        assert!(host_file::HostFileRequestView::parse(&mut record).is_ok());
+        assert!(host_file::reply(&record).is_none());
         stats.record(ForwardClass::Host("host-file")).unwrap();
         let source = serve_captured_host_file(
             &dispatcher,
