@@ -44,10 +44,11 @@ use carrick_softcpu_aarch64_host::{
 
 use super::aarch64::Aarch64LoadIdentity;
 use super::forward::{
-    ForwardBinding, ForwardDecision, ForwardDisposition, ForwardRequest, ForwardSeat,
-    GuestDeathSignal, GuestExitStatus, GuestTerminal, HostAliasForward, HostContextCrossing,
-    RetainedForwardSlot, SeatForwardHost, SeatServed, SharedForwardHost, block_bound_forward,
-    resume_retained_forward, serve_seat_forward, settle_dispatched,
+    ForwardAction, ForwardBinding, ForwardDecision, ForwardDisposition, ForwardRequest,
+    ForwardSeat, GuestDeathSignal, GuestExitStatus, GuestTerminal, HostAliasForward,
+    HostContextCrossing, RetainedForwardSlot, SeatForwardHost, SeatServed, SharedForwardHost,
+    block_bound_forward, lower_forwarded_outcome, resume_retained_forward, serve_seat_forward,
+    settle_dispatched,
 };
 use super::{
     CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane,
@@ -2199,19 +2200,14 @@ impl SoftA64ExitService {
         frame: SoftA64ForwardFrame,
         disposition: ForwardDisposition,
     ) -> Result<ExecutorExit, TrapError> {
-        let value = match disposition {
-            ForwardDisposition::Return(value) => value,
-            ForwardDisposition::Refused(errno) => errno.guest_retval(),
-            ForwardDisposition::Exit(status) => {
-                lane.publish_exit(GuestTerminal::Exited(status))?;
-                return Ok(ExecutorExit::Exited);
-            }
-            ForwardDisposition::ThreadExit(status) => {
+        let value = match lower_forwarded_outcome(disposition) {
+            ForwardAction::Complete(value) => value,
+            ForwardAction::RetireThread(status) => {
                 let context = binding.fresh_context()?;
                 return Self::settle_thread_exit(lane, binding, &context, status);
             }
-            ForwardDisposition::Signaled(signal) => {
-                lane.publish_exit(GuestTerminal::Signaled(signal))?;
+            ForwardAction::EndProcess(terminal) => {
+                lane.publish_exit(terminal)?;
                 return Ok(ExecutorExit::Exited);
             }
         };
