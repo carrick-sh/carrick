@@ -675,6 +675,13 @@
       "ceiling": 331,
       "reason": "#3912: the native child absent-source production-entry witness (metadata_grant::native_service::intake_tests) drives NativeService::supply over the retained EL1 region built by the shared carrick-el1-linux mm_portal::test_support fixture (Region, VA, admit_notified, nodes), the same fixture the foreign_mm and user_transfer HVF tests use, so its root admission and node view match the shared ARM/x86 witness instead of a hand-built copy. Each fixture mention counts as a personality reference. It retires when the mm_portal fixture moves behind a neutral test-support crate under the #3734 ratchets.",
       "issue": 3734
+    },
+    {
+      "family": "personality_reach",
+      "crate_name": "carrick-softcpu-aarch64-host",
+      "ceiling": 8,
+      "reason": "#3954 (L9a): porting the 4 plain-HostBlockRunner soft A64 integration tests (soft_fork_refusal, soft_pipe_readiness, soft_topology, boot_probe) off run_single_process onto the production executor pool entry run_soft_a64_root adds one Linux-arm64 dev-dependency on carrick-runtime (mirroring carrick-vmm-kvm/Cargo.toml:47-48). No normal dependency or production personality edge is added; this dev-dep retires when #3816 moves the soft A64 carrier seat out of carrick-runtime into a backend crate.",
+      "issue": 3816
     }
   ]
 }
