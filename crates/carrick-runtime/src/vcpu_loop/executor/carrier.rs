@@ -96,6 +96,54 @@ pub(crate) trait CarrierSeatFactory: Send + Sync + 'static {
     fn claim(&self, slot: usize) -> Result<Self::Seat, TrapError>;
 }
 
+/// A release revision observed before the physical entry probe.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryReleaseRevision(u64);
+
+impl EntryReleaseRevision {
+    pub(crate) const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type EntryWakeSender = mpsc::SyncSender<()>;
+
+/// A carrier-wide release source sampled before the backend's admission probe.
+pub(crate) trait EntryReleaseSource {
+    fn revision(&self) -> EntryReleaseRevision;
+    fn retain_wait(&self, observed: EntryReleaseRevision) -> EntryWait;
+}
+
+/// The observation associated with one refused physical entry. Allocation
+/// and source retention occur only after a real refusal from the backend.
+pub(crate) struct EntryWait {
+    enroll: Box<dyn FnOnce(std::sync::Weak<EntryWakeSender>) -> bool + Send>,
+}
+
+impl EntryWait {
+    pub(crate) fn new(
+        enroll: impl FnOnce(std::sync::Weak<EntryWakeSender>) -> bool + Send + 'static,
+    ) -> Self {
+        Self {
+            enroll: Box::new(enroll),
+        }
+    }
+
+    pub(super) fn enroll(self, wake: &Arc<EntryWakeSender>) -> bool {
+        (self.enroll)(Arc::downgrade(wake))
+    }
+}
+
+impl std::fmt::Debug for EntryWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntryWait").finish_non_exhaustive()
+    }
+}
+
 /// One bound carrier CPU seat: the ISA mechanics of entering the guest.
 pub(crate) trait CarrierSeat: Send + Sized + 'static {
     /// The carrier's identity of one loaded task. Each ISA names its own: the
@@ -125,6 +173,11 @@ pub(crate) trait CarrierSeat: Send + Sized + 'static {
     ) -> Result<ArmedKick<Self::Cpu>, TrapError>;
 
     /// Enter the loaded task. The entry is refused without its armed kick.
+    /// Snapshot a release source before the actual read-side admission probe.
+    fn entry_release_source(&self) -> Option<&dyn EntryReleaseSource> {
+        None
+    }
+
     fn run_loaded(
         &mut self,
         task: Self::TaskId,
@@ -835,7 +888,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
 
     /// Charge one loaded guest entry against the run's budgets and return
     /// the run's entry count.
-    fn charge_loaded_entry(&self) -> Result<usize, TrapError> {
+    fn reserve_loaded_entry(&self) -> Result<(), TrapError> {
         let lane_exited = self
             .loaded_exits
             .fetch_add(1, Ordering::AcqRel)
@@ -846,7 +899,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
                 "loaded carrier lane guest exit budget exceeded".into(),
             ));
         }
-        self.charge_total()
+        Ok(())
     }
 
     /// Charge one serviced idle stop against the run's budgets and return
@@ -937,7 +990,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
         {
             return service.resume_blocked(lane, &binding, task, submission);
         }
-        let exited = lane.charge_loaded_entry()?;
+        lane.reserve_loaded_entry()?;
         lane.seat.prepare_entry()?;
         // The token disarms on drop: every way out that does not enter the
         // guest, the error included, disarms exactly once (the vCPU still
@@ -963,9 +1016,20 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             return Ok(ExecutorExit::ResumeEl1);
         }
         service.entering_loaded(lane, &mut ingress)?;
+        let observed = lane
+            .seat
+            .entry_release_source()
+            .map(EntryReleaseSource::revision);
         let stopped = lane.seat.run_loaded(task, &armed);
         drop(armed);
+        if matches!(stopped, Err(TrapError::ExecutionAdmissionBusy))
+            && let Some((observed, source)) = observed.zip(lane.seat.entry_release_source())
+        {
+            lane.loaded_exits.fetch_sub(1, Ordering::AcqRel);
+            return Ok(ExecutorExit::DeferEntry(source.retain_wait(observed)));
+        }
         let stopped = stopped?;
+        let exited = lane.charge_total()?;
         match service.service_loaded_stop(
             lane,
             &binding,
@@ -1000,8 +1064,17 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
         let armed = lane.idle_armed.as_ref().ok_or(TrapError::ArmedKickRefused(
             carrick_hal::ArmRefusal::Unarmed,
         ))?;
-        let stopped = lane.seat.run_idle_peer(armed)?;
-        match service.service_idle_stop(lane, stopped)? {
+        let observed = lane
+            .seat
+            .entry_release_source()
+            .map(EntryReleaseSource::revision);
+        let stopped = lane.seat.run_idle_peer(armed);
+        if matches!(stopped, Err(TrapError::ExecutionAdmissionBusy))
+            && let Some((observed, source)) = observed.zip(lane.seat.entry_release_source())
+        {
+            return Ok(GuestIdleExit::DeferEntry(source.retain_wait(observed)));
+        }
+        match service.service_idle_stop(lane, stopped?)? {
             IdleStop::Idle => Ok(GuestIdleExit::Idle(SettledIdleSlot::admit(
                 self.zone_slot(),
             )?)),
