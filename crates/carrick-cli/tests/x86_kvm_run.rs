@@ -1321,6 +1321,56 @@ fn mounted_static_x86_root_raw_exit_then_worker_raw_exit_reports_the_last_code()
     compare_mounted_binary_with_native(&elf, b"W\n", 5, fixture);
 }
 
+/// #3958: the root registers an unmapped clear-tid word (0x1000) and raw
+/// `exit(5)`s beside a sibling. The kernel skips the faulting clear-tid
+/// store and still retires only the root thread; the sibling, after a
+/// 300 ms margin, writes `S` and calls `exit_group(7)` (native oracle
+/// `S\n`, status 7).
+#[test]
+fn mounted_static_x86_root_raw_exit_with_faulting_tid_word_keeps_sibling_running() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_root_raw_exit_tid_fault.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    compare_mounted_binary_with_native(&elf, b"S\n", 7, fixture);
+}
+
+/// #3958: after the root's raw `exit(3)`, the surviving worker clones and
+/// joins a short-lived thread (so a freed task record can be reused), then
+/// forks. The child sees `getppid` equal to the zombie leader's pid and the
+/// original pgid and sid; the worker reaps it with status 0 (native oracle
+/// `C\nW\n`, status 7).
+#[test]
+fn mounted_static_x86_survivor_fork_after_root_raw_exit_matches_native_identity() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_root_raw_exit_survivor_fork.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    compare_mounted_binary_with_native(&elf, b"C\nW\n", 7, fixture);
+}
+
+/// #3958: in a forked child, the leader raw `exit(3)`s beside a thread that
+/// then raw `exit(5)`s as the last thread. The root's `wait4` sees the
+/// child exit normally with the last thread's code 5, never the leader's 3
+/// (native oracle `F\n`, status 7).
+#[test]
+fn mounted_static_x86_fork_child_leader_raw_exit_reports_last_thread_code() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_fork_child_leader_raw_exit.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    compare_mounted_binary_with_native(&elf, b"F\n", 7, fixture);
+}
+
 /// With #2142 serving the x86 run root's execve, mounted static self-exec
 /// replaces the image and matches the native Linux oracle (`"E\n"`, exit 7).
 /// Function name retained until `.github/retired-tests.toml` retires the old name.
