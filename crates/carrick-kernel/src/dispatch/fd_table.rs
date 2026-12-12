@@ -1758,7 +1758,7 @@ struct HostFdOwner {
     /// description's remaining life so a reader that took a raw fd view
     /// before the swap (e.g. `description_stat_record`'s host `fstat`) still
     /// names the lower file, never a closed or reused fd number.
-    retired_lower: Option<HostFdRef>,
+    _retired_lower: Option<HostFdRef>,
 }
 
 impl Drop for HostFdOwner {
@@ -1816,7 +1816,7 @@ impl HostFdRef {
                 private_file_source,
                 offset_may_be_nonzero: std::sync::atomic::AtomicBool::new(false),
                 inode_identity: std::sync::OnceLock::new(),
-                retired_lower: None,
+                _retired_lower: None,
             }),
             _ipc_subscription: None,
         }
@@ -1836,7 +1836,7 @@ impl HostFdRef {
                 private_file_source,
                 offset_may_be_nonzero: std::sync::atomic::AtomicBool::new(false),
                 inode_identity: std::sync::OnceLock::new(),
-                retired_lower: None,
+                _retired_lower: None,
             }),
             _ipc_subscription: None,
         };
@@ -1960,7 +1960,7 @@ impl HostFdRef {
     /// once the held file has been copied up (#3963). `upper` adopts this
     /// descriptor's host file position, so the description's next read
     /// continues where the lower left off, and keeps this lower descriptor
-    /// open for its own life (see `HostFdOwner::retired_lower`). The caller
+    /// open for its own life (see `HostFdOwner::_retired_lower`). The caller
     /// holds the description's write guard, so no read moves the position
     /// between the two seeks.
     pub(crate) fn retarget_to_upper(
@@ -1987,7 +1987,7 @@ impl HostFdRef {
             private_file_source: carrick_guest_mem::PrivateFileSource::Mutable,
             offset_may_be_nonzero: std::sync::atomic::AtomicBool::new(offset != 0),
             inode_identity: std::sync::OnceLock::from(upper_identity),
-            retired_lower: Some(self.clone()),
+            _retired_lower: Some(self.clone()),
         });
         Self {
             owner,
