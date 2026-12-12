@@ -4,7 +4,7 @@
 //! zone (the KVM/soft x86 venue), with a sibling thread racing the probe.
 use super::test_support::*;
 use carrick_core::mm::reservation::{
-    AbsentFileSource, AbsentFileSourceFault, Decision, NoRootWait, Refusal, ReservationGeometry,
+    ABSENT_SOURCE_LIVE_MAPPING, ABSENT_SOURCE_ROOT, Decision, NoRootWait, ReservationGeometry,
     ReservationPolicy, ResolvedReservationNodes, RootReleaseVenue, SharedReservations,
     verify_absent_file_source,
 };
@@ -13,9 +13,19 @@ use carrick_core_abi::{
     ReservationCompletion, ReservationIncarnation, ReservationMm, ReservationNodeFlags,
     ReservationProtection, ReservationRange,
 };
+use carrick_sched_core::refusal::{Attempt, InvariantKind, ReleaseCause, Settled};
 use carrick_sched_core::spaces::notification::SpaceReleaseVenue;
+use carrick_sched_core::spaces::notification::SpaceWaitCause;
 use core::num::NonZeroU64;
 use std::sync::mpsc;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Raced,
+    Contended(ReleaseCause),
+    Fatal(InvariantKind),
+}
+const RESERVATIONS: Verdict = Verdict::Contended(ReleaseCause::Space(SpaceWaitCause::Reservations));
 
 /// The faulting page lies inside the admitted four-page mapping at `VA`.
 const FAULT: u64 = VA + 0x2000;
@@ -101,9 +111,10 @@ where
         }
     }
 
-    fn verify(&self, window: PortalGrantWindow) -> Result<AbsentFileSource, AbsentFileSourceFault> {
+    /// The shared decision, reduced to a comparable verdict.
+    fn verify(&self, window: PortalGrantWindow) -> Verdict {
         // SAFETY: the bootstrap alias and resolver belong to this retained region.
-        unsafe {
+        match unsafe {
             verify_absent_file_source(
                 self.table,
                 self.release,
@@ -111,6 +122,11 @@ where
                 self.region.bootstrap(),
                 window,
             )
+        } {
+            Ok(_raced) => Verdict::Raced,
+            Err(Attempt::Contended(cause)) => Verdict::Contended(cause),
+            Err(Attempt::Settled(Settled::Invariant(kind))) => Verdict::Fatal(kind),
+            Err(Attempt::Settled(Settled::Guest(never))) => match never {},
         }
     }
 
@@ -146,7 +162,10 @@ where
 
         // 1. The selected incarnation is still live: a missing source is a
         //    broken invariant, never a rerun.
-        assert_eq!(self.verify(window), Err(AbsentFileSourceFault::LiveMapping));
+        assert_eq!(
+            self.verify(window),
+            Verdict::Fatal(ABSENT_SOURCE_LIVE_MAPPING)
+        );
         assert_eq!(
             self.incarnation(),
             Some(selected),
@@ -172,11 +191,11 @@ where
                 }
             });
             held_rx.recv().unwrap();
-            assert_eq!(self.verify(window), Ok(AbsentFileSource::Busy));
+            assert_eq!(self.verify(window), RESERVATIONS);
             go_tx.send(()).unwrap();
             sibling.join().unwrap();
         });
-        assert_eq!(self.verify(window), Ok(AbsentFileSource::Raced));
+        assert_eq!(self.verify(window), Verdict::Raced);
 
         // 3. A sibling maps a new incarnation over the page: the old
         //    selection still raced.
@@ -195,20 +214,17 @@ where
             root.node(FAULT).unwrap().1
         };
         assert_ne!(replacement, selected);
-        assert_eq!(self.verify(window), Ok(AbsentFileSource::Raced));
+        assert_eq!(self.verify(window), Verdict::Raced);
         // ...while a selection of the replacement itself is still live.
         assert_eq!(
             self.verify(self.window(replacement)),
-            Err(AbsentFileSourceFault::LiveMapping)
+            Verdict::Fatal(ABSENT_SOURCE_LIVE_MAPPING)
         );
 
         // 4. An MM the zone does not know is refused, never `Raced`.
         let mut foreign = self.window(replacement);
         foreign.operation.mm = ReservationMm::new(0x7fff_0000_0000_0077).unwrap();
-        assert_eq!(
-            self.verify(foreign),
-            Err(AbsentFileSourceFault::Root(Refusal::Stale))
-        );
+        assert_eq!(self.verify(foreign), Verdict::Fatal(ABSENT_SOURCE_ROOT));
     }
 }
 
