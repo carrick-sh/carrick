@@ -2807,7 +2807,7 @@ mod intake_tests {
         use carrick_core_abi::service::{
             ServiceError, ServiceFaultSupply, ServiceOperation, ServiceResult,
         };
-        use carrick_el1::memory::reservations::{Layout, SharedReservations};
+        use carrick_el1::memory::reservations::SharedReservations;
         use carrick_el1_abi::{
             HostBackingIdentity, PortalGrantWindow, PortalOperation, PortalWaitCause,
             ReservationBackingReceipt, ReservationCompletion, ReservationMm, ReservationProtection,
@@ -2904,7 +2904,7 @@ mod intake_tests {
             .publish(
                 index,
                 mm,
-                Layout {
+                carrick_el1::memory::reservations::Layout {
                     heap: ReservationRange::new(4096, MAPPING).unwrap(),
                     arena: ReservationRange::new(MAPPING, MAPPING + 0x1000_0000).unwrap(),
                     brk: 4096,
