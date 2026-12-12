@@ -71,3 +71,4 @@ ecosystem = [
 [bindings.unresolved]
 docker = "vCPU lifetime is host-internal; Linux supplies no oracle for it. The Linux obligation (roots, threads and forks run unchanged) is carried by the ecosystem rows and the el1-gate LTP rows."
 embed_structural = "The embed binding reads process-lifetime create/destroy totals (`carrick_runtime::vcpu_lifecycle_snapshot`), not a per-container WorkObservation metric."
+# #3919 edits only #[cfg(test)] task-only tests in hvf_aarch64_engine.rs; vCPU/VM lifetime semantics and bindings are unchanged.
