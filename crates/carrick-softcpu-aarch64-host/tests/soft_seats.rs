@@ -3411,35 +3411,433 @@ fn soft_a64_armed_kick_is_bound_to_its_seat() {
     assert!(seen1.pcs.lock().unwrap().contains(&entry));
 }
 
-/// #3954 (L9a): the four plain-`HostBlockRunner` soft A64 test files must
-/// route through the production executor pool entry (`run_soft_a64_root`),
-/// never the legacy `run_single_process` single-process lane.
+#[derive(Debug, PartialEq, Eq)]
+enum L9aCodeTokenKind {
+    Ident(String),
+    Number(String),
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    Punct(char),
+}
+
+#[derive(Debug)]
+struct L9aCodeToken {
+    kind: L9aCodeTokenKind,
+    line: usize,
+}
+
+/// Lex Rust source into code tokens, skipping comments and string/char
+/// literals so comments or string constants cannot satisfy or evade per-site
+/// routing checks.
+fn lex_rust_code_tokens(src: &str) -> Vec<L9aCodeToken> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut tokens = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+        // Line comment.
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment.
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#, c"...", cr#"..."#.
+        let raw_prefix = match (b, bytes.get(i + 1)) {
+            (b'b' | b'c', Some(b'r')) => Some(i + 2),
+            (b'r', _) => Some(i + 1),
+            _ => None,
+        };
+        if let Some(mut j) = raw_prefix {
+            let mut hashes = 0usize;
+            while bytes.get(j) == Some(&b'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                i = j + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        i += 1;
+                    } else if bytes[i] == b'"' {
+                        let mut k = i + 1;
+                        let mut seen = 0usize;
+                        while seen < hashes && bytes.get(k) == Some(&b'#') {
+                            seen += 1;
+                            k += 1;
+                        }
+                        if seen == hashes {
+                            i = k;
+                            break;
+                        }
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        // Regular, byte, or C string literal.
+        let str_start = match (b, bytes.get(i + 1)) {
+            (b'"', _) => Some(i + 1),
+            (b'b' | b'c', Some(b'"')) => Some(i + 2),
+            _ => None,
+        };
+        if let Some(mut j) = str_start {
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    if bytes.get(j + 1) == Some(&b'\n') {
+                        line += 1;
+                    }
+                    j = (j + 2).min(bytes.len());
+                } else if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                } else {
+                    if bytes[j] == b'\n' {
+                        line += 1;
+                    }
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        // Byte literal b'x' / b'\n'.
+        if b == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Char literal 'x' / '\n', distinguished from lifetimes ('a, '_).
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'\'' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some(ch) = src[i + 1..].chars().next() {
+                let after = i + 1 + ch.len_utf8();
+                if ch != '\'' && ch != '\n' && bytes.get(after) == Some(&b'\'') {
+                    i = after + 1;
+                    continue;
+                }
+            }
+            tokens.push(L9aCodeToken {
+                kind: L9aCodeTokenKind::Punct('\''),
+                line,
+            });
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(L9aCodeToken {
+                kind: L9aCodeTokenKind::Ident(src[start..i].to_owned()),
+                line,
+            });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(L9aCodeToken {
+                kind: L9aCodeTokenKind::Number(src[start..i].to_owned()),
+                line,
+            });
+            continue;
+        }
+        let ch = src[i..].chars().next().expect("non-empty UTF-8 slice");
+        let kind = match ch {
+            '{' => L9aCodeTokenKind::LBrace,
+            '}' => L9aCodeTokenKind::RBrace,
+            '(' => L9aCodeTokenKind::LParen,
+            ')' => L9aCodeTokenKind::RParen,
+            other => L9aCodeTokenKind::Punct(other),
+        };
+        tokens.push(L9aCodeToken { kind, line });
+        i += ch.len_utf8();
+    }
+
+    tokens
+}
+
+fn find_fn_body_range(
+    tokens: &[L9aCodeToken],
+    fn_name: &str,
+    file: &str,
+) -> std::ops::Range<usize> {
+    let mut matches = Vec::new();
+    for idx in 0..tokens.len() {
+        let is_fn = matches!(&tokens[idx].kind, L9aCodeTokenKind::Ident(s) if s == "fn");
+        let is_name = matches!(
+            tokens.get(idx + 1).map(|t| &t.kind),
+            Some(L9aCodeTokenKind::Ident(s)) if s == fn_name
+        );
+        if !is_fn || !is_name {
+            continue;
+        }
+        let mut pos = idx + 2;
+        // Skip optional generic parameters `<...>`.
+        if matches!(
+            tokens.get(pos).map(|t| &t.kind),
+            Some(L9aCodeTokenKind::Punct('<'))
+        ) {
+            let mut angle_depth = 0usize;
+            while pos < tokens.len() {
+                match tokens[pos].kind {
+                    L9aCodeTokenKind::Punct('<') => angle_depth += 1,
+                    L9aCodeTokenKind::Punct('>') => {
+                        angle_depth -= 1;
+                        if angle_depth == 0 {
+                            pos += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                pos += 1;
+            }
+        }
+        if !matches!(
+            tokens.get(pos).map(|t| &t.kind),
+            Some(L9aCodeTokenKind::LParen)
+        ) {
+            continue;
+        }
+        let mut paren_depth = 0usize;
+        while pos < tokens.len() {
+            match tokens[pos].kind {
+                L9aCodeTokenKind::LParen => paren_depth += 1,
+                L9aCodeTokenKind::RParen => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        pos += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        while pos < tokens.len() && !matches!(tokens[pos].kind, L9aCodeTokenKind::LBrace) {
+            pos += 1;
+        }
+        assert!(
+            pos < tokens.len(),
+            "{file}: `fn {fn_name}` missing opening body brace"
+        );
+        let body_start = pos + 1;
+        let mut brace_depth = 1usize;
+        pos += 1;
+        while pos < tokens.len() && brace_depth > 0 {
+            match tokens[pos].kind {
+                L9aCodeTokenKind::LBrace => brace_depth += 1,
+                L9aCodeTokenKind::RBrace => brace_depth -= 1,
+                _ => {}
+            }
+            pos += 1;
+        }
+        assert_eq!(
+            brace_depth, 0,
+            "{file}: `fn {fn_name}` has unbalanced braces"
+        );
+        let body_end = pos - 1;
+        matches.push(body_start..body_end);
+    }
+    assert_eq!(
+        matches.len(),
+        1,
+        "{file}: expected exactly 1 `fn {fn_name}` definition, found {}",
+        matches.len()
+    );
+    matches.remove(0)
+}
+
+fn tokens_call_fn(tokens: &[L9aCodeToken], callee: &str) -> bool {
+    tokens.windows(2).any(|pair| {
+        matches!(&pair[0].kind, L9aCodeTokenKind::Ident(s) if s == callee)
+            && matches!(pair[1].kind, L9aCodeTokenKind::LParen)
+    })
+}
+
+fn tokens_check_executor_entries_positive(tokens: &[L9aCodeToken]) -> bool {
+    tokens.windows(5).any(|win| {
+        matches!(&win[0].kind, L9aCodeTokenKind::Ident(s) if s == "metrics")
+            && matches!(win[1].kind, L9aCodeTokenKind::Punct('.'))
+            && matches!(&win[2].kind, L9aCodeTokenKind::Ident(s) if s == "executor_entries")
+            && matches!(win[3].kind, L9aCodeTokenKind::Punct('>'))
+            && matches!(&win[4].kind, L9aCodeTokenKind::Number(s) if s == "0")
+    })
+}
+
+/// #3954 (L9a): every rerouted call site in the four plain-`HostBlockRunner`
+/// soft A64 test files must route through the production executor pool entry
+/// (`run_soft_a64_root`, asserting `metrics.executor_entries > 0`), never the
+/// legacy `run_single_process` single-process lane (neither directly nor via
+/// a local function binding or re-export).
 #[test]
 fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_process() {
     let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let legacy_call = concat!("run_single_", "process(");
+    let legacy_root = concat!("run_single_", "process");
+    let legacy_setup = concat!("run_single_", "process_with_executor_and_setup");
     let prod_entry = "run_soft_a64_root";
-    for file in [
-        "soft_fork_refusal.rs",
-        "soft_pipe_readiness.rs",
-        "soft_topology.rs",
-        "boot_probe.rs",
-    ] {
+
+    let specs: &[(&str, &str, &[&str], Option<&str>)] = &[
+        ("soft_fork_refusal.rs", "run_rootfs", &[], None),
+        (
+            "soft_pipe_readiness.rs",
+            "run_production_soft_root",
+            &["soft_root_pipe_readiness_timeouts_match_the_native_oracle"],
+            None,
+        ),
+        (
+            "soft_topology.rs",
+            "run_production_soft_root",
+            &["boot_and_check"],
+            None,
+        ),
+        (
+            "boot_probe.rs",
+            "run_production_soft_root",
+            &[
+                "run_hello_via_hvc2_dispatch",
+                "run_alias_fixture",
+                "run_default_sigsegv_alias_fixture",
+                "soft_cpu_runs_dynamic_cpython_through_production_dispatch",
+                "soft_run_resolves_the_pip_row_and_runs_its_python_through_production_dispatch",
+                "soft_cpu_cpython_sched_getaffinity_succeeds_through_production_dispatch",
+            ],
+            Some(
+                "soft_cpu_runs_dynamic_glibc_hello_with_published_root_lifecycle_through_production_dispatch",
+            ),
+        ),
+    ];
+
+    for &(file, helper_fn, site_fns, deferred_setup_fn) in specs {
         let path = tests_dir.join(file);
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let legacy_hits: Vec<usize> = src
-            .lines()
-            .enumerate()
-            .filter_map(|(idx, line)| line.contains(legacy_call).then_some(idx + 1))
-            .collect();
+        let tokens = lex_rust_code_tokens(&src);
+
+        // 1. Check the file's production entry helper invokes `run_soft_a64_root(`
+        //    and asserts `metrics.executor_entries > 0`.
+        let helper_range = find_fn_body_range(&tokens, helper_fn, file);
+        let helper_body = &tokens[helper_range];
         assert!(
-            legacy_hits.is_empty(),
-            "{file} still calls `{legacy_call}` at lines {legacy_hits:?}"
+            tokens_call_fn(helper_body, prod_entry),
+            "{file}::{helper_fn} must invoke `{prod_entry}(`"
         );
         assert!(
-            src.contains(prod_entry),
-            "{file} must invoke `{prod_entry}` on the production soft A64 entry"
+            tokens_check_executor_entries_positive(helper_body),
+            "{file}::{helper_fn} must assert `metrics.executor_entries > 0`"
+        );
+
+        // 2. Check every individual rerouted site invokes that helper by name
+        //    so reverting any single site (directly or via a local binding)
+        //    turns this witness red naming that site.
+        for &site_fn in site_fns {
+            let site_range = find_fn_body_range(&tokens, site_fn, file);
+            let site_body = &tokens[site_range];
+            assert!(
+                tokens_call_fn(site_body, helper_fn),
+                "{file}::{site_fn} must invoke `{helper_fn}(` (routing through `{prod_entry}`)"
+            );
+        }
+
+        // 3. Ban any code-token reference to `run_single_process` anywhere in
+        //    the file (catches direct calls, local bindings, `use` aliases, and
+        //    helper wrappers), and allow `run_single_process_with_executor_and_setup`
+        //    only in the single explicitly-deferred #3976 function.
+        let plain_hits: Vec<usize> = tokens
+            .iter()
+            .filter_map(|tok| match &tok.kind {
+                L9aCodeTokenKind::Ident(s) if s == legacy_root => Some(tok.line),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            plain_hits.is_empty(),
+            "{file} still references `{legacy_root}` at lines {plain_hits:?}"
+        );
+
+        let deferred_range = deferred_setup_fn.map(|name| find_fn_body_range(&tokens, name, file));
+        let unauthorized_legacy: Vec<(&str, usize)> = tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tok)| match &tok.kind {
+                L9aCodeTokenKind::Ident(s) if s.starts_with(legacy_root) => {
+                    let allowed_deferred = s == legacy_setup
+                        && deferred_range
+                            .as_ref()
+                            .is_some_and(|range| range.contains(&idx));
+                    (!allowed_deferred).then_some((s.as_str(), tok.line))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            unauthorized_legacy.is_empty(),
+            "{file} has unauthorized `{legacy_root}*` references: {unauthorized_legacy:?}"
         );
     }
 }
