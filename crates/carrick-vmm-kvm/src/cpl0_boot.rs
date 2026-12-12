@@ -2,7 +2,6 @@
 //! Hardware fixtures and the initial production process use the same image;
 //! fixture observation ports remain separate from the production transport.
 
-use carrick_x86_cpl0_host::cpl0_boot::FileExecution;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
@@ -276,16 +275,8 @@ pub(crate) struct ProductionRunContext {
     admission_fixture: Option<AdmissionFixtureHook>,
 }
 
-/// Observe the boundary around a real worker run and its admission probe.
 #[cfg(feature = "test-fixtures")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AdmissionFixtureEvent {
-    BeforeEntry(usize),
-    Busy(usize),
-}
-
-#[cfg(feature = "test-fixtures")]
-type AdmissionFixtureHook = Arc<dyn Fn(AdmissionFixtureEvent) + Send + Sync>;
+type AdmissionFixtureHook = Arc<dyn Fn(usize, Option<&TrapError>) + Send + Sync>;
 
 impl ProductionRunContext {
     pub(crate) fn physical_slot(&self) -> carrick_guest_arch::CpuId {
@@ -302,7 +293,7 @@ impl ProductionRunContext {
         let table = unsafe { &*table };
         #[cfg(feature = "test-fixtures")]
         if let Some(hook) = &self.admission_fixture {
-            hook(AdmissionFixtureEvent::BeforeEntry(self.slot));
+            hook(self.slot, None);
         }
         let result = run_member(
             cpu,
@@ -314,9 +305,9 @@ impl ProductionRunContext {
         );
         #[cfg(feature = "test-fixtures")]
         if let Some(hook) = &self.admission_fixture
-            && matches!(result, Err(TrapError::ExecutionAdmissionBusy))
+            && let Err(error @ TrapError::ExecutionAdmissionBusy) = &result
         {
-            hook(AdmissionFixtureEvent::Busy(self.slot));
+            hook(self.slot, Some(error));
         }
         result
     }
@@ -406,11 +397,12 @@ impl FixtureOwedReturnHolderHold {
 }
 
 impl Cpl0Carrier {
-    /// Observe physical worker entry after bootstrap has finished.
+    /// Observe each physical attempt after bootstrap has finished, and
+    /// receive the original typed error when admission refuses before entry.
     #[cfg(feature = "test-fixtures")]
     pub fn fixture_observe_worker_admission(
         &mut self,
-        hook: impl Fn(AdmissionFixtureEvent) + Send + Sync + 'static,
+        hook: impl Fn(usize, Option<&TrapError>) + Send + Sync + 'static,
     ) {
         self.admission_fixture = Some(Arc::new(hook));
     }
