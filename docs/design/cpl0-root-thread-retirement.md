@@ -167,8 +167,10 @@ because `release_current` and `run_next` already run on CPL0 for members.
    - it returns `RetirementVerdict::RetireLeader { identity }`;
    - it is sealed like the other custody steps, and its only constructor takes the reserved membership.
 2. **`crates/carrick-core/src/lifecycle.rs`** and the page in **`carrick-el1-abi`**:
-   - **Leader departure.** Commit a leader departure on the page: an exact "leader raw-exited" bit beside the live word, with the live unit released. `has_other_live_member` already documents that "a raw-exited leader no longer counts".
-   - **Layout:** no ABI layout change if the bit fits in the existing live word's spare bits. If it doesn't, this is an ABI change and it is escalated with this design.
+   - **Leader departure.** Release the leader's live unit through the existing membership commit, and record the departure in the leader's own control slot (`head[0]`, the "slot zero is the leader's" control in `ThreadLifecyclePage::pool_control`). `has_other_live_member` already documents that "a raw-exited leader no longer counts".
+   - **Layout.** The live word has no spare bit: `carrick-core/src/lifecycle.rs` uses bits 0–31 for the live count, 32–61 for refundable exits, and 62–63 for the reservation wake and waiter flags.
+     - The marker therefore goes in the leader's control slot, as a state of an existing atomic if one can encode it.
+     - Otherwise it is a new field. That is an ABI layout change, pinned with literal offsets on both images, and it is escalated with this design.
 3. **`crates/carrick-personality-linux/src/lifecycle.rs`.**
    - **Venue query.** Add `LifecycleNative::leader_exit_venue() -> LeaderExitVenue { Ring, Host }`.
    - **Exit routing.** In `LifecycleCall::Exit`, take the `ExitNoEntry` decline above the floor with `Ring` to a new `serve_leader_exit`.
@@ -232,4 +234,4 @@ the publication of a thread's code as a run's status.
 
 1. **Ownership (escalated).** Is R the right owner for x86 now, with ARM following as a seam? The alternative is H.
 2. **Status rule (answered by the oracle).** Native Linux reports the last thread's raw code: 5 for leader `exit(3)` then worker `exit(5)`, and 3 for the reverse order. The #3368 model (`ring_root_lifecycle.rs`, `CrossWithMemberStatus` / "the leader's own raw status") encodes the opposite, so it needs correcting before the implementation relies on it (#3966).
-3. **Page layout.** Can the leader-departure bit live in the existing live word? If not, this is an ABI change.
+3. **Page layout.** The live word is full (§5.2). Can the leader's control slot encode "departed" in an existing atomic? If not, R adds a field, which is an ABI change.
