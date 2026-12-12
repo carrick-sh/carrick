@@ -2,30 +2,17 @@
 //! userspace **libvmmapi** (`/usr/lib/libvmmapi.so`). The KVM analog is
 //! `carrick-vmm-kvm::kvm`.
 //!
-//! Arch split: the opaque handles, VM/vCPU lifecycle, guest-RAM calls
-//! (`vm_setup_memory`/`vm_mmap_memseg`/`vm_map_gpa`), and the extern block are
-//! arch-neutral and live here unconditionally. The aarch64 story (aarch64
-//! `enum vm_reg_name`/`enum vm_exitcode` ordinals, the aarch64 `struct vm_exit`
-//! guess, and the `HvVm`/`HvVcpu` impls whose `Reg`/`SysReg` enums are
-//! aarch64-named) is gated `#[cfg(target_arch = "aarch64")]`. The amd64 model
-//! (x86 `vm_exit`/`vm_inout`, amd64 register/exitcode constants, inherent
-//! raw-register access) lives in `vmm_x86.rs` — on x86_64 the carrick-hal
-//! `HvVm`/`HvVcpu` traits are deliberately NOT implemented (Phase 2 decision;
-//! the x86 backend uses the inherent surface instead).
-//!
-//! Bring-up status: the aarch64 interfaces are transcribed from FreeBSD 15.1
-//! `/usr/include/vmmapi.h`, `machine/vmm_dev.h`, and `sys/arm64/include/vmm.h`
-//! (releng/15.1) and remain compile-verified only (bhyve runs same-arch guests;
-//! the development box is amd64).
+//! This crate is `#![cfg(all(target_os = "freebsd", target_arch = "x86_64"))]`.
+//! Opaque handles, VM/vCPU lifecycle, guest-RAM calls
+//! (`vm_setup_memory`/`vm_mmap_memseg`/`vm_map_gpa`), and the extern block live
+//! here; the amd64 exit/register model lives in `vmm_x86.rs` (on x86_64 the
+//! aarch64-named `carrick-hal` `HvVm`/`HvVcpu` traits are deliberately not
+//! implemented).
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use carrick_hal::OsError;
-#[cfg(target_arch = "aarch64")]
-use carrick_hal::{HvVcpu, HvVm, MemPerms, Reg, SysReg, VcpuExit};
-#[cfg(target_arch = "aarch64")]
-use carrick_mem::memory::AddressSpace;
 
 // Opaque libvmmapi handles.
 #[repr(C)]
@@ -47,62 +34,8 @@ const VM_MMAP_ALL: c_int = 1;
 // vm_openf flags
 const VMMAPI_OPEN_CREATE: c_int = 0x01;
 
-// aarch64 `enum vm_reg_name` (sys/arm64/include/vmm.h, releng/15.1).
-// X0..X29 = 0..29; LR(X30)=30; SP=31; PC=32; CPSR=33; then the MMU sysregs.
-// These ordinals are unverified on an aarch64 bhyve host (the development box
-// is amd64); they may need confirmation when that path runs.
-#[cfg(target_arch = "aarch64")]
-const VM_REG_GUEST_X0: c_int = 0; // X0..X30 = 0..30 (LR is X30)
-#[cfg(target_arch = "aarch64")]
-const VM_REG_GUEST_SP: c_int = 31;
-#[cfg(target_arch = "aarch64")]
-const VM_REG_GUEST_PC: c_int = 32;
-#[cfg(target_arch = "aarch64")]
-const VM_REG_GUEST_CPSR: c_int = 33;
-#[cfg(target_arch = "aarch64")]
-const VM_REG_GUEST_SCTLR_EL1: c_int = 34;
-#[cfg(target_arch = "aarch64")]
-const VM_REG_GUEST_TTBR0_EL1: c_int = 35;
-#[cfg(target_arch = "aarch64")]
-const VM_REG_GUEST_TTBR1_EL1: c_int = 36;
-#[cfg(target_arch = "aarch64")]
-const VM_REG_GUEST_TCR_EL1: c_int = 37;
-
-// aarch64 `enum vm_exitcode` (order from sys/arm64/include/vmm.h).
-#[cfg(target_arch = "aarch64")]
-const VM_EXITCODE_BOGUS: c_int = 0;
-#[cfg(target_arch = "aarch64")]
-const VM_EXITCODE_INST_EMUL: c_int = 1;
-#[cfg(target_arch = "aarch64")]
-const VM_EXITCODE_HVC: c_int = 3;
-#[cfg(target_arch = "aarch64")]
-const VM_EXITCODE_SUSPENDED: c_int = 4;
-#[cfg(target_arch = "aarch64")]
-const VM_EXITCODE_WFI: c_int = 6;
-#[cfg(target_arch = "aarch64")]
-const VM_EXITCODE_PAGING: c_int = 7;
-#[cfg(target_arch = "aarch64")]
-const VM_EXITCODE_SMCCC: c_int = 8;
-
-/// aarch64 `struct vm_exit` (sys/arm64/include/vmm.h): common prefix `{ enum
-/// vm_exitcode; int inst_length; uint64_t pc; }` then an arch union. The
-/// union's first member is the faulting `gpa` for PAGING/INST_EMUL (the
-/// MMIO-sentinel decode), so we model the union as a `u64` word array and read
-/// `u[0]`. CONFIRM the union layout on the aarch64 target. (The amd64
-/// `struct vm_exit` is modeled separately in `vmm_x86.rs`.)
-#[cfg(target_arch = "aarch64")]
-#[repr(C)]
-struct VmExit {
-    exitcode: c_int,
-    inst_length: c_int,
-    pc: u64,
-    u: [u64; 8],
-}
-
 /// `struct vm_run` (machine/vmm_dev.h:84-89): the caller provides per-arch
-/// `struct vm_exit` storage; `vm_run()` fills it. The exit pointer is typed
-/// `*mut c_void` here because the pointee is the per-arch `vm_exit` model
-/// (aarch64's above; amd64's in `vmm_x86.rs`).
+/// `struct vm_exit` storage (`vmm_x86.rs`); `vm_run()` fills it.
 #[repr(C)]
 pub(crate) struct VmRun {
     pub(crate) cpuid: c_int,
@@ -194,60 +127,6 @@ unsafe extern "C" {
 
 pub(crate) fn os_err(context: &str, rc: c_int) -> OsError {
     OsError::new(format!("bhyve: {context} failed (rc={rc})"))
-}
-
-/// The bhyve register id for a carrick-hal `Reg`, or `Err` for the registers
-/// bhyve's aarch64 vmmapi does NOT expose (`SP_EL1`/`ELR_EL1`/`SPSR_EL1`) — those
-/// are programmed by the guest-side EL1 init stub, not the host (see the crate
-/// docs). `Reg::Sp` is SP_EL0; bhyve exposes the active `SP`, which at EL1 is
-/// SP_EL1 — the init stub sets SP_EL0 for EL0 before the `eret`.
-#[cfg(target_arch = "aarch64")]
-fn reg_id(r: Reg) -> Result<c_int, OsError> {
-    Ok(match r {
-        Reg::X(n) => VM_REG_GUEST_X0 + n as c_int, // X0..X30
-        Reg::Sp => VM_REG_GUEST_SP,
-        Reg::Pc => VM_REG_GUEST_PC,
-        Reg::Pstate => VM_REG_GUEST_CPSR,
-        Reg::SpEl1 | Reg::ElrEl1 | Reg::SpsrEl1 => {
-            return Err(OsError::new(format!(
-                "bhyve: {r:?} is not exposed by the aarch64 vmmapi; the guest-side \
-                 EL1 init stub programs it (ELR/SPSR for the eret to EL0)"
-            )));
-        }
-        // The x86_64 Reg variants are a disjoint ISA view; the shared x86 bhyve
-        // backend uses its own register access, not this aarch64 path.
-        _ => {
-            return Err(OsError::new(format!(
-                "bhyve: {r:?} is an x86_64 register, not valid on the aarch64 lane"
-            )));
-        }
-    })
-}
-
-/// The bhyve register id for a carrick-hal `SysReg`. bhyve exposes the MMU
-/// regs (SCTLR/TTBR0/TTBR1/TCR) but NOT `MAIR_EL1`/`VBAR_EL1`/`CPACR_EL1`/
-/// `TPIDR_EL0`; those are set by the guest-side EL1 init stub (memory attrs /
-/// vector base / FP) or handled elsewhere.
-#[cfg(target_arch = "aarch64")]
-fn sysreg_id(r: SysReg) -> Result<c_int, OsError> {
-    Ok(match r {
-        SysReg::Sctlr => VM_REG_GUEST_SCTLR_EL1,
-        SysReg::Ttbr0 => VM_REG_GUEST_TTBR0_EL1,
-        SysReg::Ttbr1 => VM_REG_GUEST_TTBR1_EL1,
-        SysReg::Tcr => VM_REG_GUEST_TCR_EL1,
-        SysReg::Mair | SysReg::Vbar | SysReg::Cpacr | SysReg::TpidrEl0 => {
-            return Err(OsError::new(format!(
-                "bhyve: {r:?} is not exposed by the aarch64 vmmapi; the guest-side \
-                 EL1 init stub programs it"
-            )));
-        }
-        // x86_64 FsBase/GsBase are a disjoint ISA view (the shared x86 backend's path).
-        _ => {
-            return Err(OsError::new(format!(
-                "bhyve: {r:?} is an x86_64 sysreg, not valid on the aarch64 lane"
-            )));
-        }
-    })
 }
 
 /// The shared inner state backing one VM across all its vCPU threads. The ctx is
@@ -418,43 +297,6 @@ pub struct BhyveSharedVm(Arc<BhyveVmInner>);
 
 pub struct BhyveVcpu {
     pub(crate) vcpu: *mut Vcpu,
-}
-
-#[cfg(target_arch = "aarch64")]
-impl HvVm for BhyveVm {
-    type Vcpu = BhyveVcpu;
-
-    fn create(_mem: &AddressSpace) -> Result<Self, OsError> {
-        BhyveVm::create()
-    }
-
-    /// bhyve owns the guest RAM (allocated by `vm_setup_memory` / mapped at GPAs
-    /// by `vm_mmap_memseg`), and the host reads/writes it via `vm_map_gpa` — the
-    /// inverse of KVM, where we hand KVM our own host mmap. So this records the
-    /// requested region; the bhyve guest_setup (a later slice) performs the
-    /// real `vm_setup_memory` + `vm_mmap_memseg` and resolves host pointers with
-    /// `vm_map_gpa`. The `host` argument (a host pointer) does not apply.
-    fn map_memory(
-        &mut self,
-        _gpa: u64,
-        _host: *mut u8,
-        _len: usize,
-        _perms: MemPerms,
-    ) -> Result<(), OsError> {
-        Err(OsError::new(
-            "bhyve: map_memory does not apply (bhyve owns guest RAM via \
-             vm_setup_memory/vm_map_gpa); use the bhyve guest_setup path"
-                .to_string(),
-        ))
-    }
-
-    fn add_vcpu(&mut self) -> Result<Self::Vcpu, OsError> {
-        BhyveVm::add_vcpu(self)
-    }
-
-    fn destroy(self) -> Result<(), OsError> {
-        BhyveVm::destroy(self)
-    }
 }
 
 impl BhyveVm {
@@ -775,87 +617,5 @@ impl BhyveSharedVm {
             let _ = unsafe { vcpu_reset(vcpu) };
         }
         Ok((BhyveVcpu { vcpu }, fresh))
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl HvVcpu for BhyveVcpu {
-    fn run(&mut self) -> Result<VcpuExit, OsError> {
-        let mut exit = VmExit {
-            exitcode: 0,
-            inst_length: 0,
-            pc: 0,
-            u: [0; 8],
-        };
-        let mut run = VmRun {
-            cpuid: 0,
-            cpuset: std::ptr::null_mut(),
-            cpusetsize: 0,
-            vm_exit: std::ptr::from_mut(&mut exit).cast::<c_void>(),
-        };
-        // SAFETY: `self.vcpu` is live; `run`/`exit` outlive the call.
-        let rc = unsafe { vm_run(self.vcpu, &mut run) };
-        if rc != 0 {
-            return Err(os_err("vm_run", rc));
-        }
-        Ok(match exit.exitcode {
-            // The MMIO-sentinel store faults to stage-2 as a paging/inst-emul
-            // exit; `u[0]` is the faulting gpa. The run loop reads the syscall
-            // frame from registers, so the data/len are placeholders here.
-            VM_EXITCODE_PAGING | VM_EXITCODE_INST_EMUL => VcpuExit::MmioWrite {
-                gpa: exit.u[0],
-                data: 0,
-                len: 0,
-            },
-            // Alternative trap vehicle: an `hvc`/SMCCC from the EL1 vector.
-            VM_EXITCODE_HVC | VM_EXITCODE_SMCCC => VcpuExit::MmioWrite {
-                gpa: exit.u[0],
-                data: exit.u[1],
-                len: 0,
-            },
-            VM_EXITCODE_WFI | VM_EXITCODE_SUSPENDED => VcpuExit::Halt,
-            VM_EXITCODE_BOGUS => VcpuExit::Kicked,
-            other => VcpuExit::Exception {
-                syndrome: other as u64,
-                far: exit.pc,
-            },
-        })
-    }
-
-    fn reg(&self, r: Reg) -> Result<u64, OsError> {
-        let id = reg_id(r)?;
-        let mut val = 0u64;
-        // SAFETY: `self.vcpu` is live; `val` is a valid out-pointer.
-        let rc = unsafe { vm_get_register(self.vcpu, id, &mut val) };
-        if rc != 0 {
-            return Err(os_err("vm_get_register", rc));
-        }
-        Ok(val)
-    }
-
-    fn set_reg(&mut self, r: Reg, v: u64) -> Result<(), OsError> {
-        let id = reg_id(r)?;
-        // SAFETY: `self.vcpu` is live.
-        let rc = unsafe { vm_set_register(self.vcpu, id, v) };
-        if rc != 0 {
-            return Err(os_err("vm_set_register", rc));
-        }
-        Ok(())
-    }
-
-    fn set_sys_reg(&mut self, r: SysReg, v: u64) -> Result<(), OsError> {
-        let id = sysreg_id(r)?;
-        // SAFETY: `self.vcpu` is live.
-        let rc = unsafe { vm_set_register(self.vcpu, id, v) };
-        if rc != 0 {
-            return Err(os_err("vm_set_register(sysreg)", rc));
-        }
-        Ok(())
-    }
-
-    fn kick(&self) -> Result<(), OsError> {
-        // Single-threaded scaffold: no cross-thread kick yet (matches the KVM
-        // backend). bhyve's analog is vm_suspend_cpu / a directed signal.
-        Ok(())
     }
 }
