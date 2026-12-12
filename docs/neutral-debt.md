@@ -236,11 +236,14 @@ filename. Roles follow #3948 design v1 (`r1_run_loop` through
   `non_executor_crates`, or `probe_binary_files` is also treated as a rise.
   Stale entries in `named_service_loop_entries` or `carrier_bypass_entries`
   whose symbols no longer exist fail closed so retired entries are deleted
-  with their code.
+  with their code. Against a base containing the policy, the ratchet also
+  checks for removed live named entries and tracked roots that still exist
+  without equivalent root coverage. Changing the assigned backend on a
+  file with surviving structural sites also requires an admission.
 
 ### Admitting an executor-census rise
 
-A rise in any ratcheted structural count or policy-exemption list requires an
+A rise in any ratcheted structural count or a reduction in policy coverage requires an
 `executor_census_admissions` entry in `scripts/migrate/authority-moves.json`
 with the same rules as `neutral_debt_admissions` (valid only in the change
 that adds it, spent once inherited from the base, non-empty `reason`, nonzero
@@ -255,3 +258,9 @@ retiring `issue`, stale entries refused):
   "issue": 3948
 }
 ```
+
+Policy admissions use a ceiling of `1` for each affected item. Use
+`tracked_root` with the directory path, `structural_backend` with the file
+path, and `named_service_loop_entry` or `named_carrier_bypass_entry` with
+`path::symbol`. These entries authorize the policy change. If a structural
+count also rises, its backend still needs a count admission.

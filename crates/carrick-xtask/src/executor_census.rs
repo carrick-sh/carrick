@@ -227,6 +227,10 @@ pub enum StructuralFamily {
     SharedLoweringFile,
     NonExecutorCrate,
     ProbeBinaryFile,
+    TrackedRoot,
+    NamedServiceLoopEntry,
+    NamedCarrierBypassEntry,
+    StructuralBackend,
 }
 
 impl StructuralFamily {
@@ -237,13 +241,7 @@ impl StructuralFamily {
         Self::CarrierBypassEntry,
     ];
 
-    pub const EXEMPTION_FAMILIES: [Self; 3] = [
-        Self::SharedLoweringFile,
-        Self::NonExecutorCrate,
-        Self::ProbeBinaryFile,
-    ];
-
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::DispatchOutcomeMatch,
         Self::IsaExitServiceImpl,
         Self::ServiceLoopEntry,
@@ -251,6 +249,10 @@ impl StructuralFamily {
         Self::SharedLoweringFile,
         Self::NonExecutorCrate,
         Self::ProbeBinaryFile,
+        Self::TrackedRoot,
+        Self::NamedServiceLoopEntry,
+        Self::NamedCarrierBypassEntry,
+        Self::StructuralBackend,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -262,18 +264,15 @@ impl StructuralFamily {
             Self::SharedLoweringFile => "shared_lowering_file",
             Self::NonExecutorCrate => "non_executor_crate",
             Self::ProbeBinaryFile => "probe_binary_file",
+            Self::TrackedRoot => "tracked_root",
+            Self::NamedServiceLoopEntry => "named_service_loop_entry",
+            Self::NamedCarrierBypassEntry => "named_carrier_bypass_entry",
+            Self::StructuralBackend => "structural_backend",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|f| f.as_str() == name)
-    }
-
-    pub fn is_exemption(self) -> bool {
-        matches!(
-            self,
-            Self::SharedLoweringFile | Self::NonExecutorCrate | Self::ProbeBinaryFile
-        )
     }
 }
 
@@ -297,7 +296,7 @@ pub struct FileRule {
     pub target_kind: TargetKind,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamedServiceLoopRule {
     pub path: String,
@@ -305,7 +304,7 @@ pub struct NamedServiceLoopRule {
     pub backend: Backend,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CarrierBypassRule {
     pub path: String,
@@ -434,11 +433,7 @@ impl Policy {
                     "{POLICY_PATH}: invalid carrier_bypass_entries entry: {rule:?}"
                 ));
             }
-            if !bypasses.insert((
-                rule.path.as_str(),
-                rule.symbol.as_str(),
-                rule.cfg_target_arch.as_deref().unwrap_or(""),
-            )) {
+            if !bypasses.insert((rule.path.as_str(), rule.symbol.as_str())) {
                 return Err(format!(
                     "{POLICY_PATH}: duplicate carrier_bypass_entries entry {}::{}",
                     rule.path, rule.symbol
@@ -588,6 +583,8 @@ pub struct CensusReport {
     pub structural: StructuralReport,
     #[serde(skip)]
     pub exemption_items: BTreeSet<(StructuralFamily, String)>,
+    #[serde(skip)]
+    policy_retreats: BTreeSet<(StructuralFamily, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1353,6 +1350,20 @@ fn block_invokes_bypass(block: &syn::Block) -> bool {
     finder.0
 }
 
+/// AST liveness is independent of whether the current policy counts the file.
+#[derive(Default)]
+struct LiveSymbols {
+    functions: BTreeSet<String>,
+    public_functions: BTreeSet<String>,
+    main_arches: BTreeSet<String>,
+}
+
+struct FileSymbols {
+    live: LiveSymbols,
+    is_executor: bool,
+    counts_main: bool,
+}
+
 struct StructuralScanner<'a> {
     rel_path: &'a str,
     backend: Backend,
@@ -1367,9 +1378,7 @@ struct StructuralScanner<'a> {
     in_isa_exit_service_impl: bool,
 
     // Discovered production symbols for verifying policy entries.
-    live_fn_symbols: BTreeSet<String>,
-    live_pub_fn_symbols: BTreeSet<String>,
-    live_main_arches: BTreeSet<String>,
+    live: LiveSymbols,
 
     dispatch_matches: Vec<DispatchOutcomeMatchSite>,
     isa_exit_impls: Vec<IsaExitServiceEntry>,
@@ -1385,6 +1394,10 @@ impl<'a> StructuralScanner<'a> {
             (Some(ty), None) => ty.clone(),
             (None, None) => "<module>".to_owned(),
         }
+    }
+
+    fn counts_standalone_main(&self) -> bool {
+        self.is_tracked_root && !self.is_probe_binary && self.backend.is_backend_specific()
     }
 
     fn backend_for_main(&self, cfg_arch: Option<&str>) -> Backend {
@@ -1490,28 +1503,25 @@ impl<'ast> Visit<'ast> for StructuralScanner<'_> {
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         let name = node.sig.ident.unraw().to_string();
-        self.live_fn_symbols.insert(name.clone());
+        self.live.functions.insert(name.clone());
         let is_pub = matches!(node.vis, syn::Visibility::Public(_));
         if is_pub {
-            self.live_pub_fn_symbols.insert(name.clone());
+            self.live.public_functions.insert(name.clone());
         }
 
-        if name == "main"
-            && self.is_tracked_root
-            && !self.is_probe_binary
-            && self.backend.is_backend_specific()
-            && main_body_is_live_runner(&node.block)
-        {
+        if name == "main" && main_body_is_live_runner(&node.block) {
             let cfg_arch = extract_cfg_target_arch(&node.attrs);
             let arch_tag = cfg_arch.as_deref().unwrap_or("default").to_owned();
-            self.live_main_arches.insert(arch_tag.clone());
-            self.carrier_bypasses.push(CarrierBypassEntry {
-                file: self.rel_path.to_owned(),
-                backend: self.backend_for_main(cfg_arch.as_deref()),
-                symbol: format!("main[{arch_tag}]"),
-                kind: "standalone_binary".to_owned(),
-                detector: "standalone_bin_main".to_owned(),
-            });
+            self.live.main_arches.insert(arch_tag.clone());
+            if self.counts_standalone_main() {
+                self.carrier_bypasses.push(CarrierBypassEntry {
+                    file: self.rel_path.to_owned(),
+                    backend: self.backend_for_main(cfg_arch.as_deref()),
+                    symbol: format!("main[{arch_tag}]"),
+                    kind: "standalone_binary".to_owned(),
+                    detector: "standalone_bin_main".to_owned(),
+                });
+            }
         }
 
         if is_pub
@@ -1544,9 +1554,9 @@ impl<'ast> Visit<'ast> for StructuralScanner<'_> {
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         let name = node.sig.ident.unraw().to_string();
         if let Some(ty) = &self.current_impl_ty {
-            self.live_fn_symbols.insert(format!("{ty}::{name}"));
+            self.live.functions.insert(format!("{ty}::{name}"));
             if matches!(node.vis, syn::Visibility::Public(_)) {
-                self.live_pub_fn_symbols.insert(format!("{ty}::{name}"));
+                self.live.public_functions.insert(format!("{ty}::{name}"));
             }
         }
         let prev_fn = self.current_fn.replace(name.clone());
@@ -1639,7 +1649,11 @@ impl<'ast> Visit<'ast> for StructuralScanner<'_> {
 }
 
 /// Run the full executor census on `root` using `policy`.
-pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
+fn scan(
+    root: &Path,
+    policy: &Policy,
+    baseline: Option<(&Policy, &CensusReport)>,
+) -> Result<CensusReport, String> {
     let crates_dir = root.join("crates");
     if !crates_dir.is_dir() {
         return Err(format!(
@@ -1674,6 +1688,61 @@ pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
         .collect();
     crate_dirs.sort();
 
+    let mut policy_retreats = BTreeSet::new();
+    let mut removed_loops = Vec::new();
+    let mut removed_bypasses = Vec::new();
+    let mut base_structural_files = BTreeSet::new();
+    if let Some((base_policy, base)) = baseline {
+        for root_path in &base_policy.tracked_roots {
+            if !policy.is_tracked(root_path) && root.join(root_path).is_dir() {
+                policy_retreats.insert((StructuralFamily::TrackedRoot, root_path.clone()));
+            }
+        }
+        removed_loops.extend(
+            base_policy
+                .named_service_loop_entries
+                .iter()
+                .filter(|rule| !policy.named_service_loop_entries.contains(rule)),
+        );
+        removed_bypasses.extend(
+            base_policy
+                .carrier_bypass_entries
+                .iter()
+                .filter(|rule| !policy.carrier_bypass_entries.contains(rule)),
+        );
+
+        let sites = &base.structural;
+        base_structural_files.extend(
+            sites
+                .dispatch_outcome_matches
+                .iter()
+                .map(|site| site.file.as_str())
+                .chain(
+                    sites
+                        .isa_exit_service_impls
+                        .iter()
+                        .map(|site| site.file.as_str()),
+                )
+                .chain(
+                    sites
+                        .service_loop_entries
+                        .iter()
+                        .map(|site| site.file.as_str()),
+                )
+                .chain(
+                    sites
+                        .carrier_bypass_entries
+                        .iter()
+                        .map(|site| site.file.as_str()),
+                ),
+        );
+    }
+    let removed_paths: BTreeSet<&str> = removed_loops
+        .iter()
+        .map(|rule| rule.path.as_str())
+        .chain(removed_bypasses.iter().map(|rule| rule.path.as_str()))
+        .collect();
+
     let mut unclassified_tracked = Vec::new();
     let mut files = Vec::new();
     let mut dispatch_matches = Vec::new();
@@ -1682,9 +1751,7 @@ pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
     let mut carrier_bypasses = Vec::new();
 
     // Live production symbols per file for verifying policy-declared entries.
-    let mut live_fns_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut live_pub_fns_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut live_mains_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut symbols_by_file = BTreeMap::new();
 
     for crate_dir in crate_dirs {
         let crate_name = crate_dir
@@ -1698,7 +1765,10 @@ pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
             .tracked_roots
             .iter()
             .any(|root| root == &format!("crates/{crate_name}") || root.starts_with(&crate_prefix));
-        if is_non_executor && !crate_has_tracked_root {
+        let crate_has_removed_entries = removed_paths
+            .iter()
+            .any(|path| path.starts_with(&crate_prefix));
+        if is_non_executor && !crate_has_tracked_root && !crate_has_removed_entries {
             continue;
         }
         let (parsed_files, proven_test_files) = discover_crate_src_files(root, &crate_dir)?;
@@ -1734,7 +1804,7 @@ pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
                 });
             }
 
-            if is_non_executor {
+            if is_non_executor && !removed_paths.contains(rel_path.as_str()) {
                 continue;
             }
 
@@ -1752,9 +1822,7 @@ pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
                 current_fn: None,
                 in_syscall_trap_impl: false,
                 in_isa_exit_service_impl: false,
-                live_fn_symbols: BTreeSet::new(),
-                live_pub_fn_symbols: BTreeSet::new(),
-                live_main_arches: BTreeSet::new(),
+                live: LiveSymbols::default(),
                 dispatch_matches: Vec::new(),
                 isa_exit_impls: Vec::new(),
                 service_loops: Vec::new(),
@@ -1762,9 +1830,43 @@ pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
             };
             scanner.visit_file(&ast);
 
-            live_fns_by_file.insert(rel_path.clone(), scanner.live_fn_symbols);
-            live_pub_fns_by_file.insert(rel_path.clone(), scanner.live_pub_fn_symbols);
-            live_mains_by_file.insert(rel_path.clone(), scanner.live_main_arches);
+            // Changing the policy backend of a file with surviving structural
+            // sites can transfer debt without retiring the sites. Main liveness
+            // is collected before policy filters such as the shared backend.
+            if let Some((base, _)) = baseline
+                && !is_non_executor
+                && base_structural_files.contains(rel_path.as_str())
+            {
+                let old_backend = base
+                    .classify(&rel_path)
+                    .map_or(Backend::Unclassified, |c| c.backend);
+                if old_backend != backend
+                    && (!scanner.dispatch_matches.is_empty()
+                        || !scanner.isa_exit_impls.is_empty()
+                        || !scanner.service_loops.is_empty()
+                        || !scanner.carrier_bypasses.is_empty()
+                        || (old_backend.is_backend_specific()
+                            && base.is_tracked(&rel_path)
+                            && !base.probe_binary_files.contains(&rel_path)
+                            && !scanner.live.main_arches.is_empty()))
+                {
+                    policy_retreats.insert((StructuralFamily::StructuralBackend, rel_path.clone()));
+                }
+            }
+
+            let counts_main = scanner.counts_standalone_main();
+            symbols_by_file.insert(
+                rel_path.clone(),
+                FileSymbols {
+                    live: scanner.live,
+                    is_executor: !is_non_executor,
+                    counts_main,
+                },
+            );
+            if is_non_executor {
+                continue;
+            }
+
             dispatch_matches.extend(scanner.dispatch_matches);
             isa_exit_impls.extend(scanner.isa_exit_impls);
             service_loops.extend(scanner.service_loops);
@@ -1785,11 +1887,24 @@ pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
         .iter()
         .map(|e| (e.file.clone(), e.symbol.clone()))
         .collect();
-    for rule in &policy.named_service_loop_entries {
-        let is_live = live_fns_by_file
-            .get(&rule.path)
-            .is_some_and(|syms| syms.contains(&rule.symbol));
-        if !is_live {
+    for (rule, removed) in policy
+        .named_service_loop_entries
+        .iter()
+        .map(|rule| (rule, false))
+        .chain(removed_loops.into_iter().map(|rule| (rule, true)))
+    {
+        let symbols = symbols_by_file.get(&rule.path);
+        let is_live = symbols.is_some_and(|s| s.live.functions.contains(&rule.symbol));
+        if removed {
+            if is_live {
+                policy_retreats.insert((
+                    StructuralFamily::NamedServiceLoopEntry,
+                    format!("{}::{}", rule.path, rule.symbol),
+                ));
+            }
+            continue;
+        }
+        if !is_live || !symbols.is_some_and(|s| s.is_executor) {
             stale_entries.push(format!(
                 "stale named_service_loop_entries item: {}::{}",
                 rule.path, rule.symbol
@@ -1811,18 +1926,32 @@ pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
         .iter()
         .map(|e| (e.file.clone(), e.symbol.clone()))
         .collect();
-    for rule in &policy.carrier_bypass_entries {
-        let is_live = if rule.kind == "standalone_binary" {
-            let arch = rule.cfg_target_arch.as_deref().unwrap_or("default");
-            live_mains_by_file
-                .get(&rule.path)
-                .is_some_and(|arches| arches.contains(arch))
-        } else {
-            live_pub_fns_by_file
-                .get(&rule.path)
-                .is_some_and(|syms| syms.contains(&rule.symbol))
-        };
-        if !is_live {
+    for (rule, removed) in policy
+        .carrier_bypass_entries
+        .iter()
+        .map(|rule| (rule, false))
+        .chain(removed_bypasses.into_iter().map(|rule| (rule, true)))
+    {
+        let symbols = symbols_by_file.get(&rule.path);
+        let is_binary = rule.kind == "standalone_binary";
+        let is_live = symbols.is_some_and(|s| {
+            if is_binary {
+                let arch = rule.cfg_target_arch.as_deref().unwrap_or("default");
+                s.live.main_arches.contains(arch)
+            } else {
+                s.live.public_functions.contains(&rule.symbol)
+            }
+        });
+        if removed {
+            if is_live {
+                policy_retreats.insert((
+                    StructuralFamily::NamedCarrierBypassEntry,
+                    format!("{}::{}", rule.path, rule.symbol),
+                ));
+            }
+            continue;
+        }
+        if !is_live || !symbols.is_some_and(|s| s.is_executor && (!is_binary || s.counts_main)) {
             stale_entries.push(format!(
                 "stale carrier_bypass_entries item: {}::{} ({})",
                 rule.path, rule.symbol, rule.kind
@@ -1955,6 +2084,7 @@ pub fn scan(root: &Path, policy: &Policy) -> Result<CensusReport, String> {
             isa_exit_service_total_lines,
         },
         exemption_items: policy.exemption_items(),
+        policy_retreats,
     })
 }
 
@@ -2166,7 +2296,9 @@ fn admission_key(
             admission.subject
         ));
     }
-    if !family.is_exemption() && Backend::parse(&admission.subject).is_none() {
+    if StructuralFamily::COUNT_FAMILIES.contains(&family)
+        && Backend::parse(&admission.subject).is_none()
+    {
         return Err(format!(
             "executor_census_admissions entry for {} names unknown backend {:?}",
             family.as_str(),
@@ -2176,8 +2308,8 @@ fn admission_key(
     Ok((family, admission.subject.clone()))
 }
 
-/// Ratchet the four structural count families (per backend) and the three
-/// policy-exemption sets. Raw line counts are never ratcheted here.
+/// Ratchet structural counts, added policy exemptions, and live coverage
+/// removals. Raw line counts are never ratcheted here.
 pub fn ratchet(
     base: &CensusReport,
     head: &CensusReport,
@@ -2240,8 +2372,16 @@ pub fn ratchet(
         }
     }
 
-    // 2. Policy exemption sets: adding any new exemption item is a rise.
-    for item in head.exemption_items.difference(&base.exemption_items) {
+    // 2. Each coverage reduction needs its own fresh admission.
+    let added_exemptions = head
+        .exemption_items
+        .difference(&base.exemption_items)
+        .map(|item| (item, "added policy exemption"));
+    let live_retreats = head
+        .policy_retreats
+        .iter()
+        .map(|item| (item, "removed live coverage"));
+    for (item, change) in added_exemptions.chain(live_retreats) {
         match fresh.get(item) {
             Some(admission) if admission.ceiling >= 1 => {
                 used_fresh.insert(item.clone());
@@ -2249,7 +2389,7 @@ pub fn ratchet(
             Some(admission) => {
                 used_fresh.insert(item.clone());
                 failures.push(format!(
-                    "  {} {}: added exemption exceeds admitted ceiling {}",
+                    "  {} {}: {change} exceeds admitted ceiling {}",
                     item.0.as_str(),
                     item.1,
                     admission.ceiling
@@ -2257,7 +2397,7 @@ pub fn ratchet(
             }
             None => {
                 failures.push(format!(
-                    "  {} {}: added policy exemption without admission",
+                    "  {} {}: {change} without admission",
                     item.0.as_str(),
                     item.1
                 ));
@@ -2486,8 +2626,6 @@ fn summary_line(report: &CensusReport) -> String {
 
 pub fn run<W: Write>(root: &Path, args: &ExecutorCensusArgs, writer: &mut W) -> Result<(), String> {
     let head_policy = Policy::load(root)?;
-    let head = scan(root, &head_policy)?;
-
     let resolved_base = if args.check {
         crate::authority_debt::comparison_base(root, args.base.as_deref())
             .map_err(|e| e.to_string())?
@@ -2496,16 +2634,18 @@ pub fn run<W: Write>(root: &Path, args: &ExecutorCensusArgs, writer: &mut W) -> 
     };
 
     let mut delta_report = None;
-    if let Some(base_rev) = &resolved_base {
+    let head = if let Some(base_rev) = &resolved_base {
         let base_pol = base_policy(root, base_rev)?;
         let tree = base_tree(root, base_rev)?;
         let effective_base_policy = base_pol.as_ref().unwrap_or(&head_policy);
-        let mut base_report = scan(tree.path(), effective_base_policy)?;
+        let mut base_report = scan(tree.path(), effective_base_policy, None)?;
         if base_pol.is_none() {
             // Initial introduction of policy: base predates the policy file, so
             // exemption sets start from head's policy (same rule as neutral_debt).
             base_report.exemption_items = head_policy.exemption_items();
         }
+        let baseline = base_pol.as_ref().map(|policy| (policy, &base_report));
+        let head = scan(root, &head_policy, baseline.filter(|_| args.check))?;
         if args.check {
             let head_moves = DebtMoves::load(root)?;
             let inherited_moves = DebtMoves::load_at(root, base_rev)?;
@@ -2523,13 +2663,18 @@ pub fn run<W: Write>(root: &Path, args: &ExecutorCensusArgs, writer: &mut W) -> 
         }
         let renames = detect_git_renames(root, base_rev);
         delta_report = Some(compute_delta(base_rev, &base_report, &head, &renames));
-    } else if args.check {
-        writeln!(
-            writer,
-            "executor-census delta: no base provided; delta ratchet not applicable"
-        )
-        .map_err(|e| e.to_string())?;
-    }
+        head
+    } else {
+        let head = scan(root, &head_policy, None)?;
+        if args.check {
+            writeln!(
+                writer,
+                "executor-census delta: no base provided; delta ratchet not applicable"
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        head
+    };
 
     if args.json {
         let combined = CombinedJsonReport {
