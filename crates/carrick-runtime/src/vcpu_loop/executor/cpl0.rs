@@ -676,32 +676,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             } => {
                 // Capture released physical custody. The shared host-file owner
                 // resolves the caller's ring descriptor, never a host task fd.
-                let source = if carrick_core_abi::host_file::reply(&record).is_some() {
-                    None
-                } else {
-                    let served = if ForwardAuthority::of(
-                        task,
-                        binding.arch().task(),
-                        stopped_subject(token.subject()),
-                    )
-                    .holds_host_root_resources()
-                    {
-                        dispatcher.serve_host_root_file(
-                            &binding.host_root_resources,
-                            &mut record,
-                            None,
-                        )
-                    } else {
-                        dispatcher.serve_native_host_file(&mut record, None)
-                    };
-                    match served {
-                        Ok(served) => served.retained_source,
-                        Err(_) => {
-                            refuse_host_file(&mut record, &self.stats)?;
-                            None
-                        }
-                    }
-                };
+                let authority = ForwardAuthority::of(
+                    task,
+                    binding.arch().task(),
+                    stopped_subject(token.subject()),
+                );
+                let source = serve_captured_host_file(
+                    &dispatcher,
+                    authority,
+                    &binding.host_root_resources,
+                    &mut record,
+                    &self.stats,
+                )?;
                 lane.seat_mut()
                     .with_retained_forward(task, &token, |venue| {
                         venue.complete_host_file(address, &mut record, source, |fd| {
@@ -1678,6 +1664,67 @@ mod tests {
         Kernel::bootstrap_root(input).expect("kernel")
     }
 
+    #[test]
+    fn captured_host_file_refusal_replies_enosys_and_updates_run_census() {
+        use carrick_core_abi::host_file::{self, HostFileHeader, HostFileOp};
+        use carrick_kernel::dispatch::resources::HostRootResources;
+
+        let dispatcher = SyscallDispatcher::new();
+        let context = dispatcher.capture_one_task_context().expect("root context");
+        context
+            .task_binding()
+            .kernel()
+            .ipc()
+            .expect("run IPC owner");
+        let resources = HostRootResources::capture(&context);
+        let stats = Arc::new(ForwardStats::default());
+        let header = HostFileHeader {
+            op: HostFileOp::Readlinkat,
+            table: [1, 2, 3],
+            fd: carrick_abi::LINUX_AT_FDCWD as i32,
+            flags: 0,
+            args: [0; 4],
+        };
+        // A valid record with no access context cannot resolve a ring child's path.
+        let mut record = vec![0; host_file::record_len(0, 0).unwrap()];
+        host_file::encode(&mut record, header, &[], 0).unwrap();
+        stats.record(ForwardClass::Host("host-file")).unwrap();
+        let source = serve_captured_host_file(
+            &dispatcher,
+            ForwardAuthority::InZoneChild,
+            &resources,
+            &mut record,
+            &stats,
+        )
+        .expect("reply to the refused host serve");
+        assert!(source.is_none());
+        let reply = host_file::reply(&record).expect("a reply for guest copyback");
+        assert_eq!(reply.result, carrick_abi::LINUX_ENOSYS.guest_retval());
+        assert!(reply.output.is_empty());
+        let census = stats.snapshot().unwrap();
+        assert_eq!(census.0, [("host-file", 1)].into());
+        assert_eq!(census.1, [("host_file_venue", 1)].into());
+
+        let mut malformed = [0; 8];
+        assert!(
+            serve_captured_host_file(
+                &dispatcher,
+                ForwardAuthority::InZoneChild,
+                &resources,
+                &mut malformed,
+                &stats,
+            )
+            .is_err(),
+            "a malformed record cannot take a refusal reply"
+        );
+        assert_eq!(malformed, [0; 8]);
+        assert_eq!(
+            stats.snapshot().unwrap(),
+            census,
+            "a malformed record cannot increment the run census"
+        );
+    }
+
     fn make_x86_state(context: &KernelContext) -> MigratableTaskState {
         let root = RootGpa::page_aligned(FrameGpa::new(0x7000)).expect("aligned root");
         let mut resume = [0u8; X86_TASK_RESUME_PAYLOAD_LEN];
@@ -2069,6 +2116,31 @@ fn root_fork_seed(
     match dispatcher.lock() {
         Ok(dispatcher) => (true, dispatcher.root_executable_seed()),
         Err(_) => (false, None),
+    }
+}
+
+/// Settle a captured record after the stopped seat has released physical custody.
+fn serve_captured_host_file(
+    dispatcher: &SyscallDispatcher,
+    authority: ForwardAuthority,
+    resources: &carrick_kernel::dispatch::resources::HostRootResources,
+    record: &mut [u8],
+    stats: &ForwardStats,
+) -> Result<Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>>, TrapError> {
+    if carrick_core_abi::host_file::reply(record).is_some() {
+        return Ok(None);
+    }
+    let served = if authority.holds_host_root_resources() {
+        dispatcher.serve_host_root_file(resources, record, None)
+    } else {
+        dispatcher.serve_native_host_file(record, None)
+    };
+    match served {
+        Ok(served) => Ok(served.retained_source),
+        Err(_) => {
+            refuse_host_file(record, stats)?;
+            Ok(None)
+        }
     }
 }
 

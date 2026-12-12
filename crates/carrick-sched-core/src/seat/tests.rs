@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::vec::Vec;
 
 const SETTLEMENTS: [IdleSettlement; 3] = [
@@ -157,6 +157,9 @@ fn seat_accepts_exactly_the_designed_transitions() {
 /// the refusal returns no phase (the caller's phase is unchanged).
 #[test]
 fn seat_refuses_out_of_phase_inputs_typed() {
+    assert_ne!(SEAT_GRANT_WHILE_ARMED, SEAT_INPUT_OUT_OF_PHASE);
+    assert_ne!(SEAT_DEAD, SEAT_INPUT_OUT_OF_PHASE);
+    assert_ne!(SEAT_DEAD, SEAT_GRANT_WHILE_ARMED);
     assert_eq!(
         step(SeatPhase::Idle(IdleArm::Armed), SeatInput::Grant),
         Err(SEAT_GRANT_WHILE_ARMED)
@@ -180,139 +183,178 @@ fn seat_refuses_out_of_phase_inputs_typed() {
     );
 }
 
-/// Model: two tasks share one reusable seat. Task A's operation blocks
-/// (hand-off), its holder releases it later; task B runs to its terminal.
-/// Every interleaving of the scheduler's choices is explored. Properties:
-/// the seat is free (idle) while A's operation waits; each hand-off and
-/// terminal receipt is published exactly once; and under fair scheduling
-/// with the holder's eventual release, both tasks finish.
-#[test]
-fn seat_model_two_tasks_one_seat_releases_capacity_and_progresses() {
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-    enum Task {
-        Ready,
-        Running,
-        HandingOff,
-        Parked,
-        Released,
-        Done,
+#[cfg(feature = "loom")]
+mod loom_models {
+    use super::*;
+    use loom::sync::{Arc, Mutex, mpsc};
+    use loom::thread;
+
+    fn start_task(seat: &mut SeatPhase) {
+        for input in [
+            SeatInput::Grant,
+            SeatInput::LoadComplete,
+            SeatInput::ArmLoaded,
+        ] {
+            *seat = step(*seat, input).unwrap().0;
+        }
+        let (stopped, action) = step(*seat, SeatInput::Run).unwrap();
+        assert_eq!(action, SeatAction::EnterGuest);
+        *seat = stopped;
     }
-    #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-    struct State {
-        seat: SeatPhase,
-        on_seat: Option<usize>,
-        tasks: [Task; 2],
-        /// Task A blocks once; then it runs to its terminal.
-        a_blocked_once: bool,
-        published: [u8; 2],
-        handoffs: u8,
+
+    fn settle(seat: &mut SeatPhase, settlement: StopSettlement, action: SeatAction) {
+        let (releasing, published) = step(*seat, SeatInput::Settle(settlement)).unwrap();
+        assert_eq!(published, action);
+        *seat = releasing;
     }
-    fn apply(state: &State, input: SeatInput) -> Option<State> {
-        let (seat, action) = step(state.seat, input).ok()?;
-        let mut next = state.clone();
-        next.seat = seat;
-        match action {
-            SeatAction::PublishHandOff => {
-                let task = next.on_seat?;
-                next.tasks[task] = Task::HandingOff;
-                next.handoffs += 1;
+
+    fn return_seat(seat: &mut SeatPhase) {
+        let (idle, action) = step(*seat, SeatInput::Published).unwrap();
+        assert_eq!(action, SeatAction::ReturnToPool);
+        *seat = idle;
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct ReleaseGeneration(u64);
+
+    struct ReleaseSource {
+        generation: ReleaseGeneration,
+        waiter: Option<mpsc::Sender<ReleaseGeneration>>,
+    }
+
+    impl ReleaseSource {
+        fn enrol(&mut self, observed: ReleaseGeneration) -> mpsc::Receiver<ReleaseGeneration> {
+            assert_eq!(observed, self.generation);
+            let (send, receive) = mpsc::channel();
+            assert!(self.waiter.replace(send).is_none());
+            receive
+        }
+
+        fn release(mut self) {
+            self.generation = ReleaseGeneration(self.generation.0 + 1);
+            if let Some(waiter) = self.waiter.take() {
+                waiter.send(self.generation).unwrap();
             }
-            SeatAction::PublishTerminal => {
-                let task = next.on_seat?;
-                next.tasks[task] = Task::Done;
-                next.published[task] += 1;
+        }
+    }
+
+    struct ParkedOperation {
+        expected: ReleaseGeneration,
+        ready: bool,
+    }
+
+    impl ParkedOperation {
+        fn notify(&mut self, generation: ReleaseGeneration) {
+            if generation == self.expected {
+                self.ready = true;
             }
-            SeatAction::ReturnToPool => {
-                // The hand-off is published to its owner as the seat
-                // releases: only then is the operation parked.
-                let task = next.on_seat.take()?;
-                if next.tasks[task] == Task::HandingOff {
-                    next.tasks[task] = Task::Parked;
+        }
+    }
+
+    #[test]
+    fn seat_model_two_tasks_one_seat_releases_capacity_and_progresses() {
+        loom::model(|| {
+            let mut seat = step(SeatPhase::Unclaimed, SeatInput::Claim).unwrap().0;
+            let mut holder = ReleaseSource {
+                generation: ReleaseGeneration(7),
+                waiter: None,
+            };
+            start_task(&mut seat);
+            settle(
+                &mut seat,
+                StopSettlement::HandOff,
+                SeatAction::PublishHandOff,
+            );
+            let inbox = holder.enrol(holder.generation);
+            let mut parked = ParkedOperation {
+                expected: ReleaseGeneration(8),
+                ready: false,
+            };
+            return_seat(&mut seat);
+
+            parked.notify(ReleaseGeneration(7));
+            assert!(!parked.ready, "a stale notice cannot make A runnable");
+            let release = thread::spawn(move || holder.release());
+
+            // B takes the only seat while A still waits for the enrolled notice.
+            start_task(&mut seat);
+            assert!(!parked.ready);
+            settle(
+                &mut seat,
+                StopSettlement::Terminal,
+                SeatAction::PublishTerminal,
+            );
+            return_seat(&mut seat);
+
+            release.join().unwrap();
+            let notice = inbox
+                .try_recv()
+                .expect("the holder must notify the enrolled operation");
+            parked.notify(notice);
+            assert!(parked.ready, "A must rerun on its holder's release");
+            start_task(&mut seat);
+            settle(
+                &mut seat,
+                StopSettlement::Terminal,
+                SeatAction::PublishTerminal,
+            );
+            return_seat(&mut seat);
+        });
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TerminalReceipt(u64);
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum ReceiptSlot {
+        Empty,
+        Published(TerminalReceipt),
+        Consumed,
+    }
+
+    impl ReceiptSlot {
+        fn publish(&mut self, receipt: TerminalReceipt) {
+            assert_eq!(*self, Self::Empty);
+            *self = Self::Published(receipt);
+        }
+
+        fn consume(&mut self) -> Option<TerminalReceipt> {
+            match *self {
+                Self::Published(receipt) => {
+                    *self = Self::Consumed;
+                    Some(receipt)
                 }
+                Self::Empty | Self::Consumed => None,
             }
-            _ => {}
         }
-        Some(next)
     }
-    fn successors(state: &State) -> Vec<State> {
-        let mut out = Vec::new();
-        // The holder releases A's parked operation at any time.
-        if state.tasks[0] == Task::Parked {
-            let mut next = state.clone();
-            next.tasks[0] = Task::Released;
-            out.push(next);
-        }
-        match state.seat {
-            SeatPhase::Unclaimed => out.extend(apply(state, SeatInput::Claim)),
-            SeatPhase::Idle(IdleArm::Unarmed) => {
-                for task in 0..2 {
-                    if matches!(state.tasks[task], Task::Ready | Task::Released)
-                        && let Some(mut next) = apply(state, SeatInput::Grant)
-                    {
-                        next.on_seat = Some(task);
-                        next.tasks[task] = Task::Running;
-                        out.push(next);
-                    }
-                }
-            }
-            SeatPhase::Loading => out.extend(apply(state, SeatInput::LoadComplete)),
-            SeatPhase::Loaded => out.extend(apply(state, SeatInput::ArmLoaded)),
-            SeatPhase::Armed => out.extend(apply(state, SeatInput::Run)),
-            SeatPhase::Stopped => {
-                let settle = if state.on_seat == Some(0) && !state.a_blocked_once {
-                    StopSettlement::HandOff
-                } else {
-                    StopSettlement::Terminal
-                };
-                if let Some(mut next) = apply(state, SeatInput::Settle(settle)) {
-                    if settle == StopSettlement::HandOff {
-                        next.a_blocked_once = true;
-                    }
-                    out.push(next);
-                }
-            }
-            SeatPhase::Releasing => out.extend(apply(state, SeatInput::Published)),
-            _ => {}
-        }
-        out
+
+    #[test]
+    fn seat_model_terminal_receipt_has_one_consumer() {
+        loom::model(|| {
+            let mut seat = step(SeatPhase::Unclaimed, SeatInput::Claim).unwrap().0;
+            start_task(&mut seat);
+            let slot = Arc::new(Mutex::new(ReceiptSlot::Empty));
+            let reader_slot = Arc::clone(&slot);
+            let reader = thread::spawn(move || reader_slot.lock().unwrap().consume());
+
+            let expected = TerminalReceipt(0x8000_0000_0000_0007);
+            settle(
+                &mut seat,
+                StopSettlement::Terminal,
+                SeatAction::PublishTerminal,
+            );
+            slot.lock().unwrap().publish(expected);
+            return_seat(&mut seat);
+            let local = slot.lock().unwrap().consume();
+            let remote = reader.join().unwrap();
+
+            assert!(
+                (local, remote) == (Some(expected), None)
+                    || (local, remote) == (None, Some(expected)),
+                "exactly one reader must consume the published receipt: {local:?}, {remote:?}"
+            );
+            assert_eq!(*slot.lock().unwrap(), ReceiptSlot::Consumed);
+        });
     }
-    let start = State {
-        seat: SeatPhase::Unclaimed,
-        on_seat: None,
-        tasks: [Task::Ready; 2],
-        a_blocked_once: false,
-        published: [0; 2],
-        handoffs: 0,
-    };
-    let mut seen = BTreeSet::new();
-    let mut queue = VecDeque::from([start]);
-    let mut terminals = 0;
-    while let Some(state) = queue.pop_front() {
-        if !seen.insert(state.clone()) {
-            continue;
-        }
-        // Capacity: while A's operation waits, the seat holds no task of A.
-        if state.tasks[0] == Task::Parked {
-            assert_ne!(state.on_seat, Some(0), "{state:?}");
-        }
-        assert!(state.published.iter().all(|count| *count <= 1), "{state:?}");
-        assert!(state.handoffs <= 1, "{state:?}");
-        let next = successors(&state);
-        if next.is_empty() {
-            // Progress: the only end is both tasks done, each receipt once.
-            assert_eq!(state.tasks, [Task::Done; 2], "stuck: {state:?}");
-            assert_eq!(state.published, [1, 1]);
-            assert_eq!(state.handoffs, 1);
-            assert_eq!(state.seat, SeatPhase::Idle(IdleArm::Unarmed));
-            terminals += 1;
-        }
-        queue.extend(next);
-    }
-    assert!(terminals > 0);
-    // B can use the seat while A is parked: some reachable state has B
-    // loaded and A parked.
-    assert!(
-        seen.iter()
-            .any(|state| state.tasks[0] == Task::Parked && state.on_seat == Some(1))
-    );
 }

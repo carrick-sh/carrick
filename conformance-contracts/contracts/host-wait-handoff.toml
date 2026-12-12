@@ -35,6 +35,9 @@ vm_free = [
   "carrick-kernel::kernel::scheduler::tests::{a_deferred_zone_handback_does_not_audit_a_reaped_target,zone_handback_authenticates_the_registered_continuation,zone_handback_before_registration_kicks_the_running_owner_once} (zone delivery target authentication, retired no-op, and one kick/zero queue rows before enrollment; no new preemption-policy or runtime-cost acceptance)",
   "carrick-kernel::kernel::scheduler::tests::{controller_close_normal_wake_and_exit,drain_work_is_owned_by_an_unactivated_queue_claim}",
   "carrick-kernel::kernel::scheduler::tests::{enqueuing_onto_a_busy_cpu_wakes_one_guest_idle_stealer_and_propagates,releasing_a_zone_row_onto_a_busy_cpu_wakes_a_guest_idle_stealer,releasing_a_handoff_with_a_row_already_host_queued_wakes_a_guest_idle_stealer}",
+  "carrick-runtime::vcpu_loop::executor::carrier::forward::tests::retained_scheduler_yield_refusal_updates_run_census",
+  "carrick-sched-core::seat::tests::loom_models::seat_model_two_tasks_one_seat_releases_capacity_and_progresses (Loom model of an enrolled waiter and a modeled release source)",
+  "carrick-sched-core::seat::tests::loom_models::seat_model_terminal_receipt_has_one_consumer (Loom model of receipt custody after terminal settlement)",
 ]
 embed = [
   "carrick-embed::host_wait_policy",
