@@ -1,7 +1,8 @@
 # CPL0 root-thread retirement beside a live sibling
 
-Part of #3958 (program #3948, split out of L1 / #3951). Status: **design,
-for review**. Nothing here is implemented yet.
+Part of #3958 (program #3948, split out of L1 / #3951). Status: **R
+approved by the director on #3958 and implemented** on PR #3965. §8 lists
+where the implementation differs from §5.
 
 ## 1. What goes wrong, read from real values
 
@@ -261,3 +262,31 @@ the publication of a thread's code as a run's status.
 2. **Status rule (answered by the oracle).** Native Linux reports the last thread's raw code: 5 for leader `exit(3)` then worker `exit(5)`, and 3 for the reverse order. The #3368 model (`ring_root_lifecycle.rs`, `CrossWithMemberStatus` / "the leader's own raw status") encodes the opposite, so it needs correcting before the implementation relies on it (#3966).
 3. **Page layout.** The live word is full (§5.2). Can the leader's control slot encode "departed" in an existing atomic? If not, R adds a field, which is an ABI change.
 4. **Home record (§4.1).** Is clearing a slot's host record while its lease stays loaded acceptable as the CPL0 interim, until #3948's seat machine (L4) gives the lease a `MaintenanceRoot` subject? Or must R wait for L4?
+
+## 8. As implemented (PR #3965)
+
+The implementation reused existing mechanisms where §5 planned new ones:
+
+- **Venue.** `LeaderExitVenue { Ring, Host }` is read from the existing
+  `EntrylessRetirement` service answer, which x86 CPL0 already reports as
+  `Ring` and ARM as `HostThread`. No new per-backend answer exists.
+- **No new custody method.** The leader runs through the existing
+  `serve_exit` with no pool entry: `reserve_member` (already entry-agnostic,
+  used by the closing path's entryless retirement), the clear-tid copy and
+  wake, `zone_retirement` with no ABI admission, `release_current`, and
+  `into_verdict`, which `retire_thread_verdict` accepts for an entryless
+  identity on a `Ring` venue. The `serve_exit` tail is shared by moving the
+  leader into it, not by copying it.
+- **Departure marker.** The member exit-custody word on the leader's own
+  control slot (`claim_member_exit`, then `commit_zone_terminal`), an
+  existing atomic. No `ThreadLifecyclePage` layout change.
+- **Home record.** The host-loaded root has no switched-in record on its
+  slot, so `exit_record` falls back to the slot's `host_record` (claim
+  `Free`, homed on the slot). The existing `release_host_home_with` releases
+  it and empties `host_record`. The interim is named once as
+  `carrick_sched_core::seat::RingLeaderHome` (delete at L4; noted on #3948).
+- **Status rule.** No code reads a leader status: the last thread's raw exit
+  meets the floor and runs `process_exit_group` with its own code.
+- **Host route.** `route_host_thread_exit` refuses an entryless identity on a
+  `Ring` venue (`NativeStale`), and the CPL0 `ForwardAction::RetireThread`
+  arm is the counted `ForwardAuthorityRefusal::HostThreadRetirement`.
