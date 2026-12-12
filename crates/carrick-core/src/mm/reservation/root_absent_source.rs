@@ -26,7 +26,12 @@ use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWaitCause
 
 /// The verdict for a selected file fault whose host source is missing: the
 /// selected mapping was unmapped or replaced after ring selection, so the
-/// carrier reruns the fault against live descriptors.
+/// carrier reruns the fault against live descriptors. Only the shared
+/// decision constructs it: its field is private.
+///
+/// ```compile_fail,E0423
+/// let _forged = carrick_core::mm::reservation::AbsentFileSourceRaced(());
+/// ```
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
@@ -34,7 +39,7 @@ use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWaitCause
     ::core::cmp::Eq,
     ::core::cmp::PartialEq,
 )]
-pub struct AbsentFileSourceRaced;
+pub struct AbsentFileSourceRaced(());
 
 /// The selected mapping incarnation is still live in the reservation root,
 /// yet its source was not retained: a broken carrier invariant.
@@ -109,7 +114,7 @@ where
     if live.is_some_and(|(_, incarnation)| incarnation == window.mapping_incarnation) {
         return Err(invariant(ABSENT_SOURCE_LIVE_MAPPING));
     }
-    Ok(AbsentFileSourceRaced)
+    Ok(AbsentFileSourceRaced(()))
 }
 
 /// What a carrier that parks its ring member answers for a missing host

@@ -51,6 +51,9 @@ where
     release: SpaceReleaseVenue<'a, C>,
     region: &'a Region,
     mm: ReservationMm,
+    /// A second admitted MM of the same zone, whose owner handle is valid
+    /// but names another MM than the window.
+    other: ReservationMm,
 }
 
 // SAFETY (Send/Sync): the fixture shares the retained region across the test
@@ -327,6 +330,19 @@ where
             self.answer(owner, foreign),
             Answer::Fatal(ABSENT_SOURCE_ROOT)
         );
+        let peer = Venue {
+            table: self.table,
+            release: self.release,
+            region: self.region,
+            mm: self.other,
+            other: self.mm,
+        }
+        .owner();
+        assert_eq!(
+            self.answer(peer, raced),
+            Answer::Fatal(ABSENT_SOURCE_ROOT),
+            "an admitted owner of another MM cannot answer this window"
+        );
         // SAFETY: deliberately stale identity; the adapter must refuse it.
         let stale = unsafe {
             El1MmHandle::from_admitted_owner(
@@ -351,6 +367,7 @@ fn arm_absent_file_source_races_a_sibling_unmap_and_fails_while_live() {
     let mut region = Region::new();
     region.add_bank();
     let mm = admit_notified(&region, 77, ROOT, 4, 0);
+    let other = admit_notified(&region, 78, ROOT + 0x10_0000, 4, 0);
     let access =
         crate::sched::object_wait::space_access(region.zone(), carrick_sched_core::SlotId::new(0));
     Venue {
@@ -358,6 +375,7 @@ fn arm_absent_file_source_races_a_sibling_unmap_and_fails_while_live() {
         release: access.venue().unwrap(),
         region: &region,
         mm,
+        other,
     }
     .race();
 }
@@ -368,6 +386,7 @@ fn x86_absent_file_source_races_a_sibling_unmap_and_fails_while_live() {
     let mut region = Region::new();
     region.add_bank();
     let mm = admit_notified_x86(&region, 77, ROOT, 4, 0);
+    let other = admit_notified_x86(&region, 78, ROOT + 0x10_0000, 4, 0);
     let access = carrick_core::wait::space_access(
         x86_zone(&region),
         carrick_sched_core::SlotId::new(0),
@@ -378,6 +397,7 @@ fn x86_absent_file_source_races_a_sibling_unmap_and_fails_while_live() {
         release: access.venue().unwrap(),
         region: &region,
         mm,
+        other,
     }
     .race();
 }
