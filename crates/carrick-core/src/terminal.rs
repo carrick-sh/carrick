@@ -1004,6 +1004,7 @@ impl TerminalCustody<Process, Settled> {
                 true
             },
             passes,
+            None,
         )
     }
 
@@ -1417,6 +1418,9 @@ pub struct ZoneRetirement<'member, 'page> {
     member: crate::lifecycle::MemberControlCustody<'member, dyn MemberControl + 'member>,
     membership: &'member mut NonfinalExitMembership<'page>,
     admission: Option<&'member mut crate::lifecycle::ExitAdmission<'page>>,
+    /// A ring-owned leader's named home transition (#3958): it selects the
+    /// scheduler release instead of the slot's current state.
+    leader: Option<carrick_sched_core::seat::RingLeaderHome>,
 }
 
 /// A neutral retirement refusal never licenses freeing the retained record.
@@ -1431,6 +1435,17 @@ pub enum ZoneRetirementRefusal {
 }
 
 impl ZoneRetirement<'_, '_> {
+    /// Bind a ring-owned, entryless leader's named home transition (#3958):
+    /// it, not the slot's current state, selects the scheduler release. A
+    /// pool member has no such transition and keeps none.
+    #[must_use]
+    pub fn for_ring_leader(mut self, home: carrick_sched_core::seat::RingLeaderHome) -> Self {
+        if self.identity.entry().is_none() {
+            self.leader = Some(home);
+        }
+        self
+    }
+
     pub fn retire_current<C: carrick_core_abi::EntryContext>(
         self,
         binding: ExecutionBinding,
@@ -1447,7 +1462,8 @@ impl ZoneRetirement<'_, '_> {
         {
             return Err(ZoneRetirementRefusal::HostCustody);
         }
-        crate::entry::retire_current_with(binding, source, record, self, passes)
+        let leader = self.leader;
+        crate::entry::retire_current_with(binding, source, record, self, passes, leader)
             .ok_or(ZoneRetirementRefusal::NotReleased)
     }
 }
@@ -1496,6 +1512,7 @@ impl TerminalCustody<Thread, Terminal> {
             member: crate::lifecycle::MemberControlCustody::retain(member).ok()?,
             membership,
             admission,
+            leader: None,
         })
     }
 

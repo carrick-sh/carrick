@@ -683,6 +683,9 @@ pub struct ExitRecord {
     pub reference: RecordRef,
     pub identity: ThreadIdentity,
     pub home: bool,
+    /// The record is its slot's loaded home record, with nothing switched
+    /// in (the CPL0 run root on its lease).
+    pub loaded_home: bool,
     pub unadopted: bool,
     pub on_cpu: bool,
     pub needs_host: bool,
@@ -1841,6 +1844,32 @@ fn serve_exit<'a>(
     thread: LifecycleThread<'a>,
     native: &mut dyn LifecycleNative<'a>,
 ) -> Result<LifecycleOutcome, ServeExitDecline> {
+    // Sequential passes, never recursion: the EL1 and CPL0 stacks are small.
+    match serve_exit_pass(thread, native)? {
+        ExitPass::Done(outcome) => Ok(outcome),
+        // A ring-owned leader's faulted clear-tid word was dropped; the one
+        // rerun sees no pending word and cannot ask for another.
+        ExitPass::RerunWithoutTidWord => match serve_exit_pass(thread, native)? {
+            ExitPass::Done(outcome) => Ok(outcome),
+            ExitPass::RerunWithoutTidWord => Err(ServeExitDecline::Other),
+        },
+    }
+}
+
+/// One pass of [`serve_exit`].
+enum ExitPass {
+    Done(LifecycleOutcome),
+    /// A ring-owned leader's clear-tid store faulted after its first try
+    /// was not yet possible: Linux skips that store and its wake, so the
+    /// word is dropped and the exit runs once more without it.
+    RerunWithoutTidWord,
+}
+
+#[inline(never)]
+fn serve_exit_pass<'a>(
+    thread: LifecycleThread<'a>,
+    native: &mut dyn LifecycleNative<'a>,
+) -> Result<ExitPass, ServeExitDecline> {
     let (page, slot) = (thread.page, thread.slot);
     macro_rules! decline {
         ($reason:expr) => {{
@@ -1896,11 +1925,12 @@ fn serve_exit<'a>(
     if mm == 0 {
         return decline!(LifecycleDecline::ExitNoMm);
     }
-    // The ring-owned leader is its slot's home record: its release vacates
-    // that home through the seat kernel's named interim transition.
+    // The ring-owned leader's release is the seat kernel's named interim
+    // transition: a loaded home vacates that home, a switched-in leader
+    // takes an ordinary current release.
     let leader = entry
         .is_none()
-        .then(|| carrick_sched_core::seat::RingLeaderHome::retire(record.home));
+        .then(|| carrick_sched_core::seat::RingLeaderHome::retire(record.loaded_home));
     if record.home && leader.is_none() {
         return decline!(LifecycleDecline::ExitHome);
     }
@@ -1979,16 +2009,29 @@ fn serve_exit<'a>(
                     native.exit_reservation_released(notification);
                 }
                 return match native.wait_guest_copy(request) {
-                    // The owner found a real fault: the host lane keeps it.
+                    // The owner found a real fault. A ring-owned leader has
+                    // no host lane to keep it: like Linux, it skips the
+                    // store and the wake and goes on retiring
+                    // (set_tid_address(2)). Its rerun sees no pending word.
+                    LifecycleOutcome::Returned { .. } if leader.is_some() => {
+                        native.set_result(status);
+                        slot.mark_child_tid_cleared_in_zone(clear_child_tid);
+                        Ok(ExitPass::RerunWithoutTidWord)
+                    }
+                    // Any other thread's host lane keeps the fault.
                     LifecycleOutcome::Returned { .. } => {
                         decline!(LifecycleDecline::ExitClearTidCopyout)
                     }
-                    waiting => Ok(waiting),
+                    waiting => Ok(ExitPass::Done(waiting)),
                 };
             }
         };
-        let woken =
-            copied && native.wake_child_tid(EntryMmKey::from_raw(mm), UserVa::new(clear_child_tid));
+        // A permanent fault on a ring-owned leader's word skips the wake,
+        // as Linux does; the leader still retires below.
+        let skip_faulted_wake = !copied && leader.is_some();
+        let woken = skip_faulted_wake
+            || copied
+                && native.wake_child_tid(EntryMmKey::from_raw(mm), UserVa::new(clear_child_tid));
         if !woken {
             // The host exits the thread instead: clearing the word again
             // and waking are idempotent.
@@ -2003,12 +2046,18 @@ fn serve_exit<'a>(
                 LifecycleDecline::ExitClearTidCopyout
             });
         }
-        // Copy and wake are already complete on either release outcome.
+        // Copy and wake (or, for a faulted leader word, the skip) are
+        // already complete on either release outcome.
         // Publish that progress before a requeue can expose the record. The
         // exact-address CAS preserves a newer set_tid_address if one won.
         slot.mark_child_tid_cleared_in_zone(clear_child_tid);
     }
-    let Some(retirement) = custody.zone_retirement(slot, &mut membership, admission.as_mut())
+    let Some(retirement) = custody
+        .zone_retirement(slot, &mut membership, admission.as_mut())
+        .map(|retirement| match leader {
+            Some(home) => retirement.for_ring_leader(home),
+            None => retirement,
+        })
     else {
         drop(admission);
         if let Some(notification) = membership.rollback_with_wake() {
@@ -2048,7 +2097,10 @@ fn serve_exit<'a>(
         // guest task must not execute on the exiting job's host lease.
         (Served::Idle, SyscallResult::new(0))
     };
-    Ok(LifecycleOutcome::Transferred { progress, result })
+    Ok(ExitPass::Done(LifecycleOutcome::Transferred {
+        progress,
+        result,
+    }))
 }
 
 #[cfg(test)]

@@ -360,12 +360,13 @@ mod loom_models {
 }
 
 /// #3958 interim (deleted at L4): a ring-owned leader that is its slot's
-/// home record vacates the home with its release; one that ran away from
-/// its home slot vacates nothing.
+/// loaded home vacates that home; a switched-in leader takes an ordinary
+/// current release. The release itself is witnessed in `carrick-core`'s
+/// `entry` tests and the x86 CLI witnesses.
 #[test]
-fn ring_leader_home_retirement_vacates_only_a_home_record() {
+fn ring_leader_home_retirement_vacates_only_a_loaded_home() {
     assert_eq!(RingLeaderHome::retire(true), RingLeaderHome::Vacate);
     assert!(RingLeaderHome::retire(true).vacates_home());
-    assert_eq!(RingLeaderHome::retire(false), RingLeaderHome::Away);
+    assert_eq!(RingLeaderHome::retire(false), RingLeaderHome::Switched);
     assert!(!RingLeaderHome::retire(false).vacates_home());
 }

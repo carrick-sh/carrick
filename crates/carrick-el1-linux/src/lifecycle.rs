@@ -912,6 +912,7 @@ impl<
                 reference: source.zone.record_ref(id),
                 identity: record.identity(),
                 home: source.zone.slot(source.slot).host_record() == Some(id),
+                loaded_home,
                 unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
                 on_cpu: runs_on_slot(record, source.slot, loaded_home),
                 needs_host: record.needs_host(),
@@ -927,6 +928,7 @@ impl<
             reference: zone.record_ref(id),
             identity: record.identity(),
             home: zone.slot(slot).host_record() == Some(id),
+            loaded_home,
             // No host thread adopts a native-owned execution either (#1100).
             unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
             on_cpu: runs_on_slot(record, slot, loaded_home),

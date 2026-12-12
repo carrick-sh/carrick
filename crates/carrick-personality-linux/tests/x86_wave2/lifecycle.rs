@@ -352,6 +352,7 @@ impl<'a> LifecycleNative<'a> for Turn<'a> {
             reference,
             identity: rec.identity(),
             home: false,
+            loaded_home: false,
             unadopted: !self.adopted,
             on_cpu: true,
             needs_host: false,

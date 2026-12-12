@@ -463,7 +463,7 @@ pub fn retire_current<C: EntryContext>(
     record: carrick_sched_core::RecordId,
     passes: &carrick_sched_core::OwedPasses,
 ) -> Option<carrick_core_abi::EntryHandoffReceipt<C>> {
-    retire_current_with(binding, source, record, || true, passes)
+    retire_current_with(binding, source, record, || true, passes, None)
 }
 
 /// The terminal owner commits provenance at the scheduler's release seam.
@@ -473,10 +473,24 @@ pub(crate) fn retire_current_with<C: EntryContext>(
     record: carrick_sched_core::RecordId,
     finish: impl carrick_sched_core::RecordRelease,
     passes: &carrick_sched_core::OwedPasses,
+    leader: Option<carrick_sched_core::seat::RingLeaderHome>,
 ) -> Option<carrick_core_abi::EntryHandoffReceipt<C>> {
     let start = prepare_handoff(binding, source, record)?;
     let identity = source.zone.record(record).identity();
-    let released = if source.zone.slot(source.slot).current().is_none() {
+    let current = source.zone.slot(source.slot).current();
+    // A ring-owned leader's named transition selects its release (#3958):
+    // `Vacate` only the loaded home with nothing switched in, `Switched`
+    // only the leader switched in on this slot. Any other record keeps the
+    // slot-derived choice.
+    let vacate = match leader {
+        Some(carrick_sched_core::seat::RingLeaderHome::Vacate) if current.is_none() => true,
+        Some(carrick_sched_core::seat::RingLeaderHome::Switched) if current == Some(record) => {
+            false
+        }
+        Some(_) => return None,
+        None => current.is_none(),
+    };
+    let released = if vacate {
         source
             .zone
             .release_host_home_with(source.slot, record, finish)
