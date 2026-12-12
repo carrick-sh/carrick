@@ -195,3 +195,38 @@ pub const fn step(
 
 #[cfg(test)]
 mod tests;
+
+/// #3958 interim, **deleted at L4** (#3948's seat machine gives the loaded
+/// lease a `MaintenanceRoot` subject instead): a ring-owned thread-group
+/// leader's raw `exit` retires its ring record while that record may be its
+/// slot's home record (the CPL0 run root on CPU 0).
+///
+/// ```text
+/// HomeRecord(L) -retire, record is home-> Vacate: the slot's host record
+///     empties with L's release; the lease stays loaded as the process's
+///     carrier lease and runs members as `Member` subjects
+/// Away(L) -retire, record not home-> Away: an ordinary record release
+/// ```
+///
+/// Owner: the ring scheduler's slot binding, the owner that sets
+/// `host_record`. Only the process's close undoes a vacated home.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RingLeaderHome {
+    /// The leader was its slot's home record; its release vacates the home.
+    Vacate,
+    /// The leader ran away from its home slot; nothing more to vacate.
+    Away,
+}
+
+impl RingLeaderHome {
+    /// The one transition: which home release a ring-owned leader's raw
+    /// exit performs, decided from whether its record is the slot's home.
+    pub const fn retire(home: bool) -> Self {
+        if home { Self::Vacate } else { Self::Away }
+    }
+
+    /// Whether the release must leave the slot with no host record.
+    pub const fn vacates_home(self) -> bool {
+        matches!(self, Self::Vacate)
+    }
+}

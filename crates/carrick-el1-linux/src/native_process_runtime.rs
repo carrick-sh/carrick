@@ -13106,6 +13106,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
     fn retire_thread_verdict(&mut self, verdict: carrick_core::terminal::RetirementVerdict) {
         self.retire_thread_verdict(verdict);
     }
+    fn leader_exit_venue(&self) -> carrick_personality_linux::lifecycle::LeaderExitVenue {
+        match self.service.entryless_retirement() {
+            EntrylessRetirement::Ring => {
+                carrick_personality_linux::lifecycle::LeaderExitVenue::Ring
+            }
+            EntrylessRetirement::HostThread => {
+                carrick_personality_linux::lifecycle::LeaderExitVenue::Host
+            }
+        }
+    }
     fn route_host_thread_exit(
         &mut self,
         verdict: carrick_core::terminal::RetirementVerdict,
@@ -13114,6 +13124,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         else {
             return false;
         };
+        // A ring-owned process has no host thread to retire its leader: the
+        // ring serves that exit itself (#3958), so this route never returns.
+        if identity.entry().is_none()
+            && self.service.entryless_retirement() == EntrylessRetirement::Ring
+        {
+            self.run_failure =
+                Some(carrick_core_abi::NativeRunFailureReason::NativeStale.at_caller());
+            return false;
+        }
         if identity.binding() != self.binding || identity.entry() != self.control.entry() {
             self.run_failure =
                 Some(carrick_core_abi::NativeRunFailureReason::NativeStale.at_caller());
