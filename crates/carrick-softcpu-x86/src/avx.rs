@@ -253,6 +253,9 @@ pub(crate) struct Run {
     implicit_gprs: [u64; 3],
 }
 
+/// MXCSR's byte offset in an FXSAVE image (SDM Vol. 1, Table 10-2).
+const MXCSR_OFFSET: usize = 24;
+
 pub(crate) type LeafFn = unsafe extern "sysv64" fn(*mut Run);
 pub(crate) struct Leaf {
     pub(crate) _buffer: crate::cpu::JitCodeBuffer,
@@ -324,14 +327,30 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
             .map_err(|e| e.to_string())?;
         Ok(())
     };
-    emit(Instruction::with1(
-        Code::Fxsave64_m512byte,
-        slot(offset_of!(Run, host)),
-    ))?;
-    emit(Instruction::with1(
-        Code::Fxrstor64_m512byte,
-        slot(offset_of!(Run, working)),
-    ))?;
+    // A legacy instruction runs on the guest's whole FXSAVE image. A VEX
+    // instruction reads and writes only the YMM registers, loaded and stored
+    // explicitly below, and MXCSR: it swaps MXCSR alone, not the x87 and XMM
+    // image. Two FXSAVE/FXRSTOR pairs are microcoded state switches, and
+    // they cost more than the instruction for every guest AVX step (#3920).
+    if legacy {
+        emit(Instruction::with1(
+            Code::Fxsave64_m512byte,
+            slot(offset_of!(Run, host)),
+        ))?;
+        emit(Instruction::with1(
+            Code::Fxrstor64_m512byte,
+            slot(offset_of!(Run, working)),
+        ))?;
+    } else {
+        emit(Instruction::with1(
+            Code::Stmxcsr_m32,
+            slot(offset_of!(Run, host) + MXCSR_OFFSET),
+        ))?;
+        emit(Instruction::with1(
+            Code::Ldmxcsr_m32,
+            slot(offset_of!(Run, working) + MXCSR_OFFSET),
+        ))?;
+    }
     if !legacy {
         for i in 0..16 {
             emit(Instruction::with2(
@@ -428,14 +447,25 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
             ))?;
         }
     }
-    emit(Instruction::with1(
-        Code::Fxsave64_m512byte,
-        slot(offset_of!(Run, working)),
-    ))?;
-    emit(Instruction::with1(
-        Code::Fxrstor64_m512byte,
-        slot(offset_of!(Run, host)),
-    ))?;
+    if legacy {
+        emit(Instruction::with1(
+            Code::Fxsave64_m512byte,
+            slot(offset_of!(Run, working)),
+        ))?;
+        emit(Instruction::with1(
+            Code::Fxrstor64_m512byte,
+            slot(offset_of!(Run, host)),
+        ))?;
+    } else {
+        emit(Instruction::with1(
+            Code::Stmxcsr_m32,
+            slot(offset_of!(Run, working) + MXCSR_OFFSET),
+        ))?;
+        emit(Instruction::with1(
+            Code::Ldmxcsr_m32,
+            slot(offset_of!(Run, host) + MXCSR_OFFSET),
+        ))?;
+    }
     if !legacy {
         // SysV vector registers are caller-saved. Guest state was captured above;
         // clear upper halves before returning to baseline Rust/SSE code.
@@ -457,6 +487,11 @@ fn set_vector(ctx: &mut SoftCpuContext, index: usize, bytes: &[u8; 32]) {
     lo.copy_from_slice(&bytes[..16]);
     ctx.write_xmm(index, u128::from_le_bytes(lo));
     ctx.ymm_hi128[index * 16..index * 16 + 16].copy_from_slice(&bytes[16..]);
+}
+
+thread_local! {
+    static INFO_FACTORY: core::cell::RefCell<InstructionInfoFactory> =
+        core::cell::RefCell::new(InstructionInfoFactory::new());
 }
 
 pub(crate) fn step(
@@ -495,8 +530,24 @@ pub(crate) fn step(
         masked_mxcsr &= !(1 << 15);
     }
     run.working.0[24..28].copy_from_slice(&masked_mxcsr.to_le_bytes());
-    let mut factory = InstructionInfoFactory::new();
-    let info = factory.info(insn);
+    // One factory a thread, reused: a new one allocates its register and
+    // memory lists, a heap round trip for every guest AVX step (#3920).
+    let (op_write, op_written) = INFO_FACTORY.with_borrow_mut(|factory| {
+        let info = factory.info(insn);
+        let mut write = 0u8;
+        let mut written = 0u8;
+        for i in 0..insn.op_count().min(8) {
+            match info.op_access(i) {
+                OpAccess::Write => {
+                    write |= 1 << i;
+                    written |= 1 << i;
+                }
+                OpAccess::ReadWrite => written |= 1 << i,
+                _ => {}
+            }
+        }
+        (write, written)
+    });
     let mut memory = None;
     for i in 0..insn.op_count() {
         if insn.op_kind(i) == OpKind::Register && insn.op_register(i).is_gpr() {
@@ -543,7 +594,7 @@ pub(crate) fn step(
             {
                 return Err(X86Exception::general_protection(ip, 0));
             }
-            let write = info.op_access(i) == OpAccess::Write;
+            let write = op_write & (1 << i) != 0;
             transfer(
                 ctx,
                 va,
@@ -612,7 +663,7 @@ pub(crate) fn step(
     for i in 0..insn.op_count() {
         if insn.op_kind(i) == OpKind::Register
             && insn.op_register(i).is_gpr()
-            && matches!(info.op_access(i), OpAccess::Write | OpAccess::ReadWrite)
+            && op_written & (1 << i) != 0
         {
             crate::context::write_reg_sized(ctx, insn.op_register(i), run.gpr[i as usize]);
         }
@@ -835,6 +886,47 @@ mod tests {
                 assert!(!decoded.op_register(0).is_ymm());
             }
         }
+    }
+
+    /// A VEX leaf swaps MXCSR alone; only a legacy leaf runs on the whole
+    /// FXSAVE image (#3920). Each FXSAVE/FXRSTOR is a microcoded state
+    /// switch, and a VEX leaf used to take four of them for one guest
+    /// instruction.
+    #[test]
+    fn vex_leaf_swaps_mxcsr_not_the_fxsave_image() {
+        let switches = |instruction: &Instruction| {
+            let bytes = image(instruction).unwrap();
+            let mut fx = 0;
+            let mut csr = 0;
+            for decoded in iced_x86::Decoder::new(64, &bytes, iced_x86::DecoderOptions::NONE) {
+                match decoded.mnemonic() {
+                    Mnemonic::Fxsave64 | Mnemonic::Fxrstor64 => fx += 1,
+                    Mnemonic::Stmxcsr | Mnemonic::Ldmxcsr => csr += 1,
+                    _ => {}
+                }
+            }
+            (fx, csr)
+        };
+        for vex in [
+            Instruction::with3(
+                Code::VEX_Vpaddd_ymm_ymm_ymmm256,
+                Register::YMM0,
+                Register::YMM1,
+                Register::YMM2,
+            )
+            .unwrap(),
+            Instruction::with2(
+                Code::VEX_Vmovdqu_ymm_ymmm256,
+                Register::YMM3,
+                MemoryOperand::with_base(Register::RDI),
+            )
+            .unwrap(),
+        ] {
+            assert_eq!(switches(&vex), (0, 4), "{:?}", vex.code());
+        }
+        let legacy =
+            Instruction::with2(Code::Pshufb_xmm_xmmm128, Register::XMM0, Register::XMM1).unwrap();
+        assert_eq!(switches(&legacy), (4, 0));
     }
 
     #[test]
