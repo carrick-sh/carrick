@@ -13,6 +13,14 @@ use std::path::Path;
 /// stderr) in a shard transcript artifact.
 pub const MAX_TRANSCRIPT_TAIL_BYTES: usize = 64 * 1024;
 
+/// Maximum byte length retained for any single diagnostics string field
+/// (`first_error_line`, `fatal.domain`, `fatal.message`, and `fatal.line`) in
+/// both `SuiteReport.diagnostics` (`merged.jsonl`) and `TranscriptArtifact`
+/// (`transcripts/<row>.json`). Oversized strings are truncated on a UTF-8
+/// character boundary with a `... (+<N> bytes truncated)` marker included
+/// inside this byte budget.
+pub const MAX_DIAGNOSTIC_STRING_BYTES: usize = 1024;
+
 /// Maximum displayed character width of a `first_error_line` cell in
 /// `failures.md` so large suites stay well within `$GITHUB_STEP_SUMMARY`'s
 /// size limit.
