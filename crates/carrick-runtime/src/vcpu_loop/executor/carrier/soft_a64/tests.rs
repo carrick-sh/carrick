@@ -1494,12 +1494,15 @@ fn pc_pstate(seat: &mut SoftA64Seat) -> (u64, u64) {
 /// `drive_ipc_route` result reaches) for a native signal owner loaded on a
 /// claimed seat, with the EL1 signal-ingress queue published and a SIGKILL
 /// pending on the host bridge. `cancelled` names the task the cancel is for
-/// (`None`: the loaded one); `frame` is the forward the settlement carries.
+/// (`None`: the loaded one); `frame` is the forward the settlement carries;
+/// `stopped_pstate` (`None`: EL0t, the frame an IPC owner wait stops in) is
+/// the PSTATE the CPU stopped in.
 fn native_owner_cancel(
     pid: i32,
     origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
     frame: Option<SoftA64ForwardFrame>,
     cancelled: Option<super::SoftA64Task>,
+    stopped_pstate: Option<u64>,
     test_name: &'static str,
 ) -> NativeCancelObserved {
     use std::sync::Mutex;
@@ -1574,6 +1577,14 @@ fn native_owner_cancel(
         .expect("load the task");
     let task = cancelled.unwrap_or_else(|| binding.task());
     lane.seat_mut().idle_parked = true;
+    // The loaded image's initial frame is the EL1 trampoline's; an owner
+    // wait stops the task at an EL0 boundary.
+    lane.seat_mut()
+        .engine_mut()
+        .expect("the seat engine")
+        .vcpu_mut()
+        .set_reg(Reg::Pstate, stopped_pstate.unwrap_or(0))
+        .expect("stamp PSTATE");
 
     let dispatcher = Arc::new(Mutex::new(SyscallDispatcher::new()));
     let capabilities =
@@ -1675,6 +1686,7 @@ fn soft_a64_native_fatal_owner_cancel_transfers_to_native_custody() {
         carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0,
         None,
         None,
+        None,
         "soft_a64_native_fatal_owner_cancel_transfers_to_native_custody",
     );
     assert_eq!(
@@ -1712,6 +1724,7 @@ fn soft_a64_native_fatal_owner_cancel_refuses_a_task_it_does_not_hold() {
         carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0,
         None,
         Some(foreign.task()),
+        None,
         "soft_a64_native_fatal_owner_cancel_refuses_a_task_it_does_not_hold",
     );
     assert_refused_unchanged(&observed, "refused a native owner cancel");
@@ -1723,6 +1736,7 @@ fn soft_a64_native_fatal_owner_cancel_refuses_a_host_trap_without_its_frame() {
     let observed = native_owner_cancel(
         3920,
         carrick_hal::threaded::NativeOwnerWaitOrigin::HostTrap,
+        None,
         None,
         None,
         "soft_a64_native_fatal_owner_cancel_refuses_a_host_trap_without_its_frame",
@@ -1739,6 +1753,7 @@ fn soft_a64_native_fatal_owner_cancel_refuses_a_host_trap_frame_that_is_not_pend
         carrick_hal::threaded::NativeOwnerWaitOrigin::HostTrap,
         Some(SoftA64ForwardFrame { number: 0xdd }),
         None,
+        None,
         "soft_a64_native_fatal_owner_cancel_refuses_a_host_trap_frame_that_is_not_pending",
     );
     assert_refused_unchanged(&observed, "not the engine's pending");
@@ -1754,7 +1769,45 @@ fn soft_a64_native_fatal_owner_cancel_refuses_a_host_el0_cancel_naming_a_forward
         carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0,
         Some(SoftA64ForwardFrame { number: 0xdd }),
         None,
+        None,
         "soft_a64_native_fatal_owner_cancel_refuses_a_host_el0_cancel_naming_a_forward",
     );
     assert_refused_unchanged(&observed, "HostEl0 native owner cancel names forward");
+}
+
+/// A transfer the engine refuses (the CPU did not stop in an EL0 frame, so
+/// the native owner cancel has no frame to enter from) keeps the seat's idle
+/// park and the CPU's PC and PSTATE: the park is left only after the shared
+/// transfer succeeded.
+#[test]
+fn soft_a64_native_fatal_owner_cancel_keeps_the_idle_park_when_the_engine_refuses() {
+    const EL1H: u64 = 0x3c5;
+    let observed = native_owner_cancel(
+        3923,
+        carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0,
+        None,
+        None,
+        Some(EL1H),
+        "soft_a64_native_fatal_owner_cancel_keeps_the_idle_park_when_the_engine_refuses",
+    );
+    let refused = observed
+        .settled
+        .as_ref()
+        .expect_err("an engine-refused native owner cancel settled");
+    assert!(refused.contains("requires an EL0 frame"), "{refused}");
+    assert!(
+        observed.idle_parked,
+        "an engine-refused transfer left the idle park"
+    );
+    assert_eq!(observed.pc.0, observed.pc.1, "a refused cancel moved PC");
+    assert_eq!(
+        observed.pstate,
+        (EL1H, EL1H),
+        "a refused cancel moved PSTATE"
+    );
+    // The bridge's SIGKILL was already handed to native ingress, which owns
+    // it from here: the publish is a one-way custody move, not a rollback
+    // point, and the signal is in exactly one place.
+    assert_eq!(observed.ingress, Some(carrick_abi::LINUX_SIGKILL));
+    assert_eq!(observed.bridge, None);
 }
