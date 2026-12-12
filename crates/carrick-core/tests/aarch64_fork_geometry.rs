@@ -849,3 +849,248 @@ fn arm_fork_aliases_only_the_admitted_child_table_prefix() {
     assert!(scratch.custody.is_empty());
     assert_eq!(memory.snapshot(), before, "parent aliases remain unchanged");
 }
+
+/// Table words held a page at a time, as a backend that admits a whole page
+/// through one resolution does (#3894). With `resident` it answers
+/// [`LiveDescriptorWords::resident_table_page`]; either way it counts the
+/// per-word `load`/`store_unlinked` calls the fork made.
+struct PagedMemory {
+    pages: Mutex<BTreeMap<u64, &'static [core::sync::atomic::AtomicU64; 512]>>,
+    resident: bool,
+    word_calls: core::sync::atomic::AtomicUsize,
+}
+
+impl PagedMemory {
+    fn new(resident: bool) -> Self {
+        Self {
+            pages: Mutex::new(BTreeMap::new()),
+            resident,
+            word_calls: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn page(&self, pa: u64) -> &'static [core::sync::atomic::AtomicU64; 512] {
+        self.pages
+            .lock()
+            .unwrap()
+            .entry(pa & !0xfff)
+            .or_insert_with(|| {
+                Box::leak(Box::new(
+                    [const { core::sync::atomic::AtomicU64::new(0) }; 512],
+                ))
+            })
+    }
+
+    fn word(&self, pa: u64) -> &'static core::sync::atomic::AtomicU64 {
+        &self.page(pa)[((pa & 0xfff) / 8) as usize]
+    }
+
+    fn store(&self, pa: u64, value: u64) {
+        self.word(pa).store(value, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self) -> BTreeMap<u64, u64> {
+        let pages = self.pages.lock().unwrap();
+        let mut words = BTreeMap::new();
+        for (page, table) in pages.iter() {
+            for (index, word) in table.iter().enumerate() {
+                let value = word.load(Ordering::SeqCst);
+                if value != 0 {
+                    words.insert(page + index as u64 * 8, value);
+                }
+            }
+        }
+        words
+    }
+
+    fn word_calls(&self) -> usize {
+        self.word_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl LiveDescriptorWords for PagedMemory {
+    fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+        self.word_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.word(pa).load(Ordering::Acquire))
+    }
+
+    fn compare_exchange(
+        &self,
+        pa: u64,
+        before: u64,
+        after: u64,
+    ) -> Result<bool, DescriptorRefusal> {
+        Ok(self
+            .word(pa)
+            .compare_exchange(before, after, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok())
+    }
+
+    fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+        self.word_calls.fetch_add(1, Ordering::SeqCst);
+        self.word(pa)
+            .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| DescriptorRefusal::Contended)
+    }
+
+    fn publish_barrier(&self) {}
+    fn invalidate_range(&self, _va: u64, _len: u64) {}
+
+    fn resident_table_page(
+        &self,
+        page: carrick_mmu_core::live_descriptor_words::TablePagePa,
+    ) -> Option<&[core::sync::atomic::AtomicU64; 512]> {
+        self.resident.then(|| self.page(page.raw()))
+    }
+}
+
+/// One fork of a four-level parent with a private and a shared leaf and a
+/// private block, through census, copy and publish: what each step decided.
+fn fork_paged(
+    mem: &PagedMemory,
+    poison_child_word: Option<u64>,
+) -> (
+    [usize; 4],
+    ForkScratch,
+    Result<(), ForkError>,
+    BTreeMap<u64, u64>,
+) {
+    let req = sample_arm_request(1);
+    let (root_pa, l1_pa, l2_pa, l3_pa) = (0x10_0000u64, 0x10_1000u64, 0x10_2000u64, 0x10_4000u64);
+    mem.store(root_pa, l1_pa | TYPE_TABLE_OR_PAGE);
+    mem.store(l1_pa, l2_pa | TYPE_TABLE_OR_PAGE);
+    mem.store(l2_pa, l3_pa | TYPE_TABLE_OR_PAGE);
+    mem.store(
+        l2_pa + 8,
+        0x70_0000 | USER_BLOCK_FLAGS | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
+    );
+    mem.store(
+        l3_pa + 16 * 8,
+        0x80_0000 | USER_PAGE_FLAGS | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
+    );
+    mem.store(l3_pa + 17 * 8, 0x80_1000 | USER_PAGE_FLAGS);
+    let mapping = |start: u64, len: u64, flags| Mapping {
+        range: ReservationRange::new(start, start + len).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        anonymous: true,
+        flags,
+        generation: ReservationGeneration::new(1).unwrap(),
+        host_backing: None,
+    };
+    let mappings = vec![
+        mapping(0x1_0000, 4096, ReservationNodeFlags::PRIVATE),
+        mapping(0x1_1000, 4096, ReservationNodeFlags::EMPTY),
+        mapping(0x20_0000, 0x20_0000, ReservationNodeFlags::PRIVATE),
+    ];
+    if let Some(word) = poison_child_word {
+        mem.store(req.child_tables.base + 8 * 7, word);
+    }
+    let mut census = ForkCensus {
+        child: 0,
+        parent: 0,
+        live: 0,
+        custody: 0,
+    };
+    census_table::<Aarch64Mmu, _, _>(&LinuxForkPolicy, mem, &mappings, root_pa, 0, 0, &mut census)
+        .unwrap();
+    let mut scratch = ForkScratch::bounded(
+        req,
+        mappings.len(),
+        census.child,
+        census.parent,
+        census.live,
+        census.custody,
+    )
+    .unwrap();
+    scratch.mappings = mappings;
+    copy_table::<Aarch64Mmu, _, _>(
+        &LinuxForkPolicy,
+        mem,
+        req,
+        &mut scratch,
+        ForkTableCursor {
+            table: root_pa,
+            level: 0,
+            base: 0,
+            child_offset: 0,
+        },
+    )
+    .unwrap();
+    let child_root = TestChildRoot {
+        incarnation: 1,
+        admitted: false,
+        authorized: true,
+        origin: Arc::new(Mutex::new(None)),
+        finished: false,
+        retired: Arc::new(AtomicBool::new(false)),
+    };
+    let parent_root = TestParentRoot {
+        incarnation: 1,
+        generation: Arc::new(Mutex::new(ReservationGeneration::new(1).unwrap())),
+        sequence: 1,
+        ready: true,
+        authorized: true,
+        finished: false,
+    };
+    let published = PreparedOwnerFork::<Aarch64Mmu>::new(req, root_pa, scratch.clone())
+        .publish(mem, parent_root, child_root, sample_child_handle(20))
+        .map(|_| ());
+    (
+        [census.child, census.parent, census.live, census.custody],
+        scratch,
+        published,
+        mem.snapshot(),
+    )
+}
+
+/// #3894: a backend that holds whole table pages resident gives the fork
+/// census, copy, publish verification and child stores exactly what the
+/// per-word path gives, with no per-word `load` or `store_unlinked` call;
+/// a backend that does not (`None`, the default) keeps every per-word call.
+#[test]
+fn resident_table_pages_fork_exactly_as_per_word_loads() {
+    let per_word = PagedMemory::new(false);
+    let resident = PagedMemory::new(true);
+    let (census, scratch, published, memory) = fork_paged(&per_word, None);
+    let (resident_census, resident_scratch, resident_published, resident_memory) =
+        fork_paged(&resident, None);
+    assert_eq!(published, Ok(()));
+    assert_eq!(resident_published, Ok(()));
+    assert_eq!(resident_census, census);
+    assert_eq!(resident_scratch.reads, scratch.reads);
+    assert_eq!(resident_scratch.child, scratch.child);
+    assert_eq!(resident_scratch.parent, scratch.parent);
+    assert_eq!(resident_scratch.edits, scratch.edits);
+    assert_eq!(resident_memory, memory);
+    // The census and copy each load 4 tables of 512 words, the publish
+    // verifies the copy's 2,048 reads and stores 4 child tables.
+    assert!(
+        per_word.word_calls() >= 4 * 512 * 4,
+        "{}",
+        per_word.word_calls()
+    );
+    assert_eq!(resident.word_calls(), 0);
+}
+
+/// #3894 negative: a resident child-table word that is not zero refuses the
+/// publication (as `store_unlinked` refuses it), on both paths, and the
+/// poisoned word is left as it was.
+#[test]
+fn a_resident_nonzero_child_word_refuses_publication() {
+    let poison = 0x5a5a_0000_0000_0003;
+    for resident in [false, true] {
+        let mem = PagedMemory::new(resident);
+        let (_, _, published, memory) = fork_paged(&mem, Some(poison));
+        assert_eq!(
+            published.unwrap_err(),
+            ForkError::Core,
+            "resident {resident}"
+        );
+        assert_eq!(
+            memory.get(&(sample_arm_request(1).child_tables.base + 8 * 7)),
+            Some(&poison),
+            "resident {resident}"
+        );
+    }
+}
