@@ -109,8 +109,36 @@ pub struct SoftCpuBackend {
     arm: carrick_hal::ArmCell,
 }
 
+/// A dropped soft x86 vCPU appends its slow-path census to the file
+/// `CARRICK_SOFT_CENSUS` names (#3935), as a dropped soft AArch64 vCPU does.
+impl Drop for SoftCpuBackend {
+    fn drop(&mut self) {
+        let cpu = self.runner.machine().cpu();
+        let records = carrick_softmmu::slow_path::CensusRecords {
+            isa: "x86",
+            vcpu: u64::from(self.run.slot.raw()),
+            census: cpu.context().complex_step_census(),
+            work: &[
+                ("blocks", cpu.dispatch_count() + cpu.chained_block_count()),
+                ("dispatches", cpu.dispatch_count()),
+                ("cflow_resolutions", cpu.cflow_resolution_count()),
+                ("translations", cpu.translation_count()),
+            ],
+            describe: Some(&carrick_softcpu_x86::slow_path::mnemonic_name),
+        };
+        // A census the host cannot write is lost, never a guest error.
+        let _ = carrick_softmmu::slow_path::append_census_records(&records);
+    }
+}
+
 impl SoftCpuBackend {
-    pub fn new(runner: SoftRunner, cpuid: GuestCpuidView, run: SoftRunContext) -> Self {
+    pub fn new(mut runner: SoftRunner, cpuid: GuestCpuidView, run: SoftRunContext) -> Self {
+        if carrick_softmmu::slow_path::census_requested() {
+            runner
+                .machine_mut()
+                .context_mut()
+                .record_complex_step_sites();
+        }
         Self {
             runner,
             cpuid,

@@ -7293,3 +7293,53 @@ fn simd_block_switches_every_xmm_and_mxcsr_and_leaves_x87_alone() {
     assert_eq!(image[..2], fcw_before[..]);
     assert_eq!(host_after, host_before, "the host MXCSR did not survive");
 }
+
+/// #3935: every instruction the complex-step helper runs lands in the CPU's
+/// shared slow-path census under its class and guest site, and the census
+/// total is the helper's step count. Driven through `SoftCpu::step_block`,
+/// the production block entry.
+#[test]
+fn complex_step_census_counts_each_helper_step_by_class_and_site() {
+    use carrick_softcpu_x86::ComplexStepClass;
+    use carrick_softcpu_x86::slow_path::{ComplexStepCensus, Privilege};
+    // div rcx; push rsp; push ax; rep stosb; jmp $
+    let code = [0x48, 0xf7, 0xf1, 0x54, 0x66, 0x50, 0xf3, 0xaa, 0xeb, 0xfe];
+    let (mut cpu, mut mem, va) = setup_snippet(&code);
+    cpu.context_mut().record_complex_step_sites();
+    let stack_va = 0x0080_0000u64;
+    for round in 1..=2u64 {
+        let ctx = cpu.context_mut();
+        ctx.rip = va;
+        ctx.gpr[reg::RSP] = stack_va + 4096;
+        ctx.gpr[reg::RAX] = 0x0000_0071_0000_0005;
+        ctx.gpr[reg::RDX] = 0;
+        ctx.gpr[reg::RCX] = 3;
+        ctx.gpr[reg::RDI] = stack_va + 16;
+        step_ok(
+            &mut cpu,
+            &mut mem,
+            SoftCpuExit::Continue { next_rip: va + 8 },
+        );
+        let census: &ComplexStepCensus = cpu.context().complex_step_census();
+        assert_eq!(census.total(), cpu.complex_step_count());
+        let privilege = if cpu.context().cpl < 3 {
+            Privilege::Kernel
+        } else {
+            Privilege::User
+        };
+        assert_eq!(census.count(privilege, ComplexStepClass::Divide), round);
+        assert_eq!(census.count(privilege, ComplexStepClass::RepString), round);
+        assert_eq!(
+            census.count(privilege, ComplexStepClass::Stack),
+            2 * round,
+            "push rsp and push ax stay on the helper"
+        );
+        assert_eq!(census.total(), 4 * round);
+        let sites = census.top_sites(8);
+        assert_eq!(sites.len(), 4);
+        assert!(sites.iter().all(|s| s.count == round));
+        let mut pcs: Vec<u64> = sites.iter().map(|s| s.pc - va).collect();
+        pcs.sort_unstable();
+        assert_eq!(pcs, [0, 3, 4, 6]);
+    }
+}

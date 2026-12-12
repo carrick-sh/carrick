@@ -2601,6 +2601,9 @@ pub use instruction::{
 mod cpu_profile;
 pub use cpu_profile::{GUEST_CPU_PROFILE, GuestCpuProfile};
 pub mod dispatch;
+/// The slow-path census shared with soft x86 (#3935); the memory-exit census
+/// is one.
+pub use carrick_softmmu::slow_path;
 pub mod exception;
 pub mod gic;
 pub mod handler;

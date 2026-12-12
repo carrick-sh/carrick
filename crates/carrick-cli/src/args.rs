@@ -1205,6 +1205,20 @@ pub(crate) enum DebugCommand {
         #[arg(long)]
         region: Option<PathBuf>,
     },
+    /// Rank the soft CPUs' slow-path classes from `CARRICK_SOFT_CENSUS`
+    /// record files (#3935): soft x86 complex steps and soft AArch64 memory
+    /// exits, by class, privilege and hot site, as shares of each ISA's work.
+    SoftCensus {
+        /// Census files a run wrote with `CARRICK_SOFT_CENSUS=<file>`.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// A start-up-only run's census, subtracted to leave the steady state.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Fail when any class passes this percent of its ISA's work.
+        #[arg(long = "max-class-share")]
+        max_class_share: Option<f64>,
+    },
     /// Parse a complete `CARRICK_EXEC_STAMPS` v2 export, validate every
     /// fork/exec/exit/reap relationship, and print CPU/wall attribution JSON.
     ExecStampCensus {

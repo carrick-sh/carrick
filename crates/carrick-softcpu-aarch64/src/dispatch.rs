@@ -15,7 +15,7 @@ use crate::translate::{
     Terminator, TranslateError, TranslatedBlock, emit_block_for_run, is_inline_memory_op,
     split_block_for_run,
 };
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
 use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
 use carrick_softmmu::ExtentTableId;
@@ -23,6 +23,7 @@ use carrick_softmmu::block_cache::{
     BlockCache, CodeBytes, CodeFootprint, ResidencyBudget, ResidencyCensus, ResidentBlocks,
 };
 use carrick_softmmu::physical_tlb::PhysicalTlb;
+use carrick_softmmu::slow_path::{Privilege, SlowPathCensus, SlowPathClass};
 use core::fmt;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -606,75 +607,50 @@ impl MemoryExitCause {
     }
 }
 
-/// One hot guest site that left block execution for the memory handler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MemoryExitSite {
-    pub el: u8,
-    pub pc: u64,
-    pub word: u32,
-    pub cause: MemoryExitCause,
-    pub count: u64,
+impl SlowPathClass for MemoryExitCause {
+    const ALL: &'static [Self] = &[
+        Self::InlineReadMiss,
+        Self::InlineWriteMiss,
+        Self::InlineReadNoLoan,
+        Self::InlineWriteNoLoan,
+        Self::InlineWriteMonitorOpen,
+        Self::InlineNoTlb,
+        Self::AtomicTransfer,
+        Self::AtomicAdd,
+        Self::SimdScalarOrPair,
+        Self::StructureMemory,
+        Self::DataCacheZero,
+        Self::Unprivileged,
+        Self::Prefetch,
+        Self::OtherScalarOrPair,
+        Self::OtherMemory,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
 }
 
 /// Per-cause and top-PC breakdown of memory handler exits accumulated on a
-/// [`DispatchCache`].
-#[derive(Debug, Default, Clone)]
-pub struct MemoryExitCensus {
-    by_cause: BTreeMap<(u8, MemoryExitCause), u64>,
-    sites: BTreeMap<(u8, u64, u32, MemoryExitCause), u64>,
-}
+/// [`DispatchCache`]: the shared soft-CPU [`SlowPathCensus`] over A64
+/// memory-exit causes.
+pub type MemoryExitCensus = SlowPathCensus<MemoryExitCause>;
 
-impl MemoryExitCensus {
-    const MAX_SITES: usize = 4096;
-
-    fn record(&mut self, el: ExceptionLevel, i: &GuestInstruction, cause: MemoryExitCause) {
-        let el = match el {
-            ExceptionLevel::El0 => 0,
-            ExceptionLevel::El1 => 1,
-        };
-        *self.by_cause.entry((el, cause)).or_insert(0) += 1;
-        let key = (el, i.pc().0, i.word(), cause);
-        if let Some(count) = self.sites.get_mut(&key) {
-            *count += 1;
-        } else if self.sites.len() < Self::MAX_SITES {
-            self.sites.insert(key, 1);
-        }
-    }
-
-    /// Counts grouped by `(el, cause)`, sorted descending by count.
-    #[must_use]
-    pub fn by_cause(&self) -> Vec<(u8, MemoryExitCause, u64)> {
-        let mut out: Vec<_> = self
-            .by_cause
-            .iter()
-            .map(|(&(el, cause), &count)| (el, cause, count))
-            .collect();
-        out.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| a.0.cmp(&b.0))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        out
-    }
-
-    /// Top `limit` guest sites by memory-exit count.
-    #[must_use]
-    pub fn top_sites(&self, limit: usize) -> Vec<MemoryExitSite> {
-        let mut out: Vec<_> = self
-            .sites
-            .iter()
-            .map(|(&(el, pc, word, cause), &count)| MemoryExitSite {
-                el,
-                pc,
-                word,
-                cause,
-                count,
-            })
-            .collect();
-        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.pc.cmp(&b.pc)));
-        out.truncate(limit);
-        out
-    }
+fn record_memory_exit(
+    census: &mut MemoryExitCensus,
+    el: ExceptionLevel,
+    i: &GuestInstruction,
+    cause: MemoryExitCause,
+) {
+    let privilege = match el {
+        ExceptionLevel::El0 => Privilege::User,
+        ExceptionLevel::El1 => Privilege::Kernel,
+    };
+    census.record(privilege, i.pc().0, u64::from(i.word()), cause);
 }
 
 fn classify_memory_exit<M>(
@@ -748,7 +724,7 @@ impl<C> DispatchCache<C> {
         Self {
             context: None,
             blocks: BlockCache::new(budget),
-            memory_exits: MemoryExitCensus::default(),
+            memory_exits: MemoryExitCensus::with_sites(),
         }
     }
 
@@ -1231,7 +1207,7 @@ fn run_inner<X: ExecuteBlock>(
                 {
                     work.memory_exits += 1;
                     let cause = classify_memory_exit(&i, memory, monitor);
-                    residency.memory_exits.record(cpu.pstate.el, &i, cause);
+                    record_memory_exit(&mut residency.memory_exits, cpu.pstate.el, &i, cause);
                 }
                 cpu.pc = i.pc();
                 let outcome = handler::execute(cpu, monitor, memory, &i);
@@ -1544,6 +1520,63 @@ mod tests {
             }
         ));
         assert_eq!(r.work.retired_instructions, 2);
+    }
+
+    /// #3935: every memory exit the dispatcher takes lands in the cache's
+    /// shared slow-path census under its cause, privilege and site, so the
+    /// census totals equal `RunWork::memory_exits` across runs that share
+    /// one [`DispatchCache`].
+    #[test]
+    fn memory_exit_census_counts_each_exit_by_cause_privilege_and_site() {
+        let mut m = Flat::default();
+        // movz x1, #0; ldr x2, [x1]; hvc #2
+        m.code(ENTRY, &[0xd280_0001, 0xf940_0022, 0xd400_0042]);
+        m.code(0, &[42, 0]);
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut total = 0;
+        for _ in 0..3 {
+            let control = RunControl::default();
+            let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+            let r = run_controlled(
+                &mut el1(),
+                &mut ExclusiveMonitor::default(),
+                &mut m,
+                &mut GuestSemantics,
+                BlockLimits::default(),
+                10,
+                Controls {
+                    control: &control,
+                    tenure: &mut tenure,
+                },
+                &mut cache,
+            );
+            total += r.work.memory_exits;
+        }
+        assert_eq!(total, 3);
+        let census = cache.memory_exit_census();
+        assert_eq!(census.total(), total);
+        let [(privilege, cause, count)] = census.by_class()[..] else {
+            panic!("one class: {:?}", census.by_class());
+        };
+        assert_eq!((privilege, count), (Privilege::Kernel, 3));
+        assert_eq!(census.count(Privilege::User, cause), 0);
+        let sites = census.top_sites(4);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            (sites[0].pc, sites[0].encoding, sites[0].count),
+            (ENTRY + 4, 0xf940_0022, 3)
+        );
+    }
+
+    #[test]
+    fn memory_exit_cause_table_matches_its_index() {
+        for (i, cause) in MemoryExitCause::ALL.iter().enumerate() {
+            assert_eq!(cause.index(), i, "{}", cause.name());
+        }
+        assert_eq!(
+            MemoryExitCause::ALL.last().map(|c| c.index()),
+            Some(MemoryExitCause::OtherMemory as usize)
+        );
     }
 
     /// D1.13.4: the GIC's IRQ output is taken at a block boundary while

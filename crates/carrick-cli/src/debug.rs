@@ -144,6 +144,13 @@ pub(crate) fn run_debug(
         DebugCommand::AmplificationCompare { a, b, output } => {
             crate::debug_amplification::run_amplification_compare(&a, &b, output.as_deref())?;
         }
+        DebugCommand::SoftCensus {
+            inputs,
+            baseline,
+            max_class_share,
+        } => {
+            crate::debug_soft_census::run(&inputs, baseline.as_deref(), max_class_share)?;
+        }
         DebugCommand::ExecStampCensus { input, workload_ns } => {
             crate::debug_exec_stamps::run_exec_stamp_census(&input, workload_ns)?;
         }
