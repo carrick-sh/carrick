@@ -22,8 +22,46 @@ pub mod record_lock;
 pub mod reservation;
 pub mod storage;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 extern crate std;
+
+/// Witness seams for a pin that races a close and reuse. Built only with
+/// `test-support`; the ABI image never has them.
+#[cfg(feature = "test-support")]
+pub mod test_hooks {
+    use std::boxed::Box;
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(super::TableId, super::Fd) -> bool>;
+
+    std::thread_local! {
+        static BEFORE_PIN_RETAIN: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` on this thread at each [`super::Authority::pin`] that has
+    /// read a settled slot and its description's generation and is about to
+    /// retain it: the window in which a concurrent close and reuse of that
+    /// record turns the pin into [`super::Error::PinRaced`]. The hook is
+    /// disarmed once it returns `true` (it acted on the `(table, fd)` it
+    /// wanted).
+    pub fn before_pin_retain(hook: impl FnMut(super::TableId, super::Fd) -> bool + 'static) {
+        BEFORE_PIN_RETAIN.with(|slot| {
+            assert!(
+                slot.borrow_mut().replace(Box::new(hook)).is_none(),
+                "one pin-race hook at a time"
+            );
+        });
+    }
+
+    pub(crate) fn run_before_pin_retain(table: super::TableId, fd: super::Fd) {
+        let Some(mut hook) = BEFORE_PIN_RETAIN.with(|slot| slot.borrow_mut().take()) else {
+            return;
+        };
+        if !hook(table, fd) {
+            BEFORE_PIN_RETAIN.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
+    }
+}
 #[cfg(all(test, not(feature = "loom")))]
 mod tests;
 
@@ -2560,6 +2598,8 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
                 let (Some(entry), Some(generation)) = (entry, generation) else {
                     return Err(Error::BadFd);
                 };
+                #[cfg(feature = "test-support")]
+                test_hooks::run_before_pin_retain(table, fd);
                 match self.retain_unless_final(entry.ofd, PIN) {
                     Ok(true) => {
                         let ofd = self.ofd(entry.ofd)?;
