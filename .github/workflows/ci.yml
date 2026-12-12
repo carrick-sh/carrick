@@ -332,6 +332,7 @@ jobs:
       # every macOS job gates on this output, and ci-results expects them skipped.
       macos: ${{ vars.CARRICK_CI_MACOS == 'off' && 'false' || steps.filter.outputs.macos }}
       el1_native: ${{ steps.filter.outputs.el1_native }}
+      x86_kvm: ${{ steps.filter.outputs.x86_kvm }}
       workflows: ${{ steps.filter.outputs.workflows }}
       lower_layer: ${{ steps.filter.outputs.lower_layer }}
       child_pr: ${{ steps.filter.outputs.child_pr }}
@@ -1283,6 +1284,97 @@ jobs:
         run: |
           cargo test --locked --offline --release -p carrick-cli --no-default-features --features platform-linux --test x86_soft_run
           cargo test --locked --offline --release -p carrick-runtime --no-default-features --features platform-linux --test soft_topology
+      - name: Compiler cache statistics
+        if: ${{ always() }}
+        run: just ci-cache-finish
+
+  # Hosted x86_64 KVM lane (#3916): runs `just test-kvm` on Ubuntu 24.04's
+  # nested `/dev/kvm` whenever a PR touches the KVM crate closure (x86, KVM,
+  # CPL0, runtime, CLI, shared-kernel, fixtures, workflows, or justfile) and
+  # on every merge_group / schedule / dispatch, so broken KVM witnesses fail
+  # before landing on `main`.
+  x86-kvm-tests:
+    name: KVM · x86 kvm-lane tests (hosted)
+    needs: [changes]
+    if: needs.changes.outputs.lower_layer != 'true' && needs.changes.outputs.heavy == 'true' && needs.changes.outputs.x86_kvm == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # R2 reader for the compiler cache (#858).
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+      CARRICK_REQUIRE_KVM: "1"
+      CARRICK_RUN_ID: gha-ci-kvm-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Prepare hosted KVM runner environment
+        run: scripts/ci/setup-hosted-kvm.sh
+      - uses: ./.github/actions/install-tools
+        with:
+          tools: just
+      - name: Install repository Rust toolchain
+        run: just ci-toolchain
+      - name: Configure persisted compiler cache
+        id: compiler-cache
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: scripts/ci/compiler-cache-env.sh linux-x64 read-only
+      - name: Restore shared compiler cache (read-only)
+        if: steps.compiler-cache.outputs.backend == 'gha'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-linux-x64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            sccache-linux-x64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            sccache-linux-x64-
+      - uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97 # v2.8.2
+        with:
+          shared-key: ${{ github.job }}-debug-v2
+          cache-workspace-crates: "true"
+          cache-targets: false
+          save-if: false
+      - name: Prepare locked Cargo cache (infrastructure)
+        uses: ./.github/actions/prepare-cargo
+      - name: Install per-user compiler cache
+        uses: ./.github/actions/install-tools
+        with:
+          tools: sccache
+      - name: Start compiler cache
+        if: steps.compiler-cache.outputs.backend == 'r2'
+        run: scripts/ci/compiler-cache-start.sh
+      - name: Start this job's local compiler cache server
+        if: steps.compiler-cache.outputs.backend == 'local'
+        run: scripts/ci/compiler-cache-start-local.sh
+      - name: Prebuild cached xtask admission helpers
+        run: just ci-prebuild-xtask
+      - name: Run x86 KVM lane tests
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          export CARRICK_XTASK_BIN="$PWD/target/debug/carrick-xtask"
+          mkdir -p target/x86-kvm-job
+          status=0
+          start=$SECONDS
+          just test-kvm 2>&1 | tee target/x86-kvm-job/test-kvm.log || status=$?
+          elapsed=$((SECONDS - start))
+          printf 'x86-kvm-tests: just test-kvm finished in %ss (exit %s)\n' "$elapsed" "$status"
+          for captures in "${TMPDIR:-/tmp}/carrick-kvm-deadlines" /tmp/carrick-kvm-deadlines; do
+            if [[ -d "$captures" ]]; then
+              mkdir -p target/x86-kvm-job/kvm-deadlines
+              cp -R "$captures/." target/x86-kvm-job/kvm-deadlines/
+            fi
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: x86-kvm-ci-logs-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/x86-kvm-job
+          retention-days: 5
+          if-no-files-found: ignore
       - name: Compiler cache statistics
         if: ${{ always() }}
         run: just ci-cache-finish
@@ -3006,6 +3098,7 @@ jobs:
       - loom
       - x86-host-tests
       - x86-soft-tests
+      - x86-kvm-tests
       - linux-doc
       - macos-clippy
       - macos-authority
