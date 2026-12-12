@@ -664,8 +664,8 @@
     {
       "family": "personality_ref",
       "crate_name": "carrick-vmm-hvf",
-      "ceiling": 319,
-      "reason": "#3912: the native child absent-source production-entry witness (metadata_grant::native_service::intake_tests) publishes a reservation root in the retained EL1 table, which names the Linux reservation `Layout` once, as the metadata_grant, owed_returns and trap root fixtures already do. It retires when HVF test fixtures publish roots through a neutral fixture under the #3734 ratchets.",
+      "ceiling": 331,
+      "reason": "#3912: the native child absent-source production-entry witness (metadata_grant::native_service::intake_tests) drives NativeService::supply over the retained EL1 region built by the shared carrick-el1-linux mm_portal::test_support fixture (Region, VA, admit_notified, nodes), the same fixture the foreign_mm and user_transfer HVF tests use, so its root admission and node view match the shared ARM/x86 witness instead of a hand-built copy. Each fixture mention counts as a personality reference. It retires when the mm_portal fixture moves behind a neutral test-support crate under the #3734 ratchets.",
       "issue": 3734
     }
   ]
