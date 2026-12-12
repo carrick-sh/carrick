@@ -254,5 +254,5 @@ the publication of a thread's code as a run's status.
 
 1. **Ownership (escalated).** Is R the right owner for x86 now, with ARM following as a seam? The alternative is H.
 2. **Status rule (answered by the oracle).** Native Linux reports the last thread's raw code: 5 for leader `exit(3)` then worker `exit(5)`, and 3 for the reverse order. The #3368 model (`ring_root_lifecycle.rs`, `CrossWithMemberStatus` / "the leader's own raw status") encodes the opposite, so it needs correcting before the implementation relies on it (#3966).
-4. **Home record (§4.1).** Is clearing a slot's host record while its lease stays loaded acceptable as the CPL0 interim, until #3948's seat machine (L4) gives the lease a `MaintenanceRoot` subject? Or must R wait for L4?
 3. **Page layout.** The live word is full (§5.2). Can the leader's control slot encode "departed" in an existing atomic? If not, R adds a field, which is an ABI change.
+4. **Home record (§4.1).** Is clearing a slot's host record while its lease stays loaded acceptable as the CPL0 interim, until #3948's seat machine (L4) gives the lease a `MaintenanceRoot` subject? Or must R wait for L4?
