@@ -9,7 +9,6 @@
 //! actual-run flag) and executes soft blocks until the next carrier exit or
 //! an armed kick.
 
-use carrick_x86_cpl0_host::cpl0_boot::FileExecution;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -23,7 +22,8 @@ use carrick_x86::{
     X86VcpuSnapshot,
 };
 use carrick_x86_cpl0_host::cpl0_boot::{
-    META_GPA, ProductionMemberCpu, SHOOTDOWN_OFFSET, StoppedCpu, fail, run_production_member,
+    FileExecution, META_GPA, ProductionMemberCpu, SHOOTDOWN_OFFSET, StoppedCpu, fail,
+    run_production_member,
 };
 use carrick_x86_cpl0_host::guest_ram::GuestRam;
 
