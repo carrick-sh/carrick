@@ -1045,7 +1045,7 @@ impl FsState {
 /// leads to the held file it refuses rather than write the shared image-layer
 /// cache or the replacement. This is a named, counted divergence; anonymous
 /// (`O_TMPFILE`-style) copy-up of the held file retires it (#3992).
-#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, PartialEq, Eq)]
+#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
 pub(in crate::dispatch) enum HeldLowerRefusal {
     /// The held file's name is gone (unlinked): there is nothing to copy up.
     NameGone,
