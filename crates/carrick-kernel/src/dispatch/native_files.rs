@@ -2177,6 +2177,7 @@ mod tests {
     use super::*;
     use crate::kernel::ids::ObjectIdRegistry;
     use crate::kernel::{FileDescription, FileSlotNumber};
+    use crate::linux_abi::{LINUX_ENODATA, LINUX_EROFS, LINUX_O_RDONLY, LinuxStat};
     use carrick_core_abi::host_file::{self, HostFileHeader};
     use carrick_el1_abi::ipc_tables::IpcTableMap;
 
@@ -4451,8 +4452,7 @@ mod tests {
         let fixture = mutation_child_over(Upper::Host, lower);
         let authority = authority_of(&fixture.dispatcher).in_cwd("/");
         let decode = |stat: &[u8]| {
-            let st =
-                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(stat).unwrap();
+            let st = <LinuxStat as zerocopy::FromBytes>::read_from_bytes(stat).unwrap();
             (
                 st.st_ino,
                 st.st_mode,
@@ -4471,7 +4471,7 @@ mod tests {
                     FDCWD,
                     [0; 4],
                     path,
-                    core::mem::size_of::<carrick_abi::LinuxStat>(),
+                    core::mem::size_of::<LinuxStat>(),
                 ),
             );
             assert_eq!(rc, 0, "x86={x86}: stat");
@@ -4486,7 +4486,7 @@ mod tests {
                     fd as i32,
                     [0; 4],
                     b"",
-                    core::mem::size_of::<carrick_abi::LinuxStat>(),
+                    core::mem::size_of::<LinuxStat>(),
                 ),
             );
             assert_eq!(rc, 0, "x86={x86}: fstat");
@@ -4507,7 +4507,7 @@ mod tests {
             let path = format!("/usr/lib/{op:?}");
             let path = path.as_bytes();
             let before = stat_path(path);
-            let fd = fixture.venue_open(&authority, path, carrick_abi::LINUX_O_RDONLY, 0);
+            let fd = fixture.venue_open(&authority, path, LINUX_O_RDONLY, 0);
             assert!(fd >= 0, "x86={x86} {op:?}: open: {fd}");
             let fdu = fd as u64;
             let (rc, expected) = match op {
@@ -4631,19 +4631,20 @@ mod tests {
             }
         }
 
-        fn call(&self, nr: (u64, u64), args: [u64; 6], inputs: &[(usize, &[u8])]) -> i64 {
+        fn call(&self, numbers: (u64, u64), args: [u64; 6], inputs: &[(usize, &[u8])]) -> i64 {
             if self.x86 {
                 self.fixture
-                    .child_call_x86(&self.authority, nr.1, args, inputs)
+                    .child_call_x86(&self.authority, numbers.1, args, inputs)
             } else {
-                self.fixture.child_call(&self.authority, nr.0, args, inputs)
+                self.fixture
+                    .child_call(&self.authority, numbers.0, args, inputs)
             }
         }
 
         fn open(&self, path: &[u8]) -> i64 {
             let fd = self
                 .fixture
-                .venue_open(&self.authority, path, carrick_abi::LINUX_O_RDONLY, 0);
+                .venue_open(&self.authority, path, LINUX_O_RDONLY, 0);
             assert!(fd >= 0, "x86={}: open {path:?}: {fd}", self.x86);
             fd
         }
@@ -4658,14 +4659,13 @@ mod tests {
                     fd as i32,
                     [0; 4],
                     b"",
-                    core::mem::size_of::<carrick_abi::LinuxStat>(),
+                    core::mem::size_of::<LinuxStat>(),
                 ),
             );
             if rc != 0 {
                 return (rc, 0, 0);
             }
-            let st =
-                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes).unwrap();
+            let st = <LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes).unwrap();
             (rc, st.st_ino, st.st_mode)
         }
 
@@ -4679,12 +4679,11 @@ mod tests {
                     FDCWD,
                     [0; 4],
                     path,
-                    core::mem::size_of::<carrick_abi::LinuxStat>(),
+                    core::mem::size_of::<LinuxStat>(),
                 ),
             );
             assert_eq!(rc, 0, "x86={}: stat {path:?}", self.x86);
-            let st =
-                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes).unwrap();
+            let st = <LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes).unwrap();
             (st.st_ino, st.st_mode)
         }
 
@@ -4733,7 +4732,7 @@ mod tests {
         let rc = held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]);
         assert_eq!(
             rc,
-            -i64::from(crate::linux_abi::LINUX_EROFS.get()),
+            -i64::from(LINUX_EROFS.get()),
             "x86={x86}: fchmod of a held lower file whose name now names another file"
         );
         assert_eq!(
@@ -4752,7 +4751,7 @@ mod tests {
                 [fd as u64, 0, 0, 2, 0, 0],
                 &[(1, b"user.fdmeta\0"), (2, b"v1")],
             ),
-            -i64::from(crate::linux_abi::LINUX_EROFS.get()),
+            -i64::from(LINUX_EROFS.get()),
             "x86={x86}: fsetxattr of a held lower file whose name now names another file"
         );
         assert_eq!(
@@ -4779,7 +4778,7 @@ mod tests {
         );
         assert_eq!(
             rc,
-            -i64::from(crate::linux_abi::LINUX_ENODATA.get()),
+            -i64::from(LINUX_ENODATA.get()),
             "x86={x86}: fsetxattr of the held fd set the replacement's attribute"
         );
         assert_eq!(
@@ -4900,7 +4899,7 @@ mod tests {
         assert_eq!(held.refusals(HeldLowerRefusal::NameGone), 0);
         assert_eq!(
             held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]),
-            -i64::from(crate::linux_abi::LINUX_EROFS.get()),
+            -i64::from(LINUX_EROFS.get()),
             "x86={x86}: fchmod of a held lower file whose name is gone"
         );
         assert_eq!(
