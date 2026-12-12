@@ -28,8 +28,7 @@ elif which == "M-status":
 elif which == "M-host":
     drop("slot(offset_of!(Run, host) + MXCSR_OFFSET)", 2)
 elif which == "M-factory":
-    s = s.replace("INFO_FACTORY.with_borrow_mut(|factory| {", "(|factory: &mut InstructionInfoFactory| {", 1)
-    s = s.replace("        (write, written)\n    });", "        (write, written)\n    })(&mut InstructionInfoFactory::new());", 1)
+    s = s.replace("    } = access;", "    } = Access::of(insn);", 1)
 elif which == "M-fxsave":
     s = s.replace("    if legacy {\n        emit(Instruction::with1(\n            Code::Fxsave64_m512byte,\n            slot(offset_of!(Run, host)),", "    if true {\n        emit(Instruction::with1(\n            Code::Fxsave64_m512byte,\n            slot(offset_of!(Run, host)),", 1)
 elif which == "M-zmm":
@@ -40,6 +39,8 @@ elif which == "M-writeback-all-skipped":
     s = s.replace("if vec_written & (1 << i) == 0 {", "if true {", 1)
 else:
     raise SystemExit(f"unknown mutant {which}")
+if s == open(path).read():
+    raise SystemExit(f"{which}: the mutation matched nothing")
 open(path, "w").write(s)
 PY
 }
