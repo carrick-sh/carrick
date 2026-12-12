@@ -842,6 +842,8 @@ pub(crate) trait PersistentExecutor: 'static {
 /// How an executor's wait in the guest ended ([`PersistentExecutor::wait_in_guest`]).
 #[derive(Debug)]
 pub(crate) enum GuestIdleExit {
+    /// Physical entry was refused before the idle CPU could run.
+    DeferEntry(super::carrier::EntryWait),
     /// The vCPU left for the host: host work (a control request, a kick), or
     /// a queued thread that needs this executor. The proof says the slot
     /// holds no switched record, so the executor may park or load on it.

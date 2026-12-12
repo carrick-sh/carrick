@@ -795,6 +795,20 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeatFactory for ProductionCpu
     }
 }
 
+impl super::carrier::EntryReleaseSource for Arc<carrick_x86_cpl0_host::cpl0_boot::FileExecution> {
+    fn revision(&self) -> super::carrier::EntryReleaseRevision {
+        super::carrier::EntryReleaseRevision::new(self.release_revision())
+    }
+
+    fn retain_wait(
+        &self,
+        observed: super::carrier::EntryReleaseRevision,
+    ) -> super::carrier::EntryWait {
+        let source = Arc::clone(self);
+        super::carrier::EntryWait::new(move |wake| source.enroll_release(observed.raw(), wake))
+    }
+}
+
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeat for ProductionCpuLease<M, Mem> {
     type TaskId = TaskIdentity;
     type Cpu = M;
@@ -824,6 +838,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeat for ProductionCpuLease<M
         ProductionCpuLease::arm_loaded_kick(self, task, kick)
     }
 
+    fn entry_release_source(&self) -> Option<&dyn super::carrier::EntryReleaseSource> {
+        Some(self.file_execution())
+    }
+
     fn run_loaded(
         &mut self,
         task: TaskIdentity,
@@ -831,7 +849,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeat for ProductionCpuLease<M
     ) -> Result<StoppedTaskExit, TrapError> {
         self.cpu_mut()
             .run_loaded(task, armed)
-            .map_err(|error| TrapError::Hypervisor(format!("KVM stopped run boundary: {error}")))
+            .map_err(|error| match error {
+                TrapError::ExecutionAdmissionBusy => error,
+                other => TrapError::Hypervisor(format!("CPL0 stopped run boundary: {other}")),
+            })
     }
 
     fn reset_for_shutdown(&mut self, task: TaskIdentity) -> Result<(), TrapError> {
