@@ -1084,13 +1084,9 @@ pub(in crate::dispatch) struct HeldLowerRefusals {
 }
 
 impl HeldLowerRefusals {
-    /// Count `reason`, report it to the `carrick::copy_up` diagnostics
-    /// target, and answer the guest's `EROFS`.
-    pub(in crate::dispatch) fn refuse(
-        &self,
-        reason: HeldLowerRefusal,
-        path: &str,
-    ) -> crate::linux_abi::LinuxErrno {
+    /// Count `reason` and report it to the `carrick::copy_up` diagnostics
+    /// target; the caller answers the guest's `EROFS`.
+    pub(in crate::dispatch) fn record(&self, reason: HeldLowerRefusal, path: &str) {
         let count =
             self.counts[reason.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         tracing::warn!(
@@ -1100,7 +1096,6 @@ impl HeldLowerRefusals {
             count,
             "fd metadata on a held immutable-lower file refused with EROFS: its name no longer leads to it (#3963)"
         );
-        crate::linux_abi::LINUX_EROFS
     }
 
     /// How many calls were refused for `reason` (the running total each
