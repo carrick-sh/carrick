@@ -157,6 +157,26 @@ Zombie                            (holds tgid/pid identity; maps nothing, runs n
 | Run publication | carrier `cpl0.rs` `PhysicalDoorbell` → `initial_process_exit` → `publish_exit` (existing) | The carrier only applies the ring's verdict. |
 | Host `ForwardAction::RetireThread` on CPL0 | carrier | Becomes unreachable: a counted, typed invariant refusal. CPL0 never retires a host thread. |
 
+### 4.1 The leader is its slot's home record
+
+On CPL0, the root's ring record is the record bound to the host lease on
+CPU 0: the slot's `host_record()`. `serve_exit` declines a home record
+(`ExitHome`, `carrick-el1-linux/src/lifecycle.rs` `exit_record`).
+
+R therefore needs one more owned transition, `HomeRecord(L) → Zombie`:
+- The slot's host record becomes empty. The lease stays loaded as the
+  process's carrier lease.
+- The ring runs members on CPU 0 under that lease as `Member` subjects,
+  which already works today.
+- `can_save_loaded_leader` (`cpl0_boot.rs`) then never authorises a save,
+  because the CPU never again stands on the leader's issued binding. A
+  reschedule stays owed, exactly as it does today for a member on the root
+  (#2962). That stays correct only while CPL0 runs one host lease per
+  carrier; the implementation must witness a preemption tick after the
+  leader's zombie (fixture 5 with a spinning sibling).
+- The transition is owned by the ring scheduler's slot binding (the same
+  owner that sets `host_record`). It is undone only by the process's close.
+
 ## 5. Production change, by file and function
 
 All logic stays in the shared crates. x86 needs no ISA-mechanics change
@@ -234,4 +254,5 @@ the publication of a thread's code as a run's status.
 
 1. **Ownership (escalated).** Is R the right owner for x86 now, with ARM following as a seam? The alternative is H.
 2. **Status rule (answered by the oracle).** Native Linux reports the last thread's raw code: 5 for leader `exit(3)` then worker `exit(5)`, and 3 for the reverse order. The #3368 model (`ring_root_lifecycle.rs`, `CrossWithMemberStatus` / "the leader's own raw status") encodes the opposite, so it needs correcting before the implementation relies on it (#3966).
+4. **Home record (§4.1).** Is clearing a slot's host record while its lease stays loaded acceptable as the CPL0 interim, until #3948's seat machine (L4) gives the lease a `MaintenanceRoot` subject? Or must R wait for L4?
 3. **Page layout.** The live word is full (§5.2). Can the leader's control slot encode "departed" in an existing atomic? If not, R adds a field, which is an ABI change.
