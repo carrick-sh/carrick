@@ -3668,3 +3668,122 @@ fn cancellation_ends_a_borrowed_link_on_another_queue() {
         }
     });
 }
+
+/// #3958: a ring-owned, entryless leader's named home transition selects its
+/// scheduler release. `Vacate` releases the loaded home (nothing switched
+/// in) and empties the slot's host record; `Switched` releases the leader
+/// switched in on its slot. A transition that disagrees with the slot is
+/// refused and leaves the record, its incarnation and the slot unchanged.
+#[test]
+fn ring_leader_vacate_releases_only_the_loaded_home() {
+    use carrick_sched_core::seat::RingLeaderHome;
+    ring_leader_release(true, RingLeaderHome::Vacate, true);
+    ring_leader_release(true, RingLeaderHome::Switched, false);
+}
+
+#[test]
+fn ring_leader_switched_releases_only_the_switched_in_leader() {
+    use carrick_sched_core::seat::RingLeaderHome;
+    ring_leader_release(false, RingLeaderHome::Switched, true);
+    ring_leader_release(false, RingLeaderHome::Vacate, false);
+}
+
+fn ring_leader_release(
+    loaded_home: bool,
+    home: carrick_sched_core::seat::RingLeaderHome,
+    accepted: bool,
+) {
+    use carrick_core::lifecycle::{EntryRef, MemberControl, MemberExitCustody};
+    use carrick_core::terminal::{
+        Live, TerminalCustody, Thread, ThreadTerminalIdentity, ZoneRetirementRefusal,
+    };
+    use carrick_el1_abi::{Lifecycle, ThreadLifecyclePage};
+    use carrick_sched_core::BoundedSpin;
+    // The leader: its own control slot, no pool entry.
+    struct Leader(MemberExitCustody);
+    impl MemberControl for Leader {
+        fn member_entry(&self) -> Option<EntryRef> {
+            None
+        }
+        fn exit_custody(&self) -> &MemberExitCustody {
+            &self.0
+        }
+        fn host_retirement(&self) -> Option<carrick_core::terminal::HostThreadRetirementReceipt> {
+            None
+        }
+    }
+    let zone = compact_zone();
+    let (slot, record, binding) = running_compact(&zone, 19);
+    let page = ThreadLifecyclePage::new();
+    // A live sibling keeps the leader's exit nonfinal.
+    assert_eq!(page.thread_born(), Some(2));
+    let leader = Leader(MemberExitCustody::new());
+    let record = if loaded_home {
+        let id = zone.record(record).identity();
+        assert_eq!(
+            zone.release_current(
+                slot,
+                record,
+                &BoundedSpin(1024),
+                &carrick_sched_core::OwedPasses::new()
+            ),
+            carrick_sched_core::CurrentRelease::Released
+        );
+        let home = zone.current_or_new(slot, id).unwrap();
+        assert_eq!(zone.slot(slot).host_record(), Some(home));
+        assert_eq!(zone.slot(slot).current(), None);
+        home
+    } else {
+        // The leader runs switched in on its slot (no operation custody).
+        assert_eq!(zone.slot(slot).current(), Some(record));
+        record
+    };
+    let before = (
+        zone.slot(slot).current(),
+        zone.slot(slot).host_record(),
+        zone.record(record).claim(),
+        zone.record(record).incarnation(),
+    );
+    let identity = ThreadTerminalIdentity::from_exit(
+        binding,
+        None,
+        carrick_sched_core::process::TerminationStatus::exited(3),
+    )
+    .unwrap();
+    let (custody, mut membership) = TerminalCustody::<Thread, Live>::admitted(identity)
+        .begin()
+        .reserve_member(&page, &leader)
+        .unwrap_or_else(|_| panic!("leader reservation"));
+    let released = custody
+        .zone_retirement(&leader, &mut membership, None)
+        .unwrap()
+        .for_ring_leader(home)
+        .retire_current(
+            binding,
+            carrick_core_abi::BornInZoneSource { zone: &zone, slot },
+            record,
+            &carrick_sched_core::OwedPasses::new(),
+        );
+    if accepted {
+        assert!(released.is_ok(), "{home:?} on loaded_home={loaded_home}");
+        assert_eq!(zone.slot(slot).current(), None);
+        assert_eq!(zone.slot(slot).host_record(), None, "the home is vacated");
+        assert_ne!(zone.record(record).incarnation(), before.3);
+    } else {
+        assert_eq!(
+            released.err(),
+            Some(ZoneRetirementRefusal::NotReleased),
+            "{home:?} on loaded_home={loaded_home}"
+        );
+        assert_eq!(
+            (
+                zone.slot(slot).current(),
+                zone.slot(slot).host_record(),
+                zone.record(record).claim(),
+                zone.record(record).incarnation(),
+            ),
+            before,
+            "a disagreeing transition changes nothing"
+        );
+    }
+}
