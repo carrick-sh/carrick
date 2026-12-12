@@ -65,6 +65,11 @@ on:
         required: false
         default: ""
         type: string
+      slow_path_max_share:
+        description: "Soft backends: fail a shard when one slow-path class passes this percent of its ISA's work (carrick debug soft-census --max-class-share, #3935; empty reports only)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -254,10 +259,19 @@ jobs:
           TIMEOUT_SCALE: ${{ inputs.timeout_scale }}
           DEFAULT_TIMEOUT_SCALE: ${{ needs.prepare.outputs.default_timeout_scale }}
           CARRICK_CONFORMANCE_DEBUG_PANIC_AFTER_ROWS: ${{ inputs.debug_panic_after_rows }}
+          SLOW_PATH_MAX_SHARE: ${{ inputs.slow_path_max_share }}
         run: |
           set -euo pipefail
           chmod +x suites-prep/bin/*
           mkdir -p shard-out
+          # Every soft vCPU appends its slow-path census here when dropped
+          # (#3935); `carrick debug soft-census` ranks it after the shard.
+          census_file=""
+          if [ "$BACKEND" != "kvm-x86" ]; then
+            census_file="$PWD/shard-out/soft-census-${SHARD}.records"
+            : > "$census_file"
+            export CARRICK_SOFT_CENSUS="$census_file"
+          fi
 
           extra_conformance_flags=()
           if [ "$BACKEND" = "soft-a64" ]; then
@@ -316,6 +330,18 @@ jobs:
           if [ ! -s "$out_jsonl" ] || [ ! -s "$sentinel" ] || { [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; }; then
             echo "shard ${SHARD}/${SHARD_COUNT} exited abnormally (exit $status, jsonl=$([ -s "$out_jsonl" ] && echo ok || echo missing), sentinel=$([ -s "$sentinel" ] && echo ok || echo missing))" >&2
             exit "${status:-1}"
+          fi
+          if [ -n "$census_file" ]; then
+            census_flags=()
+            [ -n "$SLOW_PATH_MAX_SHARE" ] && census_flags+=(--max-class-share "$SLOW_PATH_MAX_SHARE")
+            census_status=0
+            suites-prep/bin/carrick debug soft-census "$census_file" "${census_flags[@]}" \
+              > "shard-out/soft-census-${SHARD}.json" 2> "shard-out/soft-census-${SHARD}.err" || census_status=$?
+            cat "shard-out/soft-census-${SHARD}.json" "shard-out/soft-census-${SHARD}.err"
+            if [ "$census_status" -ne 0 ]; then
+              echo "shard ${SHARD}/${SHARD_COUNT}: slow-path census gate failed (exit $census_status)" >&2
+              exit "$census_status"
+            fi
           fi
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
