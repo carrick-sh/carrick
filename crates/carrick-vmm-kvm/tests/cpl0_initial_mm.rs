@@ -12091,7 +12091,7 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
     use carrick_hal::TrapError;
     use carrick_runtime::prepare::try_run_prepared_kvm_pool;
     use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Once, mpsc};
 
     carrick_test_support::require_kvm!();
@@ -12112,6 +12112,7 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
     let execution = Arc::clone(carrier.custody().file_execution());
     let idle_entries = Arc::new(AtomicUsize::new(0));
     let idle_refusals = Arc::new(AtomicUsize::new(0));
+    let idle_reran_before_root = Arc::new(AtomicBool::new(false));
 
     let result = std::thread::scope(|scope| {
         let (request, requested) = mpsc::channel();
@@ -12131,6 +12132,7 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
         });
         let entered = Arc::clone(&idle_entries);
         let refused = Arc::clone(&idle_refusals);
+        let early_rerun = Arc::clone(&idle_reran_before_root);
         let first_root = Once::new();
         let held = Mutex::new(held);
         let dropped = Mutex::new(dropped);
@@ -12139,10 +12141,12 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
             (0, None) => first_root.call_once(|| {
                 // In the red path the idle worker fails. Unblock root so the
                 // pool can finish reporting that verdict and join.
-                let _ = peer_ready
+                let did_rerun = peer_ready
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(8));
+                    .recv_timeout(Duration::from_secs(8))
+                    .is_ok();
+                early_rerun.store(did_rerun, Ordering::Release);
             }),
             (1, None) => match entered.fetch_add(1, Ordering::AcqRel) {
                 0 => {
@@ -12167,11 +12171,65 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
     assert_eq!(outcome.teardown_death, None);
     assert_eq!(idle_refusals.load(Ordering::Acquire), 1);
     assert!(
+        idle_reran_before_root.load(Ordering::Acquire),
+        "idle peer never reran before the root resumed",
+    );
+    assert!(
         idle_entries.load(Ordering::Acquire) >= 2,
         "idle peer never reran"
     );
     assert_eq!(
         (outcome.run.exit_code, outcome.run.stdout.as_slice()),
         (0, &b"X\n"[..])
+    );
+}
+
+#[test]
+fn loaded_pool_preserves_the_poisoned_admission_error() {
+    use carrick_runtime::prepare::try_run_prepared_kvm_pool_with_loaded_pre_entry_hook;
+    use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
+    use std::sync::{Arc, Once};
+
+    carrick_test_support::require_kvm!();
+    let test = "loaded_pool_preserves_the_poisoned_admission_error";
+    if !is_bounded_child(test) {
+        let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
+            test,
+            Duration::from_secs(30),
+            |command| {
+                command.env("CARRICK_EXPOSED_CPUS", "1");
+            },
+        );
+        assert!(child.passed(), "{child}");
+        return;
+    }
+    let elf = native_exit_fixture("native_exec_marker.S");
+    let (carrier, root, dispatcher) = boot_initial_mm_carrier(&elf, ROOT_AFFINITY_LOADED);
+    let execution = Arc::clone(carrier.custody().file_execution());
+    let first = Once::new();
+    let failure = try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
+        carrier,
+        root,
+        dispatcher,
+        64,
+        64,
+        Arc::new(move |_, _| {
+            first.call_once(|| {
+                let poison = std::panic::catch_unwind(|| {
+                    let _writer = execution
+                        .fixture_try_write()
+                        .expect("real admission writer");
+                    panic!("fixture writer exits while holding the lock");
+                });
+                assert!(poison.is_err());
+            });
+        }),
+    )
+    .err()
+    .expect("poisoned admission must end the loaded run");
+    let error = failure.error.to_string();
+    assert!(
+        error.contains("fatal vCPU execution admission: protection lock poisoned"),
+        "expected the poisoned admission verdict, got {error}",
     );
 }
