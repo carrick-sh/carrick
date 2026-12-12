@@ -947,6 +947,21 @@ impl LiveDescriptorWords for PagedMemory {
     }
 }
 
+/// The 2 MiB-aligned output of `fork_paged`'s wholly private block. An
+/// unaligned base would leave its low bits in the descriptor's attributes,
+/// where a split could fold distinct pages onto one output.
+const PRIVATE_BLOCK_OUTPUT: u64 = 0x60_0000;
+/// The 2 MiB-aligned output of `fork_paged`'s half-shared block.
+const SPLIT_BLOCK_OUTPUT: u64 = 0xa0_0000;
+
+/// The output pages of a split block's 512 page descriptors, in order.
+fn split_outputs(table: &[u64]) -> Vec<u64> {
+    table
+        .iter()
+        .map(|word| word & 0x0000_ffff_ffff_f000)
+        .collect()
+}
+
 /// A word the fork must find zero, poisoned before the publish stores it.
 #[derive(Clone, Copy)]
 enum Poison {
@@ -976,7 +991,7 @@ fn fork_paged<W: LiveDescriptorWords + ?Sized>(
     mem.store(l2_pa, l3_pa | TYPE_TABLE_OR_PAGE);
     mem.store(
         l2_pa + 8,
-        0x70_0000 | USER_BLOCK_FLAGS | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
+        PRIVATE_BLOCK_OUTPUT | USER_BLOCK_FLAGS | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
     );
     mem.store(
         l3_pa + 16 * 8,
@@ -985,7 +1000,7 @@ fn fork_paged<W: LiveDescriptorWords + ?Sized>(
     mem.store(l3_pa + 17 * 8, 0x80_1000 | USER_PAGE_FLAGS);
     mem.store(
         l2_pa + 16,
-        0x90_0000 | USER_BLOCK_FLAGS | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
+        SPLIT_BLOCK_OUTPUT | USER_BLOCK_FLAGS | SW_EL1_PRIVATE | SW_EL1_MAY_WRITE,
     );
     let mapping = |start: u64, len: u64, flags| Mapping {
         range: ReservationRange::new(start, start + len).unwrap(),
@@ -1092,6 +1107,17 @@ fn resident_table_pages_fork_exactly_as_per_word_loads() {
     assert_eq!(census[1], 512);
     assert_eq!(scratch.parent_used, 512);
     assert!(scratch.parent.iter().any(|word| *word != 0));
+    // Both halves of the split map the block's 512 distinct pages in order:
+    // a fold across the split boundary would show as a repeated output.
+    let pages: Vec<u64> = (0..512).map(|i| SPLIT_BLOCK_OUTPUT + i * 4096).collect();
+    assert_eq!(split_outputs(&scratch.parent[..512]), pages, "parent split");
+    assert!(
+        scratch
+            .child
+            .chunks(512)
+            .any(|table| split_outputs(table) == pages),
+        "child split"
+    );
     assert_eq!(resident_scratch.reads, scratch.reads);
     assert_eq!(resident_scratch.child, scratch.child);
     assert_eq!(resident_scratch.parent, scratch.parent);
