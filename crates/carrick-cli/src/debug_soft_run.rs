@@ -30,6 +30,9 @@ const CARRIER_ERROR_STATUS: i32 = 125;
 /// What `carrick debug soft-run` was asked to run.
 pub(crate) struct SoftRunOptions<'a> {
     pub(crate) rootfs: &'a Path,
+    /// A writable host upper layered over `rootfs`; `None` keeps it in
+    /// memory.
+    pub(crate) upper: Option<&'a Path>,
     /// The production EL1 ELF; default `CARRICK_A64_ELF`.
     pub(crate) el1_elf: Option<&'a Path>,
     /// Initial guest working directory inside the rootfs (absolute path).
@@ -223,6 +226,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
             .map(|entry| entry.as_bytes().to_vec())
             .collect(),
         rootfs_dir: Some(options.rootfs),
+        upper_dir: options.upper,
         workdir: options.workdir,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: options.max_syscalls,
