@@ -98,6 +98,7 @@ fn run_rootfs(argv: &[&str]) -> SoftProcessRun {
             .collect(),
         envp: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
         rootfs_dir: Some(&root_dir),
+        upper_dir: None,
         workdir: Some("/tmp"),
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 2_000_000,
