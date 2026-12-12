@@ -2296,11 +2296,19 @@ impl RootFsVfs {
                         .read_shared(path)
                         .map_err(crate::vfs::errno::rootfs_errno)?
                 };
+                // The lower's guest-visible xattrs travel with the copy
+                // (#3963): a metadata change must never drop them.
+                let xattrs = self.lower_guest_xattrs(rootfs, path)?;
                 self.overlay
                     .create_file_from_rootfs(
                         path,
                         Arc::clone(&data),
-                        crate::fs_backend::CopyUpMetadata { mode, owner, times },
+                        crate::fs_backend::CopyUpMetadata {
+                            mode,
+                            owner,
+                            times,
+                            xattrs,
+                        },
                     )
                     .map_err(map_backend_err)?;
                 Some(data)
@@ -2314,6 +2322,33 @@ impl RootFsVfs {
         }
         self.dentry_cache.inode_changed(path, upper_inode);
         Ok(CopyUpResult { contents })
+    }
+
+    /// The guest-visible extended attributes (`user.*`, never Carrick's
+    /// own) of the immutable-lower entry at `path`, for a copy-up.
+    fn lower_guest_xattrs(
+        &self,
+        rootfs: &RootFs,
+        path: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, VfsError> {
+        let Some(lower) = rootfs.immutable_backend() else {
+            return Ok(Vec::new());
+        };
+        let names = match lower.list_xattr(path, false) {
+            Ok(names) => names,
+            Err(errno) if errno == carrick_abi::LINUX_EOPNOTSUPP => return Ok(Vec::new()),
+            Err(errno) => return Err(errno),
+        };
+        let mut xattrs = Vec::with_capacity(names.len());
+        for name in names {
+            match lower.get_xattr(path, &name, false) {
+                Ok(value) => xattrs.push((name, value)),
+                // Removed between the list and the read: nothing to carry.
+                Err(errno) if errno == carrick_abi::LINUX_ENODATA => {}
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok(xattrs)
     }
 
     /// Atomically EXCHANGE the two entries `a` and `b` (`renameat2(2)`
@@ -5010,15 +5045,21 @@ mod tests {
         for name in FILES {
             let file = lower.path().join("etc").join(name);
             std::fs::write(&file, b"lower\n").unwrap();
+            let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+            // Every lower file carries an unrelated attribute the copy-up
+            // must carry; `rmxattr` also carries the one removed below.
+            let mut seeded: Vec<(&std::ffi::CStr, &[u8])> = vec![(c"user.prior", b"prior-\x80")];
             if name == "rmxattr" {
-                let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
-                // SAFETY: NUL-terminated path and name, and a 4-byte value.
+                seeded.push((c"user.keep", b"kept"));
+            }
+            for (attr, value) in seeded {
+                // SAFETY: NUL-terminated path and name, and a live value.
                 let set = unsafe {
                     carrick_portable::setxattr(
                         c.as_ptr(),
-                        c"user.keep".as_ptr(),
-                        b"kept".as_ptr().cast(),
-                        4,
+                        attr.as_ptr(),
+                        value.as_ptr().cast(),
+                        value.len(),
                         0,
                     )
                 };
@@ -5087,11 +5128,22 @@ mod tests {
 
         // remove_xattr's dentry-cache fallback opens whatever the path
         // resolves to: without the copy-up that is the lower file itself.
-        let _ = vfs.remove_xattr("/etc/rmxattr", "user.keep", true);
+        assert_eq!(vfs.remove_xattr("/etc/rmxattr", "user.keep", true), Ok(()));
+        upper_stat("/etc/rmxattr");
         assert_eq!(
             vfs.get_xattr("/etc/rmxattr", "user.keep", true),
             Err(carrick_abi::LINUX_ENODATA)
         );
+        // Each metadata-triggered copy-up carried the lower's unrelated
+        // attribute onto the writable copy (#3963 review P0 6).
+        for name in FILES {
+            assert_eq!(
+                vfs.get_xattr(&format!("/etc/{name}"), "user.prior", true)
+                    .as_deref(),
+                Ok(&b"prior-\x80"[..]),
+                "/etc/{name}: copy-up dropped the lower's xattr"
+            );
+        }
 
         for (file, (mode, mtime, mtime_nsec), xattrs) in before {
             let meta = std::fs::metadata(&file).unwrap();
