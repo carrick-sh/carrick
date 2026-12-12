@@ -4580,6 +4580,303 @@ mod tests {
         fd_metadata_on_a_lower_descriptor_copies_up(true);
     }
 
+    /// The native fd calls of the #3963 held-file witnesses for one ISA:
+    /// `(arm ordinal, x86_64 number)`.
+    const FCHMOD: (u64, u64) = (52, 91);
+    const FCHOWN: (u64, u64) = (55, 93);
+    const UNLINKAT: (u64, u64) = (35, 263);
+    const RENAMEAT: (u64, u64) = (38, 264);
+
+    /// A lower-file fixture for the #3963 held-file witnesses: `files` are
+    /// written into the immutable lower with distinct bytes, and their host
+    /// identities recorded.
+    struct HeldLower {
+        fixture: Fixture,
+        authority: CallerAccess,
+        lower: Vec<(std::path::PathBuf, (u32, u32, u32, i64, i64, Vec<String>))>,
+        x86: bool,
+    }
+
+    impl HeldLower {
+        fn new(x86: bool, files: &[&str]) -> Self {
+            let lower = rootfs();
+            let mut recorded = Vec::new();
+            for name in files {
+                let file = lower.path().join(format!("usr/lib/{name}"));
+                std::fs::write(&file, format!("\x7fELF-{name}")).unwrap();
+                recorded.push((file.clone(), lower_host_identity(&file)));
+            }
+            let fixture = mutation_child_over(Upper::Host, lower);
+            let authority = authority_of(&fixture.dispatcher).in_cwd("/");
+            Self {
+                fixture,
+                authority,
+                lower: recorded,
+                x86,
+            }
+        }
+
+        fn call(&self, nr: (u64, u64), args: [u64; 6], inputs: &[(usize, &[u8])]) -> i64 {
+            if self.x86 {
+                self.fixture
+                    .child_call_x86(&self.authority, nr.1, args, inputs)
+            } else {
+                self.fixture.child_call(&self.authority, nr.0, args, inputs)
+            }
+        }
+
+        fn open(&self, path: &[u8]) -> i64 {
+            let fd = self
+                .fixture
+                .venue_open(&self.authority, path, carrick_abi::LINUX_O_RDONLY, 0);
+            assert!(fd >= 0, "x86={}: open {path:?}: {fd}", self.x86);
+            fd
+        }
+
+        /// `(rc, st_ino, st_mode)` of `fstat(fd)`.
+        fn fstat(&self, fd: i64) -> (i64, u64, u32) {
+            let (rc, bytes) = self.fixture.result(
+                Some(&self.authority),
+                record(
+                    self.fixture.table,
+                    HostFileOp::Fstat,
+                    fd as i32,
+                    [0; 4],
+                    b"",
+                    core::mem::size_of::<carrick_abi::LinuxStat>(),
+                ),
+            );
+            if rc != 0 {
+                return (rc, 0, 0);
+            }
+            let st =
+                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes).unwrap();
+            (rc, st.st_ino, st.st_mode)
+        }
+
+        /// `(st_ino, st_mode)` of `stat(path)`.
+        fn stat(&self, path: &[u8]) -> (u64, u32) {
+            let (rc, bytes) = self.fixture.result(
+                Some(&self.authority),
+                record(
+                    self.fixture.table,
+                    HostFileOp::Newfstatat,
+                    FDCWD,
+                    [0; 4],
+                    path,
+                    core::mem::size_of::<carrick_abi::LinuxStat>(),
+                ),
+            );
+            assert_eq!(rc, 0, "x86={}: stat {path:?}", self.x86);
+            let st =
+                <carrick_abi::LinuxStat as zerocopy::FromBytes>::read_from_bytes(&bytes).unwrap();
+            (st.st_ino, st.st_mode)
+        }
+
+        fn assert_lower_unchanged(&self) {
+            for (file, before) in &self.lower {
+                assert_eq!(
+                    &lower_host_identity(file),
+                    before,
+                    "x86={}: the immutable lower {file:?} changed",
+                    self.x86
+                );
+            }
+        }
+    }
+
+    /// #3963 review P0 1: an fd metadata call is bound to the file the
+    /// descriptor HOLDS, never to the name it was opened by. A lower file is
+    /// opened, another file is renamed over its name, then `fchmod(fd)`: the
+    /// replacement keeps its mode and inode, the held fd keeps its inode, and
+    /// the lower is untouched. Red on the pre-round-2 head: the path setter
+    /// chmod-ed the replacement and the re-target swapped the fd onto it.
+    fn fd_metadata_after_rename_over_never_touches_the_replacement(x86: bool) {
+        let held = HeldLower::new(x86, &["held", "other"]);
+        let fd = held.open(b"/usr/lib/held");
+        let (_, held_ino, held_mode) = held.fstat(fd);
+        let (other_ino, other_mode) = held.stat(b"/usr/lib/other");
+        assert_ne!(held_ino, other_ino);
+        assert_eq!(other_mode, 0o100_644);
+        assert_eq!(
+            held.call(
+                RENAMEAT,
+                [FDCWD as u64, 0, FDCWD as u64, 0, 0, 0],
+                &[(1, b"/usr/lib/other\0"), (3, b"/usr/lib/held\0")],
+            ),
+            0,
+            "x86={x86}: rename-over"
+        );
+        let rc = held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]);
+        assert_eq!(
+            rc,
+            -i64::from(carrick_abi::LINUX_EROFS.get()),
+            "x86={x86}: fchmod of a held lower file whose name now names another file"
+        );
+        assert_eq!(
+            held.stat(b"/usr/lib/held").1,
+            other_mode,
+            "x86={x86}: fchmod of the held fd changed the replacement's mode"
+        );
+        assert_eq!(
+            held.fixture
+                .venue_contents(&held.authority, b"/usr/lib/held"),
+            b"\x7fELF-other",
+            "x86={x86}: the name no longer names the replacement"
+        );
+        assert_eq!(
+            held.fstat(fd),
+            (0, held_ino, held_mode),
+            "x86={x86}: the held fd moved off its file"
+        );
+        held.assert_lower_unchanged();
+    }
+
+    #[test]
+    fn fd_metadata_after_rename_over_never_touches_the_replacement_arm() {
+        fd_metadata_after_rename_over_never_touches_the_replacement(false);
+    }
+
+    #[test]
+    fn fd_metadata_after_rename_over_never_touches_the_replacement_x86() {
+        fd_metadata_after_rename_over_never_touches_the_replacement(true);
+    }
+
+    /// #3963 review P0 3: a re-targeted description keeps its guest inode
+    /// after its name is unlinked (which drops the upper-to-lower origin
+    /// map). Red on the pre-round-2 head: `fstat(fd)` then reported the
+    /// upper's host inode.
+    fn retargeted_fd_keeps_its_guest_inode_after_unlink(x86: bool) {
+        let held = HeldLower::new(x86, &["pinned"]);
+        let fd = held.open(b"/usr/lib/pinned");
+        let (_, ino, _) = held.fstat(fd);
+        assert_eq!(held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]), 0);
+        assert_eq!(held.fstat(fd), (0, ino, 0o100_600), "x86={x86}");
+        assert_eq!(
+            held.call(
+                UNLINKAT,
+                [FDCWD as u64, 0, 0, 0, 0, 0],
+                &[(1, b"/usr/lib/pinned\0")]
+            ),
+            0,
+            "x86={x86}: unlink"
+        );
+        assert_eq!(
+            held.fstat(fd),
+            (0, ino, 0o100_600),
+            "x86={x86}: the held fd's guest inode after unlink"
+        );
+        held.assert_lower_unchanged();
+    }
+
+    #[test]
+    fn retargeted_fd_keeps_its_guest_inode_after_unlink_arm() {
+        retargeted_fd_keeps_its_guest_inode_after_unlink(false);
+    }
+
+    #[test]
+    fn retargeted_fd_keeps_its_guest_inode_after_unlink_x86() {
+        retargeted_fd_keeps_its_guest_inode_after_unlink(true);
+    }
+
+    /// #3963 review P0 5: a lower description's `fchmod`/`fchown` whose
+    /// copy-up fails reports the failure, never success with the change
+    /// unapplied. The upper's `usr/lib` is made read-only so the copy-up
+    /// cannot publish. Red on the pre-round-2 head: both answered 0.
+    fn failed_lower_copy_up_reports_its_errno(x86: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let held = HeldLower::new(x86, &["sealed"]);
+        let fd = held.open(b"/usr/lib/sealed");
+        let (_, ino, mode) = held.fstat(fd);
+        let upper_lib = held.fixture._upper.as_ref().unwrap().path().join("usr/lib");
+        std::fs::create_dir_all(&upper_lib).unwrap();
+        std::fs::set_permissions(&upper_lib, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let chmod = held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]);
+        let chown = held.call(FCHOWN, [fd as u64, 0x8001_2345, 0x4003_6789, 0, 0, 0], &[]);
+        std::fs::set_permissions(&upper_lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            chmod < 0,
+            "x86={x86}: fchmod answered {chmod} with no copy-up"
+        );
+        assert!(
+            chown < 0,
+            "x86={x86}: fchown answered {chown} with no copy-up"
+        );
+        assert_eq!(held.fstat(fd), (0, ino, mode), "x86={x86}");
+        held.assert_lower_unchanged();
+    }
+
+    #[test]
+    fn failed_lower_copy_up_reports_its_errno_arm() {
+        failed_lower_copy_up_reports_its_errno(false);
+    }
+
+    #[test]
+    fn failed_lower_copy_up_reports_its_errno_x86() {
+        failed_lower_copy_up_reports_its_errno(true);
+    }
+
+    /// #3963 review P0 2, two live threads: one thread's `fstat(fd)` has
+    /// taken its raw view of the lower descriptor when a second thread's
+    /// `fchmod(fd)` re-targets the description and then opens more files
+    /// (which reuse any freed fd number). The in-flight `fstat` must still
+    /// report the held lower file, never another file's inode or an error.
+    /// Red on the pre-round-2 head: the swap closed the borrowed lower fd
+    /// and the stat read a decoy that reused its number.
+    fn fstat_in_flight_across_a_retarget_keeps_the_held_file(x86: bool) {
+        let held = HeldLower::new(x86, &["swapped", "decoy"]);
+        let fd = held.open(b"/usr/lib/swapped");
+        let (_, ino, mode) = held.fstat(fd);
+        let (decoy_ino, _) = held.stat(b"/usr/lib/decoy");
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let in_flight = std::thread::scope(|scope| {
+            let statting = scope.spawn(|| {
+                crate::dispatch::fs::host_fstat_pause::arm(Box::new(move || {
+                    paused_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }));
+                held.fstat(fd)
+            });
+            paused_rx.recv().unwrap();
+            assert_eq!(
+                held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]),
+                0,
+                "x86={x86}: fchmod during an in-flight fstat"
+            );
+            let decoys: Vec<i64> = (0..16).map(|_| held.open(b"/usr/lib/decoy")).collect();
+            resume_tx.send(()).unwrap();
+            let in_flight = statting.join().unwrap();
+            drop(decoys);
+            in_flight
+        });
+        assert_ne!(
+            in_flight.1, decoy_ino,
+            "x86={x86}: the in-flight fstat read a decoy"
+        );
+        assert_eq!(
+            in_flight,
+            (0, ino, mode),
+            "x86={x86}: the in-flight fstat lost the held file"
+        );
+        assert_eq!(
+            held.fstat(fd),
+            (0, ino, 0o100_600),
+            "x86={x86}: after the swap"
+        );
+        held.assert_lower_unchanged();
+    }
+
+    #[test]
+    fn fstat_in_flight_across_a_retarget_keeps_the_held_file_arm() {
+        fstat_in_flight_across_a_retarget_keeps_the_held_file(false);
+    }
+
+    #[test]
+    fn fstat_in_flight_across_a_retarget_keeps_the_held_file_x86() {
+        fstat_in_flight_across_a_retarget_keeps_the_held_file(true);
+    }
+
     /// Every staged copy left in `upper`: a staging file in the guest
     /// namespace (the pre-#3615-round-2 `.carrick-copyup.*` name) or any file
     /// in the Carrick work directory other than its sweep and mount locks.

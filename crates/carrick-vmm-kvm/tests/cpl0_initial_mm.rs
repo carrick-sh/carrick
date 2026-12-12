@@ -10848,8 +10848,10 @@ fn lower_file_identity(path: &std::path::Path) -> (u32, u32, u32, i64, i64, Vec<
 /// `fsetxattr` through an `O_RDONLY` descriptor of a lower file answer 0 and
 /// land on the file as Docker's overlay2 copy-up does (`fstat(fd)` and
 /// `stat(path)` report the new mode, owner and mtime with `st_ino`
-/// unchanged; `fgetxattr` reads the value back), while the lower file's host
-/// mode, owner, mtime, xattr list and contents stay exactly as they were.
+/// unchanged; `fgetxattr` reads the value back; the fd's nonzero file
+/// position survives the copy-up and the next read continues there), while
+/// the lower file's host mode, owner, mtime, xattr list and contents stay
+/// exactly as they were.
 #[test]
 fn serial_host_root_fd_metadata_on_lower_copies_up_and_keeps_lower() {
     let lower = tempfile::tempdir().expect("lower root");
