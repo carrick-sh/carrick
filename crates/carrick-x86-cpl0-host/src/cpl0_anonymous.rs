@@ -3807,7 +3807,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
 
     /// Distinguish a file source legitimately retired by a concurrent sibling
     /// unmap+flush (`BackingPreparation::Raced`) from a source missing while
-    /// the selected reservation node is still live (fatal).
+    /// the selected reservation node is still live (fatal). The decision is
+    /// the shared one every carrier asks
+    /// ([`carrick_core::mm::reservation::verify_absent_file_source`], #3912).
     ///
     /// `_pause` is required as compile-time proof that the caller holds the
     /// MM's settled editor pause (`CowPause`), enforcing the one lock order
@@ -3818,17 +3820,8 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         release: SpaceReleaseVenue<'_, carrick_sched_core::ParkedContextWords>,
         window: PortalGrantWindow,
     ) -> Result<Result<BackingPreparation, PlanBusy>, TrapError> {
-        use carrick_el1::memory::reservations::{
-            NoRootWait, Refusal, X86Cpl0ResolvedNodes, X86Cpl0RootReleaseVenue,
-        };
+        use carrick_core::mm::reservation::{AbsentFileSource, verify_absent_file_source};
         let roots = retained_reservations(&self.ram)?;
-        let mm = window.operation.mm;
-        let Some(index) = release.zone.spaces.find(mm.raw()) else {
-            return Err(fail("file fault source identity"));
-        };
-        if !roots.admitted(index.index(), mm) {
-            return Err(fail("file fault source identity"));
-        }
         let bootstrap = self
             ._vm
             .retained_bytes_ptr(
@@ -3836,32 +3829,22 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
             )
             .map_err(|error| fail(error.to_string()))?;
-        let mut nodes = X86Cpl0ResolvedNodes::default();
-        let live_node = loop {
-            // SAFETY: `ALLOCATOR_GPA` is mapped and retained for the carrier's
-            // lifetime, aliasing the bootstrap metadata arena of `roots`.
-            unsafe {
-                nodes.refresh(
-                    roots,
-                    &carrick_core_abi::mm::residency::NoDynamicResidencyResolver,
-                    bootstrap,
-                )
-            }
-            .map_err(|_| fail("file fault source identity"))?;
-            let resolved = nodes.bank_count();
-            match X86Cpl0RootReleaseVenue::new(roots, release)
-                .and_then(|venue| venue.lock_resolved(index.index(), mm, &nodes, &NoRootWait))
-            {
-                Ok(mut model) => break model.node(window.fault_page),
-                Err(Refusal::MetadataRequired) if roots.storage_generation() > resolved => {}
-                Err(Refusal::Busy) => return Ok(Err(PlanBusy::Reservations)),
-                Err(_) => return Err(fail("file fault source identity")),
-            }
-        };
-        if live_node.is_some_and(|(_, incarnation)| incarnation == window.mapping_incarnation) {
-            return Err(fail("file fault source identity"));
+        // SAFETY: `ALLOCATOR_GPA` is mapped and retained for the carrier's
+        // lifetime, aliasing the bootstrap metadata arena of `roots`; CPL0
+        // carves every bank from it, so no dynamic extent resolves.
+        match unsafe {
+            verify_absent_file_source(
+                roots,
+                release,
+                &carrick_core_abi::mm::residency::NoDynamicResidencyResolver,
+                bootstrap,
+                window,
+            )
+        } {
+            Ok(AbsentFileSource::Raced) => Ok(Ok(BackingPreparation::Raced)),
+            Ok(AbsentFileSource::Busy) => Ok(Err(PlanBusy::Reservations)),
+            Err(fault) => Err(fail(fault.to_string())),
         }
-        Ok(Ok(BackingPreparation::Raced))
     }
 
     #[allow(clippy::too_many_arguments)]
