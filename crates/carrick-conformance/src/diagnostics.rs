@@ -51,12 +51,15 @@ pub struct TranscriptTail {
 }
 
 /// Fatal invariant abort recorded by `carrick_fatal!` (`CARRICK_LAST_FATAL`).
+///
+/// Every string field (`domain`, `message`, `line`) is bounded to at most
+/// [`MAX_DIAGNOSTIC_STRING_BYTES`] UTF-8 bytes on a character boundary.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FatalRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     pub message: String,
-    /// Raw fatal line observed in stderr.
+    /// Raw fatal line observed in stderr (bounded to [`MAX_DIAGNOSTIC_STRING_BYTES`]).
     pub line: String,
 }
 
@@ -81,8 +84,10 @@ pub struct RefusalSummaryEntry {
 
 /// Compact diagnostic metadata attached to non-`Match` [`SuiteReport`] rows.
 ///
-/// The full bounded 64 KiB stdout/stderr tails live in the sibling shard
-/// artifact file named by `transcript_path` so JSONL reports stay compact.
+/// All diagnostic string fields (`first_error_line` and `fatal.{domain,message,line}`)
+/// are bounded to [`MAX_DIAGNOSTIC_STRING_BYTES`] UTF-8 bytes, while the bounded
+/// 64 KiB stdout/stderr tails live in the sibling shard artifact file named by
+/// `transcript_path` so JSONL reports stay compact.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RowDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +225,51 @@ pub fn signal_name(sig: i32) -> String {
     }
 }
 
+/// Truncate `raw` to at most `max_bytes` UTF-8 bytes on a character boundary.
+///
+/// When `raw.len() > max_bytes`, appends `... (+<N> bytes truncated)` where
+/// `<N>` is the exact number of bytes omitted from `raw`, keeping the returned
+/// string's total byte length `<= max_bytes`.
+pub fn truncate_diagnostic_string(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    // `<cut>` is bounded above by `raw.len()`, so formatting with `raw.len()`
+    // gives an exact upper bound on the marker's byte length.
+    let max_marker = format!("... (+{} bytes truncated)", raw.len());
+    if max_bytes <= max_marker.len() {
+        let mut end = max_bytes;
+        while end > 0 && !max_marker.is_char_boundary(end) {
+            end -= 1;
+        }
+        return max_marker[..end].to_string();
+    }
+    let mut cut_at = max_bytes - max_marker.len();
+    while cut_at > 0 && !raw.is_char_boundary(cut_at) {
+        cut_at -= 1;
+    }
+    let cut = raw.len() - cut_at;
+    let marker = format!("... (+{cut} bytes truncated)");
+    let mut out = String::with_capacity(cut_at + marker.len());
+    out.push_str(&raw[..cut_at]);
+    out.push_str(&marker);
+    debug_assert!(out.len() <= max_bytes);
+    out
+}
+
+fn bounded_fatal_record(domain: Option<&str>, message: &str, line: &str) -> FatalRecord {
+    FatalRecord {
+        domain: domain
+            .filter(|d| !d.is_empty())
+            .map(|d| truncate_diagnostic_string(d, MAX_DIAGNOSTIC_STRING_BYTES)),
+        message: truncate_diagnostic_string(message, MAX_DIAGNOSTIC_STRING_BYTES),
+        line: truncate_diagnostic_string(line, MAX_DIAGNOSTIC_STRING_BYTES),
+    }
+}
+
 /// Extract the last Carrick fatal record (`CARRICK_LAST_FATAL` /
 /// `carrick_fatal!`) emitted to stderr.
 ///
@@ -227,7 +277,8 @@ pub fn signal_name(sig: i32) -> String {
 /// `carrick fatal [<domain>]: <msg>\n` to fd 2 as it populates
 /// `CARRICK_LAST_FATAL` before aborting. Because `libc::write` does not prepend
 /// a newline if guest stderr was unterminated, this searches within each line
-/// rather than requiring column 0.
+/// rather than requiring column 0. Every field of the returned [`FatalRecord`]
+/// is truncated to [`MAX_DIAGNOSTIC_STRING_BYTES`].
 pub fn extract_fatal_record(stderr: &str) -> Option<FatalRecord> {
     let mut primary: Option<FatalRecord> = None;
     let mut fallback: Option<FatalRecord> = None;
@@ -242,32 +293,28 @@ pub fn extract_fatal_record(stderr: &str) -> Option<FatalRecord> {
             if let Some(rest) = slice.strip_prefix("carrick fatal [")
                 && let Some((domain, message)) = rest.split_once("]: ")
             {
-                primary = Some(FatalRecord {
-                    domain: (!domain.is_empty()).then(|| domain.to_string()),
-                    message: message.trim_end().to_string(),
-                    line: slice.trim_end().to_string(),
-                });
+                primary = Some(bounded_fatal_record(
+                    Some(domain),
+                    message.trim_end(),
+                    slice.trim_end(),
+                ));
                 continue;
             }
         }
         if let Some(idx) = line.find("carrick: FATAL: ") {
             let slice = &line[idx..];
             if let Some(message) = slice.strip_prefix("carrick: FATAL: ") {
-                primary = Some(FatalRecord {
-                    domain: None,
-                    message: message.trim_end().to_string(),
-                    line: slice.trim_end().to_string(),
-                });
+                primary = Some(bounded_fatal_record(
+                    None,
+                    message.trim_end(),
+                    slice.trim_end(),
+                ));
                 continue;
             }
         }
         if line.contains("CARRICK_LAST_FATAL") {
             let trimmed = line.trim();
-            fallback = Some(FatalRecord {
-                domain: None,
-                message: trimmed.to_string(),
-                line: trimmed.to_string(),
-            });
+            fallback = Some(bounded_fatal_record(None, trimmed, trimmed));
         }
     }
 
@@ -469,17 +516,7 @@ fn looks_like_error_line(raw: &str) -> bool {
     false
 }
 
-/// Choose the most diagnostic single error line for a non-`Match` row.
-///
-/// Priority order:
-/// 1. `CARRICK_LAST_FATAL` / `carrick fatal [...]` record
-/// 2. First error-like line in guest stderr (census lines excluded)
-/// 3. First error-like line in guest stdout
-/// 4. First non-empty line in guest stderr (census lines excluded)
-/// 5. First entry in `new_diffs` (covers `syscall census: ...`, `not run`,
-///    `shard crash`, and failing test IDs)
-/// 6. Last non-empty line in guest stdout
-pub fn extract_first_error_line(
+fn extract_raw_first_error_line(
     fatal: Option<&FatalRecord>,
     stderr_without_census: &str,
     stdout: &str,
@@ -528,6 +565,27 @@ pub fn extract_first_error_line(
         }
     }
     None
+}
+
+/// Choose the most diagnostic single error line for a non-`Match` row,
+/// truncated to [`MAX_DIAGNOSTIC_STRING_BYTES`].
+///
+/// Priority order:
+/// 1. `CARRICK_LAST_FATAL` / `carrick fatal [...]` record
+/// 2. First error-like line in guest stderr (census lines excluded)
+/// 3. First error-like line in guest stdout
+/// 4. First non-empty line in guest stderr (census lines excluded)
+/// 5. First entry in `new_diffs` (covers `syscall census: ...`, `not run`,
+///    `shard crash`, and failing test IDs)
+/// 6. Last non-empty line in guest stdout
+pub fn extract_first_error_line(
+    fatal: Option<&FatalRecord>,
+    stderr_without_census: &str,
+    stdout: &str,
+    new_diffs: &[String],
+) -> Option<String> {
+    extract_raw_first_error_line(fatal, stderr_without_census, stdout, new_diffs)
+        .map(|line| truncate_diagnostic_string(&line, MAX_DIAGNOSTIC_STRING_BYTES))
 }
 
 /// Sanitize a suite row name into a safe single-component filename stem.
@@ -1292,5 +1350,179 @@ mod tests {
             "ANSI escape leaked into failures.md: {md:?}"
         );
         assert!(md.contains("reason=SnapshotRestoreFailed"), "{md}");
+    }
+
+    fn split_cut_marker(s: &str) -> Option<(&str, usize)> {
+        let without_suffix = s.strip_suffix(" bytes truncated)")?;
+        let (prefix, count_str) = without_suffix.rsplit_once("... (+")?;
+        let cut = count_str.parse::<usize>().ok()?;
+        Some((prefix, cut))
+    }
+
+    #[test]
+    fn truncate_diagnostic_string_respects_char_boundaries_and_exact_cut_counts() {
+        // Short and exact-length strings pass through unchanged.
+        assert_eq!(truncate_diagnostic_string("short", 64), "short");
+        let exact = "a".repeat(MAX_DIAGNOSTIC_STRING_BYTES);
+        assert_eq!(
+            truncate_diagnostic_string(&exact, MAX_DIAGNOSTIC_STRING_BYTES),
+            exact
+        );
+
+        // One byte over the limit triggers truncation with exact byte accounting.
+        let one_over = "a".repeat(MAX_DIAGNOSTIC_STRING_BYTES + 1);
+        let truncated = truncate_diagnostic_string(&one_over, MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(truncated.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        let (prefix, cut) = split_cut_marker(&truncated).expect("cut marker");
+        assert_eq!(prefix.len() + cut, one_over.len());
+        assert!(cut >= 1);
+
+        // Multi-byte UTF-8 (2-, 3-, and 4-byte) straddling every offset near the cut
+        // must never split a code point and must keep exact byte counts.
+        for glyph in ["é", "€", "🦀"] {
+            for pad in 0..8 {
+                let raw = format!("{}{}", "x".repeat(pad), glyph.repeat(400));
+                let out = truncate_diagnostic_string(&raw, 128);
+                assert!(
+                    out.len() <= 128,
+                    "glyph {glyph:?} pad={pad} exceeded bound: {}",
+                    out.len()
+                );
+                let (p, c) = split_cut_marker(&out)
+                    .unwrap_or_else(|| panic!("missing marker for {glyph:?} pad={pad}: {out:?}"));
+                assert!(raw.starts_with(p));
+                assert_eq!(p.len() + c, raw.len());
+            }
+        }
+
+        // Tiny max_bytes (including 0 and smaller than marker) never panic or exceed bound.
+        let sample = "RuntimeError: ".to_string() + &"z".repeat(200);
+        for tiny in [0usize, 1, 5, 10, 20, 25] {
+            let out = truncate_diagnostic_string(&sample, tiny);
+            assert!(
+                out.len() <= tiny,
+                "tiny max_bytes={tiny} exceeded: {}",
+                out.len()
+            );
+        }
+    }
+
+    #[test]
+    fn extract_fatal_record_bounds_domain_message_line_and_fallbacks() {
+        let two_mib = 2 * 1024 * 1024;
+
+        // 1. Oversized fatal message + line.
+        let msg_payload = "y".repeat(two_mib);
+        let stderr_msg = format!("carrick fatal [mm]: {msg_payload}\n");
+        let fatal_msg = extract_fatal_record(&stderr_msg).expect("fatal msg");
+        assert_eq!(fatal_msg.domain.as_deref(), Some("mm"));
+        assert!(fatal_msg.message.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(fatal_msg.line.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        let (mp, mc) = split_cut_marker(&fatal_msg.message).expect("msg marker");
+        assert_eq!(mp.len() + mc, two_mib);
+        let (lp, lc) = split_cut_marker(&fatal_msg.line).expect("line marker");
+        assert_eq!(lp.len() + lc, "carrick fatal [mm]: ".len() + two_mib);
+
+        // 2. Oversized fatal domain + line.
+        let domain_payload = "d".repeat(two_mib);
+        let stderr_dom = format!("carrick fatal [{domain_payload}]: short\n");
+        let fatal_dom = extract_fatal_record(&stderr_dom).expect("fatal domain");
+        let dom = fatal_dom.domain.as_deref().expect("domain present");
+        assert!(dom.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        let (dp, dc) = split_cut_marker(dom).expect("domain marker");
+        assert_eq!(dp.len() + dc, two_mib);
+        assert_eq!(fatal_dom.message, "short");
+        assert!(fatal_dom.line.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(split_cut_marker(&fatal_dom.line).is_some());
+
+        // 3. `carrick: FATAL: ` format.
+        let stderr_colon = format!("carrick: FATAL: {}\n", "f".repeat(two_mib));
+        let fatal_colon = extract_fatal_record(&stderr_colon).expect("colon fatal");
+        assert!(fatal_colon.domain.is_none());
+        assert!(fatal_colon.message.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(fatal_colon.line.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(split_cut_marker(&fatal_colon.message).is_some());
+        assert!(split_cut_marker(&fatal_colon.line).is_some());
+
+        // 4. `CARRICK_LAST_FATAL` fallback format.
+        let stderr_fb = format!("CARRICK_LAST_FATAL {}\n", "q".repeat(two_mib));
+        let fatal_fb = extract_fatal_record(&stderr_fb).expect("fallback fatal");
+        assert!(fatal_fb.message.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(fatal_fb.line.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(split_cut_marker(&fatal_fb.message).is_some());
+        assert!(split_cut_marker(&fatal_fb.line).is_some());
+    }
+
+    #[test]
+    fn extract_first_error_line_bounds_every_priority_branch() {
+        let big = "x".repeat(4096);
+
+        // Branch 1: manually constructed oversized FatalRecord.
+        let manual_fatal = FatalRecord {
+            domain: Some("el1".into()),
+            message: big.clone(),
+            line: format!("carrick fatal [el1]: {big}"),
+        };
+        let b1 = extract_first_error_line(Some(&manual_fatal), "", "", &[]).unwrap();
+        assert!(b1.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(split_cut_marker(&b1).is_some());
+
+        // Branch 2: stderr error-like line.
+        let b2 = extract_first_error_line(None, &format!("OSError: {big}\n"), "", &[]).unwrap();
+        assert!(b2.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(split_cut_marker(&b2).is_some());
+
+        // Branch 3: stdout error-like line.
+        let b3 =
+            extract_first_error_line(None, "", &format!("RuntimeError: {big}\n"), &[]).unwrap();
+        assert!(b3.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(split_cut_marker(&b3).is_some());
+
+        // Branch 4: stderr non-error fallback.
+        let b4 = extract_first_error_line(None, &format!("plain-stderr-{big}\n"), "", &[]).unwrap();
+        assert!(b4.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(split_cut_marker(&b4).is_some());
+
+        // Branch 5: new_diffs fallback.
+        let b5 = extract_first_error_line(None, "", "", &[format!("diff-{big}")]).unwrap();
+        assert!(b5.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(split_cut_marker(&b5).is_some());
+
+        // Branch 6: stdout non-error last-line fallback.
+        let b6 = extract_first_error_line(None, "", &format!("plain-stdout-{big}\n"), &[]).unwrap();
+        assert!(b6.len() <= MAX_DIAGNOSTIC_STRING_BYTES);
+        assert!(split_cut_marker(&b6).is_some());
+    }
+
+    #[test]
+    fn build_row_diagnostics_bounds_2mib_serialized_json() {
+        let max_diag_json_bytes = 4 * MAX_DIAGNOSTIC_STRING_BYTES + 1024;
+        let two_mib = 2 * 1024 * 1024;
+
+        let stdout_err = format!("RuntimeError: {}\n", "x".repeat(two_mib));
+        let (diag_err, _, _) =
+            build_row_diagnostics(Some(1), None, false, stdout_err.as_bytes(), b"", &[]);
+        let err_json = serde_json::to_vec(&diag_err).unwrap();
+        assert!(
+            err_json.len() <= max_diag_json_bytes,
+            "2 MiB RuntimeError diagnostics JSON exceeded bound: {} > {max_diag_json_bytes}",
+            err_json.len()
+        );
+
+        let stderr_fatal = format!("carrick fatal [mm]: {}\n", "y".repeat(two_mib));
+        let (diag_fatal, _, _) = build_row_diagnostics(
+            None,
+            Some(libc::SIGABRT),
+            false,
+            b"",
+            stderr_fatal.as_bytes(),
+            &[],
+        );
+        let fatal_json = serde_json::to_vec(&diag_fatal).unwrap();
+        assert!(
+            fatal_json.len() <= max_diag_json_bytes,
+            "2 MiB carrick fatal diagnostics JSON exceeded bound: {} > {max_diag_json_bytes}",
+            fatal_json.len()
+        );
     }
 }
