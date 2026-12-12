@@ -4688,6 +4688,12 @@ mod tests {
             (st.st_ino, st.st_mode)
         }
 
+        /// How many fd metadata calls the dispatcher refused for `reason`
+        /// (the counted, named `EROFS` of #3963).
+        fn refusals(&self, reason: crate::dispatch::fs::state::HeldLowerRefusal) -> u64 {
+            self.fixture.dispatcher.fs.held_lower_refusals.count(reason)
+        }
+
         fn assert_lower_unchanged(&self) {
             for (file, before) in &self.lower {
                 assert_eq!(
@@ -4722,11 +4728,18 @@ mod tests {
             0,
             "x86={x86}: rename-over"
         );
+        use crate::dispatch::fs::state::HeldLowerRefusal;
+        assert_eq!(held.refusals(HeldLowerRefusal::NameReplaced), 0);
         let rc = held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]);
         assert_eq!(
             rc,
             -i64::from(crate::linux_abi::LINUX_EROFS.get()),
             "x86={x86}: fchmod of a held lower file whose name now names another file"
+        );
+        assert_eq!(
+            held.refusals(HeldLowerRefusal::NameReplaced),
+            1,
+            "x86={x86}: the fchmod EROFS was not counted as a named held-lower refusal"
         );
         assert_eq!(
             held.stat(b"/usr/lib/held").1,
@@ -4741,6 +4754,15 @@ mod tests {
             ),
             -i64::from(crate::linux_abi::LINUX_EROFS.get()),
             "x86={x86}: fsetxattr of a held lower file whose name now names another file"
+        );
+        assert_eq!(
+            (
+                held.refusals(HeldLowerRefusal::NameReplaced),
+                held.refusals(HeldLowerRefusal::NameGone),
+                held.refusals(HeldLowerRefusal::NotWritable),
+            ),
+            (2, 0, 0),
+            "x86={x86}: the fsetxattr EROFS was not counted under its reason"
         );
         let mut query = b"/usr/lib/held".to_vec();
         query.extend_from_slice(b"\0user.fdmeta\0");
@@ -4856,6 +4878,65 @@ mod tests {
         held.assert_lower_unchanged();
     }
 
+    /// #3963 interim (director answer 1): an fd metadata call on a held
+    /// lower file whose name was unlinked answers `EROFS`, counted as the
+    /// named `NameGone` refusal (Linux copies the held file up anonymously;
+    /// that retires this divergence). Nothing is written: the lower and the
+    /// held fd's metadata are unchanged and no upper file appears.
+    fn fd_metadata_after_unlink_is_a_counted_refusal(x86: bool) {
+        use crate::dispatch::fs::state::HeldLowerRefusal;
+        let held = HeldLower::new(x86, &["gone"]);
+        let fd = held.open(b"/usr/lib/gone");
+        let before = held.fstat(fd);
+        assert_eq!(
+            held.call(
+                UNLINKAT,
+                [FDCWD as u64, 0, 0, 0, 0, 0],
+                &[(1, b"/usr/lib/gone\0")]
+            ),
+            0,
+            "x86={x86}: unlink"
+        );
+        assert_eq!(held.refusals(HeldLowerRefusal::NameGone), 0);
+        assert_eq!(
+            held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]),
+            -i64::from(crate::linux_abi::LINUX_EROFS.get()),
+            "x86={x86}: fchmod of a held lower file whose name is gone"
+        );
+        assert_eq!(
+            (
+                held.refusals(HeldLowerRefusal::NameGone),
+                held.refusals(HeldLowerRefusal::NameReplaced),
+                held.refusals(HeldLowerRefusal::NotWritable),
+            ),
+            (1, 0, 0),
+            "x86={x86}: the EROFS was not counted as a NameGone refusal"
+        );
+        assert_eq!(held.fstat(fd), before, "x86={x86}: the held fd changed");
+        assert!(
+            !held
+                .fixture
+                ._upper
+                .as_ref()
+                .unwrap()
+                .path()
+                .join("usr/lib/gone")
+                .exists(),
+            "x86={x86}: the refused call copied the gone name up"
+        );
+        held.assert_lower_unchanged();
+    }
+
+    #[test]
+    fn fd_metadata_after_unlink_is_a_counted_refusal_arm() {
+        fd_metadata_after_unlink_is_a_counted_refusal(false);
+    }
+
+    #[test]
+    fn fd_metadata_after_unlink_is_a_counted_refusal_x86() {
+        fd_metadata_after_unlink_is_a_counted_refusal(true);
+    }
+
     #[test]
     fn retargeted_fd_keeps_its_guest_inode_after_unlink_arm() {
         retargeted_fd_keeps_its_guest_inode_after_unlink(false);
@@ -4890,6 +4971,14 @@ mod tests {
             "x86={x86}: fchown answered {chown} with no copy-up"
         );
         assert_eq!(held.fstat(fd), (0, ino, mode), "x86={x86}");
+        // A copy-up failure is the host's errno, not a held-lower refusal.
+        for reason in [
+            crate::dispatch::fs::state::HeldLowerRefusal::NameGone,
+            crate::dispatch::fs::state::HeldLowerRefusal::NotWritable,
+            crate::dispatch::fs::state::HeldLowerRefusal::NameReplaced,
+        ] {
+            assert_eq!(held.refusals(reason), 0, "x86={x86}: {reason:?}");
+        }
         held.assert_lower_unchanged();
     }
 
