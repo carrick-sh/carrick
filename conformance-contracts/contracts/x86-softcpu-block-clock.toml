@@ -27,10 +27,11 @@ vm_free = [
   "carrick-softcpu-x86::softcpu_apic_timer::timer_fires_on_unpublished_blocks_and_publishes_the_deadline",
   "carrick-vmm-soft::soft_siblings::soft_runner_counter_reads_include_chained_and_sibling_blocks",
   "carrick-vmm-soft::soft_siblings::two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read",
+  "carrick-vmm-soft::soft_siblings::two_soft_vcpus_agree_on_clock_monotonic_under_block_floor",
 ]
 
 [bindings.unresolved]
-production = "carrick-cli::x86_kvm_run::mounted_static_x86_clock_monotonic_holds_across_two_threads runs two live threads taking turns reading CLOCK_MONOTONIC through the production CLI, on KVM (`just test-kvm`) and on the soft carrier (`just test-soft-x86`), against the native run of the same binary. The contract evaluator has no registered x86 CLI observation layer."
+production = "carrick-cli::x86_kvm_run::mounted_static_x86_clock_monotonic_holds_across_two_threads (KVM) and carrick-cli::x86_soft_run::two_soft_vcpus_agree_on_clock_monotonic_matching_native (soft x86, two live vCPUs with CPUID APIC IDs 0 and 1) run two live threads taking turns reading CLOCK_MONOTONIC through the production CLI (`just test-kvm` and `just test-soft-x86`), against the native run of the same binary. The contract evaluator has no registered x86 CLI observation layer."
 embed_structural = "The block floor exists only on the soft x86 carrier; signed HVF runs never reach it. The soft AArch64 carrier's counter is host time alone, with no block floor."
 docker = "The authority is the monotonic-clock rule itself; the CLI binding compares against the native run of the same static binary. No Docker runtime-ratio evidence is claimed."
 
