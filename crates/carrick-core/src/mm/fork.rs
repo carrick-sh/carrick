@@ -10,9 +10,10 @@ use carrick_core_abi::{
 use carrick_guest_arch::{FrameGpa, UserVa};
 use carrick_mmu_core::aarch64::descriptor_txn::{JournalEntry, LiveDescriptorWords};
 use carrick_mmu_core::descriptor_refusal::DescriptorRefusal;
-use carrick_mmu_core::live_descriptor_words::{TABLE_PAGE, TABLE_WORDS, TablePagePa};
+use carrick_mmu_core::live_descriptor_words::{
+    ResidentTablePage, TABLE_PAGE, TablePagePa, TableWordIndex,
+};
 use carrick_mmu_core::owner_mmu::{Aarch64Mmu, OwnerForkMmu};
-use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Table words resolved a page at a time (#3894). A fork loads, verifies and
 /// stores every word of every table; the backend's
@@ -23,7 +24,7 @@ struct TablePageCursor<'w, W: LiveDescriptorWords + ?Sized> {
     words: &'w W,
     /// The page last resolved, or `u64::MAX` before the first.
     page: u64,
-    resident: Option<&'w [AtomicU64; TABLE_WORDS]>,
+    resident: Option<ResidentTablePage<'w>>,
 }
 
 impl<'w, W: LiveDescriptorWords + ?Sized> TablePageCursor<'w, W> {
@@ -35,26 +36,24 @@ impl<'w, W: LiveDescriptorWords + ?Sized> TablePageCursor<'w, W> {
         }
     }
 
-    /// The resident word at the aligned `pa`, resolving its page on a change.
+    /// The resident page holding the word at the aligned `pa`, resolving its
+    /// page on a change.
     #[inline]
-    fn word(&mut self, pa: u64) -> Option<&'w AtomicU64> {
-        if pa & 7 != 0 {
-            return None;
-        }
+    fn word(&mut self, pa: u64) -> Option<(ResidentTablePage<'w>, TableWordIndex)> {
+        let index = TableWordIndex::of_word(pa)?;
         let page = pa & !(TABLE_PAGE - 1);
         if page != self.page {
             self.page = page;
             self.resident =
                 TablePagePa::new(page).and_then(|page| self.words.resident_table_page(page));
         }
-        self.resident
-            .map(|words| &words[((pa & (TABLE_PAGE - 1)) >> 3) as usize])
+        self.resident.map(|resident| (resident, index))
     }
 
     #[inline]
     fn load(&mut self, pa: u64) -> Result<u64, DescriptorRefusal> {
         match self.word(pa) {
-            Some(word) => Ok(word.load(Ordering::Acquire)),
+            Some((page, index)) => Ok(page.load(index)),
             None => self.words.load(pa),
         }
     }
@@ -62,10 +61,10 @@ impl<'w, W: LiveDescriptorWords + ?Sized> TablePageCursor<'w, W> {
     #[inline]
     fn store_unlinked(&mut self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
         match self.word(pa) {
-            Some(word) => word
-                .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
-                .map(|_| ())
-                .map_err(|_| DescriptorRefusal::Contended),
+            Some((page, index)) => page
+                .store_unlinked(index, value)
+                .then_some(())
+                .ok_or(DescriptorRefusal::Contended),
             None => self.words.store_unlinked(pa, value),
         }
     }
