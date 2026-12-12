@@ -14,6 +14,7 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,6 +41,10 @@ fn hello_rootfs() -> tempfile::TempDir {
 
 /// A rootfs holding the static fixture `source` compiled to `/name`.
 fn fixture_rootfs(source: &str, name: &str) -> tempfile::TempDir {
+    fixture_rootfs_with_flags(source, name, &[])
+}
+
+fn fixture_rootfs_with_flags(source: &str, name: &str, flags: &[&str]) -> tempfile::TempDir {
     let rootfs = tempfile::tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -49,6 +54,7 @@ fn fixture_rootfs(source: &str, name: &str) -> tempfile::TempDir {
         &source, &elf,
     ))
     .timeout(Duration::from_secs(30))
+    .args(flags)
     .output()
     .expect("run cc");
     assert!(
@@ -1925,5 +1931,111 @@ fn soft_run_fd_metadata_on_a_lower_file_copies_up_and_keeps_the_lower() {
         "failed step (exit status) with result {failed:?}; stdout: {} stderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+enum L2aTerminal {
+    Exited(i32),
+    Signaled(i32),
+}
+
+fn assert_l2a_terminal(entry: &str, marker: &[u8], terminal: L2aTerminal) -> serde_json::Value {
+    let rootfs = fixture_rootfs_with_flags(
+        "a64_l2a_status_controls.S",
+        entry,
+        &[&format!("-Wl,-e,{entry}")],
+    );
+    let native = Command::new(rootfs.path().join(entry))
+        .timeout(THREAD_RUN_BOUND)
+        .output()
+        .expect("run the Linux/arm64 oracle");
+    let (native_status, code) = match terminal {
+        L2aTerminal::Exited(code) => ((Some(code), None), code),
+        L2aTerminal::Signaled(signal) => ((None, Some(signal)), 128 + signal),
+    };
+    assert_eq!(
+        (
+            native.status.code(),
+            native.status.signal(),
+            native.stdout.as_slice()
+        ),
+        (native_status.0, native_status.1, marker),
+        "{entry}: native Linux terminal status and boundary marker"
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), &format!("/{entry}"), THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, out.as_slice()),
+        (Some(code), marker),
+        "{entry}: guest terminal status and boundary marker; summary: {record}; stall: {stall:?}; stderr: {stderr}"
+    );
+    assert_eq!(
+        record["exit_code"].as_i64(),
+        Some(i64::from(code)),
+        "{entry}: run summary must publish the guest terminal status: {record}"
+    );
+    assert!(executor_entries(&record) > 0, "{entry}: {record}");
+    record
+}
+
+#[test]
+#[ignore = "red until #3988 (L2a)"]
+fn soft_run_l2a_sigkill_beside_untouched_pipe_read() {
+    // signal(7): SIGKILL terminates the whole process. soft-run encodes
+    // asynchronous guest death in the shell-compatible exit code (128+9).
+    assert_l2a_terminal("kill_reader", b"T", L2aTerminal::Signaled(9));
+}
+
+#[test]
+#[ignore = "red until #3988 (L2a)"]
+fn soft_run_l2a_exit_group_beside_untouched_pipe_read() {
+    // exit_group(2): the status of the closing process is 42.
+    assert_l2a_terminal("exit_group_with_reader", b"T", L2aTerminal::Exited(42));
+}
+
+#[test]
+#[ignore = "red until #3988 (L2a)"]
+fn soft_run_l2a_last_member_publishes_nonzero_group_status() {
+    // The sibling observes the root's clear_child_tid before exit_group(43).
+    assert_l2a_terminal("last_member", b"L", L2aTerminal::Exited(43));
+}
+
+#[test]
+#[ignore = "red until #3988 (L2a)"]
+fn soft_run_l2a_idle_root_exit_publishes_settlement() {
+    // setitimer(2) delivers SIGALRM (14) for ITIMER_REAL.
+    let record = assert_l2a_terminal("idle_root", b"I", L2aTerminal::Signaled(14));
+    assert_eq!(
+        record["idle_root_exit_receipts"].as_u64(),
+        Some(1),
+        "idle root exit must publish exactly one settlement receipt: {record}"
+    );
+}
+
+/// The hosted runtime recipe passes a name filter to libtest and has no
+/// ignored-test switch. An explicit filter selects this launcher, which
+/// runs the same ignored rows that a direct libtest invocation selects.
+/// Unfiltered CI does not opt into the red rows.
+#[test]
+fn dispatch_l2a_ignored_witnesses() {
+    if !std::env::args_os().any(|arg| arg == "dispatch_l2a_ignored_witnesses") {
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .timeout(Duration::from_secs(150))
+        .args([
+            "soft_run_l2a_",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .expect("run L2a ignored witnesses");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("4 passed"),
+        "L2a ignored witnesses ({}):\n{stdout}\n{stderr}",
+        output.status
     );
 }
