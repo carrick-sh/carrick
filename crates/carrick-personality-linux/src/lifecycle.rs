@@ -2090,6 +2090,15 @@ fn serve_exit_pass<'a>(
         native.exit_reservation_released(notification);
     }
     native.thread_exited(custody.into_verdict(page));
+    // A close that began while this leader's exit was in flight (its
+    // clear-tid wake can run the closer first) waits on the process exit
+    // wait for this entryless member to drain. `into_verdict` notifies only
+    // at `live == 0`, and the closer stays live, so settle the pending exit
+    // here, as the losing-member path does (#3435, #3984). A failure is
+    // already the run's typed failure; the leader has retired either way.
+    if leader.is_some() {
+        let _ = native.lifecycle_admission_settled();
+    }
     let (progress, result) = if record.unadopted || leader.is_some() {
         native.run_next(SyscallResult::new(crate::sched::ETIMEDOUT_RESULT as i64))
     } else {
