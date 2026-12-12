@@ -18719,11 +18719,12 @@ fn native_descriptor_argument_witness(
             .with_words(&words);
             let child_ctx = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, binding.address);
             let mut entry = runtime.enter(source, &task, child_ctx, &mut svc).unwrap();
-            let mut frame = crate::test_frames::Cpl0IdentityFrame(carrick_el1_abi::TrapFrame {
-                slot: fixture.slot.index() as u64,
-                elr: 0x4004,
-                ..Default::default()
-            });
+            let mut frame =
+                crate::lifecycle::tests::Cpl0IdentityFrame(carrick_el1_abi::TrapFrame {
+                    slot: fixture.slot.index() as u64,
+                    elr: 0x4004,
+                    ..Default::default()
+                });
             frame.0.x[8] = nr;
             frame.0.x[..4].copy_from_slice(&args);
             let route = super::dispatch::dispatch_syscall_with_native(

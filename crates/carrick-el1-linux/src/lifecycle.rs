@@ -1363,4 +1363,4 @@ impl<T: crate::file::UserCopy> carrick_personality_linux::lifecycle::UserCopy fo
 
 #[cfg(test)]
 #[path = "lifecycle/tests.rs"]
-mod tests;
+pub(crate) mod tests;

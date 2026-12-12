@@ -49,5 +49,3 @@ pub mod x86_signal;
 mod decoder_tests;
 #[cfg(test)]
 mod native_ownership_tests;
-#[cfg(test)]
-pub(crate) mod test_frames;
