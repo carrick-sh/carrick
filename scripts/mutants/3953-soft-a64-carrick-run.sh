@@ -14,6 +14,9 @@
 #   M8 soft_a64.rs: run_prepared_soft_a64_root forgets carrier instead of retiring.
 #   M9 soft_a64.rs: drive_root_pool drops SoftHostSignalScope before pool runs.
 #   M10 runner.rs: boot_soft_root_with_dispatcher flattens AddressSpaceError to CarrierFailed.
+#   M11 runner.rs: shared boot reinstalls synthetic identity over the prepared launch.
+#   M12 prepare.rs: prepare_memory_backend skips with_prepared_launch for SoftAarch64.
+#   M13 runner.rs: fresh debug boot omits synthetic executable identity.
 set -euo pipefail
 
 if ! (git diff --quiet HEAD && git diff --cached --quiet); then
@@ -43,6 +46,9 @@ RT_TEST=prepare::tests::soft_a64_execute_on_retires_carrier_across_success_and_b
 CLI_SELECT=carrick_run_soft_a64_explicit_and_auto_selection_match_oracle_and_clean_up
 CLI_BOOTFAIL=carrick_run_soft_a64_boot_failure_cleans_up_scratch_and_subsequent_run_succeeds
 CLI_SIGTERM=carrick_run_soft_a64_forwards_host_sigterm_and_cleans_up
+CLI_EXE=carrick_run_soft_a64_opens_proc_exe_after_unlink
+CLI_CMDLINE=carrick_run_soft_a64_preserves_prepared_shebang_cmdline
+CLI_DEBUG_CMDLINE=soft_run_initializes_fresh_dispatcher_cmdline
 
 venue_kernel() {
     local filter="$1" log="$2"
@@ -84,18 +90,21 @@ run_kernel_mutant() {
 }
 
 run_runtime_mutant() {
-    local name="$1" tests="$2" test="$3" expected="$4" log="$LOG_DIR/$1.log" rc=0
+    local name="$1" tests="$2" test="$3" log="$LOG_DIR/$1.log" rc=0 expected
+    shift 3
     venue_runtime "$tests" "$test" "$log" || rc=$?
     git checkout HEAD -- crates/
     if [ "$rc" -eq 0 ]; then
         echo "SURVIVED $name ($test passed; log: $log)" >&2
         exit 1
     fi
-    if ! grep -F -q -- "$expected" "$log"; then
-        echo "WRONG-REASON $name ($test exited $rc without '$expected'; log: $log)" >&2
-        exit 1
-    fi
-    echo "KILLED $name rc=$rc ($expected)"
+    for expected in "$@"; do
+        if ! grep -F -q -- "$expected" "$log"; then
+            echo "WRONG-REASON $name ($test exited $rc without '$expected'; log: $log)" >&2
+            exit 1
+        fi
+        printf 'KILLED %s rc=%s (%s)\n' "$name" "$rc" "$expected"
+    done
 }
 
 # Baseline checks
@@ -107,7 +116,10 @@ for row in \
     "lib|$RT_TEST" \
     "a64_soft_run|$CLI_SELECT" \
     "a64_soft_run|$CLI_BOOTFAIL" \
-    "a64_soft_run|$CLI_SIGTERM"
+    "a64_soft_run|$CLI_SIGTERM" \
+    "a64_soft_run|$CLI_EXE" \
+    "a64_soft_run|$CLI_CMDLINE" \
+    "a64_soft_run|$CLI_DEBUG_CMDLINE"
 do
     tests="${row%%|*}" test="${row#*|}"
     log="$LOG_DIR/baseline-${test##*::}.log"
@@ -195,7 +207,51 @@ mutate "$RUNNER" \
         .with_vdso_auxv(false)'
 run_runtime_mutant M10 a64_soft_run "$CLI_BOOTFAIL" "test $CLI_BOOTFAIL ... FAILED"
 
-echo "ALL 10 MUTANTS KILLED"
+# M11: replay the old identity overwrite at the common boot boundary.
+mutate "$RUNNER" \
+    '    let argv = config.stack_argv();
+
+    let root_ctx = dispatcher' \
+    '    let argv = config.stack_argv();
+    let proc_argv = argv.iter().map(|arg| String::from_utf8_lossy(arg).into_owned()).collect();
+    dispatcher.set_executable_identity(config.executable_path, proc_argv, config.envp.clone());
+
+    let root_ctx = dispatcher'
+run_runtime_mutant M11 a64_soft_run carrick_run_soft_a64_ \
+    "test $CLI_EXE ... FAILED" \
+    "expected the retained /proc/self/exe after unlink" \
+    "test $CLI_CMDLINE ... FAILED" \
+    "expected prepared shebang cmdline with original argv"
+
+# M12: restore the old backend predicate only in prepare_memory_backend.
+memory_log="$LOG_DIR/baseline-memory.log"
+CARRICK_SOFT_A64_FEATURES=fs-memory venue_runtime lib "$RT_TEST" "$memory_log"
+grep -F -q "test result: ok. 1 passed" "$memory_log"
+echo "PASS baseline $RT_TEST with fs-memory"
+mutate "$PREPARE" \
+    'failed to compose rootfs: {e}")))?;
+    let mut dispatcher = if plan.page.backend.uses_prepared_launch() {' \
+    'failed to compose rootfs: {e}")))?;
+    let mut dispatcher = if plan.page.backend.is_x86_cpl0() {'
+CARRICK_SOFT_A64_FEATURES=fs-memory run_runtime_mutant M12 lib "$RT_TEST" \
+    "test $RT_TEST ... FAILED" \
+    "memory-backed soft A64 root must run as PID 1"
+
+# M13: leave the fresh debug dispatcher without a launch identity.
+mutate "$RUNNER" \
+    '    let proc_argv = config
+        .stack_argv()
+        .iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    dispatcher.set_executable_identity(config.executable_path, proc_argv, config.envp.clone());
+
+' ''
+run_runtime_mutant M13 a64_soft_run "$CLI_DEBUG_CMDLINE" \
+    "test $CLI_DEBUG_CMDLINE ... FAILED" \
+    "expected debug soft-run to install the fresh dispatcher cmdline"
+
+echo "ALL 13 MUTANTS KILLED"
 
 # 10/10 population runs under CPU load for the host-SIGTERM signal-ingress witness.
 export CARRICK_ALLOW_LOAD=1
