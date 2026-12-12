@@ -55,7 +55,7 @@ use carrick_x86::{BringupLayout, X86Reg, X86SysReg};
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard, Weak};
 
 pub mod boot_cpu {
     //! Desired stopped-CPU policy; backend observation and admission stay in KVM.
@@ -6130,6 +6130,7 @@ pub struct ProductionCpuFactory<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     cpu_count: usize,
     custody: Arc<std::sync::Mutex<Cpl0HostCustody<Mem>>>,
     debug_cpus: Vec<Arc<CarrierCpuDebug>>,
+    file_execution: Arc<FileExecution>,
 }
 
 /// Bounded physical observations owned by the carrier.
@@ -6142,6 +6143,7 @@ pub struct ProductionPhysicalCapture {
 pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     native_entropy: NativeEntropyService,
     cpu: CarrierCpu<M>,
+    file_execution: Arc<FileExecution>,
     _custody: Arc<std::sync::Mutex<Cpl0HostCustody<Mem>>>,
     /// The run root's settled exec this lane served, until the executor
     /// takes it (#2142).
@@ -6278,6 +6280,10 @@ fn exec_owner_census_of<Mem: CarrierMemoryIo>(
 }
 
 impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
+    pub fn file_execution(&self) -> &Arc<FileExecution> {
+        &self.file_execution
+    }
+
     pub const fn cpu(&self) -> &CarrierCpu<M> {
         &self.cpu
     }
@@ -8674,6 +8680,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
             native_entropy: self.native_entropy,
             cpu,
             _custody: Arc::clone(&self.custody),
+            file_execution: Arc::clone(&self.file_execution),
             root_exec: None,
         })
     }
@@ -8725,6 +8732,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionWorkerParts<M, Mem> {
                 native_entropy,
                 cpus: std::sync::Mutex::new(cpus),
                 cpu_count,
+                file_execution: Arc::clone(&custody.files.execution),
                 custody: Arc::new(std::sync::Mutex::new(custody)),
                 debug_cpus,
             },
@@ -8823,8 +8831,111 @@ unsafe impl Send for RetainedMetadataPtr {}
 /// withdrawing publication while its own backing remains mapped.
 struct RetainedFileRegion {
     registration: carrick_el1_abi::FileRegionRegistration,
-    execution: Arc<RwLock<()>>,
+    execution: Arc<FileExecution>,
     _backing: Arc<BackingExtent>,
+}
+
+/// One carrier's file-table exclusion and its writer-release publication.
+pub struct FileExecution {
+    gate: RwLock<()>,
+    revision: AtomicU64,
+    waiters: Mutex<Vec<Weak<std::sync::mpsc::SyncSender<()>>>>,
+    #[cfg(feature = "test-support")]
+    enrollment_observer: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+}
+
+impl FileExecution {
+    fn new() -> Self {
+        Self {
+            gate: RwLock::new(()),
+            revision: AtomicU64::new(0),
+            waiters: Mutex::new(Vec::new()),
+            #[cfg(feature = "test-support")]
+            enrollment_observer: Mutex::new(None),
+        }
+    }
+
+    /// Notify the fixture when a real admission wait enrolls.
+    #[cfg(feature = "test-support")]
+    pub fn fixture_observe_enrollment(&self) -> std::sync::mpsc::Receiver<()> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        *self
+            .enrollment_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(send);
+        receive
+    }
+
+    /// Observe before trying entry. A release racing the failed read probe
+    /// makes the observation stale at enrollment.
+    pub fn release_revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Enroll and test the observed revision under the publisher's lock.
+    /// The caller retains the wake only for the lifetime of its exact wait.
+    /// Returns true if the holder already released.
+    pub fn enroll_release(
+        &self,
+        observed: u64,
+        wake: Weak<std::sync::mpsc::SyncSender<()>>,
+    ) -> bool {
+        let mut waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.release_revision() != observed {
+            return true;
+        }
+        waiters.retain(|waiter| waiter.strong_count() > 0);
+        waiters.push(wake);
+        #[cfg(feature = "test-support")]
+        if let Some(observer) = self
+            .enrollment_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = observer.try_send(());
+        }
+        false
+    }
+
+    fn try_write(&self) -> Option<FileExecutionWriter<'_>> {
+        Some(FileExecutionWriter {
+            source: self,
+            guard: Some(self.gate.try_write().ok()?),
+        })
+    }
+
+    /// Take the real writer in a controlled admission witness.
+    #[cfg(feature = "test-support")]
+    pub fn fixture_try_write(&self) -> Option<FileExecutionWriter<'_>> {
+        self.try_write()
+    }
+}
+
+pub struct FileExecutionWriter<'a> {
+    source: &'a FileExecution,
+    guard: Option<RwLockWriteGuard<'a, ()>>,
+}
+
+impl Drop for FileExecutionWriter<'_> {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut waiters = self
+                .source
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(self.guard.take());
+            self.source.revision.fetch_add(1, Ordering::Release);
+            core::mem::take(&mut *waiters)
+        };
+        for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
+            let _ = waiter.try_send(());
+        }
+    }
 }
 
 /// Host file references own exclusive execution admission against `run_member`.
@@ -8838,7 +8949,7 @@ struct RetainedFileRegion {
 /// needing those locks can still stall on a paused guest owner.
 pub struct StoppedFileTables<'a> {
     tables: carrick_el1_abi::FileTables<'a>,
-    _stopped: RwLockWriteGuard<'a, ()>,
+    _stopped: FileExecutionWriter<'a>,
 }
 
 impl<'a> core::ops::Deref for StoppedFileTables<'a> {
@@ -9047,7 +9158,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .files
             .execution
             .try_write()
-            .map_err(|_| fail("stdio tables while a CPU runs"))?;
+            .ok_or_else(|| fail("stdio tables while a CPU runs"))?;
         let tables = self
             .files
             .registration
@@ -9067,7 +9178,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .files
             .execution
             .try_write()
-            .map_err(|_| carrick_el1_abi::FileRegionError::Running)?;
+            .ok_or(carrick_el1_abi::FileRegionError::Running)?;
         let tables = self.files.registration.tables(binding)?;
         // A kick may stop CPL0 inside a descriptor transaction. Execution
         // exclusion prevents reentry while its shared lock state is checked.
@@ -10262,7 +10373,7 @@ impl BootstrapFileRegion {
                 .map_err(|error| fail(format!("file region publication: {error:?}")))?;
         Ok(Self(RetainedFileRegion {
             registration,
-            execution: Arc::new(RwLock::new(())),
+            execution: Arc::new(FileExecution::new()),
             _backing: backing,
         }))
     }
@@ -10580,7 +10691,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
     ) -> &Arc<[crate::guest_run_lane::GuestRunLane; carrick_x86::cpl0_entry::CPL0_MAX_CPUS]> {
         &self.0.actual_run
     }
-    pub fn file_execution(&self) -> &Arc<RwLock<()>> {
+    pub fn file_execution(&self) -> &Arc<FileExecution> {
         &self.0.files.execution
     }
     pub fn file_region_binding(&self) -> carrick_el1_abi::FileRegionBinding {
@@ -12843,9 +12954,9 @@ pub fn run_production_member<C: ProductionMemberCpu>(
     table: &ShootdownTable,
     slot: usize,
     actual_run: Option<&crate::guest_run_lane::GuestRunLane>,
-    execution: &RwLock<()>,
+    execution: &FileExecution,
 ) -> Result<VcpuExit, TrapError> {
-    let _running = execution.try_read().map_err(|error| match error {
+    let _running = execution.gate.try_read().map_err(|error| match error {
         std::sync::TryLockError::WouldBlock => TrapError::ExecutionAdmissionBusy,
         std::sync::TryLockError::Poisoned(_) => TrapError::ExecutionAdmissionPoisoned,
     })?;

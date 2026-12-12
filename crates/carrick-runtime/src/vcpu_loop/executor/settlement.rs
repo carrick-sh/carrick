@@ -66,6 +66,9 @@ impl<B: PersistentTaskBinding> RunnableTask<'_, B> {
 
 #[derive(Debug)]
 pub(crate) enum ExecutorExit {
+    /// Admission stopped before guest entry. The pool lends the scheduler
+    /// slot while retaining the loaded image on its physical CPU.
+    DeferEntry(super::carrier::EntryWait),
     Syscall,
     /// The vCPU stopped while EL1 code was mid-operation (a stage-1 COW
     /// fault EL1 hit, now resolved): not a thread boundary. The task must
@@ -432,6 +435,7 @@ pub(crate) fn executor_boundary_event_code(exit: &ExecutorExit) -> i32 {
         ExecutorExit::InvalidState => 8,
         ExecutorExit::Syscall => 0,
         ExecutorExit::ResumeEl1 => 9,
+        ExecutorExit::DeferEntry(_) => 10,
     }
 }
 
