@@ -3249,6 +3249,19 @@ mod tests {
         assert_eq!(snap.registered_containers, 0);
         assert_eq!(snap.live_containers, 0);
 
+        #[cfg(feature = "fs-memory")]
+        {
+            let mut spec = spec_for("/ok", carrick_spec::VcpuBackendRequest::Soft);
+            spec.mounts.fs_backend = FsBackendKind::Memory;
+            let memory = Runtime::execute_on(&carrier, &spec, test_launch())
+                .expect("memory-backed soft A64 run must succeed");
+            assert_eq!(
+                (memory.exit_code, memory.stdout.as_slice()),
+                (42, b"ok\n".as_slice()),
+                "memory-backed soft A64 root must run as PID 1 (guest exit 91 otherwise)"
+            );
+        }
+
         // 2. Malformed ELF classifies as 126 and releases carrier custody.
         let bad_elf = Runtime::execute_on(
             &carrier,

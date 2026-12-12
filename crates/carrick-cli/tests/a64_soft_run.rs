@@ -1078,6 +1078,93 @@ fn leftover_scratch_entries(home: &Path) -> Vec<PathBuf> {
     leaked
 }
 
+fn run_launch_identity_image(
+    dir: &Path,
+    cmd: &[&str],
+    files: &[(&str, &[u8], u32)],
+) -> std::process::Output {
+    let tag = "a64-launch-identity:latest";
+    let archive = dir.join("launch-identity.tar");
+    std::fs::write(&archive, a64_image_archive(tag, cmd, files)).unwrap();
+    let home = dir.join("home");
+    load_local_a64_image(&home, &archive);
+
+    Command::cargo_bin("carrick")
+        .unwrap()
+        .current_dir(dir)
+        .timeout(Duration::from_secs(60))
+        .env_remove("CARRICK_A64_ELF")
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "a64-launch-identity-test")
+        .args([
+            "run",
+            "--platform",
+            "linux/arm64",
+            "--vcpu",
+            "soft",
+            "--fs",
+            "host",
+            "--pull",
+            "never",
+            tag,
+        ])
+        .output()
+        .expect("carrick run launch identity image")
+}
+
+#[test]
+fn carrick_run_soft_a64_opens_proc_exe_after_unlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("launch-identity");
+    compile_a64_fixture("a64_proc_launch_identity.S", &elf, &["-DUNLINK_EXEC"]);
+    let bytes = std::fs::read(elf).unwrap();
+    let out = run_launch_identity_image(
+        dir.path(),
+        &["/launch-identity"],
+        &[("launch-identity", &bytes, 0o755)],
+    );
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(0), b"\x7fELF".as_slice()),
+        "expected the retained /proc/self/exe after unlink (91: unlink, 92: proc open, 93: read/write); stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn carrick_run_soft_a64_preserves_prepared_shebang_cmdline() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("show-cmdline");
+    compile_a64_fixture("a64_proc_launch_identity.S", &elf, &[]);
+    let bytes = std::fs::read(elf).unwrap();
+    let out = run_launch_identity_image(
+        dir.path(),
+        &["/script", "two words", ""],
+        &[
+            ("show-cmdline", &bytes, 0o755),
+            ("script", b"#!/show-cmdline interpreter-option\n", 0o755),
+        ],
+    );
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(0), b"/script\0two words\0\0".as_slice()),
+        "expected prepared shebang cmdline with original argv; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn soft_run_initializes_fresh_dispatcher_cmdline() {
+    let rootfs = fixture_rootfs("a64_proc_launch_identity.S", "show-cmdline");
+    let out = soft_run(rootfs.path(), "/show-cmdline");
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(0), b"/show-cmdline\0".as_slice()),
+        "expected debug soft-run to install the fresh dispatcher cmdline; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// #3953 (L8a): `carrick run` selects soft A64 on Linux arm64 — both
 /// explicitly (`--vcpu soft`) and automatically (when `/dev/kvm` is absent),
 /// never silently falling back after a hardware error or under `--vcpu hardware`,
