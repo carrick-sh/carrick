@@ -1304,6 +1304,23 @@ fn mounted_static_x86_root_raw_exit_leaves_sibling_running() {
     compare_mounted_assembly_with_native("x86_root_raw_exit_sibling.S", b"S\n");
 }
 
+/// #3958 witnesses 3 and 4: the root's raw `exit(3)` leaves a zombie that
+/// keeps the thread group's pid; the sibling, released by the kernel's
+/// clear-tid store, sees the same `getpid`, writes `W`, then leaves last by
+/// raw `exit(5)`. With no group exit, the run's status is the last thread's
+/// own raw code (native oracle `W\n`, status 5), never the leader's 3.
+#[test]
+fn mounted_static_x86_root_raw_exit_then_worker_raw_exit_reports_the_last_code() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_root_raw_exit_worker_last.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    compare_mounted_binary_with_native(&elf, b"W\n", 5, fixture);
+}
+
 /// With #2142 serving the x86 run root's execve, mounted static self-exec
 /// replaces the image and matches the native Linux oracle (`"E\n"`, exit 7).
 /// Function name retained until `.github/retired-tests.toml` retires the old name.
