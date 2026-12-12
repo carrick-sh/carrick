@@ -420,6 +420,7 @@ jobs:
           if [ -d shard-in/transcripts ]; then
             cp -R shard-in/transcripts results/transcripts
           fi
+          render_status=0
           suites-prep/bin/carrick-xtask language-suites render-table \
             --backend "$BACKEND" \
             --jsonl results/merged.jsonl \
@@ -428,12 +429,15 @@ jobs:
             --carrick-sha256 "$CARRICK_SHA256" \
             --image-pin "$IMAGE_PIN" \
             --total-manifest-rows "$TOTAL_MANIFEST_ROWS" \
-            --out-dir results
-          cat results/row-table.md >> "$GITHUB_STEP_SUMMARY"
+            --out-dir results || render_status=$?
+          if [ -s results/row-table.md ]; then
+            cat results/row-table.md >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [ -s results/failures.md ]; then
             printf '\n' >> "$GITHUB_STEP_SUMMARY"
             cat results/failures.md >> "$GITHUB_STEP_SUMMARY"
           fi
+          exit "$render_status"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
