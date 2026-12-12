@@ -125,7 +125,7 @@ are in the PR evidence comment.
 
 **This contradicts the #3368 model's status rule** ("the leader's own raw
 status, even when a worker leaves last"). `ring_root_lifecycle.rs` needs
-correcting; that is filed as a follow-up.
+correcting; that is filed as #3966.
 
 ```
 Live(on CPU, record current)
@@ -182,7 +182,7 @@ because `release_current` and `run_next` already run on CPL0 for members.
 5. **`crates/carrick-runtime/src/vcpu_loop/executor/cpl0.rs` `service_syscall_trap`.**
    - Split the combined arm. `ForwardAction::RetireThread` becomes `refuse(ForwardAuthorityRefusal::…)`: a new typed, counted invariant refusal, because a ring-owned leader never reaches it.
    - `EndProcess(Exited)` keeps publishing the floor exit.
-6. **Follow-up (separate issue).** The dispatcher's `sys_exit` sole check reads the host-private page on CPL0 (fact 2). After step 5 nothing on CPL0 depends on it. File it as a `follow-up` to give CPL0 one page.
+6. **Follow-up (separate issue).** The dispatcher's `sys_exit` sole check reads the host-private page on CPL0 (fact 2). After step 5 nothing on CPL0 depends on it. Filed as #3967, to give CPL0 one page.
 
 **What this retires:** the x86 half of the `EntrylessToHost` (D7) shape, and
 the publication of a thread's code as a run's status.
@@ -231,5 +231,5 @@ the publication of a thread's code as a run's status.
 ## 7. Open questions
 
 1. **Ownership (escalated).** Is R the right owner for x86 now, with ARM following as a seam? The alternative is H.
-2. **Status rule (answered by the oracle).** Native Linux reports the last thread's raw code: 5 for leader `exit(3)` then worker `exit(5)`, and 3 for the reverse order. The #3368 model (`ring_root_lifecycle.rs`, `CrossWithMemberStatus` / "the leader's own raw status") encodes the opposite, so it needs a follow-up correction before the implementation relies on it.
+2. **Status rule (answered by the oracle).** Native Linux reports the last thread's raw code: 5 for leader `exit(3)` then worker `exit(5)`, and 3 for the reverse order. The #3368 model (`ring_root_lifecycle.rs`, `CrossWithMemberStatus` / "the leader's own raw status") encodes the opposite, so it needs correcting before the implementation relies on it (#3966).
 3. **Page layout.** Can the leader-departure bit live in the existing live word? If not, this is an ABI change.
