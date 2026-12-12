@@ -1438,7 +1438,6 @@ impl ZoneRetirement<'_, '_> {
     /// Bind a ring-owned, entryless leader's named home transition (#3958):
     /// it, not the slot's current state, selects the scheduler release. A
     /// pool member has no such transition and keeps none.
-    #[must_use]
     pub fn for_ring_leader(mut self, home: carrick_sched_core::seat::RingLeaderHome) -> Self {
         if self.identity.entry().is_none() {
             self.leader = Some(home);
