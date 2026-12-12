@@ -1484,13 +1484,13 @@ fn sse2_baseline_forms_fault_without_publishing() {
     cpu.context_mut().cr4 = cr4;
 }
 
+#[expect(
+    deprecated,
+    reason = "`_mm_getcsr` is STMXCSR; its replacement is inline assembly"
+)]
 fn host_mxcsr() -> u32 {
-    let mut csr = 0u32;
-    // SAFETY: STMXCSR stores four bytes to the local.
-    unsafe {
-        std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
-    }
-    csr
+    // SAFETY: SSE is baseline on x86_64; STMXCSR has no other effect.
+    unsafe { std::arch::x86_64::_mm_getcsr() }
 }
 
 /// A VEX instruction runs on the guest's MXCSR and publishes its status
