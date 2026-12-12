@@ -107,6 +107,9 @@ mod walk_probe {
     }
 }
 
+#[path = "root_absent_source.rs"]
+mod absent_source;
+pub use absent_source::{AbsentFileSource, AbsentFileSourceFault, verify_absent_file_source};
 #[path = "root_notification.rs"]
 mod notification;
 use carrick_sched_core::spaces::notification::{
