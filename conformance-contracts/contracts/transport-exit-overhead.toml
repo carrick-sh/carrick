@@ -40,3 +40,4 @@ metric = "host_backend_calls"
 value = 0
 layers = ["vm-free"]
 rationale = "A forwarded mailbox syscall exit and resume must require exactly zero host register or sysreg accesses."
+# #3919 edits only #[cfg(test)] task-only tests in hvf_aarch64_engine.rs; transport exit-overhead semantics and bindings are unchanged.

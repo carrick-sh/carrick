@@ -47,3 +47,4 @@ base = 0
 per_unit = 1
 layers = ["vm-free"]
 rationale = "N one-page admissions visit exactly N subscribed physical pages; unrelated dependencies stay valid. The existing native-code-content contract separately scales unrelated subscriber population."
+# #3919 edits only #[cfg(test)] task-only tests in hvf_aarch64_engine.rs; syscall code-write semantics and bindings are unchanged.

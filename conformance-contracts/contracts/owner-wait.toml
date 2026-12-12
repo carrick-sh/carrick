@@ -226,3 +226,4 @@ holder_audit = "The model's editor releases without guest work. A complete typed
 # The zone-scoped abandoned-ticket counter changes the shared layout hash;
 # existing semantic/signed bindings and budgets above remain required.
 # #3862 changes only terminal lifecycle retirement; owner-wait semantics and existing bindings are unchanged.
+# #3919 edits only #[cfg(test)] task-only tests in hvf_aarch64_engine.rs; owner-wait semantics and bindings are unchanged.
