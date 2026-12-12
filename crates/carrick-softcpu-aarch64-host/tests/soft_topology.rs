@@ -2,10 +2,11 @@
 //! topology it stamped, as a guest sees it (#3592).
 //!
 //! The guest is a static musl root that calls `sched_getaffinity(0, ...)`.
-//! It runs through [`carrick_softcpu_aarch64_host::run_single_process`], the
-//! entry `carrick run` uses on this carrier, over the production EL1 image
-//! and the host block runner, so the mask it prints is the one production
-//! boot published.
+//! It runs through
+//! `carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root`,
+//! the shared executor pool entry `carrick debug soft-run` uses, over the
+//! production EL1 image and the host block runner, so the mask it prints is
+//! the one production boot published.
 //!
 //! This file holds one test on purpose. The guest CPU count is published once
 //! per host process, so the witness needs a process no other soft boot shares,
@@ -64,6 +65,28 @@ fn expected_line(count: usize) -> String {
     format!("sched_getaffinity ret=0 errno=0 cpus={cpus:?} available_parallelism={count}\n")
 }
 
+fn run_production_soft_root(
+    config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+) -> Result<carrick_softcpu_aarch64_host::SoftProcessRun, String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let (run, metrics) =
+            carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(
+                config, None,
+            )?;
+        assert!(
+            metrics.executor_entries > 0,
+            "soft_topology must execute through the shared executor pool"
+        );
+        Ok(run)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = config;
+        Err("run_soft_a64_root requires a Linux arm64 host (HostError::UnsupportedHost)".to_owned())
+    }
+}
+
 /// Boot the carrier in this process and check what the guest saw.
 fn boot_and_check() {
     let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
@@ -73,7 +96,7 @@ fn boot_and_check() {
         carrick_softcpu_aarch64_host::SoftSingleProcessConfig::new(&user_elf, "/affinity-mask");
     config.el1_elf_override = Some(&el1_elf);
 
-    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+    let run = run_production_soft_root(&config)
         .expect("the affinity fixture must run to exit on the soft carrier");
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     println!(

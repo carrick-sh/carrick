@@ -39,3 +39,10 @@ carrick-test-support = { path = "../carrick-test-support" }
 goblin.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+
+# Production soft A64 witnesses on Linux arm64 drive the shared executor pool
+# entry (`carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root`),
+# matching `carrick-vmm-kvm/Cargo.toml`'s Linux-scoped runtime dev-dependency so
+# macOS and x86_64 builds do not pull `platform-linux` feature unification.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
+carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-linux"] }

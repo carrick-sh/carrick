@@ -3450,8 +3450,8 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
 /// any target and must stay absent.
 #[test]
 fn l9a_bhyve_vmm_has_no_dead_aarch64_hvvm_impl() {
-    let vmm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../carrick-vmm-bhyve/src/vmm.rs");
+    let vmm_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../carrick-vmm-bhyve/src/vmm.rs");
     let src = std::fs::read_to_string(&vmm_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", vmm_path.display()));
     assert!(
