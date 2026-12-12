@@ -115,12 +115,17 @@ impl InitialProcessExit {
     /// and an exec killed past its point of no return).
     fn signaled(signal: u8, core_dumped: bool, exits: usize) -> Self {
         Self::OwnedExit {
-            status: carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(
-                signal,
-                core_dumped,
-            ),
+            status: Self::signaled_status(signal, core_dumped),
             exits,
         }
+    }
+
+    /// The wait status [`Self::signaled`] publishes.
+    fn signaled_status(
+        signal: u8,
+        core_dumped: bool,
+    ) -> carrick_personality_linux::lifecycle::LinuxWaitStatus {
+        carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(signal, core_dumped)
     }
 }
 
@@ -1211,17 +1216,19 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                     match killed {
                         None => ExecutorExit::ResumeEl1,
                         Some(killed) => {
+                            let signal = carrick_signal_core::policy::ExecPastNoReturn::SIGNAL;
+                            let status =
+                                InitialProcessExit::signaled_status(signal.number() as u8, true);
                             tracing::error!(
                                 target: "carrick::exec",
                                 cause = %killed.cause,
+                                wait_status = status.raw(),
                                 "x86 root exec failed past its point of no return"
                             );
-                            let signal = carrick_signal_core::policy::ExecPastNoReturn::SIGNAL;
-                            lane.publish_exit(InitialProcessExit::signaled(
-                                signal.number() as u8,
-                                true,
-                                exited,
-                            ))?;
+                            lane.publish_exit(InitialProcessExit::OwnedExit {
+                                status,
+                                exits: exited,
+                            })?;
                             ExecutorExit::Exited
                         }
                     }
