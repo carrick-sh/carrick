@@ -514,23 +514,34 @@ fn soft_run_two_threads_pipe_read_into_untouched_mmap_page() {
     );
 }
 
-/// #3918 N1 production witness: a pipe read parked in EL1 whose resumed
-/// copy meets a non-resident destination (an untouched MAP_PRIVATE file
-/// page) is handed back to the host with an `IPC_HANDBACK_NR` frame, and
-/// the seat's `HostTrap` arm completes it through the shared
-/// `ipc_handback_route` + `drive_ipc_route` path (stdout `HANDBACK\n`, exit
-/// 42, `ipc_handbacks > 0`).
+/// #3918 N1: a pipe read parked in EL1 whose resumed copy targets an
+/// untouched `MAP_PRIVATE` file page, then a read into an untouched
+/// anonymous page, both complete in ring with the right bytes (stdout
+/// `HANDBACK\n`, exit 42, zero forwarded `read`).
+///
+/// A production soft task has a native process service, so EL1 never uses
+/// the host-only `IPC_HANDBACK_NR` ABI (`native_signals` guards every
+/// handback site in `carrick-el1-linux` `ipc.rs`): the seat's `HostTrap`
+/// handback arm stays at zero here. Hosted arm64 run 48916856925 read
+/// `ipc_handbacks == 0`; only a mailbox-only image reaches that arm
+/// (`soft_a64_ipc_handback_route_completes_via_complete_forward_and_preserves_el0_state`).
 #[test]
-fn soft_run_pipe_read_into_non_resident_page_hands_back_to_host_trap() {
+fn soft_run_pipe_read_into_non_resident_pages_completes_in_ring_without_handback() {
     let record = assert_thread_fixture(
         "a64_thread_pipe_handback.c",
         "pipe_handback",
         b"HANDBACK\n",
-        "a soft A64 pipe read into a non-resident page did not complete through the host",
+        "a soft A64 pipe read into non-resident pages did not complete with the written bytes",
     );
-    assert!(
-        ipc_handbacks(&record) > 0,
-        "the pipe read into a non-resident page never reached the IPC_HANDBACK_NR HostTrap arm: {record}"
+    assert_eq!(
+        forwarded_syscall_count(&record, 63),
+        0,
+        "a ring pipe read(63) into a non-resident page was forwarded to the host: {record}"
+    );
+    assert_eq!(
+        ipc_handbacks(&record),
+        0,
+        "a native soft task used the host-only IPC_HANDBACK_NR ABI: {record}"
     );
 }
 

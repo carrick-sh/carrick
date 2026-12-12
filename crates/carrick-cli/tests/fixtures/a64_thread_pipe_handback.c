@@ -1,7 +1,9 @@
 /*
- * #3918 N1 production witness: a pipe read whose destination is not
- * resident when EL1's copy runs, so EL1 hands the owned operation back to
- * the host with an `IPC_HANDBACK_NR` frame on the seat's `HostTrap` arm.
+ * #3918 N1: pipe reads whose destinations are not resident when EL1's copy
+ * runs: one parked in EL1 and resumed into an untouched MAP_PRIVATE file
+ * page, one into an untouched anonymous page. A task with a native process
+ * service completes both in ring; EL1 hands an operation back to the host
+ * (`IPC_HANDBACK_NR`) only for a task without one.
  * Zero timing sleeps; on one vCPU seat exactly one thread is runnable.
  *
  * Protocol:
