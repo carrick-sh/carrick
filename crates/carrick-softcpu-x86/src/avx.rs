@@ -972,13 +972,13 @@ mod tests {
         assert_eq!(switches(&legacy), (4, 0));
     }
 
+    #[expect(
+        deprecated,
+        reason = "`_mm_getcsr` is STMXCSR; its replacement is inline assembly"
+    )]
     fn host_mxcsr() -> u32 {
-        let mut csr = 0u32;
-        // SAFETY: STMXCSR stores four bytes to the local.
-        unsafe {
-            std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
-        }
-        csr
+        // SAFETY: SSE is baseline on x86_64; STMXCSR has no other effect.
+        unsafe { std::arch::x86_64::_mm_getcsr() }
     }
 
     /// The VEX leaf hands the host its own MXCSR back before it returns to
