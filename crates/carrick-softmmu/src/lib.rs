@@ -45,6 +45,7 @@ pub mod domains;
 pub mod physical_tlb;
 pub mod placement;
 pub mod retirement;
+pub mod slow_path;
 pub mod tlb;
 pub mod walker;
 

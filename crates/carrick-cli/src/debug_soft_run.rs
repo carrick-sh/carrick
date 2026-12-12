@@ -93,7 +93,7 @@ struct SoftCpuWork {
     code_flushes: u64,
     tlb_invalidations: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    memory_exit_breakdown: Vec<(u8, String, u64)>,
+    memory_exit_breakdown: Vec<(&'static str, String, u64)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     top_memory_exits: Vec<String>,
 }
@@ -114,11 +114,18 @@ impl SoftCpuWork {
             code_flushes,
             tlb_invalidations,
         } = work;
+        use carrick_softcpu_aarch64::slow_path::SlowPathClass;
         let memory_exit_breakdown = census
             .map(|c| {
-                c.by_cause()
+                c.by_class()
                     .into_iter()
-                    .map(|(el, cause, count)| (el, cause.name().to_owned(), count))
+                    .map(|(privilege, cause, count)| {
+                        (
+                            privilege.name(),
+                            SlowPathClass::name(cause).to_owned(),
+                            count,
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -128,11 +135,11 @@ impl SoftCpuWork {
                     .into_iter()
                     .map(|site| {
                         format!(
-                            "el{} pc={:#x} word={:#010x} {} x{}",
-                            site.el,
+                            "{} pc={:#x} word={:#010x} {} x{}",
+                            site.privilege.name(),
                             site.pc,
-                            site.word,
-                            site.cause.name(),
+                            site.encoding,
+                            SlowPathClass::name(site.class),
                             site.count
                         )
                     })
