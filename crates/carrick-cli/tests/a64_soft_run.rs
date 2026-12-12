@@ -1816,7 +1816,9 @@ fn carrick_run_soft_a64_forwards_host_sigterm_and_cleans_up() {
 }
 /// Host-side identity of one lower file: mode, uid, gid, mtime and its
 /// sorted xattr names. The shared image-layer cache must never change.
-fn lower_file_identity(path: &Path) -> (u32, u32, u32, i64, i64, Vec<String>) {
+type LowerFileIdentity = (u32, u32, u32, i64, i64, Vec<String>);
+
+fn lower_file_identity(path: &Path) -> LowerFileIdentity {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::symlink_metadata(path).unwrap();
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
