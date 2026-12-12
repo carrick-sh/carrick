@@ -4397,23 +4397,44 @@ mod tests {
         )
     }
 
+    /// One fd metadata call of [`fd_metadata_on_a_lower_descriptor_copies_up`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum FdMeta {
+        Fchmod,
+        Fchown,
+        Futimens,
+        Fsetxattr,
+    }
+
     /// #3963: `fchmod`, `fchown`, `futimens` and `fsetxattr` through an
     /// `O_RDONLY` descriptor of an immutable-lower file, served by the
-    /// production native venue for the given ISA's entry decoder, each answer
-    /// 0 and land as Docker's overlay2 copy-up does: `fstat(fd)` and
-    /// `stat(path)` report the new mode, owner and mtime with `st_ino`
-    /// unchanged and `fgetxattr` reads the value back. The lower file's host
-    /// mode, owner, mtime, xattr names and contents stay exactly as they were.
+    /// production native venue for the given ISA's entry decoder. Each call
+    /// runs alone on its own still-lower file, so each fd site's lower branch
+    /// is exercised by itself. Each answers 0 and lands as Docker's overlay2
+    /// copy-up does: `fstat(fd)` and `stat(path)` report the change with
+    /// `st_ino` unchanged and the other attributes kept, and `getxattr`
+    /// reads a set value back. Every lower file's host mode, owner, mtime,
+    /// xattr names and bytes stay exactly as they were.
     fn fd_metadata_on_a_lower_descriptor_copies_up(x86: bool) {
-        const SRC: &[u8] = b"/usr/lib/libc.so.6";
+        const OPS: [FdMeta; 4] = [
+            FdMeta::Fchmod,
+            FdMeta::Fchown,
+            FdMeta::Futimens,
+            FdMeta::Fsetxattr,
+        ];
+        const BYTES: &[u8] = b"\x7fELF-lower-bytes";
         // Distinct high-bit values a truncated or sign-extended word would
         // not reproduce.
         const UID: u32 = 0x8001_2345;
         const GID: u32 = 0x4003_6789;
         const MTIME: (i64, i64) = (1_100_000_000, 700_000_001);
         let lower = rootfs();
-        let lower_file = lower.path().join("usr/lib/libc.so.6");
-        let lower_before = lower_host_identity(&lower_file);
+        let mut lower_before = Vec::new();
+        for op in OPS {
+            let file = lower.path().join(format!("usr/lib/{op:?}"));
+            std::fs::write(&file, BYTES).unwrap();
+            lower_before.push((file.clone(), lower_host_identity(&file)));
+        }
         let fixture = mutation_child_over(Upper::Host, lower);
         let authority = authority_of(&fixture.dispatcher).in_cwd("/");
         let decode = |stat: &[u8]| {
@@ -4428,7 +4449,7 @@ mod tests {
                 st.st_mtime_nsec,
             )
         };
-        let stat_path = || {
+        let stat_path = |path: &[u8]| {
             let (rc, bytes) = fixture.result(
                 Some(&authority),
                 record(
@@ -4436,7 +4457,7 @@ mod tests {
                     HostFileOp::Newfstatat,
                     FDCWD,
                     [0; 4],
-                    SRC,
+                    path,
                     carrick_personality_linux::native_host_file::LINUX_STAT_BYTES,
                 ),
             );
@@ -4465,79 +4486,88 @@ mod tests {
                 fixture.child_call(&authority, arm, args, inputs)
             }
         };
-        let lower_ino = stat_path().0;
-        let fd = fixture.venue_open(&authority, SRC, carrick_abi::LINUX_O_RDONLY, 0);
-        assert!(fd >= 0, "x86={x86}: open: {fd}");
-        let fdu = fd as u64;
-
-        assert_eq!(
-            call(52, 91, [fdu, 0o600, 0, 0, 0, 0], &[]),
-            0,
-            "x86={x86}: fchmod"
-        );
-        assert_eq!(
-            call(55, 93, [fdu, u64::from(UID), u64::from(GID), 0, 0, 0], &[]),
-            0,
-            "x86={x86}: fchown"
-        );
         let mut times = Vec::new();
         for word in [1_000_000_000i64, 500_000_000, MTIME.0, MTIME.1] {
             times.extend_from_slice(&word.to_le_bytes());
         }
-        assert_eq!(
-            call(88, 280, [fdu, 0, 0, 0, 0, 0], &[(2, &times)]),
-            0,
-            "x86={x86}: futimens"
-        );
-        assert_eq!(
-            call(
-                7,
-                190,
-                [fdu, 0, 0, 2, 0, 0],
-                &[(1, b"user.fdmeta\0"), (2, b"v1")]
-            ),
-            0,
-            "x86={x86}: fsetxattr"
-        );
-
-        let expected = (lower_ino, 0o100_600, UID, GID, MTIME.0, MTIME.1 as u64);
-        assert_eq!(
-            fstat(fd),
-            expected,
-            "x86={x86}: fstat(fd) after the fd calls"
-        );
-        assert_eq!(
-            stat_path(),
-            expected,
-            "x86={x86}: stat(path) after the fd calls"
-        );
-        let (rc, value) = fixture.result(
-            Some(&authority),
-            record(
-                fixture.table,
-                HostFileOp::GetXattr,
-                FDCWD,
-                [0; 4],
-                b"/usr/lib/libc.so.6\0user.fdmeta\0",
-                16,
-            ),
-        );
-        assert_eq!(
-            (rc, value.as_slice()),
-            (2, &b"v1"[..]),
-            "x86={x86}: getxattr"
-        );
-        assert_eq!(
-            fixture.venue_contents(&authority, SRC),
-            b"\x7fELF-libc-bytes",
-            "x86={x86}: the copied-up contents"
-        );
-        assert_eq!(
-            lower_host_identity(&lower_file),
-            lower_before,
-            "x86={x86}: the immutable lower's mode, owner, mtime or xattrs changed"
-        );
-        assert_eq!(std::fs::read(&lower_file).unwrap(), b"\x7fELF-libc-bytes");
+        for op in OPS {
+            let path = format!("/usr/lib/{op:?}");
+            let path = path.as_bytes();
+            let before = stat_path(path);
+            let fd = fixture.venue_open(&authority, path, carrick_abi::LINUX_O_RDONLY, 0);
+            assert!(fd >= 0, "x86={x86} {op:?}: open: {fd}");
+            let fdu = fd as u64;
+            let (rc, expected) = match op {
+                FdMeta::Fchmod => (
+                    call(52, 91, [fdu, 0o600, 0, 0, 0, 0], &[]),
+                    (before.0, 0o100_600, before.2, before.3, before.4, before.5),
+                ),
+                FdMeta::Fchown => (
+                    call(55, 93, [fdu, u64::from(UID), u64::from(GID), 0, 0, 0], &[]),
+                    (before.0, before.1, UID, GID, before.4, before.5),
+                ),
+                FdMeta::Futimens => (
+                    call(88, 280, [fdu, 0, 0, 0, 0, 0], &[(2, &times)]),
+                    (
+                        before.0,
+                        before.1,
+                        before.2,
+                        before.3,
+                        MTIME.0,
+                        MTIME.1 as u64,
+                    ),
+                ),
+                FdMeta::Fsetxattr => (
+                    call(
+                        7,
+                        190,
+                        [fdu, 0, 0, 2, 0, 0],
+                        &[(1, b"user.fdmeta\0"), (2, b"v1")],
+                    ),
+                    before,
+                ),
+            };
+            assert_eq!(rc, 0, "x86={x86}: {op:?}");
+            assert_eq!(
+                stat_path(path),
+                expected,
+                "x86={x86}: stat(path) after {op:?}"
+            );
+            assert_eq!(fstat(fd), expected, "x86={x86}: fstat(fd) after {op:?}");
+            if op == FdMeta::Fsetxattr {
+                let mut query = path.to_vec();
+                query.extend_from_slice(b"\0user.fdmeta\0");
+                let (rc, value) = fixture.result(
+                    Some(&authority),
+                    record(
+                        fixture.table,
+                        HostFileOp::GetXattr,
+                        FDCWD,
+                        [0; 4],
+                        &query,
+                        16,
+                    ),
+                );
+                assert_eq!(
+                    (rc, value.as_slice()),
+                    (2, &b"v1"[..]),
+                    "x86={x86}: getxattr"
+                );
+            }
+            assert_eq!(
+                fixture.venue_contents(&authority, path),
+                BYTES,
+                "x86={x86}: the copied-up contents after {op:?}"
+            );
+        }
+        for (file, before) in lower_before {
+            assert_eq!(
+                lower_host_identity(&file),
+                before,
+                "x86={x86}: the immutable lower {file:?} changed mode, owner, mtime or xattrs"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), BYTES);
+        }
     }
 
     #[test]

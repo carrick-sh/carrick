@@ -417,11 +417,11 @@ impl<'a> FsView<'a> {
                 ) => (Some(metadata.path.to_string_lossy().into_owned()), None),
                 _ => (None, None),
             };
-        if let Some(path) = &path {
-            if self.mutation_path_needs_task(context, &path) {
+        if let Some(path) = path.as_deref() {
+            if self.mutation_path_needs_task(context, path) {
                 return DispatchOutcome::errno(carrick_abi::LINUX_ENOSYS);
             }
-            let mount = self.fs.vfs_mounts.resolve(&path);
+            let mount = self.fs.vfs_mounts.resolve(path);
             let owner = match (&mount, &host_file) {
                 (Some(m), _) => m.vfs.lookup(&m.full_path).ok().map(|md| {
                     (
@@ -430,7 +430,7 @@ impl<'a> FsView<'a> {
                     )
                 }),
                 (None, Some(host_fd)) => Some(self.fs.rootfs_vfs.fget_owner(host_fd.raw())),
-                (None, None) => self.fs.rootfs_vfs.overlay.get_owner(&path),
+                (None, None) => self.fs.rootfs_vfs.overlay.get_owner(path),
             };
             if let Some(errno) = self.chown_permission_errno(owner, uid, gid) {
                 return DispatchOutcome::errno(errno);
@@ -440,15 +440,15 @@ impl<'a> FsView<'a> {
                     return DispatchOutcome::errno(errno);
                 }
             } else if let Err(carrick_vfs::fs_backend::BackendError::Host(errno)) =
-                self.fs.rootfs_vfs.set_owner(&path, uid, gid)
+                self.fs.rootfs_vfs.set_owner(path, uid, gid)
             {
                 // The host refused the owner write (#3748): its errno, never
                 // a success with the owner lost.
                 return DispatchOutcome::errno(errno);
             }
-            self.clear_setid_on_chown(&path);
+            self.clear_setid_on_chown(path);
             if let Some(context) = context {
-                self.dnotify_attrib(context, &path);
+                self.dnotify_attrib(context, path);
             }
         }
         if let Some(host_fd) = host_file {
@@ -498,8 +498,8 @@ impl<'a> FsView<'a> {
             return;
         };
         let lower_raw = host_fd.raw();
-        *host_fd = host_fd.retarget_to_upper(upper);
         self.invalidate_dentry_host_fd(lower_raw);
+        *host_fd = host_fd.retarget_to_upper(upper);
     }
 
     /// `chmod` of an open description: the `fchmod` body, shared by the

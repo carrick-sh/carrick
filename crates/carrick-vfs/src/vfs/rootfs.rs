@@ -4968,87 +4968,117 @@ mod tests {
         );
     }
 
-    /// #3963: a metadata change on a lower-only file copies it up first; the
-    /// immutable lower's mode, owner, times and xattrs stay as they were.
+    /// #3963: each metadata setter, alone on its own lower-only file, copies
+    /// it up first and applies there; the immutable lower's mode, owner,
+    /// times and xattrs stay as they were.
     #[test]
     fn metadata_setters_copy_a_lower_file_up_and_keep_the_lower() {
         use std::os::unix::fs::MetadataExt as _;
+        const FILES: [&str; 5] = ["mode", "owner", "times", "xattr", "rmxattr"];
         let lower = tempfile::tempdir().unwrap();
         let upper = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(lower.path().join("etc")).unwrap();
-        let passwd = lower.path().join("etc/passwd");
-        std::fs::write(&passwd, b"root\n").unwrap();
-        let lower_before = std::fs::metadata(&passwd).unwrap();
-        // A second lower file carrying a guest xattr, for remove_xattr.
-        let group = lower.path().join("etc/group");
-        std::fs::write(&group, b"root:x:0:\n").unwrap();
-        let group_c = std::ffi::CString::new(group.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: NUL-terminated path and name, and a 4-byte value.
-        let set = unsafe {
-            carrick_portable::setxattr(
-                group_c.as_ptr(),
-                c"user.keep".as_ptr(),
-                b"kept".as_ptr().cast(),
-                4,
-                0,
-            )
-        };
-        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        let mut before = Vec::new();
+        for name in FILES {
+            let file = lower.path().join("etc").join(name);
+            std::fs::write(&file, b"lower\n").unwrap();
+            if name == "rmxattr" {
+                let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: NUL-terminated path and name, and a 4-byte value.
+                let set = unsafe {
+                    carrick_portable::setxattr(
+                        c.as_ptr(),
+                        c"user.keep".as_ptr(),
+                        b"kept".as_ptr().cast(),
+                        4,
+                        0,
+                    )
+                };
+                assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+            }
+            let meta = std::fs::metadata(&file).unwrap();
+            before.push((
+                file.clone(),
+                (meta.mode(), meta.mtime(), meta.mtime_nsec()),
+                xattr_names(&file),
+            ));
+        }
         let mut vfs =
             RootFsVfs::with_rootfs(RootFs::from_immutable_host_dir(lower.path()).unwrap());
         vfs.set_overlay(Box::new(HostFsBackend::from_path(upper.path()).unwrap()));
-        let (_fd, lower_st, _, source) = vfs.dentry_fast_open("/etc/passwd", false).unwrap();
+        let (_fd, lower_st, _, source) = vfs.dentry_fast_open("/etc/mode", false).unwrap();
         assert_eq!(source, carrick_guest_mem::PrivateFileSource::ImmutableLower);
+        let upper_stat = |path: &str| {
+            let (_fd, st, _, source) = vfs.dentry_fast_open(path, false).unwrap();
+            assert_eq!(
+                source,
+                carrick_guest_mem::PrivateFileSource::Mutable,
+                "{path} was not copied up"
+            );
+            st
+        };
 
-        vfs.set_mode("/etc/passwd", 0o600).unwrap();
-        vfs.set_owner(
-            "/etc/passwd",
-            Some(carrick_abi::NsUid::new(1)),
-            Some(carrick_abi::NsGid::new(2)),
-        )
-        .unwrap();
-        vfs.set_times("/etc/passwd", None, Some((1_100_000_000, 7)), false)
-            .unwrap();
-        vfs.set_xattr("/etc/passwd", "user.fdmeta", b"v1", 0, true)
-            .unwrap();
-
-        let (_fd, st, _, source) = vfs.dentry_fast_open("/etc/passwd", false).unwrap();
-        assert_eq!(source, carrick_guest_mem::PrivateFileSource::Mutable);
+        let path_before = vfs.dentry_stat("/etc/mode", true).unwrap();
+        assert_eq!(path_before.ino, lower_st.ino);
+        vfs.set_mode("/etc/mode", 0o600).unwrap();
+        assert_eq!(
+            vfs.dentry_stat("/etc/mode", true).unwrap().ino,
+            lower_st.ino,
+            "a path stat after the copy-up must keep the lower st_ino"
+        );
+        let st = upper_stat("/etc/mode");
         assert_eq!(st.ino, lower_st.ino);
         assert_eq!(st.mode & 0o7777, 0o600);
+
+        vfs.set_owner(
+            "/etc/owner",
+            Some(carrick_abi::NsUid::new(0x8001_2345)),
+            Some(carrick_abi::NsGid::new(0x4003_6789)),
+        )
+        .unwrap();
+        let st = upper_stat("/etc/owner");
         assert_eq!(
             (st.uid, st.gid),
-            (carrick_abi::NsUid::new(1), carrick_abi::NsGid::new(2))
+            (
+                carrick_abi::NsUid::new(0x8001_2345),
+                carrick_abi::NsGid::new(0x4003_6789)
+            )
         );
-        assert_eq!(st.mtime, (1_100_000_000, 7));
+
+        vfs.set_times("/etc/times", None, Some((1_100_000_000, 7)), false)
+            .unwrap();
+        assert_eq!(upper_stat("/etc/times").mtime, (1_100_000_000, 7));
+
+        vfs.set_xattr("/etc/xattr", "user.fdmeta", b"v1", 0, true)
+            .unwrap();
+        upper_stat("/etc/xattr");
         assert_eq!(
-            vfs.get_xattr("/etc/passwd", "user.fdmeta", true).unwrap(),
+            vfs.get_xattr("/etc/xattr", "user.fdmeta", true).unwrap(),
             b"v1"
-        );
-        let lower_after = std::fs::metadata(&passwd).unwrap();
-        assert_eq!(lower_after.mode(), lower_before.mode());
-        assert_eq!(
-            (lower_after.mtime(), lower_after.mtime_nsec()),
-            (lower_before.mtime(), lower_before.mtime_nsec())
-        );
-        assert_eq!(
-            xattr_names(&passwd),
-            Vec::<String>::new(),
-            "the immutable lower gained an xattr"
         );
 
         // remove_xattr's dentry-cache fallback opens whatever the path
         // resolves to: without the copy-up that is the lower file itself.
-        let _ = vfs.remove_xattr("/etc/group", "user.keep", true);
+        let _ = vfs.remove_xattr("/etc/rmxattr", "user.keep", true);
         assert_eq!(
-            vfs.get_xattr("/etc/group", "user.keep", true),
+            vfs.get_xattr("/etc/rmxattr", "user.keep", true),
             Err(carrick_abi::LINUX_ENODATA)
         );
-        assert_eq!(
-            xattr_names(&group),
-            vec!["user.keep".to_owned()],
-            "remove_xattr reached the immutable lower"
-        );
+
+        for (file, (mode, mtime, mtime_nsec), xattrs) in before {
+            let meta = std::fs::metadata(&file).unwrap();
+            assert_eq!(
+                (meta.mode(), meta.mtime(), meta.mtime_nsec()),
+                (mode, mtime, mtime_nsec),
+                "{file:?}: the immutable lower's mode or mtime changed"
+            );
+            assert_eq!(
+                xattr_names(&file),
+                xattrs,
+                "{file:?}: the lower's xattrs changed"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"lower\n");
+        }
     }
 
     fn xattr_names(path: &std::path::Path) -> Vec<String> {
