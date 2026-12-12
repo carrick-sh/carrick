@@ -2003,12 +2003,12 @@ fn soft_run_l2a_last_member_publishes_nonzero_group_status() {
 #[test]
 #[ignore = "red until #3988 (L2a)"]
 fn soft_run_l2a_idle_root_exit_publishes_settlement() {
-    // setitimer(2) delivers SIGALRM (14) for ITIMER_REAL.
-    let record = assert_l2a_terminal("idle_root", b"I", L2aTerminal::Signaled(14));
+    // The futex-parked root leaves exit_group(61) to the live member.
+    let record = assert_l2a_terminal("idle_root", b"", L2aTerminal::Exited(61));
     assert_eq!(
-        record["idle_root_exit_receipts"].as_u64(),
-        Some(1),
-        "idle root exit must publish exactly one settlement receipt: {record}"
+        record["terminal_owner"].as_str(),
+        Some("idle_root_exit"),
+        "idle root exit must publish its settlement receipt: {record}"
     );
 }
 
