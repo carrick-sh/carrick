@@ -143,6 +143,26 @@ impl TableWordAdmission {
         }
         Ok(base + (pa & 4095))
     }
+
+    /// The mapped address of the table page at `page` when one admitting
+    /// span holds all of its words, so every word of it is admitted exactly
+    /// as [`Self::word_address`] admits it (#3894). `None` for a page any
+    /// word of which is refused, or that is admitted only word by word.
+    pub(crate) fn page_address(&self, page: u64) -> Option<u64> {
+        if page & 4095 != 0 {
+            return None;
+        }
+        let end = page.checked_add(4096)?;
+        let span = self.admitting_span(page)?;
+        if span.start > page || end > span.end {
+            return None;
+        }
+        let base =
+            carrick_el1_abi::x86_cpl0_table_alias(carrick_guest_arch::FrameGpa::new(page))?.raw();
+        let admitted = AdmittedPage::new(page, base)?;
+        self.admitted.store(admitted.0, Ordering::Relaxed);
+        Some(base)
+    }
 }
 
 #[cfg(test)]

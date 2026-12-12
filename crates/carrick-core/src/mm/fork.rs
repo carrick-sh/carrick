@@ -9,7 +9,67 @@ use carrick_core_abi::{
 };
 use carrick_guest_arch::{FrameGpa, UserVa};
 use carrick_mmu_core::aarch64::descriptor_txn::{JournalEntry, LiveDescriptorWords};
+use carrick_mmu_core::descriptor_refusal::DescriptorRefusal;
+use carrick_mmu_core::live_descriptor_words::{TABLE_PAGE, TABLE_WORDS, TablePagePa};
 use carrick_mmu_core::owner_mmu::{Aarch64Mmu, OwnerForkMmu};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Table words resolved a page at a time (#3894). A fork loads, verifies and
+/// stores every word of every table; the backend's
+/// [`LiveDescriptorWords::resident_table_page`] admits a whole page once, and
+/// its words are then touched inline. A backend that answers `None` (or a
+/// word it does not hold) takes its own per-word `load`/`store_unlinked`.
+struct TablePageCursor<'w, W: LiveDescriptorWords + ?Sized> {
+    words: &'w W,
+    /// The page last resolved, or `u64::MAX` before the first.
+    page: u64,
+    resident: Option<&'w [AtomicU64; TABLE_WORDS]>,
+}
+
+impl<'w, W: LiveDescriptorWords + ?Sized> TablePageCursor<'w, W> {
+    fn new(words: &'w W) -> Self {
+        Self {
+            words,
+            page: u64::MAX,
+            resident: None,
+        }
+    }
+
+    /// The resident word at the aligned `pa`, resolving its page on a change.
+    #[inline]
+    fn word(&mut self, pa: u64) -> Option<&'w AtomicU64> {
+        if pa & 7 != 0 {
+            return None;
+        }
+        let page = pa & !(TABLE_PAGE - 1);
+        if page != self.page {
+            self.page = page;
+            self.resident =
+                TablePagePa::new(page).and_then(|page| self.words.resident_table_page(page));
+        }
+        self.resident
+            .map(|words| &words[((pa & (TABLE_PAGE - 1)) >> 3) as usize])
+    }
+
+    #[inline]
+    fn load(&mut self, pa: u64) -> Result<u64, DescriptorRefusal> {
+        match self.word(pa) {
+            Some(word) => Ok(word.load(Ordering::Acquire)),
+            None => self.words.load(pa),
+        }
+    }
+
+    #[inline]
+    fn store_unlinked(&mut self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+        match self.word(pa) {
+            Some(word) => word
+                .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
+                .map(|_| ())
+                .map_err(|_| DescriptorRefusal::Contended),
+            None => self.words.store_unlinked(pa, value),
+        }
+    }
+}
 
 const SHIFTS: [u32; 4] = [39, 30, 21, 12];
 
@@ -374,8 +434,9 @@ impl<B: OwnerForkMmu> PreparedOwnerFork<B> {
         {
             return Err(ForkError::Stale);
         }
+        let mut cursor = TablePageCursor::new(words);
         for (pa, before) in &self.scratch.reads {
-            if words.load(*pa).map_err(|_| ForkError::Core)? != *before {
+            if cursor.load(*pa).map_err(|_| ForkError::Core)? != *before {
                 return Err(ForkError::ParentChanged);
             }
         }
@@ -392,7 +453,7 @@ impl<B: OwnerForkMmu> PreparedOwnerFork<B> {
             .iter()
             .enumerate()
         {
-            words
+            cursor
                 .store_unlinked(self.request.child_tables.base + index as u64 * 8, *word)
                 .map_err(|_| ForkError::Core)?;
         }
@@ -400,7 +461,7 @@ impl<B: OwnerForkMmu> PreparedOwnerFork<B> {
             .iter()
             .enumerate()
         {
-            words
+            cursor
                 .store_unlinked(self.request.parent_tables.base + index as u64 * 8, *word)
                 .map_err(|_| ForkError::Core)?;
         }
@@ -806,15 +867,23 @@ pub fn census_table<
 ) -> Result<(), ForkError> {
     count.child = count.child.checked_add(512).ok_or(ForkError::NoMemory)?;
     count.live = count.live.checked_add(512).ok_or(ForkError::NoMemory)?;
+    let mut cursor = TablePageCursor::new(words);
     for index in 0..512 {
         if level == 0 && B::is_shared_root_entry(index as usize) {
+            continue;
+        }
+        let descriptor = cursor
+            .load(table + index * 8)
+            .map_err(|_| ForkError::Core)?;
+        // An empty word counts nothing (as `census_entry` answers for it).
+        if descriptor == 0 {
             continue;
         }
         census_entry::<B, P, W>(
             policy_provider,
             words,
             mappings,
-            words.load(table + index * 8).map_err(|_| ForkError::Core)?,
+            descriptor,
             level,
             base + (index << SHIFTS[level]),
             count,
@@ -907,9 +976,10 @@ pub fn copy_table<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
     scratch: &mut ForkScratch,
     cursor: ForkTableCursor,
 ) -> Result<(), ForkError> {
+    let mut words_cursor = TablePageCursor::new(words);
     for index in 0..512 {
         let address = cursor.table + index as u64 * 8;
-        let descriptor = words.load(address).map_err(|_| ForkError::Core)?;
+        let descriptor = words_cursor.load(address).map_err(|_| ForkError::Core)?;
         if scratch.reads.len() == scratch.reads.capacity() {
             return Err(ForkError::Outgrown);
         }
@@ -919,15 +989,20 @@ pub fn copy_table<B: OwnerForkMmu, P: MappingInheritancePolicy, W: LiveDescripto
             continue;
         }
         let va = cursor.base + ((index as u64) << SHIFTS[cursor.level]);
-        let (parent, child) = copy_entry::<B, P, W>(
-            policy_provider,
-            words,
-            request,
-            scratch,
-            descriptor,
-            cursor.level,
-            va,
-        )?;
+        // An empty word stays empty in both (as `copy_entry` answers for it).
+        let (parent, child) = if descriptor == 0 {
+            (0, 0)
+        } else {
+            copy_entry::<B, P, W>(
+                policy_provider,
+                words,
+                request,
+                scratch,
+                descriptor,
+                cursor.level,
+                va,
+            )?
+        };
         scratch.child[cursor.child_offset + index] = child;
         if parent != descriptor {
             if scratch.edits.len() == scratch.edits.capacity() {
