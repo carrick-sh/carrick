@@ -800,10 +800,15 @@ fn mounted_static_x86_two_live_mms_have_private_anonymous_leaves() {
         assert!(owner["generation"].as_u64().is_some_and(|n| n > 0));
     }
     assert_eq!(witness["cross_mm_private_aliases"], 0);
-    assert!(
-        witness["peer_active_private_grants"]
-            .as_u64()
-            .is_some_and(|n| n > 0)
+    // Each MM takes one grant for its whole range, and the fixture touches
+    // each range while the other task spins in user mode, so both grants
+    // overlap a peer in the guest (#3982). Touching both at once let each
+    // grant fall inside the peer's own fault crossing: one read 0 even
+    // unloaded, and under load both could.
+    assert_eq!(
+        witness["peer_active_private_grants"], 2,
+        "both private grants overlap a peer running guest code; report: {}",
+        String::from_utf8_lossy(&observed.stdout)
     );
 }
 
