@@ -1294,12 +1294,12 @@ fn mounted_static_x86_raise_uses_set_tid_address_returned_tid() {
     compare_mounted_assembly_with_native("x86_clear_tid_raise.S", b"S\n");
 }
 
-/// #3951 (#3948 L1) witness 1: the root's raw `exit(5)` beside a live
-/// sibling retires only the root thread. The kernel's clear-tid store gates
-/// the sibling's `S\n` and `exit_group(7)`. The native oracle observes both
-/// the output and the sibling's group status.
+/// #3951 (#3948 L1) witness 1, served by #3958: the root's raw `exit(5)`
+/// beside a live sibling retires only the root thread, in ring, as a zombie
+/// that keeps the group's identity. The kernel's clear-tid store gates the
+/// sibling's `S\n` and `exit_group(7)`. The native oracle observes both the
+/// output and the sibling's group status.
 #[test]
-#[ignore = "#3958: CPL0 cannot retire only the root's ring thread beside a live sibling"]
 fn mounted_static_x86_root_raw_exit_leaves_sibling_running() {
     compare_mounted_assembly_with_native("x86_root_raw_exit_sibling.S", b"S\n");
 }
