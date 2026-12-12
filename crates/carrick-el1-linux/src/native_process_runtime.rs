@@ -6638,12 +6638,28 @@ fn fork_caller_identity<C: ProcessContext>(
             identity: record.identity(),
         });
     }
-    let current = source.zone.slot(source.slot).current()?;
-    let caller = source.zone.record(current);
-    if !matches!(caller.claim(), carrick_sched_core::Claim::OnCpu { slot, .. } if slot == source.slot)
-    {
-        return None;
-    }
+    // The caller runs on this slot: switched in and holding its `OnCpu`
+    // claim, or, with nothing switched in, the slot's loaded home record.
+    let lane = source.zone.slot(source.slot);
+    let caller = match lane.current() {
+        Some(current) => {
+            let caller = source.zone.record(current);
+            if !matches!(caller.claim(), carrick_sched_core::Claim::OnCpu { slot, .. } if slot == source.slot)
+            {
+                return None;
+            }
+            caller
+        }
+        None => {
+            let caller = source.zone.record(lane.host_record()?);
+            if caller.claim() != carrick_sched_core::Claim::Free
+                || caller.home() != Some(source.slot)
+            {
+                return None;
+            }
+            caller
+        }
+    };
     let identity = caller.identity();
     Some(ForkCaller {
         task: identity.tid,
