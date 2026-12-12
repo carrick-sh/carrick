@@ -1050,11 +1050,11 @@ fn load_local_a64_image(home: &Path, archive: &Path) {
 }
 
 /// Any per-run tree or trash payload left inside `<CARRICK_HOME>/scratch`.
-/// `HostFsBackend` creates persistent scratch-root housekeeping entries
-/// (`.carrick.sweep.lock`, `.carrick.lock`, empty `.carrick-trash`, empty
-/// `.carrick-layer-cache`), which stay across runs; every per-run scratch
-/// directory and every entry inside `.carrick-trash` / `.carrick-layer-cache`
-/// must be reclaimed before `carrick run` exits.
+/// `HostFsBackend` keeps persistent scratch-root housekeeping entries
+/// (`.carrick.sweep.lock`, `.carrick.lock`, content-addressed
+/// `.carrick-layer-cache`, and an empty `.carrick-trash` directory); every
+/// per-run scratch directory and every entry inside `.carrick-trash` must be
+/// reclaimed before `carrick run` exits.
 fn leftover_scratch_entries(home: &Path) -> Vec<PathBuf> {
     let scratch = home.join("scratch");
     let Ok(entries) = std::fs::read_dir(&scratch) else {
@@ -1064,8 +1064,8 @@ fn leftover_scratch_entries(home: &Path) -> Vec<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         match path.file_name().and_then(|n| n.to_str()) {
-            Some(".carrick.lock" | ".carrick.sweep.lock") => {}
-            Some(".carrick-trash" | ".carrick-layer-cache") => {
+            Some(".carrick.lock" | ".carrick.sweep.lock" | ".carrick-layer-cache") => {}
+            Some(".carrick-trash") => {
                 if let Ok(children) = std::fs::read_dir(&path) {
                     for child in children.flatten() {
                         leaked.push(child.path());
