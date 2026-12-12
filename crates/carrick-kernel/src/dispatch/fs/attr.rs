@@ -77,26 +77,34 @@ impl<'a> FsView<'a> {
             OpenDescription::HostFile {
                 host_fd, metadata, ..
             } => {
-                let to_ts = |t: Option<(i64, i64)>| match t {
-                    Some((sec, nsec)) => libc::timespec {
-                        tv_sec: sec as libc::time_t,
-                        tv_nsec: nsec as libc::c_long,
-                    },
-                    None => libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: libc::UTIME_OMIT,
-                    },
+                let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) =
+                    host_fd.layer_fd()
+                else {
+                    // A descriptor of the immutable cached lower (#3963):
+                    // copy its path up and set the times there, never on the
+                    // shared image-layer cache file this fd names.
+                    let path = metadata.path.to_string_lossy().into_owned();
+                    drop(open);
+                    return match self.fs.rootfs_vfs.set_times(&path, atime, mtime, false) {
+                        Ok(()) | Err(carrick_vfs::fs_backend::BackendError::Unsupported) => {
+                            self.retarget_lower_description(description, &path);
+                            self.fs.rootfs_vfs.notify_inode_changed(&path, None);
+                            DispatchOutcome::Returned { value: 0 }
+                        }
+                        Err(
+                            carrick_vfs::fs_backend::BackendError::Host(errno)
+                            | carrick_vfs::fs_backend::BackendError::Namespace(errno),
+                        ) => DispatchOutcome::errno(errno),
+                        Err(_) => DispatchOutcome::errno(LINUX_EROFS),
+                    };
                 };
-                let times = [to_ts(atime), to_ts(mtime)];
-                let rc = unsafe { libc::futimens(host_fd.raw(), times.as_ptr()) };
-                if rc < 0 {
+                if let Err(errno) = self.fs.rootfs_vfs.fset_times(writable, atime, mtime) {
                     // Best-effort: don't abort the caller on a failed
                     // timestamp set (see the path-branch rationale).
-                    let e = std::io::Error::last_os_error();
                     crate::probes::fs_op(
                         "set_fd_times:futimens_err_besteffort",
-                        &format!("fd={} {e}", fd.0),
-                        e.raw_os_error().unwrap_or(0),
+                        &format!("fd={} errno={errno}", fd.0),
+                        errno,
                     );
                 } else {
                     let p = metadata.path.to_string_lossy();
@@ -443,10 +451,62 @@ impl<'a> FsView<'a> {
                 self.dnotify_attrib(context, &path);
             }
         }
-        if let Some(raw_fd) = raw_host_fd {
-            self.fs.rootfs_vfs.fset_owner(raw_fd, uid, gid);
+        if raw_host_fd.is_some() {
+            let lower_path = match crate::kernel::FileDescription::inspect(description).as_deref() {
+                Some(OpenDescription::HostFile {
+                    host_fd, metadata, ..
+                }) => match host_fd.layer_fd() {
+                    carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) => {
+                        self.fs.rootfs_vfs.fset_owner(writable, uid, gid);
+                        None
+                    }
+                    // The path's owner write above copied it up (#3963);
+                    // the lower descriptor itself is never written.
+                    carrick_vfs::vfs::rootfs::DescriptionHostFd::ImmutableLower(_) => {
+                        Some(metadata.path.to_string_lossy().into_owned())
+                    }
+                },
+                _ => None,
+            };
+            if let Some(path) = lower_path {
+                self.retarget_lower_description(description, &path);
+            }
         }
         DispatchOutcome::Returned { value: 0 }
+    }
+
+    /// Move a description that still holds an immutable-lower host
+    /// descriptor onto the writable upper once a metadata change has copied
+    /// `path` up (#3963), so `fstat(fd)` and later fd metadata calls see the
+    /// copied-up file (Linux overlayfs keeps one inode across copy-up). A
+    /// description whose path no longer resolves to an upper file (unlinked,
+    /// renamed away, or never copied) keeps its lower descriptor, which no
+    /// metadata setter accepts.
+    pub(in crate::dispatch) fn retarget_lower_description(
+        &self,
+        description: &Arc<crate::kernel::FileDescription>,
+        path: &str,
+    ) {
+        let Some(mut open) = crate::kernel::FileDescription::write_for_io(description) else {
+            return;
+        };
+        let OpenDescription::HostFile { host_fd, .. } = &mut *open else {
+            return;
+        };
+        if !matches!(
+            host_fd.layer_fd(),
+            carrick_vfs::vfs::rootfs::DescriptionHostFd::ImmutableLower(_)
+        ) {
+            return;
+        }
+        let Ok((upper, _, _, carrick_guest_mem::PrivateFileSource::Mutable)) =
+            self.fs.rootfs_vfs.dentry_fast_open(path, false)
+        else {
+            return;
+        };
+        let lower_raw = host_fd.raw();
+        *host_fd = host_fd.retarget_to_upper(upper);
+        self.invalidate_dentry_host_fd(lower_raw);
     }
 
     /// `chmod` of an open description: the `fchmod` body, shared by the
@@ -497,6 +557,7 @@ impl<'a> FsView<'a> {
         // an fchmod(dirfd)+fstat(dirfd) reported the stale open-time mode
         // (LTP fchmod04/05). metadata.mode holds the permission bits; the
         // type comes from `kind`.
+        let mut retarget_lower = false;
         if let Some(mut open) = crate::kernel::FileDescription::write_for_io(description) {
             match &mut *open {
                 OpenDescription::Directory { metadata, .. } => {
@@ -510,10 +571,22 @@ impl<'a> FsView<'a> {
                     host_fd, metadata, ..
                 } => {
                     metadata.mode = mode;
-                    self.fs.rootfs_vfs.fset_mode(host_fd.raw(), mode);
+                    match host_fd.layer_fd() {
+                        carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) => {
+                            self.fs.rootfs_vfs.fset_mode(writable, mode);
+                        }
+                        // The path's set_mode above copied it up (#3963);
+                        // the lower descriptor itself is never written.
+                        carrick_vfs::vfs::rootfs::DescriptionHostFd::ImmutableLower(_) => {
+                            retarget_lower = true;
+                        }
+                    }
                 }
                 _ => {}
             }
+        }
+        if retarget_lower {
+            self.retarget_lower_description(description, &path);
         }
         // IN_ATTRIB: chmod is a metadata change.
         self.notify_attrib(context, target_tid, &path);

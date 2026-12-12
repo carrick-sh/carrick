@@ -1916,6 +1916,45 @@ impl HostFdRef {
         self.owner.private_file_source
     }
 
+    /// This descriptor classified by the layer it was opened on (#3963): an
+    /// immutable-lower descriptor is the shared image-layer cache file and
+    /// the fd metadata setters refuse it by type.
+    pub(crate) fn layer_fd(&self) -> carrick_vfs::vfs::rootfs::DescriptionHostFd<'_> {
+        carrick_vfs::vfs::rootfs::DescriptionHostFd::classify(
+            std::os::fd::AsFd::as_fd(&self.owner.fd),
+            self.owner.private_file_source,
+        )
+    }
+
+    /// The writable-layer descriptor that replaces this immutable-lower one
+    /// once its path has been copied up (#3963): `upper` adopts this
+    /// descriptor's host file position, so the description's next read
+    /// continues where the lower left off.
+    pub(crate) fn retarget_to_upper(&self, upper: OwnedFd) -> Self {
+        use std::os::fd::IntoRawFd as _;
+        // SAFETY: both are live host descriptors owned by this call's
+        // receiver and argument.
+        let offset = unsafe { libc::lseek(self.raw(), 0, libc::SEEK_CUR) };
+        if offset > 0 {
+            // SAFETY: as above.
+            unsafe {
+                libc::lseek(
+                    std::os::fd::AsRawFd::as_raw_fd(&upper),
+                    offset,
+                    libc::SEEK_SET,
+                )
+            };
+        }
+        let (next, _) = Self::adopt_with_identity(
+            upper.into_raw_fd(),
+            carrick_guest_mem::PrivateFileSource::Mutable,
+        );
+        if offset != 0 {
+            next.record_sequential_io();
+        }
+        next
+    }
+
     pub(crate) fn inode_identity(&self) -> Option<carrick_vfs::vfs::InodeIdentity> {
         if let Some(identity) = self.owner.inode_identity.get() {
             return Some(*identity);
