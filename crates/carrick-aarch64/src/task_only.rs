@@ -1109,4 +1109,888 @@ mod tests {
                 .contains("does not match CPU TTBR pair")
         );
     }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum CarrierEvent {
+        BackendRuntimeTask,
+        RegisterForeignMm,
+        BackendActivate,
+        UnregisterForeignMm,
+        PublishPendingForkFrameReceipts {
+            backend_activated: bool,
+            registration_parked: bool,
+        },
+        TakeRegistration(u64),
+        ParkedRegistrationMut,
+        SwapLiveTask {
+            executor_mm: u64,
+            parked_mm: u64,
+        },
+        PublishTaskLiveVcpu(u64),
+        ClearTaskLiveVcpu(u64),
+        LiveTaskAuthoritiesMatch(u64),
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct RecordingRegistration(u64);
+
+    struct RecordingParkedAccessKey;
+
+    struct RecordingPreparedTask {
+        backend: RecordingBackend,
+    }
+
+    struct RecordingBackend {
+        log: Arc<parking_lot::Mutex<Vec<CarrierEvent>>>,
+        mm_access: u64,
+        fail_activate: bool,
+        foreign_mm_registered: bool,
+        activated: Arc<std::sync::atomic::AtomicBool>,
+        registration: Option<RecordingRegistration>,
+    }
+
+    struct RecordingParkedTask {
+        log: Arc<parking_lot::Mutex<Vec<CarrierEvent>>>,
+        mm_access: u64,
+        page_tables: Stage1Authority,
+        protections: UserMemoryAuthority,
+        backend_activated: Arc<std::sync::atomic::AtomicBool>,
+        published_receipts: usize,
+        registration: Option<RecordingRegistration>,
+    }
+
+    #[derive(Clone)]
+    struct RecordingKick;
+
+    impl carrick_hal::VcpuKick for RecordingKick {
+        fn kick(&self) {}
+    }
+
+    struct RecordingVcpu;
+
+    impl crate::vmm::Aarch64Vcpu for RecordingVcpu {
+        fn get_reg(&self, _: carrick_hal::Reg) -> Result<u64, TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn set_reg(&mut self, _: carrick_hal::Reg, _: u64) -> Result<(), TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn get_sys_reg(&self, _: carrick_hal::SysReg) -> Result<u64, TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn set_sys_reg(&mut self, _: carrick_hal::SysReg, _: u64) -> Result<(), TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn get_vreg(&self, _: u32) -> Result<u128, TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn set_vreg(&mut self, _: u32, _: u128) -> Result<(), TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn get_fpcr(&self) -> Result<u64, TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn set_fpcr(&mut self, _: u64) -> Result<(), TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn get_fpsr(&self) -> Result<u64, TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn set_fpsr(&mut self, _: u64) -> Result<(), TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn get_esr_el1(&self) -> Result<u64, TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn get_far_el1(&self) -> Result<u64, TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn snapshot(&self) -> Result<Aarch64VcpuSnapshot, TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn restore(&mut self, _: &Aarch64VcpuSnapshot) -> Result<(), TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn run(&mut self) -> Result<crate::vmm::Aarch64Exit, TrapError> {
+            panic!("unused recording vCPU method")
+        }
+        fn kick(&self) -> Result<(), TrapError> {
+            panic!("unused recording vCPU method")
+        }
+    }
+
+    struct RecordingTaskOnlyCarrier {
+        log: Arc<parking_lot::Mutex<Vec<CarrierEvent>>>,
+        mm_access: u64,
+        page_tables: Stage1Authority,
+        protections: UserMemoryAuthority,
+        bound_stage1: Option<Stage1Authority>,
+    }
+
+    impl carrick_hal::GuestVmBackend for RecordingTaskOnlyCarrier {
+        fn host_ptr(&self, _: u64, _: usize) -> Option<*mut u8> {
+            None
+        }
+        fn write_gpa(&self, _: u64, _: &[u8]) -> Result<(), TrapError> {
+            panic!("unused recording backend method")
+        }
+        fn fork_ram_strategy(&self) -> crate::vmm::ForkRamStrategy {
+            panic!("unused recording backend method")
+        }
+    }
+
+    #[allow(unused_variables)]
+    impl Aarch64Vmm for RecordingTaskOnlyCarrier {
+        type Vcpu = RecordingVcpu;
+        type AnonymousDiscard = ();
+        type KickHandle = RecordingKick;
+        type SiblingBuilder = ();
+        type ProcessBuilder = ();
+
+        fn bind_stage1_page_tables(&mut self, authority: Stage1Authority) {
+            self.bound_stage1 = Some(authority);
+        }
+        fn carrier_maintenance_root(
+            &self,
+        ) -> Result<carrick_mem::memory::CarrierMaintenanceRoot, TrapError> {
+            Ok(carrick_mem::memory::CarrierMaintenanceRoot::new(
+                carrick_guest_mem::Gpa::new(carrick_el1_abi::EL1_CARRIER_MAINT_ROOT_BASE),
+            ))
+        }
+        fn publish_user_executable(
+            &self,
+            _: u64,
+            _: u64,
+        ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+            panic!("unused recording backend method")
+        }
+        fn map_stage2(
+            &mut self,
+            _: u64,
+            _: *mut u8,
+            _: u64,
+            _: carrick_hal::MemPerms,
+        ) -> Result<(), TrapError> {
+            panic!("unused recording backend method")
+        }
+        fn read_gpa(&self, _: u64, _: usize) -> Result<Vec<u8>, TrapError> {
+            panic!("unused recording backend method")
+        }
+        fn protections(&self) -> Option<carrick_guest_mem::LegacyProtectionRead<'_>> {
+            panic!("unused recording backend method")
+        }
+        fn translated_read(
+            &self,
+            _: u64,
+            _: u64,
+            _: usize,
+        ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
+            panic!("unused recording backend method")
+        }
+        fn translated_write(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: &[u8],
+        ) -> Result<(), carrick_guest_mem::MemoryError> {
+            panic!("unused recording backend method")
+        }
+        fn set_no_access(&mut self, _: u64, _: usize, _: bool) {
+            panic!("unused recording backend method")
+        }
+        fn zero_backing(&mut self, _: u64, _: usize) -> Result<(), carrick_guest_mem::MemoryError> {
+            panic!("unused recording backend method")
+        }
+        fn add_alias(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: &[u8],
+            _: carrick_hal::HostAliasBacking,
+        ) -> Result<(u64, bool), TrapError> {
+            panic!("unused recording backend method")
+        }
+        fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
+            panic!("unused recording backend method")
+        }
+        fn execve_rebuild(
+            &mut self,
+            _: &mut Self::Vcpu,
+            _: &carrick_mem::memory::AddressSpace,
+        ) -> Result<(), TrapError> {
+            panic!("unused recording backend method")
+        }
+        fn kick_handle(&self) -> Self::KickHandle {
+            RecordingKick
+        }
+        fn build_sibling_builder(
+            &self,
+            _: &Self::Vcpu,
+            _: carrick_hal::GuestEntryRegs,
+        ) -> Result<Self::SiblingBuilder, TrapError> {
+            panic!("unused recording backend method")
+        }
+        fn materialize_sibling(_: Self::SiblingBuilder) -> Result<(Self, Self::Vcpu), TrapError> {
+            panic!("unused recording backend method")
+        }
+        fn set_guest_sp(&self, _: &Self::Vcpu, _: u64) -> Result<(), TrapError> {
+            panic!("unused recording backend method")
+        }
+        fn fresh_fork_kicker(&self) -> Arc<dyn carrick_hal::VcpuRegistry> {
+            panic!("unused recording backend method")
+        }
+        fn prepare_owner_frame_grant(
+            &self,
+            _: crate::user_transfer::TransferTarget,
+            _: carrick_el1_abi::PortalGrantWindow,
+        ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+            panic!("unused recording backend method")
+        }
+    }
+
+    // SAFETY: every recording associated type is plain owned data or Arc<Mutex<_>>
+    // with no executor, vCPU, mailbox binding, or host-thread affinity.
+    unsafe impl Aarch64TaskOnlyCarrier for RecordingTaskOnlyCarrier {
+        type CarrierTaskStateDirectory = ();
+        type ChildKernelBinding = ();
+        type ThreadServices = ();
+        type PreparedCarrierTask = RecordingPreparedTask;
+        type TaskOnlyBackend = RecordingBackend;
+        type ParkedTask = RecordingParkedTask;
+        type TaskRegistration = RecordingRegistration;
+        type MmAccessAuthority = u64;
+        type CarrierCustody = Arc<parking_lot::Mutex<Vec<CarrierEvent>>>;
+        type ParkedAccessKey = RecordingParkedAccessKey;
+
+        fn sibling_builder_services(
+            _seal: TaskOnlySeal<Self>,
+            _builder: &Self::SiblingBuilder,
+        ) -> Self::ThreadServices {
+        }
+        fn process_builder_services(
+            _seal: TaskOnlySeal<Self>,
+            _builder: &Self::ProcessBuilder,
+        ) -> Self::ThreadServices {
+        }
+        fn stage_process_builder_with_reservation(
+            _seal: TaskOnlySeal<Self>,
+            _builder: &mut Self::ProcessBuilder,
+            _reserve: impl FnMut(
+                usize,
+                usize,
+                carrick_hal::FrameEventCapacity,
+            )
+                -> Result<carrick_hal::FrameInventoryReservation, TrapError>,
+        ) -> Result<(), TrapError> {
+            panic!("unused recording carrier method")
+        }
+        fn loaded_sibling_builder(
+            &self,
+            _seal: TaskOnlySeal<Self>,
+        ) -> Result<Self::SiblingBuilder, TrapError> {
+            panic!("unused recording carrier method")
+        }
+        fn parked_sibling_builder(
+            _seal: TaskOnlySeal<Self>,
+            _services: &Self::ThreadServices,
+            _parked: &Self::ParkedTask,
+        ) -> Self::SiblingBuilder {
+            panic!("unused recording carrier method")
+        }
+        fn clear_sibling_builder_cow(
+            _seal: TaskOnlySeal<Self>,
+            _builder: &mut Self::SiblingBuilder,
+        ) {
+            panic!("unused recording carrier method")
+        }
+
+        fn prepare_sibling_task(
+            _seal: TaskOnlySeal<Self>,
+            _identity: CarrierTaskIdentity,
+            _builder: Self::SiblingBuilder,
+        ) -> Result<Self::PreparedCarrierTask, TrapError> {
+            panic!("unused recording carrier method")
+        }
+        fn prepare_shared_process_task(
+            _seal: TaskOnlySeal<Self>,
+            _identity: CarrierTaskIdentity,
+            _shared_kernel_mm: u64,
+            _builder: Self::SiblingBuilder,
+        ) -> Result<Self::PreparedCarrierTask, TrapError> {
+            panic!("unused recording carrier method")
+        }
+        fn prepare_process_task(
+            _seal: TaskOnlySeal<Self>,
+            _identity: CarrierTaskIdentity,
+            _builder: Self::ProcessBuilder,
+        ) -> Result<Self::PreparedCarrierTask, TrapError> {
+            panic!("unused recording carrier method")
+        }
+        fn commit_task(
+            _seal: TaskOnlySeal<Self>,
+            prepared: Self::PreparedCarrierTask,
+            _directory: Arc<Self::CarrierTaskStateDirectory>,
+        ) -> Result<Self::TaskOnlyBackend, TrapError> {
+            Ok(prepared.backend)
+        }
+        fn abort_task(
+            _seal: TaskOnlySeal<Self>,
+            _prepared: Self::PreparedCarrierTask,
+        ) -> Result<(), TrapError> {
+            Ok(())
+        }
+
+        fn backend_custody(
+            _seal: TaskOnlySeal<Self>,
+            backend: &Self::TaskOnlyBackend,
+        ) -> Result<Self::CarrierCustody, TrapError> {
+            Ok(Arc::clone(&backend.log))
+        }
+        fn custody_frame_cow_owner_inventory(
+            _seal: TaskOnlySeal<Self>,
+            _custody: &Self::CarrierCustody,
+        ) -> Arc<dyn carrick_hal::FrameCowOwnerInventory> {
+            panic!("unused recording carrier method")
+        }
+        fn backend_runtime_task(
+            _seal: TaskOnlySeal<Self>,
+            backend: &Self::TaskOnlyBackend,
+            page_tables: Stage1Authority,
+            protections: UserMemoryAuthority,
+        ) -> Result<Self::ParkedTask, TrapError> {
+            backend.log.lock().push(CarrierEvent::BackendRuntimeTask);
+            Ok(RecordingParkedTask {
+                log: Arc::clone(&backend.log),
+                mm_access: backend.mm_access,
+                page_tables,
+                protections,
+                backend_activated: Arc::clone(&backend.activated),
+                published_receipts: 0,
+                registration: None,
+            })
+        }
+        fn backend_register_foreign_mm(
+            _seal: TaskOnlySeal<Self>,
+            backend: &mut Self::TaskOnlyBackend,
+            _task: &Self::ParkedTask,
+        ) -> Result<(), TrapError> {
+            backend.foreign_mm_registered = true;
+            backend.log.lock().push(CarrierEvent::RegisterForeignMm);
+            Ok(())
+        }
+        fn backend_unregister_foreign_mm(
+            _seal: TaskOnlySeal<Self>,
+            backend: &mut Self::TaskOnlyBackend,
+        ) {
+            backend.foreign_mm_registered = false;
+            backend.log.lock().push(CarrierEvent::UnregisterForeignMm);
+        }
+        fn backend_activate(
+            _seal: TaskOnlySeal<Self>,
+            backend: &Self::TaskOnlyBackend,
+        ) -> Result<(), TrapError> {
+            backend.log.lock().push(CarrierEvent::BackendActivate);
+            if backend.fail_activate {
+                return Err(TrapError::Hypervisor(
+                    "injected inventory activation failure".to_owned(),
+                ));
+            }
+            backend
+                .activated
+                .store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+        fn backend_take_registration(
+            _seal: TaskOnlySeal<Self>,
+            backend: &mut Self::TaskOnlyBackend,
+        ) -> Option<Self::TaskRegistration> {
+            let reg = backend.registration.take();
+            if let Some(RecordingRegistration(id)) = reg {
+                backend.log.lock().push(CarrierEvent::TakeRegistration(id));
+            }
+            reg
+        }
+        fn backend_bind_child_kernel(
+            _seal: TaskOnlySeal<Self>,
+            _backend: &mut Self::TaskOnlyBackend,
+            _binding: Self::ChildKernelBinding,
+        ) -> Result<(), TrapError> {
+            Ok(())
+        }
+        fn backend_apply_inventory(
+            _seal: TaskOnlySeal<Self>,
+            _backend: &Self::TaskOnlyBackend,
+            _apply: impl FnOnce(
+                carrick_hal::FrameInventoryCommit<()>,
+            )
+                -> Result<carrick_hal::FrameInventoryApplyReceipt, TrapError>,
+        ) -> Result<(), TrapError> {
+            panic!("unused recording carrier method")
+        }
+        fn backend_shares_another_process_inventory(
+            _seal: TaskOnlySeal<Self>,
+            _backend: &Self::TaskOnlyBackend,
+        ) -> bool {
+            false
+        }
+        fn backend_prepare_inventory_retirement(
+            _seal: TaskOnlySeal<Self>,
+            _backend: &Self::TaskOnlyBackend,
+            _commit: carrick_hal::FrameInventoryCommit<()>,
+        ) -> Result<(), TrapError> {
+            panic!("unused recording carrier method")
+        }
+        fn backend_apply_inventory_retirement(
+            _seal: TaskOnlySeal<Self>,
+            _backend: &Self::TaskOnlyBackend,
+            _apply: impl FnOnce(
+                carrick_hal::FrameInventoryCommit<()>,
+            )
+                -> Result<carrick_hal::FrameInventoryRetirementReceipt, TrapError>,
+        ) -> Result<(), TrapError> {
+            panic!("unused recording carrier method")
+        }
+
+        fn parked_mm_access(
+            _seal: TaskOnlySeal<Self>,
+            parked: &Self::ParkedTask,
+        ) -> Self::MmAccessAuthority {
+            parked.mm_access
+        }
+        fn parked_authorities_match(
+            _seal: TaskOnlySeal<Self>,
+            parked: &Self::ParkedTask,
+            mm_access: &Self::MmAccessAuthority,
+            page_tables: &Stage1Authority,
+            protections: &UserMemoryAuthority,
+        ) -> bool {
+            parked.mm_access == *mm_access
+                && parked.page_tables.shares_exact_authority(page_tables)
+                && parked.protections.same_authority(protections)
+        }
+        fn parked_publish_pending_fork_frame_receipts(
+            _seal: TaskOnlySeal<Self>,
+            parked: &mut Self::ParkedTask,
+        ) {
+            parked.published_receipts += 1;
+            parked
+                .log
+                .lock()
+                .push(CarrierEvent::PublishPendingForkFrameReceipts {
+                    backend_activated: parked
+                        .backend_activated
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    registration_parked: parked.registration.is_some(),
+                });
+        }
+        fn parked_registration(
+            _seal: TaskOnlySeal<Self>,
+            parked: &Self::ParkedTask,
+        ) -> Option<&Self::TaskRegistration> {
+            parked.registration.as_ref()
+        }
+        fn parked_registration_mut(
+            _seal: TaskOnlySeal<Self>,
+            parked: &mut Self::ParkedTask,
+        ) -> &mut Option<Self::TaskRegistration> {
+            parked.log.lock().push(CarrierEvent::ParkedRegistrationMut);
+            &mut parked.registration
+        }
+
+        fn registration_shares_another_process_inventory(
+            _seal: TaskOnlySeal<Self>,
+            _registration: &Self::TaskRegistration,
+        ) -> bool {
+            false
+        }
+        fn registration_prepare_inventory_retirement(
+            _seal: TaskOnlySeal<Self>,
+            _registration: &Self::TaskRegistration,
+            _commit: carrick_hal::FrameInventoryCommit<()>,
+        ) -> Result<(), TrapError> {
+            panic!("unused recording carrier method")
+        }
+        fn registration_apply_inventory_retirement(
+            _seal: TaskOnlySeal<Self>,
+            _registration: &Self::TaskRegistration,
+            _apply: impl FnOnce(
+                carrick_hal::FrameInventoryCommit<()>,
+            )
+                -> Result<carrick_hal::FrameInventoryRetirementReceipt, TrapError>,
+        ) -> Result<(), TrapError> {
+            panic!("unused recording carrier method")
+        }
+        fn registration_cleanup(
+            _seal: TaskOnlySeal<Self>,
+            registration: Self::TaskRegistration,
+        ) -> Result<(), TrapError> {
+            RECORDED_CLEANUPS.with(|slot| slot.borrow_mut().push(registration.0));
+            Ok(())
+        }
+
+        fn swap_live_task(&mut self, _seal: TaskOnlySeal<Self>, parked: &mut Self::ParkedTask) {
+            self.log.lock().push(CarrierEvent::SwapLiveTask {
+                executor_mm: self.mm_access,
+                parked_mm: parked.mm_access,
+            });
+            std::mem::swap(&mut self.mm_access, &mut parked.mm_access);
+            std::mem::swap(&mut self.page_tables, &mut parked.page_tables);
+            std::mem::swap(&mut self.protections, &mut parked.protections);
+        }
+        fn publish_task_live_vcpu(&self, _seal: TaskOnlySeal<Self>) {
+            self.log
+                .lock()
+                .push(CarrierEvent::PublishTaskLiveVcpu(self.mm_access));
+        }
+        fn clear_task_live_vcpu(&self, _seal: TaskOnlySeal<Self>) {
+            self.log
+                .lock()
+                .push(CarrierEvent::ClearTaskLiveVcpu(self.mm_access));
+        }
+        fn live_task_mm_access(&self, _seal: TaskOnlySeal<Self>) -> Self::MmAccessAuthority {
+            self.mm_access
+        }
+        fn live_task_authorities_match(
+            &self,
+            _seal: TaskOnlySeal<Self>,
+            mm_access: &Self::MmAccessAuthority,
+            page_tables: &Stage1Authority,
+            protections: &UserMemoryAuthority,
+        ) -> bool {
+            self.log
+                .lock()
+                .push(CarrierEvent::LiveTaskAuthoritiesMatch(self.mm_access));
+            self.mm_access == *mm_access
+                && self.page_tables.shares_exact_authority(page_tables)
+                && self.protections.same_authority(protections)
+        }
+
+        fn current_thread_executor_allocations(
+            _seal: TaskOnlySeal<Self>,
+        ) -> ExecutorAllocationCounts {
+            ExecutorAllocationCounts {
+                vcpu_creates: 0,
+                mailbox_claims: 0,
+            }
+        }
+    }
+
+    thread_local! {
+        static RECORDED_CLEANUPS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn take_recorded_cleanups() -> Vec<u64> {
+        RECORDED_CLEANUPS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+    }
+
+    fn zero_snapshot() -> Aarch64VcpuSnapshot {
+        Aarch64VcpuSnapshot {
+            gprs: [0; 31],
+            pc: 0,
+            pstate: 0,
+            sp_el0: 0,
+            sp_el1: 0,
+            elr_el1: 0,
+            spsr_el1: 0,
+            ttbr0: 0,
+            ttbr1: 0,
+            tcr: 0,
+            sctlr: 0,
+            mair: 0,
+            vbar: 0,
+            cpacr: 0,
+            cntkctl_el1: 0,
+            tpidr_el0: 0,
+            tpidrro_el0: 0,
+            tpidr_el1: 0,
+            contextidr_el1: 0,
+            actlr_el1: 0,
+            vregs: [0; 32],
+            fpsr: 0,
+            fpcr: 0,
+        }
+    }
+
+    fn committed_recording_state(
+        projection: Aarch64TaskRuntimeProjection,
+        mm_access: u64,
+        registration_id: u64,
+        fail_activate: bool,
+    ) -> (
+        Aarch64TaskOnlyEngineState<RecordingTaskOnlyCarrier>,
+        Arc<parking_lot::Mutex<Vec<CarrierEvent>>>,
+    ) {
+        let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let prepared = Aarch64PreparedTaskOnlyEngineState::<RecordingTaskOnlyCarrier> {
+            thread_services: (),
+            carrier: RecordingPreparedTask {
+                backend: RecordingBackend {
+                    log: Arc::clone(&log),
+                    mm_access,
+                    fail_activate,
+                    foreign_mm_registered: false,
+                    activated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    registration: Some(RecordingRegistration(registration_id)),
+                },
+            },
+            snapshot: zero_snapshot(),
+            page_tables: projection.page_tables,
+            protections: projection.protections,
+            process_asid: projection.process_asid,
+            _not_send: std::marker::PhantomData,
+        };
+        let state = prepared
+            .commit(Arc::new(()))
+            .expect("commit recording task-only state");
+        (state, log)
+    }
+
+    #[test]
+    fn task_only_child_activation_publishes_receipts_after_inventory_activation() {
+        const CHILD_MM: u64 = 0x8000_0000_0000_0042;
+        const REG_ID: u64 = 0xdead_beef_0000_0007;
+        const ROOT: u64 = 0x9a_0000_0000;
+
+        take_recorded_cleanups();
+
+        // Success path: backend activation precedes fork-frame receipt
+        // publication (exactly once), which precedes registration park.
+        let (mut state, log) =
+            committed_recording_state(runtime_projection(ROOT, 2), CHILD_MM, REG_ID, false);
+        state
+            .activate_child()
+            .expect("activate_child must succeed on a fresh committed task");
+
+        let events = log.lock().clone();
+        assert_eq!(
+            events,
+            vec![
+                CarrierEvent::BackendRuntimeTask,
+                CarrierEvent::RegisterForeignMm,
+                CarrierEvent::BackendActivate,
+                CarrierEvent::PublishPendingForkFrameReceipts {
+                    backend_activated: true,
+                    registration_parked: false,
+                },
+                CarrierEvent::TakeRegistration(REG_ID),
+                CarrierEvent::ParkedRegistrationMut,
+            ],
+            "activate_child must activate inventory before publishing receipts and publish before parking registration"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    CarrierEvent::PublishPendingForkFrameReceipts { .. }
+                ))
+                .count(),
+            1,
+            "activation must publish pending fork-frame receipts exactly once"
+        );
+        state.with_parked_task(RecordingParkedAccessKey, |parked| {
+            let parked = parked
+                .as_ref()
+                .expect("activate_child must park the activated task");
+            assert_eq!(parked.mm_access, CHILD_MM);
+            assert_eq!(parked.published_receipts, 1);
+            assert_eq!(parked.registration, Some(RecordingRegistration(REG_ID)));
+        });
+
+        // Double activation must be refused without touching carrier state.
+        log.lock().clear();
+        let err = state
+            .activate_child()
+            .expect_err("second activate_child must be refused");
+        assert!(
+            err.to_string().contains("activated twice"),
+            "unexpected double-activation error: {err}"
+        );
+        assert!(
+            log.lock().is_empty(),
+            "refused double activation must invoke no carrier hooks"
+        );
+        state.with_parked_task(RecordingParkedAccessKey, |parked| {
+            let parked = parked.as_ref().expect("parked task stays intact");
+            assert_eq!(parked.published_receipts, 1);
+            assert_eq!(parked.registration, Some(RecordingRegistration(REG_ID)));
+        });
+
+        // Retirement cleans up the parked registration once.
+        state.retire().expect("retire activated task");
+        assert_eq!(take_recorded_cleanups(), vec![REG_ID]);
+
+        // Failure path: when inventory activation fails, foreign MM is
+        // unregistered and neither receipt publication nor registration park runs.
+        const FAILED_REG_ID: u64 = 0xdead_beef_0000_0009;
+        let (mut failed_state, failed_log) = committed_recording_state(
+            runtime_projection(ROOT, 3),
+            CHILD_MM + 1,
+            FAILED_REG_ID,
+            true,
+        );
+        let err = failed_state
+            .activate_child()
+            .expect_err("failed backend_activate must propagate error");
+        assert!(
+            err.to_string()
+                .contains("injected inventory activation failure"),
+            "unexpected activation failure error: {err}"
+        );
+        assert_eq!(
+            *failed_log.lock(),
+            vec![
+                CarrierEvent::BackendRuntimeTask,
+                CarrierEvent::RegisterForeignMm,
+                CarrierEvent::BackendActivate,
+                CarrierEvent::UnregisterForeignMm,
+            ],
+            "failed activation must roll back foreign MM without publishing receipts or parking registration"
+        );
+        failed_state.with_parked_task(RecordingParkedAccessKey, |parked| {
+            assert!(parked.is_none(), "failed activation must not park a task");
+        });
+        assert!(!failed_state.backend.foreign_mm_registered);
+        assert_eq!(
+            failed_state.backend.registration,
+            Some(RecordingRegistration(FAILED_REG_ID))
+        );
+        failed_state.retire().expect("retire unactivated task");
+        assert_eq!(take_recorded_cleanups(), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn task_only_attach_and_detach_transfer_the_live_runtime_projection() {
+        const IDLE_MM: u64 = 0x8000_0000_0000_0001;
+        const CHILD_MM: u64 = 0x8000_0000_0000_0055;
+        const REG_ID: u64 = 0xdead_beef_0000_0013;
+        const ROOT: u64 = 0x9a_0000_0000;
+        const ASID: u16 = 0x1234;
+        const MM_GEN: u64 = 0xfeed_0001;
+        const ASID_GEN: u64 = 0xfeed_0002;
+
+        take_recorded_cleanups();
+
+        let projection = runtime_projection(ROOT, ASID);
+        let expected_page_tables = projection.page_tables.clone();
+        let expected_protections = projection.protections.clone();
+        let (mut state, log) = committed_recording_state(projection, CHILD_MM, REG_ID, false);
+        state
+            .activate_child()
+            .expect("activate child before attach");
+        log.lock().clear();
+
+        let exact_ttbr = (u64::from(ASID) << 48) | ROOT;
+        state
+            .preflight_runtime_projection(&cpu_state(exact_ttbr))
+            .expect("preflight accepts matching parked projection");
+        assert!(!state.runtime_projection.is_loaded());
+
+        let idle_projection = runtime_projection(carrick_mem::memory::LINUX_PAGE_TABLES_BASE, 1);
+        let executor = RecordingTaskOnlyCarrier {
+            log: Arc::clone(&log),
+            mm_access: IDLE_MM,
+            page_tables: idle_projection.page_tables,
+            protections: idle_projection.protections,
+            bound_stage1: None,
+        };
+
+        let engine: Aarch64EngineCore<RecordingTaskOnlyCarrier> = attach_task_only_engine(
+            &state,
+            executor,
+            RecordingVcpu,
+            MM_GEN,
+            ASID_GEN,
+            &cpu_state(exact_ttbr),
+        );
+
+        assert!(
+            state.runtime_projection.is_loaded(),
+            "attach must move the runtime projection out of the parked slot"
+        );
+        assert!(
+            state.runtime_projection.take().is_err(),
+            "loaded runtime projection cannot be taken a second time"
+        );
+        let live_projection = engine.runtime_projection();
+        assert!(
+            live_projection.shares_exact_mm_authority(&expected_page_tables, &expected_protections),
+            "attached engine must carry the exact page tables and protections"
+        );
+        assert_eq!(live_projection.page_tables.root_base(), Some(ROOT));
+        assert_eq!(live_projection.process_asid, Some(ASID));
+        assert_eq!(engine.vm().mm_access, CHILD_MM);
+        assert!(
+            engine
+                .vm()
+                .bound_stage1
+                .as_ref()
+                .is_some_and(|bound| bound.shares_exact_authority(&expected_page_tables)),
+            "attach must bind the child's stage-1 authority onto the executor"
+        );
+        state.with_parked_task(RecordingParkedAccessKey, |parked| {
+            assert_eq!(
+                parked
+                    .as_ref()
+                    .expect("idle placeholder stays parked while loaded")
+                    .mm_access,
+                IDLE_MM
+            );
+        });
+        assert_eq!(
+            *log.lock(),
+            vec![
+                CarrierEvent::SwapLiveTask {
+                    executor_mm: IDLE_MM,
+                    parked_mm: CHILD_MM,
+                },
+                CarrierEvent::PublishTaskLiveVcpu(CHILD_MM),
+                CarrierEvent::LiveTaskAuthoritiesMatch(CHILD_MM),
+            ],
+            "attach must swap live task, publish live vCPU, and verify authorities in order"
+        );
+
+        log.lock().clear();
+        let (executor, _vcpu) = detach_task_only_engine(&state, engine);
+        assert_eq!(
+            *log.lock(),
+            vec![
+                CarrierEvent::LiveTaskAuthoritiesMatch(CHILD_MM),
+                CarrierEvent::ClearTaskLiveVcpu(CHILD_MM),
+                CarrierEvent::SwapLiveTask {
+                    executor_mm: CHILD_MM,
+                    parked_mm: IDLE_MM,
+                },
+            ],
+            "detach must verify authorities, clear live vCPU, and swap parked task back in order"
+        );
+        assert_eq!(executor.mm_access, IDLE_MM);
+        state.with_parked_task(RecordingParkedAccessKey, |parked| {
+            let parked = parked.as_ref().expect("detach restores parked child task");
+            assert_eq!(parked.mm_access, CHILD_MM);
+            assert_eq!(parked.registration, Some(RecordingRegistration(REG_ID)));
+        });
+        assert!(
+            !state.runtime_projection.is_loaded(),
+            "detach must return the runtime projection to the parked slot"
+        );
+        let restored = state
+            .runtime_projection
+            .take()
+            .expect("detached runtime projection must be readable");
+        assert!(
+            restored.shares_exact_mm_authority(&expected_page_tables, &expected_protections),
+            "detached runtime projection must preserve exact MM authorities"
+        );
+        assert_eq!(restored.page_tables.root_base(), Some(ROOT));
+        assert_eq!(restored.process_asid, Some(ASID));
+        state
+            .runtime_projection
+            .put(restored)
+            .expect("republish runtime projection before retire");
+
+        state.retire().expect("retire detached task");
+        assert_eq!(take_recorded_cleanups(), vec![REG_ID]);
+    }
 }
