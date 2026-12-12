@@ -588,6 +588,14 @@
     {
       "owner": "carrick_hal::fork_stock::<BorrowedExecDrain as Drop>::drop",
       "issue": 3896
+    },
+    {
+      "owner": "carrick_cli::debug_soft_census::read_census_files",
+      "issue": 3964
+    },
+    {
+      "owner": "carrick_softmmu::slow_path::append_census_records",
+      "issue": 3964
     }
   ],
   "terminal_custody": [
