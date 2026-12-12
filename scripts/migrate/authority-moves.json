@@ -660,6 +660,13 @@
       "ceiling": 44,
       "reason": "#3799: X86_COPY_WINDOW_LOCK and with_x86_copy_window_lock in carrick-el1::cow serialize concurrent x86 COW_COPY_WINDOW_BASE users (X86CowMmu::with_copy_aliases and carrick_x86_carrier::exec_build::CopyWindow::map) on a vfork-shared MM. Retires when x86 exec_build moves to a per-slot copy-window lease or predecessor editor custody (#3896).",
       "issue": 3896
+    },
+    {
+      "family": "personality_ref",
+      "crate_name": "carrick-vmm-hvf",
+      "ceiling": 319,
+      "reason": "#3912: the native child absent-source production-entry witness (metadata_grant::native_service::intake_tests) publishes a reservation root in the retained EL1 table, which names the Linux reservation `Layout` once, as the metadata_grant, owed_returns and trap root fixtures already do. It retires when HVF test fixtures publish roots through a neutral fixture under the #3734 ratchets.",
+      "issue": 3734
     }
   ]
 }

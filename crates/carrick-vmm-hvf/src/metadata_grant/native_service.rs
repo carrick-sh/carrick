@@ -2834,8 +2834,8 @@ mod intake_tests {
             >,
         ) {
         }
-        const VA: u64 = 0x4000_0000;
-        const FAULT: u64 = VA + 0x2000;
+        const MAPPING: u64 = 0x4000_0000;
+        const FAULT: u64 = MAPPING + 0x2000;
 
         let _guard = crate::trap::foreign_mm_tests::global_state_test_lock();
         let previous_region = carrick_el1_abi::get_el1_region_host_ptr();
@@ -2871,13 +2871,13 @@ mod intake_tests {
             waker: carrick_sched_core::Waker::Host,
             deliver: SpaceWakeDelivery::Function(noop_deliver),
         };
-        let nodes = || {
-            let mut nodes = ResolvedReservationNodes::default();
+        let node_view = || {
+            let mut node_view = ResolvedReservationNodes::default();
             let arena = core::ptr::NonNull::new(bootstrap as *mut u8).unwrap();
             // SAFETY: `arena` is this table's bootstrap metadata arena, and
             // this table keeps every node in it (no dynamic extent resolves).
-            unsafe { nodes.refresh(table, &resolver, arena) }.unwrap();
-            nodes
+            unsafe { node_view.refresh(table, &resolver, arena) }.unwrap();
+            node_view
         };
 
         // The native child: committed in this carrier's fork stock, with its
@@ -2905,8 +2905,8 @@ mod intake_tests {
                 index,
                 mm,
                 Layout {
-                    heap: ReservationRange::new(4096, VA).unwrap(),
-                    arena: ReservationRange::new(VA, VA + 0x1000_0000).unwrap(),
+                    heap: ReservationRange::new(4096, MAPPING).unwrap(),
+                    arena: ReservationRange::new(MAPPING, MAPPING + 0x1000_0000).unwrap(),
                     brk: 4096,
                     address_limit: u64::MAX,
                     data_limit: u64::MAX,
@@ -2916,7 +2916,7 @@ mod intake_tests {
             )
             .unwrap();
         let selected = {
-            let view = nodes();
+            let view = node_view();
             let mut root = RootReleaseVenue::new(table, release)
                 .unwrap()
                 .lock_el1_resolved(index, mm, &view, 0)
@@ -2927,7 +2927,7 @@ mod intake_tests {
                 "the root's incarnation is the committed child's"
             );
             root.import(
-                ReservationRange::new(VA, VA + 0x4000).unwrap(),
+                ReservationRange::new(MAPPING, MAPPING + 0x4000).unwrap(),
                 ReservationProtection::READ_WRITE,
                 false,
             )
@@ -2966,7 +2966,7 @@ mod intake_tests {
                 sequence: NonZeroU64::new(0x8000_0000_0000_0003).unwrap(),
             },
             mapping_incarnation: selected,
-            range: ReservationRange::new(VA, VA + 0x4000).unwrap(),
+            range: ReservationRange::new(MAPPING, MAPPING + 0x4000).unwrap(),
             protection: ReservationProtection::READ_WRITE,
             fault_page: FAULT,
             // A source this carrier's child custody never retained (or
@@ -3055,7 +3055,7 @@ mod intake_tests {
         std::thread::scope(|scope| {
             let (held_tx, held_rx) = mpsc::channel();
             let (go_tx, go_rx) = mpsc::channel::<()>();
-            let nodes = &nodes;
+            let node_view = &node_view;
             let sibling = scope.spawn(move || {
                 // The venue is rebuilt here: its delivery is not `Send`.
                 let release = SpaceReleaseVenue {
@@ -3063,7 +3063,7 @@ mod intake_tests {
                     waker: carrick_sched_core::Waker::Host,
                     deliver: SpaceWakeDelivery::Function(noop_deliver),
                 };
-                let view = nodes();
+                let view = node_view();
                 let mut root = RootReleaseVenue::new(table, release)
                     .unwrap()
                     .lock_resolved(index, mm, &view, &NoRootWait)
@@ -3071,7 +3071,7 @@ mod intake_tests {
                 held_tx.send(()).unwrap();
                 if go_rx.recv().is_ok() {
                     let Decision::Work(unmap) = root
-                        .munmap(ReservationRange::new(VA, VA + 0x4000).unwrap())
+                        .munmap(ReservationRange::new(MAPPING, MAPPING + 0x4000).unwrap())
                         .unwrap()
                     else {
                         panic!("expected an unmap transaction");
@@ -3114,7 +3114,7 @@ mod intake_tests {
         let (supplied, result) = serve(3);
         supplied.expect("a raced selection is not fatal");
         assert_eq!(result, Ok(ServiceResult::Supplied));
-        let view = nodes();
+        let view = node_view();
         assert!(
             RootReleaseVenue::new(table, release)
                 .unwrap()
