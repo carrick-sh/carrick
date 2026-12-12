@@ -1294,6 +1294,16 @@ fn mounted_static_x86_raise_uses_set_tid_address_returned_tid() {
     compare_mounted_assembly_with_native("x86_clear_tid_raise.S", b"S\n");
 }
 
+/// #3951 (#3948 L1) witness 1: the root's raw `exit(5)` beside a live
+/// sibling retires only the root thread. The sibling joins through a futex
+/// on a word the root set before exiting, writes `S`, then `exit_group(7)`:
+/// the run's status is the sibling's group code, never the root's thread
+/// code (native oracle `S\n`, status 7).
+#[test]
+fn mounted_static_x86_root_raw_exit_leaves_sibling_running() {
+    compare_mounted_assembly_with_native("x86_root_raw_exit_sibling.S", b"S\n");
+}
+
 /// With #2142 serving the x86 run root's execve, mounted static self-exec
 /// replaces the image and matches the native Linux oracle (`"E\n"`, exit 7).
 /// Function name retained until `.github/retired-tests.toml` retires the old name.
