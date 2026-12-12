@@ -326,7 +326,7 @@ pub(super) fn owner_wait_interruption(
 /// Bytes an owner-memory dispatch outcome reports as already committed in its
 /// attempt (`OwnerMemoryWait`, `OwnerMemorySupply`, `OwnerPhysicalWait`), or
 /// zero for any other outcome.
-pub(super) fn owner_outcome_committed(outcome: &DispatchOutcome) -> u64 {
+fn owner_outcome_committed(outcome: &DispatchOutcome) -> u64 {
     match outcome {
         DispatchOutcome::OwnerMemoryWait { committed, .. }
         | DispatchOutcome::OwnerMemorySupply { committed, .. }
@@ -2426,6 +2426,15 @@ pub(super) fn drive_ipc_route<E: ThreadedEngine>(
             } => {
                 let mut pending = Some(pending);
                 route = loop {
+                    // An IPC operation records its own progress in its arena
+                    // record; no owner-memory outcome it drives commits a
+                    // prefix, so no `owner_read_progress` is owed on any
+                    // backend (#3918).
+                    debug_assert_eq!(
+                        owner_outcome_committed(&outcome),
+                        0,
+                        "an IPC owner-memory route must not carry a committed prefix"
+                    );
                     match outcome {
                         DispatchOutcome::OwnerMemorySupply {
                             request: supply_req,
@@ -3110,14 +3119,6 @@ where
                 pending,
                 outcome,
             } => {
-                // An IPC operation records its own progress in its arena
-                // record; the dispatch outcome that retained it never commits
-                // a prefix, so no `owner_read_progress` is owed here (#3918).
-                debug_assert_eq!(
-                    owner_outcome_committed(&outcome),
-                    0,
-                    "an IPC owner-memory resume must not carry a committed prefix"
-                );
                 let scheduler = self
                     .kernel
                     .hvpatch_runtime
