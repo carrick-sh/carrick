@@ -15,7 +15,7 @@
 use crate::manifest::Suite;
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,6 +24,9 @@ pub struct RunOutput {
     pub stdout_path: PathBuf,
     pub stderr_path: PathBuf,
     pub exit_code: i32,
+    /// Terminating Unix signal when the subprocess died by signal (distinct
+    /// from normal exit codes and harness-enforced timeouts).
+    pub exit_signal: Option<i32>,
     pub timed_out: bool,
     pub elapsed_ms: u64,
     pub run_id: String,
@@ -718,9 +721,9 @@ pub(crate) fn run_one(
     // growing transcript at the kill is the only positive proof that the run
     // was progressing rather than stuck.
     let mut transcript = TranscriptGrowth::new(&stdout_path, &stderr_path);
-    let exit_code = loop {
+    let (exit_code, exit_signal) = loop {
         match child.try_wait()? {
-            Some(status) => break status.code().unwrap_or(-1),
+            Some(status) => break (status.code().unwrap_or(-1), status.signal()),
             None => {
                 if start.elapsed() >= deadline {
                     timed_out = true;
@@ -748,7 +751,7 @@ pub(crate) fn run_one(
                     }
                     // Reap whatever is left.
                     let _ = child.wait();
-                    break -1;
+                    break (-1, None);
                 }
                 transcript.sample();
                 std::thread::sleep(Duration::from_millis(200));
@@ -780,6 +783,7 @@ pub(crate) fn run_one(
         stdout_path,
         stderr_path,
         exit_code,
+        exit_signal,
         timed_out,
         elapsed_ms: elapsed_ms(start.elapsed()),
         run_id: run_id.to_string(),
@@ -1580,5 +1584,70 @@ mod tests {
             !argv.iter().any(|t| t == "--security-opt"),
             "no security-opt for a default-confined suite: {argv:?}"
         );
+    }
+
+    #[test]
+    fn run_one_preserves_exit_code_and_records_exit_signal_separately() {
+        let pid = std::process::id();
+        let deadline = CarrickDeadline {
+            declared_s: 5,
+            effective_s: 5,
+            origin: DeadlineOrigin::Declared,
+        };
+
+        let mut exit_cmd = Command::new("/bin/sh");
+        exit_cmd.args(["-c", "exit 7"]);
+        let exited = run_one(
+            exit_cmd,
+            vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
+            deadline,
+            &format!("test-exit-{pid}"),
+            Engine::Evidence,
+            None,
+        )
+        .expect("run_one exit");
+        assert_eq!(exited.exit_code, 7);
+        assert_eq!(exited.exit_signal, None);
+        assert!(!exited.timed_out);
+        assert_eq!(exited.raw().exit_code, 7);
+
+        let mut sig_cmd = Command::new("/bin/sh");
+        sig_cmd.args(["-c", "kill -ABRT $$"]);
+        let signaled = run_one(
+            sig_cmd,
+            vec!["/bin/sh".into(), "-c".into(), "kill -ABRT $$".into()],
+            deadline,
+            &format!("test-sig-{pid}"),
+            Engine::Evidence,
+            None,
+        )
+        .expect("run_one signal");
+        assert_eq!(
+            signaled.exit_code, -1,
+            "signal termination must preserve pre-existing exit_code = -1"
+        );
+        assert_eq!(signaled.exit_signal, Some(libc::SIGABRT));
+        assert!(!signaled.timed_out);
+        assert_eq!(signaled.raw().exit_code, -1);
+
+        let mut hang_cmd = Command::new("/bin/sh");
+        hang_cmd.args(["-c", "exec sleep 10"]);
+        let hung = run_one(
+            hang_cmd,
+            vec!["/bin/sh".into(), "-c".into(), "exec sleep 10".into()],
+            CarrickDeadline {
+                declared_s: 1,
+                effective_s: 1,
+                origin: DeadlineOrigin::Declared,
+            },
+            &format!("test-hang-{pid}"),
+            Engine::Evidence,
+            None,
+        )
+        .expect("run_one timeout");
+        assert_eq!(hung.exit_code, -1);
+        assert_eq!(hung.exit_signal, None);
+        assert!(hung.timed_out);
+        assert_eq!(hung.raw().exit_code, -1);
     }
 }
