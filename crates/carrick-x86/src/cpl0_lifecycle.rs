@@ -1263,6 +1263,7 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
             reference: self.zone.record_ref(id),
             identity: rec.identity(),
             home: self.zone.slot(self.lane.slot).host_record() == Some(id),
+            loaded_home: false,
             unadopted: rec.is_unadopted_birth(),
             on_cpu: matches!(rec.claim(), Claim::OnCpu { slot, .. } if slot == self.lane.slot),
             needs_host: rec.needs_host(),

@@ -452,6 +452,11 @@ pub enum ForwardAuthorityRefusal {
     /// both ISAs and no host crossing allowlist admits it, so this is a
     /// broken invariant, never a host thread yield (#3948 §A.2).
     HostSchedulerYield,
+    /// A forward asked a CPL0 carrier to retire one thread on the host. CPL0
+    /// has no host thread per guest thread: the ring's lifecycle owner
+    /// retires every member, its leader too, in ring (#3958). Reaching here
+    /// is a broken invariant, never a run exit with the thread's code.
+    HostThreadRetirement,
 }
 
 impl ForwardAuthorityRefusal {
@@ -462,6 +467,7 @@ impl ForwardAuthorityRefusal {
             Self::SeatUnserved(SeatForwardKind::MemoryModel) => "seat_unserved_memory_model",
             Self::SeatUnserved(SeatForwardKind::HostAlias) => "seat_unserved_host_alias",
             Self::HostSchedulerYield => "invariant_host_scheduler_yield",
+            Self::HostThreadRetirement => "invariant_host_thread_retirement",
         }
     }
 }
@@ -482,6 +488,9 @@ impl std::fmt::Display for ForwardAuthorityRefusal {
             ),
             Self::HostSchedulerYield => formatter.write_str(
                 "forward refused: sched_yield is wire-in-ring and reached a host forward",
+            ),
+            Self::HostThreadRetirement => formatter.write_str(
+                "forward refused: a thread retirement reached a CPL0 host forward; the ring retires its threads",
             ),
         }
     }

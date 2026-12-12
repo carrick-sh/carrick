@@ -6609,11 +6609,64 @@ struct ForkReservation<'a, M> {
     parent_comm: [u8; 16],
     parent_affinity: carrick_core::affinity::CpuAffinity,
     parent_container: VisibleNamespace,
-    parent_identity: ThreadIdentity,
+    parent_identity: ForkCaller,
     blocked: carrick_personality_linux::abi::thread::BlockedMask,
     parent_page: &'a ThreadLifecyclePage,
     parent_file_table: u64,
 }
+/// The forking caller's identity, read from a live record (#3958).
+#[derive(Clone, Copy)]
+struct ForkCaller {
+    /// The `BornRecord` caller task word paired with `identity.serial`.
+    task: u64,
+    identity: ThreadIdentity,
+}
+
+/// The process's leader record while its retained incarnation is live;
+/// once a ring-owned leader retired as a zombie (its index released and
+/// possibly reused), the surviving caller's own record switched in on this
+/// slot, which must belong to the leader's address space.
+fn fork_caller_identity<C: ProcessContext>(
+    source: BornInZoneSource<'_, C>,
+    leader: RecordRef,
+    process_task: u64,
+) -> Option<ForkCaller> {
+    let record = source.zone.record(leader.id);
+    if record.incarnation() == leader.incarnation {
+        return Some(ForkCaller {
+            task: process_task,
+            identity: record.identity(),
+        });
+    }
+    // The caller runs on this slot: switched in and holding its `OnCpu`
+    // claim, or, with nothing switched in, the slot's loaded home record.
+    let lane = source.zone.slot(source.slot);
+    let caller = match lane.current() {
+        Some(current) => {
+            let caller = source.zone.record(current);
+            if !matches!(caller.claim(), carrick_sched_core::Claim::OnCpu { slot, .. } if slot == source.slot)
+            {
+                return None;
+            }
+            caller
+        }
+        None => {
+            let caller = source.zone.record(lane.host_record()?);
+            if caller.claim() != carrick_sched_core::Claim::Free
+                || caller.home() != Some(source.slot)
+            {
+                return None;
+            }
+            caller
+        }
+    };
+    let identity = caller.identity();
+    Some(ForkCaller {
+        task: identity.tid,
+        identity,
+    })
+}
+
 /// A service admission carries its native ordinal and refusal accounting
 /// authority together, including calls rejected before publishing a ticket.
 #[derive(Clone, Copy)]
@@ -11705,8 +11758,18 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     return Err(NativeProcessError::Stale);
                 }
             };
+            // The caller's identity comes from a live record, never a
+            // released index (#3958): the process's leader record while its
+            // incarnation holds, else the surviving caller's own switched-in
+            // record once a ring-owned leader retired as a zombie.
+            let Some(caller) =
+                fork_caller_identity(self.source, resources.record, self.key.id.raw() as u64)
+            else {
+                graph.owner.rollback_birth(&permit);
+                return Err(NativeProcessError::Stale);
+            };
             (
-                self.source.zone.record(resources.record.id).identity(),
+                caller,
                 resources.control.blocked(),
                 resources.page,
                 resources.file_table,
@@ -11894,8 +11957,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .record_born(
                     claim,
                     carrick_el1_abi::BornRecord {
-                        caller_task: self.key.id.raw() as u64,
-                        caller_serial: parent_identity.serial,
+                        caller_task: parent_identity.task,
+                        caller_serial: parent_identity.identity.serial,
                         clone_flags: child_tid.flags(),
                         clear_child_tid: if child_tid.clear {
                             child_tid.address.raw()
@@ -11975,7 +12038,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // only in its pool identity, never in the snapshot word.
             generation: carrick_core_abi::SnapshotGeneration::INITIAL.raw(),
             affinity_source: control.affinity_source(),
-            affinity: parent_identity.affinity,
+            affinity: parent_identity.identity.affinity,
             lifecycle_page: page as *const _ as u64,
             control_slot: control as *const _ as u64,
         };
@@ -13106,6 +13169,16 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
     fn retire_thread_verdict(&mut self, verdict: carrick_core::terminal::RetirementVerdict) {
         self.retire_thread_verdict(verdict);
     }
+    fn leader_exit_venue(&self) -> carrick_personality_linux::lifecycle::LeaderExitVenue {
+        match self.service.entryless_retirement() {
+            EntrylessRetirement::Ring => {
+                carrick_personality_linux::lifecycle::LeaderExitVenue::Ring
+            }
+            EntrylessRetirement::HostThread => {
+                carrick_personality_linux::lifecycle::LeaderExitVenue::Host
+            }
+        }
+    }
     fn route_host_thread_exit(
         &mut self,
         verdict: carrick_core::terminal::RetirementVerdict,
@@ -13114,6 +13187,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>> Pr
         else {
             return false;
         };
+        // A ring-owned process has no host thread to retire its leader: the
+        // ring serves that exit itself (#3958), so this route never returns.
+        if identity.entry().is_none()
+            && self.service.entryless_retirement() == EntrylessRetirement::Ring
+        {
+            self.run_failure =
+                Some(carrick_core_abi::NativeRunFailureReason::NativeStale.at_caller());
+            return false;
+        }
         if identity.binding() != self.binding || identity.entry() != self.control.entry() {
             self.run_failure =
                 Some(carrick_core_abi::NativeRunFailureReason::NativeStale.at_caller());
@@ -16911,6 +16993,19 @@ mod tests {
     }
     #[test]
     fn nonleader_thread_forks_through_its_authenticated_process_owner() {
+        nonleader_thread_fork(false);
+    }
+
+    /// #3958: once a ring-owned leader retired as a zombie, its record index
+    /// is released and may be reused. A surviving worker's production fork
+    /// must name itself, its own live record, as the child's caller, never
+    /// the reused index's new owner (serial 777 here).
+    #[test]
+    fn nonleader_fork_after_leader_record_reuse_names_the_live_caller() {
+        nonleader_thread_fork(true);
+    }
+
+    fn nonleader_thread_fork(reuse_leader_record: bool) {
         // SAFETY: the lazily committed mapping owns the complete zero-valid compact zone.
         let zone = unsafe {
             carrick_zeroed_pages::ZeroedBox::<ZoneTables<ParkedContextWords>>::new_zeroed()
@@ -16947,21 +17042,22 @@ mod tests {
         zone.publish_slot(slot, 1, Some(0), 1, &carrick_sched_core::OwedPasses::new());
         zone.enter_guest(slot);
         zone.install_space(slot, 1).unwrap();
-        zone.current_or_new(
-            slot,
-            ThreadIdentity {
-                tid: 41,
-                serial: 101,
-                mm: 1,
-                file_table: 5,
-                generation: 11,
-                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                affinity: 1,
-                lifecycle_page: &page as *const _ as u64,
-                control_slot: &leader_control as *const _ as u64,
-            },
-        )
-        .unwrap();
+        let leader_record = zone
+            .current_or_new(
+                slot,
+                ThreadIdentity {
+                    tid: 41,
+                    serial: 101,
+                    mm: 1,
+                    file_table: 5,
+                    generation: 11,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1,
+                    lifecycle_page: &page as *const _ as u64,
+                    control_slot: &leader_control as *const _ as u64,
+                },
+            )
+            .unwrap();
         let source = BornInZoneSource { zone: &zone, slot };
         let thread = CurrentTask::new();
         let runtime = Arc::new(
@@ -17089,11 +17185,47 @@ mod tests {
                 &mut service,
             )
             .unwrap();
+        if reuse_leader_record {
+            // The leader's release (as the ring retirement does) frees its
+            // index; the next allocation reuses it for another thread.
+            zone.free_record(leader_record);
+            let reused = zone
+                .alloc_record(ThreadIdentity {
+                    tid: 44,
+                    serial: 777,
+                    mm: 1,
+                    file_table: 5,
+                    generation: 14,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1,
+                    lifecycle_page: &page as *const _ as u64,
+                    control_slot: &leader_control as *const _ as u64,
+                })
+                .unwrap();
+            assert_eq!(reused, leader_record, "the leader's index is reused");
+        }
         let LifecycleOutcome::Returned { result, .. } = process.fork(ProcessForkChildTid::NONE)
         else {
             panic!("thread fork return");
         };
         assert_eq!(result.raw(), 42);
+        let child_entry = child_page
+            .entry_ref_for_visible_tid(42)
+            .expect("the child's first thread");
+        let born = child_page.born_record(child_entry).expect("born record");
+        if reuse_leader_record {
+            assert_eq!(
+                (born.caller_task, born.caller_serial),
+                (43, 103),
+                "the caller is the forking worker's live record"
+            );
+        } else {
+            assert_eq!(
+                (born.caller_task, born.caller_serial),
+                (41, 101),
+                "a live leader record still names the process's caller"
+            );
+        }
         let leader_key = TaskKey {
             id: carrick_personality_linux::identity::task_id_from_linux_pid(41).unwrap(),
             serial: TaskSerial::from_raw_u64(11).unwrap(),

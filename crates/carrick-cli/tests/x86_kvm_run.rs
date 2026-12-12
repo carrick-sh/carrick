@@ -1294,14 +1294,134 @@ fn mounted_static_x86_raise_uses_set_tid_address_returned_tid() {
     compare_mounted_assembly_with_native("x86_clear_tid_raise.S", b"S\n");
 }
 
-/// #3951 (#3948 L1) witness 1: the root's raw `exit(5)` beside a live
-/// sibling retires only the root thread. The kernel's clear-tid store gates
-/// the sibling's `S\n` and `exit_group(7)`. The native oracle observes both
-/// the output and the sibling's group status.
+/// #3951 (#3948 L1) witness 1, served by #3958: the root's raw `exit(5)`
+/// beside a live sibling retires only the root thread, in ring, as a zombie
+/// that keeps the group's identity. The kernel's clear-tid store gates the
+/// sibling's `S\n` and `exit_group(7)`. The native oracle observes both the
+/// output and the sibling's group status.
 #[test]
-#[ignore = "#3958: CPL0 cannot retire only the root's ring thread beside a live sibling"]
 fn mounted_static_x86_root_raw_exit_leaves_sibling_running() {
     compare_mounted_assembly_with_native("x86_root_raw_exit_sibling.S", b"S\n");
+}
+
+/// #3958 witnesses 3 and 4: the root's raw `exit(3)` leaves a zombie that
+/// keeps the thread group's pid; the sibling, released by the kernel's
+/// clear-tid store, sees the same `getpid`, writes `W`, then leaves last by
+/// raw `exit(5)`. With no group exit, the run's status is the last thread's
+/// own raw code (native oracle `W\n`, status 5), never the leader's 3.
+#[test]
+fn mounted_static_x86_root_raw_exit_then_worker_raw_exit_reports_the_last_code() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_root_raw_exit_worker_last.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    compare_mounted_binary_with_native(&elf, b"W\n", 5, fixture);
+}
+
+/// #3958: the root registers an unmapped clear-tid word (0x1000) and raw
+/// `exit(5)`s beside a sibling. The kernel skips the faulting clear-tid
+/// store and still retires only the root thread; the sibling, after a
+/// 300 ms margin, writes `S` and calls `exit_group(7)` (native oracle
+/// `S\n`, status 7).
+#[test]
+fn mounted_static_x86_root_raw_exit_with_faulting_tid_word_keeps_sibling_running() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_root_raw_exit_tid_fault.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    compare_mounted_binary_with_native(&elf, b"S\n", 7, fixture);
+}
+
+/// #3958: after the root's raw `exit(3)`, the surviving worker clones and
+/// joins a short-lived thread (so a freed task record can be reused), then
+/// forks. The child sees `getppid` equal to the zombie leader's pid and the
+/// original pgid and sid; the worker reaps it with status 0 (native oracle
+/// `C\nW\n`, status 7).
+#[test]
+fn mounted_static_x86_survivor_fork_after_root_raw_exit_matches_native_identity() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_root_raw_exit_survivor_fork.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    compare_mounted_binary_with_native(&elf, b"C\nW\n", 7, fixture);
+}
+
+/// #3958: in a forked child, the leader raw `exit(3)`s beside a thread that
+/// then raw `exit(5)`s as the last thread. The root's `wait4` sees the
+/// child exit normally with the last thread's code 5, never the leader's 3
+/// (native oracle `F\n`, status 7).
+#[test]
+fn mounted_static_x86_fork_child_leader_raw_exit_reports_last_thread_code() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_fork_child_leader_raw_exit.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    compare_mounted_binary_with_native(&elf, b"F\n", 7, fixture);
+}
+
+/// #3958 / #3981 diagnostic witness: a ring-owned leader that raw-exits with
+/// a blocked, thread-directed SIGUSR1 still pending is declined in ring
+/// (`ExitPending`): the ring cannot yet retarget or discard that signal, and
+/// a ring-owned leader has no host thread to take the exit instead. Linux
+/// discards the exiting thread's private signal (native: `S\n`, status 7).
+/// Until #3981 lands, Carrick's divergence must be visible, never silent:
+/// the run fails without the sibling's output, and the census counts the
+/// decline exactly once.
+#[test]
+fn mounted_static_x86_root_raw_exit_with_pending_signal_is_a_counted_visible_decline() {
+    if skip_without_kvm() {
+        return;
+    }
+    let fixture = "x86_root_raw_exit_pending_signal.S";
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("assembly-guest");
+    compile_assembly(fixture, &elf);
+    let native = Command::from_std(clean_std_command(&elf))
+        .timeout(Duration::from_secs(5))
+        .output()
+        .expect("run native x86 Linux oracle");
+    assert_eq!(native.stdout, b"S\n");
+    assert_eq!(native.status.code(), Some(7));
+
+    let census = dir.path().join("census");
+    let (run, _) = run_mounted_binary_in_archive_with_census(
+        &elf,
+        fixture,
+        false,
+        &empty_image_archive(),
+        Some(&census),
+    );
+    assert!(
+        run.stdout.is_empty() && run.status.code() != Some(7),
+        "#3981 is open: the decline must fail the run visibly; status {:?}, stdout {:?}, stderr {}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let files: Vec<_> = std::fs::read_dir(&census)
+        .expect("a failed run still writes its census")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let census: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(
+        census["lifecycle_declines"]["ExitPending"], 1,
+        "{}",
+        census["lifecycle_declines"]
+    );
 }
 
 /// With #2142 serving the x86 run root's execve, mounted static self-exec

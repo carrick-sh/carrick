@@ -581,6 +581,12 @@ impl<
             );
         }
     }
+    fn leader_exit_venue(&mut self) -> carrick_personality_linux::lifecycle::LeaderExitVenue {
+        self.process_venue().map_or(
+            carrick_personality_linux::lifecycle::LeaderExitVenue::Host,
+            |venue| venue.leader_exit_venue(),
+        )
+    }
     fn route_host_thread_exit(
         &mut self,
         verdict: carrick_core::terminal::RetirementVerdict,
@@ -900,14 +906,15 @@ impl<
         if !self.frame.arm_scheduler()
             && let Some(source) = self.source
         {
-            let id = source.zone.slot(source.slot).current()?;
+            let (id, loaded_home) = exit_record_id(source.zone, source.slot)?;
             let record = source.zone.record(id);
             return Some(ExitRecord {
                 reference: source.zone.record_ref(id),
                 identity: record.identity(),
                 home: source.zone.slot(source.slot).host_record() == Some(id),
+                loaded_home,
                 unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
-                on_cpu: matches!(record.claim(), Claim::OnCpu { slot, .. } if slot == source.slot),
+                on_cpu: runs_on_slot(record, source.slot, loaded_home),
                 needs_host: record.needs_host(),
                 cancelled: record.is_cancelled(),
                 object_operation: record.has_object_operation(),
@@ -915,15 +922,16 @@ impl<
         }
         let zone = self.zone.as_ref()?.tables;
         let slot = self.frame.slot()?;
-        let id = zone.slot(slot).current()?;
+        let (id, loaded_home) = exit_record_id(zone, slot)?;
         let record = zone.record(id);
         Some(ExitRecord {
             reference: zone.record_ref(id),
             identity: record.identity(),
             home: zone.slot(slot).host_record() == Some(id),
+            loaded_home,
             // No host thread adopts a native-owned execution either (#1100).
             unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
-            on_cpu: matches!(record.claim(), Claim::OnCpu {slot: owner, ..} if owner == slot),
+            on_cpu: runs_on_slot(record, slot, loaded_home),
             needs_host: record.needs_host(),
             cancelled: record.is_cancelled(),
             object_operation: record.has_object_operation(),
@@ -1364,3 +1372,31 @@ impl<T: crate::file::UserCopy> carrick_personality_linux::lifecycle::UserCopy fo
 #[cfg(test)]
 #[path = "lifecycle/tests.rs"]
 pub(crate) mod tests;
+
+/// The record a raw `exit` on `slot` retires: the switched-in record, or,
+/// with none switched in, the slot's host-loaded home record (the CPL0 run
+/// root on its lease). `true` names the loaded home.
+fn exit_record_id<C: carrick_core_abi::EntryContext>(
+    zone: &carrick_sched_core::ZoneTables<C>,
+    slot: carrick_sched_core::SlotId,
+) -> Option<(carrick_sched_core::RecordId, bool)> {
+    match zone.slot(slot).current() {
+        Some(id) => Some((id, false)),
+        None => zone.slot(slot).host_record().map(|id| (id, true)),
+    }
+}
+
+/// Whether the exiting record is the one this slot runs now: a switched-in
+/// record holds its `OnCpu` claim; the loaded home record holds none and is
+/// homed on this slot, as `release_host_home_with` requires.
+fn runs_on_slot<C: carrick_core_abi::EntryContext>(
+    record: &carrick_sched_core::ZoneRecord<C>,
+    slot: carrick_sched_core::SlotId,
+    loaded_home: bool,
+) -> bool {
+    if loaded_home {
+        record.claim() == Claim::Free && record.home() == Some(slot)
+    } else {
+        matches!(record.claim(), Claim::OnCpu { slot: owner, .. } if owner == slot)
+    }
+}
