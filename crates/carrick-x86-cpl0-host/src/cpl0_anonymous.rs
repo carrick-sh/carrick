@@ -3820,7 +3820,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         release: SpaceReleaseVenue<'_, carrick_sched_core::ParkedContextWords>,
         window: PortalGrantWindow,
     ) -> Result<Result<BackingPreparation, PlanBusy>, TrapError> {
-        use carrick_core::mm::reservation::{AbsentFileSource, verify_absent_file_source};
+        use carrick_core::mm::reservation::verify_absent_file_source;
+        use carrick_sched_core::refusal::{Attempt, ReleaseCause, Settled};
+        use carrick_sched_core::spaces::notification::SpaceWaitCause;
         let roots = retained_reservations(&self.ram)?;
         let bootstrap = self
             ._vm
@@ -3841,9 +3843,14 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 window,
             )
         } {
-            Ok(AbsentFileSource::Raced) => Ok(Ok(BackingPreparation::Raced)),
-            Ok(AbsentFileSource::Busy) => Ok(Err(PlanBusy::Reservations)),
-            Err(fault) => Err(fail(fault.to_string())),
+            Ok(_raced) => Ok(Ok(BackingPreparation::Raced)),
+            Err(Attempt::Contended(ReleaseCause::Space(SpaceWaitCause::Reservations))) => {
+                Ok(Err(PlanBusy::Reservations))
+            }
+            Err(Attempt::Settled(Settled::Invariant(kind))) => {
+                Err(fail(format!("{} ({})", kind.domain, kind.code)))
+            }
+            Err(_) => Err(fail("file fault source identity")),
         }
     }
 

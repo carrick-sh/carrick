@@ -836,14 +836,10 @@ impl NativeService {
             >,
         ),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        use carrick_core::mm::reservation::{AbsentFileSource, verify_absent_file_source};
+        use carrick_core::mm::reservation::verify_absent_file_source;
         use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
-        use carrick_sched_core::refusal::{
-            Attempt, ContentionSource, Refusal, ReleaseCause, Settled,
-        };
-        use carrick_sched_core::spaces::notification::{
-            SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
-        };
+        use carrick_sched_core::refusal::{ContentionSource, Refusal};
+        use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
         let custody = Arc::clone(&self.custody);
         let handle = self.request().identity.birth.mm;
         if window.operation.mm.raw() != handle.mm().raw() {
@@ -874,22 +870,16 @@ impl NativeService {
             .ok_or_else(|| stale())?
             .notifications(handle.incarnation())
             .map_err(|_| stale())?;
-        // The fatal verdict leaves the probe as its settled value.
+        // The shared verdict is already the contention vocabulary: a held
+        // root is `Contended` on `Reservations`, observed before one rerun.
         let verdict = source.contend(|| {
             // SAFETY: `bootstrap` aliases the retained carrier region's whole
             // bootstrap metadata arena, mapped for this stopped service, and
             // `resolver` pins this live carrier generation's dynamic extents.
-            match unsafe { verify_absent_file_source(table, release, &resolver, bootstrap, window) }
-            {
-                Ok(AbsentFileSource::Raced) => Ok(()),
-                Ok(AbsentFileSource::Busy) => Err(Attempt::Contended(ReleaseCause::Space(
-                    SpaceWaitCause::Reservations,
-                ))),
-                Err(fault) => Err(Attempt::Settled(Settled::Guest(fault))),
-            }
+            unsafe { verify_absent_file_source(table, release, &resolver, bootstrap, window) }
         });
         match verdict {
-            Ok(()) => self.complete(true),
+            Ok(_raced) => self.complete(true),
             Err(Refusal::Contended(ticket)) => {
                 // SAFETY: stopped_records borrowed this zone from the retained
                 // custody that authenticated this service's exact carrier.
@@ -897,8 +887,11 @@ impl NativeService {
                 let wait = ticket.into_portal_wait(&authority).map_err(|_| stale())?;
                 self.complete_wait(wait)
             }
-            Err(Refusal::Guest(fault)) => Err(TrapError::Hypervisor(fault.to_string())),
-            Err(Refusal::Invariant(_)) => Err(stale()),
+            Err(Refusal::Invariant(kind)) => Err(TrapError::Hypervisor(format!(
+                "{} ({})",
+                kind.domain, kind.code
+            ))),
+            Err(Refusal::Guest(never)) => match never {},
         }
     }
     /// Reserve delivery against cancellation before making the physical reply
