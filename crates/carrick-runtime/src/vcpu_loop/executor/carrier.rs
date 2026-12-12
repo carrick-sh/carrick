@@ -886,9 +886,9 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
         }
     }
 
-    /// Charge one loaded entry attempt against this lane's budget. A proven
-    /// admission refusal returns the reservation before any guest stop.
-    fn reserve_loaded_entry(&self) -> Result<(), TrapError> {
+    /// Charge one loaded entry attempt and return the run's entry count.
+    /// A proven admission refusal returns both reservations before reuse.
+    fn charge_loaded_entry(&self) -> Result<usize, TrapError> {
         let lane_exited = self
             .loaded_exits
             .fetch_add(1, Ordering::AcqRel)
@@ -899,7 +899,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
                 "loaded carrier lane guest exit budget exceeded".into(),
             ));
         }
-        Ok(())
+        self.charge_total()
     }
 
     /// Charge one serviced idle stop against the run's budgets and return
@@ -990,7 +990,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
         {
             return service.resume_blocked(lane, &binding, task, submission);
         }
-        lane.reserve_loaded_entry()?;
+        let exited = lane.charge_loaded_entry()?;
         lane.seat.prepare_entry()?;
         // The token disarms on drop: every way out that does not enter the
         // guest, the error included, disarms exactly once (the vCPU still
@@ -1026,10 +1026,10 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             && let Some((observed, source)) = observed.zip(lane.seat.entry_release_source())
         {
             lane.loaded_exits.fetch_sub(1, Ordering::AcqRel);
+            lane.total_exits.fetch_sub(1, Ordering::AcqRel);
             return Ok(ExecutorExit::DeferEntry(source.retain_wait(observed)));
         }
         let stopped = stopped?;
-        let exited = lane.charge_total()?;
         match service.service_loaded_stop(
             lane,
             &binding,
