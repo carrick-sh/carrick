@@ -403,13 +403,13 @@ impl<'a> FsView<'a> {
         uid: Option<carrick_abi::NsUid>,
         gid: Option<carrick_abi::NsGid>,
     ) -> DispatchOutcome {
-        let (path, raw_host_fd) =
+        let (path, host_file) =
             match crate::kernel::FileDescription::inspect(description).as_deref() {
                 Some(OpenDescription::HostFile {
                     metadata, host_fd, ..
                 }) => (
                     Some(metadata.path.to_string_lossy().into_owned()),
-                    Some(host_fd.raw()),
+                    Some(host_fd.clone()),
                 ),
                 Some(
                     OpenDescription::File { metadata, .. }
@@ -417,19 +417,19 @@ impl<'a> FsView<'a> {
                 ) => (Some(metadata.path.to_string_lossy().into_owned()), None),
                 _ => (None, None),
             };
-        if let Some(path) = path {
+        if let Some(path) = &path {
             if self.mutation_path_needs_task(context, &path) {
                 return DispatchOutcome::errno(carrick_abi::LINUX_ENOSYS);
             }
             let mount = self.fs.vfs_mounts.resolve(&path);
-            let owner = match (&mount, raw_host_fd) {
+            let owner = match (&mount, &host_file) {
                 (Some(m), _) => m.vfs.lookup(&m.full_path).ok().map(|md| {
                     (
                         carrick_abi::NsUid::new(md.uid),
                         carrick_abi::NsGid::new(md.gid),
                     )
                 }),
-                (None, Some(raw_fd)) => Some(self.fs.rootfs_vfs.fget_owner(raw_fd)),
+                (None, Some(host_fd)) => Some(self.fs.rootfs_vfs.fget_owner(host_fd.raw())),
                 (None, None) => self.fs.rootfs_vfs.overlay.get_owner(&path),
             };
             if let Some(errno) = self.chown_permission_errno(owner, uid, gid) {
@@ -451,25 +451,18 @@ impl<'a> FsView<'a> {
                 self.dnotify_attrib(context, &path);
             }
         }
-        if raw_host_fd.is_some() {
-            let lower_path = match crate::kernel::FileDescription::inspect(description).as_deref() {
-                Some(OpenDescription::HostFile {
-                    host_fd, metadata, ..
-                }) => match host_fd.layer_fd() {
-                    carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) => {
-                        self.fs.rootfs_vfs.fset_owner(writable, uid, gid);
-                        None
+        if let Some(host_fd) = host_file {
+            match host_fd.layer_fd() {
+                carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) => {
+                    self.fs.rootfs_vfs.fset_owner(writable, uid, gid);
+                }
+                // The path's owner write above copied it up (#3963); the
+                // lower descriptor itself is never written.
+                carrick_vfs::vfs::rootfs::DescriptionHostFd::ImmutableLower(_) => {
+                    if let Some(path) = path.as_deref() {
+                        self.retarget_lower_description(description, path);
                     }
-                    // The path's owner write above copied it up (#3963);
-                    // the lower descriptor itself is never written.
-                    carrick_vfs::vfs::rootfs::DescriptionHostFd::ImmutableLower(_) => {
-                        Some(metadata.path.to_string_lossy().into_owned())
-                    }
-                },
-                _ => None,
-            };
-            if let Some(path) = lower_path {
-                self.retarget_lower_description(description, &path);
+                }
             }
         }
         DispatchOutcome::Returned { value: 0 }
