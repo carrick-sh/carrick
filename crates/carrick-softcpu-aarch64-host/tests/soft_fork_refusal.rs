@@ -3,9 +3,9 @@
 //!
 //! The soft carrier's capability record says `ProcessFork::Refused`
 //! (`carrick-aarch64/src/vmm.rs`). Each probe runs a real guest that forks,
-//! through the production entry `run_single_process` (the one
-//! `carrick debug soft-run` uses), with the production EL1 image, and reads
-//! the guest's own errno plus the counted-refusal census.
+//! through the production entry `run_soft_a64_root` (the shared executor pool
+//! entry `carrick debug soft-run` uses), with the production EL1 image, and
+//! reads the guest's own errno plus the counted-refusal census.
 //!
 //! The witness also prints the EL1 fork refusal census (stage, cause and
 //! errno of every fork the ring answered), so a red run names the site
@@ -102,7 +102,14 @@ fn run_rootfs(argv: &[&str]) -> SoftProcessRun {
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 2_000_000,
     };
-    carrick_softcpu_aarch64_host::run_single_process(&config).expect("the soft run completes")
+    let (run, metrics) =
+        carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(&config, None)
+            .expect("the soft run completes");
+    assert!(
+        metrics.executor_entries > 0,
+        "soft_fork_refusal must execute through the shared executor pool"
+    );
+    run
 }
 
 fn report(name: &str, run: &SoftProcessRun) -> ForkCensus {
