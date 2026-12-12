@@ -104,6 +104,13 @@ fn ipc_custody_resumes(record: &serde_json::Value) -> u64 {
         .unwrap_or_else(|| panic!("summary missing ipc_custody_resumes counter: {record}"))
 }
 
+fn ipc_handbacks(record: &serde_json::Value) -> u64 {
+    record
+        .get("ipc_handbacks")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| panic!("summary missing ipc_handbacks counter: {record}"))
+}
+
 /// Forwarded-syscall count for AArch64 syscall `nr` from a `--summary-out`
 /// record, asserting that the `forwarded_syscalls` array itself is present and
 /// non-empty (so a missing EL1 counter block cannot pass vacuously).
@@ -504,6 +511,26 @@ fn soft_run_two_threads_pipe_read_into_untouched_mmap_page() {
     assert!(
         ipc_custody_resumes(&record) > 0,
         "pipe-read-into-untouched-mmap row did not take the ZoneWaitEnding::Custody resume path: {record}"
+    );
+}
+
+/// #3918 N1 production witness: a pipe read parked in EL1 whose resumed
+/// copy meets a non-resident destination (an untouched MAP_PRIVATE file
+/// page) is handed back to the host with an `IPC_HANDBACK_NR` frame, and
+/// the seat's `HostTrap` arm completes it through the shared
+/// `ipc_handback_route` + `drive_ipc_route` path (stdout `HANDBACK\n`, exit
+/// 42, `ipc_handbacks > 0`).
+#[test]
+fn soft_run_pipe_read_into_non_resident_page_hands_back_to_host_trap() {
+    let record = assert_thread_fixture(
+        "a64_thread_pipe_handback.c",
+        "pipe_handback",
+        b"HANDBACK\n",
+        "a soft A64 pipe read into a non-resident page did not complete through the host",
+    );
+    assert!(
+        ipc_handbacks(&record) > 0,
+        "the pipe read into a non-resident page never reached the IPC_HANDBACK_NR HostTrap arm: {record}"
     );
 }
 
