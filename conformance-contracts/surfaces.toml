@@ -114,6 +114,7 @@ surfaces = [
   { path = "crates/carrick-cli/tests/fixtures/x86_entrypoint_argv.S", contract = "runtime.image-entrypoint" },
   { path = "crates/carrick-cli/tests/fixtures/x86_fork_exec_host_read.S", contract = "x86.carrier.cli-run" },
   { path = "crates/carrick-cli/tests/fixtures/x86_fork_prepared_cow_write.S", contract = "kernel.el1.fault-entry" },
+  { path = "crates/carrick-cli/tests/fixtures/x86_host_file_map_refusal.S", contract = "kernel.native.host-file-venue" },
   { path = "crates/carrick-cli/tests/fixtures/x86_native_executable_link.S", contract = "process.exec.native-exe-link" },
   { path = "crates/carrick-cli/tests/fixtures/x86_pipe_readiness_timeout.c", contract = "kernel.el1.poll-select-owner" },
   { path = "crates/carrick-cli/tests/fixtures/x86_proc_modules_and_socket_errnos.c", contract = "kernel.native.host-file-venue" },

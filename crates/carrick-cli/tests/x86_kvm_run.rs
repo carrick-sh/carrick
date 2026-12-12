@@ -4662,6 +4662,38 @@ fn exit_group_beside_host_file_readers_answers_its_status() {
     }
 }
 
+#[test]
+fn mounted_static_x86_host_file_map_refusal_reaches_guest_and_census() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("host-file-map-refusal");
+    compile_assembly("x86_host_file_map_refusal.S", &elf);
+
+    let guest = run_mounted_binary(&elf, "host-file-map-refusal", true);
+    assert_eq!(
+        guest.status.code(),
+        Some(libc::ENOSYS),
+        "the guest mmap must receive the host-file refusal: {}",
+        String::from_utf8_lossy(&guest.stderr),
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&guest.stdout).expect("parse CPL0 execution witness JSON");
+    let witness = &report["report"]["execution_witness"];
+    assert_eq!(witness["backend"], expected_backend_label());
+    assert_eq!(
+        witness["host_forward_families"],
+        serde_json::json!([{ "family": "host-file", "count": 1 }]),
+        "one MapPrivate record must cross the CPL0 host-file trap",
+    );
+    assert_eq!(
+        witness["guest_refusal_families"],
+        serde_json::json!([{ "family": "host_file_venue", "count": 1 }]),
+        "the refused mapping must be counted once by the run",
+    );
+}
+
 /// #3275: a host-file `pread64` into a fresh anonymous map must cross to the
 /// host a small constant number of times per call, not once per destination
 /// page. `threads` threads each read this image (about 130 fresh pages) into
