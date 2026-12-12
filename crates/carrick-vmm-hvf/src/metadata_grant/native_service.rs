@@ -536,6 +536,14 @@ impl NativeService {
     fn supply_backing(
         self,
         window: carrick_el1_abi::PortalGrantWindow,
+        deliver: for<'z> fn(
+            &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+            carrick_sched_core::Waker,
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                'z,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
         use carrick_mmu_core::aarch64::descriptor_txn::{
             DescriptorOp, DescriptorTxn, DescriptorTxnId, MAX_TABLE_GRANTS, PageSpan,
@@ -564,15 +572,20 @@ impl NativeService {
             .owner
             .child_physical_mut(handle.mm(), root)
             .ok_or_else(|| stale())?;
-        let source = window
-            .host_backing
-            .map(|identity| {
-                physical
-                    .sources
-                    .retain(identity, || None)
-                    .ok_or_else(|| stale())
-            })
-            .transpose()?;
+        let source = match window.host_backing {
+            None => None,
+            Some(identity) => match physical.sources.retain(identity, || None) {
+                Some(source) => Some(source),
+                // A sibling thread's unmap can retire this source between
+                // ring selection and this supply step (#3912): the shared
+                // reservation-root decision tells that race from a broken
+                // invariant. It holds no carrier-wide stock custody.
+                None => {
+                    drop(stock);
+                    return self.supply_absent_source(window, deliver);
+                }
+            },
+        };
         // File I/O retains only its bounded source capability. It must not
         // hold carrier-wide stock custody while another native child exits.
         drop(stock);
@@ -793,6 +806,100 @@ impl NativeService {
         }
         drop(stock);
         self.finish_backing_supply(handle, root, reply_slot, &txn)
+    }
+    /// A native child's file fault whose selected host source this carrier
+    /// no longer retains. The MM's live reservation root decides, through the
+    /// one shared decision every carrier asks
+    /// ([`carrick_core::mm::reservation::verify_absent_file_source`], #3912):
+    /// - the node was unmapped or replaced: answer `Supplied` with an empty
+    ///   reply, as for a peer-resident root transfer, so the ring reruns the
+    ///   fault against live descriptors;
+    /// - another holder has the root: "not now". The MM's `Reservations`
+    ///   release is observed before the single rerun probe, and the ring parks
+    ///   on it and reruns the fault once that holder settles;
+    /// - the selected incarnation is still live: a broken invariant (fatal).
+    ///
+    /// No lock is held across the probe: the root is tried once, never
+    /// waited for, so no holder can be blocked by this host lane. A source is
+    /// released only through a later host-file request that carries the ring
+    /// owner's retirement, after that owner committed the node's removal, so
+    /// this needs no MM editor pause to read a settled verdict.
+    fn supply_absent_source(
+        self,
+        window: carrick_el1_abi::PortalGrantWindow,
+        deliver: for<'z> fn(
+            &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+            carrick_sched_core::Waker,
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                'z,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ),
+    ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+        use carrick_core::mm::reservation::{AbsentFileSource, verify_absent_file_source};
+        use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
+        use carrick_sched_core::refusal::{
+            Attempt, ContentionSource, Refusal, ReleaseCause, Settled,
+        };
+        use carrick_sched_core::spaces::notification::{
+            SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
+        };
+        let custody = Arc::clone(&self.custody);
+        let handle = self.request().identity.birth.mm;
+        if window.operation.mm.raw() != handle.mm().raw() {
+            return Err(stale());
+        }
+        let region = retained_abi_region(&custody).ok_or_else(|| stale())?;
+        let (_, zone) = stopped_records(
+            region,
+            carrick_guest_arch::CpuId::new(u32::from(self.slot.raw())),
+        )
+        .ok_or_else(|| stale())?;
+        let table = super::retained_reservations(region).ok_or_else(|| stale())?;
+        let bootstrap = region
+            .record_ptr::<u8>(carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize)
+            .and_then(core::ptr::NonNull::new)
+            .ok_or_else(|| stale())?;
+        let resolver = super::HostMetadataExtentResolver {
+            custody: &custody,
+            generation: custody.live_generation().ok_or_else(|| stale())?,
+        };
+        let release = SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Function(deliver),
+        };
+        let source = zone
+            .space_entry(core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?)
+            .ok_or_else(|| stale())?
+            .notifications(handle.incarnation())
+            .map_err(|_| stale())?;
+        // The fatal verdict leaves the probe as its settled value.
+        let verdict = source.contend(|| {
+            // SAFETY: `bootstrap` aliases the retained carrier region's whole
+            // bootstrap metadata arena, mapped for this stopped service, and
+            // `resolver` pins this live carrier generation's dynamic extents.
+            match unsafe { verify_absent_file_source(table, release, &resolver, bootstrap, window) }
+            {
+                Ok(AbsentFileSource::Raced) => Ok(()),
+                Ok(AbsentFileSource::Busy) => Err(Attempt::Contended(ReleaseCause::Space(
+                    SpaceWaitCause::Reservations,
+                ))),
+                Err(fault) => Err(Attempt::Settled(Settled::Guest(fault))),
+            }
+        });
+        match verdict {
+            Ok(()) => self.complete(true),
+            Err(Refusal::Contended(ticket)) => {
+                // SAFETY: stopped_records borrowed this zone from the retained
+                // custody that authenticated this service's exact carrier.
+                let authority = unsafe { PortalWaitAuthority::from_retained_zone(zone, handle) };
+                let wait = ticket.into_portal_wait(&authority).map_err(|_| stale())?;
+                self.complete_wait(wait)
+            }
+            Err(Refusal::Guest(fault)) => Err(TrapError::Hypervisor(fault.to_string())),
+            Err(Refusal::Invariant(_)) => Err(stale()),
+        }
     }
     /// Reserve delivery against cancellation before making the physical reply
     /// consumable. Cancellation before delivery rolls back while retaining the
@@ -1213,7 +1320,7 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
         let window = match self.cow {
             Some(carrick_core_abi::service::ServiceFaultSupply::Cow(window)) => window,
             Some(carrick_core_abi::service::ServiceFaultSupply::Backing(window)) => {
-                return self.supply_backing(window);
+                return self.supply_backing(window, deliver);
             }
             Some(carrick_core_abi::service::ServiceFaultSupply::Prepared(window)) => {
                 return self.supply_prepared(window);
