@@ -2231,19 +2231,9 @@ pub(super) fn complete_ipc_el0<E: ThreadedEngine>(
 /// terminal zone wait (`ZoneWaitResume::Terminal`), through the HVF
 /// `host_ipc::interrupt(..., IpcCause::Control)` path. Replayable
 /// `Metadata`/`PreparedEdit`/`AnonymousEdit` tokens own no IPC arena slot.
-#[cfg_attr(
-    not(any(
-        test,
-        all(
-            feature = "platform-linux",
-            target_os = "linux",
-            target_arch = "aarch64"
-        )
-    )),
-    expect(
-        dead_code,
-        reason = "only soft A64 terminal zone-wait retirement (soft_a64.rs) calls it; HVF retires via Active handback"
-    )
+#[allow(
+    dead_code,
+    reason = "only the soft A64 carrier (aarch64 Linux builds) calls it outside tests; HVF retires via Active handback. An expect would need a backend cfg, which raises neutral backend_cfg debt (#3734)"
 )]
 pub(super) fn retire_terminal_custody<E: ThreadedEngine>(
     dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
