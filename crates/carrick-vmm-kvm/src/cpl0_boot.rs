@@ -271,7 +271,20 @@ pub(crate) struct ProductionRunContext {
     file_execution: Arc<RwLock<()>>,
     slot: usize,
     pub(crate) maintenance_root: Option<RootGpa>,
+    #[cfg(feature = "test-fixtures")]
+    admission_fixture: Option<AdmissionFixtureHook>,
 }
+
+/// Observe the boundary around a real worker run and its admission probe.
+#[cfg(feature = "test-fixtures")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmissionFixtureEvent {
+    BeforeEntry(usize),
+    Busy(usize),
+}
+
+#[cfg(feature = "test-fixtures")]
+type AdmissionFixtureHook = Arc<dyn Fn(AdmissionFixtureEvent) + Send + Sync>;
 
 impl ProductionRunContext {
     pub(crate) fn physical_slot(&self) -> carrick_guest_arch::CpuId {
@@ -286,14 +299,25 @@ impl ProductionRunContext {
         // SAFETY: the retained RAM owns this aligned table for the entire
         // worker lifetime. The guest and host access its published atomics.
         let table = unsafe { &*table };
-        run_member(
+        #[cfg(feature = "test-fixtures")]
+        if let Some(hook) = &self.admission_fixture {
+            hook(AdmissionFixtureEvent::BeforeEntry(self.slot));
+        }
+        let result = run_member(
             cpu,
             table,
             self.slot,
             &self.vm,
             Some(&self.actual_run[self.slot]),
             &self.file_execution,
-        )
+        );
+        #[cfg(feature = "test-fixtures")]
+        if let Some(hook) = &self.admission_fixture
+            && matches!(result, Err(TrapError::ExecutionAdmissionBusy))
+        {
+            hook(AdmissionFixtureEvent::Busy(self.slot));
+        }
+        result
     }
 }
 
@@ -301,6 +325,8 @@ pub struct Cpl0Carrier {
     pub(crate) cpus: Vec<KvmVcpu>,
     pub(crate) custody: KvmBootstrapCustody,
     topology: carrick_hal::carrier::CarrierTopology<KvmX86Carrier>,
+    #[cfg(feature = "test-fixtures")]
+    admission_fixture: Option<AdmissionFixtureHook>,
 }
 
 struct BootInputs {
@@ -379,6 +405,15 @@ impl FixtureOwedReturnHolderHold {
 }
 
 impl Cpl0Carrier {
+    /// Observe physical worker entry after bootstrap has finished.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fixture_observe_worker_admission(
+        &mut self,
+        hook: impl Fn(AdmissionFixtureEvent) + Send + Sync + 'static,
+    ) {
+        self.admission_fixture = Some(Arc::new(hook));
+    }
+
     /// At the first drain that finds the shared owed-return table full, the
     /// carrier holds every holder's real editor word, as active ring editors
     /// would, until [`FixtureOwedReturnHolderHold::release`]. The hold
@@ -800,15 +835,19 @@ impl Cpl0Carrier {
             .custody
             .worker_root_state(&carrick_x86::snapshot(&self.cpus[0])?)?;
         let runs = (0..self.cpus.len())
-            .map(|index| self.production_run_context(index))
+            .map(|index| {
+                let context = self.production_run_context(index)?;
+                #[cfg(feature = "test-fixtures")]
+                let context = ProductionRunContext {
+                    admission_fixture: self.admission_fixture.clone(),
+                    ..context
+                };
+                Ok::<_, TrapError>(context)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let shared_vm = self.custody.memory().vm().vm_handle();
         // The clock owner took its ring realtime word before the split.
-        let Self {
-            cpus,
-            custody,
-            topology: _,
-        } = self;
+        let Self { cpus, custody, .. } = self;
         let children = crate::carrier_cpu::CarrierChildBindings::default();
         let workers = cpus
             .into_iter()
@@ -1293,6 +1332,8 @@ impl Cpl0Carrier {
         Ok(Self {
             cpus,
             topology,
+            #[cfg(feature = "test-fixtures")]
+            admission_fixture: None,
             custody: KvmBootstrapCustody::new(
                 vm,
                 ram,
@@ -2673,6 +2714,8 @@ impl Cpl0HostCustodyKvmExt for KvmBootstrapCustody {
             file_execution: Arc::clone(self.file_execution()),
             slot,
             maintenance_root: self.maintenance_root(),
+            #[cfg(feature = "test-fixtures")]
+            admission_fixture: None,
         })
     }
 }
