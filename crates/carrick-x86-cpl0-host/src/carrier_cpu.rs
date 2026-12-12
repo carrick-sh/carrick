@@ -906,8 +906,8 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         Ok(())
     }
     /// Run one exclusively loaded task until the next physical exit. A failed
-    /// guest run or malformed exit poisons custody; a successful boundary copies
-    /// the complete architectural image before handing it to task policy.
+    /// guest run or malformed exit poisons custody. A refusal before physical
+    /// entry leaves the stopped image and pending backend I/O in place.
     /// The vCPU remains loaded until the caller settles any pending backend I/O.
     pub fn run_loaded(
         &mut self,
@@ -924,11 +924,18 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
                 "carrier run refused: the root's exec settlement is not consumed",
             ));
         }
-        if let Some(debug) = &self.debug {
-            debug.phase.store(1, Ordering::Release);
-        }
+        let previous_phase = self
+            .debug
+            .as_ref()
+            .map(|debug| debug.phase.swap(1, Ordering::AcqRel));
         let raw = match armed.run(&mut self.io) {
             Ok(exit) => exit,
+            Err(error @ TrapError::ExecutionAdmissionBusy) => {
+                if let Some((debug, phase)) = self.debug.as_ref().zip(previous_phase) {
+                    debug.phase.store(phase, Ordering::Release);
+                }
+                return Err(error);
+            }
             Err(error) => {
                 if let Some(debug) = &self.debug {
                     debug.phase.store(4, Ordering::Release);
