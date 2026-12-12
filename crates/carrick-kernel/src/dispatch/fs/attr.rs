@@ -672,15 +672,7 @@ impl<'a> FsView<'a> {
             if let Err(errno) = result {
                 return DispatchOutcome::errno(errno);
             }
-            if let Some(mut open) = crate::kernel::FileDescription::write_for_io(description)
-                && let OpenDescription::HostFile { metadata, .. } = &mut *open
-            {
-                metadata.mode = mode;
-            }
-            self.notify_attrib(context, target_tid, &path);
-            return DispatchOutcome::Returned { value: 0 };
-        }
-        if let Some(m) = self.fs.vfs_mounts.resolve(&path) {
+        } else if let Some(m) = self.fs.vfs_mounts.resolve(&path) {
             if let Err(errno) = m.vfs.chmod(&m.full_path, mode) {
                 return DispatchOutcome::errno(errno);
             }
@@ -706,8 +698,11 @@ impl<'a> FsView<'a> {
                     host_fd, metadata, ..
                 } => {
                     metadata.mode = mode;
-                    if let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) =
-                        host_fd.layer_fd()
+                    // A held lower's mode already landed on its verified
+                    // copy above (#3963).
+                    if !held_lower
+                        && let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) =
+                            host_fd.layer_fd()
                     {
                         self.fs.rootfs_vfs.fset_mode(writable, mode);
                     }
