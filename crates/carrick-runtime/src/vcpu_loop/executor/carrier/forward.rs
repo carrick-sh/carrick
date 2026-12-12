@@ -997,6 +997,24 @@ impl ForwardStats {
 
     /// Refusals of a forward the stopped task's authority cannot serve are
     /// counted beside the ENOSYS refusals, so a refused run shows them.
+    /// Settle a lowered forward on a carrier whose ring retires every guest
+    /// thread, its leader too (the x86 CPL0 carrier, #3958): a host thread
+    /// retirement is a typed, counted invariant refusal that returns before
+    /// any run-exit publication, never the run's exit with the thread's
+    /// code. Every other action passes through unchanged and uncounted.
+    pub(crate) fn refuse_host_thread_retirement(
+        &self,
+        action: ForwardAction,
+    ) -> Result<ForwardAction, TrapError> {
+        if let ForwardAction::RetireThread(_) = action {
+            self.record_authority_refusal(ForwardAuthorityRefusal::HostThreadRetirement)?;
+            return Err(TrapError::Hypervisor(
+                ForwardAuthorityRefusal::HostThreadRetirement.to_string(),
+            ));
+        }
+        Ok(action)
+    }
+
     pub(crate) fn record_authority_refusal(
         &self,
         refusal: ForwardAuthorityRefusal,

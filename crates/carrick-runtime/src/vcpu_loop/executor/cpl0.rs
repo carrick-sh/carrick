@@ -814,7 +814,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 );
             }
             Cpl0ForwardDecision::Immediate(disposition) => {
-                match settle_cpl0_forward_action(lower_forwarded_outcome(disposition), &self.stats)?
+                match self
+                    .stats
+                    .refuse_host_thread_retirement(lower_forwarded_outcome(disposition))?
                 {
                     ForwardAction::Complete(value) => {
                         lane.seat_mut().complete_forward(task, token, value)?
@@ -1691,23 +1693,6 @@ impl TaskBindingResolver<Cpl0TaskBinding> for Cpl0TaskBindingDirectory {
     }
 }
 
-/// Settle a lowered CPL0 forward before the carrier acts on it. The ring
-/// retires every CPL0 thread, its leader too (#3958): a host thread
-/// retirement is a typed, counted invariant refusal that returns before
-/// any run-exit publication, never the run's exit with the thread's code.
-fn settle_cpl0_forward_action(
-    action: ForwardAction,
-    stats: &ForwardStats,
-) -> Result<ForwardAction, TrapError> {
-    if let ForwardAction::RetireThread(_) = action {
-        stats.record_authority_refusal(ForwardAuthorityRefusal::HostThreadRetirement)?;
-        return Err(TrapError::Hypervisor(
-            ForwardAuthorityRefusal::HostThreadRetirement.to_string(),
-        ));
-    }
-    Ok(action)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1840,10 +1825,9 @@ mod tests {
     fn cpl0_forward_refuses_a_host_thread_retirement_before_any_run_exit() {
         use crate::vcpu_loop::executor::carrier::forward::GuestExitStatus;
         let stats = ForwardStats::default();
-        let refused = settle_cpl0_forward_action(
-            ForwardAction::RetireThread(GuestExitStatus::from_linux_code(5)),
-            &stats,
-        );
+        let refused = stats.refuse_host_thread_retirement(ForwardAction::RetireThread(
+            GuestExitStatus::from_linux_code(5),
+        ));
         let Err(TrapError::Hypervisor(message)) = refused else {
             panic!("a host thread retirement must be refused: {refused:?}");
         };
@@ -1858,11 +1842,11 @@ mod tests {
             vec![ForwardAuthorityRefusal::HostThreadRetirement]
         );
 
-        let ended = settle_cpl0_forward_action(
-            ForwardAction::EndProcess(GuestTerminal::Exited(GuestExitStatus::from_linux_code(7))),
-            &stats,
-        )
-        .expect("a process end is the carrier's to publish");
+        let ended = stats
+            .refuse_host_thread_retirement(ForwardAction::EndProcess(GuestTerminal::Exited(
+                GuestExitStatus::from_linux_code(7),
+            )))
+            .expect("a process end is the carrier's to publish");
         assert!(matches!(
             ended,
             ForwardAction::EndProcess(GuestTerminal::Exited(status)) if status.code() == 7
