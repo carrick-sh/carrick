@@ -2962,6 +2962,155 @@ pub fn run_soft_a64_root(
     Ok((run, metrics))
 }
 
+/// Live EL1 counters mapped at `EL1_COUNTERS_BASE` in the soft engine's stage-2
+/// region. Returns `None` when the EL1 region is not mapped or misaligned.
+fn soft_el1_counters(
+    engine: &SoftAarch64Engine<HostBlockRunner>,
+) -> Option<&carrick_el1_abi::Counters> {
+    use carrick_el1_abi::{Counters, EL1_COUNTERS_BASE};
+    let ptr = carrick_hal::GuestVmBackend::host_ptr(
+        engine.backend(),
+        EL1_COUNTERS_BASE,
+        size_of::<Counters>(),
+    )?;
+    if ptr.align_offset(align_of::<Counters>()) != 0 {
+        return None;
+    }
+    // SAFETY: `engine`'s stage-2 maps `size_of::<Counters>()` bytes at the
+    // aligned `EL1_COUNTERS_BASE` for as long as `engine` lives, and every
+    // field of `Counters` is an atomic valid for any bit pattern.
+    Some(unsafe { &*ptr.cast::<Counters>() })
+}
+
+/// Run an already-prepared `carrick run` container on the soft A64 carrier
+/// through the shared executor pool (#3953 L8a): preserves the prepared
+/// `SyscallDispatcher` (OCI rootfs, bind mounts, credentials, seccomp, stdio
+/// sink, namespaces, extensions), drives the root via [`drive_root_pool`]
+/// (sharing host signal ingress and deadline driving with `debug soft-run`),
+/// publishes terminal census / `ExecutionWitness`, and retires the carrier in
+/// its exact order on both success and failure.
+pub(crate) fn run_prepared_soft_a64_root(
+    dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
+    config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+) -> Result<carrick_kernel::run_result::RunResult, carrick_kernel::run_result::RuntimeError> {
+    use carrick_kernel::run_result::{RunResult, RuntimeError};
+    use carrick_softcpu_aarch64_host::{
+        SoftRootTaskState, SoftRootView, boot_soft_root_with_dispatcher,
+    };
+
+    let census_scope = dispatcher.container().launch().carrier_scope_id.clone();
+    let seats = Arc::new(SoftA64SeatFactory::unsupplied());
+    let executor = HostBlockRunner::new()
+        .map_err(|e| RuntimeError::CarrierFailed(format!("HostBlockRunner::new failed: {e:?}")))?;
+    let boot = boot_soft_root_with_dispatcher(
+        dispatcher,
+        config,
+        executor,
+        SoftRootTaskState::PublishedByPool,
+    )?;
+    crate::el1_census::init_from_env();
+    let driven = drive_root_pool(
+        config,
+        RootDriverStop::default(),
+        None,
+        &seats,
+        Some(boot.into_carrier()),
+    );
+    let Some(mut carrier) = seats.take_back() else {
+        return Err(RuntimeError::CarrierFailed(driven.err().unwrap_or_else(
+            || "the soft A64 pool completed without returning its carrier".to_owned(),
+        )));
+    };
+    let result = driven
+        .map_err(RuntimeError::CarrierFailed)
+        .and_then(|driven| {
+            let SharedForwardHost {
+                dispatcher: host_dispatcher,
+                reporter,
+                ..
+            } = driven.host;
+            drop(host_dispatcher);
+            let reporter = Arc::try_unwrap(reporter).map_err(|_| {
+                RuntimeError::CarrierFailed("the soft A64 reporter outlived its pool".to_owned())
+            })?;
+            let SoftRootView {
+                engine, dispatcher, ..
+            } = carrier.root_view().ok_or_else(|| {
+                RuntimeError::CarrierFailed("the returned soft A64 carrier has no root".to_owned())
+            })?;
+            let mut report = reporter.snapshot();
+            if let Some(counters) = soft_el1_counters(engine) {
+                if crate::el1_census::enabled() {
+                    crate::el1_census::publish_counters_terminal(
+                        Some(&census_scope),
+                        counters,
+                        carrick_spec::syscall_census::CensusIsa::Aarch64,
+                        None,
+                    )
+                    .map_err(|error| {
+                        RuntimeError::CarrierFailed(format!("publish terminal census: {error}"))
+                    })?;
+                }
+                report.set_ring_refusals(crate::el1_census::ring_refusals(
+                    counters,
+                    carrick_spec::syscall_census::CensusIsa::Aarch64,
+                ));
+            }
+            let census = driven.report.reply_census;
+            report.execution_witness = Some(crate::compat::ExecutionWitness {
+                backend: "soft-a64".to_owned(),
+                guest_entries: driven.metrics.executor_entries,
+                portal_exits: census.total(),
+                host_forwards: census.kernel_dispatched,
+                anonymous_private_pages: 0,
+                anonymous_private_mms: Vec::new(),
+                cross_mm_private_aliases: 0,
+                peer_active_private_grants: 0,
+                shootdown_rendezvous: 0,
+                host_stage2_faults: None,
+                large_page_windows: 0,
+                reservation_node_banks: 0,
+                physical_crossing_families: Vec::new(),
+                host_forward_families: Vec::new(),
+                guest_refusal_families: Vec::new(),
+                fork_stock_families: Vec::new(),
+                peak_memslots: 0,
+                live_memslots: 0,
+                live_window_slots: 0,
+                reclaimed_window_slots: 0,
+                fork_admission_refusal: None,
+            });
+            let (stdout, stderr) = {
+                let dispatcher = dispatcher.lock().map_err(|_| {
+                    RuntimeError::CarrierFailed("soft A64 dispatcher poisoned".to_owned())
+                })?;
+                (dispatcher.stdout(), dispatcher.stderr())
+            };
+            let (exit_code, terminating_signal) = match driven.terminal {
+                GuestTerminal::Exited(status) => (status.code(), None),
+                GuestTerminal::Signaled(signal) => {
+                    (signal.shell_status(), Some(i32::from(signal.signum())))
+                }
+            };
+            Ok(RunResult {
+                exit_code,
+                terminating_signal,
+                stdout,
+                stderr,
+                traps: usize::try_from(driven.metrics.executor_entries).unwrap_or(usize::MAX),
+                report,
+                trap_limit_hit: false,
+                terminal_reason: None,
+            })
+        });
+    // The one release: no `?` stands between take-back and `retire()`, and an
+    // unwind drops `carrier` through the same order.
+    let retired = carrier.retire().map_err(RuntimeError::CarrierFailed);
+    let run = result?;
+    let _engine = retired?;
+    Ok(run)
+}
+
 /// Where a witness stops the production root driver, to show that the
 /// carrier retires in its one order from every way out
 /// (`carrier-pool-test-control` only; a product build has no such stop).
