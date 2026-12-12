@@ -12026,22 +12026,44 @@ fn loaded_pool_preserves_run_on_file_admission_busy() {
     let elf = native_exit_fixture("native_exec_marker.S");
     let (carrier, root, dispatcher) = boot_initial_mm_carrier(&elf, ROOT_AFFINITY_LOADED);
     let execution = Arc::clone(carrier.custody().file_execution());
+    let enrolled = execution.fixture_observe_enrollment();
+    let kernel = Arc::clone(root.kernel());
+    let owner = root.thread().key();
     let first = Once::new();
 
     let result = std::thread::scope(|scope| {
         let (request, requested) = mpsc::channel();
         let (acquired, held) = mpsc::channel();
-        let (release, released) = mpsc::channel();
         scope.spawn(move || {
             requested.recv().expect("loaded seat requested contention");
-            let _guard = execution
-                .try_write()
+            let guard = execution
+                .fixture_try_write()
                 .expect("exclusive admission on the stopped single CPU");
             acquired.send(()).expect("report exclusive file admission");
-            released.recv().expect("release exclusive file admission");
+            let enrollment = enrolled.recv_timeout(Duration::from_secs(8));
+            let rows = kernel
+                .debug_aux_provider()
+                .map(|provider| provider.scheduler_rows());
+            drop(guard);
+            enrollment.expect("the pool did not enroll on the writer's release");
+            let rows = rows.expect("installed scheduler census");
+            let wait = rows[0].host_wait.as_ref().expect("host wait census");
+            assert_eq!((wait.entered, wait.resumed), (1, 0));
+            let [slot] = wait.slots.as_slice() else {
+                panic!("expected one lent CPU slot: {:?}", wait.slots);
+            };
+            assert_eq!((slot.cpu, slot.owner), (0, None));
+            let [waiter] = slot.waiters.as_slice() else {
+                panic!("expected exactly the loaded owner: {:?}", slot.waiters);
+            };
+            assert_eq!(
+                (waiter.thread.tid, waiter.thread.serial),
+                (owner.tid.raw(), owner.serial.raw())
+            );
+            assert!(!waiter.returning);
         });
         let held = std::sync::Mutex::new(held);
-        let result = try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
+        try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
             carrier,
             root,
             dispatcher,
@@ -12053,14 +12075,11 @@ fn loaded_pool_preserves_run_on_file_admission_busy() {
                     held.lock().unwrap().recv().expect("file admission is held");
                 });
             }),
-        );
-        release
-            .send(())
-            .expect("release file admission after the pool verdict");
-        result
+        )
     });
 
     let outcome = result.expect("pre-entry contention must not end the run");
+    assert_eq!(outcome.teardown_death, None);
     assert_eq!(
         (outcome.run.exit_code, outcome.run.stdout.as_slice()),
         (0, &b"X\n"[..])
@@ -12102,7 +12121,9 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
         let (peer_entering, peer_ready) = mpsc::channel();
         scope.spawn(move || {
             requested.recv().expect("idle peer requested contention");
-            let guard = execution.try_write().expect("both CPUs are stopped");
+            let guard = execution
+                .fixture_try_write()
+                .expect("both CPUs are stopped");
             acquired.send(()).expect("holder acquired writer");
             relinquish.recv().expect("idle peer refusal observed");
             drop(guard);
