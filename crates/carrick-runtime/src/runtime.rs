@@ -1189,10 +1189,17 @@ where
                 complete_single_threaded_syscall(runtime, &mut completion, &reporter, value)?;
                 last_syscall_retval = Some(value);
             }
+            // This loop is the whole process's host scheduler: it serves
+            // `sched_yield` itself. A carrier forward never does (#3951:
+            // the shared forward core refuses it as wire-in-ring).
+            DispatchOutcome::SchedulerYield => {
+                std::thread::yield_now();
+                complete_single_threaded_syscall(runtime, &mut completion, &reporter, 0)?;
+                last_syscall_retval = Some(0);
+            }
             // The neutral outcomes settle in the shared forward core, the
             // same on every carrier (#3631 L2b).
             neutral @ (DispatchOutcome::ZoneFutexWoken { .. }
-            | DispatchOutcome::SchedulerYield
             | DispatchOutcome::SignalDeath { .. }) => {
                 use crate::vcpu_loop::executor::carrier::forward::{
                     ForwardDisposition, NeutralOutcome, serve_neutral,
@@ -3077,6 +3084,27 @@ mod tests {
         assert!(completion.is_none());
         assert_eq!(reporter.snapshot().summary.syscall_invocations, 1);
         assert_eq!(reporter.snapshot().summary.syscall_returns_ok, 1);
+    }
+
+    /// #3951: this host syscall loop is its process's own scheduler, so it
+    /// serves `sched_yield` (canonical 124) with 0. Only a carrier forward
+    /// refuses it, as wire-in-ring, in the shared forward core.
+    #[test]
+    fn host_syscall_loop_serves_sched_yield_with_zero() {
+        let mut runtime = RetryCompletionTrap {
+            syscalls: std::collections::VecDeque::from([
+                scripted_syscall(124, [0x7f, 0, 0, 0, 0, 0]),
+                scripted_syscall(94, [7, 0, 0, 0, 0, 0]),
+            ]),
+            ..Default::default()
+        };
+
+        let result =
+            run_combined_syscall_loop_with_dispatcher(&mut runtime, SyscallDispatcher::new(), 3)
+                .unwrap();
+
+        assert_eq!(result.exit_code, 7);
+        assert_eq!(runtime.completed, [0]);
     }
 
     #[test]
