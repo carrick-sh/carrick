@@ -1585,4 +1585,69 @@ mod tests {
             "no security-opt for a default-confined suite: {argv:?}"
         );
     }
+
+    #[test]
+    fn run_one_preserves_exit_code_and_records_exit_signal_separately() {
+        let pid = std::process::id();
+        let deadline = CarrickDeadline {
+            declared_s: 5,
+            effective_s: 5,
+            origin: DeadlineOrigin::Declared,
+        };
+
+        let mut exit_cmd = Command::new("/bin/sh");
+        exit_cmd.args(["-c", "exit 7"]);
+        let exited = run_one(
+            exit_cmd,
+            vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
+            deadline,
+            &format!("test-exit-{pid}"),
+            Engine::Evidence,
+            None,
+        )
+        .expect("run_one exit");
+        assert_eq!(exited.exit_code, 7);
+        assert_eq!(exited.exit_signal, None);
+        assert!(!exited.timed_out);
+        assert_eq!(exited.raw().exit_code, 7);
+
+        let mut sig_cmd = Command::new("/bin/sh");
+        sig_cmd.args(["-c", "kill -ABRT $$"]);
+        let signaled = run_one(
+            sig_cmd,
+            vec!["/bin/sh".into(), "-c".into(), "kill -ABRT $$".into()],
+            deadline,
+            &format!("test-sig-{pid}"),
+            Engine::Evidence,
+            None,
+        )
+        .expect("run_one signal");
+        assert_eq!(
+            signaled.exit_code, -1,
+            "signal termination must preserve pre-existing exit_code = -1"
+        );
+        assert_eq!(signaled.exit_signal, Some(libc::SIGABRT));
+        assert!(!signaled.timed_out);
+        assert_eq!(signaled.raw().exit_code, -1);
+
+        let mut hang_cmd = Command::new("/bin/sh");
+        hang_cmd.args(["-c", "exec sleep 10"]);
+        let hung = run_one(
+            hang_cmd,
+            vec!["/bin/sh".into(), "-c".into(), "exec sleep 10".into()],
+            CarrickDeadline {
+                declared_s: 1,
+                effective_s: 1,
+                origin: DeadlineOrigin::Declared,
+            },
+            &format!("test-hang-{pid}"),
+            Engine::Evidence,
+            None,
+        )
+        .expect("run_one timeout");
+        assert_eq!(hung.exit_code, -1);
+        assert_eq!(hung.exit_signal, None);
+        assert!(hung.timed_out);
+        assert_eq!(hung.raw().exit_code, -1);
+    }
 }

@@ -355,12 +355,40 @@ pub fn extract_refusals(stderr: &str) -> Vec<RefusalSummaryEntry> {
     entries
 }
 
+/// Strip ECMA-48 ANSI CSI escape sequences (`ESC [ <params> <final>`) so
+/// `tracing_subscriber` color codes do not leak into `first_error_line` or
+/// `failures.md` cells and waste the single-line character budget.
+fn strip_ansi_csi(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B && bytes.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < bytes.len() && (0x20..=0x3F).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn normalize_single_line(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    strip_ansi_csi(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn looks_like_error_line(raw: &str) -> bool {
-    let trimmed = raw.trim();
+    let clean = strip_ansi_csi(raw);
+    let trimmed = clean.trim();
     if trimmed.is_empty()
         || trimmed.starts_with(MARKER)
         || trimmed == "Traceback (most recent call last):"
@@ -381,6 +409,8 @@ fn looks_like_error_line(raw: &str) -> bool {
         "Fatal Python error:",
         "Assertion ",
         "assertion failed",
+        "carrick: configuration refused:",
+        "carrick: error:",
     ];
     if PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
         return true;
@@ -388,6 +418,7 @@ fn looks_like_error_line(raw: &str) -> bool {
     const SUBSTRINGS: &[&str] = &[
         "carrick fatal [",
         "carrick: FATAL:",
+        " ERROR ",
         "panicked at ",
         "Fatal Python error:",
         "Segmentation fault",
@@ -1220,5 +1251,38 @@ mod tests {
         )]);
         assert!(all_green.contains("Non-match rows: **0 / 1** (all rows matched)"));
         assert!(!all_green.contains("### Non-match rows"));
+    }
+
+    #[test]
+    fn first_error_line_and_markdown_strip_ansi_csi_sequences() {
+        let stderr = concat!(
+            "\x1b[2m2026-12-09T01:57:58.000000Z\x1b[0m \x1b[32mINFO\x1b[0m boot: starting\n",
+            "\x1b[2m2026-12-09T01:57:58.943407Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mcarrick_runtime::vcpu_loop::executor::settlement\x1b[0m\x1b[2m:\x1b[0m executor failed a claimed task \x1b[3mreason\x1b[0m\x1b[2m=\x1b[0mSnapshotRestoreFailed\n",
+        );
+        let first = extract_first_error_line(None, stderr, "", &[]).expect("error line extracted");
+        assert!(
+            !first.contains('\x1b'),
+            "ANSI escape leaked into first_error_line: {first:?}"
+        );
+        assert!(
+            first.contains("ERROR carrick_runtime::vcpu_loop::executor::settlement:"),
+            "expected tracing ERROR line to win over preceding INFO line: {first}"
+        );
+        assert!(first.contains("reason=SnapshotRestoreFailed"), "{first}");
+
+        let mut row = sample_report(
+            "cpython-fnmatch",
+            Verdict::CarrickCrash,
+            SuiteOutcome::Empty,
+        );
+        let (diag, _, _) =
+            build_row_diagnostics(Some(125), None, false, b"", stderr.as_bytes(), &[]);
+        row.diagnostics = Some(diag);
+        let md = render_failures_markdown(&[row]);
+        assert!(
+            !md.contains('\x1b'),
+            "ANSI escape leaked into failures.md: {md:?}"
+        );
+        assert!(md.contains("reason=SnapshotRestoreFailed"), "{md}");
     }
 }
