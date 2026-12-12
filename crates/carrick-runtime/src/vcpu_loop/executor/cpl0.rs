@@ -77,6 +77,7 @@ use crate::vcpu_loop::signal_ingress_producer::{
 };
 use carrick_hal::x8664_arch::{SyscallNorm, X8664GuestArch};
 use carrick_kernel::compat::CompatReporter;
+use carrick_kernel::dispatch::core_publication::CoreReceipt;
 use carrick_kernel::dispatch::{
     DispatchOutcome, FdWaitCompletion, StdioReadiness, SyscallDispatcher, SyscallRequest, WaitFds,
 };
@@ -112,10 +113,12 @@ pub(crate) enum InitialProcessExit {
 impl InitialProcessExit {
     /// The owned exit of a process a signal ended: the one place an x86
     /// exit service builds a signaled wait status (a forward's signal death
-    /// and an exec killed past its point of no return).
-    fn signaled(signal: u8, core_dumped: bool, exits: usize) -> Self {
+    /// and an exec killed past its point of no return). Its core-dumped bit
+    /// is `core`'s, the receipt of a core publication (#3989): a signal's
+    /// core-class default action is not one, and a literal is not either.
+    fn signaled(signal: u8, core: CoreReceipt, exits: usize) -> Self {
         Self::OwnedExit {
-            status: Self::signaled_status(signal, core_dumped),
+            status: Self::signaled_status(signal, core),
             exits,
         }
     }
@@ -123,9 +126,9 @@ impl InitialProcessExit {
     /// The wait status [`Self::signaled`] publishes.
     fn signaled_status(
         signal: u8,
-        core_dumped: bool,
+        core: CoreReceipt,
     ) -> carrick_personality_linux::lifecycle::LinuxWaitStatus {
-        carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(signal, core_dumped)
+        carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(signal, core.core_dumped())
     }
 }
 
@@ -151,6 +154,46 @@ pub(crate) fn initial_process_exit(exit: PhysicalProcessExit, exits: usize) -> I
 #[cfg(test)]
 mod root_exit_validation_tests {
     use super::*;
+
+    /// #3989: a signal death this exit service publishes with no core
+    /// publication carries the bare signal, whatever the signal's class
+    /// (SIGSEGV and SIGSYS default to "core", SIGKILL does not).
+    #[test]
+    fn a_signaled_exit_without_a_core_publication_sets_no_core_bit() {
+        for signal in [9_u8, 11, 31] {
+            let InitialProcessExit::OwnedExit { status, exits: 3 } =
+                InitialProcessExit::signaled(signal, CoreReceipt::UNPUBLISHED, 3)
+            else {
+                panic!("a signal death is an owned exit");
+            };
+            assert_eq!(status.raw(), i32::from(signal));
+            assert_eq!(
+                status.terminal_status(),
+                Ok(carrick_sched_core::process::TerminationStatus::signaled(
+                    u32::from(signal),
+                    false
+                ))
+            );
+        }
+    }
+
+    /// The ring's own published status keeps the bit the ring decided: the
+    /// lowering neither adds nor drops it.
+    #[test]
+    fn a_ring_published_signal_keeps_its_published_core_bit() {
+        for (core_dump, raw) in [(false, 11), (true, 11 | 0x80)] {
+            let outcome = initial_process_exit(
+                PhysicalProcessExit::Exited(
+                    carrick_sched_core::process::TerminationStatus::signaled(11, core_dump),
+                ),
+                2,
+            );
+            let InitialProcessExit::OwnedExit { status, exits: 2 } = outcome else {
+                panic!("a valid ring signal death is an owned exit: {outcome:?}");
+            };
+            assert_eq!(status.raw(), raw);
+        }
+    }
 
     #[test]
     fn invalid_signal_root_exits_are_typed_run_failures() {
@@ -755,9 +798,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                         return Ok(ExecutorExit::Exited);
                     }
                     ForwardAction::EndProcess(GuestTerminal::Signaled(signal)) => {
+                        // The dispatcher's signal death (a policy, seccomp
+                        // or CPU-budget kill) captures and publishes no
+                        // core, so its terminal carries no publication.
                         lane.publish_exit(InitialProcessExit::signaled(
                             signal.signum(),
-                            false,
+                            CoreReceipt::UNPUBLISHED,
                             exited,
                         ))?;
                         return Ok(ExecutorExit::Exited);
@@ -1217,8 +1263,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                         None => ExecutorExit::ResumeEl1,
                         Some(killed) => {
                             let signal = carrick_signal_core::policy::ExecPastNoReturn::SIGNAL;
-                            let status =
-                                InitialProcessExit::signaled_status(signal.number() as u8, true);
+                            let status = InitialProcessExit::signaled_status(
+                                signal.number() as u8,
+                                killed.core,
+                            );
                             tracing::error!(
                                 target: "carrick::exec",
                                 cause = %killed.cause,

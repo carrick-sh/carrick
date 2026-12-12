@@ -19,11 +19,65 @@ pub struct CoreProcessSnapshot {
     pub dumpable: bool,
 }
 
+/// A core file this dispatcher published in the guest filesystem.
+///
+/// Only [`SyscallDispatcher::publish_core_atomic`]'s rename mints one: the
+/// private field keeps every other crate from building it.
+///
+/// ```compile_fail
+/// let _ = carrick_kernel::dispatch::core_publication::CorePublication {
+///     path: String::new(),
+///     bytes: 0,
+///     generation: 0,
+/// };
+/// ```
 #[derive(Clone, Debug)]
 pub struct CorePublication {
     pub path: String,
     pub bytes: usize,
     pub generation: u64,
+    published: (),
+}
+
+impl CorePublication {
+    /// The receipt of this publication, for the terminal's wait status.
+    pub const fn receipt(&self) -> CoreReceipt {
+        CoreReceipt { published: true }
+    }
+}
+
+/// Whether a core dump was published for a process's terminal signal: the
+/// one fact a signaled wait status takes its core-dumped bit from
+/// (`WCOREDUMP` in `wait(2)`, `CLD_DUMPED` in `sigaction(2)`).
+///
+/// A signal's default action being "core" (`signal(7)`) says a core may be
+/// written, not that one was: `RLIMIT_CORE`, dumpability and the write
+/// itself decide (`core(5)`). So "dumped" is minted only from a
+/// [`CorePublication`], and an owner that published none takes
+/// [`CoreReceipt::UNPUBLISHED`]. No other crate can build "dumped":
+///
+/// ```compile_fail
+/// let _ = carrick_kernel::dispatch::core_publication::CoreReceipt { published: true };
+/// ```
+///
+/// and a bare `bool` is not a receipt:
+///
+/// ```compile_fail
+/// let _: carrick_kernel::dispatch::core_publication::CoreReceipt = true;
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoreReceipt {
+    published: bool,
+}
+
+impl CoreReceipt {
+    /// No core was published for this terminal.
+    pub const UNPUBLISHED: Self = Self { published: false };
+
+    /// The wait status's core-dumped bit.
+    pub const fn core_dumped(self) -> bool {
+        self.published
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -387,6 +441,7 @@ impl SyscallDispatcher {
                         path: final_path.clone(),
                         bytes: bytes_len,
                         generation,
+                        published: (),
                     })
                 })();
                 if publication.is_err() {
@@ -532,6 +587,7 @@ impl SyscallDispatcher {
                                     path: final_path.clone(),
                                     bytes: bytes_len,
                                     generation,
+                                    published: (),
                                 })
                             })();
                             if publication.is_err() {
@@ -1241,6 +1297,15 @@ mod tests {
             .expect("publish");
         assert_eq!(publication.path, "/tmp/coretest/core");
         assert_eq!(publication.bytes, 8);
+        assert!(
+            publication.receipt().core_dumped(),
+            "a published core's receipt sets the core-dumped bit"
+        );
+        assert!(
+            !CoreReceipt::UNPUBLISHED.core_dumped(),
+            "no publication, no core-dumped bit"
+        );
+        assert_ne!(publication.receipt(), CoreReceipt::UNPUBLISHED);
         assert_eq!(
             dispatcher
                 .fs
