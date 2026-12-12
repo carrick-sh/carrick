@@ -1,0 +1,1818 @@
+{
+  "schema": 1,
+  "tracked_roots": [
+    "crates/carrick-runtime/src",
+    "crates/carrick-vmm-hvf/src",
+    "crates/carrick-vmm-kvm/src",
+    "crates/carrick-vmm-bhyve/src",
+    "crates/carrick-vmm-nvmm/src",
+    "crates/carrick-vmm-soft/src",
+    "crates/carrick-x86-cpl0-host/src",
+    "crates/carrick-softcpu-aarch64-host/src",
+    "crates/carrick-softcpu-aarch64/src",
+    "crates/carrick-softcpu-x86/src",
+    "crates/carrick-aarch64/src",
+    "crates/carrick-x86/src",
+    "crates/carrick-x86-carrier/src"
+  ],
+  "non_executor_crates": [
+    "carrick-kernel",
+    "carrick-kernel-example",
+    "carrick-embed",
+    "carrick-xtask",
+    "carrick-conformance",
+    "carrick-conformance-next",
+    "carrick-conformance-contract"
+  ],
+  "shared_lowering_files": [
+    "crates/carrick-runtime/src/vcpu_loop/executor/carrier/forward.rs"
+  ],
+  "probe_binary_files": [
+    "crates/carrick-vmm-hvf/src/bin/hvf_bl_exit_free_probe.rs",
+    "crates/carrick-vmm-hvf/src/bin/hvf_compute_baseline_probe.rs",
+    "crates/carrick-vmm-hvf/src/bin/hvf_fork_probe.rs",
+    "crates/carrick-vmm-hvf/src/bin/hvf_info_load_probe.rs",
+    "crates/carrick-vmm-hvf/src/bin/hvf_kernel_memory_probe.rs",
+    "crates/carrick-vmm-hvf/src/bin/hvf_svc_tax_probe.rs"
+  ],
+  "module_rules": [
+    {
+      "prefix": "crates/carrick-runtime/src/hvpatch",
+      "backend": "hvf",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-vmm-hvf/src/bin",
+      "backend": "hvf",
+      "role": "r12_host_control_debug",
+      "kind": "probe_bin",
+      "target_kind": "probe_bin"
+    },
+    {
+      "prefix": "crates/carrick-vmm-hvf/src/hvpatch_probe_support",
+      "backend": "hvf",
+      "role": "r12_host_control_debug",
+      "kind": "probe_bin",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-vmm-hvf/src/metadata_grant",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-vmm-hvf/src/trap/foreign_mm",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-vmm-hvf/src/trap/global_frame",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-vmm-kvm/src/kvm",
+      "backend": "kvm_x86",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-x86-cpl0-host/src/cpl0_boot",
+      "backend": "x86_cpl0",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-softcpu-aarch64/src",
+      "backend": "soft_a64",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-softcpu-x86/src",
+      "backend": "soft_x86",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-aarch64/src/alias_registry",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-aarch64/src/foreign_mm",
+      "backend": "aarch64_shared",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-aarch64/src/user_transfer",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "prefix": "crates/carrick-x86-carrier/src",
+      "backend": "x86_cpl0",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    }
+  ],
+  "file_rules": [
+    {
+      "path": "crates/carrick-runtime/src/binfmt.rs",
+      "backend": "shared",
+      "role": "r8_lifecycle",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/bridges.rs",
+      "backend": "shared",
+      "role": "r10_carrier_topology",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/carrier.rs",
+      "backend": "shared",
+      "role": "r10_carrier_topology",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/deadline_driver.rs",
+      "backend": "shared",
+      "role": "r6_timers_kicks",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/debug_state.rs",
+      "backend": "shared",
+      "role": "r12_host_control_debug",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/dtrace_consumer.rs",
+      "backend": "shared",
+      "role": "r12_host_control_debug",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/dtrace_symbols.rs",
+      "backend": "shared",
+      "role": "r12_host_control_debug",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/el1_census.rs",
+      "backend": "shared",
+      "role": "r12_host_control_debug",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/execute.rs",
+      "backend": "shared",
+      "role": "r10_carrier_topology",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/host_process.rs",
+      "backend": "shared",
+      "role": "r8_lifecycle",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/interactive_supervisor.rs",
+      "backend": "shared",
+      "role": "r13_shutdown_teardown",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/lib.rs",
+      "backend": "shared",
+      "role": "r10_carrier_topology",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/prepare.rs",
+      "backend": "shared",
+      "role": "r10_carrier_topology",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "backend": "hvf",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime/exec.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/threaded_loop.rs",
+      "backend": "hvf",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/binding.rs",
+      "backend": "hvf",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/continuation.rs",
+      "backend": "shared",
+      "role": "r3_zone_ipc",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/continuation/quantum.rs",
+      "backend": "hvf",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/crash.rs",
+      "backend": "hvf",
+      "role": "r11_fatal_terminal",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/exec.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor.rs",
+      "backend": "shared",
+      "role": "r5_seats_admission",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/backend.rs",
+      "backend": "hvf",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/binding.rs",
+      "backend": "shared",
+      "role": "r5_seats_admission",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/carrier.rs",
+      "backend": "shared",
+      "role": "r1_run_loop",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/carrier/aarch64.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/carrier/births.rs",
+      "backend": "shared",
+      "role": "r5_seats_admission",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/carrier/forward.rs",
+      "backend": "shared",
+      "role": "r2_syscall_routing",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs",
+      "backend": "soft_a64",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/cpl0.rs",
+      "backend": "x86_cpl0",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/cpl0/root_exec.rs",
+      "backend": "x86_cpl0",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/pool.rs",
+      "backend": "shared",
+      "role": "r5_seats_admission",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/preemption.rs",
+      "backend": "shared",
+      "role": "r6_timers_kicks",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/residency.rs",
+      "backend": "shared",
+      "role": "r14_residency_deferred",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/executor/settlement.rs",
+      "backend": "shared",
+      "role": "r13_shutdown_teardown",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/fd_ceiling.rs",
+      "backend": "shared",
+      "role": "r2_syscall_routing",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/lifecycle.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/memory.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/mod.rs",
+      "backend": "hvf",
+      "role": "r2_syscall_routing",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/native_probe.rs",
+      "backend": "hvf",
+      "role": "r12_host_control_debug",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/outcome.rs",
+      "backend": "hvf",
+      "role": "r11_fatal_terminal",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/owner_wait.rs",
+      "backend": "shared",
+      "role": "r4_owner_memory",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/quiesce.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/signal.rs",
+      "backend": "hvf",
+      "role": "r7_signals",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/signal_ingress_producer.rs",
+      "backend": "shared",
+      "role": "r7_signals",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/terminal.rs",
+      "backend": "hvf",
+      "role": "r11_fatal_terminal",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/thread_adoption.rs",
+      "backend": "hvf",
+      "role": "r5_seats_admission",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/thread_lifecycle.rs",
+      "backend": "shared",
+      "role": "r8_lifecycle",
+      "kind": "shared",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/threads.rs",
+      "backend": "hvf",
+      "role": "r5_seats_admission",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/wait_wake.rs",
+      "backend": "hvf",
+      "role": "r5_seats_admission",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-runtime/src/vcpu_loop/zone.rs",
+      "backend": "hvf",
+      "role": "r3_zone_ipc",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/darwin_kqueue.rs",
+      "backend": "hvf",
+      "role": "r3_zone_ipc",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/fork_coord.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/fork_quiesce.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/fork_stock.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/frame_pool.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/gic.rs",
+      "backend": "hvf",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/guest_capture.rs",
+      "backend": "hvf",
+      "role": "r12_host_control_debug",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/hatch.rs",
+      "backend": "hvf",
+      "role": "r13_shutdown_teardown",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/host_signal.rs",
+      "backend": "hvf",
+      "role": "r7_signals",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/hvf_aarch64_engine.rs",
+      "backend": "hvf",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/io_wait.rs",
+      "backend": "hvf",
+      "role": "r3_zone_ipc",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/itimer.rs",
+      "backend": "hvf",
+      "role": "r6_timers_kicks",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/lib.rs",
+      "backend": "hvf",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/metadata_grant.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/signal_arrival.rs",
+      "backend": "hvf",
+      "role": "r7_signals",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/syscall_mailbox.rs",
+      "backend": "hvf",
+      "role": "r2_syscall_routing",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/thread.rs",
+      "backend": "hvf",
+      "role": "r5_seats_admission",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/threaded_impl.rs",
+      "backend": "hvf",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/timer_delivery.rs",
+      "backend": "hvf",
+      "role": "r6_timers_kicks",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap.rs",
+      "backend": "hvf",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/admission_retry.rs",
+      "backend": "hvf",
+      "role": "r5_seats_admission",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/carrier_custody.rs",
+      "backend": "hvf",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/cow_engine.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/execve_rebuild.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/foreign_mm.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/frame_inventory.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/global_frame.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/guest_alias.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/guest_cow.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/guest_memory.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/host_writes.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/mapping_plan.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/memory_protection.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/owner_fork.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/persistent_executor.rs",
+      "backend": "hvf",
+      "role": "r5_seats_admission",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/process_plan.rs",
+      "backend": "hvf",
+      "role": "r8_lifecycle",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/sparse_materialization.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/stage2_backend.rs",
+      "backend": "hvf",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/sysreg.rs",
+      "backend": "hvf",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/task_mapping_index.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/user_transfer.rs",
+      "backend": "hvf",
+      "role": "r4_owner_memory",
+      "kind": "memory_owner",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/vcpu_admission.rs",
+      "backend": "hvf",
+      "role": "r5_seats_admission",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/vcpu_backend.rs",
+      "backend": "hvf",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/vcpu_gate.rs",
+      "backend": "hvf",
+      "role": "r5_seats_admission",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/trap/vcpu_topology.rs",
+      "backend": "hvf",
+      "role": "r5_seats_admission",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-hvf/src/vcpu_kick.rs",
+      "backend": "hvf",
+      "role": "r6_timers_kicks",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/carrier_cpu.rs",
+      "backend": "kvm_x86",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/carrier_interrupts.rs",
+      "backend": "kvm_x86",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/carrier_memory.rs",
+      "backend": "kvm_x86",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/carrier_memory/fixture.rs",
+      "backend": "kvm_x86",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "test_support"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/cpl0_boot.rs",
+      "backend": "kvm_x86",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/guest_setup.rs",
+      "backend": "kvm_arm",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/guest_setup_x86.rs",
+      "backend": "kvm_x86",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/kvm.rs",
+      "backend": "kvm_x86",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/kvm_aarch64_engine.rs",
+      "backend": "kvm_arm",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/kvm_fork_coord.rs",
+      "backend": "kvm_x86",
+      "role": "r8_lifecycle",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/kvm_futex.rs",
+      "backend": "kvm_x86",
+      "role": "r3_zone_ipc",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/kvm_kicker.rs",
+      "backend": "kvm_x86",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/kvm_signal_backend.rs",
+      "backend": "kvm_x86",
+      "role": "r7_signals",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/kvm_x86_engine.rs",
+      "backend": "kvm_x86",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/kvm_xsig.rs",
+      "backend": "kvm_x86",
+      "role": "r7_signals",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/lib.rs",
+      "backend": "kvm_x86",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/main.rs",
+      "backend": "kvm_x86",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "bin"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/run_elf.rs",
+      "backend": "kvm_arm",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/run_elf_x86.rs",
+      "backend": "kvm_x86",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/timer_delivery.rs",
+      "backend": "kvm_x86",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/trap_engine.rs",
+      "backend": "kvm_arm",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/bhyve_futex.rs",
+      "backend": "bhyve",
+      "role": "r3_zone_ipc",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/bhyve_kicker.rs",
+      "backend": "bhyve",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/bhyve_signal_backend.rs",
+      "backend": "bhyve",
+      "role": "r7_signals",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/bhyve_signum.rs",
+      "backend": "bhyve",
+      "role": "r7_signals",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/bhyve_threaded_glue.rs",
+      "backend": "bhyve",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/bhyve_x86_engine.rs",
+      "backend": "bhyve",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/guest_setup_x86.rs",
+      "backend": "bhyve",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/lib.rs",
+      "backend": "bhyve",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/main.rs",
+      "backend": "bhyve",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "bin"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/run_elf.rs",
+      "backend": "bhyve",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/vmm.rs",
+      "backend": "bhyve",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/vmm_x86.rs",
+      "backend": "bhyve",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/lib.rs",
+      "backend": "nvmm",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/main.rs",
+      "backend": "nvmm",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "bin"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/nvmm.rs",
+      "backend": "nvmm",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/nvmm_futex.rs",
+      "backend": "nvmm",
+      "role": "r3_zone_ipc",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/nvmm_kicker.rs",
+      "backend": "nvmm",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/nvmm_signal_backend.rs",
+      "backend": "nvmm",
+      "role": "r7_signals",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/nvmm_signum.rs",
+      "backend": "nvmm",
+      "role": "r7_signals",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/nvmm_threaded_glue.rs",
+      "backend": "nvmm",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/nvmm_x86_engine.rs",
+      "backend": "nvmm",
+      "role": "r10_carrier_topology",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/run_elf.rs",
+      "backend": "nvmm",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-soft/src/backend.rs",
+      "backend": "soft_x86",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-soft/src/carrier.rs",
+      "backend": "soft_x86",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-soft/src/cpu.rs",
+      "backend": "soft_x86",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-soft/src/lib.rs",
+      "backend": "soft_x86",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-soft/src/memory.rs",
+      "backend": "soft_x86",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-vmm-soft/src/probe.rs",
+      "backend": "soft_x86",
+      "role": "r12_host_control_debug",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/carrier_cpu.rs",
+      "backend": "x86_cpl0",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/carrier_memory.rs",
+      "backend": "x86_cpl0",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/carrier_memory/test_support.rs",
+      "backend": "x86_cpl0",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "test_support"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/cpl0_anonymous.rs",
+      "backend": "x86_cpl0",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/cpl0_boot.rs",
+      "backend": "x86_cpl0",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/cpl0_exec.rs",
+      "backend": "x86_cpl0",
+      "role": "r8_lifecycle",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/cpl0_native_service.rs",
+      "backend": "x86_cpl0",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/cpl0_private_witness.rs",
+      "backend": "x86_cpl0",
+      "role": "r12_host_control_debug",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/cpl0_return_settlement.rs",
+      "backend": "x86_cpl0",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/guest_ram.rs",
+      "backend": "x86_cpl0",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/guest_run_lane.rs",
+      "backend": "x86_cpl0",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/host_readiness.rs",
+      "backend": "x86_cpl0",
+      "role": "r3_zone_ipc",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/lib.rs",
+      "backend": "x86_cpl0",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-cpl0-host/src/ring_panic.rs",
+      "backend": "x86_cpl0",
+      "role": "r11_fatal_terminal",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/facade.rs",
+      "backend": "soft_a64",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/lib.rs",
+      "backend": "soft_a64",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/memory.rs",
+      "backend": "soft_a64",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/rootfs_command.rs",
+      "backend": "soft_a64",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/runner.rs",
+      "backend": "soft_a64",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64/src/gic.rs",
+      "backend": "soft_a64",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64/src/mmu.rs",
+      "backend": "soft_a64",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64/src/translate.rs",
+      "backend": "soft_a64",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-x86/src/apic.rs",
+      "backend": "soft_x86",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-x86/src/mmu.rs",
+      "backend": "soft_x86",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/alias_registry.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/carrier_custody.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/code_content.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/descriptor_drain.rs",
+      "backend": "aarch64_shared",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/engine.rs",
+      "backend": "aarch64_shared",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/esr.rs",
+      "backend": "aarch64_shared",
+      "role": "r2_syscall_routing",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/foreign_mm.rs",
+      "backend": "aarch64_shared",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/fork.rs",
+      "backend": "aarch64_shared",
+      "role": "r8_lifecycle",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/frame_inventory.rs",
+      "backend": "aarch64_shared",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/icache.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/lib.rs",
+      "backend": "aarch64_shared",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/mailbox.rs",
+      "backend": "aarch64_shared",
+      "role": "r2_syscall_routing",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/memory_protection.rs",
+      "backend": "aarch64_shared",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/owed_kick.rs",
+      "backend": "aarch64_shared",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/owner_fork.rs",
+      "backend": "aarch64_shared",
+      "role": "r8_lifecycle",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/persistent.rs",
+      "backend": "aarch64_shared",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/process_plan.rs",
+      "backend": "aarch64_shared",
+      "role": "r8_lifecycle",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/resume_invalidation.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/sparse_materialization.rs",
+      "backend": "aarch64_shared",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/stage1_authority.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/stage2.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/staged_cpu.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/stopped_abi.rs",
+      "backend": "aarch64_shared",
+      "role": "r2_syscall_routing",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/task_only.rs",
+      "backend": "aarch64_shared",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/user_transfer.rs",
+      "backend": "aarch64_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-aarch64/src/vmm.rs",
+      "backend": "aarch64_shared",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/arch_context.rs",
+      "backend": "x86_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/bringup.rs",
+      "backend": "x86_shared",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/bringup_fns.rs",
+      "backend": "x86_shared",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/cpl0_entry.rs",
+      "backend": "x86_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/cpl0_lifecycle.rs",
+      "backend": "x86_shared",
+      "role": "r8_lifecycle",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/cpl0_scheduler.rs",
+      "backend": "x86_shared",
+      "role": "r1_run_loop",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/cpuid.rs",
+      "backend": "x86_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/engine.rs",
+      "backend": "x86_shared",
+      "role": "r1_run_loop",
+      "kind": "duplicate",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/fault.rs",
+      "backend": "x86_shared",
+      "role": "r2_syscall_routing",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/interrupts.rs",
+      "backend": "x86_shared",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/lib.rs",
+      "backend": "x86_shared",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/segments.rs",
+      "backend": "x86_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/vdso.rs",
+      "backend": "x86_shared",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86/src/vmm.rs",
+      "backend": "x86_shared",
+      "role": "r10_carrier_topology",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-carrier/src/exec_build.rs",
+      "backend": "x86_cpl0",
+      "role": "r8_lifecycle",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-carrier/src/native_irq.rs",
+      "backend": "x86_cpl0",
+      "role": "r6_timers_kicks",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-carrier/src/table_admission.rs",
+      "backend": "x86_cpl0",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-x86-carrier/src/table_span.rs",
+      "backend": "x86_cpl0",
+      "role": "r14_residency_deferred",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    }
+  ],
+  "named_service_loop_entries": [
+    {
+      "path": "crates/carrick-runtime/src/threaded_loop.rs",
+      "symbol": "run_threaded_loop",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_threaded_hvf_loop",
+      "backend": "hvf"
+    }
+  ],
+  "carrier_bypass_entries": [
+    {
+      "path": "crates/carrick-vmm-kvm/src/main.rs",
+      "symbol": "main[aarch64]",
+      "kind": "standalone_binary",
+      "backend": "kvm_arm",
+      "cfg_target_arch": "aarch64"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/main.rs",
+      "symbol": "main[x86_64]",
+      "kind": "standalone_binary",
+      "backend": "kvm_x86",
+      "cfg_target_arch": "x86_64"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/main.rs",
+      "symbol": "main[x86_64]",
+      "kind": "standalone_binary",
+      "backend": "bhyve",
+      "cfg_target_arch": "x86_64"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/main.rs",
+      "symbol": "main[x86_64]",
+      "kind": "standalone_binary",
+      "backend": "nvmm",
+      "cfg_target_arch": "x86_64"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/run_elf.rs",
+      "symbol": "run_elf_kvm",
+      "kind": "public_api",
+      "backend": "kvm_arm"
+    },
+    {
+      "path": "crates/carrick-vmm-kvm/src/run_elf_x86.rs",
+      "symbol": "run_elf_kvm_x86",
+      "kind": "public_api",
+      "backend": "kvm_x86"
+    },
+    {
+      "path": "crates/carrick-vmm-bhyve/src/run_elf.rs",
+      "symbol": "run_elf_bhyve",
+      "kind": "public_api",
+      "backend": "bhyve"
+    },
+    {
+      "path": "crates/carrick-vmm-nvmm/src/run_elf.rs",
+      "symbol": "run_elf_nvmm",
+      "kind": "public_api",
+      "backend": "nvmm"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/runner.rs",
+      "symbol": "run_single_process",
+      "kind": "public_api",
+      "backend": "soft_a64"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/runner.rs",
+      "symbol": "run_single_process_with_executor",
+      "kind": "public_api",
+      "backend": "soft_a64"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/runner.rs",
+      "symbol": "run_single_process_with_executor_and_setup",
+      "kind": "public_api",
+      "backend": "soft_a64"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/runner.rs",
+      "symbol": "run_single_process_with_executor_setup_and_signal_publish_hook",
+      "kind": "public_api",
+      "backend": "soft_a64"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_syscall_loop",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_syscall_loop_with_dispatcher",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_combined_syscall_loop",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_combined_syscall_loop_with_dispatcher",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_static_elf_with_hvf",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_static_elf_with_hvf_and_dispatcher",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_static_elf_with_hvf_args_and_dispatcher",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_static_elf_with_hvf_args_and_dispatcher_debug",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_static_elf_with_backend_args_and_dispatcher_debug",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_static_elf_bytes_with_hvf_and_dispatcher",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_static_elf_bytes_with_hvf_args_and_dispatcher",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_rootfs_elf_with_hvf_args_and_dispatcher",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_rootfs_elf_with_hvf_args_and_dispatcher_debug",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_rootfs_elf_with_hvf_args",
+      "kind": "public_api",
+      "backend": "hvf"
+    },
+    {
+      "path": "crates/carrick-runtime/src/runtime.rs",
+      "symbol": "run_rootfs_elf_with_hvf_args_debug",
+      "kind": "public_api",
+      "backend": "hvf"
+    }
+  ]
+}

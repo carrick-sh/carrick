@@ -185,3 +185,73 @@ an entry to `neutral_debt_admissions` in `scripts/migrate/authority-moves.json`:
 the change that adds it. Once it is in the base it is spent: a later rise
 of the same counter needs that entry's ceiling and reason rewritten. An
 entry that admits nothing, or lacks a reason or an issue, fails the check.
+
+## Executor census and structural ratchet (#3948 / #3950)
+
+Program #3948 unifies guest execution across every ISA and backend onto one
+neutral executor. `just xtask executor-census` measures each layer's progress
+against a fixed baseline, and `just xtask executor-census --check` runs inside
+`xtask lint-source` (so `just lint-domains-source` and CI's `lint-domains`
+enforce it on every PR).
+
+### Classification policy
+
+`scripts/migrate/executor-census-policy.json` classifies every production
+`.rs` file under the tracked executor and backend roots (`tracked_roots`) by
+explicit `file_rules` (exact repo-relative path) and `module_rules` (longest
+directory prefix), never by heuristics. An unclassified production file under
+a tracked root fails closed.
+
+Test code is excluded strictly by AST and module-tree proof (crate-level
+`#![cfg(test)]`, `#[cfg(test)] mod ...`, `#[cfg(all(..., test, ...))]`,
+`#[test]`, and Cargo `tests/`/`benches/`/`examples/` targets), never by
+filename. Roles follow #3948 design v1 (`r1_run_loop` through
+`r11_fatal_terminal`) plus the critique's three additions
+(`r12_host_control_debug`, `r13_shutdown_teardown`,
+`r14_residency_deferred`).
+
+### Trend report vs structural ratchet
+
+- **Trend report only (never ratcheted):** production (non-test) line counts
+  by backend, role, and kind (`shared`, `duplicate`, `mechanics`,
+  `memory_owner`, `probe_bin`), `IsaExitService` implementor sizes, and net
+  moves/deletions against `--base <sha>` (including git-detected moves into
+  `shared` and deleted/added files). Raw line counts never enter
+  `AuthorityDebtCeilings`.
+- **Ratcheted structural counts (may only fall against `--base`):**
+  1. `dispatch_outcome_match` — production `DispatchOutcome` match sites
+     (`match`, `if let`/`while let`, `let ... else`, `matches!`, including
+     file-local `use ...::DispatchOutcome as Alias` renames) outside
+     `shared_lowering_files` and `non_executor_crates`.
+  2. `isa_exit_service_impl` — production `impl IsaExitService` blocks (their
+     line sizes are reported alongside them for trend tracking).
+  3. `service_loop_entry` — non-`CarrierExecutor` `impl PersistentExecutor`
+     blocks, `IsaExitService::{service_loaded_stop,service_idle_stop}` methods,
+     production `.next_syscall()` callers outside `impl SyscallTrap`, and
+     verified `named_service_loop_entries`.
+  4. `carrier_bypass_entry` — live standalone VMM binary `fn main` items
+     outside `probe_binary_files`, public APIs invoking legacy runners, and
+     verified `carrier_bypass_entries`.
+- **Policy-exemption ratchets:** adding a new path to `shared_lowering_files`,
+  `non_executor_crates`, or `probe_binary_files` is also treated as a rise.
+  Stale entries in `named_service_loop_entries` or `carrier_bypass_entries`
+  whose symbols no longer exist fail closed so retired entries are deleted
+  with their code.
+
+### Admitting an executor-census rise
+
+A rise in any ratcheted structural count or policy-exemption list requires an
+`executor_census_admissions` entry in `scripts/migrate/authority-moves.json`
+with the same rules as `neutral_debt_admissions` (valid only in the change
+that adds it, spent once inherited from the base, non-empty `reason`, nonzero
+retiring `issue`, stale entries refused):
+
+```json
+{
+  "family": "dispatch_outcome_match",
+  "subject": "hvf",
+  "ceiling": 18,
+  "reason": "why this site cannot go through the shared lowering yet",
+  "issue": 3948
+}
+```
