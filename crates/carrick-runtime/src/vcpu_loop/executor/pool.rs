@@ -1581,6 +1581,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pre_entry_wait_observes_shutdown_and_idle_queue_wakes() {
+        let worker = WorkerKick::new(Arc::new(ReceiptLog::default()));
+        let loaded = worker.publish_entry_wait(EntryWaitVenue::Loaded);
+        worker.wake_from_guest_idle();
+        assert_eq!(
+            loaded.receive.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "idle queue work must not wake a loaded admission wait"
+        );
+        worker.interrupt_for_shutdown();
+        assert_eq!(loaded.receive.try_recv(), Ok(()));
+        drop(loaded);
+
+        // A new worker has no shutdown latch or publication from the first.
+        let worker = WorkerKick::new(Arc::new(ReceiptLog::default()));
+        let idle = worker.publish_entry_wait(EntryWaitVenue::Idle);
+        worker.wake_from_guest_idle();
+        assert_eq!(idle.receive.try_recv(), Ok(()));
+        worker.interrupt_for_shutdown();
+        assert_eq!(idle.receive.try_recv(), Ok(()));
+    }
+
+    #[test]
     fn debug_host_wait_census_preserves_ownership_and_exact_work_counts() {
         use carrick_kernel::kernel::debug::KernelDebugAuxProvider;
         for scale in [1, 8, 32] {
