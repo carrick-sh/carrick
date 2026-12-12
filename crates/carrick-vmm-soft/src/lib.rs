@@ -22,6 +22,9 @@ pub mod cpu;
 pub mod memory;
 pub mod probe;
 
+#[cfg(test)]
+mod clock_tests;
+
 pub use backend::{SoftCpuBackend, SoftKick, SoftRunContext};
 #[cfg(any(test, feature = "test-support"))]
 pub use carrier::{FirstUserBlock, FirstUserBlockLog};

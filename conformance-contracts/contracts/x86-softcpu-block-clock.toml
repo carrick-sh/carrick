@@ -28,6 +28,7 @@ vm_free = [
   "carrick-vmm-soft::soft_siblings::soft_runner_counter_reads_include_chained_and_sibling_blocks",
   "carrick-vmm-soft::soft_siblings::two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read",
   "carrick-vmm-soft::soft_siblings::two_soft_vcpus_agree_on_clock_monotonic_under_block_floor",
+  "carrick-vmm-soft::clock_tests::production_boot_vcpus_read_the_vm_block_clock",
 ]
 
 [bindings.unresolved]

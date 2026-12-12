@@ -564,14 +564,16 @@ fn two_live_vcpus_never_read_the_counter_below_a_siblings_earlier_read() {
 /// `clock_gettime(CLOCK_MONOTONIC)` when the carrier's block floor outruns
 /// host time (`FLOOR_TICKS = 1 << 20`, matching `RDTSC` above). Thread 0 burns
 /// more than `CHAIN_QUANTUM` blocks per turn while thread 1 reads `CLOCK_MONOTONIC`
-/// immediately upon handoff; independent per-vCPU clocks diverge deterministically
-/// and fail with exit 98.
+/// immediately upon handoff. A cross-vCPU step back fails with exit 98, and
+/// the same samples must land on the floor's step boundaries at least half
+/// the time.
 #[test]
 fn two_soft_vcpus_agree_on_clock_monotonic_under_block_floor() {
     if run_with_two_exposed_cpus("two_soft_vcpus_agree_on_clock_monotonic_under_block_floor") {
         return;
     }
     const FLOOR_TICKS: u64 = 1 << 20;
+    let floor_ns = FLOOR_TICKS * 1_000_000_000 / carrick_vmm_soft::carrier::SOFT_TSC_HZ;
     let (exit_code, stdout) = run_production_c_fixture_on(
         "../carrick-cli/tests/fixtures/x86_clock_monotonic_two_vcpus.c",
         &[
@@ -580,7 +582,7 @@ fn two_soft_vcpus_agree_on_clock_monotonic_under_block_floor() {
             "-fno-asynchronous-unwind-tables",
             "-O1",
             "-DREQUIRE_VCPU_01=1",
-            "-DMIN_ELAPSED_MS=200",
+            &format!("-DBLOCK_FLOOR_NS={floor_ns}ul"),
         ],
         std::num::NonZeroU64::new(FLOOR_TICKS),
     );
