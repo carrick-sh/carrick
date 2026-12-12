@@ -91,8 +91,18 @@ impl std::fmt::Display for BoundedChild {
 /// Run `test` in a child test process under its own run id, and capture its
 /// zone if it is still running at `bound`.
 pub fn run_bounded_child(test: &str, bound: Duration) -> BoundedChild {
+    run_bounded_child_with(test, bound, |_| {})
+}
+
+/// Configure process-local inputs before the exact test starts.
+pub fn run_bounded_child_with(
+    test: &str,
+    bound: Duration,
+    configure: impl FnOnce(&mut Command),
+) -> BoundedChild {
     let run_id = format!("kvm-witness-{}-{test}", std::process::id());
-    let mut child = Command::new(std::env::current_exe().expect("current test executable"))
+    let mut command = Command::new(std::env::current_exe().expect("current test executable"));
+    command
         .args([
             "--exact",
             test,
@@ -107,9 +117,9 @@ pub fn run_bounded_child(test: &str, bound: Duration) -> BoundedChild {
         // it with the child, so the readers always reach EOF.
         .process_group(0)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded child");
+        .stderr(Stdio::piped());
+    configure(&mut command);
+    let mut child = command.spawn().expect("spawn bounded child");
     let stdout = drain(child.stdout.take().expect("child stdout"));
     let stderr = drain(child.stderr.take().expect("child stderr"));
     let exited = exit_notice(child.id());

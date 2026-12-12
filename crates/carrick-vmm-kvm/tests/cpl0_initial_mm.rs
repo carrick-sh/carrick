@@ -12003,3 +12003,66 @@ fn production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_censu
          reran on a fresh loan: {loans_before} -> {loans}"
     );
 }
+
+#[test]
+fn loaded_pool_preserves_run_on_file_admission_busy() {
+    use carrick_runtime::prepare::try_run_prepared_kvm_pool_with_loaded_pre_entry_hook;
+    use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
+    use std::sync::{Arc, Once, mpsc};
+
+    carrick_test_support::require_kvm!();
+    let test = "loaded_pool_preserves_run_on_file_admission_busy";
+    if !is_bounded_child(test) {
+        let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
+            test,
+            Duration::from_secs(30),
+            |command| {
+                command.env("CARRICK_EXPOSED_CPUS", "1");
+            },
+        );
+        assert!(child.passed(), "{child}");
+        return;
+    }
+    let elf = native_exit_fixture("native_exec_marker.S");
+    let (carrier, root, dispatcher) = boot_initial_mm_carrier(&elf, ROOT_AFFINITY_LOADED);
+    let execution = Arc::clone(carrier.custody().file_execution());
+    let first = Once::new();
+
+    let result = std::thread::scope(|scope| {
+        let (request, requested) = mpsc::channel();
+        let (acquired, held) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        scope.spawn(move || {
+            requested.recv().expect("loaded seat requested contention");
+            let _guard = execution
+                .try_write()
+                .expect("exclusive admission on the stopped single CPU");
+            acquired.send(()).expect("report exclusive file admission");
+            released.recv().expect("release exclusive file admission");
+        });
+        let held = std::sync::Mutex::new(held);
+        let result = try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
+            carrier,
+            root,
+            dispatcher,
+            64,
+            64,
+            Arc::new(move |_, _| {
+                first.call_once(|| {
+                    request.send(()).expect("request exclusive file admission");
+                    held.lock().unwrap().recv().expect("file admission is held");
+                });
+            }),
+        );
+        release
+            .send(())
+            .expect("release file admission after the pool verdict");
+        result
+    });
+
+    let outcome = result.expect("pre-entry contention must not end the run");
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.stdout.as_slice()),
+        (0, &b"X\n"[..])
+    );
+}
