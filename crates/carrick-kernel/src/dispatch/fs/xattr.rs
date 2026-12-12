@@ -81,18 +81,26 @@ impl<'a> FsView<'a> {
     ) -> Result<DispatchOutcome, DispatchError> {
         // setxattr(path/fd, name, value, size, flags)
         let follow = target.follow();
+        let held = match target {
+            XattrTarget::Fd(fd) => self.open_file(fd.0).map(|open| open.description),
+            XattrTarget::Path { .. } => None,
+        };
         let resolved = self.xattr_target_path(memory, target)?;
         let name = read_guest_c_string(memory, name_ptr.0)?;
-        self.set_xattr_bytes(&resolved, &name, flags, follow, || {
+        self.set_xattr_bytes(&resolved, held.as_ref(), &name, flags, follow, || {
             memory
                 .read_bytes(value_ptr.0, size as usize)
                 .map_err(|_| LINUX_EFAULT)
         })
     }
 
+    /// `held`: the description an fd form (`fsetxattr`) names. A held
+    /// immutable-lower file takes the attribute on its verified copy, never
+    /// by name (#3963).
     pub(in crate::dispatch) fn set_xattr_bytes<T: AsRef<[u8]>>(
         &self,
         resolved: &str,
+        held: Option<&std::sync::Arc<crate::kernel::FileDescription>>,
         name: &str,
         flags: u64,
         follow: bool,
@@ -149,6 +157,20 @@ impl<'a> FsView<'a> {
             return Ok(DispatchOutcome::errno(
                 mount.vfs.setxattr_unsupported_errno(),
             ));
+        }
+        if let Some(held) = held
+            && held.inspect_kind(|open| {
+                matches!(open, OpenDescription::HostFile { host_fd, .. } if host_fd.is_immutable_lower())
+            }) == Some(true)
+        {
+            let bound = self.with_held_lower_copied_up(held, |upper| {
+                self.fs
+                    .rootfs_vfs
+                    .fset_xattr(upper, name, value.as_ref(), flags)
+            })?;
+            if bound.is_some() {
+                return Ok(DispatchOutcome::Returned { value: 0 });
+            }
         }
         self.fs
             .rootfs_vfs
