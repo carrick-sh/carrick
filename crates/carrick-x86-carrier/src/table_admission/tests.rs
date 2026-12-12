@@ -223,3 +223,46 @@ fn the_boot_root_window_follows_the_grant_base() {
         Err(DescriptorRefusal::TableOutsidePrimary)
     );
 }
+
+/// #3894: a whole table page is resident only when one span holds all of
+/// it, at exactly the alias `word_address` gives each of its words.
+#[test]
+fn a_wholly_admitted_page_is_resident_at_its_word_alias() {
+    let words = words();
+    for page in [0x120_1000u64, 0x120_2000] {
+        assert_eq!(words.page_address(page), Some(DIRECT + page));
+        for index in [0u64, 1, 511] {
+            assert_eq!(
+                words.word_address(page + index * 8),
+                Ok(DIRECT + page + index * 8)
+            );
+        }
+    }
+    // Resolving a page leaves it remembered for the per-word path.
+    assert_eq!(remembered(&words), 0x120_2000 | AdmittedPage::VALID);
+}
+
+/// #3894 negative: a page the window admits only in part (the grant starts
+/// and ends inside a page), a page outside every span, and an unaligned or
+/// wrapping base are never resident, and the remembered page is unchanged.
+/// The part-admitted page's admitted words stay reachable word by word.
+#[test]
+fn a_partly_admitted_or_foreign_page_is_not_resident() {
+    let words = words();
+    assert_eq!(words.word_address(0x120_1000), Ok(DIRECT + 0x120_1000));
+    let before = remembered(&words);
+    for refused in [
+        0x120_0000u64,
+        0x120_3000,
+        0x120_4000,
+        0x11f_f000,
+        0x120_1008,
+        0xffff_ffff_ffff_f000,
+        0,
+    ] {
+        assert_eq!(words.page_address(refused), None, "{refused:#x}");
+        assert_eq!(remembered(&words), before, "{refused:#x}");
+    }
+    assert_eq!(words.word_address(0x120_0800), Ok(DIRECT + 0x120_0800));
+    assert_eq!(words.word_address(0x120_37f8), Ok(DIRECT + 0x120_37f8));
+}
