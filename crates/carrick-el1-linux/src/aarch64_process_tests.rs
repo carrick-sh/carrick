@@ -18692,9 +18692,67 @@ fn native_descriptor_argument_witness(
         assert!(runtime.task_binding(binding.key).is_some());
     }
 
-    if let Some(pipe_metadata_tests::Case::PinRaced(site)) = metadata {
+    if let Some(pipe_metadata_tests::Case::PinRaced(site, entry_frame)) = metadata {
         use carrick_kernel::el1_zone::HostLockWait;
-        use pipe_metadata_tests::PinRacedSite;
+        use pipe_metadata_tests::{PinRacedFrame, PinRacedSite};
+        // x86 CPL0's register boundary over the same native dispatch: the
+        // CPL0 frame names no ARM frame or scheduler and the x86 crossings.
+        let run_x86 = |nr: u64, args: [u64; 4]| -> (CompletionRoute, i64) {
+            let binding = if root_constructor {
+                &parent_binding
+            } else {
+                &child_bindings[0]
+            };
+            let mut cpu = crate::sched::FakeCpu {
+                now: 1_000_000,
+                freq: 24_000_000,
+                ..Default::default()
+            };
+            let mut svc = Aarch64NativeProcessService::with_crossing(
+                &task,
+                fixture.slot,
+                fixture.zone,
+                fixture.region.table(),
+                NonZeroU64::MIN,
+                &crossing,
+            )
+            .with_words(&words);
+            let child_ctx = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, binding.address);
+            let mut entry = runtime.enter(source, &task, child_ctx, &mut svc).unwrap();
+            let mut frame = crate::test_frames::Cpl0IdentityFrame(carrick_el1_abi::TrapFrame {
+                slot: fixture.slot.index() as u64,
+                elr: 0x4004,
+                ..Default::default()
+            });
+            frame.0.x[8] = nr;
+            frame.0.x[..4].copy_from_slice(&args);
+            let route = super::dispatch::dispatch_syscall_with_native(
+                &mut frame,
+                &counters,
+                core::slice::from_ref(&task),
+                crossing.fd_map(),
+                &[],
+                crossing.open_table(),
+                &[],
+                &names,
+                Some(crate::dispatch::Zone {
+                    tables: fixture.zone,
+                    cpu: &mut cpu,
+                    user: &crate::sched::HardwareUserWord,
+                }),
+                Some(&venue),
+                Some(fixture),
+                Some(&mut entry),
+                Some(source),
+                None,
+                |_| core::ptr::null_mut(),
+            );
+            (route, frame.0.x[0] as i64)
+        };
+        let run_in_child_full = |idx: usize, nr: u64, args: [u64; 4]| match entry_frame {
+            PinRacedFrame::Arm => run_in_child_full(idx, nr, args),
+            PinRacedFrame::X86 => run_x86(nr, args),
+        };
         // fds 6 and 7 are free in every table here and within the initial
         // extent; fd 3 is the inherited pipe reader.
         let raced = fd::Fd(7);
@@ -18800,15 +18858,21 @@ fn native_descriptor_argument_witness(
         let (route, result) = run_in_child_full(0, nr, args);
         assert!(
             raced_once.load(Ordering::Acquire),
-            "{site:?}: the ring pin ran through the race window"
+            "{site:?} {entry_frame:?}: the ring pin ran through the race window"
         );
         assert!(
             matches!(route, CompletionRoute::Served | CompletionRoute::WithWork),
-            "{site:?}: {route:?}"
+            "{site:?} {entry_frame:?}: {route:?}"
         );
         match expected {
-            Some(expected) => assert_eq!(result, expected, "{site:?}: served, never EIO"),
-            None => assert!(result >= 0, "{site:?}: served, never EIO: {result}"),
+            Some(expected) => assert_eq!(
+                result, expected,
+                "{site:?} {entry_frame:?}: served, never EIO"
+            ),
+            None => assert!(
+                result >= 0,
+                "{site:?} {entry_frame:?}: served, never EIO: {result}"
+            ),
         }
         let host = owner.region();
         let authority = host.fd(HostLockWait);
@@ -18835,7 +18899,7 @@ fn native_descriptor_argument_witness(
         // No hold leaked: closing the reopened fd releases its description.
         assert!(
             authority.close(target, raced).unwrap().is_some(),
-            "{site:?}: the raced pin was released"
+            "{site:?} {entry_frame:?}: the raced pin was released"
         );
         return;
     }

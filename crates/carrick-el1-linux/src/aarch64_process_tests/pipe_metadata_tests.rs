@@ -3,6 +3,15 @@ use carrick_abi::*;
 use carrick_personality_linux::crossing::nr;
 use carrick_test_support::GuestUserBuffer;
 
+/// The frame a [`Case::PinRaced`] enters the dispatch with: ARM EL1's, or
+/// x86 CPL0's register boundary (no ARM frame, no ARM scheduler, the x86
+/// crossing set) over the same neutral dispatch.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PinRacedFrame {
+    Arm,
+    X86,
+}
+
 /// The ring pin site a [`Case::PinRaced`] races.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum PinRacedSite {
@@ -21,7 +30,7 @@ pub(super) enum Case {
     Contended,
     /// The fd is closed and its description record reused between a ring
     /// pin's slot read and its retain (#3931), at the named pin site.
-    PinRaced(PinRacedSite),
+    PinRaced(PinRacedSite, PinRacedFrame),
     Stat,
     EmptyPath,
     Flags,
@@ -622,7 +631,7 @@ pub(super) fn exercise(case: Case, mut call: impl FnMut(u64, [u64; 4]) -> i64) {
     let (read, write) = (fds[0], fds[1]);
     let data = GuestUserBuffer::from_bytes(b"hi\n");
     match case {
-        Case::Contended | Case::PinRaced(_) => {
+        Case::Contended | Case::PinRaced(..) => {
             unreachable!("fixture owns the contention schedule")
         }
         Case::Stat | Case::EmptyPath => {
@@ -854,16 +863,18 @@ fn serial_host_pipe_metadata_busy_once_then_success() {
 /// is served on the fd as it is now, and no hold leaks. Busy once, then
 /// success, at every ring pin site, from a native child and from the root.
 fn pin_raced(root: bool, site: PinRacedSite) {
-    super::native_descriptor_metadata_witness(
-        None,
-        root,
-        false,
-        false,
-        false,
-        false,
-        false,
-        Some(Case::PinRaced(site)),
-    );
+    for frame in [PinRacedFrame::Arm, PinRacedFrame::X86] {
+        super::native_descriptor_metadata_witness(
+            None,
+            root,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(Case::PinRaced(site, frame)),
+        );
+    }
 }
 
 #[test]
