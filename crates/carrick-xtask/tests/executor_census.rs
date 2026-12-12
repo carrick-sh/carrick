@@ -860,6 +860,24 @@ fn lint_source_reports_executor_census_failure_on_unadmitted_rise() {
     let base = copy.init_and_commit("base");
     copy.git(&["update-ref", "refs/remotes/origin/main", &base]);
 
+    // Read the live baseline soft_a64 dispatch_outcome_match count so future
+    // layers that lower it still verify the exact N -> N+1 rise.
+    let (ok, before_json, before_err) = copy.xtask(&["executor-census", "--json"]);
+    assert!(
+        ok,
+        "before census failed:\nstdout: {before_json}\nstderr: {before_err}"
+    );
+    let before_report: CombinedJsonReport =
+        serde_json::from_str(&before_json).expect("parse before census json");
+    let before_soft_matches = before_report
+        .head
+        .structural
+        .counts_by_backend
+        .get("dispatch_outcome_match")
+        .and_then(|m| m.get("soft_a64"))
+        .copied()
+        .unwrap_or(0);
+
     // Add an unadmitted DispatchOutcome match to soft_a64.rs and commit.
     let target = copy
         .root()
@@ -890,8 +908,12 @@ fn lint_source_reports_executor_census_failure_on_unadmitted_rise() {
         stdout.contains("lint-source: executor-census --check: FAIL"),
         "expected executor-census --check FAIL in lint-source:\nstdout: {stdout}\nstderr: {stderr}"
     );
+    let expected_rise = format!(
+        "dispatch_outcome_match soft_a64: {before_soft_matches} -> {}",
+        before_soft_matches + 1
+    );
     assert!(
-        stdout.contains("dispatch_outcome_match soft_a64: 2 -> 3"),
-        "expected exact rise diagnostic:\nstdout: {stdout}"
+        stdout.contains(&expected_rise),
+        "expected exact rise diagnostic {expected_rise:?}:\nstdout: {stdout}"
     );
 }
