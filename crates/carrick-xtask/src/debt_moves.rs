@@ -67,14 +67,11 @@ pub struct NeutralDebtAdmission {
 #[serde(deny_unknown_fields)]
 pub struct ExecutorCensusAdmission {
     /// A structural family (`dispatch_outcome_match`, `isa_exit_service_impl`,
-    /// `service_loop_entry`, `carrier_bypass_entry`) or a policy-exemption
-    /// family (`shared_lowering_file`, `non_executor_crate`,
-    /// `probe_binary_file`).
+    /// `service_loop_entry`, `carrier_bypass_entry`) or a policy family.
     pub family: String,
-    /// The backend name for count families, or the exact path/crate for
-    /// policy-exemption families.
+    /// Backend for count families, exact crate, path, or `path::symbol` for policy families.
     pub subject: String,
-    /// The highest count this admission allows (1 for policy-exemption items).
+    /// The highest count this admission allows (1 for a policy item).
     pub ceiling: u64,
     /// Why the shared executor cannot take this code yet.
     pub reason: String,
