@@ -42,7 +42,10 @@ in at most 12 KiB: an unread rule doesn't bind. Depth lives in `docs/`, `.agents
 11. **Flaky is a defect; a load-sensitive one is architectural** (a missing
     ordering, ownership or wake edge): fix the structure. Never fix anything
     with a wait, sleep, retry, timeout, poll, serialization or weaker budget.
-    File `flaky` with run ids; never add it to `known_gaps`.
+    File `flaky` with run ids; never add it to `known_gaps`. A PR that
+    provably cannot reach the flaky code may rerun its failed job once,
+    with the result added to the `flaky` issue; never twice, and never
+    for a PR that touches that code (owner, 2026-12-12).
 12. **Never shut down cloudmac;** CI shares it.
 
 ## What Carrick is
