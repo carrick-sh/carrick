@@ -4979,6 +4979,21 @@ mod tests {
         let passwd = lower.path().join("etc/passwd");
         std::fs::write(&passwd, b"root\n").unwrap();
         let lower_before = std::fs::metadata(&passwd).unwrap();
+        // A second lower file carrying a guest xattr, for remove_xattr.
+        let group = lower.path().join("etc/group");
+        std::fs::write(&group, b"root:x:0:\n").unwrap();
+        let group_c = std::ffi::CString::new(group.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: NUL-terminated path and name, and a 4-byte value.
+        let set = unsafe {
+            carrick_portable::setxattr(
+                group_c.as_ptr(),
+                c"user.keep".as_ptr(),
+                b"kept".as_ptr().cast(),
+                4,
+                0,
+            )
+        };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
         let mut vfs =
             RootFsVfs::with_rootfs(RootFs::from_immutable_host_dir(lower.path()).unwrap());
         vfs.set_overlay(Box::new(HostFsBackend::from_path(upper.path()).unwrap()));
@@ -5020,6 +5035,19 @@ mod tests {
             xattr_names(&passwd),
             Vec::<String>::new(),
             "the immutable lower gained an xattr"
+        );
+
+        // remove_xattr's dentry-cache fallback opens whatever the path
+        // resolves to: without the copy-up that is the lower file itself.
+        let _ = vfs.remove_xattr("/etc/group", "user.keep", true);
+        assert_eq!(
+            vfs.get_xattr("/etc/group", "user.keep", true),
+            Err(carrick_abi::LINUX_ENODATA)
+        );
+        assert_eq!(
+            xattr_names(&group),
+            vec!["user.keep".to_owned()],
+            "remove_xattr reached the immutable lower"
         );
     }
 
