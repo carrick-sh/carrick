@@ -3410,3 +3410,63 @@ fn soft_a64_armed_kick_is_bound_to_its_seat() {
     );
     assert!(seen1.pcs.lock().unwrap().contains(&entry));
 }
+
+/// #3954 (L9a): the four plain-`HostBlockRunner` soft A64 test files must
+/// route through the production executor pool entry (`run_soft_a64_root`),
+/// never the legacy `run_single_process` single-process lane.
+#[test]
+fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_process() {
+    let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let legacy_call = concat!("run_single_", "process(");
+    let prod_entry = "run_soft_a64_root";
+    for file in [
+        "soft_fork_refusal.rs",
+        "soft_pipe_readiness.rs",
+        "soft_topology.rs",
+        "boot_probe.rs",
+    ] {
+        let path = tests_dir.join(file);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let legacy_hits: Vec<usize> = src
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, line)| line.contains(legacy_call).then_some(idx + 1))
+            .collect();
+        assert!(
+            legacy_hits.is_empty(),
+            "{file} still calls `{legacy_call}` at lines {legacy_hits:?}"
+        );
+        assert!(
+            src.contains(prod_entry),
+            "{file} must invoke `{prod_entry}` on the production soft A64 entry"
+        );
+    }
+}
+
+/// #3954 (L9a): `carrick-vmm-bhyve` is `#![cfg(all(target_os = "freebsd", target_arch = "x86_64"))]`,
+/// so any `#[cfg(target_arch = "aarch64")]` / `HvVm` / `HvVcpu` block in
+/// `crates/carrick-vmm-bhyve/src/vmm.rs` is dead code that never compiles on
+/// any target and must stay absent.
+#[test]
+fn l9a_bhyve_vmm_has_no_dead_aarch64_hvvm_impl() {
+    let vmm_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../carrick-vmm-bhyve/src/vmm.rs");
+    let src = std::fs::read_to_string(&vmm_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", vmm_path.display()));
+    assert!(
+        !src.contains("impl HvVm for BhyveVm"),
+        "dead `impl HvVm for BhyveVm` still present in {}",
+        vmm_path.display()
+    );
+    assert!(
+        !src.contains("impl HvVcpu for BhyveVcpu"),
+        "dead `impl HvVcpu for BhyveVcpu` still present in {}",
+        vmm_path.display()
+    );
+    assert!(
+        !src.contains("target_arch = \"aarch64\""),
+        "dead `target_arch = \"aarch64\"` cfg gate still present in {}",
+        vmm_path.display()
+    );
+}

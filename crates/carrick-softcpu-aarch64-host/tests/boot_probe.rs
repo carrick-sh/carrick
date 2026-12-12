@@ -2239,10 +2239,22 @@ struct HelloDispatchReceipt {
     production_run: Option<carrick_softcpu_aarch64_host::SoftProcessRun>,
 }
 
+fn run_production_soft_root(
+    config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+) -> Result<carrick_softcpu_aarch64_host::SoftProcessRun, String> {
+    let (run, metrics) =
+        carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(config, None)?;
+    assert!(
+        metrics.executor_entries > 0,
+        "boot_probe must execute through the shared executor pool"
+    );
+    Ok(run)
+}
+
 fn run_hello_via_hvc2_dispatch(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
 ) -> Result<HelloDispatchReceipt, String> {
-    let run = carrick_softcpu_aarch64_host::run_single_process(config)?;
+    let run = run_production_soft_root(config)?;
     Ok(HelloDispatchReceipt {
         exit_code: run.exit_code,
         stdout: run.stdout.clone(),
@@ -2538,7 +2550,7 @@ fn run_alias_fixture(shape: &str, expected: &str) {
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
-    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+    let run = run_production_soft_root(&config)
         .unwrap_or_else(|error| panic!("read-only alias {shape}: the carrier failed: {error}"));
     println!(
         "read-only alias {shape}: exit={} fault={:?} stdout={:?} stderr={:?} counted_enosys={:?}",
@@ -2652,7 +2664,7 @@ fn run_default_sigsegv_alias_fixture(shape: &str, expected_si_code: i32) {
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
-    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+    let run = run_production_soft_root(&config)
         .unwrap_or_else(|error| panic!("read-only alias {shape}: the carrier failed: {error}"));
     println!(
         "read-only alias {shape}: exit={} fault={:?} stdout={:?} stderr={:?} counted_enosys={:?}",
@@ -2835,7 +2847,7 @@ fn soft_cpu_runs_dynamic_cpython_through_production_dispatch() {
         max_syscalls: 4096,
     };
     let started = std::time::Instant::now();
-    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+    let run = run_production_soft_root(&config)
         .expect("CPython must complete through production kernel dispatch");
     let elapsed = started.elapsed().as_secs_f64();
     let work = run.engine.vcpu().run_work();
@@ -2933,7 +2945,7 @@ fn soft_run_resolves_the_pip_row_and_runs_its_python_through_production_dispatch
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
-    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+    let run = run_production_soft_root(&config)
         .expect("python --version must complete through production kernel dispatch");
     println!(
         "soft-run pip row: python --version exit={} syscalls_dispatched={} census={:?} \
@@ -3292,7 +3304,7 @@ fn soft_cpu_cpython_sched_getaffinity_succeeds_through_production_dispatch() {
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
     };
-    let run = carrick_softcpu_aarch64_host::run_single_process(&config)
+    let run = run_production_soft_root(&config)
         .expect("CPython os.sched_getaffinity(0) must complete through production dispatch");
     assert_eq!(run.terminating_fault, None);
     assert_eq!(

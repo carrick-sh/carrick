@@ -4,11 +4,11 @@
 //!
 //! The guest is a static musl root (`tests/fixtures/pipe_readiness_timeout.rs`)
 //! that holds both ends of a fresh pipe. It runs through
-//! [`carrick_softcpu_aarch64_host::run_single_process`], the entry
-//! `carrick debug soft-run` uses, over the production EL1 image and the host
-//! block runner. The oracle is the same ELF run natively on this Linux
-//! arm64 host, and its answers are pinned here as well, so a drifted oracle
-//! cannot carry a drifted run with it.
+//! `carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root`,
+//! the shared executor pool entry `carrick debug soft-run` uses, over the
+//! production EL1 image and the host block runner. The oracle is the same ELF
+//! run natively on this Linux arm64 host, and its answers are pinned here as
+//! well, so a drifted oracle cannot carry a drifted run with it.
 //!
 //! This file holds one test: the soft carrier is process-global.
 
@@ -79,6 +79,28 @@ fn compile_fixture(dir: &std::path::Path) -> std::path::PathBuf {
     binary
 }
 
+fn run_production_soft_root(
+    config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+) -> Result<carrick_softcpu_aarch64_host::SoftProcessRun, String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let (run, metrics) =
+            carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(
+                config, None,
+            )?;
+        assert!(
+            metrics.executor_entries > 0,
+            "soft_pipe_readiness must execute through the shared executor pool"
+        );
+        Ok(run)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = config;
+        Err("run_soft_a64_root requires a Linux arm64 host (HostError::UnsupportedHost)".to_owned())
+    }
+}
+
 #[test]
 #[ignore = "requires production CARRICK_A64_ELF and the pinned arm64 musl rust-std target"]
 fn soft_root_pipe_readiness_timeouts_match_the_native_oracle() {
@@ -110,7 +132,7 @@ fn soft_root_pipe_readiness_timeouts_match_the_native_oracle() {
         "/pipe-readiness-timeout",
     );
     config.el1_elf_override = Some(&el1_elf);
-    let run = carrick_softcpu_aarch64_host::run_single_process(&config);
+    let run = run_production_soft_root(&config);
     let run = match run {
         Ok(run) => run,
         Err(error) => panic!("the fixture must run to exit on the soft carrier: {error}"),
