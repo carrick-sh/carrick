@@ -27,12 +27,27 @@ PY
         cargo test --locked -p carrick-cpl0-build-inputs --test cpl0_watch_list \
             shared_build_dependency_publishes_the_derived_watch_list -- --exact
         ;;
-    CPL0-DEVICE|CPL0-SPLIT|CPL0-RETIRE)
+    CPL0-DEVICE)
+        # Restore a second compiler-visible metadata owner in the KVM backend.
+        file=crates/carrick-vmm-kvm/src/lib.rs
+        git diff --quiet HEAD -- "$file"
+        trap 'git restore --source=HEAD --worktree -- "$file"' EXIT
+        python3 - "$file" <<'PYTHON'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+source = path.read_text()
+old = '''carrick_host::host_facts::linux_metadata(
+        carrick_host::host_facts::LinuxMetadataTarget::Device("/dev/kvm"),
+    )'''
+assert source.count(old) == 1
+path.write_text(source.replace(old, 'std::fs::metadata("/dev/kvm")'))
+PYTHON
+        just xtask authority-debt
+        ;;
+    CPL0-SPLIT|CPL0-RETIRE)
         base=${2:?expected the pre-consolidation commit}
         file=crates/carrick-vmm-soft/src/memory.rs
-        if [ "$1" = CPL0-DEVICE ]; then
-            file=crates/carrick-kernel/src/page_profile.rs
-        fi
         git diff --quiet HEAD -- "$file"
         trap 'git restore --source=HEAD --worktree -- "$file"' EXIT
         python3 - "$1" "$base" "$file" <<'PYTHON'
@@ -45,7 +60,6 @@ old = subprocess.check_output(["git", "show", f"{base}:{filename}"], text=True)
 path = Path(filename)
 head = path.read_text()
 anchors = {
-    "CPL0-DEVICE": ("fn host_kvm_device_present()", "fn resolve_execution_plan_for_request_for_host("),
     "CPL0-SPLIT": ("    fn acquire_split_lock(", "    fn release_split_lock("),
     "CPL0-RETIRE": ("            if let Some(retirement) = retirement {",
                     "                let mut extents = self.extents.write()"),

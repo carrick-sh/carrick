@@ -46,13 +46,16 @@ impl ExecutionBackend {
     any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"),
     allow(dead_code)
 )]
-pub fn resolve_execution_plan(spec: &RunSpec) -> Result<ExecutionPlan, RuntimeError> {
+pub fn resolve_execution_plan(
+    spec: &RunSpec,
+    device_present: bool,
+) -> Result<ExecutionPlan, RuntimeError> {
     resolve_execution_plan_for_request_for_host(
         spec.platform,
         spec.exec_backend,
         spec.vcpu,
         BackendCapabilities::current(),
-        host_kvm_device_present(),
+        device_present,
         host_page_size(),
     )
 }
@@ -60,13 +63,14 @@ pub fn resolve_execution_plan(spec: &RunSpec) -> Result<ExecutionPlan, RuntimeEr
 pub fn resolve_execution_plan_for_request(
     platform: Platform,
     exec_backend: ExecBackendRequest,
+    device_present: bool,
 ) -> Result<ExecutionPlan, RuntimeError> {
     resolve_execution_plan_for_request_for_host(
         platform,
         exec_backend,
         VcpuBackendRequest::Auto,
         BackendCapabilities::current(),
-        host_kvm_device_present(),
+        device_present,
         host_page_size(),
     )
 }
@@ -91,20 +95,9 @@ fn resolve_execution_plan_for_host(
 /// Auto chooses soft ONLY for absent hypervisor capability (`ENOENT` on
 /// `/dev/kvm`), never after a permission, busy, or other hardware error
 /// (#1486, `docs/design/soft-x86-cpl0-bringup.md`).
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 fn kvm_device_present_from_metadata<T>(metadata: std::io::Result<T>) -> bool {
     !matches!(metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-}
-
-fn host_kvm_device_present() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        kvm_device_present_from_metadata(carrick_host::host_facts::kvm_device_status())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
 }
 
 fn resolve_execution_plan_for_request_for_host(
