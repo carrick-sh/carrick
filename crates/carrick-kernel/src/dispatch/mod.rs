@@ -3188,6 +3188,32 @@ impl SyscallDispatcher {
         Self::settle_deferred_stdio(outcome?, work)
     }
 
+    /// Run one native host-file service with stdio sink deferral armed
+    /// (#4034). A bare fd 1/2 `Write` record is answered with its full
+    /// length and its host sink write comes back as owned work. The carrier
+    /// drops its dispatcher guard, then settles the record through
+    /// [`StdioSinkWork::settle_host_file_reply`]. Every other record, and a
+    /// captured route, is served exactly as by `serve` alone.
+    pub fn serve_deferring_stdio<R>(
+        &self,
+        serve: impl FnOnce(&Self) -> R,
+    ) -> (R, Option<StdioSinkWork>) {
+        /// Disarms the slot even if `serve` unwinds, so no later plain
+        /// dispatch stashes a write that no carrier will run.
+        struct Disarm<'a>(&'a fs::RuntimeIo);
+        impl Drop for Disarm<'_> {
+            fn drop(&mut self) {
+                drop(self.0.take_sink_deferral());
+            }
+        }
+        self.io.arm_sink_deferral();
+        let disarm = Disarm(&self.io);
+        let served = serve(self);
+        let work = disarm.0.take_sink_deferral();
+        drop(disarm);
+        (served, work)
+    }
+
     /// Pair a dispatch outcome with the sink write it handed back.
     fn settle_deferred_stdio(
         outcome: DispatchOutcome,

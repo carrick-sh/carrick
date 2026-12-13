@@ -1086,7 +1086,9 @@ impl SyscallDispatcher {
                 None => Served::errno(carrick_abi::LINUX_EINVAL),
             },
             HostFileOp::Write => match fd {
-                1 | 2 => Served::value(outcome_result(self.fs_view().write_stdio_sink(fd, input))),
+                1 | 2 => Served::value(outcome_result(
+                    self.fs_view().write_or_defer_stdio_sink(fd, input),
+                )),
                 // Writing the run's stdin stream is not served yet.
                 _ => Served::Refused,
             },

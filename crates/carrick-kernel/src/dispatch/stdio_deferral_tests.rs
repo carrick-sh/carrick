@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{
     DispatchError, DispatchOutcome, PipedOutput, PreparedStdio, StdioDispatched, StdioSink,
-    SyscallDispatcher, SyscallRequest,
+    StdioSinkWork, SyscallDispatcher, SyscallRequest,
 };
 use crate::compat::{CompatReporter, SyscallArgs};
 use carrick_abi::syscall::nr;
@@ -167,4 +167,60 @@ fn doorbell_bytes_defer_only_for_a_host_sink() {
         captured.prepare_stdio_bytes(3, BYTES),
         PreparedStdio::Done(DispatchOutcome::Errno { .. })
     ));
+}
+
+/// A native host-file `Write` record for fd 1 whose reply answered `result`.
+fn written_record(result: i64) -> Vec<u8> {
+    use carrick_core_abi::host_file::{
+        HostFileHeader, HostFileOp, HostFileRequestView, encode, record_len,
+    };
+    let mut record = vec![0u8; record_len(BYTES.len(), 0).unwrap()];
+    let header = HostFileHeader {
+        op: HostFileOp::Write,
+        table: [1, 2, 3],
+        fd: 1,
+        flags: 0,
+        args: [0; 4],
+    };
+    encode(&mut record, header, BYTES, 0).unwrap();
+    HostFileRequestView::parse(&mut record)
+        .unwrap()
+        .reply(result, &[])
+        .unwrap();
+    record
+}
+
+fn host_file_work(errno: Option<i32>) -> (StdioSinkWork, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let (dispatcher, seen) = piped(errno);
+    let PreparedStdio::Sink(work) = dispatcher.prepare_stdio_bytes(1, BYTES) else {
+        panic!("a piped stdout write is handed back");
+    };
+    (work, seen)
+}
+
+#[test]
+fn host_file_reply_settles_to_the_sinks_own_result() {
+    let (work, seen) = host_file_work(None);
+    let mut record = written_record(BYTES.len() as i64);
+    work.settle_host_file_reply(&mut record).unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![BYTES.to_vec()]);
+    let reply = carrick_core_abi::host_file::reply(&record).unwrap();
+    assert_eq!(reply.result, BYTES.len() as i64);
+
+    let (work, _) = host_file_work(Some(libc::EPIPE));
+    let mut record = written_record(BYTES.len() as i64);
+    work.settle_host_file_reply(&mut record).unwrap();
+    let reply = carrick_core_abi::host_file::reply(&record).unwrap();
+    assert_eq!(reply.result, carrick_abi::LINUX_EPIPE.guest_retval());
+}
+
+#[test]
+fn host_file_reply_refuses_a_foreign_reply_before_the_sink() {
+    let (work, seen) = host_file_work(None);
+    // The record answered a different count than the prepared write owes.
+    let mut record = written_record(BYTES.len() as i64 - 1);
+    let before = record.clone();
+    assert!(work.settle_host_file_reply(&mut record).is_err());
+    assert!(seen.lock().unwrap().is_empty(), "no byte reached the sink");
+    assert_eq!(record, before, "the record is unchanged");
 }

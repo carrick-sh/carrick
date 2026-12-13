@@ -2340,15 +2340,23 @@ fn native_host_file_server<'a>(
         let dispatcher = dispatcher
             .lock()
             .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)?;
-        let result = match caller.birth.origin {
-            carrick_core_abi::service::ServiceOrigin::Initial => {
-                dispatcher.serve_host_root_file(resources, record, Some(caller.birth.record))
-            }
-            carrick_core_abi::service::ServiceOrigin::Descendant => dispatcher
-                .serve_native_host_file_for(record, caller.executable, caller.birth.record),
-        };
-        result
-            .map(carrick_kernel::dispatch::native_files::NativeHostFileServed::into_reply)
-            .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)
+        // A bare fd 1/2 `Write` record's host sink comes back as owned work
+        // and runs only after the dispatcher guard drops (K3, #4034); the
+        // physical custody was already released before this service ran.
+        let (result, sink) =
+            dispatcher.serve_deferring_stdio(|dispatcher| match caller.birth.origin {
+                carrick_core_abi::service::ServiceOrigin::Initial => {
+                    dispatcher.serve_host_root_file(resources, record, Some(caller.birth.record))
+                }
+                carrick_core_abi::service::ServiceOrigin::Descendant => dispatcher
+                    .serve_native_host_file_for(record, caller.executable, caller.birth.record),
+            });
+        drop(dispatcher);
+        let served = result.map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)?;
+        if let Some(sink) = sink {
+            sink.settle_host_file_reply(record)
+                .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)?;
+        }
+        Ok(served.into_reply())
     }
 }
