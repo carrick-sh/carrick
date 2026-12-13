@@ -12,6 +12,7 @@ runtime=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
 engine=crates/carrick-aarch64/src/engine.rs
 log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/3988-terminal-owner.XXXXXX)}
 repeat=${REPEAT:-10}
+export CARRICK_RUN_ID=${CARRICK_RUN_ID:-3988-idle-owner}
 mkdir -p "$log_dir"
 hogs=()
 
@@ -43,8 +44,12 @@ if (( $# == 0 && repeat > 0 )); then
     done
     ok=0
     for run in $(seq "$repeat"); do
-        if run_witness lib,a64_soft_run "load-$run" terminal_owner; then
+        if run_witness lib,a64_soft_run "load-$run" terminal_owner &&
+            grep -Eq "^test .*::${witness} \.\.\. ok$" "$log_dir/load-$run/runtime-lib.log" &&
+            [[ $(grep -Ec '^test soft_run_terminal_owner_.* \.\.\. ok$' "$log_dir/load-$run/lane-1.log") == 3 ]]; then
             ok=$((ok + 1))
+        else
+            echo "load-$run: expected the idle receipt and all three CLI controls"
         fi
     done
     kill "${hogs[@]}"
