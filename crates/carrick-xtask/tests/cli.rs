@@ -1091,6 +1091,7 @@ fn witness_hunks_cli_ignores_inherited_git_env_and_preserves_caller_checkout_and
     git(&["init", "-q"]);
     git(&["config", "user.email", "t@e"]);
     git(&["config", "user.name", "t@e"]);
+    git(&["config", "diff.noprefix", "true"]);
 
     std::fs::create_dir_all(root.join("crates/mini/src")).unwrap();
     std::fs::write(
@@ -1187,5 +1188,44 @@ fn witness_hunks_cli_ignores_inherited_git_env_and_preserves_caller_checkout_and
         git(&["diff", "--cached"]),
         cached_before,
         "caller staged diff changed!"
+    );
+
+    // Also verify invoking with `--root` while GIT_DIR alone (no GIT_WORK_TREE)
+    // points elsewhere still discovers `--root` cleanly and leaves caller intact.
+    let decoy = tempfile::tempdir().expect("decoy tempdir");
+    let out2 = std::process::Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .current_dir(decoy.path())
+        .env("GIT_DIR", root.join(".git"))
+        .env_remove("GIT_WORK_TREE")
+        .arg("--root")
+        .arg(root)
+        .args([
+            "witness-hunks",
+            "--base",
+            &base,
+            "--head",
+            &head,
+            "--tests",
+            "check_w",
+            "--target-dir",
+        ])
+        .arg(dir.path().join("target"))
+        .output()
+        .expect("spawn carrick-xtask --root witness-hunks with GIT_DIR");
+    assert!(
+        out2.status.success(),
+        "witness-hunks --root failed under inherited GIT_DIR:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("crates/mini/src/lib.rs")).unwrap(),
+        dirty_lib,
+        "caller working tree bytes were modified on --root run!"
+    );
+    assert_eq!(
+        std::fs::read(root.join(".git/index")).unwrap(),
+        index_before,
+        "caller git index bytes were modified on --root run!"
     );
 }
