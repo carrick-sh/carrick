@@ -6556,7 +6556,7 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
         return;
     }
 
-    let elf = native_exit_fixture("owed_reschedule_spin.S");
+    let elf = native_exit_fixture("native_idle_peer_spin.S");
     let (mut carrier, root, dispatcher) = boot_initial_mm_carrier(&elf, ROOT_AFFINITY_IDLE_PEER);
     let ram = Arc::clone(carrier.custody().ram());
     let actual_runs = Arc::clone(carrier.custody().actual_run());
@@ -6610,7 +6610,9 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "native record never occupied idle slot: {state:?}"
+                "native record never occupied idle slot: {state:?}, actual_run=[{}, {}]",
+                actual_runs[0].is_running(),
+                actual_runs[1].is_running()
             );
             std::thread::yield_now();
         };
