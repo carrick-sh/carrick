@@ -106,6 +106,8 @@ impl Write for StderrWriter {
 }
 
 const FIXTURE: &str = r#"#include <pthread.h>
+#include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 static void *peer(void *unused) {
     (void)unused;
@@ -116,13 +118,20 @@ static void *peer(void *unused) {
 int main(int argc, char **argv) {
     pthread_t thread;
     void *peer_status = (void *)1;
-    (void)argv;
+    int vectored = argc > 1 && strcmp(argv[1], "writev") == 0;
     /* A duplicate of fd 1 is a different number for the same host object,
        so its write crosses as the host-object doorbell, not as write(1). */
-    int out = argc > 1 ? dup(1) : 1;
+    int out = argc > 1 && !vectored ? dup(1) : 1;
     if (out < 0) return 39;
     if (pthread_create(&thread, 0, peer, 0) != 0) return 40;
-    long written = write(out, "A\n", 2);
+    long written;
+    if (vectored) {
+        /* Two iovecs: one guest writev owes the sink one contiguous write. */
+        struct iovec iov[2] = {{(void *)"A", 1}, {(void *)"\n", 1}};
+        written = writev(out, iov, 2);
+    } else {
+        written = write(out, "A\n", 2);
+    }
     if (pthread_join(thread, &peer_status) != 0) return 41;
     if (peer_status != 0) return 42;
     return written == 2 ? 37 : 38;
@@ -136,6 +145,9 @@ pub(super) enum StdoutCrossing {
     Syscall,
     /// `write(dup(1))`: the host-object write doorbell.
     Doorbell,
+    /// `writev(1, ["A", "\n"])`: the ring stages it as a native host-file
+    /// `Write` record, served by the carrier's host-file service.
+    Writev,
 }
 
 /// The initial-site row: A blocks in the stdout sink reached by its first
@@ -195,8 +207,10 @@ pub(super) fn initial_sink_admits_peer_forward(
     });
     spec.process.executable = "/fixture/forward-progress".into();
     spec.process.argv = vec![spec.process.executable.clone()];
-    if matches!(crossing, StdoutCrossing::Doorbell) {
-        spec.process.argv.push("dup".into());
+    match crossing {
+        StdoutCrossing::Syscall => {}
+        StdoutCrossing::Doorbell => spec.process.argv.push("dup".into()),
+        StdoutCrossing::Writev => spec.process.argv.push("writev".into()),
     }
     spec.process.pid = PidMode::Private;
     spec.process.stdio = StdioMode::Piped;

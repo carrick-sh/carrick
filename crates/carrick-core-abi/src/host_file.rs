@@ -1182,6 +1182,27 @@ pub fn refuse_written_reply(bytes: &mut [u8], result: i64) -> Result<(), HostFil
     Ok(())
 }
 
+/// Carrier: settle an already-written reply that carries no output and
+/// answered `expected` (a write's full length) as the count or errno the
+/// host write actually produced, before exposing the record to the guest.
+/// The new count may only be shorter: `result <= expected`.
+pub fn settle_written_count(
+    bytes: &mut [u8],
+    expected: i64,
+    result: i64,
+) -> Result<(), HostFileRecordError> {
+    if record_parts(bytes, REPLY_WRITTEN).is_none()
+        || read_u32(bytes, OUTPUT_LEN) != Some(0)
+        || read_u64(bytes, RESULT).map(|word| word as i64) != Some(expected)
+        || expected < 0
+        || result > expected
+    {
+        return Err(HostFileRecordError::Invalid);
+    }
+    bytes[RESULT..RESULT + 8].copy_from_slice(&result.to_le_bytes());
+    Ok(())
+}
+
 /// The reply the ring reads back after acknowledgment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostFileReply<'a> {
@@ -1708,6 +1729,40 @@ mod tests {
         refuse_written_reply(&mut bytes, -38).unwrap();
         let written = reply(&bytes).unwrap();
         assert_eq!(written.result, -38);
+        assert!(written.output.is_empty());
+    }
+
+    #[test]
+    fn settle_written_count_shortens_or_fails_only_an_exact_empty_reply() {
+        let mut bytes = vec![0u8; record_len(4, 0).unwrap()];
+        encode(&mut bytes, header(HostFileOp::Write), b"abcd", 0).unwrap();
+        assert_eq!(
+            settle_written_count(&mut bytes, 4, 2),
+            Err(HostFileRecordError::Invalid),
+            "pending record must be rejected"
+        );
+        HostFileRequestView::parse(&mut bytes)
+            .unwrap()
+            .reply(4, &[])
+            .unwrap();
+        let before = bytes.clone();
+        for (expected, result, why) in [
+            (3, 2, "the reply did not answer the expected count"),
+            (4, 5, "a count may only shrink"),
+            (-5, -5, "an errno reply is not a count"),
+        ] {
+            assert_eq!(
+                settle_written_count(&mut bytes, expected, result),
+                Err(HostFileRecordError::Invalid),
+                "{why}"
+            );
+            assert_eq!(bytes, before, "a refusal leaves the record unchanged");
+        }
+        settle_written_count(&mut bytes, 4, 3).unwrap();
+        assert_eq!(reply(&bytes).unwrap().result, 3);
+        settle_written_count(&mut bytes, 3, -32).unwrap();
+        let written = reply(&bytes).unwrap();
+        assert_eq!(written.result, -32);
         assert!(written.output.is_empty());
     }
 

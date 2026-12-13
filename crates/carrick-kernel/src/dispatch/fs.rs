@@ -2071,6 +2071,20 @@ impl<'a> FsView<'a> {
         DispatchOutcome::returned_len_or_errno(bytes.len())
     }
 
+    /// A bare fd 1/2 write that already owns its bytes (a native host-file
+    /// `Write` record). A carrier that armed deferral gets the host sink
+    /// write back and runs it after its dispatcher guard drops (#4034);
+    /// otherwise, and for a captured route, it is written in place.
+    pub(super) fn write_or_defer_stdio_sink(&self, fd: i32, bytes: &[u8]) -> DispatchOutcome {
+        match HostStdioSink::of(&self.io.route(), fd) {
+            Some(sink) if !bytes.is_empty() => self.io.defer_or_write(StdioSinkWork {
+                sink,
+                bytes: bytes.to_vec(),
+            }),
+            _ => self.write_stdio_sink(fd, bytes),
+        }
+    }
+
     /// Prepare a bare fd 1/2 write under the dispatcher. A captured route
     /// completes here (an in-memory append); a host or embedder sink comes
     /// back as owned work for the carrier to run outside its guards (#4034).
@@ -3821,6 +3835,29 @@ impl StdioSinkWork {
     /// Call with no dispatcher or custody guard held.
     pub fn run(self) -> i64 {
         stdio_retval(self.sink.write(&self.bytes))
+    }
+
+    /// Settle a native host-file `Write` record whose reply was written under
+    /// the dispatcher as this write's full length: check that reply first,
+    /// then run the sink and amend the reply to the sink's own result (a
+    /// short count or an errno). A record that does not carry exactly that
+    /// reply is refused before any byte reaches the sink.
+    /// Call with no dispatcher or custody guard held (#4034).
+    pub fn settle_host_file_reply(
+        self,
+        record: &mut [u8],
+    ) -> Result<(), carrick_core_abi::host_file::HostFileRecordError> {
+        let expected = i64::try_from(self.bytes.len())
+            .map_err(|_| carrick_core_abi::host_file::HostFileRecordError::Invalid)?;
+        match carrick_core_abi::host_file::reply(record) {
+            Some(reply) if reply.result == expected && reply.output.is_empty() => {}
+            _ => return Err(carrick_core_abi::host_file::HostFileRecordError::Invalid),
+        }
+        let result = self.run();
+        if result == expected {
+            return Ok(());
+        }
+        carrick_core_abi::host_file::settle_written_count(record, expected, result)
     }
 }
 
