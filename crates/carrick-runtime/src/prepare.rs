@@ -107,29 +107,48 @@ mod initial_x86_forward_tests {
 pub struct Runtime;
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-pub use crate::vcpu_loop::executor::carrier::forward::ForwardAuthorityRefusal;
+mod host_pool_exports {
+    use super::RunResult;
+    use std::sync::Arc;
 
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-pub struct PreparedCpl0PoolOutcome<
-    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
-    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo = M,
-> {
-    pub run: RunResult,
-    /// Raw status received from the executor's published owned exit.
-    #[cfg(feature = "carrier-pool-test-control")]
-    pub published_owned_exit_status: Option<i32>,
-    pub physical: Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>,
-    pub fault_record: Option<carrick_x86::FaultDoorbellRecord>,
-    /// An executor that died after the guest's exit was already the run's
-    /// result (#2420): the death does not unsay the exit, but it is a broken
-    /// teardown, never silent (#3249: a CPU detaching on a child root whose
-    /// binding an exit crossing had dropped).
-    pub teardown_death: Option<String>,
+    pub use crate::vcpu_loop::executor::carrier::forward::ForwardAuthorityRefusal;
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub use crate::vcpu_loop::executor::cpl0::fixture_capture_forward_serving_host_file;
+
+    pub struct PreparedCpl0PoolOutcome<
+        M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+        Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo = M,
+    > {
+        pub run: RunResult,
+        /// Raw status received from the executor's published owned exit.
+        #[cfg(feature = "carrier-pool-test-control")]
+        pub published_owned_exit_status: Option<i32>,
+        pub physical: Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>,
+        pub fault_record: Option<carrick_x86::FaultDoorbellRecord>,
+        /// An executor that died after the guest's exit was already the run's
+        /// result (#2420): the death does not unsay the exit, but it is a broken
+        /// teardown, never silent (#3249: a CPU detaching on a child root whose
+        /// binding an exit crossing had dropped).
+        pub teardown_death: Option<String>,
+    }
+
+    pub type PreparedKvmPoolOutcome =
+        PreparedCpl0PoolOutcome<carrick_vmm_kvm::carrier_cpu::KvmCpuIo, carrick_vmm_kvm::KvmVm>;
 }
 
+#[cfg(all(
+    feature = "platform-linux",
+    feature = "test-support",
+    target_arch = "x86_64"
+))]
+#[doc(hidden)]
+pub use host_pool_exports::fixture_capture_forward_serving_host_file;
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-pub type PreparedKvmPoolOutcome =
-    PreparedCpl0PoolOutcome<carrick_vmm_kvm::carrier_cpu::KvmCpuIo, carrick_vmm_kvm::KvmVm>;
+pub use host_pool_exports::{
+    ForwardAuthorityRefusal, PreparedCpl0PoolOutcome, PreparedKvmPoolOutcome,
+};
 
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 trait Cpl0PhysicalDebugTarget: Send + Sync + 'static {
