@@ -3695,7 +3695,9 @@ mod terminal_owner_tests {
             let report = dir.path().join("root-wait-report");
             let watch = carrick_test_support::report_watch::ReportWatch::new(&report)
                 .expect("watch report before starting the root driver");
-            let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            let mut child = std::process::Command::new("timeout")
+                .args(["--signal=KILL", "45s"])
+                .arg(std::env::current_exe().expect("test binary"))
                 .args(["--exact", "vcpu_loop::executor::carrier::soft_a64::terminal_owner_tests::soft_a64_terminal_owner_idle_receipt_carries_sigkill", "--nocapture"])
                 .env("CARRICK_4014_RELEASE_CHILD", "1")
                 .env("CARRICK_4014_REPORT", &report)
@@ -3710,14 +3712,12 @@ mod terminal_owner_tests {
             ) {
                 Ok(report) => report,
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = child.wait_with_output();
                     panic!("SIGKILL fixture never established the root host wait: {error}");
                 }
             };
             if !carrick_test_support::report_watch::soft_root_has_host_wait(&settled_report) {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.wait_with_output();
                 panic!("release requires a report of the root's settled host wait");
             }
             use std::io::Write as _;
