@@ -1,11 +1,14 @@
 /*
  * #3977: attach to the carrick CLI binary while the x86 KVM row runs.
- * bpftrace -B line window-reclaim-3977.bt /path/to/carrick -c 'test command'
+ * Attach globally to /path/to/carrick, then launch the test after READY.
+ * `-c` filters to its command PID and misses the Carrick child process.
  * Event 1: alias deferral; 2: shootdown deferral; 3: revoke;
  * 4: settled alias; 5: end of a reclaim pass.
  * The final event 5 before the failing row's assertion gives the live count;
  * join by slot with events 1-4 to distinguish the two candidate edges.
  */
+BEGIN { printf("WIN3977 READY\n"); }
+
 uprobe:$1:carrick_window_reclaim_probe
 {
   printf("WIN3977 pid=%d time=%llu event=%llu slot=%llu value=%llu aux=%llu\n",
