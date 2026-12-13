@@ -3027,6 +3027,21 @@ fn run_writing_stdin_after_lines(
     give_up: Duration,
     write_on_give_up: bool,
 ) -> (Vec<u8>, std::process::ExitStatus, Vec<u8>) {
+    run_writing_stdin_after_lines_checked(command, ready, give_up, write_on_give_up, || Ok(())).0
+}
+
+/// The release callback observes the live carrier once at the marker boundary.
+/// A failed precondition closes stdin without supplying the wake byte.
+fn run_writing_stdin_after_lines_checked(
+    mut command: std::process::Command,
+    ready: impl Fn(&[u8]) -> bool,
+    give_up: Duration,
+    write_on_give_up: bool,
+    before_release: impl FnOnce() -> Result<(), String>,
+) -> (
+    (Vec<u8>, std::process::ExitStatus, Vec<u8>),
+    Result<(), String>,
+) {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3053,10 +3068,15 @@ fn run_writing_stdin_after_lines(
         all
     });
     let start = Instant::now();
+    let mut before_release = Some(before_release);
+    let mut precondition = Err("guest did not reach the release marker".to_owned());
     while let Some(remaining) = give_up.checked_sub(start.elapsed()) {
         match seen.recv_timeout(remaining) {
             Ok(so_far) if ready(&so_far) => {
-                if let Some(mut pipe) = stdin.take() {
+                precondition = before_release.take().unwrap()();
+                if precondition.is_ok()
+                    && let Some(mut pipe) = stdin.take()
+                {
                     let _ = pipe.write_all(b"x");
                 }
                 break;
@@ -3081,9 +3101,12 @@ fn run_writing_stdin_after_lines(
         }
     };
     (
-        reader.join().expect("guest stdout reader"),
-        status,
-        errors.join().expect("guest stderr reader"),
+        (
+            reader.join().expect("guest stdout reader"),
+            status,
+            errors.join().expect("guest stderr reader"),
+        ),
+        precondition,
     )
 }
 
@@ -10657,7 +10680,45 @@ fn mounted_static_x86_l3b_idle_kick_settles_switched_record_before_next_load() {
         dir.path(),
     );
     command.env("CARRICK_EXPOSED_CPUS", "2");
-    let (stdout, status, stderr) = run_writing_stdin_after_lines(command, ready, give_up, false);
+    let ((stdout, status, stderr), precondition) = run_writing_stdin_after_lines_checked(
+        command,
+        ready,
+        give_up,
+        false,
+        || {
+            let cli = assert_cmd::cargo::cargo_bin("carrick");
+            let dump = clean_command(&cli)
+                .timeout(Duration::from_secs(4))
+                .args(["debug", "zonedump", "--run-id", &scope])
+                .output()
+                .map_err(|error| format!("idle precondition: live zonedump failed: {error}"))?;
+            if !dump.status.success() {
+                return Err(format!(
+                    "idle precondition: live zonedump exited {}: {}",
+                    dump.status,
+                    String::from_utf8_lossy(&dump.stderr)
+                ));
+            }
+            let text = String::from_utf8_lossy(&dump.stdout);
+            let slots: Vec<_> = text
+                .lines()
+                .filter(|line| line.starts_with("zone slot "))
+                .collect();
+            let parked_root = slots
+                .iter()
+                .any(|line| line.contains("host_record=1") && line.contains("current=0"));
+            let idle_peer = slots
+                .iter()
+                .any(|line| line.contains("state=IdleWfi") && line.contains("current=2"));
+            if !parked_root || !idle_peer {
+                return Err(format!(
+                    "idle precondition: parent host read not parked or physical idle peer lacks switched record; zonedump:\n{text}"
+                ));
+            }
+            Ok(())
+        },
+    );
+    assert!(precondition.is_ok(), "{}", precondition.unwrap_err());
     assert_eq!(
         status.code(),
         native_status.code(),
