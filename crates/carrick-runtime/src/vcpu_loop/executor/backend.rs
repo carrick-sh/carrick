@@ -968,7 +968,11 @@ pub(crate) enum IdleProofSource<'seat> {
     /// The process-global ARM zone, authenticated by the seat's slot binding.
     Zone(carrick_el1_abi::SlotId),
     /// A physical peer's retained zone, tied to its stopped CPU lease.
-    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+    /// Only the CPL0 seat (`executor/cpl0.rs`) issues this view today.
+    #[cfg_attr(
+        not(all(feature = "platform-linux", target_arch = "x86_64")),
+        expect(dead_code, reason = "only the CPL0 seat issues a retained idle view")
+    )]
     Retained(Box<dyn RetainedIdleSlot + 'seat>),
     /// No authenticated zone exposure was supplied by this seat.
     Unexposed(std::marker::PhantomData<&'seat ()>),
@@ -1016,7 +1020,6 @@ impl SettledIdleSlot {
             IdleProofSource::Zone(slot) => Self::admit(Some(slot))
                 .map(GuestIdleExit::Idle)
                 .map_err(TrapError::from),
-            #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
             IdleProofSource::Retained(zone) => {
                 let (slot, current, installed) = zone.proof_words();
                 let admitted = Self::admit_words(slot, current, installed);
