@@ -1399,6 +1399,43 @@ fn futex_wait_ignores_unrelated_task_event_until_generation_changes() {
     );
 }
 
+#[test]
+fn ready_futex_registration_accepts_exact_terminal_cancellation() {
+    let (kernel, context) = bootstrap(15_023);
+    let generation = publish(&context, 0x303);
+    let futex = Arc::new(FutexTable::new());
+    let address = 0xcaff;
+    let mut continuation = BlockedContinuation::from_dispatch_outcome(
+        DispatchOutcome::FutexWait {
+            wait: futex.prepare_wait(address),
+            timeout: None,
+        },
+        capture(&context, generation),
+    )
+    .expect("futex continuation");
+    continuation.bind_product_futex(&futex);
+    let scheduler = Arc::new(Scheduler::new(Arc::clone(&kernel)));
+    let service = CarrierWaitService::new(scheduler);
+    let mut registration = service.prepare_registration(&continuation);
+    let token = registration.wake_token();
+    service.enroll(&mut registration).expect("enroll futex wait");
+
+    assert_eq!(futex.wake(address, 1), 1);
+    assert_eq!(
+        service.inner.state.lock().entries[&token.continuation()].state,
+        RegistrationState::Ready,
+        "the real futex wake must reach Ready before cancellation",
+    );
+    service
+        .cancel_registration_with_cause(registration, CancellationCause::ProcessExit)
+        .expect("Ready is still cancellable before resume admission");
+    assert_eq!(
+        await_event(&service, token),
+        Err(WaitServiceError::Cancelled(CancellationCause::ProcessExit)),
+    );
+    assert!(!service.publish_ready(token).accepted());
+}
+
 struct RaceFixture {
     scheduler: Arc<Scheduler>,
     service: Arc<CarrierWaitService>,
@@ -3267,7 +3304,7 @@ fn kernel_owned_continuation_does_not_form_a_thread_or_kernel_arc_cycle() {
 }
 
 #[test]
-fn readiness_cancellation_race_has_one_registration_winner_and_one_cleanup() {
+fn readiness_cancellation_race_retires_ready_before_resume_admission() {
     for pid in 15_300..15_364 {
         let fixture = race_fixture(pid);
         let token = fixture.registration.wake_token();
@@ -3297,12 +3334,14 @@ fn readiness_cancellation_race_has_one_registration_winner_and_one_cleanup() {
         let ready = publish.join().expect("ready publisher");
         let timed_out = timeout.join().expect("timeout publisher");
         let cancelled = cancel.join().expect("canceller");
+        assert!(
+            !(ready.accepted() && timed_out.accepted()),
+            "readiness and timeout still have one publication winner"
+        );
+        assert!(cancelled.is_ok(), "cancellation wins before resume admission");
         assert_eq!(
-            usize::from(ready.accepted())
-                + usize::from(timed_out.accepted())
-                + usize::from(cancelled.is_ok()),
-            1,
-            "readiness, timeout, and cancellation must have exactly one terminal winner"
+            await_event(&fixture.service, token),
+            Err(WaitServiceError::Cancelled(CancellationCause::ServiceShutdown)),
         );
         if ready.accepted() || timed_out.accepted() {
             assert!(matches!(
@@ -3326,7 +3365,7 @@ fn readiness_cancellation_race_has_one_registration_winner_and_one_cleanup() {
 }
 
 #[test]
-fn duplicate_ready_and_cancel_after_ready_are_rejected_without_extra_wake() {
+fn duplicate_ready_is_rejected_and_cancel_after_ready_retires_without_extra_wake() {
     let fixture = race_fixture(15_365);
     let token = fixture.registration.wake_token();
     let first = fixture.service.publish_ready(token);
@@ -3335,11 +3374,13 @@ fn duplicate_ready_and_cancel_after_ready_are_rejected_without_extra_wake() {
     let duplicate = fixture.service.publish_ready(token);
     assert!(!duplicate.accepted());
     assert!(!duplicate.first_publication());
-    assert!(
-        fixture
-            .service
-            .cancel_registration(fixture.registration)
-            .is_err()
+    fixture
+        .service
+        .cancel_registration(fixture.registration)
+        .expect("Ready is cancellable before resume admission");
+    assert_eq!(
+        await_event(&fixture.service, token),
+        Err(WaitServiceError::Cancelled(CancellationCause::ServiceShutdown)),
     );
     assert!(matches!(
         fixture.context.thread().execution_state(),
