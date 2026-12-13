@@ -9,17 +9,14 @@ rows can be enabled.
 
 The hosted runtime recipe only passes a libtest name filter. Use
 `suite=runtime`, `tests=a64_soft_run`, and
-`filter=dispatch_l2a_ignored_witnesses` to run the four ignored rows as a
+`filter=dispatch_l2a_ignored_witnesses` to run the three ignored status controls as a
 group. The explicit test launcher invokes the same libtest binary with
 `soft_run_l2a_ --ignored --nocapture --test-threads=1`. On an ARM64 host
-the four fixture ELFs also run directly as native oracles.
+the three fixture ELFs also run directly as native oracles.
 
-For the idle case use the L2a run record's `terminal_owner` value
-`idle_root_exit`. It must be derived from the receipt after
-`service_idle_stop` has accepted its actual `NativeRootExit` through
-`IdleRootExit::settle`. The idle fixture parks the leader on a futex and
-requires both the Linux result of the sibling's `exit_group(61)` and
-the idle receipt.
+The idle root-exit settlement and its separate fixture belong to #3995.
+These three rows compare Linux status and boundary markers after shell
+projection; they do not prove typed signal ownership.
 
 ## #3989 (L2b)
 
@@ -36,32 +33,13 @@ unadopted. The existing
 that state. This injection never drives the `Some(killed)` branch in
 `Cpl0ExitService::service_loaded_stop`.
 
-Add a one-shot, run-scoped control under `carrier-pool-test-control` on
-the shared CPL0 root exec venue. Pass it through the real KVM and soft x86
-pool preparation. Consume it at
-`Cpl0ImageReplacement::install_image`, after:
-
-1. The real exec owner has authenticated the ring's committed root exec
-   settlement and `serve_root_exec` takes it.
-2. `arm_no_return` has entered the no-return phase and consumed the
-   predecessor's execution lease.
-
-Inject an image-transition error at that stage by returning the venue's
-typed terminal failure. Use the existing transaction driver to return
-`Some(killed)` and the existing publication path to end the run. Expose a
-consumption observation for this control and capture the process terminal
-and run terminal before projection to the shell code. Assert the control
-fired once, the successor marker was absent, the guest and run terminal
-both carry SIGSEGV, and the core-dumped bit is false when no core receipt
-was published. Restore the hard-coded `true` at the publication site as
-the deletion-of-receipt mutant. The real-loader control and typed
-terminal assertion are essential for distinguishing the target from an
-ordinary fault or an executor teardown error.
-
-Modern Linux sends SIGSEGV for an exec failure past the point of no
-return. The shell status alone cannot report whether a core was dumped.
-See [execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html) and
-[wait(2)](https://man7.org/linux/man-pages/man2/waitpid.2.html).
+This section is a fixture handoff only. #4001 owns the executable
+post-adoption witness,
+`crates/carrick-vmm-kvm/tests/cpl0_executor_death.rs::root_exec_killed_past_no_return_claims_no_unpublished_core`.
+Its production KVM pool test observes the adopted seal, successor absence,
+and completed guest status 11 without the unpublished core bit. Replacing
+the publication with status 139 makes that test fail (expected 11, got 139).
+#4006 adds no independent L2b behavioral witness.
 
 ## #925 (L3b)
 

@@ -1979,7 +1979,7 @@ fn assert_l2a_terminal(entry: &str, marker: &[u8], terminal: L2aTerminal) -> ser
 }
 
 #[test]
-#[ignore = "red until #3988 (L2a)"]
+#[ignore = "status control for #3988 (L2a)"]
 fn soft_run_l2a_sigkill_beside_untouched_pipe_read() {
     // signal(7): SIGKILL terminates the whole process. soft-run encodes
     // asynchronous guest death in the shell-compatible exit code (128+9).
@@ -1987,29 +1987,17 @@ fn soft_run_l2a_sigkill_beside_untouched_pipe_read() {
 }
 
 #[test]
-#[ignore = "red until #3988 (L2a)"]
+#[ignore = "status control for #3988 (L2a)"]
 fn soft_run_l2a_exit_group_beside_untouched_pipe_read() {
     // exit_group(2): the status of the closing process is 42.
     assert_l2a_terminal("exit_group_with_reader", b"T", L2aTerminal::Exited(42));
 }
 
 #[test]
-#[ignore = "red until #3988 (L2a)"]
+#[ignore = "status control for #3988 (L2a)"]
 fn soft_run_l2a_last_member_publishes_nonzero_group_status() {
     // The sibling observes the root's clear_child_tid before exit_group(43).
     assert_l2a_terminal("last_member", b"L", L2aTerminal::Exited(43));
-}
-
-#[test]
-#[ignore = "red until #3988 (L2a)"]
-fn soft_run_l2a_idle_root_exit_publishes_settlement() {
-    // The futex-parked root leaves exit_group(61) to the live member.
-    let record = assert_l2a_terminal("idle_root", b"", L2aTerminal::Exited(61));
-    assert_eq!(
-        record["terminal_owner"].as_str(),
-        Some("idle_root_exit"),
-        "idle root exit must publish its settlement receipt: {record}"
-    );
 }
 
 /// The hosted runtime recipe passes a name filter to libtest and has no
@@ -2038,7 +2026,7 @@ fn dispatch_l2a_ignored_witnesses() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("test result: ok. 4 passed;"),
+        output.status.success() && stdout.contains("test result: ok. 3 passed;"),
         "L2a ignored witnesses ({}):\n{stdout}\n{stderr}",
         output.status
     );

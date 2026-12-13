@@ -1,4 +1,4 @@
-// Four freestanding Linux/arm64 terminal scenarios. Link the requested
+// Three freestanding Linux/arm64 status controls. Link the requested
 // entry with -Wl,-e,<symbol>. Unsuccessful setup returns 91..97.
 
 .macro mmap_page
@@ -120,26 +120,6 @@ join_root:
 sole_member:
     marker last
     mov w0, #43
-    b group_exit
-
-.global idle_root
-idle_root:
-    spawn_thread
-    cbz x0, idle_owner
-    tbnz x0, #63, clone_failed
-    // Root parks with no wake source of its own. The sibling makes no host
-    // crossings before exit_group, so it can retire from the native lane.
-    adrp x0, root_tid
-    add x0, x0, :lo12:root_tid
-    mov x1, #0             // FUTEX_WAIT
-    mov x2, #1
-    mov x3, #0
-    mov x8, #98
-    svc #0
-    mov w0, #97            // only process termination should end the wait
-    b group_exit
-idle_owner:
-    mov w0, #61
     b group_exit
 
 pipe_failed:
