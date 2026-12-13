@@ -7,12 +7,13 @@ L5a layer of program #3948. It implements design v2 (#3948 comment
 are planned after the ARM and x86 sub-stacks join.
 
 Carrick is experimental. Coverage is partial (`SupportLevel::BringUp`)
-and there has been no adversarial security review. The proposed implementation still needs runtime evidence.
+and there has been no adversarial security review. The proposed
+implementation still needs runtime evidence.
 
 **Clean room.** Everything here comes from this repository, the Linux man
 pages (`signal(7)`, `sigaction(2)`, `ppoll(2)`, `pselect(2)`) and the documented Docker
-oracle criteria. No GPL, LGPL or other copyleft source was read. Briefs cut from
-this document must repeat that.
+oracle criteria. No GPL, LGPL or other copyleft source was read. Briefs
+cut from this document must repeat that.
 
 **What binds this document.**
 - Design v2 §B.1 (three machines, one scheduler authority), §B.2 (trait
@@ -64,7 +65,7 @@ Each row ends in one verdict: **kept** (it is the shared path), **moved**
 | soft A64 (pool, production) | `R/executor/carrier/soft_a64.rs:2953` `run_soft_a64_root` → `:3177` | same `CarrierExecutor` |
 | soft A64 (`run_single_process`, tests only) | `carrick-softcpu-aarch64-host/src/runner.rs:2369` | `SoftRootLane::service_stop` `:2623–2860` (retired by L9a) |
 | HVF (persistent) | `R/wait_wake.rs:817`, from `R/binding.rs:7232` | `R/executor/backend.rs:1579` `run_until_boundary`, `:2099` `wait_in_guest` |
-| HVF threaded launcher | `carrick-runtime/src/runtime.rs:2183` → `carrick-runtime/src/threaded_loop.rs:223` | Calls `launch_persistent_hvpatch_job` at `:517`; same persistent lane. No separate stop-loop fallback identified in this launcher. L7b owns retirement of the persistent twin. |
+| HVF threaded launcher | `carrick-runtime/src/runtime.rs:2183` → `carrick-runtime/src/threaded_loop.rs:223` | Calls `launch_persistent_hvpatch_job` at `:517`; same persistent lane. `VcpuLoopLaunch::Direct` at `R/binding.rs:6599–6623` returns the launch result; the non-HVF and preparation branches are configuration/launch failures (`:6986–7021,7061–7066`). L7b owns retirement of the persistent twin. |
 | KVM ARM thin | `carrick-vmm-kvm/src/run_elf.rs:37` | own `match frame.x8` `:42–100` |
 | KVM x86, bhyve, NVMM thin | `run_elf_x86.rs:19`, `carrick-vmm-bhyve/src/run_elf.rs:45`, `carrick-vmm-nvmm/src/run_elf.rs:34` | shared `carrick-x86/src/bringup_fns.rs:623` `run_elf_service_loop` |
 
@@ -350,12 +351,16 @@ the successor lease, using the authentication in
 slot operation, predecessor authority and admitted generation. Use this
 check before carrier load for a retained operation, and pass the grant
 into continuation consumption so there is one succession check.
-The authenticated handoff may be +1 or +2; the number alone confers no
-authority. `kernel/scheduler.rs:6695–6719` explicitly exercises +2.
+In `carrick-kernel/src/kernel/objects/thread.rs:2570–2636`, a latched
+wake/control can publish Runnable directly at the settlement generation
+(+1). A later wake first crosses Blocked and reaches +2, which
+`kernel/scheduler.rs:6695–6719` exercises. Neither numeric delta alone
+confers authority.
 `R/executor/carrier.rs:1028–1034` loads the admitted generation. On a
 lease that re-parks without consuming the continuation, move the parked
 authorization with `ContinuationAuthority::rebind_execution_generation`
-(`continuation.rs:418–426`), invalidate the unspent grant and rebind the
+(`continuation.rs:418–426`, called by the carry-through path at
+`objects/thread.rs:2672`), invalidate the unspent grant and rebind the
 receipt's effective continuation stamp in that transaction. The original
 stop epoch remains the receipt's issuance identity. A yielded seat can issue a later, distinct epoch while the
 old receipt is in the retained operation. The old epoch is valid only
@@ -658,6 +663,10 @@ retirement entries.
 L5a.0 is a read-only trace followed by red-first CLI rows (§5.1).
 Runtime report/trace points, if needed, are restricted to the actual
 producer, wait/resume, bridge/ingress and ring selection owners below.
+Use the existing Carrick trace and report plumbing. The carrier report
+owner is `R/executor/carrier.rs:77–87`; the observable run report
+owner is `carrick-observability/src/compat.rs`. Fence any added trace
+point with its declaration and consumer before cutting L5a.0.
 Publish the ownership matrix and proposed branch in the issue before
 L5a.1. A route without real reachability or a changed claim goes back
 to the director before an ABI or guest policy change.
@@ -678,8 +687,8 @@ replacement of `carrier/forward/tests.rs:263` and its exact
 Keep the non-reservation behavior as a control.
 
 Only the separately approved crossing extension adds
-`carrick-el1-abi/src/signal_ingress.rs`, its ARM EL1 and x86 CPL0 layout
-test targets and declarations, `carrick-abi` logical record types,
+`carrick-el1-abi/src/signal_ingress.rs`, `carrick-el1-abi/src/{lib.rs,image_layout_tests.rs}` and the ARM EL1
+and x86 CPL0 image-side layout assertions, `carrick-abi` logical record types,
 `carrick-kernel/src/signal_ingress_producer.rs` and
 `carrick-signal-linux/src/lib.rs` if escrow/bridge ownership requires
 them. The runtime producer and ring consumer are in the native fence
@@ -780,7 +789,19 @@ write, sleep return or multiplexing wait restartable. Replace the
 soft A64 unconditional `true` at `soft_a64.rs:556` through the same
 typed completion, with an independent soft A64 mutant.
 
-Route an exact fresh selection through
+The forward owner retains an interrupted-return obligation keyed to
+the continuation and exact member. For native-owned events it holds
+eligibility, completion/progress and the temporary-mask restore
+context; the pending signal remains exclusively with the native
+owner. The ring consumes this obligation on the matching return
+through its existing signal checkpoint. An ingress claim can nominate
+the interrupted member, but the queue owner makes the selection and
+owns its dequeue. Derive the receipt from that dequeue and its
+handler/terminal decision, keyed to the same checkpoint. If the
+native event was already pending, consume its ring-side selection in
+that same checkpoint with no synthetic ingress event.
+
+Route that fresh selection through
 `carrick-el1-linux/src/signal_delivery.rs:336–444`. Use the same
 suspend-mask restoration, interrupted-wait consumption, disposition
 and restart/discard decision for native selection and a transferred
