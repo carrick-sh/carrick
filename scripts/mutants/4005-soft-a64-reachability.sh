@@ -45,7 +45,7 @@ run_row() {
     [ "$docker_status" -eq "$expected" ] || { echo "reachability: $name Docker exit $docker_status, expected $expected" >&2; exit 1; }
 
     set +e
-    CARRICK_RUN_ID="4005-$name-$$" "$binary" debug soft-run \
+    CARRICK_RUN_ID="4005-$name-$$" timeout 120 "$binary" debug soft-run \
         --rootfs "$root" --el1-elf "$PWD/$elf" \
         --summary-out "$root/$name.summary.json" -- "/$name" \
         > "$root/$name.carrick.log" 2>&1
@@ -78,7 +78,7 @@ yes > /dev/null & load_pids+=("$!")
 for name in last_raw_exit last_sibling_raw_exit; do
     for sample in $(seq 1 10); do
         CARRICK_ALLOW_LOAD=1 CARRICK_RUN_ID="4005-$name-load-$sample-$$" \
-            "$binary" debug soft-run --rootfs "$root" --el1-elf "$PWD/$elf" \
+            timeout 120 "$binary" debug soft-run --rootfs "$root" --el1-elf "$PWD/$elf" \
             --summary-out "$root/$name-load-$sample.json" -- "/$name" \
             > "$root/$name-load-$sample.log" 2>&1 || cli_status=$?
         [ "${cli_status:-0}" -eq 0 ] || [ "$cli_status" -eq 79 ] || {
@@ -112,7 +112,7 @@ run_status_mutant() {
     }
     sed "s/$old/$new/" "$source" > "$root/$name.mutant.S"
     cc -nostdlib -static -no-pie -o "$root/$name" "$root/$name.mutant.S"
-    CARRICK_RUN_ID="4005-$name-mutant-$$" "$binary" debug soft-run \
+    CARRICK_RUN_ID="4005-$name-mutant-$$" timeout 120 "$binary" debug soft-run \
         --rootfs "$root" --el1-elf "$PWD/$elf" \
         --summary-out "$root/$name.mutant.json" -- "/$name" \
         > "$root/$name.mutant.log" 2>&1 || cli_status=$?
