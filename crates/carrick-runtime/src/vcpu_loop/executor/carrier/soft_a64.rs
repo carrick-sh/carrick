@@ -3668,37 +3668,34 @@ fn root_read_wait_evidence(root: &carrick_kernel::kernel::Thread) -> RootReadWai
     let Some(reference) = root.control_slot().zone_record() else {
         return RootReadWaitEvidence::Absent;
     };
-    let Some(parked) = zone.live(reference) else {
+    if carrick_kernel::el1_zone::thread_record_runs(reference, root.key()) != Some(false) {
         return RootReadWaitEvidence::Absent;
-    };
+    }
+    let parked = zone.record(reference.id);
     if !matches!(parked.claim(), carrick_el1_abi::Claim::Parked { .. }) {
         return RootReadWaitEvidence::Absent;
     }
-    let identity = parked.identity();
-    let Some(key) = i32::try_from(identity.tid)
-        .ok()
-        .and_then(|tid| std::num::NonZeroU64::new(identity.serial).map(|serial| (tid, serial)))
-        .and_then(|(tid, serial)| ThreadKey::from_zone_identity(tid, serial))
-    else {
-        return RootReadWaitEvidence::Absent;
-    };
-    if key != root.key() {
-        return RootReadWaitEvidence::Absent;
-    }
-    if zone
+    let evidence = if zone
         .parked_futex_snapshot(reference)
         .is_some_and(|wait| wait.registers.number == 98)
     {
-        return RootReadWaitEvidence::ZoneParkedFutexWait;
-    }
-    if !parked.holds_custody() {
-        return RootReadWaitEvidence::Absent;
-    }
-    match parked.object_wait_census() {
-        Some(wait) if wait.queue != 0 && wait.operation != 0 => {
-            RootReadWaitEvidence::ZoneParkedObjectWait
+        RootReadWaitEvidence::ZoneParkedFutexWait
+    } else if !parked.holds_custody() {
+        RootReadWaitEvidence::Absent
+    } else {
+        match parked.object_wait_census() {
+            Some(wait) if wait.queue != 0 && wait.operation != 0 => {
+                RootReadWaitEvidence::ZoneParkedObjectWait
+            }
+            _ => RootReadWaitEvidence::Absent,
         }
-        _ => RootReadWaitEvidence::Absent,
+    };
+    if matches!(parked.claim(), carrick_el1_abi::Claim::Parked { .. })
+        && carrick_kernel::el1_zone::thread_record_runs(reference, root.key()) == Some(false)
+    {
+        evidence
+    } else {
+        RootReadWaitEvidence::Absent
     }
 }
 
