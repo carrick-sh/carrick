@@ -1534,6 +1534,11 @@ impl CarrierWaitService {
         drop(state);
         if let Some(result) = terminal_before_enrol {
             self.inner.complete_enrolment(registration.token)?;
+            if result.is_ok() {
+                // Ready before enrolment still completes this enrolment; it
+                // only needs no subscription, probe or reactor nudge.
+                self.record_enrolled(registration.token);
+            }
             return result;
         }
         self.install_producer_subscriptions(registration.token)?;
@@ -1572,6 +1577,11 @@ impl CarrierWaitService {
         }
         self.inner.complete_enrolment(registration.token)?;
         self.inner.nudge_reactor();
+        self.record_enrolled(registration.token);
+        Ok(())
+    }
+
+    fn record_enrolled(&self, token: ContinuationWakeToken) {
         self.inner.add_metric(
             carrick_observability::work_meter::WorkMetric::ContinuationEnrollments,
             1,
@@ -1581,10 +1591,9 @@ impl CarrierWaitService {
             crate::kernel::schedule::Event {
                 point: crate::kernel::schedule::Point::WaitEnrolled,
                 actor: None,
-                authority: crate::kernel::schedule::Authority::Wait(registration.token),
+                authority: crate::kernel::schedule::Authority::Wait(token),
             }
         );
-        Ok(())
     }
 
     #[cfg(any(test, feature = "test-support"))]
