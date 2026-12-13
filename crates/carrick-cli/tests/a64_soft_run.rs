@@ -484,6 +484,52 @@ fn soft_run_terminal_owner_last_member_exit_group_is_its_nonzero_code() {
     );
 }
 
+/// #3988 idle-seat witness from #4006 W: the sibling's in-ring
+/// `exit_group(61)` closes a process whose root is parked on a futex. The
+/// production CLI must report both the Linux status and the idle settlement
+/// owner; a direct publication that skips settlement cannot satisfy both.
+#[test]
+fn soft_run_l2a_idle_root_exit_publishes_settlement() {
+    let rootfs = tempfile::tempdir().expect("create idle terminal rootfs");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/a64_terminal_custody.S");
+    let binary = rootfs.path().join("idle_root");
+    let compile = Command::from_std(carrick_test_support::static_fixture_cc_command(
+        &source, &binary,
+    ))
+    .timeout(Duration::from_secs(30))
+    .arg("-Wl,-e,idle_root")
+    .output()
+    .expect("compile idle terminal fixture");
+    assert!(
+        compile.status.success(),
+        "compile idle terminal fixture: {}; stderr: {}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let native = Command::new(&binary)
+        .timeout(THREAD_RUN_BOUND)
+        .output()
+        .expect("run idle terminal fixture on native Linux");
+    assert_eq!(native.status.code(), Some(61), "native status: {native:?}");
+    assert!(native.stdout.is_empty(), "native output: {native:?}");
+
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/idle_root", THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, out.as_slice(), stall.as_deref()),
+        (Some(61), &b""[..], None),
+        "idle terminal did not finish with 61: {record}; stderr: {stderr}"
+    );
+    assert_eq!(record["exit_code"].as_i64(), Some(61), "summary: {record}");
+    assert_eq!(
+        record["terminal_owner"].as_str(),
+        Some("idle_root_exit"),
+        "idle root exit did not publish its settlement receipt: {record}"
+    );
+    assert!(executor_entries(&record) > 0, "summary: {record}");
+}
+
 /// #3901 Runtime P0-1: zero-sleep three-thread protocol (`root` -> `worker1` ->
 /// `worker2`) where each writer forces a host crossing (`mmap`+`munmap`) while
 /// its peer is parked in blocking ring `read(pipe)`, writes the pipe, and exits
