@@ -153,43 +153,51 @@ pub enum HostMemberObservation<'a> {
 /// stores this in its member row; removing that row consumes the token.
 ///
 /// ```compile_fail,E0451
-/// use carrick_core::terminal::RingMemberRegistration;
-/// let _token = RingMemberRegistration { birth: todo!(), member_address: 1 };
+/// use carrick_core::terminal::{RingMemberRegistration, RingRegistryBrand};
+/// struct Foreign;
+/// impl RingRegistryBrand for Foreign { type Seal = (); }
+/// let _token = RingMemberRegistration::<Foreign> {
+///     birth: todo!(), member_address: 1, brand: core::marker::PhantomData,
+/// };
 /// ```
 ///
-/// ```compile_fail,E0133
-/// use carrick_core::terminal::RingMemberRegistration;
+/// ```compile_fail,E0308
+/// use carrick_core::terminal::{RingMemberRegistration, RingRegistryBrand};
+/// struct Foreign;
+/// struct Other;
+/// impl RingRegistryBrand for Foreign { type Seal = (); }
+/// impl RingRegistryBrand for Other { type Seal = u8; }
 /// # fn probe(member: &dyn carrick_core::lifecycle::MemberControl,
 /// #          birth: carrick_core::terminal::ThreadBirthIdentity) {
-/// let _ = RingMemberRegistration::register(member, birth);
+/// let _ = RingMemberRegistration::<Foreign>::register(&0_u8, member, birth);
 /// # }
 /// ```
-pub struct RingMemberRegistration {
+pub struct RingMemberRegistration<O: RingRegistryBrand> {
     birth: ThreadBirthIdentity,
     member_address: usize,
+    brand: PhantomData<fn() -> O>,
 }
 
-impl RingMemberRegistration {
-    /// # Safety
-    /// The caller must own the authoritative registry write guard and insert
-    /// this unique token in the exact member row before releasing the guard.
-    /// It must only consume the token after that row and its indexes leave the
-    /// registry. An unlocked or duplicate registration breaks close authority.
-    pub unsafe fn register(member: &dyn MemberControl, birth: ThreadBirthIdentity) -> Option<Self> {
+impl<O: RingRegistryBrand> RingMemberRegistration<O> {
+    /// The owner's private seal binds the unique token to its registry brand.
+    /// The owner inserts this token in the exact row under its write guard.
+    pub fn register(
+        _seal: &O::Seal,
+        member: &dyn MemberControl,
+        birth: ThreadBirthIdentity,
+    ) -> Option<Self> {
         (member.member_entry().is_none() && member.host_birth_identity() == Some(birth)).then_some(
             Self {
                 birth,
                 member_address: core::ptr::from_ref(member).addr(),
+                brand: PhantomData,
             },
         )
     }
 
     /// Consume the unique row token after exact registry removal. Core owns
     /// the terminal/birth validation and the receipt constructor.
-    fn retire<O: RingRegistryBrand>(
-        self,
-        member: &dyn MemberControl,
-    ) -> Option<RingLeaderIdentityRetirementReceipt<O>> {
+    fn retire(self, member: &dyn MemberControl) -> Option<RingLeaderIdentityRetirementReceipt<O>> {
         (self.member_address == core::ptr::from_ref(member).addr()
             && member.member_entry().is_none()
             && member.host_birth_identity() == Some(self.birth)
@@ -207,9 +215,9 @@ pub trait RingRegistryBrand {
     type Seal;
 }
 
-pub trait RingRegistryRow {
+pub trait RingRegistryRow<O: RingRegistryBrand> {
     fn ring_member(&self) -> &dyn MemberControl;
-    fn take_ring_registration(&self) -> Option<RingMemberRegistration>;
+    fn take_ring_registration(&self) -> Option<RingMemberRegistration<O>>;
 }
 
 /// The receipt's fields remain private even for a foreign generic brand.
@@ -309,7 +317,7 @@ where
     K: Ord + Copy + Eq,
     R: Ord,
     P: Ord,
-    M: RingRegistryRow,
+    M: RingRegistryRow<O>,
 {
     if records.get(&record_key) != Some(&key)
         || !by_process.get(&process_key).is_some_and(|(_, keys)| {
@@ -328,7 +336,7 @@ where
     }
     let receipt = member
         .take_ring_registration()
-        .and_then(|registration| registration.retire::<O>(member.ring_member()));
+        .and_then(|registration| registration.retire(member.ring_member()));
     Some((member, receipt))
 }
 
@@ -1819,13 +1827,13 @@ mod tests {
         }
         struct Row {
             member: Box<Member>,
-            registration: RefCell<Option<RingMemberRegistration>>,
+            registration: RefCell<Option<RingMemberRegistration<Brand>>>,
         }
-        impl RingRegistryRow for Row {
+        impl RingRegistryRow<Brand> for Row {
             fn ring_member(&self) -> &dyn MemberControl {
                 &*self.member
             }
-            fn take_ring_registration(&self) -> Option<RingMemberRegistration> {
+            fn take_ring_registration(&self) -> Option<RingMemberRegistration<Brand>> {
                 self.registration.borrow_mut().take()
             }
         }
@@ -1847,10 +1855,9 @@ mod tests {
             .exit
             .commit_zone_terminal(crate::lifecycle::NativeExitCompletion::Member);
         // Even at the terminal marker, a stale generation cannot register.
-        assert!(unsafe { RingMemberRegistration::register(&*member, stale) }.is_none());
-        // SAFETY: this test inserts the unique token into its row before
-        // releasing the single-threaded registry state.
-        let registration = unsafe { RingMemberRegistration::register(&*member, birth) }.unwrap();
+        assert!(RingMemberRegistration::<Brand>::register(&Seal(()), &*member, stale).is_none());
+        let registration =
+            RingMemberRegistration::<Brand>::register(&Seal(()), &*member, birth).unwrap();
         let mut members = BTreeMap::new();
         members.insert(
             7_u64,
