@@ -5249,6 +5249,11 @@ mod tests {
             });
             paused_rx.recv().unwrap();
             assert_eq!(held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]), 0);
+            assert_eq!(
+                held.fstat(fd).2 & 0o7777,
+                0o600,
+                "x86={x86}: first fchmod did not apply before the peer resumed",
+            );
             resume_tx.send(()).unwrap();
             assert_eq!(first.join().unwrap(), 0, "x86={x86}: racing fchmod");
         });
