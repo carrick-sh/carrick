@@ -106,6 +106,10 @@ load_pids=()
 # CLI entry. The expected-status assertion must go red for each row.
 run_status_mutant() {
     local name=$1 source=$2 old=$3 new=$4 expected=$5 mutated=$6
+    [ "$(grep -Fc "$old" "$source")" -eq 1 ] || {
+        echo "reachability: $name mutant source pattern is not unique" >&2
+        exit 1
+    }
     sed "s/$old/$new/" "$source" > "$root/$name.mutant.S"
     cc -nostdlib -static -no-pie -o "$root/$name" "$root/$name.mutant.S"
     CARRICK_RUN_ID="4005-$name-mutant-$$" "$binary" debug soft-run \
@@ -117,11 +121,16 @@ run_status_mutant() {
         echo "reachability: $name mutant CLI failed before status assertion: $cli_status" >&2
         exit 1
     }
-    if python3 - "$root/$name.mutant.json" "$expected" "$mutated" <<'PY'
+    python3 - "$root/$name.mutant.json" "$mutated" <<'PY'
 import json, sys
 summary = json.load(open(sys.argv[1]))
-expected, mutated = int(sys.argv[2]), int(sys.argv[3])
+mutated = int(sys.argv[2])
 assert summary['exit_code'] == mutated, summary
+PY
+    if python3 - "$root/$name.mutant.json" "$expected" <<'PY'
+import json, sys
+summary = json.load(open(sys.argv[1]))
+expected = int(sys.argv[2])
 assert summary['exit_code'] == expected, f"expected {expected}, got {summary['exit_code']}"
 PY
     then
