@@ -782,7 +782,7 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
-type ParsedCrateSources = (BTreeMap<String, (String, syn::File)>, BTreeSet<String>);
+pub(crate) type ParsedCrateSources = (BTreeMap<String, (String, syn::File)>, BTreeSet<String>);
 
 /// Discover every `.rs` file under `<crate>/src/` and prove which files are
 /// test-only using only crate-level `#![cfg(test)]` and the module tree
@@ -798,11 +798,24 @@ pub(crate) fn discover_crate_src_files(
     let mut rs_files = Vec::new();
     collect_rs_files(&src_dir, &mut rs_files)?;
 
-    let mut parsed = BTreeMap::new();
-    let mut file_level_test = BTreeSet::new();
+    let mut sources = BTreeMap::new();
     for path in rs_files {
         let rel = rel_string(root, &path)?;
         let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        sources.insert(rel, source);
+    }
+    analyze_crate_src_map(sources)
+}
+
+/// Analyze an in-memory map of repo-relative `crates/<crate>/src/**/*.rs`
+/// paths to their Rust source, proving which files are test-only via
+/// `#![cfg(test)]` and the module tree (`#[cfg(test)] mod ...`).
+pub(crate) fn analyze_crate_src_map(
+    sources: BTreeMap<String, String>,
+) -> Result<ParsedCrateSources, String> {
+    let mut parsed = BTreeMap::new();
+    let mut file_level_test = BTreeSet::new();
+    for (rel, source) in sources {
         let ast = syn::parse_file(&source).map_err(|e| format!("{rel}: syn parse error: {e}"))?;
         if attrs_test_only(&ast.attrs) {
             file_level_test.insert(rel.clone());
@@ -852,13 +865,12 @@ pub(crate) fn discover_crate_src_files(
             edges: Vec::new(),
         };
         collector.visit_file(ast);
-        let full_parent = root.join(&rel);
+        let full_parent = Path::new(&rel);
         for edge in collector.edges {
-            for candidate in resolve_mod_candidates(&full_parent, &edge) {
+            for candidate in resolve_mod_candidates(full_parent, &edge) {
                 let normalized = normalize_path(&candidate);
-                if let Ok(cand_rel) = rel_string(root, &normalized)
-                    && parsed.contains_key(&cand_rel)
-                {
+                let cand_rel = normalized.to_string_lossy().replace('\\', "/");
+                if parsed.contains_key(&cand_rel) {
                     let child_test = edge.test_only || file_level_test.contains(&cand_rel);
                     queue.push((cand_rel, child_test));
                 }
@@ -875,6 +887,12 @@ pub(crate) fn discover_crate_src_files(
     Ok((parsed, proven_test_files))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TestSpan {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+}
+
 fn mark_lines(bitmap: &mut [bool], start_line: usize, end_line: usize) {
     if start_line == 0 || end_line < start_line || bitmap.is_empty() {
         return;
@@ -887,25 +905,30 @@ fn mark_lines(bitmap: &mut [bool], start_line: usize, end_line: usize) {
 }
 
 fn span_line_range(attrs: &[syn::Attribute], node_span: proc_macro2::Span) -> (usize, usize) {
-    let mut start = node_span.start().line;
-    let mut end = node_span.end().line;
+    let ts = span_col_range(attrs, node_span);
+    (ts.start.0, ts.end.0)
+}
+
+fn span_col_range(attrs: &[syn::Attribute], node_span: proc_macro2::Span) -> TestSpan {
+    let lc = |p: proc_macro2::LineColumn| (p.line, p.column);
+    let mut start = lc(node_span.start());
+    let mut end = lc(node_span.end());
     for attr in attrs {
         let sp = attr.span();
-        start = start.min(sp.start().line);
-        end = end.max(sp.end().line);
+        start = start.min(lc(sp.start()));
+        end = end.max(lc(sp.end()));
     }
-    (start, end)
+    TestSpan { start, end }
 }
 
-struct TestLineCollector<'a> {
-    is_test_line: &'a mut [bool],
+struct TestSpanCollector {
+    spans: Vec<TestSpan>,
 }
 
-impl<'a> TestLineCollector<'a> {
+impl TestSpanCollector {
     fn mark_if_test(&mut self, attrs: &[syn::Attribute], span: proc_macro2::Span) -> bool {
         if attrs_test_only(attrs) {
-            let (s, e) = span_line_range(attrs, span);
-            mark_lines(self.is_test_line, s, e);
+            self.spans.push(span_col_range(attrs, span));
             true
         } else {
             false
@@ -1008,7 +1031,7 @@ fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
     }
 }
 
-impl<'ast> Visit<'ast> for TestLineCollector<'_> {
+impl<'ast> Visit<'ast> for TestSpanCollector {
     fn visit_item(&mut self, node: &'ast syn::Item) {
         if !self.mark_if_test(item_attrs(node), node.span()) {
             visit::visit_item(self, node);
@@ -1052,6 +1075,12 @@ impl<'ast> Visit<'ast> for TestLineCollector<'_> {
     }
 }
 
+pub(crate) fn collect_test_spans(ast: &syn::File) -> Vec<TestSpan> {
+    let mut collector = TestSpanCollector { spans: Vec::new() };
+    collector.visit_file(ast);
+    collector.spans
+}
+
 pub(crate) fn compute_test_line_bitmap(source: &str, ast: &syn::File) -> Vec<bool> {
     let total = source.lines().count();
     let mut bitmap = vec![false; total];
@@ -1059,10 +1088,9 @@ pub(crate) fn compute_test_line_bitmap(source: &str, ast: &syn::File) -> Vec<boo
         bitmap.fill(true);
         return bitmap;
     }
-    let mut collector = TestLineCollector {
-        is_test_line: &mut bitmap,
-    };
-    collector.visit_file(ast);
+    for span in collect_test_spans(ast) {
+        mark_lines(&mut bitmap, span.start.0, span.end.0);
+    }
     bitmap
 }
 

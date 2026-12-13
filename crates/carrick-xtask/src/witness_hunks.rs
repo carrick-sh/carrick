@@ -1,31 +1,52 @@
 //! Author-side check that every changed production hunk is witnessed (#3987).
 //!
 //! Parses `git diff -U0 <base> <head>` (or `--patch <file>`), checks out
-//! `<head>` in a scratch `git worktree` sharing a Cargo `target` dir, verifies
-//! baseline witness tests, and reverse-applies each production hunk alone.
+//! `<head>` in a verified scratch `git worktree` sharing a Cargo `target` dir,
+//! verifies baseline witness tests actually execute and pass, and
+//! reverse-applies each production hunk alone.
 //!
-//! ## Production vs. test-only skipping heuristic
-//! 1. Only `.rs` files under `crates/`, skipping any path segment in
-//!    `{tests, benches, examples, fixtures}` after `crates/<crate>/`.
-//! 2. Reuses `executor_census::{discover_crate_src_files, compute_test_line_bitmap}`
-//!    to skip `#![cfg(test)]` / `#[cfg(test)] mod ...;` files and hunks whose
-//!    changed lines all fall inside `#[cfg(test)]`/`#[test]` spans (fail-closed
-//!    on parse errors and boundary deletions).
-//! 3. Skips hunks where every `+`/`-` line is blank or `//` outside doc-comment
-//!    code fences (` ``` `).
+//! ## Fail-closed classification rules
+//! 1. Every file under `crates/<crate>/` outside `{tests, benches, examples,
+//!    fixtures}` (and non-`.md` docs) is treated as production — including
+//!    non-Rust production files (`.c`, `.h`, `.s`, `.S`, `.ld`, `Cargo.toml`,
+//!    etc.). Non-hunk structural changes (binary files, renames without hunks,
+//!    mode-only changes, empty file additions/deletions) are surfaced and fail
+//!    non-zero.
+//! 2. Rust test-only skipping requires strict token-level AST proof on BOTH
+//!    sides of the diff (base and head): no line with production tokens can
+//!    share a test-only exemption, and adding `#[cfg(test)]` to a production
+//!    item is retained as production.
+//! 3. Rust comment/whitespace-only skipping uses `proc_macro2` + `syn` on BOTH
+//!    sides so multiline string literals containing `//` are retained, and
+//!    both ```` ``` ```` and `~~~` Rustdoc code fences are preserved.
+//! 4. Waivers (`witness-waiver: <path>:<hunk> @<40-char-head-sha> <reason>`)
+//!    are accepted only from visible Markdown (never fenced code, HTML
+//!    comments, blockquotes, or indented code) and only when bound to the
+//!    tested head SHA (`--pr` also verifies `headRefOid == head_sha`).
+//! 5. Compilation (`--no-run --message-format=json`) is separated from test
+//!    execution: `KillKind::CompileError` requires a structured rustc
+//!    `compiler-message` with `level == "error"`; `KillKind::TestFailed`
+//!    requires a named failing test (`test ... FAILED`); any other command
+//!    failure aborts the run instead of counting as a kill.
 
 use clap::{Args, ValueEnum};
-use serde::Serialize;
+use proc_macro2::{TokenStream, TokenTree};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
 use thiserror::Error;
 
-use crate::command::{self, CommandError};
-use crate::executor_census::{compute_test_line_bitmap, discover_crate_src_files};
+use crate::command::{self, CommandError, CommandOutput};
+use crate::executor_census::{
+    TestSpan, analyze_crate_src_map, collect_test_spans, discover_crate_src_files,
+};
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -51,7 +72,7 @@ pub struct WitnessHunksArgs {
     /// Witness test filter(s) passed to `cargo test -- <filters...>`.
     #[arg(long = "tests", num_args = 1.., required = true)]
     pub tests: Vec<String>,
-    /// Optional file containing `witness-waiver: <path>:<hunk> <reason>` lines.
+    /// Optional file containing `witness-waiver: <path>:<hunk> @<head-sha> <reason>` lines.
     #[arg(long)]
     pub waivers: Option<PathBuf>,
     /// Optional PR number whose body is fetched via `gh pr view` for waivers.
@@ -75,6 +96,8 @@ pub struct WitnessHunksArgs {
 pub enum WitnessHunksError {
     #[error("{0} unwaived production hunk(s) survived")]
     Survived(usize),
+    #[error("{0} unsupported production change(s) cannot be evaluated by hunk revert")]
+    Unsupported(usize),
     #[error("{0}")]
     Msg(String),
     #[error("command failed: {0}")]
@@ -85,17 +108,91 @@ pub enum WitnessHunksError {
     Json(#[from] serde_json::Error),
 }
 
+/// Remove inherited `GIT_*` repository/worktree/index/config overrides so no
+/// child process can ever read or mutate the caller's checkout or index.
+pub(crate) fn sanitize_git_env(cmd: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if let Some(s) = name.to_str()
+            && s.starts_with("GIT_")
+            && !matches!(s, "GIT_EXEC_PATH" | "GIT_TEMPLATE_DIR")
+        {
+            cmd.env_remove(&name);
+        }
+    }
+}
+
+fn git_cmd(cwd: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    sanitize_git_env(&mut cmd);
+    cmd.arg("-C").arg(cwd).current_dir(cwd);
+    cmd
+}
+
+fn git_checked<S, I>(cwd: &Path, argv: I) -> Result<CommandOutput, WitnessHunksError>
+where
+    S: AsRef<OsStr>,
+    I: IntoIterator<Item = S>,
+{
+    let out = git_cmd(cwd)
+        .args(argv)
+        .output()
+        .map_err(|source| CommandError::Spawn {
+            program: "git".into(),
+            source,
+        })?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        return Err(CommandError::NonZeroExit {
+            program: "git".into(),
+            status: out.status,
+            stdout,
+            stderr,
+        }
+        .into());
+    }
+    Ok(CommandOutput {
+        status: out.status,
+        stdout,
+        stderr,
+    })
+}
+
+fn validate_relative_repo_path(path: &str) -> Result<(), WitnessHunksError> {
+    if path.is_empty() {
+        return Err(WitnessHunksError::Msg("empty diff path".into()));
+    }
+    let p = Path::new(path);
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => {
+                return Err(WitnessHunksError::Msg(format!(
+                    "refusing non-relative or traversing diff path: {path}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffHunk {
+    pub old_path: String,
     pub path: String,
     pub old_start: usize,
     pub old_count: usize,
     pub new_start: usize,
     pub new_count: usize,
+    pub changed_old_start: usize,
+    pub changed_old_count: usize,
     pub changed_new_start: usize,
     pub changed_new_count: usize,
     pub is_new_file: bool,
     pub is_deleted_file: bool,
+    pub is_rename: bool,
+    pub old_mode: Option<String>,
+    pub new_mode: Option<String>,
     pub body_lines: Vec<String>,
 }
 
@@ -110,8 +207,11 @@ impl DiffHunk {
     }
 
     pub fn crate_dir_name(&self) -> Option<&str> {
-        let dir = self.path.strip_prefix("crates/")?.split('/').next()?;
-        (!dir.is_empty()).then_some(dir)
+        crate_dir_of_path(&self.path)
+    }
+
+    pub fn old_crate_dir_name(&self) -> Option<&str> {
+        crate_dir_of_path(&self.old_path)
     }
 
     /// Standalone unified diff normalized to `<head>` coordinates so
@@ -125,13 +225,20 @@ impl DiffHunk {
             _ if self.old_count == 0 => self.new_start.saturating_sub(1),
             _ => self.new_start,
         };
-        let p = &self.path;
+        let a_path = quote_git_path(&format!("a/{}", self.path));
+        let b_path = quote_git_path(&format!("b/{}", self.path));
         let hdr = if self.is_new_file {
-            format!("diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n")
+            let mode = self.new_mode.as_deref().unwrap_or("100644");
+            format!(
+                "diff --git {a_path} {b_path}\nnew file mode {mode}\n--- /dev/null\n+++ {b_path}\n"
+            )
         } else if self.is_deleted_file {
-            format!("diff --git a/{p} b/{p}\ndeleted file mode 100644\n--- a/{p}\n+++ /dev/null\n")
+            let mode = self.old_mode.as_deref().unwrap_or("100644");
+            format!(
+                "diff --git {a_path} {b_path}\ndeleted file mode {mode}\n--- {a_path}\n+++ /dev/null\n"
+            )
         } else {
-            format!("--- a/{p}\n+++ b/{p}\n")
+            format!("--- {a_path}\n+++ {b_path}\n")
         };
         let (oc, ns, nc) = (self.old_count, self.new_start, self.new_count);
         let mut out = format!("{hdr}@@ -{old},{oc} +{ns},{nc} @@\n");
@@ -141,6 +248,36 @@ impl DiffHunk {
         }
         out
     }
+}
+
+fn crate_dir_of_path(path: &str) -> Option<&str> {
+    let dir = path.strip_prefix("crates/")?.split('/').next()?;
+    (!dir.is_empty()).then_some(dir)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsupportedChangeKind {
+    BinaryFile,
+    RenameWithoutHunks,
+    ModeOnlyChange,
+    EmptyFileChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnsupportedChange {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub kind: UnsupportedChangeKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDiff {
+    pub hunks: Vec<DiffHunk>,
+    pub structural_changes: Vec<UnsupportedChange>,
+    pub file_headers_seen: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -173,6 +310,8 @@ pub struct HunkResult {
     pub witness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiver_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_waiver_sha: Option<String>,
     pub duration_ms: u64,
 }
 
@@ -191,18 +330,199 @@ pub struct WitnessHunksReport {
     pub killed: usize,
     pub survived: usize,
     pub waived: usize,
+    pub unsupported_changes: Vec<UnsupportedChange>,
     pub duration_ms: u64,
     pub hunks: Vec<HunkResult>,
 }
 
-fn strip_diff_path(raw: &str, prefix: &str) -> String {
-    let u = raw
-        .split('\t')
-        .next()
-        .unwrap_or(raw)
-        .trim()
-        .trim_matches('"');
-    u.strip_prefix(prefix).unwrap_or(u).to_owned()
+/// Decode a Git C-quoted path (`"..."` with octal `\NNN` and C escapes) or
+/// return an unquoted path unchanged.
+pub fn unquote_git_path(raw: &str) -> Result<String, WitnessHunksError> {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Ok(trimmed.to_owned());
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return Err(WitnessHunksError::Msg(format!(
+                "unterminated escape in quoted git path: {raw}"
+            )));
+        }
+        match bytes[i] {
+            b'a' => {
+                out.push(0x07);
+                i += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0c);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0b);
+                i += 1;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+            }
+            b'0'..=b'7' => {
+                if i + 2 >= bytes.len()
+                    || !(b'0'..=b'7').contains(&bytes[i + 1])
+                    || !(b'0'..=b'7').contains(&bytes[i + 2])
+                {
+                    return Err(WitnessHunksError::Msg(format!(
+                        "invalid octal escape in quoted git path: {raw}"
+                    )));
+                }
+                let val = ((bytes[i] - b'0') as u16) * 64
+                    + ((bytes[i + 1] - b'0') as u16) * 8
+                    + ((bytes[i + 2] - b'0') as u16);
+                let byte = u8::try_from(val).map_err(|_| {
+                    WitnessHunksError::Msg(format!(
+                        "octal escape out of byte range in quoted git path: {raw}"
+                    ))
+                })?;
+                out.push(byte);
+                i += 3;
+            }
+            _ => {
+                return Err(WitnessHunksError::Msg(format!(
+                    "unsupported escape in quoted git path: {raw}"
+                )));
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|e| WitnessHunksError::Msg(format!("non-UTF-8 decoded git path in {raw}: {e}")))
+}
+
+fn quote_git_path(path: &str) -> String {
+    let needs_quote = path
+        .bytes()
+        .any(|b| !(0x20..0x7f).contains(&b) || b == b'"' || b == b'\\');
+    if !needs_quote {
+        return path.to_owned();
+    }
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('"');
+    for b in path.bytes() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\{:03o}", b)),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn parse_header_path(raw: &str, prefix: &str) -> Result<String, WitnessHunksError> {
+    let before_tab = if raw.trim_start().starts_with('"') {
+        // Quoted path ends at the closing unescaped quote; anything after is timestamp.
+        let s = raw.trim_start();
+        let bytes = s.as_bytes();
+        let mut i = 1;
+        let mut end = s.len();
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                end = i + 1;
+                break;
+            }
+            i += 1;
+        }
+        &s[..end]
+    } else {
+        raw.split('\t').next().unwrap_or(raw).trim()
+    };
+    let decoded = unquote_git_path(before_tab)?;
+    Ok(decoded.strip_prefix(prefix).unwrap_or(&decoded).to_owned())
+}
+
+fn parse_diff_git_pair(rest: &str) -> Result<(Option<String>, Option<String>), WitnessHunksError> {
+    let s = rest.trim();
+    if s.starts_with('"') {
+        // First path is C-quoted.
+        let bytes = s.as_bytes();
+        let mut i = 1;
+        let mut first_end = None;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                first_end = Some(i + 1);
+                break;
+            }
+            i += 1;
+        }
+        let Some(end) = first_end else {
+            return Err(WitnessHunksError::Msg(format!(
+                "unterminated quoted path in diff --git header: {rest}"
+            )));
+        };
+        let a = unquote_git_path(&s[..end])?;
+        let b_raw = s[end..].trim();
+        let b = unquote_git_path(b_raw)?;
+        return Ok((
+            Some(a.strip_prefix("a/").unwrap_or(&a).to_owned()),
+            Some(b.strip_prefix("b/").unwrap_or(&b).to_owned()),
+        ));
+    }
+    if let Some(i) = s.find(" \"b/") {
+        let a = unquote_git_path(&s[..i])?;
+        let b = unquote_git_path(&s[i + 1..])?;
+        return Ok((
+            Some(a.strip_prefix("a/").unwrap_or(&a).to_owned()),
+            Some(b.strip_prefix("b/").unwrap_or(&b).to_owned()),
+        ));
+    }
+    if let Some(i) = s.find(" b/") {
+        let a = unquote_git_path(&s[..i])?;
+        let b = unquote_git_path(&s[i + 1..])?;
+        return Ok((
+            Some(a.strip_prefix("a/").unwrap_or(&a).to_owned()),
+            Some(b.strip_prefix("b/").unwrap_or(&b).to_owned()),
+        ));
+    }
+    Ok((None, None))
 }
 
 fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize), WitnessHunksError> {
@@ -229,68 +549,163 @@ fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize), Witness
 }
 
 fn finalize_hunk(mut h: DiffHunk) -> DiffHunk {
-    let (mut cur, mut first, mut last, mut del) = (h.new_start, None, None, None);
+    let (mut cur_old, mut old_first, mut old_last, mut old_ins) = (h.old_start, None, None, None);
+    let (mut cur_new, mut new_first, mut new_last, mut new_del) = (h.new_start, None, None, None);
     for line in &h.body_lines {
         if line.starts_with('+') {
-            first.get_or_insert(cur);
-            last = Some(cur);
-            cur += 1;
-        } else if line.starts_with(' ') {
-            cur += 1;
+            new_first.get_or_insert(cur_new);
+            new_last = Some(cur_new);
+            cur_new += 1;
+            old_ins.get_or_insert(cur_old.saturating_sub(1).max(h.old_start));
         } else if line.starts_with('-') {
-            del.get_or_insert(cur.saturating_sub(1).max(h.new_start));
+            old_first.get_or_insert(cur_old);
+            old_last = Some(cur_old);
+            cur_old += 1;
+            new_del.get_or_insert(cur_new.saturating_sub(1).max(h.new_start));
+        } else if line.starts_with(' ') {
+            cur_old += 1;
+            cur_new += 1;
         }
     }
-    if let (Some(a), Some(b)) = (first, last) {
+    if let (Some(a), Some(b)) = (old_first, old_last) {
+        (h.changed_old_start, h.changed_old_count) = (a, b - a + 1);
+    } else if let Some(anchor) = old_ins {
+        (h.changed_old_start, h.changed_old_count) = (anchor, 0);
+    }
+    if let (Some(a), Some(b)) = (new_first, new_last) {
         (h.changed_new_start, h.changed_new_count) = (a, b - a + 1);
-    } else if let Some(anchor) = del {
+    } else if let Some(anchor) = new_del {
         (h.changed_new_start, h.changed_new_count) = (anchor, 0);
     }
     h
 }
 
-/// Parse unified diff (`-U0` or with context) into individual [`DiffHunk`]s.
-pub fn parse_diff_hunks(diff: &str) -> Result<Vec<DiffHunk>, WitnessHunksError> {
-    let (mut hunks, mut old_p, mut new_p) = (Vec::new(), None, None);
-    let (mut is_new, mut is_del, mut is_bin) = (false, false, false);
+#[derive(Default)]
+struct FileBlockState {
+    active: bool,
+    old_p: Option<String>,
+    new_p: Option<String>,
+    old_mode: Option<String>,
+    new_mode: Option<String>,
+    is_new: bool,
+    is_del: bool,
+    is_bin: bool,
+    is_rename: bool,
+    hunk_count: usize,
+}
+
+impl FileBlockState {
+    fn flush_structural(&mut self, out: &mut Vec<UnsupportedChange>) {
+        if !self.active {
+            return;
+        }
+        let chosen = if self.is_del {
+            self.old_p.clone().or_else(|| self.new_p.clone())
+        } else {
+            self.new_p.clone().or_else(|| self.old_p.clone())
+        };
+        let Some(path) = chosen else {
+            return;
+        };
+        let old_path = self.old_p.clone().filter(|p| p != &path);
+        if self.is_bin {
+            out.push(UnsupportedChange {
+                path,
+                old_path,
+                kind: UnsupportedChangeKind::BinaryFile,
+                detail: "binary file diff cannot be evaluated by hunk revert".into(),
+            });
+        } else if self.hunk_count == 0 {
+            if self.is_rename {
+                let from = self.old_p.as_deref().unwrap_or(&path);
+                out.push(UnsupportedChange {
+                    detail: format!("renamed from {from} to {path} without textual hunks"),
+                    path,
+                    old_path,
+                    kind: UnsupportedChangeKind::RenameWithoutHunks,
+                });
+            } else if self.old_mode.is_some()
+                && self.new_mode.is_some()
+                && self.old_mode != self.new_mode
+            {
+                let om = self.old_mode.as_deref().unwrap_or("?");
+                let nm = self.new_mode.as_deref().unwrap_or("?");
+                out.push(UnsupportedChange {
+                    path,
+                    old_path,
+                    kind: UnsupportedChangeKind::ModeOnlyChange,
+                    detail: format!("file mode changed from {om} to {nm} without textual hunks"),
+                });
+            } else if self.is_new || self.is_del {
+                let action = if self.is_new { "added" } else { "deleted" };
+                out.push(UnsupportedChange {
+                    path,
+                    old_path,
+                    kind: UnsupportedChangeKind::EmptyFileChange,
+                    detail: format!("empty file {action} without textual hunks"),
+                });
+            }
+        }
+    }
+}
+
+/// Parse unified diff (`-U0` or with context) into [`DiffHunk`]s and
+/// structural/non-hunk file changes.
+pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
+    let mut hunks = Vec::new();
+    let mut structural_changes = Vec::new();
+    let mut file_headers_seen = 0usize;
+    let mut st = FileBlockState::default();
     let mut cur: Option<DiffHunk> = None;
+
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(h) = cur.take() {
                 hunks.push(finalize_hunk(h));
             }
-            (is_new, is_del, is_bin) = (false, false, false);
-            (old_p, new_p) = rest.trim().find(" b/").map_or((None, None), |i| {
-                let a = strip_diff_path(&rest[..i], "a/");
-                let b = strip_diff_path(&rest[i + 1..], "b/");
-                (Some(a), Some(b))
-            });
+            st.flush_structural(&mut structural_changes);
+            file_headers_seen += 1;
+            let (old_p, new_p) = parse_diff_git_pair(rest)?;
+            st = FileBlockState {
+                active: true,
+                old_p,
+                new_p,
+                ..FileBlockState::default()
+            };
         } else if line.starts_with("@@ ") {
             if let Some(h) = cur.take() {
                 hunks.push(finalize_hunk(h));
             }
-            if is_bin {
+            if st.is_bin {
                 continue;
             }
             let (old_start, old_count, new_start, new_count) = parse_hunk_header(line)?;
-            let chosen = if is_del {
-                &old_p
+            let chosen = if st.is_del {
+                &st.old_p
             } else {
-                new_p.as_ref().map_or(&old_p, |_| &new_p)
+                st.new_p.as_ref().map_or(&st.old_p, |_| &st.new_p)
             };
             let path = chosen
                 .clone()
                 .ok_or_else(|| WitnessHunksError::Msg(format!("no file: {line}")))?;
+            let old_path = st.old_p.clone().unwrap_or_else(|| path.clone());
+            st.hunk_count += 1;
             cur = Some(DiffHunk {
+                old_path,
                 path,
                 old_start,
                 old_count,
                 new_start,
                 new_count,
+                changed_old_start: old_start,
+                changed_old_count: old_count,
                 changed_new_start: new_start,
                 changed_new_count: new_count,
-                is_new_file: is_new,
-                is_deleted_file: is_del,
+                is_new_file: st.is_new,
+                is_deleted_file: st.is_del,
+                is_rename: st.is_rename,
+                old_mode: st.old_mode.clone(),
+                new_mode: st.new_mode.clone(),
                 body_lines: Vec::new(),
             });
         } else if let Some(h) = cur.as_mut() {
@@ -299,45 +714,601 @@ pub fn parse_diff_hunks(diff: &str) -> Result<Vec<DiffHunk>, WitnessHunksError> 
             } else if let Some(done) = cur.take() {
                 hunks.push(finalize_hunk(done));
             }
-        } else if line.starts_with("new file mode ") {
-            is_new = true;
-        } else if line.starts_with("deleted file mode ") {
-            is_del = true;
+        } else if let Some(mode) = line.strip_prefix("new file mode ") {
+            st.is_new = true;
+            st.new_mode = Some(mode.trim().to_owned());
+        } else if let Some(mode) = line.strip_prefix("deleted file mode ") {
+            st.is_del = true;
+            st.old_mode = Some(mode.trim().to_owned());
+        } else if let Some(mode) = line.strip_prefix("old mode ") {
+            st.old_mode = Some(mode.trim().to_owned());
+        } else if let Some(mode) = line.strip_prefix("new mode ") {
+            st.new_mode = Some(mode.trim().to_owned());
+        } else if let Some(from) = line.strip_prefix("rename from ") {
+            st.is_rename = true;
+            st.old_p = Some(unquote_git_path(from.trim())?);
+        } else if let Some(to) = line.strip_prefix("rename to ") {
+            st.is_rename = true;
+            st.new_p = Some(unquote_git_path(to.trim())?);
         } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
-            is_bin = true;
+            st.is_bin = true;
         } else if let Some(p) = line.strip_prefix("--- ") {
-            let p = strip_diff_path(p, "a/");
+            let p = parse_header_path(p, "a/")?;
             if p == "/dev/null" {
-                is_new = true;
+                st.is_new = true;
             } else {
-                old_p = Some(p);
+                st.old_p = Some(p);
+                st.active = true;
             }
         } else if let Some(p) = line.strip_prefix("+++ ") {
-            let p = strip_diff_path(p, "b/");
+            let p = parse_header_path(p, "b/")?;
+            file_headers_seen += 1;
             if p == "/dev/null" {
-                is_del = true;
+                st.is_del = true;
             } else {
-                new_p = Some(p);
+                st.new_p = Some(p);
+                st.active = true;
             }
         }
     }
     if let Some(h) = cur.take() {
         hunks.push(finalize_hunk(h));
     }
-    Ok(hunks)
+    st.flush_structural(&mut structural_changes);
+    Ok(ParsedDiff {
+        hunks,
+        structural_changes,
+        file_headers_seen,
+    })
 }
 
+/// Convenience wrapper returning only parsed [`DiffHunk`]s.
+pub fn parse_diff_hunks(diff: &str) -> Result<Vec<DiffHunk>, WitnessHunksError> {
+    Ok(parse_diff(diff)?.hunks)
+}
+
+/// True if `path` is a candidate production path under `crates/<crate>/`:
+/// includes Rust and non-Rust production files (`.rs`, `.c`, `.h`, `.s`, `.S`,
+/// `.ld`, `Cargo.toml`, etc.), excluding test/bench/example/fixture trees and
+/// `.md` documentation.
 pub fn is_candidate_production_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("crates/") else {
         return false;
     };
     let mut parts = rest.split('/');
-    path.ends_with(".rs")
-        && parts.next().is_some_and(|s| !s.is_empty())
-        && !parts.any(|s| matches!(s, "tests" | "benches" | "examples" | "fixtures"))
+    let Some(crate_dir) = parts.next() else {
+        return false;
+    };
+    if crate_dir.is_empty() {
+        return false;
+    }
+    let tail: Vec<&str> = parts.collect();
+    if tail.is_empty() {
+        return false;
+    }
+    if tail
+        .iter()
+        .any(|s| matches!(*s, "tests" | "benches" | "examples" | "fixtures"))
+    {
+        return false;
+    }
+    !path.ends_with(".md")
 }
 
-pub fn is_comment_or_whitespace_only_hunk(hunk: &DiffHunk, head_src: Option<&str>) -> bool {
+fn is_test_only_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("crates/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(crate_dir) = parts.next() else {
+        return false;
+    };
+    !crate_dir.is_empty()
+        && parts.any(|s| matches!(s, "tests" | "benches" | "examples" | "fixtures"))
+}
+
+fn is_rust_path(path: &str) -> bool {
+    path.ends_with(".rs")
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FileSyntaxInfo {
+    proven_file: bool,
+    strict_test_lines: Vec<bool>,
+    has_prod_token: Vec<bool>,
+    multiline_prod_tokens: Vec<(usize, usize)>,
+    test_line_spans: Vec<(usize, usize)>,
+    has_non_doc_token: Vec<bool>,
+    multiline_non_doc_tokens: Vec<(usize, usize)>,
+    blank_lines: Vec<bool>,
+    doc_fenced_lines: BTreeSet<usize>,
+}
+
+fn span_contained_in_any(start: (usize, usize), end: (usize, usize), spans: &[TestSpan]) -> bool {
+    spans.iter().any(|s| start >= s.start && end <= s.end)
+}
+
+fn walk_tokens(stream: TokenStream, visit: &mut impl FnMut(proc_macro2::Span)) {
+    for tt in stream {
+        match tt {
+            TokenTree::Group(g) => {
+                visit(g.span_open());
+                walk_tokens(g.stream(), visit);
+                visit(g.span_close());
+            }
+            TokenTree::Ident(t) => visit(t.span()),
+            TokenTree::Punct(t) => visit(t.span()),
+            TokenTree::Literal(t) => visit(t.span()),
+        }
+    }
+}
+
+struct LineDocAttrCollector<'a> {
+    lines: &'a [&'a str],
+    spans: Vec<TestSpan>,
+}
+
+impl<'ast> Visit<'ast> for LineDocAttrCollector<'_> {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if attr.path().is_ident("doc") {
+            let sp = attr.span();
+            let s = sp.start();
+            let e = sp.end();
+            if s.line > 0
+                && s.line == e.line
+                && let Some(line) = self.lines.get(s.line - 1)
+            {
+                let prefix: String = line.chars().skip(s.column).take(3).collect();
+                if prefix == "///" || prefix == "//!" {
+                    self.spans.push(TestSpan {
+                        start: (s.line, s.column),
+                        end: (e.line, e.column),
+                    });
+                }
+            }
+        }
+        visit::visit_attribute(self, attr);
+    }
+}
+
+fn parse_fence_run(s: &str) -> Option<(char, usize, &str)> {
+    // CommonMark / Rustdoc allows 0..=3 leading spaces before a fence.
+    let mut spaces = 0usize;
+    let mut rest = s;
+    while spaces < 3 {
+        if let Some(after) = rest.strip_prefix(' ') {
+            spaces += 1;
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    let ch = rest.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = rest.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    Some((ch, count, &rest[count..]))
+}
+
+fn compute_doc_fenced_lines(lines: &[&str], has_non_doc_token: &[bool]) -> BTreeSet<usize> {
+    let mut fenced = BTreeSet::new();
+    let mut active_fence: Option<(char, usize)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if has_non_doc_token.get(idx).copied().unwrap_or(true) {
+            active_fence = None;
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let Some(doc) = trimmed
+            .strip_prefix("///")
+            .or_else(|| trimmed.strip_prefix("//!"))
+        else {
+            active_fence = None;
+            continue;
+        };
+        let body = doc.strip_prefix(' ').unwrap_or(doc);
+        match active_fence {
+            None => {
+                if let Some((ch, count, info)) = parse_fence_run(body)
+                    && (ch == '~' || !info.contains('`'))
+                {
+                    fenced.insert(idx + 1);
+                    active_fence = Some((ch, count));
+                } else if body.starts_with("    ") || body.starts_with('\t') {
+                    // Indented Rustdoc code block.
+                    fenced.insert(idx + 1);
+                }
+            }
+            Some((open_ch, open_len)) => {
+                fenced.insert(idx + 1);
+                if let Some((ch, count, trailing)) = parse_fence_run(body)
+                    && ch == open_ch
+                    && count >= open_len
+                    && trailing.trim().is_empty()
+                {
+                    active_fence = None;
+                }
+            }
+        }
+    }
+    fenced
+}
+
+impl FileSyntaxInfo {
+    pub(crate) fn analyze(source: &str, ast: &syn::File, proven_file: bool) -> Option<Self> {
+        let lines: Vec<&str> = source.lines().collect();
+        let total = lines.len();
+        let tokens: TokenStream = source.parse().ok()?;
+        let test_spans = collect_test_spans(ast);
+        let mut doc_collector = LineDocAttrCollector {
+            lines: &lines,
+            spans: Vec::new(),
+        };
+        doc_collector.visit_file(ast);
+        let doc_spans = doc_collector.spans;
+
+        let mut in_test_span = vec![false; total];
+        let mut test_line_spans = Vec::with_capacity(test_spans.len());
+        for ts in &test_spans {
+            test_line_spans.push((ts.start.0, ts.end.0));
+            if ts.start.0 > 0 && ts.end.0 >= ts.start.0 && total > 0 {
+                let lo = ts.start.0.saturating_sub(1).min(total);
+                let hi = ts.end.0.min(total);
+                for slot in &mut in_test_span[lo..hi] {
+                    *slot = true;
+                }
+            }
+        }
+
+        let mut has_prod_token = vec![false; total];
+        let mut multiline_prod_tokens = Vec::new();
+        let mut has_non_doc_token = vec![false; total];
+        let mut multiline_non_doc_tokens = Vec::new();
+
+        walk_tokens(tokens, &mut |span| {
+            let s = (span.start().line, span.start().column);
+            let e = (span.end().line, span.end().column);
+            if s.0 == 0 || e.0 < s.0 || total == 0 {
+                return;
+            }
+            let lo = s.0.saturating_sub(1).min(total);
+            let hi = e.0.min(total);
+            if !proven_file && !span_contained_in_any(s, e, &test_spans) {
+                for slot in &mut has_prod_token[lo..hi] {
+                    *slot = true;
+                }
+                if e.0 > s.0 {
+                    multiline_prod_tokens.push((s.0, e.0));
+                }
+            }
+            if !span_contained_in_any(s, e, &doc_spans) {
+                for slot in &mut has_non_doc_token[lo..hi] {
+                    *slot = true;
+                }
+                if e.0 > s.0 {
+                    multiline_non_doc_tokens.push((s.0, e.0));
+                }
+            }
+        });
+
+        let strict_test_lines = (0..total)
+            .map(|i| proven_file || (in_test_span[i] && !has_prod_token[i]))
+            .collect();
+        let blank_lines = lines.iter().map(|l| l.trim().is_empty()).collect();
+        let doc_fenced_lines = compute_doc_fenced_lines(&lines, &has_non_doc_token);
+
+        Some(Self {
+            proven_file,
+            strict_test_lines,
+            has_prod_token,
+            multiline_prod_tokens,
+            test_line_spans,
+            has_non_doc_token,
+            multiline_non_doc_tokens,
+            blank_lines,
+            doc_fenced_lines,
+        })
+    }
+
+    fn strict_test_at(&self, line: usize) -> bool {
+        line > 0
+            && self
+                .strict_test_lines
+                .get(line - 1)
+                .copied()
+                .unwrap_or(false)
+    }
+
+    fn has_prod_token_at(&self, line: usize) -> bool {
+        line > 0 && self.has_prod_token.get(line - 1).copied().unwrap_or(true)
+    }
+
+    fn is_blank_at(&self, line: usize) -> bool {
+        line > 0 && self.blank_lines.get(line - 1).copied().unwrap_or(false)
+    }
+
+    fn has_non_doc_token_at(&self, line: usize) -> bool {
+        line > 0
+            && self
+                .has_non_doc_token
+                .get(line - 1)
+                .copied()
+                .unwrap_or(true)
+    }
+
+    fn prod_token_crosses_after(&self, anchor: usize) -> bool {
+        anchor > 0
+            && self
+                .multiline_prod_tokens
+                .iter()
+                .any(|&(s, e)| s <= anchor && e > anchor)
+    }
+
+    fn non_doc_token_crosses_after(&self, anchor: usize) -> bool {
+        anchor > 0
+            && self
+                .multiline_non_doc_tokens
+                .iter()
+                .any(|&(s, e)| s <= anchor && e > anchor)
+    }
+
+    /// True when every line in `start..=end` is either strictly test-only or
+    /// an isolated blank line (not inside a multiline prod token), and at
+    /// least one line in the range is strictly test-only.
+    fn range_is_strictly_test(&self, start: usize, count: usize) -> bool {
+        if count == 0 || start == 0 {
+            return false;
+        }
+        let end = start + count - 1;
+        let mut saw_test = false;
+        for l in start..=end {
+            if self.strict_test_at(l) {
+                saw_test = true;
+            } else if self.is_blank_at(l) && !self.has_prod_token_at(l) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        saw_test
+    }
+
+    /// True when every `test_line_spans` entry overlapping `start..=end` lies
+    /// completely inside `start..=end` (proving the hunk added/deleted whole
+    /// self-contained test items rather than attaching/stripping `#[cfg(test)]`
+    /// on a pre-existing or surviving item).
+    fn range_contains_all_overlapping_test_spans(&self, start: usize, count: usize) -> bool {
+        if count == 0 || start == 0 {
+            return false;
+        }
+        let end = start + count - 1;
+        let mut saw_any = false;
+        for &(ts_start, ts_end) in &self.test_line_spans {
+            if ts_end >= start && ts_start <= end {
+                saw_any = true;
+                if ts_start < start || ts_end > end {
+                    return false;
+                }
+            }
+        }
+        saw_any
+    }
+}
+
+pub(crate) struct CrateSyntaxSnapshot {
+    files: BTreeMap<String, FileSyntaxInfo>,
+}
+
+impl CrateSyntaxSnapshot {
+    pub(crate) fn from_worktree_crate(worktree: &Path, crate_dir: &str) -> Option<Self> {
+        let cdir = worktree.join("crates").join(crate_dir);
+        let (parsed, proven) = discover_crate_src_files(worktree, &cdir).ok()?;
+        Self::from_parsed(parsed, proven)
+    }
+
+    fn from_git_rev_crate(repo_root: &Path, rev: &str, crate_dir: &str) -> Option<Self> {
+        let prefix = format!("crates/{crate_dir}/src");
+        let list = git_cmd(repo_root)
+            .args(["ls-tree", "-r", "-z", rev, "--", &prefix])
+            .output()
+            .ok()?;
+        if !list.status.success() {
+            return None;
+        }
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for rec in list.stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let tab = rec.iter().position(|&b| b == b'\t')?;
+            let meta = std::str::from_utf8(&rec[..tab]).ok()?;
+            let path = std::str::from_utf8(&rec[tab + 1..]).ok()?;
+            let mut parts = meta.split_whitespace();
+            let _mode = parts.next()?;
+            let kind = parts.next()?;
+            let oid = parts.next()?;
+            if kind == "blob" && path.ends_with(".rs") {
+                entries.push((oid.to_owned(), path.to_owned()));
+            }
+        }
+        if entries.is_empty() {
+            return Some(Self {
+                files: BTreeMap::new(),
+            });
+        }
+        let mut child = git_cmd(repo_root)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            for (oid, _) in &entries {
+                writeln!(stdin, "{oid}").ok()?;
+            }
+        }
+        let out = child.wait_with_output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let mut cursor = 0usize;
+        let bytes = &out.stdout;
+        let mut sources = BTreeMap::new();
+        for (_, path) in entries {
+            let nl = bytes[cursor..].iter().position(|&b| b == b'\n')?;
+            let header = std::str::from_utf8(&bytes[cursor..cursor + nl]).ok()?;
+            cursor += nl + 1;
+            let mut hp = header.split_whitespace();
+            let _oid = hp.next()?;
+            let kind = hp.next()?;
+            if kind != "blob" {
+                return None;
+            }
+            let size: usize = hp.next()?.parse().ok()?;
+            if cursor + size + 1 > bytes.len() {
+                return None;
+            }
+            let content = std::str::from_utf8(&bytes[cursor..cursor + size]).ok()?;
+            cursor += size + 1; // skip trailing '\n'
+            sources.insert(path, content.to_owned());
+        }
+        let (parsed, proven) = analyze_crate_src_map(sources).ok()?;
+        Self::from_parsed(parsed, proven)
+    }
+
+    fn from_parsed(
+        parsed: BTreeMap<String, (String, syn::File)>,
+        proven: BTreeSet<String>,
+    ) -> Option<Self> {
+        let mut files = BTreeMap::new();
+        for (rel, (src, ast)) in parsed {
+            let info = FileSyntaxInfo::analyze(&src, &ast, proven.contains(&rel))?;
+            files.insert(rel, info);
+        }
+        Some(Self { files })
+    }
+
+    fn get(&self, path: &str) -> Option<&FileSyntaxInfo> {
+        self.files.get(path)
+    }
+}
+
+fn analyze_standalone_rust_file(source: &str) -> Option<FileSyntaxInfo> {
+    let ast = syn::parse_file(source).ok()?;
+    let proven = ast.attrs.iter().any(|a| {
+        a.path().is_ident("cfg")
+            && a.parse_args::<syn::Meta>()
+                .ok()
+                .is_some_and(|m| crate::terminal_custody::absent_in_production(&m))
+    });
+    FileSyntaxInfo::analyze(source, &ast, proven)
+}
+
+/// Strict both-sides test-only classification for a Rust hunk.
+/// Returns `true` ONLY when both base and head prove no production code was
+/// added, removed, or hidden (fail-closed on any uncertainty).
+pub(crate) fn is_strictly_test_only_hunk(
+    hunk: &DiffHunk,
+    base_info: Option<&FileSyntaxInfo>,
+    head_info: Option<&FileSyntaxInfo>,
+) -> bool {
+    if !is_rust_path(&hunk.path) || (!hunk.is_new_file && !is_rust_path(&hunk.old_path)) {
+        return false;
+    }
+    // Check base-path vs head-path transitions.
+    let base_is_test_path = !hunk.is_new_file && is_test_only_path(&hunk.old_path);
+    let head_is_test_path = !hunk.is_deleted_file && is_test_only_path(&hunk.path);
+
+    if hunk.is_new_file {
+        if head_is_test_path {
+            return true;
+        }
+        let Some(head) = head_info else {
+            return false;
+        };
+        return head.proven_file
+            || head.range_is_strictly_test(hunk.changed_new_start, hunk.changed_new_count);
+    }
+    if hunk.is_deleted_file {
+        if base_is_test_path {
+            return true;
+        }
+        let Some(base) = base_info else {
+            return false;
+        };
+        return base.proven_file
+            || base.range_is_strictly_test(hunk.changed_old_start, hunk.changed_old_count);
+    }
+    if base_is_test_path && head_is_test_path {
+        return true;
+    }
+    if base_is_test_path != head_is_test_path {
+        // Renamed between production path and test path: production changed.
+        return false;
+    }
+    let (Some(base), Some(head)) = (base_info, head_info) else {
+        return false;
+    };
+    // File-level `#![cfg(test)]` or `#[cfg(test)] mod` must match on BOTH sides.
+    if base.proven_file != head.proven_file {
+        return false;
+    }
+    if base.proven_file && head.proven_file {
+        return true;
+    }
+
+    // Both sides must prove every touched line is strictly test-only.
+    let head_ok = if hunk.changed_new_count > 0 {
+        head.range_is_strictly_test(hunk.changed_new_start, hunk.changed_new_count)
+    } else {
+        // Pure deletion on head side: either strictly inside an existing test
+        // block on head, or whole self-contained test item(s) removed from base
+        // without crossing a multiline prod token on head.
+        (head.strict_test_at(hunk.changed_new_start)
+            && head.strict_test_at(hunk.changed_new_start + 1))
+            || (!head.prod_token_crosses_after(hunk.changed_new_start)
+                && base.range_contains_all_overlapping_test_spans(
+                    hunk.changed_old_start,
+                    hunk.changed_old_count,
+                ))
+    };
+    if !head_ok {
+        return false;
+    }
+
+    if hunk.changed_old_count > 0 {
+        base.range_is_strictly_test(hunk.changed_old_start, hunk.changed_old_count)
+    } else {
+        // Pure insertion on base side: either strictly inside an existing test
+        // block on base, or brand-new whole self-contained test item(s) added
+        // on head without capturing pre-existing base lines (e.g. adding
+        // `#[cfg(test)]` above an existing prod fn fails this check!).
+        (base.strict_test_at(hunk.changed_old_start)
+            && base.strict_test_at(hunk.changed_old_start + 1))
+            || (!base.prod_token_crosses_after(hunk.changed_old_start)
+                && head.range_contains_all_overlapping_test_spans(
+                    hunk.changed_new_start,
+                    hunk.changed_new_count,
+                ))
+    }
+}
+
+/// Syntax-aware both-sides check for Rust comment/whitespace-only hunks.
+/// Multiline string literals containing `//` and Rustdoc ```` ``` ```` / `~~~`
+/// fences are retained as production.
+pub(crate) fn is_comment_or_whitespace_only_hunk(
+    hunk: &DiffHunk,
+    base_info: Option<&FileSyntaxInfo>,
+    head_info: Option<&FileSyntaxInfo>,
+) -> bool {
+    if !is_rust_path(&hunk.path) || (!hunk.is_new_file && !is_rust_path(&hunk.old_path)) {
+        return false;
+    }
     let mut saw = false;
     for line in &hunk.body_lines {
         let Some(body) = line.strip_prefix('+').or_else(|| line.strip_prefix('-')) else {
@@ -345,82 +1316,153 @@ pub fn is_comment_or_whitespace_only_hunk(hunk: &DiffHunk, head_src: Option<&str
         };
         saw = true;
         let t = body.trim();
-        if !t.is_empty() && (!t.starts_with("//") || t.contains("```")) {
+        if !t.is_empty() && (!t.starts_with("//") || t.contains("```") || t.contains("~~~")) {
             return false;
         }
     }
     if !saw {
         return false;
     }
-    if let Some(src) = head_src {
-        let (mut fenced, mut in_fence) = (BTreeSet::new(), false);
-        for (idx, l) in src.lines().enumerate() {
-            let t = l.trim_start();
-            if let Some(doc) = t.strip_prefix("///").or_else(|| t.strip_prefix("//!")) {
-                if doc.trim_start().starts_with("```") {
-                    fenced.insert(idx + 1);
-                    in_fence = !in_fence;
-                } else if in_fence {
-                    fenced.insert(idx + 1);
-                }
-            } else {
-                in_fence = false;
+
+    let side_is_comment_only = |info: &FileSyntaxInfo, start: usize, count: usize| -> bool {
+        if count > 0 {
+            if start == 0 {
+                return false;
             }
+            let end = start + count - 1;
+            (start..=end)
+                .all(|l| !info.has_non_doc_token_at(l) && !info.doc_fenced_lines.contains(&l))
+        } else {
+            let in_fence = info.doc_fenced_lines.contains(&start)
+                && info.doc_fenced_lines.contains(&(start + 1));
+            !info.non_doc_token_crosses_after(start) && !in_fence
         }
-        let end = hunk.changed_new_start + hunk.changed_new_count.saturating_sub(1);
-        if (hunk.changed_new_start..=end).any(|l| fenced.contains(&l)) {
+    };
+
+    if !hunk.is_deleted_file {
+        let Some(head) = head_info else {
+            return false;
+        };
+        if !side_is_comment_only(head, hunk.changed_new_start, hunk.changed_new_count) {
+            return false;
+        }
+    }
+    if !hunk.is_new_file {
+        let Some(base) = base_info else {
+            return false;
+        };
+        if !side_is_comment_only(base, hunk.changed_old_start, hunk.changed_old_count) {
             return false;
         }
     }
     true
 }
 
-pub fn filter_production_hunks(
-    worktree: &Path,
+pub(crate) enum BaseSource<'a> {
+    GitRev {
+        repo_root: &'a Path,
+        rev: &'a str,
+    },
+    #[cfg(test)]
+    Worktree(&'a Path),
+    Unavailable,
+}
+
+pub(crate) fn filter_production_hunks(
+    head_worktree: &Path,
+    base_source: BaseSource<'_>,
     hunks: Vec<DiffHunk>,
 ) -> (Vec<DiffHunk>, usize, usize) {
-    type CrateAst = Option<(BTreeMap<String, Vec<bool>>, BTreeSet<String>)>;
     let (mut skipped_test, mut skipped_comment) = (0, 0);
-    let (mut cache, mut out) = (BTreeMap::<String, CrateAst>::new(), Vec::new());
+    let mut head_cache: BTreeMap<String, Option<CrateSyntaxSnapshot>> = BTreeMap::new();
+    let mut base_cache: BTreeMap<String, Option<CrateSyntaxSnapshot>> = BTreeMap::new();
+    let mut head_standalone: BTreeMap<String, Option<FileSyntaxInfo>> = BTreeMap::new();
+    let mut base_standalone: BTreeMap<String, Option<FileSyntaxInfo>> = BTreeMap::new();
+    let mut out = Vec::new();
+
     for hunk in hunks {
-        if !is_candidate_production_path(&hunk.path) {
-            if hunk.path.starts_with("crates/") && hunk.path.ends_with(".rs") {
+        let head_prod = !hunk.is_deleted_file && is_candidate_production_path(&hunk.path);
+        let base_prod = !hunk.is_new_file && is_candidate_production_path(&hunk.old_path);
+        if !head_prod && !base_prod {
+            if is_test_only_path(&hunk.path) || is_test_only_path(&hunk.old_path) {
                 skipped_test += 1;
             }
             continue;
         }
-        if let Some(dir) = hunk.crate_dir_name() {
-            let ast = cache.entry(dir.to_owned()).or_insert_with(|| {
-                let cdir = worktree.join("crates").join(dir);
-                let (parsed, proven) = discover_crate_src_files(worktree, &cdir).ok()?;
-                let maps = parsed
-                    .into_iter()
-                    .map(|(r, (s, a))| (r, compute_test_line_bitmap(&s, &a)))
-                    .collect();
-                Some((maps, proven))
-            });
-            if let Some((maps, proven)) = ast {
-                let in_test = proven.contains(&hunk.path)
-                    || maps.get(&hunk.path).is_some_and(|bm| {
-                        let at = |l: usize| l > 0 && bm.get(l - 1).copied().unwrap_or(false);
-                        if hunk.changed_new_count > 0 {
-                            let end = hunk.changed_new_start + hunk.changed_new_count - 1;
-                            (hunk.changed_new_start..=end).all(at)
-                        } else {
-                            at(hunk.changed_new_start) && at(hunk.changed_new_start + 1)
-                        }
-                    });
-                if in_test {
-                    skipped_test += 1;
-                    continue;
+
+        if is_rust_path(&hunk.path) && (hunk.is_new_file || is_rust_path(&hunk.old_path)) {
+            let head_info = if hunk.is_deleted_file {
+                None
+            } else if let Some(dir) = hunk.crate_dir_name()
+                && hunk.path.contains("/src/")
+            {
+                let snap = head_cache.entry(dir.to_owned()).or_insert_with(|| {
+                    CrateSyntaxSnapshot::from_worktree_crate(head_worktree, dir)
+                });
+                snap.as_ref().and_then(|s| s.get(&hunk.path))
+            } else {
+                head_standalone
+                    .entry(hunk.path.clone())
+                    .or_insert_with(|| {
+                        let src = fs::read_to_string(head_worktree.join(&hunk.path)).ok()?;
+                        analyze_standalone_rust_file(&src)
+                    })
+                    .as_ref()
+            };
+
+            let base_info = if hunk.is_new_file {
+                None
+            } else if let Some(dir) = hunk.old_crate_dir_name()
+                && hunk.old_path.contains("/src/")
+            {
+                match base_source {
+                    BaseSource::GitRev { repo_root, rev } => {
+                        let snap = base_cache.entry(dir.to_owned()).or_insert_with(|| {
+                            CrateSyntaxSnapshot::from_git_rev_crate(repo_root, rev, dir)
+                        });
+                        snap.as_ref().and_then(|s| s.get(&hunk.old_path))
+                    }
+                    #[cfg(test)]
+                    BaseSource::Worktree(base_wt) => {
+                        let snap = base_cache.entry(dir.to_owned()).or_insert_with(|| {
+                            CrateSyntaxSnapshot::from_worktree_crate(base_wt, dir)
+                        });
+                        snap.as_ref().and_then(|s| s.get(&hunk.old_path))
+                    }
+                    BaseSource::Unavailable => None,
                 }
+            } else {
+                match base_source {
+                    BaseSource::GitRev { repo_root, rev } => base_standalone
+                        .entry(hunk.old_path.clone())
+                        .or_insert_with(|| {
+                            let spec = format!("{rev}:{}", hunk.old_path);
+                            let out = git_checked(repo_root, ["show", &spec]).ok()?;
+                            analyze_standalone_rust_file(&out.stdout)
+                        })
+                        .as_ref(),
+                    #[cfg(test)]
+                    BaseSource::Worktree(base_wt) => base_standalone
+                        .entry(hunk.old_path.clone())
+                        .or_insert_with(|| {
+                            let src = fs::read_to_string(base_wt.join(&hunk.old_path)).ok()?;
+                            analyze_standalone_rust_file(&src)
+                        })
+                        .as_ref(),
+                    BaseSource::Unavailable => None,
+                }
+            };
+
+            if is_strictly_test_only_hunk(&hunk, base_info, head_info) {
+                skipped_test += 1;
+                continue;
+            }
+            if is_comment_or_whitespace_only_hunk(&hunk, base_info, head_info) {
+                skipped_comment += 1;
+                continue;
             }
         }
-        let head_src = fs::read_to_string(worktree.join(&hunk.path)).ok();
-        if is_comment_or_whitespace_only_hunk(&hunk, head_src.as_deref()) {
-            skipped_comment += 1;
-            continue;
-        }
+
         out.push(hunk);
     }
     (out, skipped_test, skipped_comment)
@@ -446,10 +1488,111 @@ pub fn normalize_hunk_key(spec: &str) -> Option<String> {
     }
 }
 
-pub fn parse_waivers(text: &str) -> Result<BTreeMap<String, String>, WitnessHunksError> {
-    let mut waivers = BTreeMap::new();
+fn is_full_hex_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extract only visible Markdown lines outside fenced code blocks (```` ``` ````
+/// and `~~~`), HTML comments (`<!-- ... -->`), blockquotes (`>`), and indented
+/// code blocks (4+ spaces or leading tab).
+fn visible_waiver_lines(text: &str) -> Vec<(usize, String)> {
+    let mut visible = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_html_comment = false;
+
     for (idx, raw) in text.lines().enumerate() {
-        let trimmed = raw.trim().trim_start_matches(['-', '*', '>']).trim_start();
+        if let Some((open_ch, open_len)) = fence {
+            if let Some((ch, count, trailing)) = parse_fence_run(raw)
+                && ch == open_ch
+                && count >= open_len
+                && trailing.trim().is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+
+        if !in_html_comment {
+            // Indented code block (4+ spaces or leading tab).
+            if raw.starts_with("    ") || raw.starts_with('\t') {
+                continue;
+            }
+            // Opening a fenced code block.
+            if let Some((ch, count, info)) = parse_fence_run(raw)
+                && (ch == '~' || !info.contains('`'))
+            {
+                fence = Some((ch, count));
+                continue;
+            }
+            // Blockquote line: ignore entirely.
+            if raw.trim_start().starts_with('>') {
+                continue;
+            }
+        }
+
+        // Strip HTML comments (single-line, multi-line, or unclosed to EOF).
+        let mut cleaned = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while !rest.is_empty() {
+            if in_html_comment {
+                if let Some(close) = rest.find("-->") {
+                    in_html_comment = false;
+                    rest = &rest[close + 3..];
+                } else {
+                    rest = "";
+                }
+            } else if let Some(open) = rest.find("<!--") {
+                cleaned.push_str(&rest[..open]);
+                in_html_comment = true;
+                rest = &rest[open + 4..];
+            } else {
+                cleaned.push_str(rest);
+                rest = "";
+            }
+        }
+
+        if cleaned.trim_start().starts_with('>') {
+            continue;
+        }
+        visible.push((idx + 1, cleaned));
+    }
+    visible
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedWaivers {
+    pub active: BTreeMap<String, String>,
+    pub stale: BTreeMap<String, String>,
+}
+
+impl ParsedWaivers {
+    fn extend(&mut self, other: Self) {
+        self.active.extend(other.active);
+        self.stale.extend(other.stale);
+    }
+}
+
+/// Parse visible `witness-waiver: <path>:<hunk> @<40-char-head-sha> <reason>`
+/// directives bound to `expected_head_sha`.
+///
+/// Directives inside fenced code blocks, HTML comments, blockquotes, or
+/// indented code blocks are ignored. Visible directives bound to a different
+/// valid 40-char SHA are recorded in `stale` (leaving the hunk unwaived and
+/// surfaced as `stale waiver (bound to <sha>)` if it survives). Malformed
+/// visible directives return an error.
+pub fn parse_waivers(
+    text: &str,
+    expected_head_sha: &str,
+) -> Result<ParsedWaivers, WitnessHunksError> {
+    let mut waivers = ParsedWaivers::default();
+    for (line_no, cleaned) in visible_waiver_lines(text) {
+        let mut trimmed = cleaned.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            trimmed = rest.trim_start();
+        }
         if !trimmed
             .get(..15)
             .is_some_and(|p| p.eq_ignore_ascii_case("witness-waiver:"))
@@ -457,95 +1600,209 @@ pub fn parse_waivers(text: &str) -> Result<BTreeMap<String, String>, WitnessHunk
             continue;
         }
         let rest = trimmed[15..].trim();
-        let err = |m: &str| WitnessHunksError::Msg(format!("waiver line {}: {m}", idx + 1));
-        let (target, reason) = rest
+        let err = |m: &str| WitnessHunksError::Msg(format!("waiver line {line_no}: {m}"));
+        let (target, after_target) = rest
             .split_once(char::is_whitespace)
-            .ok_or_else(|| err("expected `<path>:<hunk> <reason>`"))?;
+            .ok_or_else(|| err("expected `<path>:<hunk> @<40-char-head-sha> <reason>`"))?;
+        let key = normalize_hunk_key(target).ok_or_else(|| err("invalid hunk specifier"))?;
+        let after_target = after_target.trim_start();
+        let (sha_tok, reason) = after_target
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| err("expected `@<40-char-head-sha> <reason>`"))?;
+        let sha = sha_tok
+            .trim_matches('`')
+            .strip_prefix('@')
+            .ok_or_else(|| err("missing `@<40-char-head-sha>` head binding"))?;
+        if !is_full_hex_sha(sha) {
+            return Err(err("head binding must be a full 40-character hex SHA"));
+        }
         let reason = reason.trim();
         if reason.is_empty() {
             return Err(err("reason must not be empty"));
         }
-        let key = normalize_hunk_key(target).ok_or_else(|| err("invalid hunk specifier"))?;
-        waivers.insert(key, reason.to_string());
+        if sha.eq_ignore_ascii_case(expected_head_sha) {
+            waivers.active.insert(key, reason.to_string());
+        } else {
+            waivers.stale.insert(key, sha.to_ascii_lowercase());
+        }
     }
     Ok(waivers)
 }
 
-struct ScratchWorktree {
+#[derive(Deserialize)]
+struct PrViewJson {
+    body: String,
+    #[serde(rename = "headRefOid")]
+    head_ref_oid: String,
+}
+
+/// Validate that a PR's `headRefOid` matches `expected_head_sha` and parse
+/// visible waivers from its body.
+pub fn parse_pr_waivers_json(
+    pr: u64,
+    json_text: &str,
+    expected_head_sha: &str,
+) -> Result<ParsedWaivers, WitnessHunksError> {
+    let view: PrViewJson = serde_json::from_str(json_text)?;
+    if !view.head_ref_oid.eq_ignore_ascii_case(expected_head_sha) {
+        return Err(WitnessHunksError::Msg(format!(
+            "PR #{pr} headRefOid {} does not match tested head {expected_head_sha}",
+            view.head_ref_oid
+        )));
+    }
+    parse_waivers(&view.body, expected_head_sha)
+}
+
+pub(crate) struct ScratchWorktree {
     repo_root: PathBuf,
+    canon_wt: PathBuf,
     dir: tempfile::TempDir,
 }
 
 impl ScratchWorktree {
-    fn create(repo_root: &Path, head_sha: &str) -> Result<Self, WitnessHunksError> {
+    pub(crate) fn create(repo_root: &Path, head_sha: &str) -> Result<Self, WitnessHunksError> {
+        let canon_repo = fs::canonicalize(repo_root)?;
         let dir = tempfile::Builder::new()
             .prefix("carrick-witness-hunks-")
             .tempdir()?;
         let p = dir.path().to_string_lossy().into_owned();
-        command::run_checked(
-            "git",
+        git_checked(
+            &canon_repo,
             ["worktree", "add", "--detach", "--force", &p, head_sha],
-            Some(repo_root),
         )?;
+        let canon_wt = fs::canonicalize(dir.path())?;
+        if canon_wt == canon_repo
+            || canon_repo.starts_with(&canon_wt)
+            || canon_wt.starts_with(&canon_repo)
+        {
+            return Err(WitnessHunksError::Msg(format!(
+                "refusing overlapping scratch worktree {} for repo {}",
+                canon_wt.display(),
+                canon_repo.display()
+            )));
+        }
+        if !canon_wt.join(".git").is_file() {
+            return Err(WitnessHunksError::Msg(format!(
+                "scratch worktree {} missing linked .git file",
+                canon_wt.display()
+            )));
+        }
+        let wt_top = fs::canonicalize(
+            git_checked(&canon_wt, ["rev-parse", "--show-toplevel"])?
+                .stdout
+                .trim(),
+        )?;
+        if wt_top != canon_wt {
+            return Err(WitnessHunksError::Msg(format!(
+                "scratch worktree toplevel mismatch: expected {}, got {}",
+                canon_wt.display(),
+                wt_top.display()
+            )));
+        }
+        let wt_gitdir = fs::canonicalize(
+            git_checked(&canon_wt, ["rev-parse", "--absolute-git-dir"])?
+                .stdout
+                .trim(),
+        )?;
+        let repo_gitdir = fs::canonicalize(
+            git_checked(&canon_repo, ["rev-parse", "--absolute-git-dir"])?
+                .stdout
+                .trim(),
+        )?;
+        if wt_gitdir == repo_gitdir {
+            return Err(WitnessHunksError::Msg(format!(
+                "scratch worktree resolved to caller git-dir {}",
+                repo_gitdir.display()
+            )));
+        }
+        let wt_head = git_checked(&canon_wt, ["rev-parse", "HEAD"])?;
+        if wt_head.stdout.trim() != head_sha {
+            return Err(WitnessHunksError::Msg(format!(
+                "scratch worktree HEAD {} does not match requested {head_sha}",
+                wt_head.stdout.trim()
+            )));
+        }
         Ok(Self {
-            repo_root: repo_root.to_path_buf(),
+            repo_root: canon_repo,
+            canon_wt,
             dir,
         })
     }
-    fn path(&self) -> &Path {
-        self.dir.path()
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.canon_wt
+    }
+
+    fn verify_bound(&self) -> Result<(), WitnessHunksError> {
+        if !self.canon_wt.join(".git").is_file() {
+            return Err(WitnessHunksError::Msg(format!(
+                "scratch worktree {} is no longer a linked worktree",
+                self.canon_wt.display()
+            )));
+        }
+        let wt_top = fs::canonicalize(
+            git_checked(&self.canon_wt, ["rev-parse", "--show-toplevel"])?
+                .stdout
+                .trim(),
+        )?;
+        if wt_top != self.canon_wt {
+            return Err(WitnessHunksError::Msg(format!(
+                "scratch worktree binding drifted: expected {}, got {}",
+                self.canon_wt.display(),
+                wt_top.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_reverse_hunk(&self, hunk: &DiffHunk) -> Result<(), WitnessHunksError> {
+        self.verify_bound()?;
+        validate_relative_repo_path(&hunk.path)?;
+        let mut child = git_cmd(&self.canon_wt)
+            .args(["apply", "-R", "--unidiff-zero"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(hunk.single_hunk_patch().as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            let d = String::from_utf8_lossy(&out.stderr);
+            return Err(WitnessHunksError::Msg(format!(
+                "revert '{}' failed: {}",
+                hunk.id(),
+                d.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_hunk_file(&self, hunk: &DiffHunk) -> Result<(), WitnessHunksError> {
+        self.verify_bound()?;
+        validate_relative_repo_path(&hunk.path)?;
+        if hunk.is_deleted_file {
+            match fs::remove_file(self.canon_wt.join(&hunk.path)) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        } else {
+            git_checked(
+                &self.canon_wt,
+                ["checkout", "--force", "HEAD", "--", &hunk.path],
+            )?;
+            Ok(())
+        }
     }
 }
 
 impl Drop for ScratchWorktree {
     fn drop(&mut self) {
         let p = self.dir.path().to_string_lossy().into_owned();
-        let _ = command::run_checked(
-            "git",
-            ["worktree", "remove", "--force", &p],
-            Some(&self.repo_root),
-        );
-        let _ = command::run_checked("git", ["worktree", "prune"], Some(&self.repo_root));
-    }
-}
-
-pub fn apply_reverse_hunk(worktree: &Path, hunk: &DiffHunk) -> Result<(), WitnessHunksError> {
-    let mut child = Command::new("git")
-        .args(["apply", "-R", "--unidiff-zero"])
-        .current_dir(worktree)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(hunk.single_hunk_patch().as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        let d = String::from_utf8_lossy(&out.stderr);
-        return Err(WitnessHunksError::Msg(format!(
-            "revert '{}' failed: {}",
-            hunk.id(),
-            d.trim()
-        )));
-    }
-    Ok(())
-}
-
-pub fn restore_hunk_file(worktree: &Path, hunk: &DiffHunk) -> Result<(), WitnessHunksError> {
-    if hunk.is_deleted_file {
-        match fs::remove_file(worktree.join(&hunk.path)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    } else {
-        command::run_checked(
-            "git",
-            ["checkout", "--force", "HEAD", "--", &hunk.path],
-            Some(worktree),
-        )?;
-        Ok(())
+        let _ = git_checked(&self.repo_root, ["worktree", "remove", "--force", &p]);
+        let _ = git_checked(&self.repo_root, ["worktree", "prune"]);
     }
 }
 
@@ -608,12 +1865,24 @@ struct ActiveTarget {
 fn cargo_test_cmd(wt: &Path, target_dir: &Path, pkg: &str, extra: &[String]) -> Command {
     let mut cmd = command::locked_cargo();
     command::sanitize_cargo_package_env(&mut cmd);
+    sanitize_git_env(&mut cmd);
     cmd.current_dir(wt)
         .env("CARGO_TARGET_DIR", target_dir)
         .args(["test", "-p", pkg])
         .args(platform_feature_args(wt, pkg, extra))
         .args(extra);
     cmd
+}
+
+fn apply_target_scope(cmd: &mut Command, t: &ActiveTarget, extra: &[String]) {
+    let scoped = extra.iter().any(|a| {
+        matches!(a.as_str(), "--lib" | "--test" | "--bin" | "--doc")
+            || a.starts_with("--test=")
+            || a.starts_with("--bin=")
+    });
+    if !scoped {
+        cmd.args(&t.target_args);
+    }
 }
 
 fn discover_targets(
@@ -665,7 +1934,9 @@ fn discover_targets(
         } else {
             continue;
         };
-        let list = Command::new(exe)
+        let mut list_cmd = Command::new(exe);
+        sanitize_git_env(&mut list_cmd);
+        let list = list_cmd
             .args(filters)
             .arg("--list")
             .current_dir(wt)
@@ -684,28 +1955,147 @@ fn discover_targets(
     Ok(targets)
 }
 
-fn run_target(
+/// Extract a confirmed rustc compiler error from Cargo `--message-format=json`
+/// output. Returns `None` if Cargo failed for a non-compiler reason (lockfile,
+/// bad argument, missing runner, I/O, etc.).
+pub(crate) fn extract_rustc_compile_error(json_stdout: &str) -> Option<String> {
+    for line in json_stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["reason"] == "compiler-message" && v["message"]["level"] == "error" {
+            let msg = v["message"]["message"].as_str().unwrap_or("").trim();
+            if msg.is_empty() {
+                continue;
+            }
+            if let Some(code) = v["message"]["code"]["code"].as_str() {
+                return Some(format!("error[{code}]: {msg}"));
+            }
+            return Some(format!("error: {msg}"));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TestSummary {
+    pub saw_summary: bool,
+    pub passed: usize,
+    pub failed: usize,
+    pub ignored: usize,
+}
+
+pub(crate) fn parse_test_summary(stdout: &str) -> TestSummary {
+    let mut sum = TestSummary::default();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("test result: ok.")
+            .or_else(|| trimmed.strip_prefix("test result: FAILED."))
+        else {
+            continue;
+        };
+        sum.saw_summary = true;
+        for part in rest.split(';') {
+            let mut it = part.split_whitespace();
+            let Some(num_s) = it.next() else { continue };
+            let Some(label) = it.next() else { continue };
+            let Ok(n) = num_s.parse::<usize>() else {
+                continue;
+            };
+            match label {
+                "passed" => sum.passed += n,
+                "failed" => sum.failed += n,
+                "ignored" => sum.ignored += n,
+                _ => {}
+            }
+        }
+    }
+    sum
+}
+
+pub(crate) fn extract_named_test_failure(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|l| {
+        Some(
+            l.trim()
+                .strip_prefix("test ")?
+                .strip_suffix(" ... FAILED")?
+                .trim()
+                .to_string(),
+        )
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TestRunOutcome {
+    Passed { passed: usize, ignored: usize },
+    Failed { witness: String },
+}
+
+fn compile_target(
+    wt: &Path,
+    td: &Path,
+    t: &ActiveTarget,
+    extra: &[String],
+) -> Result<Result<(), String>, WitnessHunksError> {
+    let mut cmd = cargo_test_cmd(wt, td, &t.pkg, extra);
+    apply_target_scope(&mut cmd, t, extra);
+    let out = cmd.args(["--no-run", "--message-format=json"]).output()?;
+    if out.status.success() {
+        return Ok(Ok(()));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Some(diag) = extract_rustc_compile_error(&stdout) {
+        return Ok(Err(diag));
+    }
+    Err(WitnessHunksError::Msg(format!(
+        "cargo build failed without a confirmed rustc compiler error in {} (exit {}):\n{}",
+        t.pkg,
+        out.status,
+        stderr.trim()
+    )))
+}
+
+fn exec_target(
     wt: &Path,
     td: &Path,
     t: &ActiveTarget,
     filters: &[String],
     extra: &[String],
-) -> Result<(bool, String, String), WitnessHunksError> {
+) -> Result<TestRunOutcome, WitnessHunksError> {
     let mut cmd = cargo_test_cmd(wt, td, &t.pkg, extra);
-    let scoped = extra.iter().any(|a| {
-        matches!(a.as_str(), "--lib" | "--test" | "--bin" | "--doc")
-            || a.starts_with("--test=")
-            || a.starts_with("--bin=")
-    });
-    if !scoped {
-        cmd.args(&t.target_args);
-    }
+    apply_target_scope(&mut cmd, t, extra);
     let out = cmd.arg("--").args(filters).output()?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let summary = parse_test_summary(&stdout);
+    if out.status.success() {
+        if !summary.saw_summary {
+            return Err(WitnessHunksError::Msg(format!(
+                "test harness in {} exited 0 without a `test result:` summary",
+                t.pkg
+            )));
+        }
+        return Ok(TestRunOutcome::Passed {
+            passed: summary.passed,
+            ignored: summary.ignored,
+        });
+    }
+    if let Some(failed_test) = extract_named_test_failure(&stdout)
+        && summary.failed > 0
+    {
+        return Ok(TestRunOutcome::Failed {
+            witness: format!("{}::{failed_test}", t.pkg),
+        });
+    }
+    Err(WitnessHunksError::Msg(format!(
+        "test command failed without an established witness failure in {} (exit {}):\nstdout:\n{}\nstderr:\n{}",
+        t.pkg,
+        out.status,
+        stdout.trim(),
+        stderr.trim()
+    )))
 }
 
 fn md_code(s: &str) -> String {
@@ -732,7 +2122,11 @@ pub fn render_markdown(report: &WitnessHunksReport) -> String {
                 .as_deref()
                 .map(md_code)
                 .unwrap_or_else(|| "—".into()),
-            HunkStatus::Survived => "—".into(),
+            HunkStatus::Survived => h
+                .stale_waiver_sha
+                .as_deref()
+                .map(|sha| format!("stale waiver (bound to `{sha}`)"))
+                .unwrap_or_else(|| "—".into()),
             HunkStatus::Waived => h
                 .waiver_reason
                 .as_deref()
@@ -741,11 +2135,38 @@ pub fn render_markdown(report: &WitnessHunksReport) -> String {
         };
         out.push_str(&format!("| `{}` | {status} | {detail} |\n", h.id));
     }
+    if !report.unsupported_changes.is_empty() {
+        out.push_str("\n| Unsupported production change | Kind | Detail |\n| --- | --- | --- |\n");
+        for u in &report.unsupported_changes {
+            out.push_str(&format!(
+                "| `{}` | `{:?}` | {} |\n",
+                u.path,
+                u.kind,
+                u.detail.replace('|', "\\|")
+            ));
+        }
+    }
     let secs = report.duration_ms as f64 / 1000.0;
-    out.push_str(&format!(
-        "\nSummary: {} killed, {} survived, {} waived ({} test-only skipped, {} comment-only skipped) in {secs:.2}s\n",
-        report.killed, report.survived, report.waived, report.skipped_test_hunks, report.skipped_comment_hunks
-    ));
+    if report.unsupported_changes.is_empty() {
+        out.push_str(&format!(
+            "\nSummary: {} killed, {} survived, {} waived ({} test-only skipped, {} comment-only skipped) in {secs:.2}s\n",
+            report.killed,
+            report.survived,
+            report.waived,
+            report.skipped_test_hunks,
+            report.skipped_comment_hunks
+        ));
+    } else {
+        out.push_str(&format!(
+            "\nSummary: {} killed, {} survived, {} waived, {} unsupported ({} test-only skipped, {} comment-only skipped) in {secs:.2}s\n",
+            report.killed,
+            report.survived,
+            report.waived,
+            report.unsupported_changes.len(),
+            report.skipped_test_hunks,
+            report.skipped_comment_hunks
+        ));
+    }
     out
 }
 
@@ -768,48 +2189,52 @@ fn to_result(
         kill_kind,
         witness,
         waiver_reason,
+        stale_waiver_sha: None,
         duration_ms,
     }
 }
 
 fn eval_hunk(
-    wt: &Path,
+    scratch: &ScratchWorktree,
     td: &Path,
     hunk: &DiffHunk,
     targets: &[ActiveTarget],
     args: &WitnessHunksArgs,
 ) -> Result<HunkResult, WitnessHunksError> {
     let t0 = Instant::now();
-    apply_reverse_hunk(wt, hunk)?;
-    let own = hunk.crate_dir_name().and_then(|d| crate_pkg_name(wt, d));
+    scratch.apply_reverse_hunk(hunk)?;
+    let own = hunk
+        .crate_dir_name()
+        .and_then(|d| crate_pkg_name(scratch.path(), d));
     let ordered = targets
         .iter()
         .filter(|t| own.as_ref() == Some(&t.pkg))
         .chain(targets.iter().filter(|t| own.as_ref() != Some(&t.pkg)));
     let (mut killed, mut run_err) = (None, None);
     for t in ordered {
-        match run_target(wt, td, t, &args.tests, &args.cargo_args) {
-            Ok((true, _, _)) => {}
-            Ok((false, out, err)) => {
-                let fail = out.lines().find_map(|l| {
-                    Some(
-                        l.trim()
-                            .strip_prefix("test ")?
-                            .strip_suffix(" ... FAILED")?
-                            .trim()
-                            .to_string(),
-                    )
-                });
-                let cerr = err
-                    .lines()
-                    .chain(out.lines())
-                    .map(str::trim)
-                    .find(|l| l.starts_with("error[") || l.starts_with("error:"))
-                    .map(|l| format!("compile error: {l}"))
-                    .unwrap_or_else(|| "compile/run error".into());
-                killed = Some(fail.map_or((KillKind::CompileError, cerr), |f| {
-                    (KillKind::TestFailed, format!("{}::{f}", t.pkg))
-                }));
+        match compile_target(scratch.path(), td, t, &args.cargo_args) {
+            Ok(Err(diag)) => {
+                killed = Some((KillKind::CompileError, format!("compile error: {diag}")));
+                break;
+            }
+            Err(e) => {
+                run_err = Some(e);
+                break;
+            }
+            Ok(Ok(())) => {}
+        }
+        match exec_target(scratch.path(), td, t, &args.tests, &args.cargo_args) {
+            Ok(TestRunOutcome::Passed { passed, .. }) if passed > 0 => {}
+            Ok(TestRunOutcome::Passed { ignored, .. }) => {
+                run_err = Some(WitnessHunksError::Msg(format!(
+                    "witness target {} executed 0 tests after reverting '{}' ({ignored} ignored)",
+                    t.pkg,
+                    hunk.id()
+                )));
+                break;
+            }
+            Ok(TestRunOutcome::Failed { witness }) => {
+                killed = Some((KillKind::TestFailed, witness));
                 break;
             }
             Err(e) => {
@@ -818,7 +2243,7 @@ fn eval_hunk(
             }
         }
     }
-    let restore = restore_hunk_file(wt, hunk);
+    let restore = scratch.restore_hunk_file(hunk);
     if let Some(e) = run_err {
         return Err(e);
     }
@@ -842,10 +2267,9 @@ pub fn run(
     }
     let started = Instant::now();
     let rev = |r: &str| -> Result<String, WitnessHunksError> {
-        let out = command::run_checked(
-            "git",
+        let out = git_checked(
+            repo_root,
             ["rev-parse", "--verify", &format!("{r}^{{commit}}")],
-            Some(repo_root),
         )?;
         Ok(out.stdout.trim().to_string())
     };
@@ -854,35 +2278,58 @@ pub fn run(
         Some(p) => (fs::read_to_string(p)?, None, Some(p.display().to_string())),
         None => {
             let b = rev(args.base.as_deref().unwrap_or("HEAD~1"))?;
-            let out = command::run_checked(
-                "git",
+            let out = git_checked(
+                repo_root,
                 ["diff", "-U0", "--no-color", "--no-ext-diff", &b, &head_sha],
-                Some(repo_root),
             )?;
             (out.stdout, Some(b), None)
         }
     };
 
-    let all_hunks = parse_diff_hunks(&diff_text)?;
-    let mut waivers = BTreeMap::new();
+    let parsed = parse_diff(&diff_text)?;
+    if args.patch.is_some() && parsed.file_headers_seen == 0 && parsed.hunks.is_empty() {
+        return Err(WitnessHunksError::Msg(
+            "patch does not contain a valid unified diff".into(),
+        ));
+    }
+
+    let unsupported_changes: Vec<UnsupportedChange> = parsed
+        .structural_changes
+        .into_iter()
+        .filter(|u| {
+            is_candidate_production_path(&u.path)
+                || u.old_path
+                    .as_deref()
+                    .is_some_and(is_candidate_production_path)
+        })
+        .collect();
+
+    let mut waivers = ParsedWaivers::default();
     if let Some(p) = &args.waivers {
-        waivers.extend(parse_waivers(&fs::read_to_string(p)?)?);
+        waivers.extend(parse_waivers(&fs::read_to_string(p)?, &head_sha)?);
     }
     if let Some(pr) = args.pr {
-        let out = command::run_checked(
-            "gh",
-            [
-                "pr",
-                "view",
-                &pr.to_string(),
-                "--json",
-                "body",
-                "--jq",
-                ".body",
-            ],
-            Some(repo_root),
-        )?;
-        waivers.extend(parse_waivers(&out.stdout)?);
+        let mut gh = Command::new("gh");
+        sanitize_git_env(&mut gh);
+        let out = gh
+            .args(["pr", "view", &pr.to_string(), "--json", "body,headRefOid"])
+            .current_dir(repo_root)
+            .output()
+            .map_err(|source| CommandError::Spawn {
+                program: "gh".into(),
+                source,
+            })?;
+        if !out.status.success() {
+            return Err(CommandError::NonZeroExit {
+                program: "gh".into(),
+                status: out.status,
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }
+            .into());
+        }
+        let body_json = String::from_utf8_lossy(&out.stdout);
+        waivers.extend(parse_pr_waivers_json(pr, &body_json, &head_sha)?);
     }
 
     let scratch = ScratchWorktree::create(repo_root, &head_sha)?;
@@ -891,11 +2338,20 @@ pub fn run(
         .clone()
         .or_else(|| std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from))
         .unwrap_or_else(|| repo_root.join("target"));
+
+    let base_source = match base_sha.as_deref() {
+        Some(rev) => BaseSource::GitRev { repo_root, rev },
+        None => BaseSource::Unavailable,
+    };
+    let all_hunks = parsed.hunks;
     let (prod_hunks, skipped_test_hunks, skipped_comment_hunks) =
-        filter_production_hunks(scratch.path(), all_hunks.clone());
+        filter_production_hunks(scratch.path(), base_source, all_hunks.clone());
 
     let mut active_targets = Vec::new();
-    if prod_hunks.iter().any(|h| !waivers.contains_key(&h.id())) {
+    if prod_hunks
+        .iter()
+        .any(|h| !waivers.active.contains_key(&h.id()))
+    {
         let mut seen = BTreeSet::new();
         let candidates: Vec<String> = if !args.packages.is_empty() {
             args.packages
@@ -915,8 +2371,9 @@ pub fn run(
                 "no packages via -p and none inferred".into(),
             ));
         }
+        let mut discovered = Vec::new();
         for pkg in &candidates {
-            active_targets.extend(discover_targets(
+            discovered.extend(discover_targets(
                 scratch.path(),
                 &td,
                 pkg,
@@ -924,29 +2381,47 @@ pub fn run(
                 &args.cargo_args,
             )?);
         }
-        if active_targets.is_empty() {
+        if discovered.is_empty() {
             return Err(WitnessHunksError::Msg(format!(
                 "no tests matched {:?} in {:?}",
                 args.tests, candidates
             )));
         }
-        for t in &active_targets {
-            let (ok, out, err) = run_target(scratch.path(), &td, t, &args.tests, &args.cargo_args)?;
-            if !ok {
-                return Err(WitnessHunksError::Msg(format!(
-                    "baseline failed in {}:\n{out}\n{err}",
-                    t.pkg
-                )));
+        let mut total_ignored = 0usize;
+        for t in discovered {
+            match exec_target(scratch.path(), &td, &t, &args.tests, &args.cargo_args)? {
+                TestRunOutcome::Passed { passed, ignored } if passed > 0 => {
+                    total_ignored += ignored;
+                    active_targets.push(t);
+                }
+                TestRunOutcome::Passed { ignored, .. } => {
+                    total_ignored += ignored;
+                }
+                TestRunOutcome::Failed { witness } => {
+                    return Err(WitnessHunksError::Msg(format!(
+                        "baseline failed in {}: {witness}",
+                        t.pkg
+                    )));
+                }
             }
+        }
+        if active_targets.is_empty() {
+            return Err(WitnessHunksError::Msg(format!(
+                "baseline executed 0 tests for {:?} in {:?} ({total_ignored} ignored; select runnable witnesses)",
+                args.tests, candidates
+            )));
         }
     }
 
     let mut results = Vec::with_capacity(prod_hunks.len());
     for (idx, h) in prod_hunks.iter().enumerate() {
-        let r = match waivers.get(&h.id()) {
+        let r = match waivers.active.get(&h.id()) {
             Some(reason) => to_result(h, HunkStatus::Waived, None, None, Some(reason.clone()), 0),
             None => {
-                let r = eval_hunk(scratch.path(), &td, h, &active_targets, args)?;
+                let mut r = eval_hunk(&scratch, &td, h, &active_targets, args)?;
+                if r.status == HunkStatus::Survived {
+                    r.stale_waiver_sha = waivers.stale.get(&h.id()).cloned();
+                }
                 eprintln!(
                     "witness-hunks: [{}/{}] {} -> {:?} ({}ms)",
                     idx + 1,
@@ -973,6 +2448,7 @@ pub fn run(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let unsupported_count = unsupported_changes.len();
     let report = WitnessHunksReport {
         schema_version: 1,
         head: head_sha,
@@ -985,6 +2461,7 @@ pub fn run(
         killed,
         survived,
         waived,
+        unsupported_changes,
         duration_ms: started.elapsed().as_millis() as u64,
         hunks: results,
     };
@@ -1001,6 +2478,9 @@ pub fn run(
     if survived > 0 {
         return Err(WitnessHunksError::Survived(survived));
     }
+    if unsupported_count > 0 {
+        return Err(WitnessHunksError::Unsupported(unsupported_count));
+    }
     Ok(())
 }
 
@@ -1008,10 +2488,13 @@ pub fn run(
 mod tests {
     use super::*;
 
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
     fn git_commit(root: &Path, msg: &str) -> String {
-        command::run_checked("git", ["add", "."], Some(root)).unwrap();
-        command::run_checked("git", ["commit", "-q", "-m", msg], Some(root)).unwrap();
-        command::run_checked("git", ["rev-parse", "HEAD"], Some(root))
+        git_checked(root, ["add", "."]).unwrap();
+        git_checked(root, ["commit", "-q", "-m", msg]).unwrap();
+        git_checked(root, ["rev-parse", "HEAD"])
             .unwrap()
             .stdout
             .trim()
@@ -1019,127 +2502,12 @@ mod tests {
     }
 
     fn init_git(root: &Path) {
-        for a in [
-            ["init", "-q"],
-            ["config", "user.email"],
-            ["config", "user.name"],
-        ] {
-            let args: Vec<&str> = match a[0] {
-                "init" => vec!["init", "-q"],
-                _ => vec![a[0], a[1], "t@e"],
-            };
-            command::run_checked("git", args, Some(root)).unwrap();
-        }
+        git_checked(root, ["init", "-q"]).unwrap();
+        git_checked(root, ["config", "user.email", "t@e"]).unwrap();
+        git_checked(root, ["config", "user.name", "t@e"]).unwrap();
     }
 
-    #[test]
-    fn parses_u0_hunks_add_modify_delete_and_new_file() {
-        let diff = "diff --git a/crates/foo/src/lib.rs b/crates/foo/src/lib.rs\n--- a/crates/foo/src/lib.rs\n+++ b/crates/foo/src/lib.rs\n@@ -10,0 +11,2 @@\n+    let x = 1;\n+    let y = 2;\n@@ -20 +22 @@\n-    old();\n+    new();\n@@ -30,2 +31,0 @@\n-    dead1();\n-    dead2();\ndiff --git a/crates/foo/src/added.rs b/crates/foo/src/added.rs\nnew file mode 100644\n--- /dev/null\n+++ b/crates/foo/src/added.rs\n@@ -0,0 +1,2 @@\n+pub fn hi() {}\n+pub fn lo() {}\n";
-        let h = parse_diff_hunks(diff).unwrap();
-        assert_eq!(h.len(), 4);
-        assert_eq!(h[0].id(), "crates/foo/src/lib.rs:11-12");
-        assert_eq!(h[1].id(), "crates/foo/src/lib.rs:22");
-        assert_eq!(
-            (h[2].id(), h[2].changed_new_count),
-            ("crates/foo/src/lib.rs:31".into(), 0)
-        );
-        assert!(h[3].is_new_file && h[3].id() == "crates/foo/src/added.rs:1-2");
-    }
-
-    #[test]
-    fn skips_test_paths_cfg_test_items_and_comments_but_keeps_doctests() {
-        assert!(is_candidate_production_path("crates/a/src/lib.rs"));
-        assert!(!is_candidate_production_path("crates/a/tests/it.rs"));
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("crates/demo/src")).unwrap();
-        let src = "/// Doc\n/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn p() -> u32 {\n    1\n}\n#[cfg(test)]\nmod t {\n    #[test]\n    fn ok() {}\n}\n";
-        fs::write(dir.path().join("crates/demo/src/lib.rs"), src).unwrap();
-        let mk = |l: usize, b: &[&str]| DiffHunk {
-            path: "crates/demo/src/lib.rs".into(),
-            old_start: l,
-            old_count: 1,
-            new_start: l,
-            new_count: 1,
-            changed_new_start: l,
-            changed_new_count: 1,
-            is_new_file: false,
-            is_deleted_file: false,
-            body_lines: b.iter().map(|s| (*s).to_owned()).collect(),
-        };
-        let list = vec![
-            mk(1, &["+/// Doc"]),
-            mk(3, &["-/// assert_eq!(1, 2);", "+/// assert_eq!(1, 1);"]),
-            mk(6, &["-    0", "+    1"]),
-            mk(11, &["-    fn bad() {}", "+    fn ok() {}"]),
-        ];
-        let (kept, st, sc) = filter_production_hunks(dir.path(), list);
-        assert_eq!((st, sc), (1, 1));
-        assert_eq!(
-            kept.iter().map(DiffHunk::id).collect::<Vec<_>>(),
-            vec!["crates/demo/src/lib.rs:3", "crates/demo/src/lib.rs:6"]
-        );
-    }
-
-    #[test]
-    fn reverse_applies_each_hunk_independently_including_shifted_deletions() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_git(root);
-        let rel = "crates/demo/src/lib.rs";
-        fs::create_dir_all(root.join("crates/demo/src")).unwrap();
-        fs::write(root.join(rel), "top\nfn a() -> u32 {\n    1\n}\n\nfn b() -> u32 {\n    2\n}\n\nfn c() -> u32 {\n    3\n}\n").unwrap();
-        let base = git_commit(root, "base");
-        let head_src = "fn a() -> u32 {\n    10\n    + 1\n    + 2\n}\n\nfn b() -> u32 {\n    20\n}\n\nfn c() -> u32 {\n}\n";
-        fs::write(root.join(rel), head_src).unwrap();
-        let head = git_commit(root, "head");
-        let diff = command::run_checked(
-            "git",
-            ["diff", "-U0", "--no-color", &base, &head],
-            Some(root),
-        )
-        .unwrap()
-        .stdout;
-        let hunks = parse_diff_hunks(&diff).unwrap();
-        assert_eq!(hunks.len(), 4);
-        let scratch = ScratchWorktree::create(root, &head).unwrap();
-        for (i, hunk) in hunks.iter().enumerate() {
-            apply_reverse_hunk(scratch.path(), hunk).unwrap();
-            let m = fs::read_to_string(scratch.path().join(rel)).unwrap();
-            assert!(match i {
-                0 => m.starts_with("top\nfn a()"),
-                1 => m.contains("fn a() -> u32 {\n    1\n}") && m.contains("    20\n}"),
-                2 => m.contains("    10\n    + 1\n    + 2\n}") && m.contains("    2\n}"),
-                3 => m.contains("fn c() -> u32 {\n    3\n}"),
-                _ => false,
-            });
-            restore_hunk_file(scratch.path(), hunk).unwrap();
-            assert_eq!(
-                fs::read_to_string(scratch.path().join(rel)).unwrap(),
-                head_src
-            );
-        }
-        assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), head_src);
-    }
-
-    #[test]
-    fn parses_waivers_and_rejects_malformed_lines() {
-        let w = parse_waivers("- witness-waiver: `crates/foo/src/a.rs:10-12` pure refactor\nwitness-waiver: crates/foo/src/b.rs:42-42 diag\n").unwrap();
-        assert_eq!(
-            (
-                w["crates/foo/src/a.rs:10-12"].as_str(),
-                w["crates/foo/src/b.rs:42"].as_str()
-            ),
-            ("pure refactor", "diag")
-        );
-        assert!(parse_waivers("witness-waiver: crates/foo/src/a.rs:10").is_err());
-        assert!(parse_waivers("witness-waiver: badspec reason").is_err());
-        assert_eq!(md_code("error: `foo`"), "`` error: `foo` ``");
-    }
-
-    #[test]
-    fn end_to_end_kills_witnessed_flags_survivor_rejects_empty_filter_and_honors_waiver() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+    fn setup_mini_repo(root: &Path, base_lib: &str, head_lib: &str) -> (String, String) {
         init_git(root);
         fs::create_dir_all(root.join("crates/mini/src")).unwrap();
         fs::write(
@@ -1152,16 +2520,857 @@ mod tests {
             "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        fs::write(root.join("crates/mini/src/lib.rs"), "pub fn w() -> u32 {\n    0\n}\npub fn u() -> u32 {\n    0\n}\n#[cfg(test)]\nmod t {\n    #[test]\n    fn check_w() { assert_eq!(super::w(), 0); }\n}\n").unwrap();
-        command::run_checked("cargo", ["generate-lockfile"], Some(root)).unwrap();
+        fs::write(root.join("crates/mini/src/lib.rs"), base_lib).unwrap();
+        let mut lock_cmd = Command::new("cargo");
+        sanitize_git_env(&mut lock_cmd);
+        command::sanitize_cargo_package_env(&mut lock_cmd);
+        let st = lock_cmd
+            .arg("generate-lockfile")
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(st.success());
         let base = git_commit(root, "base");
-        fs::write(root.join("crates/mini/src/lib.rs"), "// note\npub fn w() -> u32 {\n    42\n}\npub fn u() -> u32 {\n    99\n}\n#[cfg(test)]\nmod t {\n    #[test]\n    fn check_w() { assert_eq!(super::w(), 42); }\n}\n").unwrap();
+        fs::write(root.join("crates/mini/src/lib.rs"), head_lib).unwrap();
         let head = git_commit(root, "head");
+        (base, head)
+    }
+
+    #[test]
+    fn parses_u0_hunks_add_modify_delete_and_new_file() {
+        let diff = concat!(
+            "diff --git a/crates/foo/src/lib.rs b/crates/foo/src/lib.rs\n",
+            "--- a/crates/foo/src/lib.rs\n",
+            "+++ b/crates/foo/src/lib.rs\n",
+            "@@ -10,0 +11,2 @@\n",
+            "+    let x = 1;\n",
+            "+    let y = 2;\n",
+            "@@ -20 +22 @@\n",
+            "-    old();\n",
+            "+    new();\n",
+            "@@ -30,2 +31,0 @@\n",
+            "-    dead1();\n",
+            "-    dead2();\n",
+            "diff --git a/crates/foo/src/added.rs b/crates/foo/src/added.rs\n",
+            "new file mode 100755\n",
+            "--- /dev/null\n",
+            "+++ b/crates/foo/src/added.rs\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+pub fn hi() {}\n",
+            "+pub fn lo() {}\n",
+            "diff --git \"a/crates/foo/src/caf\\303\\251.rs\" \"b/crates/foo/src/caf\\303\\251.rs\"\n",
+            "--- \"a/crates/foo/src/caf\\303\\251.rs\"\n",
+            "+++ \"b/crates/foo/src/caf\\303\\251.rs\"\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn x() -> u8 { 1 }\n",
+            "+pub fn x() -> u8 { 2 }\n",
+        );
+        let h = parse_diff_hunks(diff).unwrap();
+        assert_eq!(h.len(), 5);
+        assert_eq!(h[0].id(), "crates/foo/src/lib.rs:11-12");
+        assert_eq!(h[1].id(), "crates/foo/src/lib.rs:22");
+        assert_eq!(
+            (h[2].id(), h[2].changed_new_count),
+            ("crates/foo/src/lib.rs:31".into(), 0)
+        );
+        assert!(h[3].is_new_file && h[3].id() == "crates/foo/src/added.rs:1-2");
+        assert_eq!(h[3].new_mode.as_deref(), Some("100755"));
+        assert!(h[3].single_hunk_patch().contains("new file mode 100755\n"));
+        assert_eq!(h[4].path, "crates/foo/src/café.rs");
+    }
+
+    #[test]
+    fn skips_test_paths_cfg_test_items_and_comments_but_keeps_doctests() {
+        assert!(is_candidate_production_path("crates/a/src/lib.rs"));
+        assert!(is_candidate_production_path(
+            "crates/carrick-vmm-hvf/csrc/carrick_shim.c"
+        ));
+        assert!(is_candidate_production_path(
+            "crates/carrick-el1-linux/link.ld"
+        ));
+        assert!(!is_candidate_production_path("crates/a/tests/it.rs"));
+        assert!(!is_candidate_production_path("crates/README.md"));
+
+        let base_dir = tempfile::tempdir().unwrap();
+        let head_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(base_dir.path().join("crates/demo/src")).unwrap();
+        fs::create_dir_all(head_dir.path().join("crates/demo/src")).unwrap();
+
+        let base_src = concat!(
+            "/// Old doc\n",                                         // 1
+            "/// ```\n",                                             // 2
+            "/// assert_eq!(1, 2);\n",                               // 3
+            "/// ```\n",                                             // 4
+            "/// ~~~\n",                                             // 5
+            "/// assert_eq!(2, 3);\n",                               // 6
+            "/// ~~~\n",                                             // 7
+            "pub const S: &str = \"a\n",                             // 8
+            "// old string data\n",                                  // 9
+            "b\";\n",                                                // 10
+            "pub fn p() -> u32 {\n",                                 // 11
+            "    0\n",                                               // 12
+            "}\n",                                                   // 13
+            "pub fn mixed() -> u32 { 1 } #[cfg(test)] fn mt() {}\n", // 14
+            "#[cfg(test)]\n",                                        // 15
+            "mod t {\n",                                             // 16
+            "    #[test]\n",                                         // 17
+            "    fn bad() {}\n",                                     // 18
+            "}\n",                                                   // 19
+        );
+        let head_src = concat!(
+            "/// New doc\n",                                         // 1
+            "/// ```\n",                                             // 2
+            "/// assert_eq!(1, 1);\n",                               // 3
+            "/// ```\n",                                             // 4
+            "/// ~~~\n",                                             // 5
+            "/// assert_eq!(2, 2);\n",                               // 6
+            "/// ~~~\n",                                             // 7
+            "pub const S: &str = \"a\n",                             // 8
+            "// new string data\n",                                  // 9
+            "b\";\n",                                                // 10
+            "pub fn p() -> u32 {\n",                                 // 11
+            "    1\n",                                               // 12
+            "}\n",                                                   // 13
+            "pub fn mixed() -> u32 { 2 } #[cfg(test)] fn mt() {}\n", // 14
+            "#[cfg(test)]\n",                                        // 15
+            "mod t {\n",                                             // 16
+            "    #[test]\n",                                         // 17
+            "    fn ok() {}\n",                                      // 18
+            "}\n",                                                   // 19
+        );
+        fs::write(base_dir.path().join("crates/demo/src/lib.rs"), base_src).unwrap();
+        fs::write(head_dir.path().join("crates/demo/src/lib.rs"), head_src).unwrap();
+
+        let mk = |l: usize, b: &[&str]| DiffHunk {
+            old_path: "crates/demo/src/lib.rs".into(),
+            path: "crates/demo/src/lib.rs".into(),
+            old_start: l,
+            old_count: 1,
+            new_start: l,
+            new_count: 1,
+            changed_old_start: l,
+            changed_old_count: 1,
+            changed_new_start: l,
+            changed_new_count: 1,
+            is_new_file: false,
+            is_deleted_file: false,
+            is_rename: false,
+            old_mode: None,
+            new_mode: None,
+            body_lines: b.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let list = vec![
+            mk(1, &["-/// Old doc", "+/// New doc"]),
+            mk(3, &["-/// assert_eq!(1, 2);", "+/// assert_eq!(1, 1);"]),
+            mk(6, &["-/// assert_eq!(2, 3);", "+/// assert_eq!(2, 2);"]),
+            mk(9, &["-// old string data", "+// new string data"]),
+            mk(12, &["-    0", "+    1"]),
+            mk(
+                14,
+                &[
+                    "-pub fn mixed() -> u32 { 1 } #[cfg(test)] fn mt() {}",
+                    "+pub fn mixed() -> u32 { 2 } #[cfg(test)] fn mt() {}",
+                ],
+            ),
+            mk(18, &["-    fn bad() {}", "+    fn ok() {}"]),
+        ];
+        let (kept, st, sc) =
+            filter_production_hunks(head_dir.path(), BaseSource::Worktree(base_dir.path()), list);
+        assert_eq!((st, sc), (1, 1));
+        assert_eq!(
+            kept.iter().map(DiffHunk::id).collect::<Vec<_>>(),
+            vec![
+                "crates/demo/src/lib.rs:3",
+                "crates/demo/src/lib.rs:6",
+                "crates/demo/src/lib.rs:9",
+                "crates/demo/src/lib.rs:12",
+                "crates/demo/src/lib.rs:14",
+            ]
+        );
+    }
+
+    #[test]
+    fn adding_cfg_test_to_production_item_is_not_skipped_and_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = concat!(
+            "pub fn prod() -> u32 { 1 }\n",
+            "pub fn kept() -> u32 { 2 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_kept() { assert_eq!(super::kept(), 2); }\n",
+            "}\n",
+        );
+        let head_lib = concat!(
+            "#[cfg(test)]\n",
+            "pub fn prod() -> u32 { 1 }\n",
+            "pub fn kept() -> u32 { 2 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_kept() { assert_eq!(super::kept(), 2); }\n",
+            "}\n",
+        );
+        let (base, head) = setup_mini_repo(root, base_lib, head_lib);
+        let args = WitnessHunksArgs {
+            base: Some(base),
+            head,
+            patch: None,
+            packages: vec![],
+            tests: vec!["check_kept".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let mut buf = Vec::new();
+        let err = run(root, &args, &mut buf).unwrap_err();
+        assert!(
+            matches!(err, WitnessHunksError::Survived(1)),
+            "expected adding #[cfg(test)] to prod fn to report SURVIVED, got: {err}"
+        );
+        let md = String::from_utf8(buf).unwrap();
+        assert!(
+            md.contains("| `crates/mini/src/lib.rs:1` | SURVIVED | — |"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn multiline_string_with_double_slash_and_tilde_doctest_are_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = concat!(
+            "pub const BANNER: &str = \"top\n",
+            "// v1\n",
+            "end\";\n",
+            "/// ~~~\n",
+            "/// assert_eq!(1, 1);\n",
+            "/// ~~~\n",
+            "pub fn kept() -> u32 { 2 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_kept() { assert_eq!(super::kept(), 2); }\n",
+            "}\n",
+        );
+        let head_lib = concat!(
+            "pub const BANNER: &str = \"top\n",
+            "// v2\n",
+            "end\";\n",
+            "/// ~~~\n",
+            "/// assert_eq!(2, 2);\n",
+            "/// ~~~\n",
+            "pub fn kept() -> u32 { 2 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_kept() { assert_eq!(super::kept(), 2); }\n",
+            "}\n",
+        );
+        let (base, head) = setup_mini_repo(root, base_lib, head_lib);
+        let args = WitnessHunksArgs {
+            base: Some(base),
+            head,
+            patch: None,
+            packages: vec![],
+            tests: vec!["check_kept".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let mut buf = Vec::new();
+        let err = run(root, &args, &mut buf).unwrap_err();
+        assert!(
+            matches!(err, WitnessHunksError::Survived(2)),
+            "expected both string-literal `//` and `~~~` doctest hunks to survive, got: {err}"
+        );
+    }
+
+    #[test]
+    fn reverse_applies_each_hunk_independently_including_shifted_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_git(root);
+        let rel = "crates/demo/src/lib.rs";
+        fs::create_dir_all(root.join("crates/demo/src")).unwrap();
+        fs::write(
+            root.join(rel),
+            "top\nfn a() -> u32 {\n    1\n}\n\nfn b() -> u32 {\n    2\n}\n\nfn c() -> u32 {\n    3\n}\n",
+        )
+        .unwrap();
+        let base = git_commit(root, "base");
+        let head_src = "fn a() -> u32 {\n    10\n    + 1\n    + 2\n}\n\nfn b() -> u32 {\n    20\n}\n\nfn c() -> u32 {\n}\n";
+        fs::write(root.join(rel), head_src).unwrap();
+        let head = git_commit(root, "head");
+        let diff = git_checked(root, ["diff", "-U0", "--no-color", &base, &head])
+            .unwrap()
+            .stdout;
+        let hunks = parse_diff_hunks(&diff).unwrap();
+        assert_eq!(hunks.len(), 4);
+        let scratch = ScratchWorktree::create(root, &head).unwrap();
+        for (i, hunk) in hunks.iter().enumerate() {
+            scratch.apply_reverse_hunk(hunk).unwrap();
+            let m = fs::read_to_string(scratch.path().join(rel)).unwrap();
+            assert!(match i {
+                0 => m.starts_with("top\nfn a()"),
+                1 => m.contains("fn a() -> u32 {\n    1\n}") && m.contains("    20\n}"),
+                2 => m.contains("    10\n    + 1\n    + 2\n}") && m.contains("    2\n}"),
+                3 => m.contains("fn c() -> u32 {\n    3\n}"),
+                _ => false,
+            });
+            scratch.restore_hunk_file(hunk).unwrap();
+            assert_eq!(
+                fs::read_to_string(scratch.path().join(rel)).unwrap(),
+                head_src
+            );
+        }
+        assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), head_src);
+    }
+
+    #[test]
+    fn parses_waivers_and_rejects_malformed_lines() {
+        let body = format!(
+            concat!(
+                "```markdown\n",
+                "witness-waiver: crates/foo/src/fenced.rs:1 @{sha_a} example in backtick fence\n",
+                "```\n",
+                "````markdown\n",
+                "```\n",
+                "witness-waiver: crates/foo/src/fenced4.rs:1 @{sha_a} inside 4-backtick fence\n",
+                "````\n",
+                "~~~\n",
+                "witness-waiver: crates/foo/src/tilde.rs:2 @{sha_a} example in tilde fence\n",
+                "~~~\n",
+                "<!--\n",
+                "witness-waiver: crates/foo/src/html.rs:3 @{sha_a} hidden in html comment\n",
+                "-->\n",
+                "<!-- inline --> > witness-waiver: crates/foo/src/quote2.rs:4 @{sha_a} quoted\n",
+                "> witness-waiver: crates/foo/src/quote.rs:5 @{sha_a} blockquoted\n",
+                "> > witness-waiver: crates/foo/src/nested_quote.rs:5 @{sha_a} nested quote\n",
+                "    witness-waiver: crates/foo/src/indent.rs:6 @{sha_a} indented code\n",
+                "See witness-waiver: crates/foo/src/prose.rs:7 @{sha_a} inline prose\n",
+                "witness-waiver: crates/foo/src/stale.rs:8 @{sha_b} bound to different commit\n",
+                "- witness-waiver: `crates/foo/src/a.rs:10-12` @{sha_a} pure refactor\n",
+                "witness-waiver: crates/foo/src/b.rs:42-42 @{sha_a} diag\n",
+                "<!-- unclosed html comment\n",
+                "witness-waiver: crates/foo/src/unclosed.rs:9 @{sha_a} hidden to EOF\n",
+            ),
+            sha_a = SHA_A,
+            sha_b = SHA_B
+        );
+        let w = parse_waivers(&body, SHA_A).unwrap();
+        assert_eq!(w.active.len(), 2, "unexpected waivers accepted: {w:?}");
+        assert_eq!(w.active["crates/foo/src/a.rs:10-12"], "pure refactor");
+        assert_eq!(w.active["crates/foo/src/b.rs:42"], "diag");
+        assert_eq!(
+            w.stale.get("crates/foo/src/stale.rs:8").map(String::as_str),
+            Some(SHA_B)
+        );
+
+        // Malformed visible directives are rejected.
+        assert!(parse_waivers("witness-waiver: crates/foo/src/a.rs:10", SHA_A).is_err());
+        assert!(parse_waivers("witness-waiver: crates/foo/src/a.rs:10 reason", SHA_A).is_err());
+        assert!(
+            parse_waivers(
+                "witness-waiver: crates/foo/src/a.rs:10 @deadbeef reason",
+                SHA_A
+            )
+            .is_err()
+        );
+        assert!(parse_waivers(&format!("witness-waiver: badspec @{SHA_A} reason"), SHA_A).is_err());
+
+        // PR headRefOid mismatch is rejected.
+        let pr_json = format!(
+            r#"{{"body": "witness-waiver: crates/foo/src/a.rs:10 @{SHA_A} diag", "headRefOid": "{SHA_B}"}}"#
+        );
+        let pr_err = parse_pr_waivers_json(99, &pr_json, SHA_A).unwrap_err();
+        assert!(
+            pr_err.to_string().contains("does not match tested head"),
+            "unexpected PR mismatch error: {pr_err}"
+        );
+        let ok_pr_json = format!(
+            r#"{{"body": "witness-waiver: crates/foo/src/a.rs:10 @{SHA_A} diag", "headRefOid": "{SHA_A}"}}"#
+        );
+        let pr_w = parse_pr_waivers_json(99, &ok_pr_json, SHA_A).unwrap();
+        assert_eq!(pr_w.active["crates/foo/src/a.rs:10"], "diag");
+
+        assert_eq!(md_code("error: `foo`"), "`` error: `foo` ``");
+    }
+
+    #[test]
+    fn failed_eval_command_without_rustc_or_witness_failure_aborts_instead_of_killing() {
+        // Non-rustc Cargo failure has no compiler-message error.
+        assert_eq!(
+            extract_rustc_compile_error("not json\nerror: failed to run"),
+            None
+        );
+        assert_eq!(
+            extract_rustc_compile_error(
+                r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0425"},"message":"cannot find value `x`"}}"#
+            ),
+            Some("error[E0425]: cannot find value `x`".into())
+        );
+
+        // End-to-end: runner passes baseline on call 1 (creating marker), then
+        // fails launch with exit 2 and no `test ... FAILED` during hunk eval
+        // on call 2 -> MUST abort with Err(Msg), NEVER report KILLED.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = concat!(
+            "pub fn u() -> u32 { 0 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_ok() { assert_eq!(1, 1); }\n",
+            "}\n",
+        );
+        let head_lib = concat!(
+            "pub fn u() -> u32 { 1 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_ok() { assert_eq!(1, 1); }\n",
+            "}\n",
+        );
+        let (base, head) = setup_mini_repo(root, base_lib, head_lib);
+
+        let marker = dir.path().join("baseline_ran");
+        let runner = dir.path().join("fail_second_run.sh");
+        let script = format!(
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  touch '{}'\n  exec \"$@\"\nfi\necho 'simulated launch failure' >&2\nexit 2\n",
+            marker.display(),
+            marker.display()
+        );
+        carrick_test_support::executable::write_executable(&runner, &script);
+        let cfg = format!("target.'cfg(all())'.runner=[\"{}\"]", runner.display());
+
+        let args = WitnessHunksArgs {
+            base: Some(base),
+            head,
+            patch: None,
+            packages: vec![],
+            tests: vec!["check_ok".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec!["--config".into(), cfg],
+        };
+        let err = run(root, &args, &mut Vec::new()).unwrap_err();
+        assert!(
+            marker.exists(),
+            "baseline must have executed through runner before eval_hunk"
+        );
+        assert!(
+            err.to_string()
+                .contains("without an established witness failure"),
+            "expected explicit command-failure refusal during hunk eval, got: {err}"
+        );
+    }
+
+    #[test]
+    fn structural_rename_without_hunks_and_mode_only_change_are_surfaced_and_fail() {
+        let diff = concat!(
+            "diff --git a/crates/foo/src/a.rs b/crates/foo/src/b.rs\n",
+            "similarity index 100%\n",
+            "rename from crates/foo/src/a.rs\n",
+            "rename to crates/foo/src/b.rs\n",
+            "diff --git a/crates/foo/src/run.sh b/crates/foo/src/run.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+        );
+        let parsed = parse_diff(diff).unwrap();
+        assert!(parsed.hunks.is_empty());
+        assert_eq!(parsed.structural_changes.len(), 2);
+        assert_eq!(
+            parsed.structural_changes[0].kind,
+            UnsupportedChangeKind::RenameWithoutHunks
+        );
+        assert_eq!(
+            parsed.structural_changes[0].old_path.as_deref(),
+            Some("crates/foo/src/a.rs")
+        );
+        assert_eq!(
+            parsed.structural_changes[1].kind,
+            UnsupportedChangeKind::ModeOnlyChange
+        );
+    }
+
+    #[test]
+    fn confirmed_rustc_error_kills_while_non_rustc_cargo_failure_aborts() {
+        // 1. Real rustc compiler error on single-hunk revert reports KILLED (compile).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = concat!(
+            "pub fn base_fn() -> u32 { 1 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check() { assert_eq!(super::base_fn(), 1); }\n",
+            "}\n",
+        );
+        let head_lib = concat!(
+            "pub fn helper() -> u32 { 42 }\n",
+            "pub fn base_fn() -> u32 { helper() }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check() { assert_eq!(super::base_fn(), 42); }\n",
+            "}\n",
+        );
+        let (base, head) = setup_mini_repo(root, base_lib, head_lib);
+        // Use a single-hunk patch that reverts ONLY the `helper` definition,
+        // leaving `base_fn` calling `helper()` -> confirmed rustc E0425.
+        let helper_patch = dir.path().join("helper.patch");
+        fs::write(
+            &helper_patch,
+            concat!(
+                "diff --git a/crates/mini/src/lib.rs b/crates/mini/src/lib.rs\n",
+                "--- a/crates/mini/src/lib.rs\n",
+                "+++ b/crates/mini/src/lib.rs\n",
+                "@@ -0,0 +1 @@\n",
+                "+pub fn helper() -> u32 { 42 }\n",
+            ),
+        )
+        .unwrap();
+        let json_path = dir.path().join("compile_kill.json");
+        let args = WitnessHunksArgs {
+            base: None,
+            head: head.clone(),
+            patch: Some(helper_patch),
+            packages: vec!["mini".into()],
+            tests: vec!["check".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: Some(json_path.clone()),
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let mut buf = Vec::new();
+        run(root, &args, &mut buf).expect("confirmed rustc error must report KILLED (compile)");
+        let md = String::from_utf8(buf).unwrap();
+        assert!(
+            md.contains("| `crates/mini/src/lib.rs:1` | KILLED (compile) |"),
+            "{md}"
+        );
+        let j: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(j["hunks"][0]["kill_kind"].as_str(), Some("compile_error"));
+
+        // 2. Non-rustc Cargo failure during eval_hunk (reverting a Cargo.toml
+        // feature passed via --features) has NO compiler-message error -> must
+        // abort with Err, NEVER count as KILLED (compile).
+        fs::write(
+            root.join("crates/mini/Cargo.toml"),
+            "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+        )
+        .unwrap();
+        let head_feat = git_commit(root, "add extra feature");
+        let args_feat = WitnessHunksArgs {
+            base: Some(head),
+            head: head_feat,
+            patch: None,
+            packages: vec!["mini".into()],
+            tests: vec!["check".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec!["--features".into(), "extra".into()],
+        };
+        let err = run(root, &args_feat, &mut Vec::new()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("without a confirmed rustc compiler error"),
+            "non-rustc Cargo failure must abort instead of killing, got: {err}"
+        );
+        let _ = base;
+    }
+
+    #[test]
+    fn adding_inner_cfg_test_or_removing_cfg_test_from_item_stays_production() {
+        // Adding `#![cfg(test)]` to a production file changes base(prod) -> head(test):
+        // must NOT be skipped as test-only.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = concat!(
+            "pub fn prod() -> u32 { 1 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check() { assert_eq!(super::prod(), 1); }\n",
+            "}\n",
+        );
+        let head_lib = format!("#![cfg(test)]\n{base_lib}");
+        let (base, head) = setup_mini_repo(root, base_lib, &head_lib);
+        let args = WitnessHunksArgs {
+            base: Some(base),
+            head,
+            patch: None,
+            packages: vec![],
+            tests: vec!["check".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let err = run(root, &args, &mut Vec::new()).unwrap_err();
+        assert!(
+            matches!(err, WitnessHunksError::Survived(1)),
+            "adding #![cfg(test)] to a production file must not be skipped, got: {err}"
+        );
+    }
+
+    #[test]
+    fn end_to_end_rename_without_hunks_and_quoted_non_ascii_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = concat!(
+            "pub fn ok() -> u32 { 1 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_ok() { assert_eq!(super::ok(), 1); }\n",
+            "}\n",
+        );
+        let head_lib = concat!(
+            "pub fn ok() -> u32 { 2 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_ok() { assert_eq!(super::ok(), 2); }\n",
+            "}\n",
+        );
+        let (_, _) = setup_mini_repo(root, base_lib, head_lib);
+        git_checked(root, ["config", "core.quotepath", "true"]).unwrap();
+
+        // 1. Pure rename without edits under crates/ surfaces Unsupported(1).
+        fs::write(root.join("crates/mini/src/old_mod.rs"), "pub fn m() {}\n").unwrap();
+        let b_ren = git_commit(root, "add old_mod");
+        git_checked(
+            root,
+            [
+                "mv",
+                "crates/mini/src/old_mod.rs",
+                "crates/mini/src/new_mod.rs",
+            ],
+        )
+        .unwrap();
+        let h_ren = git_commit(root, "rename without edits");
+        let args_ren = WitnessHunksArgs {
+            base: Some(b_ren),
+            head: h_ren,
+            patch: None,
+            packages: vec!["mini".into()],
+            tests: vec!["check_ok".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let mut buf = Vec::new();
+        let err = run(root, &args_ren, &mut buf).unwrap_err();
+        assert!(
+            matches!(err, WitnessHunksError::Unsupported(1)),
+            "expected RenameWithoutHunks to fail Unsupported(1), got: {err}"
+        );
+        assert!(
+            String::from_utf8(buf)
+                .unwrap()
+                .contains("RenameWithoutHunks")
+        );
+
+        // 2. Quoted non-ASCII path under crates/ decodes, applies, and reports SURVIVED.
+        fs::create_dir_all(root.join("crates/mini/csrc")).unwrap();
+        fs::write(
+            root.join("crates/mini/csrc/café.c"),
+            "int v(void) { return 1; }\n",
+        )
+        .unwrap();
+        let b_q = git_commit(root, "add quoted path");
+        fs::write(
+            root.join("crates/mini/csrc/café.c"),
+            "int v(void) { return 2; }\n",
+        )
+        .unwrap();
+        let h_q = git_commit(root, "edit quoted path");
+        let args_q = WitnessHunksArgs {
+            base: Some(b_q),
+            head: h_q,
+            patch: None,
+            packages: vec!["mini".into()],
+            tests: vec!["check_ok".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let mut buf_q = Vec::new();
+        let err_q = run(root, &args_q, &mut buf_q).unwrap_err();
+        assert!(
+            matches!(err_q, WitnessHunksError::Survived(1)),
+            "expected quoted non-ASCII path hunk to apply & report SURVIVED, got: {err_q}"
+        );
+        assert!(
+            String::from_utf8(buf_q)
+                .unwrap()
+                .contains("crates/mini/csrc/café.c:1")
+        );
+    }
+
+    #[test]
+    fn refuses_unrecognized_patch_and_surfaces_non_rust_and_structural_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = concat!(
+            "pub fn ok() -> u32 { 1 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_ok() { assert_eq!(super::ok(), 1); }\n",
+            "}\n",
+        );
+        let head_lib = concat!(
+            "pub fn ok() -> u32 { 2 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_ok() { assert_eq!(super::ok(), 2); }\n",
+            "}\n",
+        );
+        let (base, head) = setup_mini_repo(root, base_lib, head_lib);
+
+        // 1. HTML error page passed to --patch must fail non-zero.
+        let bad_patch = dir.path().join("error.html");
+        fs::write(&bad_patch, "<html><body>404 Not Found</body></html>\n").unwrap();
+        let args = WitnessHunksArgs {
+            base: None,
+            head: head.clone(),
+            patch: Some(bad_patch),
+            packages: vec!["mini".into()],
+            tests: vec!["check_ok".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let err = run(root, &args, &mut Vec::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("valid unified diff"),
+            "expected unrecognized patch refusal, got: {err}"
+        );
+
+        // 2. Non-Rust production file (.c / .ld) under crates/ must be evaluated
+        // and report SURVIVED if unwitnessed.
+        fs::create_dir_all(root.join("crates/mini/csrc")).unwrap();
+        fs::write(
+            root.join("crates/mini/csrc/shim.c"),
+            "int x(void) { return 1; }\n",
+        )
+        .unwrap();
+        let base_c = git_commit(root, "add c shim");
+        fs::write(
+            root.join("crates/mini/csrc/shim.c"),
+            "int x(void) { return 2; }\n",
+        )
+        .unwrap();
+        let head_c = git_commit(root, "edit c shim");
+        let args_c = WitnessHunksArgs {
+            base: Some(base_c),
+            head: head_c,
+            patch: None,
+            packages: vec![],
+            tests: vec!["check_ok".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let mut buf_c = Vec::new();
+        let err_c = run(root, &args_c, &mut buf_c).unwrap_err();
+        assert!(
+            matches!(err_c, WitnessHunksError::Survived(1)),
+            "expected unwitnessed C hunk to report SURVIVED, got: {err_c}"
+        );
+        assert!(
+            String::from_utf8(buf_c)
+                .unwrap()
+                .contains("| `crates/mini/csrc/shim.c:1` | SURVIVED | — |")
+        );
+
+        // 3. Binary file change under crates/ surfaces as unsupported and exits non-zero.
+        fs::write(root.join("crates/mini/src/blob.bin"), [0u8, 1, 2, 3, 255]).unwrap();
+        let head_bin = git_commit(root, "add bin");
+        let args_bin = WitnessHunksArgs {
+            base: Some(base),
+            head: head_bin,
+            patch: None,
+            packages: vec!["mini".into()],
+            tests: vec!["check_ok".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let mut buf_bin = Vec::new();
+        let err_bin = run(root, &args_bin, &mut buf_bin).unwrap_err();
+        assert!(
+            matches!(err_bin, WitnessHunksError::Unsupported(_))
+                || matches!(err_bin, WitnessHunksError::Survived(_)),
+            "expected binary/non-rust diff to fail non-zero, got: {err_bin}"
+        );
+        let md_bin = String::from_utf8(buf_bin).unwrap();
+        assert!(
+            md_bin.contains("crates/mini/src/blob.bin") && md_bin.contains("BinaryFile"),
+            "expected binary unsupported change in report:\n{md_bin}"
+        );
+    }
+
+    #[test]
+    fn ignored_only_witness_fails_baseline_execution_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = concat!(
+            "pub fn x() -> u32 { 0 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    #[ignore]\n    fn only_ignored() { assert_eq!(super::x(), 0); }\n",
+            "}\n",
+        );
+        let head_lib = concat!(
+            "pub fn x() -> u32 { 1 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    #[ignore]\n    fn only_ignored() { assert_eq!(super::x(), 1); }\n",
+            "}\n",
+        );
+        let (base, head) = setup_mini_repo(root, base_lib, head_lib);
+        let args = WitnessHunksArgs {
+            base: Some(base),
+            head,
+            patch: None,
+            packages: vec![],
+            tests: vec!["only_ignored".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let err = run(root, &args, &mut Vec::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("baseline executed 0 tests"),
+            "expected ignored-only witness refusal, got: {err}"
+        );
+    }
+
+    #[test]
+    fn end_to_end_kills_witnessed_flags_survivor_rejects_empty_filter_and_honors_waiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = "pub fn w() -> u32 {\n    0\n}\npub fn u() -> u32 {\n    0\n}\n#[cfg(test)]\nmod t {\n    #[test]\n    fn check_w() { assert_eq!(super::w(), 0); }\n}\n";
+        let head_lib = "// note\npub fn w() -> u32 {\n    42\n}\npub fn u() -> u32 {\n    99\n}\n#[cfg(test)]\nmod t {\n    #[test]\n    fn check_w() { assert_eq!(super::w(), 42); }\n}\n";
+        let (base, head) = setup_mini_repo(root, base_lib, head_lib);
 
         let json_path = dir.path().join("report.json");
         let mut args = WitnessHunksArgs {
             base: Some(base),
-            head,
+            head: head.clone(),
             patch: None,
             packages: vec![],
             tests: vec!["no_such_test".into()],
@@ -1205,9 +3414,35 @@ mod tests {
             (Some(1), Some(1), Some(1), Some(1))
         );
 
+        // Quoted/fenced/wrong-SHA waiver must still leave hunk SURVIVED.
         let wf = dir.path().join("waivers.txt");
-        fs::write(&wf, "witness-waiver: crates/mini/src/lib.rs:6 diag\n").unwrap();
-        args.waivers = Some(wf);
+        fs::write(
+            &wf,
+            format!(
+                "```txt\nwitness-waiver: crates/mini/src/lib.rs:6 @{head} fenced\n```\n<!-- witness-waiver: crates/mini/src/lib.rs:6 @{head} html -->\n> witness-waiver: crates/mini/src/lib.rs:6 @{head} quote\nwitness-waiver: crates/mini/src/lib.rs:6 @{SHA_B} wrong sha\n"
+            ),
+        )
+        .unwrap();
+        args.waivers = Some(wf.clone());
+        let mut buf_stale = Vec::new();
+        assert!(matches!(
+            run(root, &args, &mut buf_stale).unwrap_err(),
+            WitnessHunksError::Survived(1)
+        ));
+        let md_stale = String::from_utf8(buf_stale).unwrap();
+        assert!(
+            md_stale.contains(&format!(
+                "| `crates/mini/src/lib.rs:6` | SURVIVED | stale waiver (bound to `{SHA_B}`) |"
+            )),
+            "expected stale waiver note in report:\n{md_stale}"
+        );
+
+        // Visible waiver bound to exact tested head SHA succeeds.
+        fs::write(
+            &wf,
+            format!("witness-waiver: crates/mini/src/lib.rs:6 @{head} diag\n"),
+        )
+        .unwrap();
         let mut buf2 = Vec::new();
         run(root, &args, &mut buf2).expect("waived run must succeed");
         assert!(
