@@ -6151,6 +6151,31 @@ pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     /// takes it (#2142).
     root_exec: Option<exec_service::RootExecSettled>,
 }
+
+/// A stopped physical peer's exact slot in its retained CPL0 zone.
+///
+/// Only [`ProductionCpuLease::stopped_idle_zone`] can issue this view. The
+/// borrow keeps the physical lease alive, and the wake sink keeps its zone
+/// mapping alive while the shared idle proof reads both occupancy words.
+pub struct StoppedIdleZone<'lease> {
+    slot: SlotId,
+    wake: Arc<dyn carrick_sched_core::CarrierZoneWake<carrick_sched_core::ParkedContextWords>>,
+    _lease: std::marker::PhantomData<&'lease ()>,
+}
+
+impl StoppedIdleZone<'_> {
+    /// Read the switched record and installed-space word of this exact slot.
+    /// The caller still holds the stopped physical lease: its guest CPU
+    /// cannot change either word between this observation and proof issuance.
+    pub fn proof_words(&self) -> (SlotId, Option<carrick_sched_core::RecordId>, u64) {
+        let zone = self.wake.zone();
+        (
+            self.slot,
+            zone.slot(self.slot).current(),
+            zone.installed_space(self.slot),
+        )
+    }
+}
 /// The ring owner's own control slot for the task loaded on a production CPU,
 /// with the execution binding its `CurrentTask` published. Only
 /// [`ProductionCpuLease::loaded_ring_owner_control`] constructs it, after
@@ -7049,6 +7074,24 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         self.physical_slot()
             .filter(|_| self.cpu.is_physical_peer())
             .ok_or_else(|| fail("idle peer service requires a physical peer slot"))
+    }
+
+    /// Authenticate this stopped peer's physical slot against its own
+    /// retained guest zone. A missing or foreign physical slot mints no view.
+    pub fn stopped_idle_zone(&self) -> Result<StoppedIdleZone<'_>, TrapError> {
+        let cpu = self.idle_peer_cpu()?;
+        let slot = SlotId::from_index(cpu.raw() as usize)
+            .ok_or_else(|| fail("idle peer has no retained zone slot"))?;
+        let wake = self
+            ._custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?
+            .carrier_zone_wake()?;
+        Ok(StoppedIdleZone {
+            slot,
+            wake,
+            _lease: std::marker::PhantomData,
+        })
     }
 
     pub fn is_idle_peer_slot(&self) -> bool {
