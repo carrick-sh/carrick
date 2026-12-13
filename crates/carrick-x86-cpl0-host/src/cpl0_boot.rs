@@ -1540,12 +1540,14 @@ mod forward_execution_tests {
     use crate::carrier_memory::test_support::{MemoryTestIo, TestMemoryIo};
     use carrick_hal::guest_arch_binding::GuestArchBinding;
 
-    struct ForwardVenueFixture {
+    /// Also the VM-free custody fixture of the anonymous owner's settlement
+    /// witnesses (`return_settlement::tests`, #3977).
+    pub(super) struct ForwardVenueFixture {
         _authority: Arc<FrameInventoryAuthority>,
-        custody: BootstrapCustody<MemoryTestIo>,
+        pub(super) custody: BootstrapCustody<MemoryTestIo>,
         cpu: CarrierCpu<TestIo>,
         children: CarrierChildBindings,
-        root_binding: GuestArchBinding,
+        pub(super) root_binding: GuestArchBinding,
     }
 
     impl ForwardVenueFixture {
@@ -1553,7 +1555,7 @@ mod forward_execution_tests {
             Self::new_inner(false)
         }
 
-        fn with_pod() -> Self {
+        pub(super) fn with_pod() -> Self {
             Self::new_inner(true)
         }
 
