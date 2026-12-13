@@ -2047,6 +2047,20 @@ fn terminal_during_handoff_withdraws_prepared_wait_while_peer_runs() {
     }
     release.wait();
     settle.join().expect("settler").expect("terminal handoff");
+    {
+        // The handoff's deferred enrolment met a registration cancelled
+        // while Preparing: it must stay cancelled, never become Enrolled.
+        let state = fixture.service.inner.state.lock();
+        if let Some(entry) = state.entries.get(&token.continuation()) {
+            assert_eq!(
+                entry.state,
+                RegistrationState::Cancelled(CancellationCause::ServiceShutdown),
+                "a registration cancelled during handoff must not enrol"
+            );
+            assert!(entry.subscriptions.is_empty());
+        }
+        assert_eq!(state.reactor_work.nearest_deadline(), None);
+    }
     assert!(matches!(
         fixture.context.thread().execution_state(),
         ThreadExecutionState::Failed { .. }
