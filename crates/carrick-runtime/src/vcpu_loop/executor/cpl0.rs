@@ -1410,10 +1410,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             CarrierRunExit::Halt => Ok(IdleStop::Unsupported),
             // The shared idle issuer reads the stopped physical peer's zone
             // and owes a guest KICK reentry if the slot still has an owner.
-            CarrierRunExit::Kick => {
-                lane.charge_idle_stop()?;
-                Ok(IdleStop::Idle)
-            }
+            CarrierRunExit::Kick => Ok(IdleStop::Idle),
             other => Err(TrapError::Hypervisor(format!(
                 "idle CPL0 peer needs a host task handback: {other:?}"
             ))),

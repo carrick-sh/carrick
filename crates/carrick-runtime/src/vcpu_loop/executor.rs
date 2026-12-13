@@ -1912,7 +1912,11 @@ fn next_runnable<F: PersistentExecutor>(
                     return Ok(None);
                 }
                 GuestIdleExit::Unsupported => {}
-                GuestIdleExit::OwedKick => unreachable!("handled by the one owed reentry"),
+                GuestIdleExit::OwedKick => {
+                    return Err(NextError::Fatal(
+                        "physical idle lane leaked an owed KICK past reentry".into(),
+                    ));
+                }
             }
         }
         // A vCPU with no guest idle entry is out of the guest for this whole
