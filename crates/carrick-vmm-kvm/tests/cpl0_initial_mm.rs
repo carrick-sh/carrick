@@ -6496,6 +6496,7 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
     let elf = native_exit_fixture("owed_reschedule_spin.S");
     let (mut carrier, root, dispatcher) = boot_initial_mm_carrier(&elf, ROOT_AFFINITY_IDLE_PEER);
     let ram = Arc::clone(carrier.custody().ram());
+    let actual_runs = Arc::clone(carrier.custody().actual_run());
     let slot_state = Arc::new(move || {
         let ptr = ram
             .host_ptr(
@@ -6541,7 +6542,7 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let occupied = loop {
             let state = slot_state();
-            if state.0.is_some() && state.1 != 0 {
+            if state.0.is_some() && state.1 != 0 && actual_runs[1].is_running() {
                 break state;
             }
             assert!(
