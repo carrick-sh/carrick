@@ -6267,7 +6267,6 @@ pub type ProductionForwardFrame =
     carrick_hal::carrier::stop::CrossingReceipt<crate::carrier_cpu::Cpl0Leaf>;
 
 /// The parts of a crossing its completion reads before consuming the receipt.
-#[derive(Clone, Copy)]
 struct Cpl0CrossingParts {
     task: carrick_guest_arch::TaskIdentity,
     slot: carrick_guest_arch::CpuId,
