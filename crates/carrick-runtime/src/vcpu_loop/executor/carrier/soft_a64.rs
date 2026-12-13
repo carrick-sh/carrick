@@ -3369,10 +3369,12 @@ pub(crate) mod root_driver_fault {
 
 /// The one stop a witness asked of this run of the root driver. A product
 /// build cannot ask for one: the value is empty.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RootDriverStop {
     #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) armed: Option<(root_driver_fault::Stage, root_driver_fault::Exit)>,
+    #[cfg(feature = "carrier-pool-test-control")]
+    pub(crate) loaded_pre_entry_hook: Option<super::LoadedPreEntryHook<SoftA64Kick>>,
 }
 
 /// A witness's stop of the root driver; nothing in a product build.
@@ -3420,7 +3422,7 @@ fn execute_root<X: PoolExecutor>(
     let root_namespaces = boot.root_namespaces();
     let driven = drive_root_pool(
         config,
-        stop,
+        stop.clone(),
         launch.stall_report,
         &seats,
         Some(boot.into_carrier()),
@@ -3628,7 +3630,7 @@ fn drive_root_pool<X: PoolExecutor>(
             max_loaded_exits: budget,
             max_idle_exits: budget,
             #[cfg(feature = "carrier-pool-test-control")]
-            loaded_pre_entry_hook: None,
+            loaded_pre_entry_hook: stop.loaded_pre_entry_hook.clone(),
             #[cfg(feature = "carrier-pool-test-control")]
             injected_death: None,
         },
