@@ -1,22 +1,33 @@
-//! Language-suite CI helper (#3568, #3691).
+//! Language-suite CI helper (#3568, #3691, #3991).
 //!
 //! Keeps `.github/workflows/soft-a64-suites.yml` thin by owning:
 //! - `plan`: validating `backend` (`kvm-x86`/`soft-x86`/`soft-a64`), `suite`
 //!   (`go`/`cpython`/`node`), optional `rows` filter, and shard count against
 //!   `scripts/conformance/suites.toml`, and emitting GitHub Actions outputs.
+//! - `plan-matrix`: computing target and flat shard matrices for either a single
+//!   `workflow_dispatch` target or the full nightly 9-population matrix
+//!   (`{kvm-x86, soft-x86, soft-a64} × {go, cpython, node}`).
 //! - `write-rootfs-map`: binding a pre-exported OCI rootfs directory + metadata
 //!   JSON to its digest-pinned image reference for `--lane soft-a64
 //!   --soft-rootfs-map`.
 //! - `render-table`: rendering the #3535-format summary and per-row tables
 //!   (`row-table.md`, `row-table.tsv`, `summary.json`) from a
 //!   `carrick-conformance` JSONL report.
+//! - `summarize`: aggregating one or more `language-suites-*-results` artifacts
+//!   into the #3948 population table (rows, pass, fail, timeout, median/worst
+//!   guest/Docker ratio, and rows at or under 2x).
+//! - `publish-comment`: creating or editing in place the marker-bound summary
+//!   comment on a GitHub issue.
 
+use crate::command;
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Minimum default shard counts per full language suite (director, 2026-12-03:
@@ -72,6 +83,19 @@ const UNKNOWN_TIMING_MS: u64 = 1_000;
 /// Completed-row ratio threshold flagged as pathological (AGENTS.md / #3535).
 pub const PATHOLOGICAL_RATIO_THRESHOLD: f64 = 5.0;
 
+/// Completed-row ratio target bar (AGENTS.md / #3948: `<= 2x` native Docker).
+pub const TARGET_RATIO_THRESHOLD: f64 = 2.0;
+
+/// GitHub Actions hard ceiling on matrix jobs per job definition.
+pub const GITHUB_ACTIONS_MAX_MATRIX_JOBS: usize = 256;
+
+/// Hidden HTML comment marker identifying the standing nightly summary comment
+/// edited in place on #3948 (#3991).
+pub const NIGHTLY_SUMMARY_MARKER: &str = "<!-- carrick-nightly-language-suites -->";
+
+/// Default tracking issue updated by the nightly language-suite summary (#3991).
+pub const DEFAULT_NIGHTLY_SUMMARY_ISSUE: u64 = 3948;
+
 #[derive(Error, Debug)]
 pub enum SoftA64SuitesError {
     #[error("I/O error at {}: {source}", path.display())]
@@ -92,13 +116,15 @@ pub enum SoftA64SuitesError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("external command failed: {0}")]
+    Command(#[from] command::CommandError),
     #[error("{0}")]
     Invalid(String),
     #[error("language suite has {count} hung/timed-out row(s): {rows}")]
     HungRows { count: usize, rows: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize, Deserialize)]
 pub enum SuiteBackend {
     #[value(name = "kvm-x86")]
     #[serde(rename = "kvm-x86")]
@@ -112,6 +138,17 @@ pub enum SuiteBackend {
 }
 
 impl SuiteBackend {
+    pub const ALL: [Self; 3] = [Self::KvmX86, Self::SoftX86, Self::SoftA64];
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw {
+            "kvm-x86" => Some(Self::KvmX86),
+            "soft-x86" => Some(Self::SoftX86),
+            "soft-a64" => Some(Self::SoftA64),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::KvmX86 => "kvm-x86",
@@ -125,6 +162,23 @@ impl SuiteBackend {
             Self::KvmX86 => "x86 KVM",
             Self::SoftX86 => "soft x86",
             Self::SoftA64 => "soft AArch64",
+        }
+    }
+
+    /// Short backend label used in the #3948/#3991 population summary table
+    /// (e.g. `Go, KVM x86`, `Go, soft x86`, `Go, soft AArch64`).
+    pub fn population_label(self) -> &'static str {
+        match self {
+            Self::KvmX86 => "KVM x86",
+            Self::SoftX86 => "soft x86",
+            Self::SoftA64 => "soft AArch64",
+        }
+    }
+
+    pub fn github_runner(self) -> &'static str {
+        match self {
+            Self::KvmX86 | Self::SoftX86 => "ubuntu-24.04",
+            Self::SoftA64 => "ubuntu-24.04-arm",
         }
     }
 
@@ -191,7 +245,7 @@ impl SuiteBackend {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LanguageSuite {
     Go,
@@ -200,6 +254,17 @@ pub enum LanguageSuite {
 }
 
 impl LanguageSuite {
+    pub const ALL: [Self; 3] = [Self::Go, Self::Cpython, Self::Node];
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw {
+            "go" => Some(Self::Go),
+            "cpython" => Some(Self::Cpython),
+            "node" => Some(Self::Node),
+            _ => None,
+        }
+    }
+
     pub fn ecosystem(self) -> &'static str {
         match self {
             Self::Go => "go",
@@ -266,10 +331,105 @@ pub struct SoftA64SuitesArgs {
 pub enum SoftA64SuitesCommand {
     /// Validate suite + optional row filter and compute shard matrix outputs.
     Plan(PlanArgs),
+    /// Compute target and flat shard matrices for single dispatch or nightly runs.
+    PlanMatrix(PlanMatrixArgs),
     /// Bind an extracted OCI rootfs directory and metadata JSON to a pinned image ref.
     WriteRootfsMap(WriteRootfsMapArgs),
     /// Render the #3535-format summary and row table from a conformance JSONL report.
     RenderTable(RenderTableArgs),
+    /// Aggregate language-suite result artifacts into the #3948 population summary table.
+    Summarize(SummarizeArgs),
+    /// Create or edit in place the marker-bound summary comment on a GitHub issue.
+    PublishComment(PublishCommentArgs),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatrixMode {
+    Single,
+    Nightly,
+}
+
+#[derive(Args, Debug)]
+pub struct PlanMatrixArgs {
+    /// `single` plans one `(backend, suite)` dispatch; `nightly` plans all 9 populations.
+    #[arg(long, value_enum)]
+    pub mode: MatrixMode,
+    /// Target execution backend (required for `--mode single`).
+    #[arg(long, value_enum)]
+    pub backend: Option<SuiteBackend>,
+    /// Target language suite (required for `--mode single`).
+    #[arg(long, value_enum)]
+    pub suite: Option<LanguageSuite>,
+    /// Optional comma- or whitespace-separated row filter (`--mode single` only).
+    #[arg(long, default_value = "")]
+    pub rows: String,
+    /// Optional shard count override (`--mode single` only).
+    #[arg(long)]
+    pub shards: Option<usize>,
+    /// Path to `suites.toml` (relative to `--root` when not absolute).
+    #[arg(long, default_value = "scripts/conformance/suites.toml")]
+    pub manifest: PathBuf,
+    /// Path to `oracle-cache.timings.jsonl` (relative to `--root` when not absolute).
+    #[arg(long, default_value = "scripts/conformance/oracle-cache.timings.jsonl")]
+    pub timings: PathBuf,
+    /// Optional `$GITHUB_OUTPUT` file to append `targets` and `shards` JSON matrices to.
+    #[arg(long)]
+    pub github_output: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct SummarizeArgs {
+    /// Directory containing `language-suites-*-results` subdirectories, or a
+    /// single result directory (repeatable).
+    #[arg(long = "results-dir", required = true)]
+    pub results_dirs: Vec<PathBuf>,
+    /// Emit all 9 canonical `(suite × backend)` populations, flagging missing ones.
+    #[arg(long, default_value_t = false)]
+    pub all_populations: bool,
+    /// Override commit SHA shown in the summary heading and metadata.
+    #[arg(long)]
+    pub head: Option<String>,
+    /// Override UTC date (`YYYY-MM-DD`) shown in the summary heading.
+    #[arg(long)]
+    pub date: Option<String>,
+    /// Optional workflow run URL linked below the table.
+    #[arg(long)]
+    pub run_url: Option<String>,
+    /// Heading prefix rendered above the table.
+    #[arg(
+        long,
+        default_value = "Nightly full-population language suites on main"
+    )]
+    pub title: String,
+    /// Hidden HTML marker appended to the rendered Markdown for in-place edits.
+    #[arg(long, default_value = NIGHTLY_SUMMARY_MARKER)]
+    pub marker: String,
+    /// Optional destination path for the rendered Markdown.
+    #[arg(long)]
+    pub out_md: Option<PathBuf>,
+    /// Optional destination path for the machine-readable JSON report.
+    #[arg(long)]
+    pub out_json: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct PublishCommentArgs {
+    /// Target GitHub repository (`owner/repo`).
+    #[arg(long)]
+    pub repo: String,
+    /// Target GitHub issue number.
+    #[arg(long, default_value_t = DEFAULT_NIGHTLY_SUMMARY_ISSUE)]
+    pub issue: u64,
+    /// Hidden HTML marker identifying the single comment to edit in place.
+    #[arg(long, default_value = NIGHTLY_SUMMARY_MARKER)]
+    pub marker: String,
+    /// Path to the Markdown comment body (must contain `--marker`).
+    #[arg(long)]
+    pub body_file: PathBuf,
+    /// Inspect existing comments and print the planned create/update action without mutating GitHub.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]
@@ -385,8 +545,13 @@ pub fn run(
 ) -> Result<(), SoftA64SuitesError> {
     match args.command {
         SoftA64SuitesCommand::Plan(plan_args) => run_plan(root, plan_args, writer),
+        SoftA64SuitesCommand::PlanMatrix(matrix_args) => run_plan_matrix(root, matrix_args, writer),
         SoftA64SuitesCommand::WriteRootfsMap(map_args) => run_write_rootfs_map(map_args),
         SoftA64SuitesCommand::RenderTable(render_args) => run_render_table(render_args, writer),
+        SoftA64SuitesCommand::Summarize(summary_args) => run_summarize(summary_args, writer),
+        SoftA64SuitesCommand::PublishComment(publish_args) => {
+            run_publish_comment(publish_args, writer)
+        }
     }
 }
 
@@ -926,7 +1091,7 @@ struct ConformanceRow {
     carrick_run_id: String,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RenderedSummary {
     pub backend: String,
     pub suite: String,
@@ -949,6 +1114,12 @@ pub struct RenderedSummary {
     pub completed_guest_ms: u64,
     pub completed_docker_ms: u64,
     pub completed_aggregate_ratio: Option<f64>,
+    #[serde(default)]
+    pub median_completed_ratio: Option<f64>,
+    #[serde(default)]
+    pub worst_completed_ratio: Option<f64>,
+    #[serde(default)]
+    pub rows_at_or_under_2x: usize,
     pub pathological_rows: Vec<String>,
     pub timed_out_rows: Vec<String>,
     pub capped_rows: Vec<String>,
@@ -1018,6 +1189,7 @@ pub fn render_from_jsonl_for_backend(
     let mut completed_paired_rows = 0usize;
     let mut completed_guest_ms = 0u64;
     let mut completed_docker_ms = 0u64;
+    let mut completed_ratios: Vec<f64> = Vec::new();
     let mut pathological_rows = Vec::new();
     let mut timed_out_rows = Vec::new();
     let mut capped_rows = Vec::new();
@@ -1101,8 +1273,13 @@ pub fn render_from_jsonl_for_backend(
                 completed_guest_ms = completed_guest_ms.saturating_add(g);
                 completed_docker_ms = completed_docker_ms.saturating_add(d);
             }
-            if ratio.is_some_and(|r| r > PATHOLOGICAL_RATIO_THRESHOLD) {
-                pathological_rows.push(format!("{} ({:.2}x)", row.name, ratio.unwrap_or_default()));
+            if let Some(r) = ratio
+                && r.is_finite()
+            {
+                completed_ratios.push(r);
+                if r > PATHOLOGICAL_RATIO_THRESHOLD {
+                    pathological_rows.push(format!("{} ({r:.2}x)", row.name));
+                }
             }
             ratio
         } else {
@@ -1274,6 +1451,8 @@ pub fn render_from_jsonl_for_backend(
     );
     markdown.push_str(&table_rows);
 
+    let ratio_summary = compute_ratio_stats(&completed_ratios);
+
     let summary = RenderedSummary {
         backend: backend.as_str().to_string(),
         suite: suite.ecosystem().to_string(),
@@ -1296,6 +1475,9 @@ pub fn render_from_jsonl_for_backend(
         completed_guest_ms,
         completed_docker_ms,
         completed_aggregate_ratio,
+        median_completed_ratio: ratio_summary.median,
+        worst_completed_ratio: ratio_summary.worst,
+        rows_at_or_under_2x: ratio_summary.at_or_under_2x,
         pathological_rows,
         timed_out_rows,
         capped_rows,
@@ -1360,6 +1542,950 @@ fn run_render_table(
             rows: rendered.summary.timed_out_rows.join(", "),
         });
     }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RatioStats {
+    median: Option<f64>,
+    worst: Option<f64>,
+    at_or_under_2x: usize,
+}
+
+fn compute_ratio_stats(ratios: &[f64]) -> RatioStats {
+    let mut sorted: Vec<f64> = ratios.iter().copied().filter(|r| r.is_finite()).collect();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    if n == 0 {
+        return RatioStats {
+            median: None,
+            worst: None,
+            at_or_under_2x: 0,
+        };
+    }
+    let median = if n % 2 == 1 {
+        Some(sorted[n / 2])
+    } else {
+        Some((sorted[n / 2 - 1] + sorted[n / 2]) / 2.0)
+    };
+    let worst = sorted.last().copied();
+    let at_or_under_2x = sorted
+        .iter()
+        .filter(|&&r| r <= TARGET_RATIO_THRESHOLD)
+        .count();
+    RatioStats {
+        median,
+        worst,
+        at_or_under_2x,
+    }
+}
+
+fn format_median_ratio(value: f64) -> String {
+    if value >= 100.0 {
+        format!("{value:.0}x")
+    } else {
+        format!("{value:.1}x")
+    }
+}
+
+fn format_median_cell(completed_count: usize, median: Option<f64>) -> String {
+    match (completed_count, median) {
+        (0, _) | (_, None) => "—".to_string(),
+        (1, Some(v)) => format!("{} (1 row)", format_median_ratio(v)),
+        (_, Some(v)) => format_median_ratio(v),
+    }
+}
+
+fn format_worst_cell(completed_count: usize, worst: Option<f64>) -> String {
+    if completed_count < 2 {
+        return String::new();
+    }
+    match worst {
+        None => String::new(),
+        Some(v) if v >= 10.0 => format!("{v:.0}x"),
+        Some(v) => format!("{v:.1}x"),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MatrixTarget {
+    pub backend: String,
+    pub suite: String,
+    pub runner: String,
+    pub lane: String,
+    pub docker_platform: String,
+    pub default_timeout_scale: String,
+    pub total_manifest_rows: usize,
+    pub row_count: usize,
+    pub filtered: bool,
+    pub shard_count: usize,
+    pub image_tag: String,
+    pub registry_port: u16,
+    pub dockerfile_dir: String,
+    pub extra_build_args: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MatrixShard {
+    pub backend: String,
+    pub suite: String,
+    pub runner: String,
+    pub lane: String,
+    pub default_timeout_scale: String,
+    pub shard: usize,
+    pub shard_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteMatrixPlan {
+    pub mode: MatrixMode,
+    pub targets: Vec<MatrixTarget>,
+    pub shards: Vec<MatrixShard>,
+}
+
+pub fn build_matrix_plan(
+    manifest_path: &Path,
+    timings_path: &Path,
+    mode: MatrixMode,
+    backend: Option<SuiteBackend>,
+    suite: Option<LanguageSuite>,
+    rows_input: &str,
+    shards_override: Option<usize>,
+) -> Result<SuiteMatrixPlan, SoftA64SuitesError> {
+    let pairs: Vec<(SuiteBackend, LanguageSuite)> = match mode {
+        MatrixMode::Single => {
+            let b = backend.ok_or_else(|| {
+                SoftA64SuitesError::Invalid("--backend is required for --mode single".into())
+            })?;
+            let s = suite.ok_or_else(|| {
+                SoftA64SuitesError::Invalid("--suite is required for --mode single".into())
+            })?;
+            vec![(b, s)]
+        }
+        MatrixMode::Nightly => {
+            if !rows_input.trim().is_empty() {
+                return Err(SoftA64SuitesError::Invalid(
+                    "--rows is not allowed in --mode nightly (nightly always runs full suites)"
+                        .into(),
+                ));
+            }
+            if shards_override.is_some() {
+                return Err(SoftA64SuitesError::Invalid(
+                    "--shards is not allowed in --mode nightly".into(),
+                ));
+            }
+            let mut all = Vec::with_capacity(LanguageSuite::ALL.len() * SuiteBackend::ALL.len());
+            for s in LanguageSuite::ALL {
+                for b in SuiteBackend::ALL {
+                    all.push((b, s));
+                }
+            }
+            all
+        }
+    };
+
+    let mut targets = Vec::with_capacity(pairs.len());
+    let mut shards = Vec::new();
+    for (b, s) in pairs {
+        let plan = build_plan_for_backend(
+            manifest_path,
+            timings_path,
+            b,
+            s,
+            rows_input,
+            shards_override,
+        )?;
+        let runner = b.github_runner().to_string();
+        targets.push(MatrixTarget {
+            backend: plan.backend.clone(),
+            suite: plan.suite.clone(),
+            runner: runner.clone(),
+            lane: plan.lane.clone(),
+            docker_platform: plan.docker_platform.clone(),
+            default_timeout_scale: plan.default_timeout_scale.clone(),
+            total_manifest_rows: plan.total_manifest_rows,
+            row_count: plan.selected_rows.len(),
+            filtered: plan.filtered,
+            shard_count: plan.shard_count,
+            image_tag: plan.image_tag.clone(),
+            registry_port: plan.registry_port,
+            dockerfile_dir: plan.dockerfile_dir.clone(),
+            extra_build_args: plan.extra_build_args.clone(),
+        });
+        for shard_idx in plan.shards {
+            shards.push(MatrixShard {
+                backend: plan.backend.clone(),
+                suite: plan.suite.clone(),
+                runner: runner.clone(),
+                lane: plan.lane.clone(),
+                default_timeout_scale: plan.default_timeout_scale.clone(),
+                shard: shard_idx,
+                shard_count: plan.shard_count,
+            });
+        }
+    }
+
+    if shards.len() > GITHUB_ACTIONS_MAX_MATRIX_JOBS {
+        return Err(SoftA64SuitesError::Invalid(format!(
+            "planned shard matrix has {} jobs, exceeding GitHub Actions limit of {GITHUB_ACTIONS_MAX_MATRIX_JOBS}",
+            shards.len()
+        )));
+    }
+
+    Ok(SuiteMatrixPlan {
+        mode,
+        targets,
+        shards,
+    })
+}
+
+fn run_plan_matrix(
+    root: &Path,
+    args: PlanMatrixArgs,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), SoftA64SuitesError> {
+    let manifest_path = if args.manifest.is_absolute() {
+        args.manifest
+    } else {
+        root.join(args.manifest)
+    };
+    let timings_path = if args.timings.is_absolute() {
+        args.timings
+    } else {
+        root.join(args.timings)
+    };
+    let plan = build_matrix_plan(
+        &manifest_path,
+        &timings_path,
+        args.mode,
+        args.backend,
+        args.suite,
+        &args.rows,
+        args.shards,
+    )?;
+    if let Some(gh_out) = args.github_output {
+        let targets_json =
+            serde_json::to_string(&plan.targets).map_err(|source| SoftA64SuitesError::Json {
+                path: gh_out.clone(),
+                source,
+            })?;
+        let shards_json =
+            serde_json::to_string(&plan.shards).map_err(|source| SoftA64SuitesError::Json {
+                path: gh_out.clone(),
+                source,
+            })?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&gh_out)
+            .map_err(|source| SoftA64SuitesError::Io {
+                path: gh_out.clone(),
+                source,
+            })?;
+        writeln!(file, "targets={targets_json}")
+            .and_then(|()| writeln!(file, "shards={shards_json}"))
+            .and_then(|()| writeln!(file, "target_count={}", plan.targets.len()))
+            .and_then(|()| writeln!(file, "shard_job_count={}", plan.shards.len()))
+            .map_err(|source| SoftA64SuitesError::Io {
+                path: gh_out,
+                source,
+            })?;
+    }
+    let json = serde_json::to_string_pretty(&plan).map_err(|source| SoftA64SuitesError::Json {
+        path: PathBuf::from("<stdout>"),
+        source,
+    })?;
+    writeln!(writer, "{json}").map_err(|source| SoftA64SuitesError::Io {
+        path: PathBuf::from("<stdout>"),
+        source,
+    })?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PopulationSummaryRow {
+    pub backend: String,
+    pub suite: String,
+    pub population: String,
+    pub present: bool,
+    pub total_manifest_rows: Option<usize>,
+    pub rows_with_verdict: Option<usize>,
+    pub pass: Option<usize>,
+    pub fail: Option<usize>,
+    pub timeout: Option<usize>,
+    pub skip: Option<usize>,
+    pub capped: Option<usize>,
+    pub not_run: Option<usize>,
+    pub shard_crash: Option<usize>,
+    pub completed_paired_rows: Option<usize>,
+    pub median_completed_ratio: Option<f64>,
+    pub worst_completed_ratio: Option<f64>,
+    pub rows_at_or_under_2x: Option<usize>,
+    pub head: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PopulationSummaryReport {
+    pub title: String,
+    pub date: String,
+    pub head: Option<String>,
+    pub run_url: Option<String>,
+    pub marker: String,
+    pub rows: Vec<PopulationSummaryRow>,
+}
+
+pub struct RenderedPopulationSummary {
+    pub markdown: String,
+    pub report: PopulationSummaryReport,
+}
+
+fn parse_artifact_dir_name(dir: &Path) -> Option<(SuiteBackend, LanguageSuite)> {
+    let name = dir.file_name()?.to_str()?;
+    let middle = name
+        .strip_prefix("language-suites-")?
+        .strip_suffix("-results")?;
+    let (backend_str, suite_str) = middle.rsplit_once('-')?;
+    Some((
+        SuiteBackend::from_name(backend_str)?,
+        LanguageSuite::from_name(suite_str)?,
+    ))
+}
+
+fn is_artifact_dir(dir: &Path) -> bool {
+    dir.join("merged.jsonl").is_file() || dir.join("summary.json").is_file()
+}
+
+fn discover_artifact_dirs(roots: &[PathBuf]) -> Result<Vec<PathBuf>, SoftA64SuitesError> {
+    let mut dirs = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            return Err(SoftA64SuitesError::Invalid(format!(
+                "--results-dir {} is not a directory",
+                root.display()
+            )));
+        }
+        if is_artifact_dir(root) {
+            dirs.push(root.clone());
+            continue;
+        }
+        let mut children: Vec<PathBuf> = std::fs::read_dir(root)
+            .map_err(|source| SoftA64SuitesError::Io {
+                path: root.clone(),
+                source,
+            })?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        children.sort();
+        for child in children {
+            if is_artifact_dir(&child) {
+                dirs.push(child);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return Err(SoftA64SuitesError::Invalid(
+            "no language-suite result artifacts (merged.jsonl or summary.json) found under --results-dir"
+                .into(),
+        ));
+    }
+    Ok(dirs)
+}
+
+fn load_artifact_summary(
+    dir: &Path,
+) -> Result<(LanguageSuite, SuiteBackend, RenderedSummary), SoftA64SuitesError> {
+    let summary_path = dir.join("summary.json");
+    let merged_path = dir.join("merged.jsonl");
+
+    let parsed_summary: Option<RenderedSummary> = if summary_path.is_file() {
+        let bytes = std::fs::read(&summary_path).map_err(|source| SoftA64SuitesError::Io {
+            path: summary_path.clone(),
+            source,
+        })?;
+        let summary: RenderedSummary =
+            serde_json::from_slice(&bytes).map_err(|source| SoftA64SuitesError::Json {
+                path: summary_path.clone(),
+                source,
+            })?;
+        Some(summary)
+    } else {
+        None
+    };
+
+    let dir_identity = parse_artifact_dir_name(dir);
+    let summary_identity = match &parsed_summary {
+        Some(s) => {
+            let b = SuiteBackend::from_name(&s.backend).ok_or_else(|| {
+                SoftA64SuitesError::Invalid(format!(
+                    "unknown backend {:?} in {}",
+                    s.backend,
+                    summary_path.display()
+                ))
+            })?;
+            let suite = LanguageSuite::from_name(&s.suite).ok_or_else(|| {
+                SoftA64SuitesError::Invalid(format!(
+                    "unknown suite {:?} in {}",
+                    s.suite,
+                    summary_path.display()
+                ))
+            })?;
+            Some((b, suite))
+        }
+        None => None,
+    };
+
+    let (backend, suite) = match (summary_identity, dir_identity) {
+        (Some(s_id), Some(d_id)) if s_id != d_id => {
+            return Err(SoftA64SuitesError::Invalid(format!(
+                "artifact directory {} identity ({}, {}) disagrees with summary.json ({}, {})",
+                dir.display(),
+                d_id.0.as_str(),
+                d_id.1.ecosystem(),
+                s_id.0.as_str(),
+                s_id.1.ecosystem()
+            )));
+        }
+        (Some(id), _) | (None, Some(id)) => id,
+        (None, None) => {
+            return Err(SoftA64SuitesError::Invalid(format!(
+                "cannot identify backend/suite for {}: neither summary.json nor canonical language-suites-<backend>-<suite>-results directory name is present",
+                dir.display()
+            )));
+        }
+    };
+
+    if merged_path.is_file() {
+        let (head, carrick_sha, image_pin, total_manifest_rows) = match &parsed_summary {
+            Some(s) => (
+                s.head.as_str(),
+                s.carrick_sha256.as_str(),
+                s.image_pin.as_str(),
+                Some(s.total_manifest_rows),
+            ),
+            None => ("", "", "", None),
+        };
+        let rendered = render_from_jsonl_for_backend(
+            &merged_path,
+            backend,
+            suite,
+            head,
+            carrick_sha,
+            image_pin,
+            total_manifest_rows,
+        )?;
+        Ok((suite, backend, rendered.summary))
+    } else if let Some(summary) = parsed_summary {
+        if summary.completed_paired_rows > 0 && summary.median_completed_ratio.is_none() {
+            return Err(SoftA64SuitesError::Invalid(format!(
+                "{} has {} completed paired row(s) but no median_completed_ratio and merged.jsonl is missing",
+                summary_path.display(),
+                summary.completed_paired_rows
+            )));
+        }
+        Ok((suite, backend, summary))
+    } else {
+        Err(SoftA64SuitesError::Invalid(format!(
+            "artifact directory {} contains neither merged.jsonl nor summary.json",
+            dir.display()
+        )))
+    }
+}
+
+/// Convert Unix epoch seconds to UTC `YYYY-MM-DD` (Howard Hinnant's civil-from-days).
+fn format_utc_date(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn utc_today() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format_utc_date(secs)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn summarize_results(
+    results_dirs: &[PathBuf],
+    all_populations: bool,
+    head_override: Option<&str>,
+    date_override: Option<&str>,
+    run_url: Option<&str>,
+    title: &str,
+    marker: &str,
+) -> Result<RenderedPopulationSummary, SoftA64SuitesError> {
+    let artifact_dirs = discover_artifact_dirs(results_dirs)?;
+    let mut loaded: BTreeMap<(LanguageSuite, SuiteBackend), RenderedSummary> = BTreeMap::new();
+    for dir in artifact_dirs {
+        let (suite, backend, summary) = load_artifact_summary(&dir)?;
+        if loaded.insert((suite, backend), summary).is_some() {
+            return Err(SoftA64SuitesError::Invalid(format!(
+                "duplicate language-suite artifact for ({}, {})",
+                backend.as_str(),
+                suite.ecosystem()
+            )));
+        }
+    }
+
+    let inferred_heads: BTreeSet<&str> = loaded
+        .values()
+        .map(|s| s.head.as_str())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let effective_head: Option<String> = match head_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => Some(h.to_string()),
+        None if inferred_heads.len() == 1 => inferred_heads.into_iter().next().map(str::to_string),
+        None => None,
+    };
+    let date = match date_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => d.to_string(),
+        None => utc_today(),
+    };
+
+    let ordered_keys: Vec<(LanguageSuite, SuiteBackend)> = if all_populations {
+        let mut keys = Vec::with_capacity(LanguageSuite::ALL.len() * SuiteBackend::ALL.len());
+        for s in LanguageSuite::ALL {
+            for b in SuiteBackend::ALL {
+                keys.push((s, b));
+            }
+        }
+        keys
+    } else {
+        loaded.keys().copied().collect()
+    };
+
+    let mut rows = Vec::with_capacity(ordered_keys.len());
+    let mut table_lines = String::new();
+    let mut caveat_notes: Vec<String> = Vec::new();
+    let mut missing_count = 0usize;
+
+    for (suite, backend) in ordered_keys {
+        let pop_label = format!("{}, {}", suite.display_name(), backend.population_label());
+        if let Some(s) = loaded.get(&(suite, backend)) {
+            let rows_cell = if s.rows_with_verdict == s.total_manifest_rows {
+                s.total_manifest_rows.to_string()
+            } else {
+                format!("{}/{}", s.rows_with_verdict, s.total_manifest_rows)
+            };
+            let median_cell = format_median_cell(s.completed_paired_rows, s.median_completed_ratio);
+            let worst_cell = format_worst_cell(s.completed_paired_rows, s.worst_completed_ratio);
+            if worst_cell.is_empty() {
+                let _ = writeln!(
+                    table_lines,
+                    "| {pop_label} | {rows_cell} | {} | {} | {} | {median_cell} | | {} |",
+                    s.pass, s.fail_abort, s.timeout, s.rows_at_or_under_2x
+                );
+            } else {
+                let _ = writeln!(
+                    table_lines,
+                    "| {pop_label} | {rows_cell} | {} | {} | {} | {median_cell} | {worst_cell} | {} |",
+                    s.pass, s.fail_abort, s.timeout, s.rows_at_or_under_2x
+                );
+            }
+            if s.capped > 0 || s.not_run > 0 || s.shard_crash > 0 {
+                caveat_notes.push(format!(
+                    "{pop_label}: capped={}, not_run={}, shard_crash={}",
+                    s.capped, s.not_run, s.shard_crash
+                ));
+            }
+            rows.push(PopulationSummaryRow {
+                backend: backend.as_str().to_string(),
+                suite: suite.ecosystem().to_string(),
+                population: pop_label,
+                present: true,
+                total_manifest_rows: Some(s.total_manifest_rows),
+                rows_with_verdict: Some(s.rows_with_verdict),
+                pass: Some(s.pass),
+                fail: Some(s.fail_abort),
+                timeout: Some(s.timeout),
+                skip: Some(s.skip),
+                capped: Some(s.capped),
+                not_run: Some(s.not_run),
+                shard_crash: Some(s.shard_crash),
+                completed_paired_rows: Some(s.completed_paired_rows),
+                median_completed_ratio: s.median_completed_ratio,
+                worst_completed_ratio: s.worst_completed_ratio,
+                rows_at_or_under_2x: Some(s.rows_at_or_under_2x),
+                head: (!s.head.is_empty()).then(|| s.head.clone()),
+            });
+        } else {
+            missing_count += 1;
+            let _ = writeln!(
+                table_lines,
+                "| {pop_label} | missing (run failed or not uploaded) | | | | | | |"
+            );
+            rows.push(PopulationSummaryRow {
+                backend: backend.as_str().to_string(),
+                suite: suite.ecosystem().to_string(),
+                population: pop_label,
+                present: false,
+                total_manifest_rows: None,
+                rows_with_verdict: None,
+                pass: None,
+                fail: None,
+                timeout: None,
+                skip: None,
+                capped: None,
+                not_run: None,
+                shard_crash: None,
+                completed_paired_rows: None,
+                median_completed_ratio: None,
+                worst_completed_ratio: None,
+                rows_at_or_under_2x: None,
+                head: None,
+            });
+        }
+    }
+
+    let mut markdown = String::new();
+    if let Some(ref head) = effective_head {
+        let short_head: String = head.chars().take(10).collect();
+        let _ = writeln!(markdown, "**{title} `{short_head}` ({date})**\n");
+    } else {
+        let _ = writeln!(markdown, "**{title} ({date})**\n");
+    }
+    let _ = writeln!(
+        markdown,
+        "| Population | Rows | Pass | Fail | Timeout | Median guest/Docker | Worst | Rows at or under 2x |"
+    );
+    let _ = writeln!(markdown, "|---|---:|---:|---:|---:|---:|---:|---:|");
+    markdown.push_str(&table_lines);
+
+    let mut footer = Vec::new();
+    if let Some(url) = run_url.map(str::trim).filter(|s| !s.is_empty()) {
+        footer.push(format!("- **Run**: {url}"));
+    }
+    if let Some(ref head) = effective_head {
+        footer.push(format!("- **HEAD**: `{head}`"));
+    }
+    if !caveat_notes.is_empty() {
+        footer.push(format!(
+            "- **Incomplete/capped populations**: {}",
+            caveat_notes.join("; ")
+        ));
+    }
+    if missing_count > 0 {
+        footer.push(format!(
+            "- **Missing populations**: {missing_count} expected population(s) produced no results artifact"
+        ));
+    }
+    if !footer.is_empty() {
+        let _ = writeln!(markdown);
+        for line in footer {
+            let _ = writeln!(markdown, "{line}");
+        }
+    }
+    if !marker.trim().is_empty() {
+        let _ = writeln!(markdown, "\n{marker}");
+    }
+
+    let report = PopulationSummaryReport {
+        title: title.to_string(),
+        date,
+        head: effective_head,
+        run_url: run_url.map(str::to_string),
+        marker: marker.to_string(),
+        rows,
+    };
+
+    Ok(RenderedPopulationSummary { markdown, report })
+}
+
+fn run_summarize(
+    args: SummarizeArgs,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), SoftA64SuitesError> {
+    let rendered = summarize_results(
+        &args.results_dirs,
+        args.all_populations,
+        args.head.as_deref(),
+        args.date.as_deref(),
+        args.run_url.as_deref(),
+        &args.title,
+        &args.marker,
+    )?;
+    if let Some(out_md) = args.out_md {
+        if let Some(parent) = out_md.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|source| SoftA64SuitesError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        std::fs::write(&out_md, &rendered.markdown).map_err(|source| SoftA64SuitesError::Io {
+            path: out_md,
+            source,
+        })?;
+    }
+    if let Some(out_json) = args.out_json {
+        if let Some(parent) = out_json.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|source| SoftA64SuitesError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let encoded = serde_json::to_vec_pretty(&rendered.report).map_err(|source| {
+            SoftA64SuitesError::Json {
+                path: out_json.clone(),
+                source,
+            }
+        })?;
+        std::fs::write(&out_json, encoded).map_err(|source| SoftA64SuitesError::Io {
+            path: out_json,
+            source,
+        })?;
+    }
+    writer
+        .write_all(rendered.markdown.as_bytes())
+        .map_err(|source| SoftA64SuitesError::Io {
+            path: PathBuf::from("<stdout>"),
+            source,
+        })?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct IssueComment {
+    pub id: u64,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentUpsertTarget {
+    Create,
+    Update { comment_id: u64 },
+}
+
+pub fn validate_publish_request(
+    repo: &str,
+    issue: u64,
+    marker: &str,
+    body: &str,
+) -> Result<(), SoftA64SuitesError> {
+    let mut parts = repo.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let name = parts.next().unwrap_or_default();
+    if owner.is_empty()
+        || name.is_empty()
+        || parts.next().is_some()
+        || repo.chars().any(char::is_whitespace)
+    {
+        return Err(SoftA64SuitesError::Invalid(format!(
+            "--repo must be in owner/repo format, got {repo:?}"
+        )));
+    }
+    if issue == 0 {
+        return Err(SoftA64SuitesError::Invalid(
+            "--issue must be a positive GitHub issue number".into(),
+        ));
+    }
+    if marker.trim().is_empty() {
+        return Err(SoftA64SuitesError::Invalid(
+            "--marker must not be empty".into(),
+        ));
+    }
+    if !body.contains(marker) {
+        return Err(SoftA64SuitesError::Invalid(format!(
+            "comment body does not contain marker {marker:?}; refusing to post an un-updatable comment"
+        )));
+    }
+    Ok(())
+}
+
+pub fn parse_paginated_comments(raw: &str) -> Result<Vec<IssueComment>, SoftA64SuitesError> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let pages: Vec<Vec<IssueComment>> =
+        serde_json::from_str(raw).map_err(|source| SoftA64SuitesError::Json {
+            path: PathBuf::from("<gh-api-comments>"),
+            source,
+        })?;
+    Ok(pages.into_iter().flatten().collect())
+}
+
+pub fn select_marker_comment(
+    comments: &[IssueComment],
+    marker: &str,
+) -> Result<CommentUpsertTarget, SoftA64SuitesError> {
+    if marker.trim().is_empty() {
+        return Err(SoftA64SuitesError::Invalid(
+            "marker must not be empty".into(),
+        ));
+    }
+    let matches: Vec<u64> = comments
+        .iter()
+        .filter(|c| c.body.as_deref().is_some_and(|b| b.contains(marker)))
+        .map(|c| c.id)
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(CommentUpsertTarget::Create),
+        [id] => Ok(CommentUpsertTarget::Update { comment_id: *id }),
+        many => {
+            let ids: Vec<String> = many.iter().map(u64::to_string).collect();
+            Err(SoftA64SuitesError::Invalid(format!(
+                "found {} comments containing marker {marker:?} (ids: {}); refusing ambiguous edit",
+                many.len(),
+                ids.join(", ")
+            )))
+        }
+    }
+}
+
+fn gh_api_json_stdin(
+    method: &str,
+    endpoint: &str,
+    payload: &serde_json::Value,
+) -> Result<String, SoftA64SuitesError> {
+    let encoded = serde_json::to_vec(payload).map_err(|source| SoftA64SuitesError::Json {
+        path: PathBuf::from("<gh-api-payload>"),
+        source,
+    })?;
+    let mut child = Command::new("gh")
+        .args(["api", "--method", method, endpoint, "--input", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| {
+            SoftA64SuitesError::Command(command::CommandError::Spawn {
+                program: "gh".into(),
+                source,
+            })
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&encoded)
+            .map_err(|source| SoftA64SuitesError::Io {
+                path: PathBuf::from("<gh-stdin>"),
+                source,
+            })?;
+    }
+    let output = child.wait_with_output().map_err(|source| {
+        SoftA64SuitesError::Command(command::CommandError::Spawn {
+            program: "gh".into(),
+            source,
+        })
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        return Err(SoftA64SuitesError::Command(
+            command::CommandError::NonZeroExit {
+                program: "gh".into(),
+                status: output.status,
+                stdout,
+                stderr,
+            },
+        ));
+    }
+    Ok(stdout)
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublishCommentResult {
+    pub action: String,
+    pub repo: String,
+    pub issue: u64,
+    pub comment_id: Option<u64>,
+    pub dry_run: bool,
+}
+
+fn run_publish_comment(
+    args: PublishCommentArgs,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), SoftA64SuitesError> {
+    let body =
+        std::fs::read_to_string(&args.body_file).map_err(|source| SoftA64SuitesError::Io {
+            path: args.body_file.clone(),
+            source,
+        })?;
+    validate_publish_request(&args.repo, args.issue, &args.marker, &body)?;
+
+    let list_endpoint = format!(
+        "repos/{}/issues/{}/comments?per_page=100",
+        args.repo, args.issue
+    );
+    let listed =
+        command::run_checked("gh", ["api", "--paginate", "--slurp", &list_endpoint], None)?;
+    let comments = parse_paginated_comments(&listed.stdout)?;
+    let target = select_marker_comment(&comments, &args.marker)?;
+
+    let result = if args.dry_run {
+        match target {
+            CommentUpsertTarget::Create => PublishCommentResult {
+                action: "create".into(),
+                repo: args.repo,
+                issue: args.issue,
+                comment_id: None,
+                dry_run: true,
+            },
+            CommentUpsertTarget::Update { comment_id } => PublishCommentResult {
+                action: "update".into(),
+                repo: args.repo,
+                issue: args.issue,
+                comment_id: Some(comment_id),
+                dry_run: true,
+            },
+        }
+    } else {
+        let payload = serde_json::json!({ "body": body });
+        match target {
+            CommentUpsertTarget::Create => {
+                let endpoint = format!("repos/{}/issues/{}/comments", args.repo, args.issue);
+                let resp = gh_api_json_stdin("POST", &endpoint, &payload)?;
+                let created_id = serde_json::from_str::<serde_json::Value>(&resp)
+                    .ok()
+                    .and_then(|v| v["id"].as_u64());
+                PublishCommentResult {
+                    action: "create".into(),
+                    repo: args.repo,
+                    issue: args.issue,
+                    comment_id: created_id,
+                    dry_run: false,
+                }
+            }
+            CommentUpsertTarget::Update { comment_id } => {
+                let endpoint = format!("repos/{}/issues/comments/{comment_id}", args.repo);
+                let _ = gh_api_json_stdin("PATCH", &endpoint, &payload)?;
+                PublishCommentResult {
+                    action: "update".into(),
+                    repo: args.repo,
+                    issue: args.issue,
+                    comment_id: Some(comment_id),
+                    dry_run: false,
+                }
+            }
+        }
+    };
+
+    let json =
+        serde_json::to_string_pretty(&result).map_err(|source| SoftA64SuitesError::Json {
+            path: PathBuf::from("<stdout>"),
+            source,
+        })?;
+    writeln!(writer, "{json}").map_err(|source| SoftA64SuitesError::Io {
+        path: PathBuf::from("<stdout>"),
+        source,
+    })?;
     Ok(())
 }
 
@@ -1955,5 +3081,79 @@ mod tests {
                 RowOutcome::Divergent
             );
         }
+    }
+
+    #[test]
+    fn ratio_stats_and_formatting_match_3991_baseline_conventions() {
+        let empty = compute_ratio_stats(&[]);
+        assert_eq!(empty.median, None);
+        assert_eq!(empty.worst, None);
+        assert_eq!(empty.at_or_under_2x, 0);
+        assert_eq!(format_median_cell(0, empty.median), "—");
+        assert_eq!(format_worst_cell(0, empty.worst), "");
+
+        let single_low = compute_ratio_stats(&[62.57]);
+        assert_eq!(format_median_cell(1, single_low.median), "62.6x (1 row)");
+        assert_eq!(format_worst_cell(1, single_low.worst), "");
+
+        let single_high = compute_ratio_stats(&[117.12]);
+        assert_eq!(format_median_cell(1, single_high.median), "117x (1 row)");
+        assert_eq!(format_worst_cell(1, single_high.worst), "");
+
+        let odd = compute_ratio_stats(&[2.0, 6.35, 16.05]);
+        assert_eq!(odd.at_or_under_2x, 1);
+        assert_eq!(format_median_cell(3, odd.median), "6.3x");
+        assert_eq!(format_worst_cell(3, odd.worst), "16x");
+
+        let even = compute_ratio_stats(&[10.0, 50.08, 50.14, 438.31]);
+        assert_eq!(even.at_or_under_2x, 0);
+        assert_eq!(format_median_cell(4, even.median), "50.1x");
+        assert_eq!(format_worst_cell(4, even.worst), "438x");
+
+        // Sub-10x worst retains one decimal place.
+        assert_eq!(format_worst_cell(2, Some(3.45)), "3.5x");
+    }
+
+    #[test]
+    fn utc_date_conversion_handles_epoch_leap_day_and_2026_12_12() {
+        assert_eq!(format_utc_date(0), "1970-01-01");
+        // 2024-02-29 12:00:00 UTC = 1709208000
+        assert_eq!(format_utc_date(1_709_208_000), "2024-02-29");
+        // 2026-12-12 22:26:25 UTC = 1797114385
+        assert_eq!(format_utc_date(1_797_114_385), "2026-12-12");
+    }
+
+    #[test]
+    fn select_marker_comment_distinguishes_absent_single_and_duplicate() {
+        let comments = vec![
+            IssueComment {
+                id: 10,
+                body: Some("ordinary discussion".into()),
+            },
+            IssueComment { id: 20, body: None },
+        ];
+        assert_eq!(
+            select_marker_comment(&comments, NIGHTLY_SUMMARY_MARKER).expect("create"),
+            CommentUpsertTarget::Create
+        );
+
+        let mut with_one = comments.clone();
+        with_one.push(IssueComment {
+            id: 30,
+            body: Some(format!("table\n{NIGHTLY_SUMMARY_MARKER}\n")),
+        });
+        assert_eq!(
+            select_marker_comment(&with_one, NIGHTLY_SUMMARY_MARKER).expect("update"),
+            CommentUpsertTarget::Update { comment_id: 30 }
+        );
+
+        let mut with_two = with_one;
+        with_two.push(IssueComment {
+            id: 40,
+            body: Some(format!("duplicate\n{NIGHTLY_SUMMARY_MARKER}")),
+        });
+        let err = select_marker_comment(&with_two, NIGHTLY_SUMMARY_MARKER)
+            .expect_err("duplicate marker must be refused");
+        assert!(err.to_string().contains("30, 40"), "{err}");
     }
 }

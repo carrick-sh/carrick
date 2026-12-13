@@ -1,0 +1,30 @@
+{
+  "backend": "soft-x86",
+  "suite": "go",
+  "head": "f3870e0c2e13d021c2f830f418e363c307b76c4d",
+  "carrick_sha256": "deadbeef02",
+  "image_pin": "localhost:5005/carrick-go-conformance@sha256:0001",
+  "total_manifest_rows": 6,
+  "rows_with_verdict": 6,
+  "pass": 4,
+  "fail_abort": 1,
+  "timeout": 1,
+  "hung": 1,
+  "incomplete": 4,
+  "divergent": 1,
+  "capped": 0,
+  "not_run": 0,
+  "shard_crash": 0,
+  "skip": 0,
+  "completed_paired_rows": 4,
+  "completed_guest_ms": 54853,
+  "completed_docker_ms": 400,
+  "completed_aggregate_ratio": 137.1325,
+  "pathological_rows": [],
+  "timed_out_rows": [
+    "go-f"
+  ],
+  "capped_rows": [],
+  "not_run_rows": [],
+  "shard_crash_rows": []
+}
