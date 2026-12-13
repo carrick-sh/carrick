@@ -1067,3 +1067,125 @@ fn language_suites_render_table_cli_exits_nonzero_on_hung_row_after_writing_tabl
         "missing summary line: {clean_md}"
     );
 }
+
+#[test]
+fn witness_hunks_cli_ignores_inherited_git_env_and_preserves_caller_checkout_and_index() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@e"]);
+    git(&["config", "user.name", "t@e"]);
+
+    std::fs::create_dir_all(root.join("crates/mini/src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/mini\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/mini/Cargo.toml"),
+        "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let base_lib = concat!(
+        "pub fn w() -> u32 { 0 }\n",
+        "#[cfg(test)]\nmod t {\n",
+        "    #[test]\n    fn check_w() { assert_eq!(super::w(), 0); }\n",
+        "}\n",
+    );
+    let head_lib = concat!(
+        "pub fn w() -> u32 { 42 }\n",
+        "#[cfg(test)]\nmod t {\n",
+        "    #[test]\n    fn check_w() { assert_eq!(super::w(), 42); }\n",
+        "}\n",
+    );
+    std::fs::write(root.join("crates/mini/src/lib.rs"), base_lib).unwrap();
+    let gen_st = std::process::Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(root)
+        .status()
+        .expect("cargo generate-lockfile");
+    assert!(gen_st.success());
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    let base = git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    std::fs::write(root.join("crates/mini/src/lib.rs"), head_lib).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "head"]);
+    let head = git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Dirty the caller's working tree on the exact changed file AND stage a
+    // separate file in the caller's git index.
+    let dirty_lib = format!("{head_lib}// UNCOMMITTED CALLER MARKER\n");
+    std::fs::write(root.join("crates/mini/src/lib.rs"), &dirty_lib).unwrap();
+    std::fs::write(
+        root.join("STAGED_MARKER.txt"),
+        "staged-bytes-must-survive\n",
+    )
+    .unwrap();
+    git(&["add", "STAGED_MARKER.txt"]);
+    let index_before = std::fs::read(root.join(".git/index")).unwrap();
+    let cached_before = git(&["diff", "--cached"]);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
+        .current_dir(root)
+        .env("GIT_DIR", root.join(".git"))
+        .env("GIT_WORK_TREE", root)
+        .env("GIT_INDEX_FILE", root.join(".git/index"))
+        .env("GIT_COMMON_DIR", root.join(".git"))
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            format!("'core.worktree={}'", root.display()),
+        )
+        .args([
+            "witness-hunks",
+            "--base",
+            &base,
+            "--head",
+            &head,
+            "--tests",
+            "check_w",
+            "--target-dir",
+        ])
+        .arg(dir.path().join("target"))
+        .output()
+        .expect("spawn carrick-xtask witness-hunks");
+    assert!(
+        out.status.success(),
+        "witness-hunks failed under inherited GIT_* env:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("crates/mini/src/lib.rs")).unwrap(),
+        dirty_lib,
+        "caller working tree bytes were modified!"
+    );
+    assert_eq!(
+        std::fs::read(root.join(".git/index")).unwrap(),
+        index_before,
+        "caller git index bytes were modified!"
+    );
+    assert_eq!(
+        git(&["diff", "--cached"]),
+        cached_before,
+        "caller staged diff changed!"
+    );
+}
