@@ -10,7 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use carrick_softcpu_x86::{
-    ApicCluster, DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
+    reg, ApicCluster, DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
+    LinearPlacement, LocalApic, ManualTscClock, MmioHoles, OwnerGeneration, RootGpa,
+    SoftCpuContext, SoftMachine, SoftMachineExit, SoftMmuMemory, SoftSegment, X86Exception,
     LAPIC_DEFAULT_PHYS_BASE, LAPIC_DFR_OFFSET, LAPIC_ESR_ILLEGAL_REG_ADDRESS, LAPIC_ESR_OFFSET,
     LAPIC_ESR_RECEIVE_ILLEGAL_VECTOR, LAPIC_ESR_SEND_ILLEGAL_VECTOR, LAPIC_ICR_DELIVERY_FIXED,
     LAPIC_ICR_DEST_MODE_LOGICAL, LAPIC_ICR_HIGH_OFFSET, LAPIC_ICR_LEVEL_ASSERT,
@@ -20,10 +22,8 @@ use carrick_softcpu_x86::{
     LAPIC_LVT_TIMER_MODE_PERIODIC, LAPIC_LVT_TIMER_MODE_TSC_DEADLINE, LAPIC_LVT_TIMER_OFFSET,
     LAPIC_MMIO_SIZE, LAPIC_SVR_ENABLE, LAPIC_SVR_OFFSET, LAPIC_TIMER_CCR_OFFSET,
     LAPIC_TIMER_DCR_OFFSET, LAPIC_TIMER_ICR_OFFSET, LAPIC_TPR_OFFSET, LAPIC_VERSION_DEFAULT,
-    LinearPlacement, LocalApic, MSR_IA32_APIC_BASE, MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE,
-    ManualTscClock, MmioHoles, OwnerGeneration, PF_ERR_INSTR, PF_ERR_WRITE, RootGpa,
-    SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SoftCpuContext, SoftMachine, SoftMachineExit,
-    SoftMmuMemory, SoftSegment, X86Exception, reg,
+    MSR_IA32_APIC_BASE, MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE, PF_ERR_INSTR, PF_ERR_WRITE,
+    SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE,
 };
 
 const GEN: OwnerGeneration = OwnerGeneration::FIRST;
@@ -2333,8 +2333,8 @@ fn quantum_writes_budget() -> u64 {
 /// Evaluate one block-clock observation against the registry's budgets.
 fn evaluate_block_clock(scale: u64, held_blocks: u64, quantum_writes: u64) {
     use carrick_conformance_contract::{
-        Completeness, ContractId, ContractObservation, ExecutionLayer, SemanticAssertion,
-        WorkMetric, WorkSnapshot, evaluate,
+        evaluate, Completeness, ContractId, ContractObservation, ExecutionLayer, SemanticAssertion,
+        WorkMetric, WorkSnapshot,
     };
     let mut work = WorkSnapshot::new();
     work.insert(WorkMetric::SoftcpuBlockClockHeldBlocks, held_blocks)
@@ -4557,4 +4557,1738 @@ fn chain_work_counters_attribute_links_written_drops_by_cause_and_stepping() {
             .link_drops_for(LinkDropCause::Off),
         1
     );
+}
+
+// ---- #3863 Slice 3: Context generation, mode-keyed blocks, and stepping launches ----
+
+const USER_CODE_VA: u64 = 0x0000_0000_0001_0000;
+const USER_STACK_VA: u64 = 0x0000_0000_0002_0000;
+const USER_DATA_VA: u64 = 0x0000_0000_0003_0000;
+
+impl Perms {
+    const USER_RX: Self = Self {
+        writable: false,
+        executable: true,
+        user: true,
+    };
+    const USER_RW: Self = Self {
+        writable: true,
+        executable: false,
+        user: true,
+    };
+}
+
+/// Extend `setup_apic_machine` with CPL3 GDT descriptors (0x18 user data,
+/// 0x20 user code64), a 64-bit TSS with `RSP0 = STACK_VA + 0x800`, user
+/// code/stack/data pages, and `SYSCALL` MSRs (`STAR`, `LSTAR`, `FMASK`, `EFER.SCE`).
+fn setup_user_and_kernel_machine(
+    user_code: &[u8],
+    kernel_lstar_code: &[u8],
+    isr_code: &[u8],
+) -> (SoftMachine<ApicTestMemory>, FrameGpa, FrameGpa, FrameGpa) {
+    let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, kernel_lstar_code);
+    // GDT: 0x00 null, 0x08 DPL0 code64, 0x10 DPL0 data, 0x18 DPL3 data, 0x20 DPL3 code64.
+    let gdt = [
+        0u64,
+        0x00af_9b00_0000_ffff,
+        0x00cf_9300_0000_ffff,
+        0x00cf_f300_0000_ffff,
+        0x00af_fb00_0000_ffff,
+    ];
+    let gdt_bytes: Vec<u8> = gdt.iter().flat_map(|w| w.to_le_bytes()).collect();
+    machine.mem_mut().write_gpa(data_frame.raw(), &gdt_bytes);
+
+    // 64-bit TSS at DATA_VA + 0x900 with RSP0 = STACK_VA + 0x800 at offset 4.
+    let tss_offset = 0x900u64;
+    let rsp0 = STACK_VA + 0x800;
+    machine
+        .mem_mut()
+        .write_gpa(data_frame.raw() + tss_offset + 4, &rsp0.to_le_bytes());
+
+    let user_code_frame = machine.mem_mut().map_page(USER_CODE_VA, Perms::USER_RX);
+    machine
+        .mem_mut()
+        .write_gpa(user_code_frame.raw(), user_code);
+    let _user_stack = machine.mem_mut().map_page(USER_STACK_VA, Perms::USER_RW);
+    let user_data_frame = machine.mem_mut().map_page(USER_DATA_VA, Perms::USER_RW);
+    machine.mem_mut().write_gpa(isr_frame.raw(), isr_code);
+
+    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(&GuestCpuidView::default());
+    let ctx = machine.context_mut();
+    ctx.gdtr = DescriptorTablePtr::new((gdt_bytes.len() - 1) as u16, DATA_VA);
+    ctx.tr = SoftSegment {
+        selector: 0x28,
+        base: DATA_VA + tss_offset,
+        limit: 0x67,
+        ar: 0x008b,
+    };
+    let efer = ctx.msrs().efer() | carrick_softcpu_x86::EFER_SCE;
+    ctx.write_msr(carrick_softcpu_x86::MSR_IA32_EFER, efer, caps)
+        .unwrap();
+    // STAR[47:32] = 0x0008 (SYSCALL CS=0x08, SS=0x10),
+    // STAR[63:48] = 0x0013 (SYSRETQ SS=0x1b, CS=0x23).
+    let star = (0x0013u64 << 48) | (0x0008u64 << 32);
+    ctx.write_msr(carrick_softcpu_x86::MSR_IA32_STAR, star, caps)
+        .unwrap();
+    ctx.write_msr(carrick_softcpu_x86::MSR_IA32_LSTAR, CODE_VA, caps)
+        .unwrap();
+    ctx.write_msr(carrick_softcpu_x86::MSR_IA32_FMASK, 1 << 9, caps)
+        .unwrap();
+    ctx.cs = SoftSegment::user_code64(0x23);
+    ctx.ss = SoftSegment::user_data(0x1b);
+    ctx.set_cpl(3);
+    ctx.gpr[reg::RSP] = USER_STACK_VA + 0x800;
+    ctx.rip = USER_CODE_VA;
+    (machine, data_frame, isr_frame, user_data_frame)
+}
+
+/// Install a second 4-level page table root (`PML4_B`) in the same
+/// `ApicTestMemory` domain that shares `P` at `CODE_VA` (same physical frame!)
+/// and maps `S` (`CODE_VA + 0x1000`) to `alt_s_frame` instead of the primary
+/// root's `S` frame.
+fn install_alt_root_sharing_code_va(
+    mem: &mut ApicTestMemory,
+    shared_p_frame: FrameGpa,
+    alt_s_frame: FrameGpa,
+) -> FrameGpa {
+    let pml4_b = mem.alloc_frame();
+    let pdpt_b = mem.alloc_frame();
+    let pd_b = mem.alloc_frame();
+    let pt_b = mem.alloc_frame();
+    mem.extents
+        .set_root_generation(RootGpa::page_aligned(pml4_b).unwrap(), GEN);
+    let branch = PTE_P | PTE_W | PTE_U;
+    mem.write_u64(pml4_b.raw() + 256 * 8, pdpt_b.raw() | branch);
+    mem.write_u64(pdpt_b.raw(), pd_b.raw() | branch);
+    mem.write_u64(pd_b.raw(), pt_b.raw() | branch);
+
+    let p_idx = ((CODE_VA >> 12) & 0x1ff) * 8;
+    let s_idx = (((CODE_VA + 0x1000) >> 12) & 0x1ff) * 8;
+    let data_idx = ((DATA_VA >> 12) & 0x1ff) * 8;
+    let stack_idx = ((STACK_VA >> 12) & 0x1ff) * 8;
+    mem.write_u64(pt_b.raw() + p_idx, shared_p_frame.raw() | PTE_P);
+    mem.write_u64(pt_b.raw() + s_idx, alt_s_frame.raw() | PTE_P);
+    let data_pte = mem.read_u64(PT_HIGH_GPA + data_idx);
+    let stack_pte = mem.read_u64(PT_HIGH_GPA + stack_idx);
+    mem.write_u64(pt_b.raw() + data_idx, data_pte);
+    mem.write_u64(pt_b.raw() + stack_idx, stack_pte);
+    pml4_b
+}
+
+/// #3863 slice 3: replacing a parked `SoftCpuContext` with a fresh context of
+/// the same domain whose `code_epoch`, `tlb.flush_generation()`, and block
+/// limits are numerically equal to the old one still drops every link via
+/// context identity (`link_drops{identity} == 1`) and executes the new root's
+/// code at `S` even though `P` shares the same physical frame.
+#[test]
+fn context_replacement_with_equal_counters_drops_links_by_identity() {
+    use carrick_softcpu_x86::slow_path::LinkDropCause;
+
+    const S_VA: u64 = CODE_VA + 0x1000;
+    const OLD_VAL: u64 = 0x1111_2222_3333_4444;
+    const NEW_VAL: u64 = 0x9988_7766_5544_3322;
+
+    // P at CODE_VA: inc rcx; jmp S (S_VA = CODE_VA + 0x1000)
+    let mut p_code = vec![0x48, 0xff, 0xc1, 0xe9];
+    let rel = (S_VA - (CODE_VA + 8)) as u32;
+    p_code.extend_from_slice(&rel.to_le_bytes());
+
+    // S_old: mov rax, OLD_VAL; inc rdx; cmp rdx, r8; jne P; out 0x80, al
+    let make_s = |val: u64| {
+        let mut s = vec![0x48, 0xb8];
+        s.extend_from_slice(&val.to_le_bytes());
+        s.extend_from_slice(&[0x48, 0xff, 0xc2, 0x4c, 0x39, 0xc2, 0x0f, 0x85]);
+        let back = (CODE_VA.wrapping_sub(S_VA + s.len() as u64 + 4)) as u32;
+        s.extend_from_slice(&back.to_le_bytes());
+        s.extend_from_slice(&[0xe6, 0x80]);
+        s
+    };
+
+    for jit in [true, false] {
+        let (mut machine, _, _) = setup_apic_machine(0, &p_code);
+        machine.cpu_mut().set_jit_chaining(jit);
+        let p_frame = FrameGpa::new(Pml4Lookup::code_gpa(&machine));
+        let s_old_frame = machine.mem_mut().map_page(S_VA, Perms::KERNEL_RX);
+        machine
+            .mem_mut()
+            .write_gpa(s_old_frame.raw(), &make_s(OLD_VAL));
+        let s_new_frame = machine.mem_mut().alloc_frame();
+        machine
+            .mem_mut()
+            .write_gpa(s_new_frame.raw(), &make_s(NEW_VAL));
+        let pml4_b = install_alt_root_sharing_code_va(machine.mem_mut(), p_frame, s_new_frame);
+
+        // Warm P -> S_old under CR3 = PML4_GPA.
+        machine.context_mut().gpr[reg::R8] = 4;
+        let warm = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        assert!(matches!(
+            warm.exit,
+            Some(SoftMachineExit::IoOut { port: 0x80, .. })
+        ));
+        assert_eq!(machine.context().gpr[reg::RAX], OLD_VAL);
+        assert_eq!(machine.context().gpr[reg::RCX], 4);
+        assert_eq!(machine.cpu().chain_unlink_count(), 0);
+        if jit {
+            assert!(machine.cpu().chain_link_count() >= 2);
+        }
+
+        // Build a fresh context seated in the SAME domain (same code_epoch,
+        // same TLB flush_generation, same block limits), pointing at PML4_B.
+        let mut fresh = machine
+            .mem()
+            .with_extents(|extents| SoftCpuContext::new(extents))
+            .unwrap();
+        fresh.cr3 = pml4_b.raw();
+        fresh.gdtr = machine.context().gdtr;
+        fresh.idtr = machine.context().idtr;
+        fresh.gpr[reg::RSP] = STACK_VA + 0x800;
+        fresh.gpr[reg::R8] = 2;
+        enter_cpl0(&mut fresh, CODE_VA);
+
+        assert_eq!(
+            (
+                fresh.tlb_stats().full_flushes,
+                fresh.tlb_stats().va_evictions,
+            ),
+            (
+                machine.context().tlb_stats().full_flushes,
+                machine.context().tlb_stats().va_evictions,
+            ),
+            "fresh context must start with the exact same TLB flush counts"
+        );
+
+        // Park and swap in the fresh context.
+        std::mem::swap(machine.context_mut(), &mut fresh);
+        let after = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        assert!(matches!(
+            after.exit,
+            Some(SoftMachineExit::IoOut { port: 0x80, .. })
+        ));
+        assert_eq!(
+            machine.context().gpr[reg::RAX],
+            NEW_VAL,
+            "jit={jit}: replaced context must run S_new, not follow stale P -> S_old link"
+        );
+        assert_eq!(machine.context().gpr[reg::RCX], 2);
+        assert_eq!(after.blocks, 4);
+        if jit {
+            assert_eq!(
+                machine.cpu().chain_unlink_count(),
+                1,
+                "context replacement must drop links once"
+            );
+            assert_eq!(
+                machine
+                    .cpu()
+                    .chain_work()
+                    .link_drops_for(LinkDropCause::Identity),
+                1,
+                "drop must be attributed solely to context identity"
+            );
+        }
+    }
+}
+
+/// #3863 slice 3: an unchanged context keeps its links across park,
+/// `context_mut` register edits, and swapping out and back in unchanged.
+#[test]
+fn unchanged_context_keeps_links_across_park_context_mut_and_roundtrip_swap() {
+    let mut results = Vec::new();
+    for jit in [true, false] {
+        let mut machine = spinning_machine();
+        machine.cpu_mut().set_jit_chaining(jit);
+
+        let warm = machine
+            .running()
+            .run_chain(16, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!((warm.blocks, warm.exit), (16, None));
+        let links_after_warm = machine.cpu().links_written_count();
+        let chained_after_warm = machine.cpu().chained_block_count();
+        if jit {
+            assert_eq!(machine.cpu().chain_link_count(), 1);
+            assert_eq!(machine.cpu().chain_unlink_count(), 0);
+        }
+
+        // Parked: mutate RIP/RSP/GPRs through context_mut (as delivery does).
+        {
+            let ctx = machine.context_mut();
+            ctx.rip = CODE_VA + 0x1234;
+            ctx.gpr[reg::RSP] = STACK_VA + 0x700;
+            ctx.gpr[reg::R10] = 0xfeed_face_cafe_babe;
+            ctx.rip = CODE_VA;
+        }
+
+        // Swap the parked context out into a temporary and straight back in unchanged.
+        let mut tmp = machine
+            .mem()
+            .with_extents(|extents| SoftCpuContext::new(extents))
+            .unwrap();
+        std::mem::swap(machine.context_mut(), &mut tmp);
+        std::mem::swap(machine.context_mut(), &mut tmp);
+
+        let resumed = machine
+            .running()
+            .run_chain(32, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!((resumed.blocks, resumed.exit), (32, None));
+        assert_eq!(machine.context().gpr[reg::RCX], 48);
+        assert_eq!(machine.context().gpr[reg::R10], 0xfeed_face_cafe_babe);
+        assert_eq!(machine.context().gpr[reg::RSP], STACK_VA + 0x700);
+        assert_eq!(
+            machine.cpu().chain_unlink_count(),
+            0,
+            "jit={jit}: park, context_mut, and unchanged roundtrip swap must drop nothing"
+        );
+        if jit {
+            assert_eq!(
+                machine.cpu().links_written_count(),
+                links_after_warm,
+                "no relink after unchanged context roundtrip"
+            );
+            assert!(
+                machine.cpu().chained_block_count() > chained_after_warm + 20,
+                "warmed links must continue chaining immediately"
+            );
+        }
+        results.push((
+            machine.context().gpr[reg::RCX],
+            machine.context().gpr[reg::R10],
+            machine.context().rip,
+            resumed.blocks,
+        ));
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// #3863 slice 3: warmed direct links survive CPL3 <-> CPL0 `SYSCALL`/`SYSRET`,
+/// accepted APIC timer interrupts with `IRETQ`, and `#UD` exceptions resumed
+/// with `IRETQ` carrying `RF=1`, without dropping or relinking after warm-up.
+#[test]
+fn warmed_direct_links_survive_syscall_timer_and_rf_exception() {
+    // Sub-run A: SYSCALL/SYSRET loop at CPL3 around a 2-block direct chain.
+    // User code at USER_CODE_VA:
+    //   A (0x00): inc rcx; jmp B (+0)
+    //   B (0x05): inc rdx; syscall
+    //   C (0x0a): cmp rcx, r8; jne A; int 0x80 (handled by CPL0 out 0x80)
+    let mut syscall_user = vec![
+        0x48, 0xff, 0xc1, // inc rcx
+        0xeb, 0x00, // jmp +0 (B)
+        0x48, 0xff, 0xc2, // inc rdx
+        0x0f, 0x05, // syscall
+        0x4c, 0x39, 0xc1, // cmp rcx, r8
+        0x75, 0xf1, // jne A
+        0xcd, 0x80, // int 0x80 (exit marker)
+    ];
+    let _ = &mut syscall_user;
+    // LSTAR at CODE_VA: inc r12; sysretq
+    let lstar_code = [0x49, 0xff, 0xc4, 0x48, 0x0f, 0x07];
+    // int 0x80 ISR at ISR_VA: out 0x80, al
+    let exit_isr = [0xe6, 0x80];
+
+    let mut syscall_arch = Vec::new();
+    for jit in [true, false] {
+        let (mut machine, data_frame, _, _) =
+            setup_user_and_kernel_machine(&syscall_user, &lstar_code, &exit_isr);
+        machine.cpu_mut().set_jit_chaining(jit);
+        // DPL=3 gate for int 0x80.
+        machine.mem_mut().write_gpa(
+            data_frame.raw() + 0x100 + 0x80 * 16,
+            &idt_gate64(ISR_VA, 0x08, 3, 0, true, false),
+        );
+        machine.context_mut().gpr[reg::R8] = 20;
+
+        // Warm 3 iterations.
+        let mut total_blocks = 0u64;
+        while machine.context().gpr[reg::R12] < 3 {
+            let l = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(l.exit, None);
+            total_blocks += l.blocks;
+        }
+        let unlinks_after_warm = machine.cpu().chain_unlink_count();
+        let links_written_after_warm = machine.cpu().links_written_count();
+        let mut prev_chained = machine.cpu().chained_block_count();
+
+        // Run remaining 17 iterations; verify every iteration advances chained
+        // blocks and never drops or relinks.
+        for iter in 4..=20u64 {
+            while machine.context().gpr[reg::R12] < iter {
+                let l = machine
+                    .running()
+                    .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                    .unwrap();
+                assert_eq!(l.exit, None);
+                total_blocks += l.blocks;
+            }
+            if jit {
+                assert!(
+                    machine.cpu().chained_block_count() > prev_chained,
+                    "syscall iter {iter}: warmed direct chain did not advance"
+                );
+                prev_chained = machine.cpu().chained_block_count();
+                assert_eq!(
+                    machine.cpu().chain_unlink_count(),
+                    unlinks_after_warm,
+                    "syscall iter {iter}: link_drops moved"
+                );
+                assert_eq!(
+                    machine.cpu().links_written_count(),
+                    links_written_after_warm,
+                    "syscall iter {iter}: links_written moved"
+                );
+            }
+        }
+        let mut finish_exit = None;
+        for _ in 0..8 {
+            let finish = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            total_blocks += finish.blocks;
+            if let Some(exit) = finish.exit {
+                finish_exit = Some(exit);
+                break;
+            }
+        }
+        assert!(matches!(
+            finish_exit,
+            Some(SoftMachineExit::IoOut { port: 0x80, .. })
+        ));
+        syscall_arch.push((
+            machine.context().gpr[reg::RCX],
+            machine.context().gpr[reg::RDX],
+            machine.context().gpr[reg::R12],
+            total_blocks,
+        ));
+    }
+    assert_eq!(syscall_arch[0], syscall_arch[1]);
+
+    // Sub-run B: APIC timer interrupt + IRETQ interrupting a warmed CPL3 2-block loop.
+    let timer_user = [
+        0x48, 0xff, 0xc1, // A: inc rcx
+        0xeb, 0x00, //    jmp B
+        0x48, 0xff, 0xc2, // B: inc rdx
+        0xeb, 0xf6, //    jmp A
+    ];
+    // Timer ISR at ISR_VA: inc r12; mov dword [r15 + 0xb0], 0 (EOI); iretq
+    let timer_isr = [
+        0x49, 0xff, 0xc4, // inc r12
+        0x41, 0xc7, 0x87, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // mov dword [r15+0xb0], 0
+        0x48, 0xcf, // iretq
+    ];
+    for jit in [true, false] {
+        let (mut machine, data_frame, _, _) =
+            setup_user_and_kernel_machine(&timer_user, &lstar_code, &timer_isr);
+        machine.cpu_mut().set_jit_chaining(jit);
+        machine.set_block_tsc_clock(NonZeroU64::new(1).unwrap());
+        machine.mem_mut().write_gpa(
+            data_frame.raw() + 0x100 + u64::from(CHAIN_VECTOR) * 16,
+            &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+        );
+        let ctx = machine.context_mut();
+        ctx.rflags |= 1 << 9; // IF=1
+        ctx.gpr[reg::R15] = LAPIC_DEFAULT_PHYS_BASE;
+        ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &(LAPIC_SVR_ENABLE | 0xff).to_le_bytes());
+        ctx.lapic_mmio_write(
+            LAPIC_LVT_TIMER_OFFSET,
+            &(LAPIC_LVT_TIMER_MODE_PERIODIC | u32::from(CHAIN_VECTOR)).to_le_bytes(),
+        );
+        ctx.lapic_mmio_write(LAPIC_TIMER_DCR_OFFSET, &0xbu32.to_le_bytes());
+        ctx.lapic_mmio_write(LAPIC_TIMER_ICR_OFFSET, &128u32.to_le_bytes());
+
+        // Warm through first 2 timer interrupts.
+        while machine.context().gpr[reg::R12] < 2 {
+            let l = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(l.exit, None);
+        }
+        let unlinks_after_warm = machine.cpu().chain_unlink_count();
+        let links_written_after_warm = machine.cpu().links_written_count();
+        let mut prev_chained = machine.cpu().chained_block_count();
+        for target_irqs in 3..=10u64 {
+            while machine.context().gpr[reg::R12] < target_irqs {
+                let l = machine
+                    .running()
+                    .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                    .unwrap();
+                assert_eq!(l.exit, None);
+            }
+            if jit {
+                assert!(
+                    machine.cpu().chained_block_count() > prev_chained,
+                    "timer irq {target_irqs}: warmed chain did not advance"
+                );
+                prev_chained = machine.cpu().chained_block_count();
+                assert_eq!(
+                    machine.cpu().chain_unlink_count(),
+                    unlinks_after_warm,
+                    "timer irq {target_irqs}: link_drops moved"
+                );
+                assert_eq!(
+                    machine.cpu().links_written_count(),
+                    links_written_after_warm,
+                    "timer irq {target_irqs}: links_written moved"
+                );
+            }
+        }
+        assert_eq!(machine.context().gpr[reg::R12], 10);
+    }
+
+    // Sub-run C: #UD exception resumed with IRETQ carrying RF=1.
+    // User code at USER_CODE_VA:
+    //   A (0x00): inc rcx; jmp B (+0)
+    //   B (0x05): inc rdx; ud2
+    //   C (0x0a): inc r9; cmp rcx, r8; jne A; int 0x80
+    let ud_user = [
+        0x48, 0xff, 0xc1, // inc rcx
+        0xeb, 0x00, // jmp B
+        0x48, 0xff, 0xc2, // inc rdx
+        0x0f, 0x0b, // ud2
+        0x49, 0xff, 0xc1, // inc r9 (resumed with RF=1!)
+        0x4c, 0x39, 0xc1, // cmp rcx, r8
+        0x75, 0xee, // jne A
+        0xcd, 0x80, // int 0x80
+    ];
+    // #UD handler at ISR_VA:
+    //   mov r14, [rsp + 16]       ; read stacked RFLAGS
+    //   or r13, r14               ; record RF bit (1 << 16)
+    //   and r15, r14              ; assert EVERY frame had RF=1
+    //   inc r12
+    //   add qword [rsp], 2        ; advance RIP past ud2
+    //   iretq
+    let ud_isr = [
+        0x4c, 0x8b, 0x74, 0x24, 0x10, // mov r14, [rsp + 16]
+        0x4d, 0x09, 0xf5, // or r13, r14
+        0x4d, 0x21, 0xf7, // and r15, r14
+        0x49, 0xff, 0xc4, // inc r12
+        0x48, 0x83, 0x04, 0x24, 0x02, // add qword [rsp], 2
+        0x48, 0xcf, // iretq
+    ];
+    let mut ud_arch = Vec::new();
+    for jit in [true, false] {
+        let (mut machine, data_frame, _, _) =
+            setup_user_and_kernel_machine(&ud_user, &lstar_code, &ud_isr);
+        machine.cpu_mut().set_jit_chaining(jit);
+        let exit_page = machine
+            .mem_mut()
+            .map_page(ISR_VA + 0x1000, Perms::KERNEL_RX);
+        machine.mem_mut().write_gpa(exit_page.raw(), &[0xe6, 0x80]);
+        // Vector 6 (#UD) -> ISR_VA; vector 0x80 (DPL3) -> ISR_VA + 0x1000.
+        machine.mem_mut().write_gpa(
+            data_frame.raw() + 0x100 + 6 * 16,
+            &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+        );
+        machine.mem_mut().write_gpa(
+            data_frame.raw() + 0x100 + 0x80 * 16,
+            &idt_gate64(ISR_VA + 0x1000, 0x08, 3, 0, true, false),
+        );
+        let ctx = machine.context_mut();
+        ctx.gpr[reg::R8] = 10;
+        ctx.gpr[reg::R15] = 1 << 16;
+
+        let mut total_blocks = 0u64;
+        while machine.context().gpr[reg::R12] < 3 {
+            let l = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(l.exit, None);
+            total_blocks += l.blocks;
+        }
+        let unlinks_after_warm = machine.cpu().chain_unlink_count();
+        let links_written_after_warm = machine.cpu().links_written_count();
+        let mut prev_chained = machine.cpu().chained_block_count();
+
+        for iter in 4..=10u64 {
+            while machine.context().gpr[reg::R12] < iter {
+                let l = machine
+                    .running()
+                    .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                    .unwrap();
+                assert_eq!(l.exit, None);
+                total_blocks += l.blocks;
+            }
+            if jit {
+                assert!(
+                    machine.cpu().chained_block_count() > prev_chained,
+                    "#UD iter {iter}: warmed direct chain did not advance"
+                );
+                prev_chained = machine.cpu().chained_block_count();
+                assert_eq!(
+                    machine.cpu().chain_unlink_count(),
+                    unlinks_after_warm,
+                    "#UD iter {iter}: RF=1 IRETQ dropped links"
+                );
+                assert_eq!(
+                    machine.cpu().links_written_count(),
+                    links_written_after_warm,
+                    "#UD iter {iter}: RF=1 IRETQ caused relinks"
+                );
+            }
+        }
+        let mut finish_exit = None;
+        for _ in 0..8 {
+            let finish = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            total_blocks += finish.blocks;
+            if let Some(exit) = finish.exit {
+                finish_exit = Some(exit);
+                break;
+            }
+        }
+        assert!(matches!(
+            finish_exit,
+            Some(SoftMachineExit::IoOut { port: 0x80, .. })
+        ));
+        assert_eq!(
+            machine.context().gpr[reg::R13] & (1 << 16),
+            1 << 16,
+            "every #UD fault frame must carry RF=1"
+        );
+        assert_eq!(
+            machine.context().gpr[reg::R15] & (1 << 16),
+            1 << 16,
+            "every #UD fault frame must carry RF=1"
+        );
+        assert!(
+            machine.cpu().stepping_launch_count() >= 10,
+            "each RF=1 resume must take a stepping launch"
+        );
+        ud_arch.push((
+            machine.context().gpr[reg::RCX],
+            machine.context().gpr[reg::RDX],
+            machine.context().gpr[reg::R9],
+            machine.context().gpr[reg::R12],
+            total_blocks,
+        ));
+    }
+    assert_eq!(ud_arch[0], ud_arch[1]);
+}
+
+/// #3863 slice 3: a stepping launch (RF=1 via IRETQ mid-block, `STI; NOP`,
+/// `STI; HLT` woken by APIC timer, TF via `POPF`, armed DR7, `CR0.TS`) drops
+/// nothing, links nothing, follows nothing, retires exactly one instruction
+/// per stepped launch, and leaves warmed links intact afterward.
+#[test]
+fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
+    // 2-block loop with multiple body instructions in block A so mid-block
+    // stepping proves single-instruction retirement:
+    //   A (0x00): inc rcx (3B); inc rdx (3B); jmp B (2B) -> offset 8
+    //   B (0x08): inc r9  (3B); jmp A (2B)               -> offset 13
+    let loop_code = [
+        0x48, 0xff, 0xc1, // inc rcx
+        0x48, 0xff, 0xc2, // inc rdx
+        0xeb, 0x00, // jmp B
+        0x49, 0xff, 0xc1, // inc r9
+        0xeb, 0xf3, // jmp A
+    ];
+
+    // (a) RF=1 via IRETQ onto the middle of warmed block A (CODE_VA + 3 = `inc rdx`).
+    // Put a helper block at CODE_VA + 0x100: push ss(0x10); push rsp; push rflags|RF; push cs(0x08); push CODE_VA+3; iretq
+    let mut rf_arch = Vec::new();
+    for jit in [true, false] {
+        let (mut machine, _, _) = setup_apic_machine(0, &loop_code);
+        machine.cpu_mut().set_jit_chaining(jit);
+        // Build an IRETQ frame on the stack BEFORE warming (so write_gpa does
+        // not touch code_epoch after warm-up) that resumes at CODE_VA + 3
+        // (`inc rdx`, mid-block A) with RF=1.
+        let iret_page = machine
+            .mem_mut()
+            .map_page(CODE_VA + 0x1000, Perms::KERNEL_RX);
+        machine.mem_mut().write_gpa(iret_page.raw(), &[0x48, 0xcf]); // iretq
+        let frame_rsp = STACK_VA + 0x600;
+        let target_rip = CODE_VA + 3;
+        let frame_words = [target_rip, 0x08u64, 0x2 | (1 << 16), STACK_VA + 0x800, 0x10];
+        let frame_bytes: Vec<u8> = frame_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let stack_gpa = {
+            let pte = machine
+                .mem()
+                .read_u64(PT_HIGH_GPA + ((STACK_VA >> 12) & 0x1ff) * 8);
+            pte & 0x000f_ffff_ffff_f000
+        };
+        machine.mem_mut().write_gpa(stack_gpa + 0x600, &frame_bytes);
+
+        let warm = machine
+            .running()
+            .run_chain(10, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!(warm.blocks, 10);
+        let warmed_links = machine.cpu().chain_link_count();
+        let unlinks_before = machine.cpu().chain_unlink_count();
+        let written_before = machine.cpu().links_written_count();
+        if jit {
+            assert_eq!(warmed_links, 2);
+        }
+        let step_before = machine.cpu().stepping_launch_count();
+        let rdx_before = machine.context().gpr[reg::RDX];
+        let r9_before = machine.context().gpr[reg::R9];
+
+        machine.context_mut().gpr[reg::RSP] = frame_rsp;
+        machine.context_mut().rip = CODE_VA + 0x1000;
+        // 1 block: iretq loads RF=1 and sets RIP = CODE_VA + 3.
+        let iret_step = machine
+            .running()
+            .run_chain(1, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!(iret_step.blocks, 1);
+        assert_eq!(machine.context().rip, target_rip);
+        assert_ne!(machine.context().rflags & (1 << 16), 0);
+
+        // Next launch: RF=1 stepping launch must retire ONLY `inc rdx` (1 insn,
+        // NOT `inc rdx; jmp B`), leaving RIP at CODE_VA + 6 (`jmp B`). Pass
+        // full CHAIN_QUANTUM budget with `&|| true` so `step_block_in_run_polled`
+        // gets full fuel and we inspect exactly one dispatcher launch.
+        let rf_step = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+            .unwrap();
+        assert_eq!(rf_step.blocks, 1, "stepping launch must not chain");
+        assert_eq!(machine.context().rip, CODE_VA + 6, "only `inc rdx` retired");
+        assert_eq!(machine.context().gpr[reg::RDX], rdx_before + 1);
+        assert_eq!(machine.context().gpr[reg::R9], r9_before);
+        assert_eq!(
+            machine.context().rflags & (1 << 16),
+            0,
+            "RF cleared after step"
+        );
+        assert_eq!(machine.cpu().stepping_launch_count(), step_before + 1);
+        assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
+        assert_eq!(machine.cpu().links_written_count(), written_before);
+        if jit {
+            assert_eq!(machine.cpu().chain_link_count(), warmed_links);
+        }
+
+        // Resume at CODE_VA: warmed links still work without relinking!
+        machine.context_mut().rip = CODE_VA;
+        let chained_before = machine.cpu().chained_block_count();
+        let resume = machine
+            .running()
+            .run_chain(20, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!(resume.blocks, 20);
+        assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
+        assert_eq!(machine.cpu().links_written_count(), written_before);
+        if jit {
+            assert!(machine.cpu().chained_block_count() > chained_before + 10);
+        }
+        rf_arch.push((
+            machine.context().gpr[reg::RCX],
+            machine.context().gpr[reg::RDX],
+            machine.context().gpr[reg::R9],
+            machine.context().rip,
+        ));
+    }
+    assert_eq!(rf_arch[0], rf_arch[1]);
+
+    // (b1) STI from IF=0 followed by NOP, with pending interrupt in IRR:
+    // interrupt must fire strictly AFTER NOP (shadow stepping launch), with
+    // zero link drops or relinks.
+    for is_hlt in [false, true] {
+        let mut sti_arch = Vec::new();
+        for jit in [true, false] {
+            let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &loop_code);
+            machine.cpu_mut().set_jit_chaining(jit);
+            // ISR: inc r12; mov dword [r15+0xb0], 0; out 0x81, al
+            let isr = [
+                0x49, 0xff, 0xc4, 0x41, 0xc7, 0x87, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0xe6, 0x81,
+            ];
+            machine.mem_mut().write_gpa(isr_frame.raw(), &isr);
+            machine.mem_mut().write_gpa(
+                data_frame.raw() + 0x100 + u64::from(CHAIN_VECTOR) * 16,
+                &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+            );
+            let sti_page = machine
+                .mem_mut()
+                .map_page(CODE_VA + 0x1000, Perms::KERNEL_RX);
+            // `sti; inc r11; nop; out 0x80, al` OR `sti; hlt; cli; out 0x80, al`
+            let seq: &[u8] = if is_hlt {
+                &[0xfb, 0xf4, 0xfa, 0xe6, 0x80]
+            } else {
+                &[0xfb, 0x49, 0xff, 0xc3, 0x90, 0xe6, 0x80]
+            };
+            machine.mem_mut().write_gpa(sti_page.raw(), seq);
+            machine.context_mut().gpr[reg::R15] = LAPIC_DEFAULT_PHYS_BASE;
+            machine
+                .context_mut()
+                .lapic_mmio_write(LAPIC_SVR_OFFSET, &(LAPIC_SVR_ENABLE | 0xff).to_le_bytes());
+
+            // Warm loop links.
+            let warm = machine
+                .running()
+                .run_chain(10, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(warm.blocks, 10);
+            let warmed_links = machine.cpu().chain_link_count();
+            let unlinks_before = machine.cpu().chain_unlink_count();
+            let written_before = machine.cpu().links_written_count();
+            let step_before = machine.cpu().stepping_launch_count();
+
+            // Inject interrupt while IF=0, then run STI sequence.
+            machine.context_mut().rflags &= !(1 << 9);
+            assert!(machine.apic_node().inject_interrupt(CHAIN_VECTOR));
+            machine.context_mut().rip = CODE_VA + 0x1000;
+
+            // Launch 1: STI enables IF and arms interrupt_shadow.
+            let l1 = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(l1.exit, None);
+            assert!(machine.context().interrupt_shadow);
+            assert_eq!(machine.context().gpr[reg::R12], 0);
+
+            // Launch 2: single-instruction stepping launch under interrupt_shadow.
+            // For `sti; inc r11; ...`, `inc r11` retires BEFORE interrupt delivery;
+            // for `sti; hlt; ...`, `hlt` wakes immediately on the pending interrupt
+            // and delivers ISR_VA.
+            let l2 = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(machine.cpu().stepping_launch_count(), step_before + 1);
+            if !is_hlt {
+                assert_eq!(l2.blocks, 1);
+                assert_eq!(machine.context().gpr[reg::R11], 1);
+                assert_eq!(machine.context().rip, CODE_VA + 0x1004);
+                assert_eq!(
+                    machine.context().gpr[reg::R12],
+                    0,
+                    "interrupt deferred past shadow insn"
+                );
+                // Launch 3 delivers the pending interrupt before `nop`!
+                let l3 = machine
+                    .running()
+                    .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                    .unwrap();
+                assert!(matches!(
+                    l3.exit,
+                    Some(SoftMachineExit::IoOut { port: 0x81, .. })
+                ));
+            } else {
+                // HLT accepted the pending interrupt and switched RIP to ISR_VA;
+                // next launch runs ISR_VA to `out 0x81`.
+                let l3 = machine
+                    .running()
+                    .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                    .unwrap();
+                assert!(matches!(
+                    l3.exit,
+                    Some(SoftMachineExit::IoOut { port: 0x81, .. })
+                ));
+            }
+            assert_eq!(machine.context().gpr[reg::R12], 1);
+            assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
+            assert_eq!(machine.cpu().links_written_count(), written_before);
+            if jit {
+                assert_eq!(machine.cpu().chain_link_count(), warmed_links);
+            }
+            // Return to loop: warmed links still hit with zero relink.
+            machine.context_mut().rflags &= !(1 << 9);
+            machine.context_mut().rip = CODE_VA;
+            let chained_before = machine.cpu().chained_block_count();
+            let resume = machine
+                .running()
+                .run_chain(20, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(resume.blocks, 20);
+            assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
+            assert_eq!(machine.cpu().links_written_count(), written_before);
+            if jit {
+                assert!(machine.cpu().chained_block_count() > chained_before + 10);
+            }
+            sti_arch.push((
+                machine.context().gpr[reg::RCX],
+                machine.context().gpr[reg::R11],
+                machine.context().gpr[reg::R12],
+            ));
+        }
+        assert_eq!(sti_arch[0], sti_arch[1]);
+    }
+
+    // (c) TF set by POPF for 3 instructions: #DB fires after each of 3 insns,
+    // handler clears TF on the 3rd #DB; warmed links survive intact.
+    let mut tf_arch = Vec::new();
+    for jit in [true, false] {
+        let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &loop_code);
+        machine.cpu_mut().set_jit_chaining(jit);
+        // #DB handler: inc r12; cmp r12, 3; jne keep; and qword [rsp+16], ~0x100; keep: iretq
+        let db_isr = [
+            0x49, 0xff, 0xc4, // inc r12
+            0x49, 0x83, 0xfc, 0x03, // cmp r12, 3
+            0x75, 0x09, // jne keep
+            0x48, 0x81, 0x64, 0x24, 0x10, 0xff, 0xfe, 0xff,
+            0xff, // and qword [rsp+16], ~0x100
+            0x48, 0xcf, // iretq
+        ];
+        machine.mem_mut().write_gpa(isr_frame.raw(), &db_isr);
+        machine.mem_mut().write_gpa(
+            data_frame.raw() + 0x100 + 1 * 16,
+            &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+        );
+        // Helper block at CODE_VA + 0x1000: push r11; popfq; jmp CODE_VA (note: POPF ends block, jmp runs with TF=1!)
+        let popf_page = machine
+            .mem_mut()
+            .map_page(CODE_VA + 0x1000, Perms::KERNEL_RX);
+        let mut popf_code = vec![0x41, 0x53, 0x9d, 0xe9]; // push r11; popfq; jmp CODE_VA
+        let rel = (CODE_VA.wrapping_sub(CODE_VA + 0x1000 + 8)) as u32;
+        popf_code.extend_from_slice(&rel.to_le_bytes());
+        machine.mem_mut().write_gpa(popf_page.raw(), &popf_code);
+
+        let warm = machine
+            .running()
+            .run_chain(10, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!(warm.blocks, 10);
+        let warmed_links = machine.cpu().chain_link_count();
+        let unlinks_before = machine.cpu().chain_unlink_count();
+        let written_before = machine.cpu().links_written_count();
+        let step_before = machine.cpu().stepping_launch_count();
+
+        machine.context_mut().gpr[reg::R11] = 0x2 | (1 << 8); // TF=1
+        machine.context_mut().rip = CODE_VA + 0x1000;
+        // Run until 3 #DB traps have fired and returned (r12 == 3 and TF cleared).
+        let mut guard = 0;
+        while machine.context().gpr[reg::R12] < 3 || (machine.context().rflags & (1 << 8)) != 0 {
+            let l = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(l.exit, None);
+            guard += 1;
+            assert!(guard < 32, "TF loop did not finish");
+        }
+        assert_eq!(machine.context().gpr[reg::R12], 3);
+        assert_eq!(
+            machine.cpu().stepping_launch_count(),
+            step_before + 3,
+            "exactly 3 TF stepping launches (jmp, inc rcx, inc rdx)"
+        );
+        assert_eq!(
+            machine.context().rip,
+            CODE_VA + 6,
+            "3rd #DB after `inc rdx`"
+        );
+        assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
+        assert_eq!(machine.cpu().links_written_count(), written_before);
+        if jit {
+            assert_eq!(machine.cpu().chain_link_count(), warmed_links);
+        }
+        // Resume loop without relinking.
+        machine.context_mut().rip = CODE_VA;
+        let chained_before = machine.cpu().chained_block_count();
+        let resume = machine
+            .running()
+            .run_chain(20, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!(resume.blocks, 20);
+        assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
+        assert_eq!(machine.cpu().links_written_count(), written_before);
+        if jit {
+            assert!(machine.cpu().chained_block_count() > chained_before + 10);
+        }
+        tf_arch.push((
+            machine.context().gpr[reg::RCX],
+            machine.context().gpr[reg::RDX],
+            machine.context().gpr[reg::R12],
+        ));
+    }
+    assert_eq!(tf_arch[0], tf_arch[1]);
+
+    // (d) DR7 armed on an unreached address, and (e) CR0.TS set.
+    for arm_ts in [false, true] {
+        let mut arch = Vec::new();
+        for jit in [true, false] {
+            let (mut machine, _, _) = setup_apic_machine(0, &loop_code);
+            machine.cpu_mut().set_jit_chaining(jit);
+            let warm = machine
+                .running()
+                .run_chain(10, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(warm.blocks, 10);
+            let warmed_links = machine.cpu().chain_link_count();
+            let unlinks_before = machine.cpu().chain_unlink_count();
+            let written_before = machine.cpu().links_written_count();
+            let step_before = machine.cpu().stepping_launch_count();
+
+            if arm_ts {
+                machine.context_mut().cr0 |= 1 << 3;
+            } else {
+                machine.context_mut().dr[0] = DATA_VA; // never reached
+                machine.context_mut().dr[7] = 0x1;
+            }
+            // Step 3 instructions one launch at a time with full CHAIN_QUANTUM
+            // fuel (`&|| true` stops run_chain after one dispatcher launch):
+            // each launch must retire 1 insn (`inc rcx`, `inc rdx`, `jmp B`)
+            // and never chain.
+            machine.context_mut().rip = CODE_VA;
+            let s1 = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                .unwrap();
+            assert_eq!((s1.blocks, machine.context().rip), (1, CODE_VA + 3));
+            let s2 = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                .unwrap();
+            assert_eq!((s2.blocks, machine.context().rip), (1, CODE_VA + 6));
+            let s3 = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                .unwrap();
+            assert_eq!((s3.blocks, machine.context().rip), (1, CODE_VA + 8));
+
+            assert_eq!(machine.cpu().stepping_launch_count(), step_before + 3);
+            assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
+            assert_eq!(machine.cpu().links_written_count(), written_before);
+            if jit {
+                assert_eq!(machine.cpu().chain_link_count(), warmed_links);
+            }
+
+            // Disarm and resume: hits resume without relinking.
+            if arm_ts {
+                machine.context_mut().cr0 &= !(1 << 3);
+            } else {
+                machine.context_mut().dr[7] = 0;
+            }
+            machine.context_mut().rip = CODE_VA;
+            let chained_before = machine.cpu().chained_block_count();
+            let resume = machine
+                .running()
+                .run_chain(20, &|| false, |_, _| {})
+                .unwrap();
+            assert_eq!(resume.blocks, 20);
+            assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
+            assert_eq!(machine.cpu().links_written_count(), written_before);
+            if jit {
+                assert!(machine.cpu().chained_block_count() > chained_before + 10);
+            }
+            arch.push((
+                machine.context().gpr[reg::RCX],
+                machine.context().gpr[reg::RDX],
+                machine.context().gpr[reg::R9],
+            ));
+        }
+        assert_eq!(arch[0], arch[1]);
+    }
+}
+
+/// #3863 slice 3: a generation move (code write at `S`) observed by a stepping
+/// launch (both RF=1 resume and the instruction after `STI`) still drops every
+/// link (`link_drops{code} == 1`), so running `P` executes the new code.
+#[test]
+fn generation_move_seen_by_stepping_launch_still_drops() {
+    use carrick_softcpu_x86::slow_path::LinkDropCause;
+
+    const S_VA: u64 = CODE_VA + 0x1000;
+    const OLD_VAL: u64 = 0x1234_5678_9abc_def0;
+    const NEW_VAL: u64 = 0xfeed_dead_beef_cafe;
+
+    let mut p_code = vec![0x48, 0xff, 0xc1, 0xe9]; // inc rcx; jmp S
+    p_code.extend_from_slice(&((S_VA - (CODE_VA + 8)) as u32).to_le_bytes());
+
+    let make_s = |val: u64| {
+        let mut s = vec![0x48, 0xb8];
+        s.extend_from_slice(&val.to_le_bytes());
+        s.extend_from_slice(&[0xe6, 0x80]); // out 0x80, al
+        s
+    };
+
+    for use_sti_shadow in [false, true] {
+        let (mut machine, _, _) = setup_apic_machine(0, &p_code);
+        let s_frame = machine.mem_mut().map_page(S_VA, Perms::KERNEL_RX);
+        machine.mem_mut().write_gpa(s_frame.raw(), &make_s(OLD_VAL));
+        let nop_page = machine
+            .mem_mut()
+            .map_page(CODE_VA + 0x2000, Perms::KERNEL_RX);
+        machine.mem_mut().write_gpa(nop_page.raw(), &[0x90, 0x90]); // nop; nop
+
+        // Warm P -> S_old.
+        let warm1 = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        assert!(matches!(
+            warm1.exit,
+            Some(SoftMachineExit::IoOut { port: 0x80, .. })
+        ));
+        assert_eq!(machine.context().gpr[reg::RAX], OLD_VAL);
+        assert_eq!(machine.cpu().chain_link_count(), 1);
+        assert_eq!(machine.cpu().chain_unlink_count(), 0);
+
+        // Overwrite S with S_new (bumps code_epoch).
+        machine.mem_mut().write_gpa(s_frame.raw(), &make_s(NEW_VAL));
+
+        // Arrange that the VERY NEXT dispatcher entry is a stepping launch.
+        machine.context_mut().rip = CODE_VA + 0x2000;
+        if use_sti_shadow {
+            machine.context_mut().interrupt_shadow = true;
+        } else {
+            machine.context_mut().rflags |= 1 << 16; // RF=1
+        }
+        let stepped = machine
+            .running()
+            .run_chain(1, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!(stepped.blocks, 1);
+        assert_eq!(
+            machine.cpu().chain_unlink_count(),
+            1,
+            "stepping launch must not suppress generation-move drop"
+        );
+        assert_eq!(
+            machine
+                .cpu()
+                .chain_work()
+                .link_drops_for(LinkDropCause::Code),
+            1
+        );
+        assert_eq!(machine.cpu().chain_link_count(), 0);
+
+        // Now run P: must reach S_new, not stale S_old.
+        machine.context_mut().rip = CODE_VA;
+        let after = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        assert!(matches!(
+            after.exit,
+            Some(SoftMachineExit::IoOut { port: 0x80, .. })
+        ));
+        assert_eq!(machine.context().gpr[reg::RAX], NEW_VAL);
+    }
+}
+
+/// #3863 slice 3: mode key isolates direct links across CPL0 and CPL3.
+/// With SMEP off, `P` is user-executable and `S` is supervisor-only; warming
+/// `P -> S` at CPL0 must not let CPL3 follow that link into `S` (it takes an
+/// exact fetch `#PF` at `S`, matching `set_jit_chaining(false)`), and the mode
+/// switch itself drops zero links.
+#[test]
+fn mode_key_isolates_direct_links_across_cpl0_and_cpl3() {
+    const S_VA: u64 = USER_CODE_VA + 0x1000;
+
+    // P at USER_CODE_VA: inc rcx; jmp S_VA
+    let mut p_code = vec![0x48, 0xff, 0xc1, 0xe9];
+    p_code.extend_from_slice(&((S_VA - (USER_CODE_VA + 8)) as u32).to_le_bytes());
+    // S at S_VA (supervisor-only!): mov rax, 0xdead_beef_cafe_babe; out 0x80, al
+    let mut s_code = vec![0x48, 0xb8];
+    s_code.extend_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+    s_code.extend_from_slice(&[0xe6, 0x80]);
+
+    // #PF handler at ISR_VA: read error code [rsp], saved rip [rsp+8], cr2 in r14, out 0x82, al
+    let pf_isr = [
+        0x4c, 0x8b, 0x24, 0x24, // mov r12, [rsp] (error code)
+        0x4c, 0x8b, 0x6c, 0x24, 0x08, // mov r13, [rsp + 8] (saved rip)
+        0x44, 0x0f, 0x20, 0xd6, // mov rsi, cr2 -> wait: CR2 via mov r14, cr2 = 44 0f 20 d6?
+        // Use: mov rax, cr2 (0f 20 d0) -> mov r14, rax (49 89 c6)
+        0xe6, 0x82,
+    ];
+    let _ = pf_isr;
+    let pf_isr = [
+        0x4c, 0x8b, 0x24, 0x24, // mov r12, [rsp] (error code)
+        0x4c, 0x8b, 0x6c, 0x24, 0x08, // mov r13, [rsp + 8] (saved rip)
+        0x0f, 0x20, 0xd0, // mov rax, cr2
+        0x49, 0x89, 0xc6, // mov r14, rax
+        0xe6, 0x82, // out 0x82, al
+    ];
+
+    let mut results = Vec::new();
+    for jit in [true, false] {
+        let (mut machine, data_frame, _, _) =
+            setup_user_and_kernel_machine(&p_code, &[0x90], &pf_isr);
+        machine.cpu_mut().set_jit_chaining(jit);
+        // S_VA mapped supervisor-only (Perms::KERNEL_RX).
+        let s_frame = machine.mem_mut().map_page(S_VA, Perms::KERNEL_RX);
+        machine.mem_mut().write_gpa(s_frame.raw(), &s_code);
+        // Vector 14 (#PF) -> ISR_VA.
+        machine.mem_mut().write_gpa(
+            data_frame.raw() + 0x100 + 14 * 16,
+            &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+        );
+
+        // Warm P -> S at CPL0 (SMEP is off).
+        {
+            let ctx = machine.context_mut();
+            ctx.cr4 &= !(1 << 20); // SMEP off
+            enter_cpl0(ctx, USER_CODE_VA);
+            ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+        }
+        let cpl0 = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        assert!(matches!(
+            cpl0.exit,
+            Some(SoftMachineExit::IoOut { port: 0x80, .. })
+        ));
+        assert_eq!(machine.context().gpr[reg::RAX], 0xdead_beef_cafe_babe);
+        if jit {
+            assert_eq!(machine.cpu().chain_link_count(), 1);
+        }
+
+        // Now switch to CPL3 at P without flushing TLB or dropping links.
+        {
+            let ctx = machine.context_mut();
+            ctx.cs = SoftSegment::user_code64(0x23);
+            ctx.ss = SoftSegment::user_data(0x1b);
+            ctx.set_cpl(3);
+            ctx.gpr[reg::RSP] = USER_STACK_VA + 0x800;
+            ctx.gpr[reg::RAX] = 0;
+            ctx.rip = USER_CODE_VA;
+        }
+        let mut cpl3_exit = None;
+        for _ in 0..8 {
+            let l = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            if let Some(exit) = l.exit {
+                cpl3_exit = Some(exit);
+                break;
+            }
+        }
+        assert!(
+            matches!(cpl3_exit, Some(SoftMachineExit::IoOut { port: 0x82, .. })),
+            "jit={jit}: CPL3 must take fetch #PF at supervisor S, got {cpl3_exit:?}"
+        );
+        let expected_err = u64::from(
+            carrick_softcpu_x86::PF_ERR_PRESENT
+                | carrick_softcpu_x86::PF_ERR_USER
+                | carrick_softcpu_x86::PF_ERR_INSTR,
+        );
+        assert_eq!(machine.context().gpr[reg::R12], expected_err);
+        assert_eq!(machine.context().gpr[reg::R13], S_VA);
+        assert_eq!(machine.context().gpr[reg::R14], S_VA);
+        assert_eq!(
+            machine.cpu().chain_unlink_count(),
+            0,
+            "mode change drops nothing"
+        );
+        results.push((
+            machine.context().gpr[reg::R12],
+            machine.context().gpr[reg::R13],
+            machine.context().gpr[reg::R14],
+            machine.context().gpr[reg::RCX],
+        ));
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// #3863 slice 3: a pending `chain_site` carries its launch mode key and is
+/// refused if an interrupt delivers a CPL0 handler at the exact RIP the CPL3
+/// block flowed to.
+#[test]
+fn pending_chain_site_is_bound_to_its_mode() {
+    const X_VA: u64 = USER_CODE_VA + 0x1000;
+    const S_VA: u64 = USER_CODE_VA + 0x2000;
+
+    // P at USER_CODE_VA: inc rcx; jmp X_VA
+    let mut p_code = vec![0x48, 0xff, 0xc1, 0xe9];
+    p_code.extend_from_slice(&((X_VA - (USER_CODE_VA + 8)) as u32).to_le_bytes());
+
+    // X at X_VA (user-executable, also used as CPL0 interrupt handler!):
+    // inc rdx; jmp S_VA
+    let mut x_code = vec![0x48, 0xff, 0xc2, 0xe9];
+    x_code.extend_from_slice(&((S_VA - (X_VA + 8)) as u32).to_le_bytes());
+
+    // S at S_VA (supervisor-only!): mov rax, 0x55aa_55aa_55aa_55aa; out 0x80, al
+    let mut s_code = vec![0x48, 0xb8];
+    s_code.extend_from_slice(&0x55aa_55aa_55aa_55aau64.to_le_bytes());
+    s_code.extend_from_slice(&[0xe6, 0x80]);
+
+    // #PF handler at ISR_VA: mov r12, [rsp]; mov r13, [rsp+8]; out 0x82, al
+    let pf_isr = [
+        0x4c, 0x8b, 0x24, 0x24, 0x4c, 0x8b, 0x6c, 0x24, 0x08, 0xe6, 0x82,
+    ];
+
+    let (mut machine, data_frame, _, _) = setup_user_and_kernel_machine(&p_code, &[0x90], &pf_isr);
+    let x_frame = machine.mem_mut().map_page(X_VA, Perms::USER_RX);
+    machine.mem_mut().write_gpa(x_frame.raw(), &x_code);
+    let s_frame = machine.mem_mut().map_page(S_VA, Perms::KERNEL_RX);
+    machine.mem_mut().write_gpa(s_frame.raw(), &s_code);
+    // IDT vector CHAIN_VECTOR points directly at X_VA (the exact RIP P flows to!),
+    // and vector 14 (#PF) points at ISR_VA.
+    machine.mem_mut().write_gpa(
+        data_frame.raw() + 0x100 + u64::from(CHAIN_VECTOR) * 16,
+        &idt_gate64(X_VA, 0x08, 0, 0, true, false),
+    );
+    machine.mem_mut().write_gpa(
+        data_frame.raw() + 0x100 + 14 * 16,
+        &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+    );
+    {
+        let ctx = machine.context_mut();
+        ctx.cr4 &= !(1 << 20); // SMEP off so CPL0 can run X_VA
+        ctx.rflags |= 1 << 9; // IF=1
+        ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &(LAPIC_SVR_ENABLE | 0xff).to_le_bytes());
+    }
+
+    // Step 1: run P at CPL3 for 1 block so P exits plainly toward X_VA and
+    // leaves a pending CPL3 chain_site with chain_next_rip == X_VA.
+    let step_p = machine
+        .running()
+        .run_chain(1, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!((step_p.blocks, step_p.exit), (1, None));
+    assert_eq!(machine.context().rip, X_VA);
+    assert_eq!(machine.cpu().links_written_count(), 0);
+
+    // Step 2: deliver interrupt CHAIN_VECTOR whose handler is at X_VA (CPL0!).
+    assert!(machine.apic_node().inject_interrupt(CHAIN_VECTOR));
+    // Run 1 block at X_VA (CPL0): must NOT link P's CPL3 word to X_cpl0!
+    let step_x_cpl0 = machine
+        .running()
+        .run_chain(1, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!((step_x_cpl0.blocks, step_x_cpl0.exit), (1, None));
+    assert_eq!(machine.context().cpl, 0);
+    assert_eq!(
+        machine.cpu().links_written_count(),
+        0,
+        "CPL0 launch at X must not link CPL3 block P's pending chain_site"
+    );
+    assert_eq!(machine.cpu().chain_link_count(), 0);
+
+    // Let CPL0 finish X -> S so (X, CPL0) -> (S, CPL0) IS linked!
+    let step_s_cpl0 = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert!(matches!(
+        step_s_cpl0.exit,
+        Some(SoftMachineExit::IoOut { port: 0x80, .. })
+    ));
+    assert_eq!(
+        machine.cpu().links_written_count(),
+        1,
+        "only X_cpl0 -> S_cpl0"
+    );
+
+    // Step 3: return to CPL3 and run P again: must reach (X, CPL3) and fault
+    // at supervisor S_VA (not follow P -> X_cpl0 -> S_cpl0).
+    {
+        let ctx = machine.context_mut();
+        ctx.cs = SoftSegment::user_code64(0x23);
+        ctx.ss = SoftSegment::user_data(0x1b);
+        ctx.set_cpl(3);
+        ctx.gpr[reg::RSP] = USER_STACK_VA + 0x800;
+        ctx.gpr[reg::RAX] = 0;
+        ctx.rip = USER_CODE_VA;
+    }
+    let mut after_exit = None;
+    for _ in 0..8 {
+        let l = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        if let Some(exit) = l.exit {
+            after_exit = Some(exit);
+            break;
+        }
+    }
+    assert!(
+        matches!(after_exit, Some(SoftMachineExit::IoOut { port: 0x82, .. })),
+        "CPL3 P -> X must fault at S, got {after_exit:?}"
+    );
+    assert_eq!(machine.context().gpr[reg::R13], S_VA);
+}
+
+/// #3863 slice 3: when chained block `B` ends in `POPFQ` flipping AC under
+/// SMAP, `last_key` is looked up under the launch's captured mode (not live
+/// `ctx.tlb_tag_bits`), concluding cleanly with `B`'s exit; the next launch
+/// runs under the new mode.
+#[test]
+fn chained_exit_owner_uses_launch_captured_mode_across_popfq_ac_flip() {
+    // A (0x00): inc rcx; jmp B (+0)
+    // B (0x05): push r11; popfq (flips AC 0 -> 1, ends block!)
+    // C (0x08): mov rax, [rsi]; out 0x80, al (reads user page under AC=1!)
+    let code = [
+        0x48, 0xff, 0xc1, // inc rcx
+        0xeb, 0x00, // jmp B
+        0x41, 0x53, // push r11
+        0x9d, // popfq
+        0x48, 0x8b, 0x06, // mov rax, [rsi]
+        0xe6, 0x80, // out 0x80, al
+    ];
+    let (mut machine, _, _) = setup_apic_machine(0, &code);
+    let user_data = machine.mem_mut().map_page(USER_DATA_VA, Perms::USER_RW);
+    machine
+        .mem_mut()
+        .write_gpa(user_data.raw(), &0x1234_5678_9abc_def0u64.to_le_bytes());
+    {
+        let ctx = machine.context_mut();
+        ctx.set_smap_enabled(true);
+        ctx.rflags = 0x2; // AC=0
+        ctx.gpr[reg::R11] = 0x2 | (1 << 18); // AC=1
+        ctx.gpr[reg::RSI] = USER_DATA_VA;
+    }
+
+    // Pass 1: warms A -> B (first launch enters A, exits to B, links A -> B on pass 1's second entry).
+    let l1 = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert!(matches!(
+        l1.exit,
+        Some(SoftMachineExit::IoOut { port: 0x80, .. })
+    ));
+    assert_eq!(machine.context().gpr[reg::RAX], 0x1234_5678_9abc_def0);
+    assert_eq!(machine.cpu().chain_link_count(), 1, "A -> B is linked");
+
+    // Pass 2: reset AC=0 and start at A with full fuel so A chains directly
+    // into B (`chained == 1`), and B's POPFQ flips AC=1 inside the launch!
+    {
+        let ctx = machine.context_mut();
+        ctx.rflags = 0x2; // AC=0
+        ctx.sync_tlb_tag_bits();
+        ctx.gpr[reg::RAX] = 0;
+        ctx.rip = CODE_VA;
+    }
+    let chained_before = machine.cpu().chained_block_count();
+    let pass2 = machine
+        .running()
+        .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+        .unwrap();
+    assert!(
+        matches!(pass2.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })),
+        "pass 2 must conclude B and run C cleanly: {pass2:?}"
+    );
+    assert_eq!(pass2.blocks, 3, "A -> B (chained) + C (new launch)");
+    assert_eq!(
+        machine.cpu().chained_block_count(),
+        chained_before + 1,
+        "A must chain directly into B on pass 2"
+    );
+    assert_eq!(machine.context().gpr[reg::RAX], 0x1234_5678_9abc_def0);
+    assert_ne!(machine.context().rflags & (1 << 18), 0);
+}
+
+/// #3863 slice 3 (Invariant M): `STAC`, `CLAC`, `POPFQ` (AC flip), and
+/// `MOV CR4` (SMAP toggle) inside a warmed chain with fuel left always end
+/// the launch before the successor runs under the new mode key.
+#[test]
+fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
+    #[derive(Clone, Copy)]
+    enum ModeOp {
+        Stac,
+        Clac,
+        PopfqSetAc,
+        PopfqClearAc,
+        MovCr4ClearSmap,
+        MovCr4SetSmap,
+    }
+    let cases = [
+        (ModeOp::Stac, false, true, true),
+        (ModeOp::Clac, true, true, false),
+        (ModeOp::PopfqSetAc, false, true, true),
+        (ModeOp::PopfqClearAc, true, true, false),
+        (ModeOp::MovCr4ClearSmap, false, true, true),
+        (ModeOp::MovCr4SetSmap, false, false, false),
+    ];
+    let pf_isr = [
+        0x4c, 0x8b, 0x24, 0x24, // mov r12, [rsp] (err)
+        0x4c, 0x8b, 0x6c, 0x24, 0x08, // mov r13, [rsp+8] (rip)
+        0xe6, 0x82, // out 0x82, al
+    ];
+
+    for (op, init_ac, init_smap, expect_read_ok) in cases {
+        // Pre (A): inc rcx; jmp B
+        // B: <mode-changing op>
+        // C: mov rdx, [rsi]; out 0x80, al
+        let mut code = vec![0x48, 0xff, 0xc1, 0xeb, 0x00]; // A -> B
+        match op {
+            ModeOp::Stac => code.extend_from_slice(&[0x0f, 0x01, 0xcb]),
+            ModeOp::Clac => code.extend_from_slice(&[0x0f, 0x01, 0xca]),
+            ModeOp::PopfqSetAc | ModeOp::PopfqClearAc => {
+                code.extend_from_slice(&[0x41, 0x53, 0x9d])
+            }
+            ModeOp::MovCr4ClearSmap | ModeOp::MovCr4SetSmap => {
+                code.extend_from_slice(&[0x0f, 0x22, 0xe0]); // mov cr4, rax
+            }
+        }
+        let c_va = CODE_VA + code.len() as u64;
+        code.extend_from_slice(&[0x48, 0x8b, 0x16, 0xe6, 0x80]); // mov rdx, [rsi]; out 0x80, al
+
+        let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &code);
+        machine.mem_mut().write_gpa(isr_frame.raw(), &pf_isr);
+        machine.mem_mut().write_gpa(
+            data_frame.raw() + 0x100 + 14 * 16,
+            &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+        );
+        let user_data = machine.mem_mut().map_page(USER_DATA_VA, Perms::USER_RW);
+        machine
+            .mem_mut()
+            .write_gpa(user_data.raw(), &0x0123_4567_89ab_cdefu64.to_le_bytes());
+
+        // Run twice: pass 1 warms A -> B, pass 2 enters A chained into B with full fuel.
+        for pass in 0..2 {
+            let ctx = machine.context_mut();
+            ctx.set_smap_enabled(init_smap);
+            ctx.rflags = if init_ac { 0x2 | (1 << 18) } else { 0x2 };
+            ctx.sync_tlb_tag_bits();
+            ctx.gpr[reg::RSI] = USER_DATA_VA;
+            ctx.gpr[reg::RDX] = 0;
+            ctx.gpr[reg::R11] = match op {
+                ModeOp::PopfqSetAc => 0x2 | (1 << 18),
+                ModeOp::PopfqClearAc => 0x2,
+                _ => 0,
+            };
+            ctx.gpr[reg::RAX] = match op {
+                ModeOp::MovCr4ClearSmap => ctx.cr4 & !(1 << 21),
+                ModeOp::MovCr4SetSmap => ctx.cr4 | (1 << 21),
+                _ => 0,
+            };
+            ctx.rip = CODE_VA;
+            ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+
+            let dispatches_before = machine.cpu().dispatch_count();
+            let chained_before = machine.cpu().chained_block_count();
+            let mut final_exit = None;
+            for _ in 0..8 {
+                let launch = machine
+                    .running()
+                    .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                    .unwrap();
+                if let Some(exit) = launch.exit {
+                    final_exit = Some(exit);
+                    break;
+                }
+            }
+            if expect_read_ok {
+                assert!(
+                    matches!(final_exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })),
+                    "pass {pass}: expected user read success, got {final_exit:?}"
+                );
+                assert_eq!(machine.context().gpr[reg::RDX], 0x0123_4567_89ab_cdef);
+            } else {
+                assert!(
+                    matches!(final_exit, Some(SoftMachineExit::IoOut { port: 0x82, .. })),
+                    "pass {pass}: expected SMAP #PF, got {final_exit:?}"
+                );
+                assert_eq!(machine.context().gpr[reg::R13], c_va);
+            }
+            if pass == 1 {
+                // Pass 2: A chains into B (1 dispatch for A+B), then B MUST exit
+                // to dispatcher so C runs in a separate launch (dispatch_count >= +2).
+                assert!(
+                    machine.cpu().chained_block_count() >= chained_before + 1,
+                    "A must chain into B on pass 2"
+                );
+                assert!(
+                    machine.cpu().dispatch_count() >= dispatches_before + 2,
+                    "C must run in a new launch after mode-changing B"
+                );
+            }
+        }
+    }
+}
+
+/// #3863 slice 3 (Invariant S): `STI` (IF was 0), `POPFQ` setting TF,
+/// `MOV DR7` arming a breakpoint on the next instruction, `MOV CR0` setting
+/// TS, and `LMSW` setting TS, each inside a warmed chain with fuel left,
+/// always end the launch so the next instruction runs in a new stepping launch.
+#[test]
+fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
+    #[derive(Clone, Copy)]
+    enum StepOp {
+        Sti,
+        PopfqTf,
+        MovDr7,
+        MovCr0Ts,
+        LmswTs,
+    }
+    let db_or_nm_isr = [
+        0x4c, 0x8b, 0x2c, 0x24, // mov r13, [rsp] (saved rip)
+        0xe6, 0x82, // out 0x82, al
+    ];
+
+    for op in [
+        StepOp::Sti,
+        StepOp::PopfqTf,
+        StepOp::MovDr7,
+        StepOp::MovCr0Ts,
+        StepOp::LmswTs,
+    ] {
+        // A: inc rcx; jmp B
+        // B: <step-enabling op>
+        // C: next instruction (tested for exact trap/interrupt/step boundary!)
+        let mut code = vec![0x48, 0xff, 0xc1, 0xeb, 0x00];
+        match op {
+            StepOp::Sti => code.push(0xfb),
+            StepOp::PopfqTf => code.extend_from_slice(&[0x41, 0x53, 0x9d]),
+            StepOp::MovDr7 => code.extend_from_slice(&[0x0f, 0x23, 0xf8]), // mov dr7, rax
+            StepOp::MovCr0Ts => code.extend_from_slice(&[0x0f, 0x22, 0xc0]), // mov cr0, rax
+            StepOp::LmswTs => code.extend_from_slice(&[0x0f, 0x01, 0xf0]), // lmsw ax
+        }
+        let c_va = CODE_VA + code.len() as u64;
+        match op {
+            StepOp::Sti => {
+                // C: inc r11 (3B, runs under shadow); nop (1B, interrupt delivered BEFORE this); out 0x80
+                code.extend_from_slice(&[0x49, 0xff, 0xc3, 0x90, 0xe6, 0x80]);
+            }
+            StepOp::PopfqTf | StepOp::MovDr7 => {
+                // C: inc r11 (3B); inc r12 (3B); out 0x80
+                code.extend_from_slice(&[0x49, 0xff, 0xc3, 0x49, 0xff, 0xc4, 0xe6, 0x80]);
+            }
+            StepOp::MovCr0Ts | StepOp::LmswTs => {
+                // C: movq xmm0, rax (5B -> must raise #NM at c_va); out 0x80
+                code.extend_from_slice(&[0x66, 0x48, 0x0f, 0x6e, 0xc0, 0xe6, 0x80]);
+            }
+        }
+
+        let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &code);
+        machine.mem_mut().write_gpa(isr_frame.raw(), &db_or_nm_isr);
+        for vec in [1u64, 7, u64::from(CHAIN_VECTOR)] {
+            machine.mem_mut().write_gpa(
+                data_frame.raw() + 0x100 + vec * 16,
+                &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
+            );
+        }
+
+        // Pass 0 warms A -> B; Pass 1 enters A chained directly into B with full fuel.
+        for pass in 0..2 {
+            let ctx = machine.context_mut();
+            ctx.rflags = 0x2; // IF=0, TF=0
+            ctx.interrupt_shadow = false;
+            ctx.cr0 &= !(1 << 3);
+            ctx.dr[0] = c_va;
+            ctx.dr[7] = 0;
+            ctx.gpr[reg::R11] = 0;
+            ctx.gpr[reg::R12] = 0;
+            ctx.gpr[reg::R13] = 0;
+            ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+            ctx.rip = CODE_VA;
+            ctx.gpr[reg::R11] = match op {
+                StepOp::PopfqTf => 0x2 | (1 << 8),
+                _ => 0,
+            };
+            ctx.gpr[reg::RAX] = match op {
+                StepOp::MovDr7 => 0x1,
+                StepOp::MovCr0Ts | StepOp::LmswTs => ctx.cr0 | (1 << 3),
+                _ => 0,
+            };
+            if matches!(op, StepOp::Sti) {
+                ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &(LAPIC_SVR_ENABLE | 0xff).to_le_bytes());
+                // Clear any ISR bit left by pass 0 before injecting again on pass 1.
+                ctx.lapic_mmio_write(carrick_softcpu_x86::LAPIC_EOI_OFFSET, &0u32.to_le_bytes());
+                assert!(machine.apic_node().inject_interrupt(CHAIN_VECTOR));
+            }
+
+            let step_before = machine.cpu().stepping_launch_count();
+            let dispatches_before = machine.cpu().dispatch_count();
+            let chained_before = machine.cpu().chained_block_count();
+            let mut final_exit = None;
+            for _ in 0..8 {
+                let launch = machine
+                    .running()
+                    .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                    .unwrap();
+                if let Some(exit) = launch.exit {
+                    final_exit = Some(exit);
+                    break;
+                }
+            }
+            assert!(
+                matches!(final_exit, Some(SoftMachineExit::IoOut { port: 0x82, .. })),
+                "pass {pass}: expected handler exit 0x82, got {final_exit:?}"
+            );
+            match op {
+                StepOp::Sti => {
+                    assert_eq!(machine.context().gpr[reg::R11], 1, "shadow insn ran");
+                    assert_eq!(
+                        machine.context().gpr[reg::R13],
+                        c_va + 3,
+                        "irq right after shadow insn"
+                    );
+                    assert_eq!(machine.cpu().stepping_launch_count(), step_before + 1);
+                }
+                StepOp::PopfqTf => {
+                    assert_eq!(machine.context().gpr[reg::R11], (0x2 | (1 << 8)) + 1);
+                    assert_eq!(
+                        machine.context().gpr[reg::R12],
+                        0,
+                        "#DB fired before second insn"
+                    );
+                    assert_eq!(machine.context().gpr[reg::R13], c_va + 3);
+                    assert_eq!(machine.cpu().stepping_launch_count(), step_before + 1);
+                }
+                StepOp::MovDr7 => {
+                    assert_eq!(machine.context().gpr[reg::R11], 0, "pre-fetch #DB before C");
+                    assert_eq!(machine.context().gpr[reg::R13], c_va);
+                }
+                StepOp::MovCr0Ts | StepOp::LmswTs => {
+                    assert_eq!(
+                        machine.context().gpr[reg::R13],
+                        c_va,
+                        "#NM at exact SSE insn"
+                    );
+                    assert_eq!(machine.cpu().stepping_launch_count(), step_before + 1);
+                }
+            }
+            if pass == 1 {
+                assert!(
+                    machine.cpu().chained_block_count() >= chained_before + 1,
+                    "A must chain into B on pass 2"
+                );
+                assert!(
+                    machine.cpu().dispatch_count() >= dispatches_before + 2,
+                    "C must run in a new launch after B"
+                );
+            }
+        }
+    }
+}
+
+/// #3863 slice 3: changing `max_block_insns` or `max_block_span` between
+/// launches drops links with `LinkDropCause::Limits` and preserves exact output.
+#[test]
+fn limits_change_drops_links_and_attributes_limits_cause() {
+    use carrick_softcpu_x86::slow_path::LinkDropCause;
+
+    let mut machine = spinning_machine();
+    let warm = |m: &mut SoftMachine<ApicTestMemory>| {
+        let l = m.running().run_chain(10, &|| false, |_, _| {}).unwrap();
+        assert_eq!((l.blocks, l.exit), (10, None));
+        assert_eq!(m.cpu().chain_link_count(), 1);
+    };
+    warm(&mut machine);
+    assert_eq!(machine.cpu().chain_unlink_count(), 0);
+
+    machine.cpu_mut().max_block_insns = 16;
+    warm(&mut machine);
+    assert_eq!(machine.cpu().chain_unlink_count(), 1);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Limits),
+        1
+    );
+
+    machine.cpu_mut().max_block_span = 1024;
+    warm(&mut machine);
+    assert_eq!(machine.cpu().chain_unlink_count(), 2);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Limits),
+        2
+    );
+    assert_eq!(machine.context().gpr[reg::RCX], 30);
 }
