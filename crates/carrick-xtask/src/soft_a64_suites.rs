@@ -96,6 +96,9 @@ pub const NIGHTLY_SUMMARY_MARKER: &str = "<!-- carrick-nightly-language-suites -
 /// Default tracking issue updated by the nightly language-suite summary (#3991).
 pub const DEFAULT_NIGHTLY_SUMMARY_ISSUE: u64 = 3948;
 
+/// Default GitHub login that owns the standing nightly summary comment (#3991).
+pub const DEFAULT_NIGHTLY_COMMENT_AUTHOR: &str = "github-actions[bot]";
+
 #[derive(Error, Debug)]
 pub enum SoftA64SuitesError {
     #[error("I/O error at {}: {source}", path.display())]
@@ -424,6 +427,9 @@ pub struct PublishCommentArgs {
     /// Hidden HTML marker identifying the single comment to edit in place.
     #[arg(long, default_value = NIGHTLY_SUMMARY_MARKER)]
     pub marker: String,
+    /// GitHub login whose comment is eligible for marker matching and in-place edits.
+    #[arg(long, default_value = DEFAULT_NIGHTLY_COMMENT_AUTHOR)]
+    pub author: String,
     /// Path to the Markdown comment body (must contain `--marker`).
     #[arg(long)]
     pub body_file: PathBuf,
@@ -2262,8 +2268,15 @@ fn run_summarize(
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct IssueCommentAuthor {
+    pub login: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct IssueComment {
     pub id: u64,
+    #[serde(default)]
+    pub user: Option<IssueCommentAuthor>,
     #[serde(default)]
     pub body: Option<String>,
 }
@@ -2278,6 +2291,7 @@ pub fn validate_publish_request(
     repo: &str,
     issue: u64,
     marker: &str,
+    author: &str,
     body: &str,
 ) -> Result<(), SoftA64SuitesError> {
     let mut parts = repo.split('/');
@@ -2300,6 +2314,11 @@ pub fn validate_publish_request(
     if marker.trim().is_empty() {
         return Err(SoftA64SuitesError::Invalid(
             "--marker must not be empty".into(),
+        ));
+    }
+    if author.trim().is_empty() {
+        return Err(SoftA64SuitesError::Invalid(
+            "--author must not be empty".into(),
         ));
     }
     if !body.contains(marker) {
@@ -2325,14 +2344,21 @@ pub fn parse_paginated_comments(raw: &str) -> Result<Vec<IssueComment>, SoftA64S
 pub fn select_marker_comment(
     comments: &[IssueComment],
     marker: &str,
+    author: &str,
 ) -> Result<CommentUpsertTarget, SoftA64SuitesError> {
     if marker.trim().is_empty() {
         return Err(SoftA64SuitesError::Invalid(
             "marker must not be empty".into(),
         ));
     }
+    if author.trim().is_empty() {
+        return Err(SoftA64SuitesError::Invalid(
+            "author must not be empty".into(),
+        ));
+    }
     let matches: Vec<u64> = comments
         .iter()
+        .filter(|c| c.user.as_ref().is_some_and(|u| u.login == author))
         .filter(|c| c.body.as_deref().is_some_and(|b| b.contains(marker)))
         .map(|c| c.id)
         .collect();
@@ -2342,7 +2368,7 @@ pub fn select_marker_comment(
         many => {
             let ids: Vec<String> = many.iter().map(u64::to_string).collect();
             Err(SoftA64SuitesError::Invalid(format!(
-                "found {} comments containing marker {marker:?} (ids: {}); refusing ambiguous edit",
+                "found {} comments by {author:?} containing marker {marker:?} (ids: {}); refusing ambiguous edit",
                 many.len(),
                 ids.join(", ")
             )))
@@ -2418,7 +2444,7 @@ fn run_publish_comment(
             path: args.body_file.clone(),
             source,
         })?;
-    validate_publish_request(&args.repo, args.issue, &args.marker, &body)?;
+    validate_publish_request(&args.repo, args.issue, &args.marker, &args.author, &body)?;
 
     let list_endpoint = format!(
         "repos/{}/issues/{}/comments?per_page=100",
@@ -2427,7 +2453,7 @@ fn run_publish_comment(
     let listed =
         command::run_checked("gh", ["api", "--paginate", "--slurp", &list_endpoint], None)?;
     let comments = parse_paginated_comments(&listed.stdout)?;
-    let target = select_marker_comment(&comments, &args.marker)?;
+    let target = select_marker_comment(&comments, &args.marker, &args.author)?;
 
     let result = if args.dry_run {
         match target {
@@ -3123,37 +3149,116 @@ mod tests {
         assert_eq!(format_utc_date(1_797_114_385), "2026-12-12");
     }
 
+    fn author(login: &str) -> Option<IssueCommentAuthor> {
+        Some(IssueCommentAuthor {
+            login: login.into(),
+        })
+    }
+
     #[test]
     fn select_marker_comment_distinguishes_absent_single_and_duplicate() {
         let comments = vec![
             IssueComment {
                 id: 10,
+                user: author(DEFAULT_NIGHTLY_COMMENT_AUTHOR),
                 body: Some("ordinary discussion".into()),
             },
-            IssueComment { id: 20, body: None },
+            IssueComment {
+                id: 20,
+                user: author(DEFAULT_NIGHTLY_COMMENT_AUTHOR),
+                body: None,
+            },
         ];
         assert_eq!(
-            select_marker_comment(&comments, NIGHTLY_SUMMARY_MARKER).expect("create"),
+            select_marker_comment(
+                &comments,
+                NIGHTLY_SUMMARY_MARKER,
+                DEFAULT_NIGHTLY_COMMENT_AUTHOR,
+            )
+            .expect("create"),
             CommentUpsertTarget::Create
         );
 
         let mut with_one = comments.clone();
         with_one.push(IssueComment {
             id: 30,
+            user: author(DEFAULT_NIGHTLY_COMMENT_AUTHOR),
             body: Some(format!("table\n{NIGHTLY_SUMMARY_MARKER}\n")),
         });
         assert_eq!(
-            select_marker_comment(&with_one, NIGHTLY_SUMMARY_MARKER).expect("update"),
+            select_marker_comment(
+                &with_one,
+                NIGHTLY_SUMMARY_MARKER,
+                DEFAULT_NIGHTLY_COMMENT_AUTHOR,
+            )
+            .expect("update"),
             CommentUpsertTarget::Update { comment_id: 30 }
         );
 
         let mut with_two = with_one;
         with_two.push(IssueComment {
             id: 40,
+            user: author(DEFAULT_NIGHTLY_COMMENT_AUTHOR),
             body: Some(format!("duplicate\n{NIGHTLY_SUMMARY_MARKER}")),
         });
-        let err = select_marker_comment(&with_two, NIGHTLY_SUMMARY_MARKER)
-            .expect_err("duplicate marker must be refused");
+        let err = select_marker_comment(
+            &with_two,
+            NIGHTLY_SUMMARY_MARKER,
+            DEFAULT_NIGHTLY_COMMENT_AUTHOR,
+        )
+        .expect_err("duplicate marker must be refused");
         assert!(err.to_string().contains("30, 40"), "{err}");
+    }
+
+    #[test]
+    fn select_marker_comment_ignores_human_and_missing_author_quotes() {
+        let human_quote = IssueComment {
+            id: 101,
+            user: author("reviewer"),
+            body: Some(format!(
+                "Review note quoting {NIGHTLY_SUMMARY_MARKER} in prose"
+            )),
+        };
+        let ghost_quote = IssueComment {
+            id: 102,
+            user: None,
+            body: Some(format!("Deleted account quoting {NIGHTLY_SUMMARY_MARKER}")),
+        };
+
+        // Human/missing-author quotes alone must never be PATCHed -> Create.
+        assert_eq!(
+            select_marker_comment(
+                &[human_quote.clone(), ghost_quote.clone()],
+                NIGHTLY_SUMMARY_MARKER,
+                DEFAULT_NIGHTLY_COMMENT_AUTHOR,
+            )
+            .expect("create when only non-bot comments quote marker"),
+            CommentUpsertTarget::Create
+        );
+
+        // Human quote + missing-author quote + one bot comment -> select the bot comment
+        // without treating the human quote as a duplicate.
+        let bot_comment = IssueComment {
+            id: 202,
+            user: author(DEFAULT_NIGHTLY_COMMENT_AUTHOR),
+            body: Some(format!("Nightly table\n{NIGHTLY_SUMMARY_MARKER}\n")),
+        };
+        assert_eq!(
+            select_marker_comment(
+                &[human_quote, ghost_quote, bot_comment],
+                NIGHTLY_SUMMARY_MARKER,
+                DEFAULT_NIGHTLY_COMMENT_AUTHOR,
+            )
+            .expect("select bot comment and ignore human/ghost quotes"),
+            CommentUpsertTarget::Update { comment_id: 202 }
+        );
+
+        // Blank author must be refused.
+        let err = select_marker_comment(&[], NIGHTLY_SUMMARY_MARKER, "   ")
+            .expect_err("blank author must fail");
+        assert!(
+            err.to_string().contains("author must not be empty"),
+            "{err}"
+        );
     }
 }
