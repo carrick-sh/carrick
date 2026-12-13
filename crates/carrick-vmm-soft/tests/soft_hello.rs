@@ -495,6 +495,14 @@ fn production_soft_worker_enters_and_kicks_peer() {
         matches!(entry, Ok(CarrierRunExit::Kick)),
         "expected kicked peer exit, got {entry:?}"
     );
+    let stopped = peer.stopped_idle_zone().expect("stopped soft peer zone");
+    let (slot, current, installed) = stopped.proof_words();
+    assert_eq!(slot.raw(), 1, "the proof view names this physical peer");
+    assert_eq!(current, None, "no switched record on the unused soft peer");
+    assert_eq!(installed, 0, "no address space on the unused soft peer");
+    stopped
+        .owe_reentry_kick()
+        .expect("soft carrier delivers the owed guest scheduler vector");
 }
 
 #[test]
