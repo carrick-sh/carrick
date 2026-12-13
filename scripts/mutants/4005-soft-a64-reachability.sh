@@ -57,6 +57,17 @@ set +e
 native_status=$?
 set -e
 [ "$native_status" -eq 79 ] || { echo "reachability: native Linux exit $native_status, expected 79" >&2; exit 1; }
+# Keep the oracle and Carrick runs sequential on this host. The fixture is
+# static, so the container contributes only its Linux task/exit semantics.
+set +e
+docker run --rm --platform linux/arm64 --name "4005-raw-oracle-$$" \
+    -v "$root:/work:ro" --entrypoint /work/last_raw_exit ubuntu:24.04 \
+    > "$root/docker.log" 2>&1
+docker_status=$?
+set -e
+cat "$root/docker.log"
+[ "$docker_status" -eq 79 ] || { echo "reachability: Docker oracle exit $docker_status, expected 79" >&2; exit 1; }
+echo 'raw last Docker oracle: exit_code=79'
 printf -v command '%q ' "$binary" debug soft-run --rootfs "$root" --el1-elf "$PWD/$elf" --summary-out "$root/raw-summary.json" -- /last_raw_exit
 set +e
 sudo CARRICK_RUN_ID="4005-raw-last-$$" timeout 90 bpftrace -q -e "$probe" -c "$command" > "$root/raw-probes.log" 2> "$root/raw-trace.err"
