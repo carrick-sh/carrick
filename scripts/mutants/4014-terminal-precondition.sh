@@ -4,12 +4,13 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 [[ -z $(git status --porcelain --untracked-files=no) ]] || { echo 'dirty tree' >&2; exit 2; }
 log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/4014-terminal.XXXXXX)}
-repeat=${REPEAT:-10}
+repeat=${REPEAT:-20}
 runtime=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
 cli=crates/carrick-cli/tests/a64_soft_run.rs
 fixture=crates/carrick-cli/tests/fixtures/a64_terminal_owner.h
 mkdir -p "$log_dir"
 hogs=()
+load_ok=1
 restore() { git restore --source=HEAD -- "$runtime" "$cli" "$fixture"; }
 cleanup() {
     if (( ${#hogs[@]} )); then kill "${hogs[@]}" 2>/dev/null || true; wait "${hogs[@]}" 2>/dev/null || true; fi
@@ -40,7 +41,7 @@ if (( $# == 0 && repeat > 0 )); then
     hogs=()
     unset CARRICK_ALLOW_LOAD
     echo "loaded paired rows: $ok/$repeat"
-    [[ "$ok" == "$repeat" ]]
+    [[ "$ok" == "$repeat" ]] || load_ok=0
 fi
 mutate() {
     python3 -I - "$1" "$runtime" "$cli" "$fixture" <<'PY'
@@ -89,3 +90,4 @@ for mutant in "$@"; do
     fi
     echo "$mutant: red exit=$rc assertion=$expected"
 done
+[[ "$load_ok" == 1 ]]

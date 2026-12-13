@@ -3713,8 +3713,15 @@ mod terminal_owner_tests {
             ) {
                 Ok(report) => report,
                 Err(error) => {
-                    let _ = child.wait_with_output();
-                    panic!("SIGKILL fixture never established the root host wait: {error}");
+                    let output = child.wait_with_output().expect("collect bounded child");
+                    let report_text = std::fs::read_to_string(&report)
+                        .unwrap_or_else(|read| format!("no stall report: {read}"));
+                    panic!(
+                        "SIGKILL fixture never established the root host wait: {error}; child: {:?}; report: {report_text}; stdout: {}; stderr: {}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
                 }
             };
             if !carrick_test_support::report_watch::soft_root_has_host_wait(&settled_report) {
