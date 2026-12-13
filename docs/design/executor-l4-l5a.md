@@ -250,6 +250,13 @@ consume the stopped-seat authority when issuing the envelope (§2.2).
 `IsaLeaf` and `ParkedContextCodec` carry the ISA mechanics. The shared
 runtime dispatcher lowers the operations and has one entry for both
 loaded and idle stops. The physical doorbell split stays in the CPL0 leaf.
+The execution variants are crossing (the frame receipt), fault (origin
+and typed fault custody), kick, halt, and carrier operation (typed
+`NeutralOp` plus its request/reply custody). A zone-only stop carries
+no execution request. A native-service ticket in `pending` remains
+the sole reply right for that request, even if a fault/operation
+projection describes the same stop. The loaded/idle dispatcher
+consumes the projection and corresponding ticket together.
 
 Venue describes the physical seat. Subject describes whose frame stopped.
 A loaded lease may hold its leader, a switched member, a native child or
@@ -372,9 +379,14 @@ seat selection must honor it until a separate witnessed migration exists.
 
 An exec successor inherits the scheduler's running claim and successor
 binding, **without** inheriting the predecessor operation or receipt.
-The existing exec publication/retarget owner
-(`R/executor.rs:347–426`, `kernel/scheduler.rs:5211`) closes the
-predecessor's resume grant and drains its exact slot. Keep image identity
+The exec owner closes the predecessor's resume and commit gate at
+publication. Use the existing kernel execution invalidation, including
+the switching-out branch of `kernel/objects/thread.rs:2769–2803`,
+and propagate the exact invalidation to the runtime retained slot.
+The owner that still holds a receipt acknowledges revocation and
+retires it. No alternate consumer can free that receipt. The runtime
+retarget transaction (`R/executor.rs:347–426`,
+`kernel/scheduler.rs:5211`) names only successor binding custody. Keep image identity
 and MM/ASID checks at load/reply as independent backstops. A refusal before
 publication leaves predecessor custody in place. After publication,
 retarget or resolver failure quarantines the carrier through the existing
@@ -921,9 +933,16 @@ arms using real venue faults or scoped failure mutations at each
 production site. Assert existing fail-stop after publication, no
 entry of either image through the old binding. Remove drain,
 stale-image guard, publication/retarget and fail-stop checks
-independently (W6). For the stale-image mutant, arrange the actual
-predecessor proof at the guarded boundary before drain can remove
-it, so that another correct drain does not mask deletion of the guard.
+independently (W6). For stale-image validation, race an already-owned real
+predecessor completion against publication at the last image validation
+before a frame write. Pause outside the commit exclusion. Drive only a
+schedule reachable with the real exec invalidation rules, including a
+switch-out if required. The old owner carries the refusal to retirement.
+Also use the real leaf completion entry with a mismatched active MM
+as an independent effect-free negative (§4.2). If the drain invariably
+wins before any stale proof can reach an additional guard, do not claim
+that extra check is witnessed by the exec row. Prove image refusal at
+the actual reachable boundary and omit a redundant, unwitnessed guard.
 
 Soft A64 refuses exec retarget at
 `R/executor/carrier/soft_a64.rs:2893–2899` on the inventoried head.
