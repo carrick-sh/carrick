@@ -1580,9 +1580,7 @@ impl SoftA64ExitService {
         use carrick_kernel::kernel::KernelOperationError;
 
         let closing = i32::from(
-            context
-                .lifecycle_page()
-                .process_exit_custody()
+            carrick_el1_abi::Lifecycle::process_exit_custody(&*context.lifecycle_page())
                 .caller_reserved(),
         );
         let tid = context.thread().key().tid.raw();
