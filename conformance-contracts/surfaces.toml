@@ -966,6 +966,7 @@ surfaces = [
   { path = "crates/carrick-kernel/src/dispatch/rootfs_helpers.rs", contract = "kernel.copyout.owner-refusal" },
   { path = "crates/carrick-kernel/src/dispatch/routing.rs", contract = "core.entry.completion" },
   { path = "crates/carrick-kernel/src/dispatch/signal.rs", contract = "kernel.memory.owner-wait" },
+  { path = "crates/carrick-kernel/src/dispatch/stdio_deferral_tests.rs", contract = "kernel.scheduler.host-wait-handoff" },
   { path = "crates/carrick-kernel/src/dispatch/synchronous_fault_tests.rs", contract = "kernel.el1.signal-delivery-owner" },
   { path = "crates/carrick-kernel/src/dispatch/sysv.rs", contract = "kernel.ipc.permission-classes" },
   { path = "crates/carrick-kernel/src/dispatch/tests.rs", contract = "kernel.futex.contention" },
