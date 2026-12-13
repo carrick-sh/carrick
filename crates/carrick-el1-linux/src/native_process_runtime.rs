@@ -3506,11 +3506,14 @@ struct NativeRegistryState<'a, M: Clone, C: ProcessContext> {
     groups: BTreeMap<NativeGroupKey, (Arc<NativeProcessRuntime<'a, M, C>>, TaskKey)>,
     records: BTreeMap<NativeRecordKey, NativeExecutionKey>,
     by_process: BTreeMap<(usize, TaskKey), (NativeGroupKey, Vec<NativeExecutionKey>)>,
-    /// Exact rows a sibling's `fold_host_receipts` removed (and whose ring
-    /// receipt it minted) while the member's own ring lane was still
-    /// retiring. The lane's later `unregister_member` consumes its entry as
-    /// [`MemberUnregister::Folded`]; `unregister_process` drops the rest.
-    folded: alloc::collections::BTreeSet<(usize, TaskKey, NativeRecordKey)>,
+    /// The exact row (process and record incarnation) a sibling's
+    /// `fold_host_receipts` last removed, minting its ring receipt, per
+    /// carrier record slot. A member whose own ring lane is still retiring
+    /// settles on its entry ([`MemberUnregister::Folded`]). A host-retired
+    /// member's lane never comes back: keyed by slot, its entry is replaced
+    /// by the slot's next fold, so this stays bounded by the carrier's
+    /// records; `unregister_process` drops the process's entries.
+    folded: BTreeMap<(usize, u32), (usize, TaskKey, NativeRecordKey)>,
 }
 
 /// The admitted owner kind of a thread's group.
@@ -3662,7 +3665,9 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             *member.retirement.receipt.lock() = receipt;
             // The member's ring lane may still be retiring: it settles on
             // this exact fold instead of an index fault.
-            state.folded.insert((carrier, process, record_key));
+            state
+                .folded
+                .insert((record_key.0, record_key.1), (carrier, process, record_key));
         }
     }
 
@@ -3723,7 +3728,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 groups: BTreeMap::new(),
                 records: BTreeMap::new(),
                 by_process: BTreeMap::new(),
-                folded: alloc::collections::BTreeSet::new(),
+                folded: BTreeMap::new(),
             }),
         }
     }
@@ -5194,7 +5199,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .then_some(*key)
         });
         let record_key = Self::record_key(runtime.zone, record);
-        if state.folded.remove(&(carrier, process, record_key)) {
+        if Self::take_folded(&mut state, carrier, process, record_key) {
             // A sibling's entry folded this member's published host
             // retirement through the exact removal first (#4022).
             return if key.is_none() {
@@ -5255,10 +5260,23 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
     ) {
         let carrier = core::ptr::from_ref(runtime.zone).addr();
         let record_key = Self::record_key(runtime.zone, record);
-        self.state
-            .lock()
-            .folded
-            .remove(&(carrier, process, record_key));
+        let _ = Self::take_folded(&mut self.state.lock(), carrier, process, record_key);
+    }
+
+    /// Consume the fold entry only if it names exactly this process and
+    /// record incarnation.
+    fn take_folded(
+        state: &mut NativeRegistryState<'a, M, C>,
+        carrier: usize,
+        process: TaskKey,
+        record_key: NativeRecordKey,
+    ) -> bool {
+        let slot = (record_key.0, record_key.1);
+        if state.folded.get(&slot) != Some(&(carrier, process, record_key)) {
+            return false;
+        }
+        state.folded.remove(&slot);
+        true
     }
 
     #[cfg(test)]
@@ -5270,9 +5288,11 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
     fn unregister_process(&self, runtime: &NativeProcessRuntime<'a, M, C>, process: TaskKey) {
         let mut state = self.state.lock();
         let carrier = core::ptr::from_ref(runtime.zone).addr();
-        state.folded.retain(|(folded_carrier, folded_process, _)| {
-            (*folded_carrier, *folded_process) != (carrier, process)
-        });
+        state
+            .folded
+            .retain(|_, (folded_carrier, folded_process, _)| {
+                (*folded_carrier, *folded_process) != (carrier, process)
+            });
         let Some((group, members)) = state.by_process.remove(&(carrier, process)) else {
             return;
         };
