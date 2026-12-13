@@ -3032,16 +3032,15 @@ fn run_writing_stdin_after_lines(
 
 /// The release callback observes the live carrier once at the marker boundary.
 /// A failed precondition closes stdin without supplying the wake byte.
+type StdinRunOutput = (Vec<u8>, std::process::ExitStatus, Vec<u8>);
+
 fn run_writing_stdin_after_lines_checked(
     mut command: std::process::Command,
     ready: impl Fn(&[u8]) -> bool,
     give_up: Duration,
     write_on_give_up: bool,
     before_release: impl FnOnce() -> Result<(), String>,
-) -> (
-    (Vec<u8>, std::process::ExitStatus, Vec<u8>),
-    Result<(), String>,
-) {
+) -> (StdinRunOutput, Result<(), String>) {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
