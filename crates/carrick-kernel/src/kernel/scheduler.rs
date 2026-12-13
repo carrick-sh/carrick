@@ -11142,6 +11142,11 @@ mod tests {
             let owned = running.lease().blocked_continuation().unwrap();
             assert_eq!(owned.id(), continuation_id);
             assert_eq!(owned.zone_wait().unwrap().record, record);
+            assert_eq!(
+                owned.ready_event(),
+                Ok(crate::kernel::continuation::ContinuationEvent::Ready),
+                "the control claim must publish Ready on the exact zone registration"
+            );
 
             // This is the scheduler settlement used after a backend refuses load.
             scheduler
