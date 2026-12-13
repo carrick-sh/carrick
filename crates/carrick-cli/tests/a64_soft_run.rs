@@ -372,9 +372,17 @@ fn soft_run_bounded_with_release(
         ) {
             Ok(report) => report,
             Err(error) => {
+                let report = std::fs::read_to_string(&stall_report)
+                    .unwrap_or_else(|read| format!("no stall report: {read}"));
+                let child_state = child.try_wait().expect("inspect the CLI child");
+                let host_threads = stalled_threads(child.id(), Duration::from_millis(500));
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("SIGKILL fixture never established the root host wait: {error}");
+                let stderr = std::fs::read_to_string(&stderr)
+                    .unwrap_or_else(|read| format!("no stderr: {read}"));
+                panic!(
+                    "SIGKILL fixture never established the root host wait: {error}; child: {child_state:?}; host threads: {host_threads}; report: {report}; stderr: {stderr}"
+                );
             }
         };
         if !carrick_test_support::report_watch::soft_root_has_host_wait(&settled_report) {
