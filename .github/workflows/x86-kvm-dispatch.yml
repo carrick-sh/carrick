@@ -385,6 +385,8 @@ jobs:
           int main(void) { carrick_window_reclaim_probe(5, 0x8123456789abcdefULL, 0xfedcba9876543210ULL, 0x76543210f0e1d2c3ULL); return 0; }
           C
           cc -O2 -o "$RUNNER_TEMP/window-probe" "$RUNNER_TEMP/window-probe.c"
+          # The unprivileged job owns this log; sudo grants only tracer access.
+          # shellcheck disable=SC2024
           sudo bpftrace -B line scripts/bpftrace/window-reclaim-3977.bt \
             "$RUNNER_TEMP/window-probe" -c "$RUNNER_TEMP/window-probe" \
             > "$logs/capture-known-answer.log" 2>&1
