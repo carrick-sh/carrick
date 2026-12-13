@@ -940,8 +940,8 @@ where
             Ok(())
         }
         Commands::WitnessHunks(args) => {
-            let info = resolve_repo_info(cli.root.as_deref())?;
-            crate::witness_hunks::run(&info.repository_root, &args, writer)?;
+            let root = crate::witness_hunks::resolve_repo_root(cli.root.as_deref())?;
+            crate::witness_hunks::run(&root, &args, writer)?;
             Ok(())
         }
     }

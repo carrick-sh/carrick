@@ -158,6 +158,18 @@ where
     })
 }
 
+/// Resolve the repository root with inherited `GIT_*` overrides stripped, so
+/// `GIT_DIR` / `GIT_WORK_TREE` in the caller's environment can neither fail
+/// discovery nor redirect `--root` to a different checkout.
+pub(crate) fn resolve_repo_root(root: Option<&Path>) -> Result<PathBuf, WitnessHunksError> {
+    let start = match root {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    let out = git_checked(&start, ["rev-parse", "--show-toplevel"])?;
+    Ok(fs::canonicalize(out.stdout.trim())?)
+}
+
 fn validate_relative_repo_path(path: &str) -> Result<(), WitnessHunksError> {
     if path.is_empty() {
         return Err(WitnessHunksError::Msg("empty diff path".into()));
@@ -260,7 +272,9 @@ fn crate_dir_of_path(path: &str) -> Option<&str> {
 pub enum UnsupportedChangeKind {
     BinaryFile,
     RenameWithoutHunks,
+    RenameAcrossBoundary,
     ModeOnlyChange,
+    ModeChangeWithHunks,
     EmptyFileChange,
 }
 
@@ -277,7 +291,6 @@ pub struct UnsupportedChange {
 pub struct ParsedDiff {
     pub hunks: Vec<DiffHunk>,
     pub structural_changes: Vec<UnsupportedChange>,
-    pub file_headers_seen: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -316,6 +329,12 @@ pub struct HunkResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StaleWaiver {
+    pub id: String,
+    pub bound_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WitnessHunksReport {
     pub schema_version: u32,
     pub head: String,
@@ -330,6 +349,8 @@ pub struct WitnessHunksReport {
     pub killed: usize,
     pub survived: usize,
     pub waived: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_waivers: Vec<StaleWaiver>,
     pub unsupported_changes: Vec<UnsupportedChange>,
     pub duration_ms: u64,
     pub hunks: Vec<HunkResult>,
@@ -645,6 +666,33 @@ impl FileBlockState {
                     detail: format!("empty file {action} without textual hunks"),
                 });
             }
+        } else {
+            if self.is_rename
+                && let Some(ref from) = old_path
+                && is_candidate_production_path(from) != is_candidate_production_path(&path)
+            {
+                out.push(UnsupportedChange {
+                    detail: format!(
+                        "renamed across production/test boundary from {from} to {path} (hunk revert cannot undo the move)"
+                    ),
+                    path: path.clone(),
+                    old_path: old_path.clone(),
+                    kind: UnsupportedChangeKind::RenameAcrossBoundary,
+                });
+            }
+            if self.old_mode.is_some() && self.new_mode.is_some() && self.old_mode != self.new_mode
+            {
+                let om = self.old_mode.as_deref().unwrap_or("?");
+                let nm = self.new_mode.as_deref().unwrap_or("?");
+                out.push(UnsupportedChange {
+                    path,
+                    old_path,
+                    kind: UnsupportedChangeKind::ModeChangeWithHunks,
+                    detail: format!(
+                        "file mode changed from {om} to {nm} alongside textual hunks (hunk revert does not undo mode change)"
+                    ),
+                });
+            }
         }
     }
 }
@@ -654,7 +702,6 @@ impl FileBlockState {
 pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
     let mut hunks = Vec::new();
     let mut structural_changes = Vec::new();
-    let mut file_headers_seen = 0usize;
     let mut st = FileBlockState::default();
     let mut cur: Option<DiffHunk> = None;
 
@@ -664,7 +711,6 @@ pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
                 hunks.push(finalize_hunk(h));
             }
             st.flush_structural(&mut structural_changes);
-            file_headers_seen += 1;
             let (old_p, new_p) = parse_diff_git_pair(rest)?;
             st = FileBlockState {
                 active: true,
@@ -742,7 +788,6 @@ pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
             }
         } else if let Some(p) = line.strip_prefix("+++ ") {
             let p = parse_header_path(p, "b/")?;
-            file_headers_seen += 1;
             if p == "/dev/null" {
                 st.is_del = true;
             } else {
@@ -758,7 +803,6 @@ pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
     Ok(ParsedDiff {
         hunks,
         structural_changes,
-        file_headers_seen,
     })
 }
 
@@ -1077,6 +1121,33 @@ impl FileSyntaxInfo {
         saw_test
     }
 
+    /// True when `start..=start+count-1` lies strictly inside the interior of a
+    /// single test span (not touching its opening or closing delimiter line),
+    /// proving that deleting/inserting these lines cannot open or close a
+    /// `#[cfg(test)]` block around adjacent production code.
+    fn strictly_inside_single_test_span(&self, start: usize, count: usize) -> bool {
+        if count == 0 || start == 0 {
+            return false;
+        }
+        let end = start + count - 1;
+        self.test_line_spans
+            .iter()
+            .any(|&(ts_start, ts_end)| ts_start < start && ts_end > end)
+    }
+
+    /// True when the zero-line gap immediately after `anchor` lies strictly
+    /// inside a single test span (between `anchor` and `anchor + 1`, both
+    /// strictly test-only inside the same span).
+    fn gap_inside_single_test_span(&self, anchor: usize) -> bool {
+        anchor > 0
+            && self.strict_test_at(anchor)
+            && self.strict_test_at(anchor + 1)
+            && self
+                .test_line_spans
+                .iter()
+                .any(|&(ts_start, ts_end)| ts_start <= anchor && ts_end > anchor)
+    }
+
     /// True when every `test_line_spans` entry overlapping `start..=end` lies
     /// completely inside `start..=end` (proving the hunk added/deleted whole
     /// self-contained test items rather than attaching/stripping `#[cfg(test)]`
@@ -1266,11 +1337,12 @@ pub(crate) fn is_strictly_test_only_hunk(
     let head_ok = if hunk.changed_new_count > 0 {
         head.range_is_strictly_test(hunk.changed_new_start, hunk.changed_new_count)
     } else {
-        // Pure deletion on head side: either strictly inside an existing test
-        // block on head, or whole self-contained test item(s) removed from base
-        // without crossing a multiline prod token on head.
-        (head.strict_test_at(hunk.changed_new_start)
-            && head.strict_test_at(hunk.changed_new_start + 1))
+        // Pure deletion on head side: either strictly interior to a single
+        // test span on BOTH base and head (so deleting a closing `}` cannot
+        // swallow following production items), or whole self-contained test
+        // item(s) removed from base without crossing a multiline prod token.
+        (base.strictly_inside_single_test_span(hunk.changed_old_start, hunk.changed_old_count)
+            && head.gap_inside_single_test_span(hunk.changed_new_start))
             || (!head.prod_token_crosses_after(hunk.changed_new_start)
                 && base.range_contains_all_overlapping_test_spans(
                     hunk.changed_old_start,
@@ -1284,12 +1356,14 @@ pub(crate) fn is_strictly_test_only_hunk(
     if hunk.changed_old_count > 0 {
         base.range_is_strictly_test(hunk.changed_old_start, hunk.changed_old_count)
     } else {
-        // Pure insertion on base side: either strictly inside an existing test
-        // block on base, or brand-new whole self-contained test item(s) added
-        // on head without capturing pre-existing base lines (e.g. adding
-        // `#[cfg(test)]` above an existing prod fn fails this check!).
-        (base.strict_test_at(hunk.changed_old_start)
-            && base.strict_test_at(hunk.changed_old_start + 1))
+        // Pure insertion on base side: either strictly interior to a single
+        // existing test span on BOTH base and head, or brand-new whole
+        // self-contained test item(s) added on head without capturing
+        // pre-existing base lines (e.g. adding `#[cfg(test)]` above an
+        // existing prod fn fails this check!).
+        (base.gap_inside_single_test_span(hunk.changed_old_start)
+            && head
+                .strictly_inside_single_test_span(hunk.changed_new_start, hunk.changed_new_count))
             || (!base.prod_token_crosses_after(hunk.changed_old_start)
                 && head.range_contains_all_overlapping_test_spans(
                     hunk.changed_new_start,
@@ -2131,6 +2205,16 @@ pub fn render_markdown(report: &WitnessHunksReport) -> String {
         };
         out.push_str(&format!("| `{}` | {status} | {detail} |\n", h.id));
     }
+    if !report.stale_waivers.is_empty() {
+        out.push_str(&format!(
+            "\nNote: ignored {} stale waiver(s) not bound to `{}`:\n",
+            report.stale_waivers.len(),
+            report.head
+        ));
+        for sw in &report.stale_waivers {
+            out.push_str(&format!("- `{}` (bound to `{}`)\n", sw.id, sw.bound_sha));
+        }
+    }
     if !report.unsupported_changes.is_empty() {
         out.push_str("\n| Unsupported production change | Kind | Detail |\n| --- | --- | --- |\n");
         for u in &report.unsupported_changes {
@@ -2276,14 +2360,23 @@ pub fn run(
             let b = rev(args.base.as_deref().unwrap_or("HEAD~1"))?;
             let out = git_checked(
                 repo_root,
-                ["diff", "-U0", "--no-color", "--no-ext-diff", &b, &head_sha],
+                [
+                    "diff",
+                    "-U0",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    &b,
+                    &head_sha,
+                ],
             )?;
             (out.stdout, Some(b), None)
         }
     };
 
     let parsed = parse_diff(&diff_text)?;
-    if args.patch.is_some() && parsed.file_headers_seen == 0 && parsed.hunks.is_empty() {
+    if args.patch.is_some() && parsed.hunks.is_empty() && parsed.structural_changes.is_empty() {
         return Err(WitnessHunksError::Msg(
             "patch does not contain a valid unified diff".into(),
         ));
@@ -2444,6 +2537,19 @@ pub fn run(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let stale_waivers: Vec<StaleWaiver> = waivers
+        .stale
+        .iter()
+        .map(|(id, bound_sha)| {
+            eprintln!(
+                "witness-hunks: note: ignoring stale waiver for {id} (bound to {bound_sha}, head is {head_sha})"
+            );
+            StaleWaiver {
+                id: id.clone(),
+                bound_sha: bound_sha.clone(),
+            }
+        })
+        .collect();
     let unsupported_count = unsupported_changes.len();
     let report = WitnessHunksReport {
         schema_version: 1,
@@ -2457,6 +2563,7 @@ pub fn run(
         killed,
         survived,
         waived,
+        stale_waivers,
         unsupported_changes,
         duration_ms: started.elapsed().as_millis() as u64,
         hunks: results,
@@ -2729,6 +2836,59 @@ mod tests {
             md.contains("| `crates/mini/src/lib.rs:1` | SURVIVED | — |"),
             "{md}"
         );
+
+        // Moving the closing `}` of `#[cfg(test)] mod t` down past a production
+        // function must NOT skip the deletion hunk of the old `}` line.
+        let base_move = concat!(
+            "#[cfg(test)]\n",                                          // 1
+            "mod t {\n",                                               // 2
+            "    #[test]\n",                                           // 3
+            "    fn check_kept() { assert_eq!(super::kept(), 2); }\n", // 4
+            "}\n",                                                     // 5
+            "pub fn prod() -> u32 { 1 }\n",                            // 6
+            "pub fn kept() -> u32 { 2 }\n",                            // 7
+        );
+        let head_move = concat!(
+            "#[cfg(test)]\n",                                          // 1
+            "mod t {\n",                                               // 2
+            "    #[test]\n",                                           // 3
+            "    fn check_kept() { assert_eq!(super::kept(), 2); }\n", // 4
+            "pub fn prod() -> u32 { 1 }\n",                            // 5
+            "}\n",                                                     // 6
+            "pub fn kept() -> u32 { 2 }\n",                            // 7
+        );
+        let dir2 = tempfile::tempdir().unwrap();
+        let (base2, head2) = setup_mini_repo(dir2.path(), base_move, head_move);
+        let diff2 = git_checked(
+            dir2.path(),
+            [
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                &base2,
+                &head2,
+            ],
+        )
+        .unwrap()
+        .stdout;
+        let hunks2 = parse_diff_hunks(&diff2).unwrap();
+        assert_eq!(hunks2.len(), 2, "expected 2 hunks for moving `}}`: {diff2}");
+        let (kept2, st2, sc2) = filter_production_hunks(
+            dir2.path(),
+            BaseSource::GitRev {
+                repo_root: dir2.path(),
+                rev: &base2,
+            },
+            hunks2,
+        );
+        assert_eq!(
+            (kept2.len(), st2, sc2),
+            (2, 0, 0),
+            "neither hunk moving `}}` past a production item may be skipped as test-only"
+        );
     }
 
     #[test]
@@ -2970,10 +3130,27 @@ mod tests {
             "diff --git a/crates/foo/src/run.sh b/crates/foo/src/run.sh\n",
             "old mode 100644\n",
             "new mode 100755\n",
+            "diff --git a/crates/foo/src/prod.rs b/crates/foo/tests/prod.rs\n",
+            "similarity index 90%\n",
+            "rename from crates/foo/src/prod.rs\n",
+            "rename to crates/foo/tests/prod.rs\n",
+            "--- a/crates/foo/src/prod.rs\n",
+            "+++ b/crates/foo/tests/prod.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn x() -> u8 { 1 }\n",
+            "+pub fn x() -> u8 { 2 }\n",
+            "diff --git a/crates/foo/src/exec.sh b/crates/foo/src/exec.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "--- a/crates/foo/src/exec.sh\n",
+            "+++ b/crates/foo/src/exec.sh\n",
+            "@@ -1 +1 @@\n",
+            "-echo 1\n",
+            "+echo 2\n",
         );
         let parsed = parse_diff(diff).unwrap();
-        assert!(parsed.hunks.is_empty());
-        assert_eq!(parsed.structural_changes.len(), 2);
+        assert_eq!(parsed.hunks.len(), 2);
+        assert_eq!(parsed.structural_changes.len(), 4);
         assert_eq!(
             parsed.structural_changes[0].kind,
             UnsupportedChangeKind::RenameWithoutHunks
@@ -2985,6 +3162,14 @@ mod tests {
         assert_eq!(
             parsed.structural_changes[1].kind,
             UnsupportedChangeKind::ModeOnlyChange
+        );
+        assert_eq!(
+            parsed.structural_changes[2].kind,
+            UnsupportedChangeKind::RenameAcrossBoundary
+        );
+        assert_eq!(
+            parsed.structural_changes[3].kind,
+            UnsupportedChangeKind::ModeChangeWithHunks
         );
     }
 
@@ -3226,7 +3411,8 @@ mod tests {
         );
         let (base, head) = setup_mini_repo(root, base_lib, head_lib);
 
-        // 1. HTML error page passed to --patch must fail non-zero.
+        // 1. HTML error page OR truncated diff header with no hunks passed to
+        // --patch must fail non-zero.
         let bad_patch = dir.path().join("error.html");
         fs::write(&bad_patch, "<html><body>404 Not Found</body></html>\n").unwrap();
         let args = WitnessHunksArgs {
@@ -3247,6 +3433,19 @@ mod tests {
             err.to_string().contains("valid unified diff"),
             "expected unrecognized patch refusal, got: {err}"
         );
+        let trunc_patch = dir.path().join("truncated.patch");
+        fs::write(
+            &trunc_patch,
+            "diff --git a/crates/mini/src/lib.rs b/crates/mini/src/lib.rs\n--- a/crates/mini/src/lib.rs\n+++ b/crates/mini/src/lib.rs\n",
+        )
+        .unwrap();
+        let mut args_trunc = args.clone();
+        args_trunc.patch = Some(trunc_patch);
+        let err_trunc = run(root, &args_trunc, &mut Vec::new()).unwrap_err();
+        assert!(
+            err_trunc.to_string().contains("valid unified diff"),
+            "expected truncated header-only patch refusal, got: {err_trunc}"
+        );
 
         // 2. Non-Rust production file (.c / .ld) under crates/ must be evaluated
         // and report SURVIVED if unwitnessed.
@@ -3265,7 +3464,7 @@ mod tests {
         let head_c = git_commit(root, "edit c shim");
         let args_c = WitnessHunksArgs {
             base: Some(base_c),
-            head: head_c,
+            head: head_c.clone(),
             patch: None,
             packages: vec![],
             tests: vec!["check_ok".into()],
@@ -3292,7 +3491,7 @@ mod tests {
         fs::write(root.join("crates/mini/src/blob.bin"), [0u8, 1, 2, 3, 255]).unwrap();
         let head_bin = git_commit(root, "add bin");
         let args_bin = WitnessHunksArgs {
-            base: Some(base),
+            base: Some(head_c),
             head: head_bin,
             patch: None,
             packages: vec!["mini".into()],
@@ -3307,10 +3506,10 @@ mod tests {
         let mut buf_bin = Vec::new();
         let err_bin = run(root, &args_bin, &mut buf_bin).unwrap_err();
         assert!(
-            matches!(err_bin, WitnessHunksError::Unsupported(_))
-                || matches!(err_bin, WitnessHunksError::Survived(_)),
-            "expected binary/non-rust diff to fail non-zero, got: {err_bin}"
+            matches!(err_bin, WitnessHunksError::Unsupported(1)),
+            "expected binary diff to fail Unsupported(1), got: {err_bin}"
         );
+        let _ = base;
         let md_bin = String::from_utf8(buf_bin).unwrap();
         assert!(
             md_bin.contains("crates/mini/src/blob.bin") && md_bin.contains("BinaryFile"),
@@ -3433,18 +3632,35 @@ mod tests {
             "expected stale waiver note in report:\n{md_stale}"
         );
 
-        // Visible waiver bound to exact tested head SHA succeeds.
+        // Visible waiver bound to exact tested head SHA succeeds; a shifted
+        // stale waiver for another line still emits a visible ignored note.
         fs::write(
             &wf,
-            format!("witness-waiver: crates/mini/src/lib.rs:6 @{head} diag\n"),
+            format!(
+                "witness-waiver: crates/mini/src/lib.rs:6 @{head} diag\nwitness-waiver: crates/mini/src/lib.rs:999 @{SHA_B} shifted old waiver\n"
+            ),
         )
         .unwrap();
         let mut buf2 = Vec::new();
         run(root, &args, &mut buf2).expect("waived run must succeed");
+        let md2 = String::from_utf8(buf2).unwrap();
         assert!(
-            String::from_utf8(buf2)
-                .unwrap()
-                .contains("| `crates/mini/src/lib.rs:6` | WAIVED | diag |")
+            md2.contains("| `crates/mini/src/lib.rs:6` | WAIVED | diag |"),
+            "{md2}"
         );
+        assert!(
+            md2.contains("Note: ignored 1 stale waiver(s)")
+                && md2.contains(&format!(
+                    "`crates/mini/src/lib.rs:999` (bound to `{SHA_B}`)"
+                )),
+            "expected visible note for shifted stale waiver:\n{md2}"
+        );
+        let j2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(
+            j2["stale_waivers"][0]["id"].as_str(),
+            Some("crates/mini/src/lib.rs:999")
+        );
+        assert_eq!(j2["stale_waivers"][0]["bound_sha"].as_str(), Some(SHA_B));
     }
 }
