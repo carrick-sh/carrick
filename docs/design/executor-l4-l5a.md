@@ -461,8 +461,7 @@ There is no second queue for the ring's object wait. Owner-memory
 release uses its existing release ticket's enrol/probe operation.
 Post-enrolment cancellation detaches the exact waiter through the
 object-wait owner’s existing detach operation
-(`carrick-kernel/src/kernel/objects/object_wait.rs:785,921`,
-refresh path at the L4a join);
+(`carrick-sched-core/src/object_wait.rs:785,921`);
 `ReleaseTicket::cancel` handles only pre-park custody. Both paths
 sample the typed cause before pin release. Before pin release,
 prove the last admitted edit relinquished custody. The memory-owner
