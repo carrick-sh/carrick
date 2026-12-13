@@ -937,6 +937,12 @@ pub(crate) struct SoftA64RunTally {
     idle_root_claimant: Option<(ThreadKey, carrick_core_abi::EntryMmKey)>,
     #[cfg(test)]
     loaded_el0_faults: Vec<LoadedEl0Fault>,
+    #[cfg(test)]
+    native_fault_loaded: Vec<u64>,
+    #[cfg(test)]
+    native_fault_idle: Vec<u64>,
+    #[cfg(test)]
+    native_fault_resolutions: Vec<(u64, bool)>,
 }
 
 #[cfg(test)]
@@ -1131,6 +1137,12 @@ impl SoftA64ExitService {
             service.request().operation,
             carrick_core_abi::service::ServiceOperation::Fault(_)
         ) {
+            #[cfg(test)]
+            if let carrick_core_abi::service::ServiceOperation::Fault(fault) =
+                service.request().operation
+            {
+                self.report(|report| report.native_fault_loaded.push(fault.address.raw()))?;
+            }
             return self.finish_fault_service(lane, service);
         }
         if matches!(
@@ -1252,6 +1264,12 @@ impl SoftA64ExitService {
                     .set_sys_reg(carrick_hal::SysReg::Ttbr0, saved)?;
             }
             let (resolved, _owner_waits) = resolve_result.map_err(TrapError::Hypervisor)?;
+            #[cfg(test)]
+            self.report(|report| {
+                report
+                    .native_fault_resolutions
+                    .push((fault.address.raw(), resolved));
+            })?;
             Ok(resolved)
         })?;
         for target in effects.sgi_slots() {
@@ -2943,6 +2961,12 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                 service.request().operation,
                 carrick_core_abi::service::ServiceOperation::Fault(_)
             ) {
+                #[cfg(test)]
+                if let carrick_core_abi::service::ServiceOperation::Fault(fault) =
+                    service.request().operation
+                {
+                    self.report(|report| report.native_fault_idle.push(fault.address.raw()))?;
+                }
                 self.finish_fault_service(lane, service)?;
                 return Ok(IdleStop::Idle);
             }
@@ -3695,9 +3719,15 @@ mod loaded_first_touch_tests {
 
         let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let mut loaded_el0_faults = Vec::new();
+        let mut native_fault_loaded = Vec::new();
+        let mut native_fault_idle = Vec::new();
+        let mut native_fault_resolutions = Vec::new();
         let (_, metrics, terminal) =
             execute_root_reporting(&config, RootDriverStop::default(), None, |report| {
-                loaded_el0_faults.clone_from(&report.loaded_el0_faults)
+                loaded_el0_faults.clone_from(&report.loaded_el0_faults);
+                native_fault_loaded.clone_from(&report.native_fault_loaded);
+                native_fault_idle.clone_from(&report.native_fault_idle);
+                native_fault_resolutions.clone_from(&report.native_fault_resolutions);
             })
             .expect("the grow-down fixture must finish through the production root driver");
         assert_eq!(
@@ -3712,7 +3742,7 @@ mod loaded_first_touch_tests {
             .find(|fault| fault.far == expected_far && fault.elr == expected_elr)
             .unwrap_or_else(|| {
                 panic!(
-                    "grow-down store at PC {expected_elr:#x} did not reach loaded EL0 fault service for {expected_far:#x}: {loaded_el0_faults:?}"
+                    "grow-down store at PC {expected_elr:#x} did not reach loaded EL0 fault service for {expected_far:#x}: el0={loaded_el0_faults:?}, native_loaded={native_fault_loaded:?}, native_idle={native_fault_idle:?}, native_resolutions={native_fault_resolutions:?}"
                 )
             });
         assert_eq!(
