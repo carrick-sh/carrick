@@ -2874,12 +2874,9 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             let slot = lane.seat().zone_slot().ok_or_else(|| {
                 TrapError::Hypervisor("soft A64 idle root exit without zone slot".into())
             })?;
-            let SoftSeatView { engine, zone, .. } = lane.seat_mut().view()?;
+            let engine = lane.seat_mut().engine_mut()?;
             let maintenance_root = engine.vm().carrier_maintenance_root()?;
             let exit = IdleRootExit::settle(slot, status, binding, || {
-                if let Some(zone) = zone {
-                    zone.vacate_task_slot();
-                }
                 engine
                     .vcpu_mut()
                     .set_sys_reg(carrick_hal::SysReg::Ttbr0, maintenance_root.raw())
