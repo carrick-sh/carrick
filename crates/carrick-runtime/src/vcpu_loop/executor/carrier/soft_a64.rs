@@ -3651,12 +3651,12 @@ fn drive_root_pool(
 /// one. A report never ends or fails a run.
 const STALL_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// A root read is settled in EL1's parked host record while the executor
-/// still owns the idle entry. The record's identity and saved syscall frame
-/// keep another thread's wait from releasing this fixture.
+/// The fixture's root has no object wait except its pipe read. The enrolled
+/// operation and exact root identity keep another thread's wait from
+/// releasing the worker, without reading a live record's syscall frame.
 #[derive(Debug, PartialEq, Eq)]
 enum RootReadWaitEvidence {
-    ZoneParkedRead,
+    ZoneParkedObjectWait,
     Absent,
 }
 
@@ -3682,13 +3682,11 @@ fn root_read_wait_evidence(root: &carrick_kernel::kernel::Thread) -> RootReadWai
     if key != root.key() {
         return RootReadWaitEvidence::Absent;
     }
-    // SAFETY: a Parked record is not current on a guest CPU, so its saved
-    // syscall frame is stable for this diagnostic snapshot.
-    let frame = unsafe { parked.ctx_mut() };
-    if frame.native.x[8] == 63 {
-        RootReadWaitEvidence::ZoneParkedRead
-    } else {
-        RootReadWaitEvidence::Absent
+    match parked.object_wait_census() {
+        Some(wait) if wait.queue != 0 && wait.operation != 0 => {
+            RootReadWaitEvidence::ZoneParkedObjectWait
+        }
+        _ => RootReadWaitEvidence::Absent,
     }
 }
 
