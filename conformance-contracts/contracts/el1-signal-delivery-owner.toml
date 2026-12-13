@@ -32,9 +32,6 @@
 # This family's contract expectations, bindings and budgets are unchanged.
 # #1093 S4c slice a: `carrick-signal-core/src/policy.rs` defines the neutral
 # `ExecPastNoReturn` (`Signal::SEGV`) verdict and `host_test_support.rs` adds
-# #4005: soft A64 retirement adds only a USDT diagnostic receipt after the
-# existing host retirement publication. Signal ownership, delivery, work
-# budgets and guest output are unchanged; existing bindings remain authority.
 # dual-ISA post-no-return exec witnesses bound under process.exec.custody.
 # Signal-frame delivery semantics, bindings and budgets are unchanged.
 # #2070: signal-frame setup preserves CopyOutcome::NotYet on PortalOwnerWait and
