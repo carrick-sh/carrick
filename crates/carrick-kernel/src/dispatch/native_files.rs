@@ -4883,26 +4883,61 @@ mod tests {
     }
 
     /// #3963 round 2 (director ruling): the fd setters are strict. A host
-    /// refusal of the mode or owner write on the verified copy of a held
-    /// lower file (an injected `EDQUOT`, armed only once the copy is
-    /// verified so it hits the setter, not the copy-up) answers the Linux
-    /// errno, publishes nothing (the held fd still reports the lower), and
-    /// counts no held-lower refusal. Red with either setter's result
-    /// discarded: the call answered 0.
+    /// refusal of the mode write, stale-override removal, owner write, or
+    /// chown set-ID cleanup on the verified copy of a held lower file (an
+    /// injected `EDQUOT`, armed only once the copy is verified so it hits the
+    /// setter, not the copy-up) answers the Linux errno, publishes nothing
+    /// (the held fd still reports the lower), and counts no held-lower
+    /// refusal. Red with any setter's result discarded: the call answered 0.
     fn held_lower_setter_failure_is_its_linux_errno(x86: bool) {
         use carrick_vfs::fs_backend::host::test_copy_up_fault::{self, Step};
-        let held = HeldLower::new(x86, &["refused"]);
+        let held =
+            HeldLower::with_modes(x86, &["refused", "refused-setid"], Some(&[0o644, 0o4440]));
         let fd = held.open(b"/usr/lib/refused");
         let before = held.fstat(fd);
         assert_eq!(before.2, 0o100_644, "x86={x86}: the fixture mode");
-        // 0o440 lacks owner read-write, so the guest mode is written as the
-        // guest-mode xattr; the owner always is.
-        for (step, numbers, args) in [
-            (Step::ModeXattr, FCHMOD, [fd as u64, 0o440, 0, 0, 0, 0]),
+        let setid_fd = held.open(b"/usr/lib/refused-setid");
+        let setid_before = held.fstat(setid_fd);
+        assert_eq!(
+            setid_before.2, 0o104_440,
+            "x86={x86}: the set-ID fixture mode"
+        );
+        // 0o440 lacks owner read-write (guest-mode xattr write); 0o600 keeps
+        // owner read-write (stale guest-mode override removal); owner always
+        // writes xattrs; chown on 0o4440 clears setuid to 0o0440 (mode xattr
+        // write inside `fclear_setid_on_chown`).
+        for (label, target_fd, expected_before, step, numbers, args) in [
             (
+                "fchmod-xattr-write",
+                fd,
+                before,
+                Step::ModeXattr,
+                FCHMOD,
+                [fd as u64, 0o440, 0, 0, 0, 0],
+            ),
+            (
+                "fchmod-override-remove",
+                fd,
+                before,
+                Step::ModeXattr,
+                FCHMOD,
+                [fd as u64, 0o600, 0, 0, 0, 0],
+            ),
+            (
+                "fchown-owner-write",
+                fd,
+                before,
                 Step::OwnerXattr,
                 FCHOWN,
                 [fd as u64, 0x8001_2345, 0x4003_6789, 0, 0, 0],
+            ),
+            (
+                "fchown-setid-cleanup",
+                setid_fd,
+                setid_before,
+                Step::ModeXattr,
+                FCHOWN,
+                [setid_fd as u64, 0x8001_2345, 0x4003_6789, 0, 0, 0],
             ),
         ] {
             crate::dispatch::fs::test_pause::HELD_LOWER_VERIFIED.arm(Box::new(move || {
@@ -4913,17 +4948,17 @@ mod tests {
             test_copy_up_fault::disarm();
             assert!(
                 consumed,
-                "x86={x86}: {step:?}: the injected fault never fired"
+                "x86={x86}: {label} ({step:?}): the injected fault never fired"
             );
             assert_eq!(
                 rc,
                 -i64::from(crate::linux_abi::LINUX_EDQUOT.get()),
-                "x86={x86}: {step:?}: a refused setter on the verified copy"
+                "x86={x86}: {label} ({step:?}): a refused setter on the verified copy"
             );
             assert_eq!(
-                held.fstat(fd),
-                before,
-                "x86={x86}: {step:?}: a failed setter published the re-target"
+                held.fstat(target_fd),
+                expected_before,
+                "x86={x86}: {label} ({step:?}): a failed setter published the re-target"
             );
         }
         for reason in [

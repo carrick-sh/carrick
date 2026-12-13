@@ -4268,6 +4268,43 @@ fn fremove_xattr(
     }
 }
 
+/// Remove xattr `name` on `fd`: absent (`XATTR_ABSENT_ERRNO`) or unsupported
+/// xattrs (`EOPNOTSUPP`/`ENOTSUP`/`ENOSYS`) succeed because no override can
+/// remain; any other host refusal returns its host errno (#3963).
+fn try_fremove_xattr(
+    coherence: Option<&crate::fs_resolve_cache::FsCacheCoherence>,
+    fd: std::os::fd::RawFd,
+    name: &[u8],
+) -> Result<(), i32> {
+    #[cfg(any(test, feature = "test-support"))]
+    let injected = test_copy_up_fault::xattr(name);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let injected: Option<i32> = None;
+    let result = match injected {
+        Some(errno) => Err(errno),
+        // SAFETY: `fd` is a live host descriptor and `name` is NUL-terminated.
+        None => match unsafe { carrick_portable::fremovexattr(fd, name.as_ptr().cast()) } {
+            rc if rc < 0 => {
+                let errno = carrick_portable::errno();
+                if errno == XATTR_ABSENT_ERRNO
+                    || errno == libc::EOPNOTSUPP
+                    || errno == libc::ENOTSUP
+                    || errno == libc::ENOSYS
+                {
+                    Ok(())
+                } else {
+                    Err(errno)
+                }
+            }
+            _ => Ok(()),
+        },
+    };
+    if let Some(coherence) = coherence {
+        coherence.bump_meta_generation();
+    }
+    result
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub static HOST_XATTR_READS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -4421,10 +4458,10 @@ pub(crate) fn fset_mode(
             return Err(carrick_portable::errno());
         }
         if owner_ok {
-            // A stale override is usually absent; removing it is
-            // best-effort, as the host mode now carries the guest mode.
-            fremove_xattr(coherence, fd, CARRICK_MODE_XATTR);
-            return Ok(());
+            // A missing override or a filesystem without xattrs succeeds
+            // because no override can remain; any other refusal surfaces so a
+            // stale guest-mode override cannot silently win over `fchmod`.
+            return try_fremove_xattr(coherence, fd, CARRICK_MODE_XATTR);
         }
     }
     try_fset_u32_xattr(coherence, fd, CARRICK_MODE_XATTR, mode)
