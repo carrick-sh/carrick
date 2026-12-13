@@ -236,3 +236,16 @@ fn compile_affinity_count_fixture(dir: &std::path::Path) -> &'static str {
     );
     NAME
 }
+
+#[path = "support/forward_progress.rs"]
+mod forward_progress;
+
+/// #4034 K1/K3 initial site: CPU B completes forwards while CPU A is inside
+/// the stdout sink reached by its first dispatch.
+#[test]
+fn soft_initial_sink_admits_peer_forward() {
+    forward_progress::initial_sink_admits_peer_forward(
+        hvpatch_soft_run_spec(),
+        "4034-soft-initial-sink",
+    );
+}
