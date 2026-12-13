@@ -15,7 +15,7 @@ struct KillForwardedGetcwd(Arc<AtomicUsize>);
 
 impl SyscallObserver for KillForwardedGetcwd {
     fn on_syscall(&self, _: &ProcessInfo<'_>, call: &SyscallInfo<'_>) -> SyscallAction {
-        if call.canonical_number() == carrick_personality_linux::crossing::nr::GETCWD {
+        if call.canonical_number() == carrick_abi::syscall::nr::GETCWD {
             self.0.fetch_add(1, Ordering::SeqCst);
             SyscallAction::Kill(carrick_kernel::dispatch::Signal(31))
         } else {
