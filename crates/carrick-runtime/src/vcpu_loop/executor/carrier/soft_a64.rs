@@ -926,23 +926,38 @@ pub(crate) struct SoftA64ExitService {
     external_signals: HostSignalIngressProducer,
     native_terminal_wakes:
         parking_lot::Mutex<Option<carrick_kernel::kernel::objects::ThreadLifecycleLease>>,
+    #[cfg(test)]
+    idle_observations: Option<Arc<parking_lot::Mutex<IdleRootObservations>>>,
 }
 
 #[cfg(test)]
-struct IdleRootCrossing {
+pub(crate) struct IdleRootCrossing {
     binding: carrick_core_abi::ExecutionBinding,
     ttbr0: u64,
     maintenance_root: carrick_mem::memory::CarrierMaintenanceRoot,
     installed_space: u64,
 }
 
-/// Test-only observations of the real crossing and claimant. The global
-/// host lease serializes the production-root witnesses that read this slot.
 #[cfg(test)]
-static IDLE_ROOT_OBSERVATIONS: parking_lot::Mutex<(
+pub(crate) type IdleRootObservations = (
     Option<IdleRootCrossing>,
     Option<(ThreadKey, carrick_core_abi::EntryMmKey)>,
-)> = parking_lot::Mutex::new((None, None));
+);
+
+#[cfg(test)]
+type SoftA64Shared = (
+    SharedForwardHost,
+    CarrierCapabilities,
+    Arc<super::CarrierRunReport<SoftRunTally>>,
+    Option<Arc<parking_lot::Mutex<IdleRootObservations>>>,
+);
+
+#[cfg(not(test))]
+type SoftA64Shared = (
+    SharedForwardHost,
+    CarrierCapabilities,
+    Arc<super::CarrierRunReport<SoftRunTally>>,
+);
 
 impl SoftA64ExitService {
     fn unserved(what: &str) -> TrapError {
@@ -1516,7 +1531,9 @@ impl SoftA64ExitService {
         let exit = self.publish_native_root_exit(lane, status)?;
         #[cfg(test)]
         {
-            IDLE_ROOT_OBSERVATIONS.lock().1 = Some((owner, task.shared().mm().id().entry_key()));
+            if let Some(observations) = &self.idle_observations {
+                observations.lock().1 = Some((owner, task.shared().mm().id().entry_key()));
+            }
         }
         Ok(Some(exit))
     }
@@ -2532,21 +2549,19 @@ impl SoftA64ExitService {
 impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
     /// The run's forward host, the carrier capability profile the soft
     /// root lane refuses calls against, and the run's tally.
-    type Shared = (
-        SharedForwardHost,
-        CarrierCapabilities,
-        Arc<super::CarrierRunReport<SoftRunTally>>,
-    );
+    type Shared = SoftA64Shared;
     type RunExit = GuestTerminal;
     type Ingress = LoadedHostIngress;
 
-    fn create((host, capabilities, report): &Self::Shared) -> Self {
+    fn create(shared: &Self::Shared) -> Self {
         Self {
-            host: host.clone(),
-            capabilities: *capabilities,
-            report: Arc::clone(report),
+            host: shared.0.clone(),
+            capabilities: shared.1,
+            report: Arc::clone(&shared.2),
             external_signals: HostSignalIngressProducer::new(),
             native_terminal_wakes: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            idle_observations: shared.3.clone(),
         }
     }
 
@@ -2845,12 +2860,14 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                     TrapError::Hypervisor("soft A64 idle root exit without zone tables".into())
                 })?;
                 let ttbr0 = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
-                IDLE_ROOT_OBSERVATIONS.lock().0 = Some(IdleRootCrossing {
-                    binding: exit.binding(),
-                    ttbr0,
-                    maintenance_root,
-                    installed_space: zone.installed_space(slot),
-                });
+                if let Some(observations) = &self.idle_observations {
+                    observations.lock().0 = Some(IdleRootCrossing {
+                        binding: exit.binding(),
+                        ttbr0,
+                        maintenance_root,
+                        installed_space: zone.installed_space(slot),
+                    });
+                }
             }
             return Ok(IdleStop::RootExit(exit));
         }
@@ -3033,7 +3050,13 @@ pub fn run_soft_a64_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
     stall_report: Option<&std::path::Path>,
 ) -> Result<(SoftProcessRun<HostBlockRunner>, CarrierRunMetrics), String> {
-    let (run, metrics, _) = execute_root(config, RootDriverStop::default(), stall_report)?;
+    let (run, metrics, _) = execute_root(
+        config,
+        RootDriverStop::default(),
+        stall_report,
+        #[cfg(test)]
+        None,
+    )?;
     Ok((run, metrics))
 }
 
@@ -3090,6 +3113,8 @@ pub(crate) fn run_prepared_soft_a64_root(
         None,
         &seats,
         Some(boot.into_carrier()),
+        #[cfg(test)]
+        None,
     );
     let Some(mut carrier) = seats.take_back() else {
         return Err(RuntimeError::CarrierFailed(driven.err().unwrap_or_else(
@@ -3260,6 +3285,7 @@ fn execute_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
     stop: RootDriverStop,
     stall_report: Option<&std::path::Path>,
+    #[cfg(test)] idle_observations: Option<Arc<parking_lot::Mutex<IdleRootObservations>>>,
 ) -> Result<
     (
         SoftProcessRun<HostBlockRunner>,
@@ -3287,6 +3313,8 @@ fn execute_root(
         stall_report,
         &seats,
         Some(boot.into_carrier()),
+        #[cfg(test)]
+        idle_observations,
     );
     let Some(mut carrier) = seats.take_back() else {
         // The driver failed before it supplied the carrier and retired it
@@ -3410,6 +3438,7 @@ fn drive_root_pool(
     stall_report: Option<&std::path::Path>,
     seats: &Arc<SoftA64SeatFactory>,
     mut carrier: Option<SoftSeatCarrier<HostBlockRunner>>,
+    #[cfg(test)] idle_observations: Option<Arc<parking_lot::Mutex<IdleRootObservations>>>,
 ) -> Result<SoftRootDriven, String> {
     use carrick_softcpu_aarch64_host::{SoftHostSignalScope, SoftRootView};
 
@@ -3470,6 +3499,8 @@ fn drive_root_pool(
         capabilities,
         Arc::<super::CarrierRunReport<SoftRunTally>>::default(),
     );
+    #[cfg(test)]
+    let shared = (shared.0, shared.1, shared.2, idle_observations);
     let budget = config.max_syscalls.max(1);
     let futex = Arc::new(carrick_thread::thread::FutexTable::new());
     let pool = assemble_carrier_root_pool::<SoftA64Seat, SoftA64TaskBinding>(
@@ -3594,7 +3625,8 @@ fn drive_root_pool(
     let executor_entries = factory.total_exits() as u64;
     drop((scheduler, binding, directory, factory, completed));
     drop(host_signals);
-    let (host, _, report) = shared;
+    let host = shared.0;
+    let report = shared.2;
     let report = Arc::try_unwrap(report)
         .map_err(|_| "the soft A64 run report outlived its pool".to_owned())?;
     let ipc_custody_resumes = report.ipc_custody_resumes.into_inner();
@@ -3654,10 +3686,7 @@ mod terminal_owner_tests {
     use carrick_abi::LINUX_SIGKILL;
     use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
 
-    use super::{
-        GuestDeathSignal, GuestTerminal, IDLE_ROOT_OBSERVATIONS, RootDriverStop, ThreadKey,
-        execute_root,
-    };
+    use super::{GuestDeathSignal, GuestTerminal, RootDriverStop, ThreadKey, execute_root};
 
     #[test]
     fn soft_a64_terminal_owner_idle_receipt_carries_sigkill() {
@@ -3681,11 +3710,16 @@ mod terminal_owner_tests {
         config.el1_elf_override = el1.as_deref();
 
         let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
-        *IDLE_ROOT_OBSERVATIONS.lock() = (None, None);
-        let (_, metrics, terminal) = execute_root(&config, RootDriverStop::default(), None)
-            .expect("the SIGKILL fixture must finish through the production root driver");
+        let observations = std::sync::Arc::new(parking_lot::Mutex::new((None, None)));
+        let (_, metrics, terminal) = execute_root(
+            &config,
+            RootDriverStop::default(),
+            None,
+            Some(std::sync::Arc::clone(&observations)),
+        )
+        .expect("the SIGKILL fixture must finish through the production root driver");
         {
-            let observations = IDLE_ROOT_OBSERVATIONS.lock();
+            let observations = observations.lock();
             let crossing = observations
                 .0
                 .as_ref()
