@@ -41,8 +41,8 @@ assert summary['exit_code'] == 42, summary
 assert summary['executor_entries'] > 0, summary
 print('closing owner CLI receipt: exit_code=42, executor_entries=', summary['executor_entries'])
 PY
-rg -q 'retire phase=1 .*closing=1 ' "$root/probes.log" || { echo 'reachability: no retired closing member' >&2; exit 1; }
-if rg -q 'retire phase=2 .*closing=1 ' "$root/probes.log"; then
+grep -q 'retire phase=1 .*closing=1 ' "$root/probes.log" || { echo 'reachability: no retired closing member' >&2; exit 1; }
+if grep -q 'retire phase=2 .*closing=1 ' "$root/probes.log"; then
     echo 'reachability: fallback reached with closing reservation' >&2
     exit 1
 fi
