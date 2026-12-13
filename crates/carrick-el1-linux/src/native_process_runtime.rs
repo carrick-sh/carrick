@@ -2467,6 +2467,10 @@ enum OutstandingExitReceipt<'a> {
         birth: carrick_core::terminal::ThreadBirthIdentity,
         control: Arc<carrick_core::lifecycle::MemberControlCustody<'a, ThreadControlSlot>>,
     },
+    RingEntryless {
+        birth: carrick_core::terminal::ThreadBirthIdentity,
+        control: Arc<carrick_core::lifecycle::MemberControlCustody<'a, ThreadControlSlot>>,
+    },
     HostBorn {
         identity: carrick_core::terminal::ThreadBirthIdentity,
         index: usize,
@@ -2550,6 +2554,15 @@ impl<'a> PendingExit<'a> {
                         birth: *birth,
                         member: control.control(),
                     });
+                }
+                OutstandingExitReceipt::RingEntryless { birth, control } => {
+                    host.push(
+                        carrick_core::terminal::HostMemberObservation::RingEntryless {
+                            birth: *birth,
+                            observed_birth: control.host_birth_identity(),
+                            member: control.control(),
+                        },
+                    );
                 }
                 OutstandingExitReceipt::HostBorn { identity, index } => {
                     host.push(carrick_core::terminal::HostMemberObservation::HostBorn {
@@ -3798,7 +3811,9 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         // execution binding leaves the receipt Closing owes unchanged.
         if let Some(pending) = graph.pending.exit_mut(&process) {
             if pending.outstanding.iter().any(|receipt| {
-                matches!(receipt, OutstandingExitReceipt::Adopted { birth, control: expected }
+                matches!(receipt,
+                    OutstandingExitReceipt::Adopted { birth, control: expected }
+                    | OutstandingExitReceipt::RingEntryless { birth, control: expected }
                     if core::ptr::eq(expected.control(), control) && *birth != host_identity)
             }) {
                 return Err(NativeProcessError::Stale);
@@ -10581,10 +10596,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     }
                 }
                 for (birth, control, _) in &adopted {
-                    outstanding.push(OutstandingExitReceipt::Adopted {
-                        birth: *birth,
-                        control: retain_member_control(control)?,
-                    });
+                    let retained = retain_member_control(control)?;
+                    outstanding.push(
+                        if self.service.entryless_retirement() == EntrylessRetirement::Ring
+                            && control.entry().is_none()
+                        {
+                            OutstandingExitReceipt::RingEntryless {
+                                birth: *birth,
+                                control: retained,
+                            }
+                        } else {
+                            OutstandingExitReceipt::Adopted {
+                                birth: *birth,
+                                control: retained,
+                            }
+                        },
+                    );
                 }
                 for index in 0..carrick_el1_abi::THREAD_POOL_ENTRIES {
                     let Some(identity) = page.host_birth_identity(index) else {
@@ -10612,6 +10639,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     .filter_map(|receipt| match receipt {
                         OutstandingExitReceipt::Pool { .. } => None,
                         OutstandingExitReceipt::Adopted { birth, .. } => Some(*birth),
+                        OutstandingExitReceipt::RingEntryless { birth, .. } => Some(*birth),
                         OutstandingExitReceipt::HostBorn { identity, .. } => Some(*identity),
                     })
                     .collect();
@@ -10646,7 +10674,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 for receipt in &outstanding {
                     match receipt {
                         OutstandingExitReceipt::Pool { control, .. }
-                        | OutstandingExitReceipt::Adopted { control, .. } => {
+                        | OutstandingExitReceipt::Adopted { control, .. }
+                        | OutstandingExitReceipt::RingEntryless { control, .. } => {
                             control.commit_registration();
                             // A loaded host member can be computing with no
                             // live zone record. Publish every exact request
@@ -13479,6 +13508,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // Reuse follows clear-child-tid publication and its wake. Replenishing
         // stock may drop the final namespace claim, so it belongs after both.
         self.retire_thread_identity(tid);
+        if identity.entry().is_none()
+            && self.service.entryless_retirement() == EntrylessRetirement::Ring
+            && self.lifecycle_admission_settled().is_err()
+        {
+            self.run_failure = Some(NativeFailure::Quarantined.run_failure_reason().at_caller());
+        }
     }
 
     fn retire_thread_identity(&mut self, tid: u32) {
