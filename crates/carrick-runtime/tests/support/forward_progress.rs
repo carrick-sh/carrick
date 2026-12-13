@@ -167,6 +167,11 @@ pub(super) fn initial_sink_admits_peer_forward(
             .env("RUST_TEST_THREADS", "1")
             .env("CARRICK_EXPOSED_CPUS", "2")
             .env("CARRICK_RUN_ID", run_id)
+            // The child's verdict is its exit status, and its panic goes to
+            // stderr. Its libtest summary would be a second `test result:`
+            // line in the parent's output, which a one-test witness harness
+            // counts as a second test.
+            .stdout(std::process::Stdio::null())
             .spawn()
             .expect("start isolated witness");
         let finished = child
