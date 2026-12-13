@@ -6512,6 +6512,8 @@ struct IdleProofTraces {
     reentry_kick: Option<std::sync::Arc<std::sync::Mutex<Option<carrick_vmm_kvm::KvmKickHandle>>>>,
     reentry_kicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     resched_before: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    busy_hold: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    busy_hold_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
     kicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -6611,6 +6613,13 @@ impl tracing::Subscriber for IdleProofTraces {
                         && delivered.3 == u32::from(carrick_x86::interrupts::RESCHED_VECTOR),
                     "the occupied idle peer did not submit its APIC reschedule MSI before proof: before={before} delivered={delivered:?}"
                 );
+                if let Some(hold) = &self.busy_hold
+                    && !self
+                        .busy_hold_once
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    hold();
+                }
             }
             self.occupied_pending.store(
                 observed.accepted == Some(false),
@@ -6634,22 +6643,29 @@ impl tracing::Subscriber for IdleProofTraces {
 /// with the retained zone words; the production pool still owns arm and load.
 #[test]
 fn idle_kick_with_switched_native_record_settles_before_next_load() {
-    idle_kick_with_switched_native_record_case(false);
+    idle_kick_with_switched_native_record_case(false, false);
 }
 
 #[test]
 fn idle_kick_with_switched_native_record_rejects_nonprogress_exit() {
-    idle_kick_with_switched_native_record_case(true);
+    idle_kick_with_switched_native_record_case(true, false);
 }
 
-fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool) {
-    use carrick_hal::VcpuKick;
+#[test]
+fn idle_kick_with_switched_native_record_waits_for_busy_holder_release() {
+    idle_kick_with_switched_native_record_case(false, true);
+}
+
+fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_busy: bool) {
+    use carrick_hal::{TrapError, VcpuKick};
     use carrick_vmm_kvm::cpl0_boot::Cpl0BootCarrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
 
     carrick_test_support::require_kvm!();
-    let test = if expect_nonprogress {
+    let test = if expect_busy {
+        "idle_kick_with_switched_native_record_waits_for_busy_holder_release"
+    } else if expect_nonprogress {
         "idle_kick_with_switched_native_record_rejects_nonprogress_exit"
     } else {
         "idle_kick_with_switched_native_record_settles_before_next_load"
@@ -6689,6 +6705,27 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool) {
     let reentry_kick = Arc::new(Mutex::new(None));
     let reentry_kicked = Arc::new(AtomicBool::new(false));
     let resched_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let busy_hold_once = Arc::new(AtomicBool::new(false));
+    let busy_refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (busy_request_tx, busy_request_rx) = mpsc::channel::<()>();
+    let (busy_acquired_tx, busy_acquired_rx) = mpsc::channel::<()>();
+    let (busy_release_tx, busy_release_rx) = mpsc::channel::<()>();
+    let (allow_cpu0_tx, allow_cpu0_rx) = mpsc::channel::<()>();
+    let busy_acquired_rx = Mutex::new(busy_acquired_rx);
+    let busy_hold = expect_busy.then(|| {
+        Arc::new(move || {
+            busy_request_tx
+                .send(())
+                .expect("request real admission writer");
+            busy_acquired_rx
+                .lock()
+                .expect("writer acquisition receiver")
+                .recv_timeout(Duration::from_secs(8))
+                .expect("real admission writer held before owed reentry");
+        }) as Arc<dyn Fn() + Send + Sync>
+    });
+    let execution = Arc::clone(carrier.custody().file_execution());
+    let enrolled = expect_busy.then(|| execution.fixture_observe_enrollment());
     tracing::subscriber::set_global_default(IdleProofTraces {
         events: Arc::clone(&proof_events),
         host_probes: Arc::clone(&host_probes),
@@ -6697,13 +6734,34 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool) {
         reentry_kick: expect_nonprogress.then(|| Arc::clone(&reentry_kick)),
         reentry_kicked: Arc::clone(&reentry_kicked),
         resched_before: Arc::clone(&resched_before),
+        busy_hold,
+        busy_hold_once: Arc::clone(&busy_hold_once),
         kicked: Arc::clone(&kicked),
     })
     .expect("one bounded child tracing subscriber");
     let (kick_tx, kick_rx) = mpsc::sync_channel(1);
     let kick_tx = Mutex::new(Some(kick_tx));
     let reentry_kick_for_admission = Arc::clone(&reentry_kick);
+    let cpu0_blocked = AtomicBool::new(false);
+    let allow_cpu0_rx = Mutex::new(allow_cpu0_rx);
+    let busy_refusals_observed = Arc::clone(&busy_refusals);
     carrier.fixture_observe_worker_admission(move |cpu, error| {
+        if cpu == 0 && expect_busy && !cpu0_blocked.swap(true, Ordering::AcqRel) {
+            allow_cpu0_rx
+                .lock()
+                .expect("CPU 0 admission receiver")
+                .recv_timeout(Duration::from_secs(8))
+                .expect("CPU 0 released after owed admission settles");
+        }
+        if cpu == 1 && matches!(error, Some(TrapError::ExecutionAdmissionBusy)) {
+            busy_refusals_observed.fetch_add(1, Ordering::Release);
+            if expect_busy {
+                busy_release_tx
+                    .send(())
+                    .expect("release real writer after Busy");
+            }
+            return;
+        }
         if cpu != 1 || error.is_some() {
             return;
         }
@@ -6716,6 +6774,26 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool) {
         }
     });
     let result = std::thread::scope(|scope| {
+        let holder = expect_busy.then(|| {
+            scope.spawn(move || {
+                busy_request_rx
+                    .recv_timeout(Duration::from_secs(8))
+                    .expect("first occupied issuer requested admission writer");
+                let guard = execution
+                    .fixture_try_write()
+                    .expect("both CPUs stopped at proof");
+                busy_acquired_tx.send(()).expect("writer held");
+                busy_release_rx
+                    .recv_timeout(Duration::from_secs(8))
+                    .expect("owed reentry must report Busy");
+                enrolled
+                    .expect("owed release observer")
+                    .recv_timeout(Duration::from_secs(8))
+                    .expect("owed Busy must enroll on holder release");
+                drop(guard);
+                allow_cpu0_tx.send(()).expect("release CPU 0 admission");
+            })
+        });
         let worker = scope.spawn(|| {
             carrick_runtime::prepare::try_run_prepared_kvm_pool(carrier, root, dispatcher, 64)
         });
@@ -6742,9 +6820,24 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool) {
         );
         kicked.store(true, Ordering::Release);
         handle.kick();
-        (worker.join().expect("KVM pool worker"), occupied)
+        let outcome = worker.join().expect("KVM pool worker");
+        if let Some(holder) = holder {
+            holder.join().expect("real admission writer holder");
+        }
+        (outcome, occupied)
     });
     let (outcome, occupied) = result;
+    if expect_busy {
+        assert_eq!(
+            busy_refusals.load(Ordering::Acquire),
+            1,
+            "owed guest reentry must refuse Busy exactly once"
+        );
+        assert!(
+            busy_hold_once.load(Ordering::Acquire),
+            "the occupied issuer did not hold the real admission writer"
+        );
+    }
     if expect_nonprogress {
         let failure = match outcome {
             Ok(outcome) => panic!(
