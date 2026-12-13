@@ -645,3 +645,89 @@ fn seat_outcomes_go_to_the_seat_never_a_park() {
         assert_eq!(forward.kind(), SeatForwardKind::MemoryModel);
     }
 }
+
+/// #4034: a [`DeferredSink`] runs its write only for the exact guarded
+/// settlement, refuses a second stash, and refuses any other settlement,
+/// leaving the embedder's writer untouched.
+mod deferred_sink {
+    use super::*;
+    use carrick_kernel::dispatch::{PipedOutput, PreparedStdio, StdioSink};
+    use std::io;
+
+    const BYTES: &[u8] = b"sink\n";
+
+    struct Recording(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl io::Write for Recording {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().push(data.to_vec());
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn work() -> (StdioSinkWork, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let dispatcher = SyscallDispatcher::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        dispatcher.set_stdio_sink(StdioSink::Piped {
+            stdout: PipedOutput::memory(Box::new(Recording(Arc::clone(&seen)))),
+            stderr: PipedOutput::memory(Box::new(io::sink())),
+        });
+        let PreparedStdio::Sink(work) = dispatcher.prepare_stdio_bytes(1, BYTES) else {
+            panic!("a piped write is prepared as sink work");
+        };
+        (work, seen)
+    }
+
+    #[test]
+    fn runs_once_for_its_exact_length() {
+        let (work, seen) = work();
+        let mut sink = DeferredSink::default();
+        assert_eq!(sink.stash(work).unwrap(), BYTES.len() as i64);
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(
+            sink.run(ForwardDisposition::Return(BYTES.len() as i64))
+                .unwrap(),
+            ForwardDisposition::Return(BYTES.len() as i64)
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![BYTES.to_vec()]);
+    }
+
+    #[test]
+    fn empty_sink_passes_the_settlement_through() {
+        let settled = ForwardDisposition::Refused(carrick_abi::LINUX_EBADF);
+        assert_eq!(DeferredSink::default().run(settled).unwrap(), settled);
+        assert!(DeferredSink::default().unsettled().is_ok());
+    }
+
+    #[test]
+    fn refuses_a_mismatched_settlement() {
+        for settled in [
+            ForwardDisposition::Return(BYTES.len() as i64 - 1),
+            ForwardDisposition::Refused(carrick_abi::LINUX_EIO),
+        ] {
+            let (work, seen) = work();
+            let mut sink = DeferredSink::default();
+            sink.stash(work).unwrap();
+            assert!(sink.run(settled).is_err(), "{settled:?}");
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{settled:?} reached the writer"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_a_second_stash_and_an_unsettled_stash() {
+        let (first, seen) = work();
+        let (second, _) = work();
+        let mut sink = DeferredSink::default();
+        sink.stash(first).unwrap();
+        assert!(sink.stash(second).is_err());
+        assert!(sink.unsettled().is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
