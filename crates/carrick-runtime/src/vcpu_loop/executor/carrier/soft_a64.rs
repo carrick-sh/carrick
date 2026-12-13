@@ -940,7 +940,7 @@ pub(crate) struct SoftA64RunTally {
 }
 
 #[cfg(test)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct LoadedEl0Fault {
     syndrome: u64,
     elr: u64,
@@ -3694,30 +3694,30 @@ mod loaded_first_touch_tests {
         config.el1_elf_override = el1.as_deref();
 
         let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let mut loaded_el0_faults = Vec::new();
         let (_, metrics, terminal) =
             execute_root_reporting(&config, RootDriverStop::default(), None, |report| {
-                let expected_far = STACK - PAGE + 0x80;
-                let expected_elr = entry + FAULT_OFFSET;
-                let fault = report
-                    .loaded_el0_faults
-                    .iter()
-                    .find(|fault| fault.far == expected_far && fault.elr == expected_elr)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "grow-down store at PC {expected_elr:#x} did not reach loaded EL0 fault service for {expected_far:#x}: {:?}",
-                            report.loaded_el0_faults
-                        )
-                    });
-                assert_eq!(
-                    carrick_aarch64::esr::el0_fault_access(fault.syndrome),
-                    Some(carrick_mmu_core::aarch64::LeafAccess::Write)
-                );
+                loaded_el0_faults.clone_from(&report.loaded_el0_faults)
             })
             .expect("the grow-down fixture must finish through the production root driver");
         assert_eq!(
             terminal,
             GuestTerminal::Exited(GuestExitStatus::from_linux_code(42)),
             "the grow-down fixture must read the stored word back"
+        );
+        let expected_far = STACK - PAGE + 0x80;
+        let expected_elr = entry + FAULT_OFFSET;
+        let fault = loaded_el0_faults
+            .iter()
+            .find(|fault| fault.far == expected_far && fault.elr == expected_elr)
+            .unwrap_or_else(|| {
+                panic!(
+                    "grow-down store at PC {expected_elr:#x} did not reach loaded EL0 fault service for {expected_far:#x}: {loaded_el0_faults:?}"
+                )
+            });
+        assert_eq!(
+            carrick_aarch64::esr::el0_fault_access(fault.syndrome),
+            Some(carrick_mmu_core::aarch64::LeafAccess::Write)
         );
         assert!(
             metrics.executor_entries > 0,
