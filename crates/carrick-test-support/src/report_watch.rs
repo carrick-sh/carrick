@@ -36,6 +36,9 @@ mod tests {
             "root thread: Running\nroot read wait evidence: Absent\n"
         ));
         assert!(!soft_root_has_host_wait(
+            "root thread: Running\nroot read wait evidence: ZoneParkedFutexWait\n"
+        ));
+        assert!(!soft_root_has_host_wait(
             "root read wait evidence: ZoneParkedObjectWaitForeign\n"
         ));
     }

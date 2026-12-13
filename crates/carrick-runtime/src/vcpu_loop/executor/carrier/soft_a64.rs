@@ -3657,6 +3657,7 @@ const STALL_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(1
 #[derive(Debug, PartialEq, Eq)]
 enum RootReadWaitEvidence {
     ZoneParkedObjectWait,
+    ZoneParkedFutexWait,
     Absent,
 }
 
@@ -3686,7 +3687,10 @@ fn root_read_wait_evidence(root: &carrick_kernel::kernel::Thread) -> RootReadWai
         Some(wait) if wait.queue != 0 && wait.operation != 0 => {
             RootReadWaitEvidence::ZoneParkedObjectWait
         }
-        _ => RootReadWaitEvidence::Absent,
+        _ => match zone.parked_futex_snapshot(zone.record_ref(record)) {
+            Some(wait) if wait.registers.number == 98 => RootReadWaitEvidence::ZoneParkedFutexWait,
+            _ => RootReadWaitEvidence::Absent,
+        },
     }
 }
 

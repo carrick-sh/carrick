@@ -5,7 +5,7 @@
  * MODE 1 (sigkill): root blocks in `read(pipe)` into an untouched anonymous
  *   mmap page (the #3902 owner-wait origin). The worker waits for one byte
  *   from the real stdin pipe. The host witness writes it only after the
- *   run's report observes root Blocked(HostWait), then the worker calls
+ *   run's report observes the root's enrolled object wait, then the worker calls
  *   `kill(getpid(), SIGKILL)`. Linux: the process dies by signal 9.
  * MODE 2 (exit_group): the same setup; the worker calls `exit_group(42)`.
  *   Linux: exit status 42.
@@ -13,6 +13,8 @@
  *   spawns the worker and leaves by raw `exit(5)`. The worker joins root on
  *   the cleared word, so it is the last live member, then calls
  *   `exit_group(77)`. Linux: exit status 77 (never root's 5, never 0).
+ * MODE 4 (negative witness): root parks on a futex, never a pipe read.
+ *   The same worker must not be released by a report of that unrelated wait.
  *
  * Failure codes (never an expected status): 91 pipe2, 92 clone, 94 mmap,
  * 95 the blocked read returned, 96 join failed, 97 release EOF,
@@ -137,10 +139,11 @@ static __attribute__((noinline)) i64 read_into_page(int fd, char *buf, u64 len) 
 static int pipe_a[2];
 static volatile u32 root_tidword = 1;
 static volatile u32 worker_tidword = 1;
+static volatile u32 wrong_wait_word = 0;
 static unsigned char worker_stack[16384] __attribute__((aligned(16)));
 
 static __attribute__((noreturn, used)) void worker_entry(void) {
-#if TERMINAL_OWNER_MODE == 1
+#if TERMINAL_OWNER_MODE == 1 || TERMINAL_OWNER_MODE == 4
     char release = 0;
     i64 received = read_into_page(0, &release, 1);
     if (received < 0) {
@@ -216,5 +219,12 @@ void _start(void) {
         exit_group(92);
     }
     exit_thread(5);
+#elif TERMINAL_OWNER_MODE == 4
+    if (spawn_worker() < 0) {
+        exit_group(92);
+    }
+    /* FUTEX_WAIT on zero: this park must not impersonate the root pipe read. */
+    (void)sys4(98, (u64)&wrong_wait_word, 0, 0, 0);
+    exit_group(95);
 #endif
 }
