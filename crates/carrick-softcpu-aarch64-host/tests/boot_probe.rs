@@ -599,13 +599,13 @@ fn indirect_call_and_direct_back_edge_share_a_resident_chain() {
             );
             assert_eq!(
                 report.work.chain.table_misses(),
-                1,
-                "only the initial cold indirect call to CALLEE misses the table"
+                2,
+                "initial cold misses to CALLEE and to the fallthrough HVC block"
             );
             assert_eq!(
                 report.work.chain.links_written(),
-                2,
-                "CALLER and CALLEE are each linked once"
+                3,
+                "CALLER, CALLEE, and the fallthrough HVC block are each linked once"
             );
             assert_eq!(
                 report.work.chain.link_drops(),
