@@ -20,6 +20,10 @@ name: x86 KVM on demand
         description: Number of witness iterations
         type: number
         default: 20
+      capture:
+        description: Capture #3977 window reclaim uprobes on the selected witness
+        type: boolean
+        default: false
       base_ref:
         description: >-
           Witness only: a second branch or full SHA (the base). Both refs are
@@ -58,6 +62,7 @@ jobs:
       FILTER: ${{ inputs.filter }}
       REPEAT: ${{ inputs.repeat }}
       BASE_REF: ${{ inputs.base_ref }}
+      CAPTURE: ${{ inputs.capture || false }}
     steps:
       - name: Check hosted KVM
         run: |
@@ -322,6 +327,10 @@ jobs:
           trap 'timing "Build and select witness" "$SECONDS"' EXIT
           record stress-install.log sudo apt-get update
           record stress-install.log sudo apt-get install -y stress-ng
+          if [[ "$CAPTURE" == true ]]; then
+            [[ "$FILTER" == mounted_static_x86_shared_anonymous_window_fault_survives_sibling_unmap_remap ]] || { echo "::error::Capture selects only the #3977 witness"; exit 64; }
+            record stress-install.log sudo apt-get install -y bpftrace
+          fi
           # One side: its tree, and its name in the logs (head or base). The
           # selection is the cargo test arguments that pick exactly one KVM
           # test named $FILTER, built ahead of the timed runs.
@@ -364,6 +373,24 @@ jobs:
             select_side "$AB_BASE" -base || exit 1
           fi
 
+      - name: Known-answer window capture
+        if: env.SUITE == 'witness' && env.CAPTURE == 'true'
+        run: |
+          source "$RUNNER_TEMP/kvm-log.bash"
+          nm -a target/debug/carrick > "$logs/capture-symbols.log"
+          grep -q ' carrick_window_reclaim_probe$' "$logs/capture-symbols.log"
+          cat > "$RUNNER_TEMP/window-probe.c" <<'C'
+          #include <stdint.h>
+          __attribute__((noinline, visibility("default"))) void carrick_window_reclaim_probe(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { __asm__ volatile("" : : "r"(a), "r"(b), "r"(c), "r"(d)); }
+          int main(void) { carrick_window_reclaim_probe(5, 0x8123456789abcdefULL, 0xfedcba9876543210ULL, 0x76543210f0e1d2c3ULL); return 0; }
+          C
+          cc -O2 -o "$RUNNER_TEMP/window-probe" "$RUNNER_TEMP/window-probe.c"
+          sudo bpftrace -B line scripts/bpftrace/window-reclaim-3977.bt \
+            "$RUNNER_TEMP/window-probe" -c "$RUNNER_TEMP/window-probe" \
+            > "$logs/capture-known-answer.log" 2>&1
+          awk '/^WIN3977 / && /event=5 slot=9305357566071262703 value=18364758544493064720 aux=8526495042861388483$/ { hits++ } END { exit(hits != 1) }' \
+            "$logs/capture-known-answer.log"
+
       - name: Repeat witness under CPU load
         id: witness
         if: env.SUITE == 'witness' && env.BASE_REF == ''
@@ -395,9 +422,26 @@ jobs:
           failed=0
           for ((i=1; i<=REPEAT; i++)); do
             log="tests-witness-$i.log"
+            witness_command=(cargo test --locked "${args[@]}" -- --exact --include-ignored "$FILTER")
+            if [[ "$CAPTURE" == true ]]; then
+              printf -v capture_command '%q ' setpriv --reuid="$(id -u)" \
+                --regid="$(id -g)" --init-groups env "PATH=$PATH" "HOME=$HOME" \
+                "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+                "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+                "CARRICK_RUN_ID=$CARRICK_RUN_ID" "CARRICK_ALLOW_LOAD=1" \
+                "${witness_command[@]}"
+              witness_command=(sudo bpftrace -B line \
+                scripts/bpftrace/window-reclaim-3977.bt "$PWD/target/debug/carrick" \
+                -c "$capture_command")
+            fi
             if kill -0 "$load" 2>/dev/null &&
-               record "$log" cargo test --locked "${args[@]}" \
-                 -- --exact --include-ignored "$FILTER" &&
+               { if [[ "$CAPTURE" == true ]]; then
+                   "${witness_command[@]}" > "$logs/$log" 2>&1;
+                 else
+                   record "$log" "${witness_command[@]}";
+                 fi; } &&
+               { [[ "$CAPTURE" != true ]] ||
+                 awk '/^WIN3977 / { hits++ } END { exit(hits == 0) }' "$logs/$log"; } &&
                awk '/^test result: / { passed += $4; failed += $6 }
                     END { exit (passed != 1 || failed != 0) }' "$logs/$log" &&
                kill -0 "$load" 2>/dev/null; then
@@ -456,11 +500,30 @@ jobs:
           # incomplete rather than charge a failure to head or base.
           load_lost=0
           run_side() { # run_side <side> <log>; 0 pass, 1 fail, 75 load lost
-            local side=$1 log=$2 args ok=1
+            local side=$1 log=$2 args ok=1 capture_command
+            local -a witness_command
             read -r -a args < "$RUNNER_TEMP/witness-selection-$side"
             kill -0 "$load" 2>/dev/null || return 75
-            if (cd "${tree[$side]}" && record "$log" cargo test --locked "${args[@]}" \
-                  -- --exact --include-ignored "$FILTER") &&
+            witness_command=(cargo test --locked "${args[@]}" -- --exact --include-ignored "$FILTER")
+            if [[ "$side" == head && "$CAPTURE" == true ]]; then
+              printf -v capture_command '%q ' setpriv --reuid="$(id -u)" \
+                --regid="$(id -g)" --init-groups env "PATH=$PATH" "HOME=$HOME" \
+                "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+                "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+                "CARRICK_RUN_ID=$CARRICK_RUN_ID" "CARRICK_ALLOW_LOAD=1" \
+                "${witness_command[@]}"
+              witness_command=(sudo bpftrace -B line \
+                scripts/bpftrace/window-reclaim-3977.bt "$PWD/target/debug/carrick" \
+                -c "$capture_command")
+            fi
+            if (cd "${tree[$side]}" &&
+                { if [[ "$side" == head && "$CAPTURE" == true ]]; then
+                    "${witness_command[@]}" > "$logs/$log" 2>&1;
+                  else
+                    record "$log" "${witness_command[@]}";
+                  fi; }) &&
+               { [[ "$side" != head || "$CAPTURE" != true ]] ||
+                 awk '/^WIN3977 / { hits++ } END { exit(hits == 0) }' "$logs/$log"; } &&
                awk '/^test result: / { passed += $4; failed += $6 }
                     END { exit (passed != 1 || failed != 0) }' "$logs/$log"; then
               ok=0
