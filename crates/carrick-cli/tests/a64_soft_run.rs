@@ -554,12 +554,12 @@ fn soft_run_last_member_raw_exit_reports_its_status() {
 #[test]
 fn soft_run_last_sibling_raw_exit_reports_its_status() {
     let rootfs = fixture_rootfs("a64_last_sibling_raw_exit.S", "last_sibling_raw_exit");
-    let (out, record, _) = soft_run_recorded(rootfs.path(), "/last_sibling_raw_exit");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/last_sibling_raw_exit", THREAD_RUN_BOUND);
     assert_eq!(
-        (out.status.code(), out.stdout.as_slice()),
-        (Some(79), b"S\n".as_slice()),
-        "last sibling raw exit did not report status 79: {record}; stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        (status, out.as_slice(), stall.as_deref()),
+        (Some(79), b"S\n".as_slice(), None),
+        "last sibling raw exit did not report status 79: {record}; stderr: {stderr}; stall: {stall:?}",
     );
     assert_eq!(record["exit_code"].as_i64(), Some(79), "{record}");
     assert!(executor_entries(&record) > 0, "{record}");
