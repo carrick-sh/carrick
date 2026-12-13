@@ -28,7 +28,7 @@ pub const WORKSPACE_INPUTS: &[&str] = &[
 ];
 
 #[derive(Debug, Default)]
-pub struct Cpl0Inputs {
+pub struct KernelImageInputs {
     /// Directories of the path packages the image links.
     pub package_dirs: BTreeSet<PathBuf>,
     /// Files outside `package_dirs` that the image's sources include.
@@ -39,7 +39,7 @@ pub struct Cpl0Inputs {
     pub unresolved: Vec<(PathBuf, String)>,
 }
 
-impl Cpl0Inputs {
+impl KernelImageInputs {
     /// Every path `build.rs` must watch.
     pub fn watch_list(&self, workspace: &Path) -> Vec<PathBuf> {
         WORKSPACE_INPUTS
@@ -56,11 +56,11 @@ impl Cpl0Inputs {
     }
 }
 
-pub fn derive(workspace: &Path) -> Result<Cpl0Inputs, String> {
+pub fn derive(workspace: &Path) -> Result<KernelImageInputs, String> {
     let package_dirs = closure_dirs(workspace)?;
-    let mut inputs = Cpl0Inputs {
+    let mut inputs = KernelImageInputs {
         package_dirs,
-        ..Cpl0Inputs::default()
+        ..KernelImageInputs::default()
     };
     let mut files = Vec::new();
     for dir in &inputs.package_dirs {
@@ -160,7 +160,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Literal include targets of `source` (read from `file`), resolved against the
 /// including file's directory. A literal that does not resolve there is kept
-/// in [`Cpl0Inputs::unresolved`]: the test fails on it rather than letting an
+/// in [`KernelImageInputs::unresolved`]: the test fails on it rather than letting an
 /// input escape the watch list.
 fn literal_includes(file: &Path, source: &str) -> Vec<Result<PathBuf, String>> {
     let base = file.parent().unwrap_or(Path::new("."));

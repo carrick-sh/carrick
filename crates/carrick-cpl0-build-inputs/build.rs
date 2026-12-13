@@ -1,4 +1,5 @@
-mod cpl0_inputs;
+#[path = "src/x86/image_inputs.rs"]
+mod image_inputs;
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parent()
         .and_then(Path::parent)
         .ok_or("carrick-cpl0-build-inputs is not two levels below the workspace root")?;
-    let paths = cpl0_inputs::derive(workspace)?.watch_list(workspace);
+    let paths = image_inputs::derive(workspace)?.watch_list(workspace);
     for path in &paths {
         println!("cargo:rerun-if-changed={}", path.display());
     }
