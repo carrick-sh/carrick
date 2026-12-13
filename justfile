@@ -846,6 +846,9 @@ _test-unit-kernel *ARGS:
     # need the feature the product never selects, and share the handback
     # publisher, so they run serially on every host.
     env RUST_TEST_THREADS=1 {{_admit}} {{_cargo}} test -p carrick-kernel --lib --features deferred-capture-test-control {{ARGS}} deferred_capture_control
+    # The workspace lib/bin selection does not execute doctests; run them here
+    # so compile-fail seals (e.g. CorePublication / CoreReceipt) stay enforced in CI.
+    {{_admit}} {{_cargo}} test -p carrick-kernel --doc
 
 [private]
 _test-unit-runtime *ARGS:
