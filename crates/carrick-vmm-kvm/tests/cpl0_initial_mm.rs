@@ -6507,6 +6507,7 @@ impl tracing::field::Visit for IdleProofTrace {
 struct IdleProofTraces {
     events: std::sync::Arc<std::sync::Mutex<Vec<IdleProofTrace>>>,
     host_probes: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    entry_waits: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64, String)>>>,
     sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
     occupied_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reentry_kick: Option<std::sync::Arc<std::sync::Mutex<Option<carrick_vmm_kvm::KvmKickHandle>>>>,
@@ -6520,6 +6521,26 @@ struct IdleProofTraces {
 #[derive(Default)]
 struct HostProbeTrace {
     cpu: Option<u64>,
+}
+
+#[derive(Default)]
+struct EntryWaitTrace {
+    vcpu: Option<u64>,
+    venue: String,
+}
+
+impl tracing::field::Visit for EntryWaitTrace {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "vcpu" {
+            self.vcpu = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "venue" {
+            self.venue = format!("{value:?}");
+        }
+    }
 }
 
 impl tracing::field::Visit for HostProbeTrace {
@@ -6541,6 +6562,7 @@ impl tracing::Subscriber for IdleProofTraces {
                     | "carrick::scheduler_probe"
                     | "carrick::scheduler_take"
                     | "carrick::idle_reentry_armed"
+                    | "carrick::entry_wait"
             )
     }
 
@@ -6568,6 +6590,18 @@ impl tracing::Subscriber for IdleProofTraces {
                     let handle = handle.lock().expect("reentry kick handle").clone();
                     carrick_hal::VcpuKick::kick(&handle.expect("admitted idle peer kick handle"));
                 }
+            }
+            return;
+        }
+        if event.metadata().target() == "carrick::entry_wait" {
+            let mut observed = EntryWaitTrace::default();
+            event.record(&mut observed);
+            if let Some(vcpu) = observed.vcpu {
+                self.entry_waits.lock().expect("entry wait events").push((
+                    sequence,
+                    vcpu,
+                    observed.venue,
+                ));
             }
             return;
         }
@@ -6702,6 +6736,7 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
     let kicked = Arc::new(AtomicBool::new(false));
     let proof_events = Arc::new(Mutex::new(Vec::new()));
     let host_probes = Arc::new(Mutex::new(Vec::new()));
+    let entry_waits = Arc::new(Mutex::new(Vec::new()));
     let reentry_kick = Arc::new(Mutex::new(None));
     let reentry_kicked = Arc::new(AtomicBool::new(false));
     let resched_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -6732,6 +6767,7 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
     tracing::subscriber::set_global_default(IdleProofTraces {
         events: Arc::clone(&proof_events),
         host_probes: Arc::clone(&host_probes),
+        entry_waits: Arc::clone(&entry_waits),
         sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         occupied_pending: Arc::new(AtomicBool::new(false)),
         reentry_kick: expect_nonprogress.then(|| Arc::clone(&reentry_kick)),
@@ -6944,6 +6980,18 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
         .iter()
         .find(|event| event.accepted == Some(true))
         .expect("vacant idle proof");
+    if expect_busy {
+        let waits = entry_waits.lock().expect("entry wait events");
+        assert!(
+            waits.iter().any(|(sequence, vcpu, venue)| {
+                *vcpu == 1
+                    && venue == "OwedIdle"
+                    && *sequence > first.sequence
+                    && *sequence < vacant.sequence
+            }),
+            "CPU 1 did not publish an owed holder-release wait before vacancy: {waits:?}; proofs: {admissions:?}"
+        );
+    }
     let premature_probes: Vec<_> = host_probes
         .lock()
         .expect("host probe events")
