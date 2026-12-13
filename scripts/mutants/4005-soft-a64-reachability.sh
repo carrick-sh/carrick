@@ -8,7 +8,15 @@ git diff --quiet && git diff --cached --quiet || {
     exit 2
 }
 root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+load_pids=()
+cleanup() {
+    for pid in "${load_pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    rm -rf "$root"
+}
+trap cleanup EXIT
 binary="$PWD/target/debug/carrick"
 [ -x "$binary" ] || { echo 'reachability: missing production carrick binary' >&2; exit 2; }
 elf=$(find target/debug/build -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -print -quit)
@@ -60,6 +68,35 @@ PY
 
 run_row close_worker 42
 run_row last_raw_exit 79
+
+# Exercise the two-thread handoff with deliberate local CPU load. The
+# CARRICK_ALLOW_LOAD admission is explicit, and the exact load PIDs are reaped.
+yes > /dev/null & load_pids+=("$!")
+yes > /dev/null & load_pids+=("$!")
+for sample in $(seq 1 10); do
+    CARRICK_ALLOW_LOAD=1 CARRICK_RUN_ID="4005-raw-load-$sample-$$" \
+        "$binary" debug soft-run --rootfs "$root" --el1-elf "$PWD/$elf" \
+        --summary-out "$root/raw-load-$sample.json" -- /last_raw_exit \
+        > "$root/raw-load-$sample.log" 2>&1 || cli_status=$?
+    [ "${cli_status:-0}" -eq 0 ] || [ "$cli_status" -eq 79 ] || {
+        cat "$root/raw-load-$sample.log"
+        echo "reachability: loaded raw exit sample $sample failed with $cli_status" >&2
+        exit 1
+    }
+    python3 - "$root/raw-load-$sample.json" "$sample" <<'PY'
+import json, sys
+summary = json.load(open(sys.argv[1]))
+assert summary['exit_code'] == 79, (sys.argv[2], summary)
+assert summary['executor_entries'] > 0, (sys.argv[2], summary)
+PY
+    unset cli_status
+done
+echo 'raw last exit under CARRICK_ALLOW_LOAD=1 local CPU load: 10/10 status 79'
+for pid in "${load_pids[@]}"; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+done
+load_pids=()
 
 # Perturb each guest fixture's terminal status, then drive the same production
 # CLI entry. The expected-status assertion must go red for each row.
